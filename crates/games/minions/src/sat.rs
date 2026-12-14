@@ -220,10 +220,10 @@ pub(crate) fn sat_solver_builds() -> u64 {
     THREAD_SAT_SOLVER_BUILDS.with(Cell::get)
 }
 
-pub(crate) const PURE_SAT_LRU_CAP: usize = 16;
-pub(crate) const SPELL_SAT_LRU_CAP: usize = 16;
-pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 16;
-pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 16;
+pub(crate) const PURE_SAT_LRU_CAP: usize = 8;
+pub(crate) const SPELL_SAT_LRU_CAP: usize = 8;
+pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 4;
+pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 4;
 pub(crate) const SAT_SOLVER_MAX_CALLS: u32 = 2048;
 const PARETO_REUSE_LIMIT: u16 = 256;
 
@@ -4010,7 +4010,7 @@ impl TurnSat {
                 let mut pool_m_costs = Vec::with_capacity(lits_with_e.len());
                 for &(lit, ei) in lits_with_e {
                     cnt_terms.push((lit, 1));
-                    let ward = base.effective_stats_at(t.enemies[ei].cell).ward as usize;
+                    let ward = base.effective_ward_at(t.enemies[ei].cell) as usize;
                     let m_cost = base_cost + ward;
                     card_terms.push((lit, 1));
                     if m_cost > 0 {
@@ -4856,7 +4856,7 @@ impl TurnSat {
         let phase_guard = !self.is_legacy_w13();
         let enemy_need1 = |ei: usize| -> usize {
             let ec = self.enemies[ei].cell;
-            let def1 = self.base.effective_stats_at(ec).defense as usize;
+            let def1 = self.base.effective_defense_at(ec) as usize;
             let init = self.base.damage_on(ec) as usize;
             def1.saturating_sub(init)
         };
@@ -4926,7 +4926,7 @@ impl TurnSat {
                 let to = self.enemies[ei].cell;
                 let two_life_e = self.enemies[ei].two_life;
                 let need1_e = if two_life_e { enemy_need1(ei) } else { 0 };
-                let pers1_e = self.base.effective_stats_at(to).persistent;
+                let pers1_e = self.base.effective_persistent_at(to);
                 let l1_tag = (phase_guard && two_life_e).then_some(to);
                 let abs_cnt = sp
                     .per_var
@@ -5152,7 +5152,7 @@ impl TurnSat {
                             SpellId::Cleave => mult >= need1_e,
                             SpellId::Sunder => 2 * mult >= need1_e,
                             SpellId::IntoTheVoid | SpellId::UnholyMight => {
-                                !self.base.effective_stats_at(to).persistent || mult >= need1_e
+                                !self.base.effective_persistent_at(to) || mult >= need1_e
                             }
                             _ => false,
                         }
@@ -5271,7 +5271,7 @@ impl TurnSat {
                         l1_tag,
                     );
                 }
-                let uns_l1_sub = if self.base.effective_stats_at(ec).persistent {
+                let uns_l1_sub = if self.base.effective_persistent_at(ec) {
                     sub_dmg1
                 } else {
                     50
@@ -5562,7 +5562,7 @@ pub(crate) fn populate_combat_spell_spec(
                     spec.spells.repeat_spent = spec.spells.repeat_spent.saturating_add(1);
                 } else if spell.is_cat1() {
                     let ward = if (target as usize) < NUM_CELLS && s.piece_at(target).is_some() {
-                        s.effective_stats_at(target).ward
+                        s.effective_ward_at(target)
                     } else {
                         0
                     };
@@ -5576,7 +5576,7 @@ pub(crate) fn populate_combat_spell_spec(
                     }
                 } else if spell == SpellId::ImpendingDoom {
                     let ward = if (target as usize) < NUM_CELLS && s.piece_at(target).is_some() {
-                        s.effective_stats_at(target).ward
+                        s.effective_ward_at(target)
                     } else {
                         0
                     };
@@ -5585,7 +5585,7 @@ pub(crate) fn populate_combat_spell_spec(
                         spec.spells.combat_doom_ward_mana.saturating_add(ward);
                 } else if spell.is_cat2a_disp() {
                     let ward = if (target as usize) < NUM_CELLS && s.piece_at(target).is_some() {
-                        s.effective_stats_at(target).ward
+                        s.effective_ward_at(target)
                     } else {
                         0
                     };
@@ -5609,7 +5609,7 @@ pub(crate) fn populate_combat_spell_spec(
                     && !spell.is_duration();
                 if spell.is_cat1() {
                     let ward = if (target2 as usize) < NUM_CELLS && s.piece_at(target2).is_some() {
-                        s.effective_stats_at(target2).ward
+                        s.effective_ward_at(target2)
                     } else {
                         0
                     };
@@ -5623,7 +5623,7 @@ pub(crate) fn populate_combat_spell_spec(
                     }
                 } else if spell.is_cat2a_disp() {
                     let ward = if (target as usize) < NUM_CELLS && s.piece_at(target).is_some() {
-                        s.effective_stats_at(target).ward
+                        s.effective_ward_at(target)
                     } else {
                         0
                     };
@@ -5688,7 +5688,7 @@ pub(crate) fn build_combat_spell_plan(
                     sorcery_mana = sorcery_mana.saturating_add(1);
                 } else if spell.is_cat1() {
                     let ward = if (target as usize) < NUM_CELLS && s.piece_at(target).is_some() {
-                        s.effective_stats_at(target).ward
+                        s.effective_ward_at(target)
                     } else {
                         0
                     };
@@ -5706,7 +5706,7 @@ pub(crate) fn build_combat_spell_plan(
                     }
                 } else if spell == SpellId::ImpendingDoom || spell.is_cat2a_disp() {
                     let ward = if (target as usize) < NUM_CELLS && s.piece_at(target).is_some() {
-                        s.effective_stats_at(target).ward
+                        s.effective_ward_at(target)
                     } else {
                         0
                     };
@@ -5730,7 +5730,7 @@ pub(crate) fn build_combat_spell_plan(
                     && !spell.is_duration();
                 if spell.is_cat1() {
                     let ward = if (target2 as usize) < NUM_CELLS && s.piece_at(target2).is_some() {
-                        s.effective_stats_at(target2).ward
+                        s.effective_ward_at(target2)
                     } else {
                         0
                     };
@@ -5748,7 +5748,7 @@ pub(crate) fn build_combat_spell_plan(
                     }
                 } else if spell.is_cat2a_disp() {
                     let ward = if (target as usize) < NUM_CELLS && s.piece_at(target).is_some() {
-                        s.effective_stats_at(target).ward
+                        s.effective_ward_at(target)
                     } else {
                         0
                     };
@@ -7497,7 +7497,7 @@ mod tests {
             s
         };
 
-        // Fill main PURE_SAT_CACHE and SPELL_SAT_CACHE beyond their caps (16 and 16).
+        // Fill main PURE_SAT_CACHE and SPELL_SAT_CACHE beyond their caps (8 and 8).
         let mut distinct_main = 0usize;
         for q in 1..9u8 {
             for r in 1..9u8 {
@@ -7510,15 +7510,15 @@ mod tests {
                 distinct_main += 1;
             }
         }
-        assert_eq!(PURE_SAT_LRU_CAP, 16);
-        assert_eq!(SPELL_SAT_LRU_CAP, 16);
+        assert_eq!(PURE_SAT_LRU_CAP, 8);
+        assert_eq!(SPELL_SAT_LRU_CAP, 8);
         assert_eq!(
             sat_lru_lens(),
             (PURE_SAT_LRU_CAP, SPELL_SAT_LRU_CAP, 0, 0),
             "main SAT LRUs must cap strictly at PURE_SAT_LRU_CAP and SPELL_SAT_LRU_CAP"
         );
 
-        // Fill isolated terrain SAT caches beyond their caps (16 and 16) inside TerrainSolveGuard.
+        // Fill isolated terrain SAT caches beyond their caps (4 and 4) inside TerrainSolveGuard.
         {
             let _tg = TerrainSolveGuard::enter();
             let mut distinct_terrain = 0usize;
@@ -7539,8 +7539,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 16);
-        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 16);
+        assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 4);
+        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 4);
         assert_eq!(
             sat_lru_lens(),
             (
@@ -7549,7 +7549,7 @@ mod tests {
                 TERRAIN_PURE_SAT_LRU_CAP,
                 TERRAIN_SPELL_SAT_LRU_CAP,
             ),
-            "terrain SAT LRUs must cap strictly at 16 and 16 without evicting main LRUs"
+            "terrain SAT LRUs must cap strictly at 4 and 4 without evicting main LRUs"
         );
 
         // Clearing terrain SAT caches drops ONLY terrain entries, preserving main caches intact.
@@ -7585,9 +7585,10 @@ mod tests {
             s
         };
 
-        // Warm 6 hot roots (< cap / 2 = 8) and hit each a second time to promote into MRU 0..6.
+        // Warm `< cap / 2` hot roots (`3` for cap=8) and hit each a second time to promote into MRU 0..n_hot.
+        let n_hot = (PURE_SAT_LRU_CAP / 2).saturating_sub(1).max(1);
         let mut hot: Vec<MinionsState> = Vec::new();
-        for i in 0..6u8 {
+        for i in 0..n_hot as u8 {
             let b = make_board(1, 1 + i);
             let _ = pure_sat_complete(&b, &[], true);
             let _ = pure_sat_complete(&b, &[], true);
@@ -7596,7 +7597,7 @@ mod tests {
             hot.push(b);
         }
 
-        // Scan 40 distinct one-shot cold boards: midpoint insertion at cap/2 must NEVER evict hot 0..6!
+        // Scan 40 distinct one-shot cold boards: midpoint insertion at cap/2 must NEVER evict hot 0..n_hot!
         let mut cold_count = 0usize;
         for q in 3..9u8 {
             for r in 1..9u8 {
@@ -7749,19 +7750,20 @@ mod tests {
             s
         };
 
-        let boards: Vec<MinionsState> = (0..15u8).map(make_board).collect();
+        let n_masks = TERRAIN_PURE_SAT_LRU_CAP.min(TERRAIN_SPELL_SAT_LRU_CAP);
+        let boards: Vec<MinionsState> = (0..n_masks as u8).map(make_board).collect();
         let _tg = TerrainSolveGuard::enter();
 
-        // Pass 1: 15 distinct terrain masks warm the 16-slot plain-MRU terrain caches with 0 evictions.
+        // Pass 1: `n_masks` distinct terrain masks warm the plain-MRU terrain caches with 0 evictions.
         let b0 = sat_solver_builds();
         for b in &boards {
             let _ = pure_sat_complete(b, &[], false);
             let _ = spell_sat_complete(b, &[], false);
         }
-        assert_eq!(sat_solver_builds() - b0, 30);
-        assert_eq!(sat_lru_lens(), (0, 0, 15, 15));
+        assert_eq!(sat_solver_builds() - b0, (n_masks * 2) as u64);
+        assert_eq!(sat_lru_lens(), (0, 0, n_masks, n_masks));
 
-        // Passes 2 & 3: all 15 masks must stay resident with 0 rebuilds (no probation thrash!).
+        // Passes 2 & 3: all `n_masks` masks must stay resident with 0 rebuilds (no probation thrash!).
         let b1 = sat_solver_builds();
         for _ in 0..2 {
             for b in &boards {
@@ -7772,7 +7774,7 @@ mod tests {
         assert_eq!(
             sat_solver_builds(),
             b1,
-            "15 terrain masks must stay hot in 16-slot plain-MRU terrain cache with 0 rebuilds"
+            "terrain masks within cap must stay hot in plain-MRU terrain cache with 0 rebuilds"
         );
     }
 

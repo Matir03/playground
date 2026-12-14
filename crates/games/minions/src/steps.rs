@@ -270,69 +270,262 @@ pub(crate) struct CombatParetoState {
     pub attacked_union: Bb,
 }
 
+const CS_INLINE_CAP: usize = 8;
+
+#[derive(Clone, Copy, Debug)]
+struct CsOverflowEntry {
+    trail: Bb,
+    dmg_after_chip: u16,
+    cur: u8,
+    orig: u8,
+}
+
 /// Pre-PCB `Stage::CombatSpells` & Wave-3/6 tracking state carried through `PostCombatBoard`,
 /// `EndDurations`, and `CardSettlement` (`None` on classic / Wave 1–2 turns).
+///
+/// Compact sparse representation (`~288 B`, vs `2,000 B` dense): stores surviving enemy
+/// current/orig occupancy bitboards (`alive_cur_bb`, `alive_orig_bb`) plus inline SoA tracking
+/// for up to `CS_INLINE_CAP` displaced or pre-damaged enemies (with heap overflow for `> 8`).
+/// Undisplaced, undamaged surviving enemies need zero per-cell array storage (`orig_of(e) == e`,
+/// `trail_of(e) == bit(e)`, `dmg_after_chip_of(e) == 0`).
 #[derive(Clone, Debug)]
 pub(crate) struct CsState {
-    /// Original turn-start cell of each currently-surviving enemy (`orig_of[cur_cell] = orig_cell`).
-    pub orig_of: [u8; NUM_CELLS],
-    /// Bitboard of all hexes already visited by enemy `e` (keyed by `orig_cell`, `#1618 M4.2`).
-    pub trail: [Bb; NUM_CELLS],
+    /// Bitboard of current cells occupied by surviving enemies (`orig_of(c) != NO_CELL`).
+    alive_cur_bb: Bb,
+    /// Bitboard of original turn-start cells of surviving enemies (`trail_of(o) != 0`).
+    alive_orig_bb: Bb,
+    /// Inline SoA visited-hex trails for displaced or pre-damaged enemies (`0..n_inline`).
+    trails: [Bb; CS_INLINE_CAP],
     /// Surviving combat units (`committed_combat_dests & s_cs.side_bb(0)`).
     pub combat_units_alive: Bb,
     /// Ready friendly units already assigned to chip an undamaged `Keep` enemy during `CombatSpells`.
     pub used_chippers: Bb,
-    /// Bitmask of `cs_terrain_ops` indices that have a friendly `Terraform` alternative (`#1621 M6`).
-    pub cs_tf_alt_mask: u8,
-    /// Bitmask of `end_terrain_ops` indices that have a friendly `Terraform` alternative (`#1621 M6`).
-    pub end_tf_alt_mask: u8,
     /// Current cells of displaced enemies eligible for Hook (f2) pre-displacement `WingClip` (`#1618 M3.3`).
     pub hook_f2_eligible: Bb,
-    /// Pre-displacement `dmg_after_chip` per surviving enemy's `orig_cell` (for multi-Trap lethality guard `#1618 M5`).
-    pub dmg_after_chip: [u16; NUM_CELLS],
-    /// Monotonically committed terrain alt counts `[Firestorm..Whirlwind, Terraform]` during `S0_ALT_CARD`.
-    pub terr_alt_committed: [u8; 5],
-    /// Number of displacements emitted during combat (before `Stage::CombatSpells`, `B8`/`B11`).
-    pub combat_n_disps: u8,
-    /// Fixed combat Cat 2a spends (non-disp + combat-disp) when `combat_pareto` has `<= 1` plan (`B8c`).
-    pub combat_cat2a_fixed: [u8; 5],
-    /// Fixed combat `Repeat` spend when `combat_pareto` is `None` (e.g. `disp_tier3_search`, `R2`).
-    pub combat_repeat_fixed: u8,
+    /// Post-combat origin cells on `s_cs` of units retreated by a unique `|M_pcb| == 1` realization (`B10a/b`).
+    pub pcb_retreated_orig_bb: Bb,
+    /// Overflow tracking entries when more than `CS_INLINE_CAP` enemies are displaced or pre-damaged.
+    overflow: Option<Box<Vec<CsOverflowEntry>>>,
     /// Unrepeated combat spells' `Phi` drop after the last combat bounce (`max` across plans before S0,
     /// exact chosen-plan delta after `finalize_s0_alt_candidate`, `R3a`).
     pub combat_delta_after_no_well: i32,
     pub combat_delta_after_with_well: i32,
-    /// Post-combat origin cells on `s_cs` of units retreated by a unique `|M_pcb| == 1` realization (`B10a/b`).
-    pub pcb_retreated_orig_bb: Bb,
+    /// Inline SoA pre-displacement `dmg_after_chip` aligned with `trails`/`curs`/`origs`.
+    dmgs: [u16; CS_INLINE_CAP],
+    /// Inline SoA current cell aligned with `trails`/`dmgs`/`origs`.
+    curs: [u8; CS_INLINE_CAP],
+    /// Inline SoA original cell aligned with `trails`/`dmgs`/`curs`.
+    origs: [u8; CS_INLINE_CAP],
+    /// Monotonically committed terrain alt counts `[Firestorm..Whirlwind, Terraform]` during `S0_ALT_CARD`.
+    pub terr_alt_committed: [u8; 5],
+    /// Fixed combat Cat 2a spends (non-disp + combat-disp) when `combat_pareto` has `<= 1` plan (`B8c`).
+    pub combat_cat2a_fixed: [u8; 5],
+    /// Bitmask of `cs_terrain_ops` indices that have a friendly `Terraform` alternative (`#1621 M6`).
+    pub cs_tf_alt_mask: u8,
+    /// Bitmask of `end_terrain_ops` indices that have a friendly `Terraform` alternative (`#1621 M6`).
+    pub end_tf_alt_mask: u8,
+    /// Number of displacements emitted during combat (before `Stage::CombatSpells`, `B8`/`B11`).
+    pub combat_n_disps: u8,
+    /// Fixed combat `Repeat` spend when `combat_pareto` is `None` (e.g. `disp_tier3_search`, `R2`).
+    pub combat_repeat_fixed: u8,
+    /// Active count in `0..=CS_INLINE_CAP`.
+    n_inline: u8,
 }
+
+const _: () = assert!(size_of::<CsState>() <= 384);
 
 impl CsState {
     pub(crate) fn from_post_combat(s_cs: &MinionsState, combat_units_alive: Bb) -> Self {
-        let mut orig_of = [NO_CELL; NUM_CELLS];
-        let mut trail = [0 as Bb; NUM_CELLS];
-        let mut dmg_after_chip = [0u16; NUM_CELLS];
-        for e in cells(s_cs.side_bb(1)) {
-            orig_of[e as usize] = e;
-            trail[e as usize] = bit(e);
-            dmg_after_chip[e as usize] = s_cs.damage_on(e);
-        }
-        Self {
-            orig_of,
-            trail,
+        let enemies = s_cs.side_bb(1);
+        let mut st = Self {
+            alive_cur_bb: enemies,
+            alive_orig_bb: enemies,
+            trails: [0 as Bb; CS_INLINE_CAP],
             combat_units_alive,
             used_chippers: 0,
-            cs_tf_alt_mask: 0,
-            end_tf_alt_mask: 0,
             hook_f2_eligible: 0,
-            dmg_after_chip,
-            terr_alt_committed: [0; 5],
-            combat_n_disps: 0,
-            combat_cat2a_fixed: [0; 5],
-            combat_repeat_fixed: 0,
+            pcb_retreated_orig_bb: 0,
+            overflow: None,
             combat_delta_after_no_well: 0,
             combat_delta_after_with_well: 0,
-            pcb_retreated_orig_bb: 0,
+            dmgs: [0u16; CS_INLINE_CAP],
+            curs: [NO_CELL; CS_INLINE_CAP],
+            origs: [NO_CELL; CS_INLINE_CAP],
+            terr_alt_committed: [0; 5],
+            combat_cat2a_fixed: [0; 5],
+            cs_tf_alt_mask: 0,
+            end_tf_alt_mask: 0,
+            combat_n_disps: 0,
+            combat_repeat_fixed: 0,
+            n_inline: 0,
+        };
+        for e in cells(enemies) {
+            let dmg = s_cs.damage_on(e);
+            if dmg != 0 {
+                st.push_entry(e, e, bit(e), dmg);
+            }
         }
+        st
+    }
+
+    #[inline]
+    fn push_entry(&mut self, cur: u8, orig: u8, trail: Bb, dmg: u16) {
+        let n = self.n_inline as usize;
+        if n < CS_INLINE_CAP {
+            self.curs[n] = cur;
+            self.origs[n] = orig;
+            self.trails[n] = trail;
+            self.dmgs[n] = dmg;
+            self.n_inline = (n + 1) as u8;
+        } else {
+            self.overflow
+                .get_or_insert_with(|| Box::new(Vec::new()))
+                .push(CsOverflowEntry {
+                    trail,
+                    dmg_after_chip: dmg,
+                    cur,
+                    orig,
+                });
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reset_enemies(&mut self) {
+        self.alive_cur_bb = 0;
+        self.alive_orig_bb = 0;
+        self.n_inline = 0;
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            ov.clear();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_reconciled_enemy(&mut self, cur: u8, orig: u8, trail: Bb, dmg: u16) {
+        self.alive_cur_bb |= bit(cur);
+        self.alive_orig_bb |= bit(orig);
+        if cur != orig || trail != bit(orig) || dmg != 0 {
+            self.push_entry(cur, orig, trail, dmg);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn orig_of(&self, cur: u8) -> u8 {
+        if (cur as usize) >= NUM_CELLS || !has(self.alive_cur_bb, cur) {
+            return NO_CELL;
+        }
+        let n = self.n_inline as usize;
+        for i in 0..n {
+            if self.curs[i] == cur {
+                return self.origs[i];
+            }
+        }
+        if let Some(ov) = self.overflow.as_deref() {
+            for e in ov {
+                if e.cur == cur {
+                    return e.orig;
+                }
+            }
+        }
+        cur
+    }
+
+    #[inline]
+    pub(crate) fn trail_of(&self, orig: u8) -> Bb {
+        if (orig as usize) >= NUM_CELLS {
+            return 0;
+        }
+        let n = self.n_inline as usize;
+        for i in 0..n {
+            if self.origs[i] == orig {
+                return self.trails[i];
+            }
+        }
+        if let Some(ov) = self.overflow.as_deref() {
+            for e in ov {
+                if e.orig == orig {
+                    return e.trail;
+                }
+            }
+        }
+        if has(self.alive_orig_bb, orig) {
+            bit(orig)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dmg_after_chip_of(&self, orig: u8) -> u16 {
+        if (orig as usize) >= NUM_CELLS {
+            return 0;
+        }
+        let n = self.n_inline as usize;
+        for i in 0..n {
+            if self.origs[i] == orig {
+                return self.dmgs[i];
+            }
+        }
+        if let Some(ov) = self.overflow.as_deref() {
+            for e in ov {
+                if e.orig == orig {
+                    return e.dmg_after_chip;
+                }
+            }
+        }
+        0
+    }
+
+    #[inline]
+    pub(crate) fn record_displacement(
+        &mut self,
+        src: u8,
+        dst: u8,
+        dmg_after: u16,
+        chipped: bool,
+    ) {
+        let prev_orig = self.orig_of(src);
+        let orig = if prev_orig != NO_CELL { prev_orig } else { src };
+        self.alive_cur_bb &= !bit(src);
+        self.alive_cur_bb |= bit(dst);
+        let was_alive_orig = has(self.alive_orig_bb, orig);
+        self.alive_orig_bb |= bit(orig);
+        let n = self.n_inline as usize;
+        for i in 0..n {
+            if self.origs[i] == orig {
+                self.curs[i] = dst;
+                self.trails[i] |= bit(dst);
+                if chipped || self.dmgs[i] == 0 {
+                    self.dmgs[i] = dmg_after;
+                }
+                return;
+            }
+        }
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            for e in ov.iter_mut() {
+                if e.orig == orig {
+                    e.cur = dst;
+                    e.trail |= bit(dst);
+                    if chipped || e.dmg_after_chip == 0 {
+                        e.dmg_after_chip = dmg_after;
+                    }
+                    return;
+                }
+            }
+        }
+        let trail = if was_alive_orig {
+            bit(orig) | bit(dst)
+        } else {
+            bit(dst)
+        };
+        self.push_entry(dst, orig, trail, dmg_after);
+    }
+
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.overflow.as_deref().map_or(0, |v| {
+                size_of::<Vec<CsOverflowEntry>>() + v.capacity() * size_of::<CsOverflowEntry>()
+            })
     }
 }
 
@@ -404,7 +597,7 @@ fn extract_combat_plan_spends(
                     let ward = if (target as usize) < NUM_CELLS
                         && cur.piece_at(target).is_some_and(|(sd, _)| sd == 1)
                     {
-                        cur.effective_stats_at(target).ward
+                        cur.effective_ward_at(target)
                     } else {
                         0
                     };
@@ -424,14 +617,14 @@ fn extract_combat_plan_spends(
                     if (target as usize) < NUM_CELLS
                         && cur.piece_at(target).is_some_and(|(sd, _)| sd == 1)
                     {
-                        combat_doom_ward_mana = combat_doom_ward_mana
-                            .saturating_add(cur.effective_stats_at(target).ward);
+                        combat_doom_ward_mana =
+                            combat_doom_ward_mana.saturating_add(cur.effective_ward_at(target));
                     }
                 } else if spell == SpellId::Trap {
                     let ward = if (target as usize) < NUM_CELLS
                         && cur.piece_at(target).is_some_and(|(sd, _)| sd == 1)
                     {
-                        cur.effective_stats_at(target).ward
+                        cur.effective_ward_at(target)
                     } else {
                         0
                     };
@@ -458,7 +651,7 @@ fn extract_combat_plan_spends(
                     let ward = if (target2 as usize) < NUM_CELLS
                         && cur.piece_at(target2).is_some_and(|(sd, _)| sd == 1)
                     {
-                        cur.effective_stats_at(target2).ward
+                        cur.effective_ward_at(target2)
                     } else {
                         0
                     };
@@ -479,7 +672,7 @@ fn extract_combat_plan_spends(
                     let ward_at_cast = if (target as usize) < NUM_CELLS
                         && cur.piece_at(target).is_some_and(|(sd, _)| sd == 1)
                     {
-                        cur.effective_stats_at(target).ward
+                        cur.effective_ward_at(target)
                     } else {
                         0
                     };
@@ -569,7 +762,7 @@ fn extract_combat_plan_spends(
                         let ward = if (wt as usize) < NUM_CELLS
                             && s2.piece_at(wt).is_some_and(|(sd, _)| sd == 1)
                         {
-                            i32::from(s2.effective_stats_at(wt).ward)
+                            i32::from(s2.effective_ward_at(wt))
                         } else {
                             0
                         };
@@ -630,18 +823,19 @@ fn reconcile_combat_disps(
             trail_by_orig[orig as usize] |= bit(d.src) | bit(d.dst);
         }
     }
-    cs_st.orig_of = [NO_CELL; NUM_CELLS];
-    cs_st.trail = [0 as Bb; NUM_CELLS];
-    cs_st.dmg_after_chip = [0u16; NUM_CELLS];
+    cs_st.reset_enemies();
     for c_cur in cells(s_cs.side_bb(1)) {
         let orig = if cur_to_orig[c_cur as usize] != NO_CELL {
             cur_to_orig[c_cur as usize]
         } else {
             c_cur
         };
-        cs_st.orig_of[c_cur as usize] = orig;
-        cs_st.trail[orig as usize] = trail_by_orig[orig as usize] | bit(c_cur);
-        cs_st.dmg_after_chip[orig as usize] = s_cs.damage_on(c_cur);
+        cs_st.set_reconciled_enemy(
+            c_cur,
+            orig,
+            trail_by_orig[orig as usize] | bit(c_cur),
+            s_cs.damage_on(c_cur),
+        );
     }
 }
 
@@ -790,7 +984,7 @@ pub(crate) fn terrain_op_economy(
             let ward = if (op.anchor as usize) < NUM_CELLS
                 && board.piece_at(op.anchor).is_some_and(|(sd, _)| sd == 1)
             {
-                board.effective_stats_at(op.anchor).ward
+                board.effective_ward_at(op.anchor)
             } else {
                 0
             };
@@ -990,11 +1184,11 @@ impl SpellEvalCtx {
                 let w = if (h_final as usize) < NUM_CELLS
                     && board_for_durs.piece_at(h_final).is_some_and(|(sd, _)| sd == 1)
                 {
-                    board_for_durs.effective_stats_at(h_final).ward
+                    board_for_durs.effective_ward_at(h_final)
                 } else if (disp.src as usize) < NUM_CELLS
                     && base.piece_at(disp.src).is_some_and(|(sd, _)| sd == 1)
                 {
-                    base.effective_stats_at(disp.src).ward
+                    base.effective_ward_at(disp.src)
                 } else {
                     0
                 };
@@ -1060,7 +1254,7 @@ impl SpellEvalCtx {
                 && (dc.target as usize) < NUM_CELLS
                 && board_for_durs.piece_at(dc.target).is_some()
             {
-                board_for_durs.effective_stats_at(dc.target).ward
+                board_for_durs.effective_ward_at(dc.target)
             } else {
                 0
             };
@@ -1265,11 +1459,11 @@ pub(crate) fn apply_spell_turn_spec(
             if (h_final as usize) < NUM_CELLS
                 && s.piece_at(h_final).is_some_and(|(sd, _)| sd == 1)
             {
-                disp_ward += i32::from(s.effective_stats_at(h_final).ward);
+                disp_ward += i32::from(s.effective_ward_at(h_final));
             } else if (disp.src as usize) < NUM_CELLS
                 && base_ref.piece_at(disp.src).is_some_and(|(sd, _)| sd == 1)
             {
-                disp_ward += i32::from(base_ref.effective_stats_at(disp.src).ward);
+                disp_ward += i32::from(base_ref.effective_ward_at(disp.src));
             }
         }
         let mut cs_terr_ward = 0i32;
@@ -1278,7 +1472,7 @@ pub(crate) fn apply_spell_turn_spec(
                 && (op.anchor as usize) < NUM_CELLS
                 && base_ref.piece_at(op.anchor).is_some_and(|(sd, _)| sd == 1)
             {
-                cs_terr_ward += i32::from(base_ref.effective_stats_at(op.anchor).ward);
+                cs_terr_ward += i32::from(base_ref.effective_ward_at(op.anchor));
             }
         }
         if let Some(st_sp) = s.spells.as_deref_mut() {
@@ -1375,7 +1569,7 @@ pub(crate) fn apply_spell_turn_spec(
                 && s.terrain_at(dc.target).is_some()
             {
                 let base_st = s.piece_at(dc.target).map(|(sd, u)| s.stats_for(sd, u));
-                let ward = s.effective_stats_at(dc.target).ward;
+                let ward = s.effective_ward_at(dc.target);
                 let eff_inf = s.side_has_inf_mana(0);
                 if let (Some(base_st), Some(st_sp)) = (base_st, s.spells.as_deref_mut()) {
                     let wc_idx = SpellId::WingClip.index();
@@ -4222,7 +4416,7 @@ impl StepState {
         let cs = self
             .cs_state
             .as_ref()
-            .map_or(0, |a| size_of::<CsState>() / Arc::strong_count(a).max(1));
+            .map_or(0, |a| a.heap_bytes() / Arc::strong_count(a).max(1));
         let pre = self.pre_done.as_ref().map_or(0, |a| {
             let p_bytes = size_of::<MinionsState>() / Arc::strong_count(&a.post).max(1);
             (size_of::<PreDoneSpellSink>() + p_bytes) / Arc::strong_count(a).max(1)
@@ -6108,15 +6302,15 @@ impl StepState {
                 }
                 let orig = cs_ref
                     .and_then(|cs| {
-                        let o = cs.orig_of[h_final as usize];
+                        let o = cs.orig_of(h_final);
                         (o != NO_CELL).then_some(o)
                     })
                     .unwrap_or(d.src);
                 disp_cnt_by_orig[orig as usize] = disp_cnt_by_orig[orig as usize].saturating_add(1);
                 if (h_final as usize) < NUM_CELLS && post.piece_at(h_final).is_some() {
-                    let eff_def = post.effective_stats_at(h_final).defense;
+                    let eff_def = post.effective_defense_at(h_final);
                     let dmg_ac = cs_ref.map_or(post.damage_on(h_final), |cs| {
-                        cs.dmg_after_chip[orig as usize]
+                        cs.dmg_after_chip_of(orig)
                     });
                     let cap = eff_def.saturating_sub(dmg_ac).saturating_sub(1).min(255) as u8;
                     trap_cap_by_orig[orig as usize] = cap;
@@ -7858,14 +8052,14 @@ impl StepState {
                             .cs_state
                             .as_deref()
                             .and_then(|cs| {
-                                let o = cs.orig_of[e as usize];
+                                let o = cs.orig_of(e);
                                 (o != NO_CELL).then_some(o)
                             })
                             .unwrap_or(e);
                         let trail = self
                             .cs_state
                             .as_deref()
-                            .map_or(bit(e), |cs| cs.trail[orig as usize]);
+                            .map_or(bit(e), |cs| cs.trail_of(orig));
                         for k in 1..N_OFFSETS as u8 {
                             let dst = MOVE_DEST[e as usize][k as usize];
                             if dst == NO_CELL
@@ -7992,7 +8186,7 @@ impl StepState {
                                 }
                             }
                             let ward = if target_side == 1 {
-                                post.effective_stats_at(c).ward
+                                post.effective_ward_at(c)
                             } else {
                                 0
                             };
@@ -8067,7 +8261,7 @@ impl StepState {
                                 continue;
                             }
                             let ward = if target_side == 1 {
-                                post.effective_stats_at(c).ward
+                                post.effective_ward_at(c)
                             } else {
                                 0
                             };
@@ -8186,7 +8380,7 @@ impl StepState {
                             {
                                 continue;
                             }
-                            let ward = post.effective_stats_at(c).ward;
+                            let ward = post.effective_ward_at(c);
                             let raw_c = 1 + i32::from(ward);
                             if !check_card1_phi(0, raw_c) {
                                 continue;
@@ -8783,19 +8977,12 @@ impl StepState {
                                         if let Some(f) = chipped_by {
                                             cs.used_chippers |= bit(f);
                                         }
-                                        let orig = if cs.orig_of[src as usize] != NO_CELL {
-                                            cs.orig_of[src as usize]
-                                        } else {
-                                            src
-                                        };
-                                        cs.orig_of[src as usize] = NO_CELL;
-                                        cs.orig_of[dst as usize] = orig;
-                                        cs.trail[orig as usize] |= bit(dst);
-                                        if chipped_by.is_some()
-                                            || cs.dmg_after_chip[orig as usize] == 0
-                                        {
-                                            cs.dmg_after_chip[orig as usize] = dmg_after;
-                                        }
+                                        cs.record_displacement(
+                                            src,
+                                            dst,
+                                            dmg_after,
+                                            chipped_by.is_some(),
+                                        );
                                         let was_f2 = has(cs.hook_f2_eligible, src);
                                         cs.hook_f2_eligible &= !bit(src);
                                         if plain_to_terr || was_f2 {
@@ -9911,8 +10098,9 @@ impl StepState {
         let staying_enemies = byte_mask(&self.spec.targets, TARGET_STAY, TARGET_STAY) & enemies;
         let removal = byte_mask(&self.spec.targets, TARGET_KILL, TARGET_UNSUMMON) & enemies;
         let clearable_masks = self.base.terrain_clear_info().clearable_masks;
-        let (hard_seed, cat2a_seed) =
+        let (hard_seed, cat2a_table) =
             combat_seed_targets_split(&self.base, staying_enemies, removal);
+        let cat2a_seed = cat2a_table.seed;
         let mut all_friends: Bb = 0;
         let mut combat: Bb = 0;
         let mut atk_hexes = [0 as Bb; NUM_CELLS];
@@ -9920,7 +10108,6 @@ impl StepState {
             let hard_dil1 = if hard_seed != 0 { dilate(hard_seed) } else { 0 };
             for &c in &self.friends {
                 all_friends |= bit(c);
-                let (_, u) = self.base.piece_at(c).expect("friend");
                 let st = self.base.unsticky_stats_at(c);
                 let atk_from = if st.lumbering || !self.base.can_move_piece(c) {
                     bit(c)
@@ -9943,7 +10130,7 @@ impl StepState {
                     ah |= atk_from & zone;
                 }
                 if cat2a_seed != 0 {
-                    let chip_t = non_lethal_chip_targets_for(&self.base, c, u, &st, cat2a_seed);
+                    let chip_t = cat2a_table.targets_for(&self.base, c, &st);
                     if chip_t != 0 {
                         let zone = if st.range <= 1 {
                             dilate(chip_t)
@@ -10021,10 +10208,74 @@ impl StepState {
 /// - `cat2a_chip_seed` (Wave 6 Hook (e) `#1618 M4.1`): undamaged non-Necro `TARGET_STAY` enemy
 ///   minions with ward-affordable Cat 2a spells and `!force_backed`; only friends that can
 ///   actually non-lethally chip them are promoted into `C`.
+/// Precomputed per-board Cat 2a non-lethal chip table avoiding `O(F * E)` `effective_stats_at`
+/// calls inside `combat_move_masks` and `combat_core_masks`.
+struct Cat2aChipTable {
+    seed: Bb,
+    /// Enemies with `absorb > 0 || undying` (chippable by any non-zero attack).
+    always_chip: Bb,
+    /// Non-`always_chip` enemies with `defense >= 2` (chippable by flurry or `Damage(1)`).
+    flurry_chip: Bb,
+    /// Non-`always_chip` enemies with `persistent && defense >= 2` (chippable by `Unsummon`).
+    uns_chip: Bb,
+    /// Maximum defense among `dmg_entries[..n_dmg]` for O(1) short-circuit on high-damage attackers.
+    max_def: u16,
+    n_dmg: u8,
+    dmg_entries: [(u8, u16); NUM_CELLS],
+}
+
+impl Cat2aChipTable {
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            seed: 0,
+            always_chip: 0,
+            flurry_chip: 0,
+            uns_chip: 0,
+            max_def: 0,
+            n_dmg: 0,
+            dmg_entries: [(0, 0); NUM_CELLS],
+        }
+    }
+
+    #[inline]
+    fn targets_for(&self, base: &MinionsState, c: u8, st: &UnitStats) -> Bb {
+        if self.seed == 0
+            || matches!(st.attack, Attack::Damage(0))
+            || !base.can_attack_with_stats(c, st)
+        {
+            return 0;
+        }
+        match st.attack {
+            Attack::Damage(0) => 0,
+            Attack::Damage(_) if st.flurry => self.always_chip | self.flurry_chip,
+            Attack::Damage(1) => self.always_chip | self.flurry_chip,
+            Attack::Damage(d) => {
+                let du = u16::from(d);
+                if du >= self.max_def {
+                    return self.always_chip;
+                }
+                let mut out = self.always_chip;
+                for &(e, def) in &self.dmg_entries[..self.n_dmg as usize] {
+                    if du < def {
+                        out |= bit(e);
+                    }
+                }
+                out
+            }
+            Attack::Unsummon(_) => self.always_chip | self.uns_chip,
+        }
+    }
+}
+
 #[inline]
-fn combat_seed_targets_split(base: &MinionsState, staying_enemies: Bb, removal: Bb) -> (Bb, Bb) {
+fn combat_seed_targets_split(
+    base: &MinionsState,
+    staying_enemies: Bb,
+    removal: Bb,
+) -> (Bb, Cat2aChipTable) {
     let mut hard = removal;
-    let mut cat2a = 0 as Bb;
+    let mut table = Cat2aChipTable::empty();
     if base.spells_enabled && staying_enemies != 0 {
         let cat2a_chip = has_affordable_cat2a(base);
         if let Some(sp) = base.spells.as_deref() {
@@ -10041,56 +10292,38 @@ fn combat_seed_targets_split(base: &MinionsState, staying_enemies: Bb, removal: 
                     continue;
                 }
                 if cat2a_chip
+                    && !has(hard, e)
                     && base.damage_on(e) == 0
                     && !base.is_force_backed(e)
-                    && base
-                        .piece_at(e)
-                        .is_some_and(|(sd, u)| !base.stats_for(sd, u).necromancer)
+                    && base.piece_at(e).is_some()
                 {
-                    let est = base.effective_stats_at(e);
-                    if (est.defense >= 2 || dur.absorb_count() > 0)
+                    let est = base.unsticky_stats_at(e);
+                    if !est.necromancer
+                        && (est.defense >= 2 || dur.absorb_count() > 0)
                         && (est.ward == 0 || has_affordable_cat2a_for_ward(base, est.ward))
                     {
-                        cat2a |= bit(e);
+                        table.seed |= bit(e);
+                        if dur.absorb_count() > 0 || dur.has_undying() {
+                            table.always_chip |= bit(e);
+                        } else {
+                            if est.defense >= 2 {
+                                table.flurry_chip |= bit(e);
+                                if est.persistent {
+                                    table.uns_chip |= bit(e);
+                                }
+                            }
+                            table.dmg_entries[table.n_dmg as usize] = (e, est.defense);
+                            table.n_dmg += 1;
+                            if est.defense > table.max_def {
+                                table.max_def = est.defense;
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    (hard, cat2a & !hard)
-}
-
-/// Subset of `cat2a_seed` that friendly unit `(c, u)` with stats `st` can actually non-lethally chip.
-#[inline]
-fn non_lethal_chip_targets_for(
-    base: &MinionsState,
-    c: u8,
-    u: Unit,
-    st: &UnitStats,
-    cat2a_seed: Bb,
-) -> Bb {
-    if cat2a_seed == 0 || !base.can_attack_piece(c, u) || matches!(st.attack, Attack::Damage(0)) {
-        return 0;
-    }
-    let mut out: Bb = 0;
-    for e in cells(cat2a_seed) {
-        let dur = base.unit_dur_at(e);
-        if dur.absorb_count() > 0 || dur.has_undying() {
-            out |= bit(e);
-            continue;
-        }
-        let est = base.effective_stats_at(e);
-        let can_chip = match st.attack {
-            Attack::Damage(0) => false,
-            Attack::Damage(_) if st.flurry => est.defense >= 2,
-            Attack::Damage(d) => u16::from(d) < est.defense,
-            Attack::Unsummon(_) => est.persistent && est.defense >= 2,
-        };
-        if can_chip {
-            out |= bit(e);
-        }
-    }
-    out
+    (hard, table)
 }
 
 pub(crate) fn combat_core_masks(base: &MinionsState, spec: &TurnSpec) -> (Bb, Bb, Bb, bool) {
@@ -10098,16 +10331,16 @@ pub(crate) fn combat_core_masks(base: &MinionsState, spec: &TurnSpec) -> (Bb, Bb
     let staying_enemies = byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY) & enemies;
     let removal = byte_mask(&spec.targets, TARGET_KILL, TARGET_UNSUMMON) & enemies;
     let has_necro_kill = cells(removal)
-        .any(|e| base.piece_at(e).is_some_and(|(sd, u)| base.stats_for(sd, u).necromancer));
+        .any(|e| base.piece_at(e).is_some_and(|(sd, u)| base.unit_def_for(sd, u).is_necro()));
     let clearable_masks = terrain_clear_masks(base);
-    let (hard_seed, cat2a_seed) = combat_seed_targets_split(base, staying_enemies, removal);
+    let (hard_seed, cat2a_table) = combat_seed_targets_split(base, staying_enemies, removal);
+    let cat2a_seed = cat2a_table.seed;
     let all_friends = side_bb(base, 0);
     let mut combat: Bb = 0;
     let mut atk_hexes = [0 as Bb; NUM_CELLS];
     if (hard_seed | cat2a_seed) != 0 {
         let hard_dil1 = if hard_seed != 0 { dilate(hard_seed) } else { 0 };
         for c in cells(all_friends) {
-            let (_, u) = base.piece_at(c).expect("friend");
             let st = base.unsticky_stats_at(c);
             let atk_from = if st.lumbering || !base.can_move_piece(c) {
                 bit(c)
@@ -10130,7 +10363,7 @@ pub(crate) fn combat_core_masks(base: &MinionsState, spec: &TurnSpec) -> (Bb, Bb
                 ah |= atk_from & zone;
             }
             if cat2a_seed != 0 {
-                let chip_t = non_lethal_chip_targets_for(base, c, u, &st, cat2a_seed);
+                let chip_t = cat2a_table.targets_for(base, c, &st);
                 if chip_t != 0 {
                     let zone = if st.range <= 1 {
                         dilate(chip_t)
@@ -15065,6 +15298,37 @@ pub(super) fn exact_realize_no_dp_exile(
     exact_realize_with_dp(base, spec, decided, fated, budget, false, allow_exile)
 }
 
+/// Compact boxed value stored inside thread-local `XMEMO` (`16 B` vs `464 B`, `29x` shrink)
+/// without changing the public [`Exact`] enum signature used by callers in `lattice.rs`/`legal.rs`.
+#[derive(Clone)]
+enum ExactMemo {
+    Found(Box<(TurnSpec, Vec<MinionsMove>)>),
+    Impossible,
+    Unknown,
+}
+
+const _: () = assert!(size_of::<ExactMemo>() <= 24);
+
+impl ExactMemo {
+    #[inline]
+    fn from_exact(e: &Exact) -> Self {
+        match e {
+            Exact::Found(spec, path) => Self::Found(Box::new((*spec, path.clone()))),
+            Exact::Impossible => Self::Impossible,
+            Exact::Unknown => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    fn to_exact(&self) -> Exact {
+        match self {
+            Self::Found(boxed) => Exact::Found(boxed.0, boxed.1.clone()),
+            Self::Impossible => Exact::Impossible,
+            Self::Unknown => Exact::Unknown,
+        }
+    }
+}
+
 fn exact_realize_with_dp(
     base: &MinionsState,
     spec: &TurnSpec,
@@ -15089,11 +15353,11 @@ fn exact_realize_with_dp(
         return e;
     }
     thread_local! {
-        static XMEMO: RefCell<HashMap<u64, Exact, KeyBuild>> =
+        static XMEMO: RefCell<HashMap<u64, ExactMemo, KeyBuild>> =
             RefCell::new(HashMap::with_hasher(KeyBuild::default()));
     }
     let k = exact_query_key(base, spec, decided, fated, budget, allow_exile);
-    if let Some(e) = XMEMO.with(|m| m.borrow().get(&k).cloned()) {
+    if let Some(e) = XMEMO.with(|m| m.borrow().get(&k).map(ExactMemo::to_exact)) {
         XMEMO_STATS[0].fetch_add(1, Ordering::Relaxed);
         return e;
     }
@@ -15110,7 +15374,7 @@ fn exact_realize_with_dp(
         if m.len() >= XMEMO_MAX {
             m.clear();
         }
-        m.insert(k, e.clone());
+        m.insert(k, ExactMemo::from_exact(&e));
     });
     e
 }
@@ -27476,6 +27740,7 @@ mod spells_wave2_tests {
 
 #[cfg(test)]
 mod spells_wave3456_tests {
+    use std::mem::size_of;
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -27485,18 +27750,18 @@ mod spells_wave3456_tests {
 
     use super::{
         attack_part_exile, can_possibly_kill_necro_spells, clear_pcb_ctx_static_cache,
-        clear_pcb_done_memo, combat_check_exile,
-        combat_core_masks, decide_with_terrain_cached, dp_decide_log, dp_realize_outcome_bounded,
-        exact_cache_has, exact_cache_put, exact_complete_exile, extract_combat_plan_spends,
+        clear_pcb_done_memo, combat_check_exile, combat_core_masks, combat_seed_targets_split,
+        decide_with_terrain_cached, dp_decide_log, dp_realize_outcome_bounded, exact_cache_has,
+        exact_cache_put, exact_complete_exile, extract_combat_plan_spends,
         has_spell_combat_assist, is_pending, is_zero_spell_witness, known_realizable_status,
         pcb_ctx_static_get, pcb_done_o1_plausible_spawns, pure_unit_complete_bound_ok,
-        realize_sequential, relaxed_dp, resolve_terrain_verdict_for_pcb,
+        realize_sequential, reconcile_combat_disps, relaxed_dp, resolve_terrain_verdict_for_pcb,
         retreated_orig_bb_for_moves, sat_complete_fallback, set_lazy_witness_test_override,
         side_bb, spell_hall_check_for_direct, spell_hall_feasible_spec, take_refute_core,
         take_undecided, terrain_clear_masks, tl_exact_sat_fallback_count,
         tl_finish_moves_fail_count, turn_actions, turn_actions_exile, undec_reason_snapshot,
-        DpOutcome, FastCheck, MoveSpellRelaxedCtx, PcbCtxStatic, SpellEvalCtx, SpellHallFail,
-        Stage, StepState, CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, CS_NORMALIZE_CHOICE,
+        CsState, DpOutcome, ExactMemo, FastCheck, MoveSpellRelaxedCtx, PcbCtxStatic, SpellEvalCtx,
+        SpellHallFail, Stage, StepState, CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, CS_NORMALIZE_CHOICE,
         CS_RELOCATE_BASE_CHOICE, END_DUR_BLOCKADE_CHOICE, END_DUR_DONE_CHOICE, END_DUR_DOOM_CHOICE,
         END_DUR_TERRAIN_BASE_CHOICE, END_DUR_W5_BASE_CHOICE, PCB_DONE_CHOICE,
         PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
@@ -27504,8 +27769,9 @@ mod spells_wave3456_tests {
     };
     use crate::direct_spell_dp::{try_solve_direct, DirectResult};
     use crate::legal::{check_exile_with_end, disp_tier2_may_help_spec, DestCommit};
-    use crate::bitboard::{bit, cells, has};
+    use crate::bitboard::{bit, cells, has, Bb};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::units::Attack;
     use crate::map::{idx, NO_CELL, NUM_CELLS};
     use crate::pcb::{
         clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache,
@@ -33216,5 +33482,259 @@ mod spells_wave3456_tests {
         let good_repeat = st.spell_child_pooled(PCB_NECRO_BASE_CHOICE + nm_stay, ctx.necro_orig);
         assert!(!good_repeat.invalid);
         assert_eq!(take_pcb_uncapped_reprobes(), 0);
+    }
+
+    #[test]
+    fn w22_exact_memo_and_cs_state_sizes() {
+        let exact_memo_sz = size_of::<ExactMemo>();
+        let cs_state_sz = size_of::<CsState>();
+        eprintln!("w22_sizes: ExactMemo={exact_memo_sz}B (<=24B), CsState={cs_state_sz}B (<=384B)");
+        assert!(exact_memo_sz <= 24, "ExactMemo must be <=24B, got {exact_memo_sz}B");
+        assert_eq!(exact_memo_sz, 16, "ExactMemo should be 16B");
+        assert!(cs_state_sz <= 384, "CsState must be <=384B, got {cs_state_sz}B");
+    }
+
+    #[test]
+    fn w22_sparse_cs_state_bit_exact_parity_including_overflow() {
+        // Build a dense reference tracker and compare against sparse `CsState` across
+        // 0..=24 surviving enemies (exercising inline <=8 AND heap overflow >8),
+        // pre-damage, multi-step combat displacements, cell swaps, and CombatSpells disps.
+        let mut rng = ChaCha8Rng::seed_from_u64(0x22_C5_57A7);
+        for &n_enemies in &[0usize, 1, 5, 8, 9, 16, 24] {
+            let mut base = full46_board(10, 4, &[SpellId::Stumble, SpellId::Trap], false);
+            // Clear default enemies except necro and place `n_enemies` enemies.
+            for c in 0..NUM_CELLS {
+                if base.piece_at(c as u8).is_some_and(|(sd, _)| sd == 1) {
+                    base.cells[c] = 0;
+                    base.pstate[c] = 0;
+                }
+            }
+            let mut enemy_cells: Vec<u8> = Vec::new();
+            let mut c = 10u8;
+            while enemy_cells.len() < n_enemies && (c as usize) < NUM_CELLS {
+                if base.cells[c as usize] == 0 {
+                    base.cells[c as usize] = encode_cell(1, Unit::SKELETON);
+                    if rng.gen_bool(0.5) {
+                        let dmg = rng.gen_range(1u8..=3);
+                        base.pstate[c as usize] = dmg << 3;
+                        if let Some(sp) = base.spells.as_deref_mut() {
+                            sp.dmg_hi[c as usize] = u16::from(dmg);
+                        }
+                    }
+                    enemy_cells.push(c);
+                }
+                c += 2;
+            }
+
+            // 1. Check `from_post_combat` parity.
+            let mut cs = CsState::from_post_combat(&base, base.side_bb(0));
+            let mut ref_orig = [NO_CELL; NUM_CELLS];
+            let mut ref_trail = [0 as Bb; NUM_CELLS];
+            let mut ref_dmg = [0u16; NUM_CELLS];
+            for e in cells(base.side_bb(1)) {
+                ref_orig[e as usize] = e;
+                ref_trail[e as usize] = bit(e);
+                ref_dmg[e as usize] = base.damage_on(e);
+            }
+            for cell in 0..NUM_CELLS as u8 {
+                assert_eq!(cs.orig_of(cell), ref_orig[cell as usize]);
+                assert_eq!(cs.trail_of(cell), ref_trail[cell as usize]);
+                assert_eq!(cs.dmg_after_chip_of(cell), ref_dmg[cell as usize]);
+            }
+
+            // 2. Apply combat displacements + deaths and verify `reconcile_combat_disps`.
+            let mut s_cs = base.clone();
+            let mut combat_disps: Vec<EnemyDisp> = Vec::new();
+            let mut cur_pos = enemy_cells.clone();
+            for step in 0..(n_enemies.min(14)) {
+                let idx_e = step % cur_pos.len();
+                let src = cur_pos[idx_e];
+                // Find an empty cell as dst.
+                if let Some(dst) = (0..NUM_CELLS as u8).find(|&h| s_cs.cells[h as usize] == 0) {
+                    s_cs.displace_enemy_in_place(src as usize, dst as usize);
+                    combat_disps.push(EnemyDisp { src, dst });
+                    cur_pos[idx_e] = dst;
+                }
+            }
+            // Kill one enemy if any exist.
+            if let Some(&dead_c) = cur_pos.last() {
+                s_cs.cells[dead_c as usize] = 0;
+                s_cs.pstate[dead_c as usize] = 0;
+            }
+            reconcile_combat_disps(&mut cs, &base, &s_cs, &combat_disps);
+
+            // Reference reconciliation (exact old dense logic).
+            let mut cur_to_orig = [NO_CELL; NUM_CELLS];
+            let mut trail_by_orig = [0 as Bb; NUM_CELLS];
+            for e in cells(base.side_bb(1)) {
+                cur_to_orig[e as usize] = e;
+                trail_by_orig[e as usize] = bit(e);
+            }
+            for &d in &combat_disps {
+                let orig = if cur_to_orig[d.src as usize] != NO_CELL {
+                    cur_to_orig[d.src as usize]
+                } else {
+                    d.src
+                };
+                cur_to_orig[d.src as usize] = NO_CELL;
+                cur_to_orig[d.dst as usize] = orig;
+                trail_by_orig[orig as usize] |= bit(d.src) | bit(d.dst);
+            }
+            ref_orig = [NO_CELL; NUM_CELLS];
+            ref_trail = [0 as Bb; NUM_CELLS];
+            ref_dmg = [0u16; NUM_CELLS];
+            for c_cur in cells(s_cs.side_bb(1)) {
+                let orig = if cur_to_orig[c_cur as usize] != NO_CELL {
+                    cur_to_orig[c_cur as usize]
+                } else {
+                    c_cur
+                };
+                ref_orig[c_cur as usize] = orig;
+                ref_trail[orig as usize] = trail_by_orig[orig as usize] | bit(c_cur);
+                ref_dmg[orig as usize] = s_cs.damage_on(c_cur);
+            }
+            for cell in 0..NUM_CELLS as u8 {
+                assert_eq!(cs.orig_of(cell), ref_orig[cell as usize], "reconcile orig n={n_enemies} cell={cell}");
+                assert_eq!(cs.trail_of(cell), ref_trail[cell as usize], "reconcile trail n={n_enemies} cell={cell}");
+                assert_eq!(cs.dmg_after_chip_of(cell), ref_dmg[cell as usize], "reconcile dmg n={n_enemies} cell={cell}");
+            }
+
+            // 3. Apply 20 sequential `record_displacement` ops (including onto vacated orig cells).
+            for _ in 0..20 {
+                let alive: Vec<u8> = cells(s_cs.side_bb(1)).collect();
+                if alive.is_empty() {
+                    break;
+                }
+                let src = alive[rng.gen_range(0..alive.len())];
+                let Some(dst) = (0..NUM_CELLS as u8).find(|&h| s_cs.cells[h as usize] == 0 && h != src)
+                else {
+                    break;
+                };
+                let chipped = rng.gen_bool(0.35);
+                let dmg_after = if chipped { rng.gen_range(1u16..=5) } else { s_cs.damage_on(src) };
+                s_cs.displace_enemy_in_place(src as usize, dst as usize);
+                cs.record_displacement(src, dst, dmg_after, chipped);
+
+                let orig = if ref_orig[src as usize] != NO_CELL {
+                    ref_orig[src as usize]
+                } else {
+                    src
+                };
+                ref_orig[src as usize] = NO_CELL;
+                ref_orig[dst as usize] = orig;
+                ref_trail[orig as usize] |= bit(dst);
+                if chipped || ref_dmg[orig as usize] == 0 {
+                    ref_dmg[orig as usize] = dmg_after;
+                }
+                for cell in 0..NUM_CELLS as u8 {
+                    assert_eq!(cs.orig_of(cell), ref_orig[cell as usize]);
+                    assert_eq!(cs.trail_of(cell), ref_trail[cell as usize]);
+                    assert_eq!(cs.dmg_after_chip_of(cell), ref_dmg[cell as usize]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w22_cat2a_chip_table_bit_exact_parity() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x22_CA72A);
+        let durs_pool = [
+            SpellId::Shield,
+            SpellId::Protection,
+            SpellId::Persistent,
+            SpellId::Sticky,
+            SpellId::Undying,
+            SpellId::Absorb,
+            SpellId::Lumbering,
+            SpellId::Weaken,
+            SpellId::FreezeRay,
+        ];
+        for trial in 0..64 {
+            let mut s = full46_board(
+                8,
+                rng.gen_range(0..=3),
+                &[SpellId::Stumble, SpellId::Trap, SpellId::Cleave, SpellId::WildCard],
+                rng.gen_bool(0.2),
+            );
+            for _ in 0..8 {
+                let c = rng.gen_range(0..NUM_CELLS as u8);
+                if s.cells[c as usize] != 0 {
+                    continue;
+                }
+                let sd = u8::from(rng.gen_bool(0.5));
+                let u = match rng.gen_range(0..5) {
+                    0 => Unit::ZOMBIE,
+                    1 => Unit::SKELETON,
+                    2 => Unit::SERPENT,
+                    3 => Unit::WARG,
+                    _ => Unit::GHOST,
+                };
+                s.cells[c as usize] = encode_cell(sd, u);
+                if sd == 0 && rng.gen_bool(0.25) {
+                    s.pstate[c as usize] = rng.gen_range(0..=7);
+                } else if sd == 1 && rng.gen_bool(0.25) {
+                    s.pstate[c as usize] = 1 << 3;
+                    if let Some(sp) = s.spells.as_deref_mut() {
+                        sp.dmg_hi[c as usize] = 1;
+                    }
+                }
+            }
+            for c in 0..NUM_CELLS as u8 {
+                if let Some((sd, u)) = s.piece_at(c) {
+                    let base_st = s.stats_for(sd, u);
+                    if !base_st.necromancer && rng.gen_bool(0.4) {
+                        let spell = durs_pool[rng.gen_range(0..durs_pool.len())];
+                        if let Some(sp) = s.spells.as_deref_mut() {
+                            sp.unit_durs[c as usize].apply_spell(&base_st, spell);
+                            sp.has_any_dur = true;
+                        }
+                    }
+                }
+            }
+            let enemies = side_bb(&s, 1);
+            let mut staying: Bb = 0;
+            let mut removal: Bb = 0;
+            for e in cells(enemies) {
+                if rng.gen_bool(0.7) {
+                    staying |= bit(e);
+                } else {
+                    removal |= bit(e);
+                }
+            }
+            let (hard, table) = combat_seed_targets_split(&s, staying, removal);
+            assert_eq!(hard & table.seed, 0, "trial {trial}: hard & cat2a must be disjoint");
+            for f in cells(side_bb(&s, 0)) {
+                let (_, u) = s.piece_at(f).expect("friend");
+                let st = s.unsticky_stats_at(f);
+                let got = table.targets_for(&s, f, &st);
+                let expected = if table.seed == 0
+                    || !s.can_attack_piece(f, u)
+                    || matches!(st.attack, Attack::Damage(0))
+                {
+                    0
+                } else {
+                    let mut out = 0 as Bb;
+                    for e in cells(table.seed) {
+                        let dur = s.unit_dur_at(e);
+                        if dur.absorb_count() > 0 || dur.has_undying() {
+                            out |= bit(e);
+                            continue;
+                        }
+                        let est = s.effective_stats_at(e);
+                        let can_chip = match st.attack {
+                            Attack::Damage(0) => false,
+                            Attack::Damage(_) if st.flurry => est.defense >= 2,
+                            Attack::Damage(d) => u16::from(d) < est.defense,
+                            Attack::Unsummon(_) => est.persistent && est.defense >= 2,
+                        };
+                        if can_chip {
+                            out |= bit(e);
+                        }
+                    }
+                    out
+                };
+                assert_eq!(got, expected, "trial {trial} friend={f}");
+            }
+        }
     }
 }

@@ -881,12 +881,7 @@ impl UnitDur {
 
     #[inline]
     pub const fn is_empty(self) -> bool {
-        self.def_shift == 0
-            && self.ward_bonus == 0
-            && self.def_add == 0
-            && self.atk_val == 0
-            && self.flags == 0
-            && self.banners == 0
+        u64::from_le_bytes(self.to_bytes()) == 0
     }
 
     /// Friendly `Shield` stack count (`0..=15`), masking out duplicate-banner bits `b4..=b5`.
