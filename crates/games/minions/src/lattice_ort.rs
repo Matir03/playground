@@ -403,6 +403,21 @@ fn tier1_profile_str_arb(
     s
 }
 
+fn tier1_board_profile_str_arb(u: usize, n_scalars: usize, d_unit: usize) -> String {
+    format!(
+        "rboard:{u}x{CELLS},rterr:{u}x{CELLS},rscal:{u}x{n_scalars},\
+         rreinf:{u}x{MAX_ROSTER_SLOTS}x2,rtbl:{u}x{MAX_ROSTER_SLOTS}x{d_unit},\
+         rt0_ctx:{u}x{T0_CTX_DIM},rnecro:{u}x2x{d_unit},rdur:{u}x{CELLS}x{RDUR_CHANNELS}"
+    )
+}
+
+fn tier1_world_head_profile_str(u: usize, b: usize, c_hs: usize) -> String {
+    format!(
+        "h_pub:{u}x{c_hs}x{MAPN}x{MAPN},r_bias_pub:{u}x{c_hs},\
+         pub_idx:{b},rspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS}"
+    )
+}
+
 fn tier2_profile_str(
     b: usize,
     t: usize,
@@ -592,6 +607,8 @@ fn hist_add(which: usize, x: usize) {
 
 /// Tier-1 value-only exact-input dedup/cache stats: `[lookups, batch_hits, cache_hits]`.
 pub static T1_VAL_DEDUP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Tier-1 split-world public-board dedup stats: `[unique_pub_boards, world_rows]`.
+pub static T1_SPLIT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The runner's totals since the process started (2026-11-01, for the cheap player's GPU use): calls/s,
 /// rows/call, the runner's busy share of `secs` (wall), its tier-1 session share, and calls by size.
@@ -622,6 +639,14 @@ pub fn runner_report(secs: f64) -> String {
         let vd_c = T1_VAL_DEDUP[2].load(Relaxed);
         let pct = 100.0 * (vd_b + vd_c) as f64 / vd_look as f64;
         format!("; t1 val dedup: {vd_b}+{vd_c}/{vd_look} ({pct:.1}%)")
+    } else {
+        String::new()
+    };
+    let sp_pub = T1_SPLIT_STATS[0].load(Relaxed);
+    let sp_world = T1_SPLIT_STATS[1].load(Relaxed);
+    let sp_str = if sp_world > 0 {
+        let ratio = sp_world as f64 / sp_pub.max(1) as f64;
+        format!("; t1 split: {sp_pub}/{sp_world} ({ratio:.2}x dedup)")
     } else {
         String::new()
     };
@@ -661,6 +686,7 @@ pub fn runner_report(secs: f64) -> String {
         call_hist_report(&[])
     ) + &pipe
         + &vd_str
+        + &sp_str
 }
 
 /// [`CALL_HIST`] now, for [`call_hist_report`]'s baseline.
@@ -1491,6 +1517,8 @@ struct ArbBatch {
     t1_t0: Vec<Arc<T0Out>>,
     /// Per-T1-row `(roster_hash64, avail, necros)` keys for GPU-direct `yh_base` D2D into [`HsCache`].
     t1_hs_meta: Vec<T1KeyMeta>,
+    /// Per-T1-row 128-bit public-board-only fingerprint (excluding `rspell`) for `t1_split_world` dedup.
+    t1_pub_fp: Vec<u128>,
     /// Tier-2 inputs (`n2` rows).
     turn_meta: Vec<Arc<ArbTurnMeta>>,
     nfinal: Vec<u8>,
@@ -1515,6 +1543,7 @@ impl ArbBatch {
         self.rdur.clear();
         self.t1_t0.clear();
         self.t1_hs_meta.clear();
+        self.t1_pub_fp.clear();
         self.turn_meta.clear();
         self.nfinal.clear();
         self.nflags.clear();
@@ -1551,6 +1580,9 @@ impl ArbBatch {
         if self.t1_hs_meta.capacity() < tot_n1 {
             self.t1_hs_meta.reserve(tot_n1 - self.t1_hs_meta.len());
         }
+        if self.t1_pub_fp.capacity() < tot_n1 {
+            self.t1_pub_fp.reserve(tot_n1 - self.t1_pub_fp.len());
+        }
         if self.turn_meta.capacity() < tot_n2 {
             self.turn_meta.reserve(tot_n2 - self.turn_meta.len());
         }
@@ -1575,6 +1607,7 @@ impl ArbBatch {
         &mut self,
         turn: &ArbTurnInputs,
         meta: &ArbTurnMeta,
+        pub_fp: u128,
         rscal: &mut Vec<f32>,
         n_scalars: usize,
     ) {
@@ -1594,6 +1627,7 @@ impl ArbBatch {
         }
         self.t1_t0.push(Arc::clone(&meta.t0));
         self.t1_hs_meta.push(T1KeyMeta::from_turn_meta(meta));
+        self.t1_pub_fp.push(pub_fp);
         rscal.extend_from_slice(&turn.rscal[..n_scalars]);
     }
 
@@ -2524,6 +2558,9 @@ pub struct OrtLatticeEval {
     /// `lattice.json` / `meta.json` `arb_compact` (default `false`): Wave-1 compact
     /// `u8`/`f16`/`k_pack`/`kid_lv` T2 contract.
     arb_compact: bool,
+    /// `lattice.json` / `meta.json` `t1_split_world` (default `false`): Wave-24 split
+    /// `tier1_board.onnx` (public board -> `h`, `r_bias_pub`) + `tier1_world_head.onnx` (`v1`).
+    t1_split_world: bool,
     /// `lattice.json` / `meta.json` `per_side_necro` (default `false`): `s22` per-side
     /// Necromancer encoding (`rnecro` on `t0.onnx`/`tier1.onnx`, `unecro` on unfolded `tier2.onnx`).
     per_side_necro: bool,
@@ -2671,6 +2708,15 @@ struct RunScratch {
     split_expand_rows: Vec<usize>,
     split_sub_v2: Vec<f32>,
     split_sub_energy: Vec<f32>,
+    /// Reusable Wave-24 `t1_split_world` dedup & wave-staging scratch buffers.
+    split_pub_fps: Vec<u128>,
+    split_rscal: Vec<f32>,
+    split_rdur: Vec<u8>,
+    split_rspell: Vec<u8>,
+    split_wave_v1: Vec<f32>,
+    split_wave_trunks: Vec<Trunk>,
+    split_out_h_opt: Vec<Option<Trunk>>,
+    split_pub_hs_meta: Vec<T1KeyMeta>,
 }
 
 impl Default for RunScratch {
@@ -2724,6 +2770,14 @@ impl Default for RunScratch {
             split_expand_rows: Vec::new(),
             split_sub_v2: Vec::new(),
             split_sub_energy: Vec::new(),
+            split_pub_fps: Vec::new(),
+            split_rscal: Vec::new(),
+            split_rdur: Vec::new(),
+            split_rspell: Vec::new(),
+            split_wave_v1: Vec::new(),
+            split_wave_trunks: Vec::new(),
+            split_out_h_opt: Vec::new(),
+            split_pub_hs_meta: Vec::new(),
         }
     }
 }
@@ -2807,6 +2861,7 @@ struct PlainSessionCfg {
     arb_roster: bool,
     arb_folded: bool,
     arb_compact: bool,
+    t1_split_world: bool,
     has_t2_energy: bool,
     per_side_necro: bool,
     d_unit: usize,
@@ -3158,6 +3213,189 @@ fn ensure_tier2_energy_matches(
     Ok(())
 }
 
+fn ensure_tier1_board_matches(
+    sess: &Session,
+    c_hs: usize,
+    d_unit: usize,
+    n_scalars: usize,
+) -> Result<()> {
+    for req in [
+        "rboard", "rterr", "rscal", "rreinf", "rtbl", "rt0_ctx", "rnecro", "rdur",
+    ] {
+        ensure!(
+            sess.inputs().iter().any(|i| i.name() == req),
+            "tier1_board.onnx missing required input '{req}'"
+        );
+    }
+    ensure!(
+        !sess.inputs().iter().any(|i| i.name() == "rspell"),
+        "tier1_board.onnx must not take world-private input 'rspell'"
+    );
+    if let Some(rtbl_in) = sess.inputs().iter().find(|i| i.name() == "rtbl") {
+        if let ValueType::Tensor { shape, .. } = rtbl_in.dtype() {
+            if shape.len() == 3 {
+                if shape[1] > 0 {
+                    ensure!(
+                        shape[1] as usize == MAX_ROSTER_SLOTS,
+                        "tier1_board.onnx rtbl slots dim {} != {MAX_ROSTER_SLOTS}",
+                        shape[1]
+                    );
+                }
+                if shape[2] > 0 {
+                    ensure!(
+                        shape[2] as usize == d_unit,
+                        "tier1_board.onnx rtbl feature dim {} != model d_unit {d_unit}",
+                        shape[2]
+                    );
+                }
+            }
+        }
+    }
+    if let Some(rscal_in) = sess.inputs().iter().find(|i| i.name() == "rscal") {
+        if let ValueType::Tensor { shape, .. } = rscal_in.dtype() {
+            if shape.len() == 2 && shape[1] > 0 {
+                ensure!(
+                    shape[1] as usize == n_scalars,
+                    "tier1_board.onnx rscal width {} != model n_scalars {n_scalars}",
+                    shape[1]
+                );
+            }
+        }
+    }
+    if let Some(rn) = sess.inputs().iter().find(|i| i.name() == "rnecro") {
+        if let ValueType::Tensor { shape, .. } = rn.dtype() {
+            if shape.len() == 3 {
+                if shape[1] > 0 {
+                    ensure!(
+                        shape[1] as usize == 2,
+                        "tier1_board.onnx rnecro sides dim {} != 2",
+                        shape[1]
+                    );
+                }
+                if shape[2] > 0 {
+                    ensure!(
+                        shape[2] as usize == d_unit,
+                        "tier1_board.onnx rnecro feature dim {} != model d_unit {d_unit}",
+                        shape[2]
+                    );
+                }
+            }
+        }
+    }
+    if let Some(rdur_in) = sess.inputs().iter().find(|i| i.name() == "rdur") {
+        if let ValueType::Tensor { ty, .. } = rdur_in.dtype() {
+            ensure!(
+                *ty == TensorElementType::Uint8,
+                "tier1_board.onnx rdur dtype {ty:?} != Uint8"
+            );
+        }
+    }
+    let h_out = sess
+        .outputs()
+        .iter()
+        .find(|o| o.name() == "h")
+        .ok_or_else(|| anyhow!("tier1_board.onnx missing required output 'h'"))?;
+    if let ValueType::Tensor { ty, shape, .. } = h_out.dtype() {
+        ensure!(
+            *ty == TensorElementType::Float16,
+            "tier1_board.onnx h dtype {ty:?} != Float16"
+        );
+        if shape.len() == 4 && shape[1] > 0 {
+            ensure!(
+                shape[1] as usize == c_hs,
+                "tier1_board.onnx h channels {} != c_hs {c_hs}",
+                shape[1]
+            );
+        }
+    }
+    let rb_out = sess
+        .outputs()
+        .iter()
+        .find(|o| o.name() == "r_bias_pub")
+        .ok_or_else(|| anyhow!("tier1_board.onnx missing required output 'r_bias_pub'"))?;
+    if let ValueType::Tensor { ty, shape, .. } = rb_out.dtype() {
+        ensure!(
+            *ty == TensorElementType::Float32,
+            "tier1_board.onnx r_bias_pub dtype {ty:?} != Float32"
+        );
+        if shape.len() == 2 && shape[1] > 0 {
+            ensure!(
+                shape[1] as usize == c_hs,
+                "tier1_board.onnx r_bias_pub dim {} != c_hs {c_hs}",
+                shape[1]
+            );
+        }
+    }
+    Ok(())
+}
+
+fn ensure_tier1_world_head_matches(sess: &Session, c_hs: usize) -> Result<()> {
+    for req in ["h_pub", "r_bias_pub", "pub_idx", "rspell"] {
+        ensure!(
+            sess.inputs().iter().any(|i| i.name() == req),
+            "tier1_world_head.onnx missing required input '{req}'"
+        );
+    }
+    if let Some(hp) = sess.inputs().iter().find(|i| i.name() == "h_pub") {
+        if let ValueType::Tensor { ty, shape, .. } = hp.dtype() {
+            ensure!(
+                *ty == TensorElementType::Float16,
+                "tier1_world_head.onnx h_pub dtype {ty:?} != Float16"
+            );
+            if shape.len() == 4 && shape[1] > 0 {
+                ensure!(
+                    shape[1] as usize == c_hs,
+                    "tier1_world_head.onnx h_pub channels {} != c_hs {c_hs}",
+                    shape[1]
+                );
+            }
+        }
+    }
+    if let Some(rb) = sess.inputs().iter().find(|i| i.name() == "r_bias_pub") {
+        if let ValueType::Tensor { ty, shape, .. } = rb.dtype() {
+            ensure!(
+                *ty == TensorElementType::Float32,
+                "tier1_world_head.onnx r_bias_pub dtype {ty:?} != Float32"
+            );
+            if shape.len() == 2 && shape[1] > 0 {
+                ensure!(
+                    shape[1] as usize == c_hs,
+                    "tier1_world_head.onnx r_bias_pub dim {} != c_hs {c_hs}",
+                    shape[1]
+                );
+            }
+        }
+    }
+    if let Some(pi) = sess.inputs().iter().find(|i| i.name() == "pub_idx") {
+        if let ValueType::Tensor { ty, .. } = pi.dtype() {
+            ensure!(
+                *ty == TensorElementType::Int32,
+                "tier1_world_head.onnx pub_idx dtype {ty:?} != Int32"
+            );
+        }
+    }
+    if let Some(rs) = sess.inputs().iter().find(|i| i.name() == "rspell") {
+        if let ValueType::Tensor { ty, .. } = rs.dtype() {
+            ensure!(
+                *ty == TensorElementType::Uint8,
+                "tier1_world_head.onnx rspell dtype {ty:?} != Uint8"
+            );
+        }
+    }
+    let v1_out = sess
+        .outputs()
+        .iter()
+        .find(|o| o.name() == "v1")
+        .ok_or_else(|| anyhow!("tier1_world_head.onnx missing required output 'v1'"))?;
+    if let ValueType::Tensor { ty, .. } = v1_out.dtype() {
+        ensure!(
+            *ty == TensorElementType::Float32,
+            "tier1_world_head.onnx v1 dtype {ty:?} != Float32"
+        );
+    }
+    Ok(())
+}
+
 fn build_plain_session(
     cfg: &PlainSessionCfg,
     name: &str,
@@ -3168,7 +3406,7 @@ fn build_plain_session(
 ) -> Result<Session> {
     let p = cfg.dir.join(name);
     ensure!(p.is_file(), "missing ONNX model: {}", p.display());
-    let t1_quant = if name == "tier1.onnx" {
+    let t1_quant = if name == "tier1.onnx" || name == "tier1_board.onnx" {
         cfg.t1_quant
     } else {
         T1Quant::Fp16
@@ -3256,6 +3494,45 @@ fn build_plain_s1(cfg: &PlainSessionCfg) -> Result<Session> {
         cfg.n_scalars,
         cfg.per_side_necro,
     )?;
+    Ok(sess)
+}
+
+fn build_plain_s1_board(cfg: &PlainSessionCfg) -> Result<Session> {
+    ensure!(
+        cfg.t1_split_world,
+        "tier1_board.onnx requested but model does not have t1_split_world"
+    );
+    let d_unit = cfg.d_unit;
+    let ns = cfg.n_scalars;
+    let pb = |u: usize| tier1_board_profile_str_arb(u, ns, d_unit);
+    let sess = build_plain_session(
+        cfg,
+        "tier1_board.onnx",
+        cfg.lv_slots,
+        pb(1),
+        pb(64),
+        pb(MAX_ROWS),
+    )?;
+    ensure_tier1_board_matches(&sess, cfg.c, cfg.d_unit, cfg.n_scalars)?;
+    Ok(sess)
+}
+
+fn build_plain_s1_world(cfg: &PlainSessionCfg) -> Result<Session> {
+    ensure!(
+        cfg.t1_split_world,
+        "tier1_world_head.onnx requested but model does not have t1_split_world"
+    );
+    let c = cfg.c;
+    let pw = |u: usize, b: usize| tier1_world_head_profile_str(u, b, c);
+    let sess = build_plain_session(
+        cfg,
+        "tier1_world_head.onnx",
+        cfg.lv_slots,
+        pw(1, 1),
+        pw(64, 128),
+        pw(MAX_ROWS, MAX_ROWS),
+    )?;
+    ensure_tier1_world_head_matches(&sess, cfg.c)?;
     Ok(sess)
 }
 
@@ -3348,6 +3625,8 @@ fn build_plain_s2e(cfg: &PlainSessionCfg) -> Result<Session> {
 /// graphs are off, or lazily built on first fallback when CUDA graphs are on.
 struct PlainSessions {
     s1: Option<Session>,
+    s1_board: Option<Session>,
+    s1_world: Option<Session>,
     s2: Option<Session>,
     s2e: Option<Session>,
     cfg: Option<PlainSessionCfg>,
@@ -3357,6 +3636,8 @@ impl PlainSessions {
     fn eager(s1: Session, s2: Session) -> Self {
         PlainSessions {
             s1: Some(s1),
+            s1_board: None,
+            s1_world: None,
             s2: Some(s2),
             s2e: None,
             cfg: None,
@@ -3366,6 +3647,24 @@ impl PlainSessions {
     fn eager_with_energy(s1: Session, s2: Session, s2e: Option<Session>) -> Self {
         PlainSessions {
             s1: Some(s1),
+            s1_board: None,
+            s1_world: None,
+            s2: Some(s2),
+            s2e,
+            cfg: None,
+        }
+    }
+
+    fn eager_split_t1(
+        s1_board: Session,
+        s1_world: Session,
+        s2: Session,
+        s2e: Option<Session>,
+    ) -> Self {
+        PlainSessions {
+            s1: None,
+            s1_board: Some(s1_board),
+            s1_world: Some(s1_world),
             s2: Some(s2),
             s2e,
             cfg: None,
@@ -3375,6 +3674,8 @@ impl PlainSessions {
     fn lazy(cfg: PlainSessionCfg) -> Self {
         PlainSessions {
             s1: None,
+            s1_board: None,
+            s1_world: None,
             s2: None,
             s2e: None,
             cfg: Some(cfg),
@@ -3391,6 +3692,26 @@ impl PlainSessions {
             self.s1 = Some(build_plain_s1(cfg)?);
         }
         Ok(self.s1.as_mut().expect("s1 initialized"))
+    }
+
+    fn s1_split(&mut self) -> Result<(&mut Session, &mut Session)> {
+        if self.s1_board.is_none() || self.s1_world.is_none() {
+            let cfg = self
+                .cfg
+                .as_ref()
+                .ok_or_else(|| anyhow!("missing plain split tier-1 session config"))?;
+            let _g = cfg.build_mu.lock().unwrap_or_else(|p| p.into_inner());
+            if self.s1_board.is_none() {
+                self.s1_board = Some(build_plain_s1_board(cfg)?);
+            }
+            if self.s1_world.is_none() {
+                self.s1_world = Some(build_plain_s1_world(cfg)?);
+            }
+        }
+        Ok((
+            self.s1_board.as_mut().expect("s1_board initialized"),
+            self.s1_world.as_mut().expect("s1_world initialized"),
+        ))
     }
 
     fn s2(&mut self) -> Result<&mut Session> {
@@ -5175,6 +5496,355 @@ fn run_t2_arb_expand(
     Ok(())
 }
 
+/// One public-board deduplication wave for `t1_split_world`:
+/// - `pub_src_rows`: original batch row indices `[0..n1)` of unique public boards (`<= u_cap`).
+///   Because trunk-needed rows `[0..n1_tr)` are scanned strictly before value-only rows
+///   `[n1_tr..n1)`, all unique public boards needed by ANY trunk-needed row in this wave
+///   form a contiguous prefix `pub_src_rows[0..n_pub_tr]`.
+/// - `world_rows`: original batch row indices `[0..n1)` of world rows in this wave.
+/// - `pub_idx`: local public-board index `p in 0..pub_src_rows.len()` for each `world_rows[k]`.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct SplitT1Wave {
+    pub_src_rows: Vec<usize>,
+    n_pub_tr: usize,
+    world_rows: Vec<usize>,
+    pub_idx: Vec<i32>,
+}
+
+/// Greedily partition `[0..n1)` into waves with `<= u_cap` unique `pub_fps` entries per wave,
+/// preserving `[0..n1_tr)` before `[n1_tr..n1)` so trunk-needed unique public boards always
+/// form a contiguous prefix `[0..n_pub_tr)` inside every wave.
+fn plan_split_t1_waves(
+    pub_fps: &[u128],
+    n1: usize,
+    n1_tr: usize,
+    u_cap: usize,
+) -> Vec<SplitT1Wave> {
+    if n1 == 0 || u_cap == 0 {
+        return Vec::new();
+    }
+    debug_assert!(pub_fps.len() >= n1);
+    let n1_tr = n1_tr.min(n1);
+    let mut waves = Vec::with_capacity(1);
+    let mut rem: Vec<usize> = (0..n1).collect();
+    let mut next_rem: Vec<usize> = Vec::new();
+    let mut fp_map: HashMap<u128, usize, FastFixedState> = HashMap::with_capacity_and_hasher(
+        u_cap.min(n1),
+        FastFixedState::with_seed(0x7370_6c69_7431_7761),
+    );
+    while !rem.is_empty() {
+        fp_map.clear();
+        next_rem.clear();
+        let mut pub_src_rows = Vec::with_capacity(rem.len().min(u_cap));
+        let mut world_rows = Vec::with_capacity(rem.len());
+        let mut pub_idx = Vec::with_capacity(rem.len());
+        let mut n_pub_tr = 0usize;
+        for &row in &rem {
+            let fp = pub_fps[row];
+            if let Some(&p) = fp_map.get(&fp) {
+                debug_assert!(row >= n1_tr || p < n_pub_tr);
+                world_rows.push(row);
+                pub_idx.push(p as i32);
+            } else if pub_src_rows.len() < u_cap {
+                let p = pub_src_rows.len();
+                pub_src_rows.push(row);
+                fp_map.insert(fp, p);
+                if row < n1_tr {
+                    debug_assert_eq!(p, n_pub_tr);
+                    n_pub_tr += 1;
+                }
+                world_rows.push(row);
+                pub_idx.push(p as i32);
+            } else {
+                next_rem.push(row);
+            }
+        }
+        waves.push(SplitT1Wave {
+            pub_src_rows,
+            n_pub_tr,
+            world_rows,
+            pub_idx,
+        });
+        swap(&mut rem, &mut next_rem);
+    }
+    waves
+}
+
+/// Populate `dst` with per-row 128-bit public-board fingerprints for `[0..n1)`, reusing
+/// precomputed `arb.t1_pub_fp` in O(1) when populated, or hashing public fields directly
+/// for synthetic test batches.
+fn fill_split_pub_fps(
+    arb: &ArbBatch,
+    rscal: &[f32],
+    n1: usize,
+    ns: usize,
+    dst: &mut Vec<u128>,
+) {
+    dst.clear();
+    if arb.t1_pub_fp.len() >= n1 {
+        dst.extend_from_slice(&arb.t1_pub_fp[..n1]);
+        return;
+    }
+    dst.reserve(n1);
+    for row in 0..n1 {
+        let mut lo = QualityFixedState::with_seed(0x6172_625f_7075_6231).build_hasher();
+        let mut hi = QualityFixedState::with_seed(0x7075_625f_626f_6172).build_hasher();
+        let hs_m = arb.t1_hs_meta.get(row).copied();
+        let t0_ptr = Arc::as_ptr(&arb.t1_t0[row]) as usize;
+        for h in [&mut lo, &mut hi] {
+            if let Some(m) = hs_m {
+                m.roster_hash64.hash(h);
+                m.avail.hash(h);
+                m.necros.hash(h);
+            } else {
+                t0_ptr.hash(h);
+            }
+            arb.rboard[row * CELLS..(row + 1) * CELLS].hash(h);
+            arb.rterr[row * CELLS..(row + 1) * CELLS].hash(h);
+            arb.rreinf[row * MAX_ROSTER_SLOTS * 2..(row + 1) * MAX_ROSTER_SLOTS * 2].hash(h);
+            for x in &rscal[row * ns..(row + 1) * ns] {
+                x.to_bits().hash(h);
+            }
+            if is_spells_model(ns) {
+                arb.rdur[row * RDUR_LEN..(row + 1) * RDUR_LEN].hash(h);
+            }
+        }
+        dst.push((u128::from(hi.finish()) << 64) | u128::from(lo.finish()));
+    }
+}
+
+/// Gather `rows` public-board rows from `arb`/`rscal` into `scratch` buffers for plain ORT
+/// `tier1_board.onnx` execution.
+fn gather_plain_split_board_inputs(
+    arb: &ArbBatch,
+    rscal: &[f32],
+    rows: &[usize],
+    ns: usize,
+    d_unit: usize,
+    scratch: &mut RunScratch,
+) {
+    let u = rows.len();
+    let rtbl_stride = MAX_ROSTER_SLOTS * d_unit;
+    let rnecro_stride = 2 * d_unit;
+    scratch.widen_i32_a.clear();
+    scratch.widen_i32_a.reserve(u * CELLS);
+    scratch.widen_i32_b.clear();
+    scratch.widen_i32_b.reserve(u * CELLS);
+    scratch.split_rscal.clear();
+    scratch.split_rscal.reserve(u * ns);
+    scratch.widen_f32_a.clear();
+    scratch.widen_f32_a.reserve(u * MAX_ROSTER_SLOTS * 2);
+    scratch.widen_f32_b.clear();
+    scratch.widen_f32_b.reserve(u * rtbl_stride);
+    scratch.widen_f32_c.clear();
+    scratch.widen_f32_c.reserve(u * T0_CTX_DIM);
+    scratch.widen_f32_d.clear();
+    scratch.widen_f32_d.reserve(u * rnecro_stride);
+    scratch.split_rdur.clear();
+    scratch.split_rdur.reserve(u * RDUR_LEN);
+    for &r in rows {
+        scratch
+            .widen_i32_a
+            .extend(arb.rboard[r * CELLS..(r + 1) * CELLS].iter().map(|&x| i32::from(x)));
+        scratch
+            .widen_i32_b
+            .extend(arb.rterr[r * CELLS..(r + 1) * CELLS].iter().map(|&x| i32::from(x)));
+        scratch.split_rscal.extend_from_slice(&rscal[r * ns..(r + 1) * ns]);
+        scratch.widen_f32_a.extend(
+            arb.rreinf[r * MAX_ROSTER_SLOTS * 2..(r + 1) * MAX_ROSTER_SLOTS * 2]
+                .iter()
+                .map(|&x| f32::from(x)),
+        );
+        let t0 = &arb.t1_t0[r];
+        debug_assert_eq!(t0.rtbl_flat.len(), rtbl_stride);
+        debug_assert_eq!(t0.rnecro_flat.len(), rnecro_stride);
+        scratch.widen_f32_b.extend_from_slice(&t0.rtbl_flat);
+        scratch.widen_f32_c.extend_from_slice(&t0.ctx);
+        scratch.widen_f32_d.extend_from_slice(&t0.rnecro_flat);
+        scratch
+            .split_rdur
+            .extend_from_slice(&arb.rdur[r * RDUR_LEN..(r + 1) * RDUR_LEN]);
+    }
+}
+
+/// Plain (CPU / dynamic ORT) execution of split Tier-1 (`tier1_board.onnx` +
+/// `tier1_world_head.onnx`) with whole-batch public-board deduplication and shared
+/// `Arc<[f16]>` `Trunk`s across worlds sharing a public board.
+#[allow(clippy::too_many_arguments)]
+fn run_plain_s1_arb_split(
+    plain: &mut PlainSessions,
+    c: usize,
+    d_unit: usize,
+    n1: usize,
+    n1_tr: usize,
+    ns: usize,
+    arb: &ArbBatch,
+    rscal: &[f32],
+    scratch: &mut RunScratch,
+) -> Result<()> {
+    let e = |err: OrtError| anyhow!("{err}");
+    let hw = c * CELLS;
+    let n1_tr = n1_tr.min(n1);
+    scratch.out_v1.resize(n1, 0.0);
+    scratch.out_h.clear();
+    scratch.out_h_flat.clear();
+    scratch.split_out_h_opt.clear();
+    scratch.split_out_h_opt.resize(n1_tr, None);
+
+    fill_split_pub_fps(arb, rscal, n1, ns, &mut scratch.split_pub_fps);
+    let waves = plan_split_t1_waves(&scratch.split_pub_fps, n1, n1_tr, MAX_ROWS);
+    let (s1_board, s1_world) = plain.s1_split()?;
+
+    for wave in &waves {
+        let n_pub = wave.pub_src_rows.len();
+        let n_w = wave.world_rows.len();
+        T1_SPLIT_STATS[0].fetch_add(n_pub as u64, Relaxed);
+        T1_SPLIT_STATS[1].fetch_add(n_w as u64, Relaxed);
+
+        gather_plain_split_board_inputs(arb, rscal, &wave.pub_src_rows, ns, d_unit, scratch);
+        let u64_dim = n_pub as i64;
+        let rboard = TensorRef::from_array_view((
+            [u64_dim, CELLS as i64],
+            scratch.widen_i32_a.as_slice(),
+        ))
+        .map_err(e)?;
+        let rterr = TensorRef::from_array_view((
+            [u64_dim, CELLS as i64],
+            scratch.widen_i32_b.as_slice(),
+        ))
+        .map_err(e)?;
+        let rscal_t = TensorRef::from_array_view((
+            [u64_dim, ns as i64],
+            scratch.split_rscal.as_slice(),
+        ))
+        .map_err(e)?;
+        let rreinf = TensorRef::from_array_view((
+            [u64_dim, MAX_ROSTER_SLOTS as i64, 2i64],
+            scratch.widen_f32_a.as_slice(),
+        ))
+        .map_err(e)?;
+        let rtbl = TensorRef::from_array_view((
+            [u64_dim, MAX_ROSTER_SLOTS as i64, d_unit as i64],
+            scratch.widen_f32_b.as_slice(),
+        ))
+        .map_err(e)?;
+        let rt0_ctx = TensorRef::from_array_view((
+            [u64_dim, T0_CTX_DIM as i64],
+            scratch.widen_f32_c.as_slice(),
+        ))
+        .map_err(e)?;
+        let rnecro = TensorRef::from_array_view((
+            [u64_dim, 2i64, d_unit as i64],
+            scratch.widen_f32_d.as_slice(),
+        ))
+        .map_err(e)?;
+        let rdur = TensorRef::from_array_view((
+            [u64_dim, CELLS as i64, RDUR_CHANNELS as i64],
+            scratch.split_rdur.as_slice(),
+        ))
+        .map_err(e)?;
+        let outs_b = s1_board
+            .run(ort_inputs![
+                "rboard" => rboard,
+                "rterr" => rterr,
+                "rscal" => rscal_t,
+                "rreinf" => rreinf,
+                "rtbl" => rtbl,
+                "rt0_ctx" => rt0_ctx,
+                "rnecro" => rnecro,
+                "rdur" => rdur,
+            ])
+            .map_err(e)?;
+        let (_, h_pub) = outs_b["h"].try_extract_tensor::<f16>().map_err(e)?;
+        let (_, r_bias_pub) = outs_b["r_bias_pub"].try_extract_tensor::<f32>().map_err(e)?;
+        ensure!(
+            h_pub.len() == n_pub * hw,
+            "tier1_board h has {} values, expected {}",
+            h_pub.len(),
+            n_pub * hw
+        );
+        ensure!(
+            r_bias_pub.len() == n_pub * c,
+            "tier1_board r_bias_pub has {} values, expected {}",
+            r_bias_pub.len(),
+            n_pub * c
+        );
+
+        // Materialize ONE `Trunk` (`Arc<[f16]>`) per unique trunk-needed public board `0..n_pub_tr`
+        // and share clones across all worlds mapping to the same public board.
+        scratch.split_wave_trunks.clear();
+        for p in 0..wave.n_pub_tr {
+            scratch
+                .split_wave_trunks
+                .push(Trunk::from(&h_pub[p * hw..(p + 1) * hw]));
+        }
+        for (&orig_row, &p_i32) in wave.world_rows.iter().zip(wave.pub_idx.iter()) {
+            if orig_row < n1_tr {
+                scratch.split_out_h_opt[orig_row] =
+                    Some(scratch.split_wave_trunks[p_i32 as usize].clone());
+            }
+        }
+
+        let mut w_off = 0usize;
+        while w_off < n_w {
+            let take = (n_w - w_off).min(MAX_ROWS);
+            let w_end = w_off + take;
+            scratch.split_rspell.clear();
+            scratch.split_rspell.reserve(take * RSPELL_LEN);
+            for &r in &wave.world_rows[w_off..w_end] {
+                scratch
+                    .split_rspell
+                    .extend_from_slice(&arb.rspell[r * RSPELL_LEN..(r + 1) * RSPELL_LEN]);
+            }
+            let h_pub_t = TensorRef::from_array_view((
+                [u64_dim, c as i64, MAPN as i64, MAPN as i64],
+                h_pub,
+            ))
+            .map_err(e)?;
+            let rb_t = TensorRef::from_array_view(([u64_dim, c as i64], r_bias_pub)).map_err(e)?;
+            let pidx_t = TensorRef::from_array_view((
+                [take as i64],
+                &wave.pub_idx[w_off..w_end],
+            ))
+            .map_err(e)?;
+            let rspell_t = TensorRef::from_array_view((
+                [take as i64, RSPELL_CHANNELS as i64, NUM_SPELLS as i64],
+                scratch.split_rspell.as_slice(),
+            ))
+            .map_err(e)?;
+            let outs_w = s1_world
+                .run(ort_inputs![
+                    "h_pub" => h_pub_t,
+                    "r_bias_pub" => rb_t,
+                    "pub_idx" => pidx_t,
+                    "rspell" => rspell_t,
+                ])
+                .map_err(e)?;
+            let (_, v1) = outs_w["v1"].try_extract_tensor::<f32>().map_err(e)?;
+            ensure!(
+                v1.len() == take,
+                "tier1_world_head v1 has {} values, expected {}",
+                v1.len(),
+                take
+            );
+            for (k, &orig_row) in wave.world_rows[w_off..w_end].iter().enumerate() {
+                scratch.out_v1[orig_row] = v1[k];
+            }
+            w_off = w_end;
+        }
+    }
+
+    scratch.out_h.clear();
+    scratch.out_h.reserve(n1_tr);
+    for t in scratch.split_out_h_opt.drain(..) {
+        scratch
+            .out_h
+            .push(t.expect("split tier-1 trunk materialized"));
+    }
+    scratch.split_wave_trunks.clear();
+    Ok(())
+}
+
 /// `gather`: `tier2.onnx` takes the call's distinct trunk images (`hs`) and
 /// each row's index into them (`hidx`) rather than an image per row (`h`;
 /// nets exported before 2026-10-05).
@@ -5186,6 +5856,7 @@ fn run_batch(
     gather: bool,
     arb_folded: bool,
     arb_compact: bool,
+    t1_split_world: bool,
     has_t2_energy: bool,
     per_side_necro: bool,
     d_unit: usize,
@@ -5203,142 +5874,167 @@ fn run_batch(
     if b.n1 > 0 {
         let n1_tr = b.n1_trunks();
         if let Some(arb) = &b.arb {
-            let replays = match g.as_mut() {
-                Some(gr) => gr.tier1_arb(b.n1, n1_tr, arb, &b.rscal, scratch)?,
-                None => 0,
-            };
-            if replays > 0 {
-                CG_CALLS[0].fetch_add(replays as u64, Relaxed);
-            } else {
-                if g.is_some() {
-                    CG_CALLS[2].fetch_add(1, Relaxed);
-                }
-                let s1 = plain.s1()?;
-                let ns = b.stride_scalars();
-                let mut off = 0usize;
-                while off < b.n1 {
-                    let take = (b.n1 - off).min(MAX_ROWS);
-                    let end = off + take;
-                    let n1 = take as i64;
-                    widen_u8_to_i32(
-                        &arb.rboard[off * CELLS..end * CELLS],
-                        &mut scratch.widen_i32_a,
-                    );
-                    widen_u8_to_i32(
-                        &arb.rterr[off * CELLS..end * CELLS],
-                        &mut scratch.widen_i32_b,
-                    );
-                    widen_u8_to_f32(
-                        &arb.rreinf[off * MAX_ROSTER_SLOTS * 2..end * MAX_ROSTER_SLOTS * 2],
-                        &mut scratch.widen_f32_a,
-                    );
-                    flatten_t1_t0(
-                        &arb.t1_t0[off..end],
-                        d_unit,
-                        per_side_necro,
-                        &mut scratch.widen_f32_b,
-                        &mut scratch.widen_f32_c,
-                        &mut scratch.widen_f32_d,
-                    );
-                    let rboard = TensorRef::from_array_view((
-                        [n1, CELLS as i64],
-                        scratch.widen_i32_a.as_slice(),
-                    ))
-                    .map_err(e)?;
-                    let rterr = TensorRef::from_array_view((
-                        [n1, CELLS as i64],
-                        scratch.widen_i32_b.as_slice(),
-                    ))
-                    .map_err(e)?;
-                    let rscal = TensorRef::from_array_view((
-                        [n1, ns as i64],
-                        &b.rscal[off * ns..end * ns],
-                    ))
-                    .map_err(e)?;
-                    let rreinf = TensorRef::from_array_view((
-                        [n1, MAX_ROSTER_SLOTS as i64, 2i64],
-                        scratch.widen_f32_a.as_slice(),
-                    ))
-                    .map_err(e)?;
-                    let rtbl = TensorRef::from_array_view((
-                        [n1, MAX_ROSTER_SLOTS as i64, d_unit as i64],
-                        scratch.widen_f32_b.as_slice(),
-                    ))
-                    .map_err(e)?;
-                    let rt0_ctx = TensorRef::from_array_view((
-                        [n1, T0_CTX_DIM as i64],
-                        scratch.widen_f32_c.as_slice(),
-                    ))
-                    .map_err(e)?;
-                    let outs = if per_side_necro && is_spells_model(ns) {
-                        let rnecro = TensorRef::from_array_view((
-                            [n1, 2i64, d_unit as i64],
-                            scratch.widen_f32_d.as_slice(),
-                        ))
-                        .map_err(e)?;
-                        let rspell = TensorRef::from_array_view((
-                            [n1, RSPELL_CHANNELS as i64, NUM_SPELLS as i64],
-                            &arb.rspell[off * RSPELL_LEN..end * RSPELL_LEN],
-                        ))
-                        .map_err(e)?;
-                        let rdur = TensorRef::from_array_view((
-                            [n1, CELLS as i64, RDUR_CHANNELS as i64],
-                            &arb.rdur[off * RDUR_LEN..end * RDUR_LEN],
-                        ))
-                        .map_err(e)?;
-                        s1.run(ort_inputs![
-                            "rboard" => rboard,
-                            "rterr" => rterr,
-                            "rscal" => rscal,
-                            "rreinf" => rreinf,
-                            "rtbl" => rtbl,
-                            "rt0_ctx" => rt0_ctx,
-                            "rnecro" => rnecro,
-                            "rspell" => rspell,
-                            "rdur" => rdur,
-                        ])
-                        .map_err(e)?
-                    } else if per_side_necro {
-                        let rnecro = TensorRef::from_array_view((
-                            [n1, 2i64, d_unit as i64],
-                            scratch.widen_f32_d.as_slice(),
-                        ))
-                        .map_err(e)?;
-                        s1.run(ort_inputs![
-                            "rboard" => rboard,
-                            "rterr" => rterr,
-                            "rscal" => rscal,
-                            "rreinf" => rreinf,
-                            "rtbl" => rtbl,
-                            "rt0_ctx" => rt0_ctx,
-                            "rnecro" => rnecro,
-                        ])
-                        .map_err(e)?
-                    } else {
-                        s1.run(ort_inputs![
-                            "rboard" => rboard,
-                            "rterr" => rterr,
-                            "rscal" => rscal,
-                            "rreinf" => rreinf,
-                            "rtbl" => rtbl,
-                            "rt0_ctx" => rt0_ctx,
-                        ])
-                        .map_err(e)?
-                    };
-                    let (_, v1) = outs["v1"].try_extract_tensor::<f32>().map_err(e)?;
-                    let (_, h) = outs["h"].try_extract_tensor::<f16>().map_err(e)?;
-                    ensure!(
-                        h.len() == take * hw,
-                        "tier1 arb h has {} values, expected {}",
-                        h.len(),
-                        take * hw
-                    );
-                    scratch.out_v1.extend_from_slice(&v1[..take]);
-                    let h_take = tier1_chunk_h_take(n1_tr, off, take);
-                    if h_take > 0 {
-                        scratch.out_h_flat.extend_from_slice(&h[..h_take * hw]);
+            if t1_split_world {
+                let replays = match g.as_mut() {
+                    Some(gr) => gr.tier1_arb_split(b.n1, n1_tr, arb, &b.rscal, scratch)?,
+                    None => 0,
+                };
+                if replays > 0 {
+                    CG_CALLS[0].fetch_add(replays as u64, Relaxed);
+                } else {
+                    if g.is_some() {
+                        CG_CALLS[2].fetch_add(1, Relaxed);
                     }
-                    off = end;
+                    run_plain_s1_arb_split(
+                        plain,
+                        c,
+                        d_unit,
+                        b.n1,
+                        n1_tr,
+                        b.stride_scalars(),
+                        arb,
+                        &b.rscal,
+                        scratch,
+                    )?;
+                }
+            } else {
+                let replays = match g.as_mut() {
+                    Some(gr) => gr.tier1_arb(b.n1, n1_tr, arb, &b.rscal, scratch)?,
+                    None => 0,
+                };
+                if replays > 0 {
+                    CG_CALLS[0].fetch_add(replays as u64, Relaxed);
+                } else {
+                    if g.is_some() {
+                        CG_CALLS[2].fetch_add(1, Relaxed);
+                    }
+                    let s1 = plain.s1()?;
+                    let ns = b.stride_scalars();
+                    let mut off = 0usize;
+                    while off < b.n1 {
+                        let take = (b.n1 - off).min(MAX_ROWS);
+                        let end = off + take;
+                        let n1 = take as i64;
+                        widen_u8_to_i32(
+                            &arb.rboard[off * CELLS..end * CELLS],
+                            &mut scratch.widen_i32_a,
+                        );
+                        widen_u8_to_i32(
+                            &arb.rterr[off * CELLS..end * CELLS],
+                            &mut scratch.widen_i32_b,
+                        );
+                        widen_u8_to_f32(
+                            &arb.rreinf[off * MAX_ROSTER_SLOTS * 2..end * MAX_ROSTER_SLOTS * 2],
+                            &mut scratch.widen_f32_a,
+                        );
+                        flatten_t1_t0(
+                            &arb.t1_t0[off..end],
+                            d_unit,
+                            per_side_necro,
+                            &mut scratch.widen_f32_b,
+                            &mut scratch.widen_f32_c,
+                            &mut scratch.widen_f32_d,
+                        );
+                        let rboard = TensorRef::from_array_view((
+                            [n1, CELLS as i64],
+                            scratch.widen_i32_a.as_slice(),
+                        ))
+                        .map_err(e)?;
+                        let rterr = TensorRef::from_array_view((
+                            [n1, CELLS as i64],
+                            scratch.widen_i32_b.as_slice(),
+                        ))
+                        .map_err(e)?;
+                        let rscal = TensorRef::from_array_view((
+                            [n1, ns as i64],
+                            &b.rscal[off * ns..end * ns],
+                        ))
+                        .map_err(e)?;
+                        let rreinf = TensorRef::from_array_view((
+                            [n1, MAX_ROSTER_SLOTS as i64, 2i64],
+                            scratch.widen_f32_a.as_slice(),
+                        ))
+                        .map_err(e)?;
+                        let rtbl = TensorRef::from_array_view((
+                            [n1, MAX_ROSTER_SLOTS as i64, d_unit as i64],
+                            scratch.widen_f32_b.as_slice(),
+                        ))
+                        .map_err(e)?;
+                        let rt0_ctx = TensorRef::from_array_view((
+                            [n1, T0_CTX_DIM as i64],
+                            scratch.widen_f32_c.as_slice(),
+                        ))
+                        .map_err(e)?;
+                        let outs = if per_side_necro && is_spells_model(ns) {
+                            let rnecro = TensorRef::from_array_view((
+                                [n1, 2i64, d_unit as i64],
+                                scratch.widen_f32_d.as_slice(),
+                            ))
+                            .map_err(e)?;
+                            let rspell = TensorRef::from_array_view((
+                                [n1, RSPELL_CHANNELS as i64, NUM_SPELLS as i64],
+                                &arb.rspell[off * RSPELL_LEN..end * RSPELL_LEN],
+                            ))
+                            .map_err(e)?;
+                            let rdur = TensorRef::from_array_view((
+                                [n1, CELLS as i64, RDUR_CHANNELS as i64],
+                                &arb.rdur[off * RDUR_LEN..end * RDUR_LEN],
+                            ))
+                            .map_err(e)?;
+                            s1.run(ort_inputs![
+                                "rboard" => rboard,
+                                "rterr" => rterr,
+                                "rscal" => rscal,
+                                "rreinf" => rreinf,
+                                "rtbl" => rtbl,
+                                "rt0_ctx" => rt0_ctx,
+                                "rnecro" => rnecro,
+                                "rspell" => rspell,
+                                "rdur" => rdur,
+                            ])
+                            .map_err(e)?
+                        } else if per_side_necro {
+                            let rnecro = TensorRef::from_array_view((
+                                [n1, 2i64, d_unit as i64],
+                                scratch.widen_f32_d.as_slice(),
+                            ))
+                            .map_err(e)?;
+                            s1.run(ort_inputs![
+                                "rboard" => rboard,
+                                "rterr" => rterr,
+                                "rscal" => rscal,
+                                "rreinf" => rreinf,
+                                "rtbl" => rtbl,
+                                "rt0_ctx" => rt0_ctx,
+                                "rnecro" => rnecro,
+                            ])
+                            .map_err(e)?
+                        } else {
+                            s1.run(ort_inputs![
+                                "rboard" => rboard,
+                                "rterr" => rterr,
+                                "rscal" => rscal,
+                                "rreinf" => rreinf,
+                                "rtbl" => rtbl,
+                                "rt0_ctx" => rt0_ctx,
+                            ])
+                            .map_err(e)?
+                        };
+                        let (_, v1) = outs["v1"].try_extract_tensor::<f32>().map_err(e)?;
+                        let (_, h) = outs["h"].try_extract_tensor::<f16>().map_err(e)?;
+                        ensure!(
+                            h.len() == take * hw,
+                            "tier1 arb h has {} values, expected {}",
+                            h.len(),
+                            take * hw
+                        );
+                        scratch.out_v1.extend_from_slice(&v1[..take]);
+                        let h_take = tier1_chunk_h_take(n1_tr, off, take);
+                        if h_take > 0 {
+                            scratch.out_h_flat.extend_from_slice(&h[..h_take * hw]);
+                        }
+                        off = end;
+                    }
                 }
             }
         } else {
@@ -6300,17 +6996,17 @@ impl Cuda {
 }
 
 /// Runtime control for active-slice-only `pin_in` H2D staging (`LATTICE_ACTIVE_SLICE_H2D`):
-/// - `Auto` (default / `1`): use active-slice H2D when padded tail >= [`ACTIVE_SLICE_TAIL_BYTES`].
-/// - `Off` (`0` / `false`): always use full-bucket single-slab H2D (A/B parity kill-switch).
+/// - `Off` (default / `0` / `false`): always use full-bucket single-slab H2D (wins on WSL2/WDDM).
+/// - `Auto` (`1` / `true` / `auto`): use active-slice H2D when padded tail >= [`ACTIVE_SLICE_TAIL_BYTES`].
 /// - `Force` (`force` / `always`): always use active-slice H2D whenever `active_rows < cap_rows`.
 ///
 /// Safety invariant (stale bucket tails `[active_rows..cap_rows)`):
-/// Every op in `tier1.onnx`, `tier2.onnx`, and `tier2_energy.onnx` is strictly row-independent
-/// across batch dimension `B`, and every Tier-2 kid head gathers from row `k_pack >> 14` with
-/// zero cross-kid or per-row reductions over `K`. Bucket device slabs are zero-initialized
-/// before CUDA-graph capture and only ever overwritten by valid active rows, while `hidx`
-/// ALWAYS pads `[active_rows..cap_rows)` with `hidx_pad` (a slot pinned by the current replay)
-/// so dummy rows never read an unpinned `HsCache` slot under `LATTICE_SESSIONS >= 2`.
+/// Every op in `tier1.onnx`, `tier1_board.onnx`, `tier1_world_head.onnx`, `tier2.onnx`, and
+/// `tier2_energy.onnx` is strictly row-independent across batch dimension `B`, and every Tier-2
+/// kid head gathers from row `k_pack >> 14` with zero cross-kid or per-row reductions over `K`.
+/// Bucket device slabs are zero-initialized before CUDA-graph capture and only ever overwritten
+/// by valid active rows, while `hidx` ALWAYS pads `[active_rows..cap_rows)` with `hidx_pad` (a
+/// slot pinned by the current replay) and `pub_idx` ALWAYS pads `[active_rows..cap_rows)` with `0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActiveSliceMode {
     Auto,
@@ -6320,11 +7016,17 @@ enum ActiveSliceMode {
 
 fn parse_active_slice_mode(val: Option<&str>) -> ActiveSliceMode {
     match val.map(str::trim) {
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => ActiveSliceMode::Off,
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("auto") =>
+        {
+            ActiveSliceMode::Auto
+        }
         Some(v) if v.eq_ignore_ascii_case("force") || v.eq_ignore_ascii_case("always") => {
             ActiveSliceMode::Force
         }
-        _ => ActiveSliceMode::Auto,
+        _ => ActiveSliceMode::Off,
     }
 }
 
@@ -6388,6 +7090,12 @@ const fn t1_arb_row_bytes(
         b += RSPELL_LEN + RDUR_LEN;
     }
     b
+}
+
+/// Active per-row H2D bytes for Wave-24 `tier1_board.onnx` (public board only, minus `rspell`).
+#[inline]
+const fn t1_arb_board_row_bytes(n_scalars: usize, d_unit: usize) -> usize {
+    t1_arb_row_bytes(n_scalars, d_unit, true, true) - RSPELL_LEN
 }
 
 /// Active per-row H2D bytes for compact Tier-2 / Tier-2-energy dynamic row inputs (excluding `hidx` and `k_pack`).
@@ -6485,6 +7193,8 @@ struct GraphSlabOffs {
     rnecro: usize,
     rspell: usize,
     rdur: usize,
+    /// Wave-24 split `tier1_world_head.onnx` index input (`pub_idx: i32[B]`).
+    pub_idx: usize,
     // Tier-1 outputs (inside `out_slab`)
     v1: usize,
     h: usize,
@@ -6546,6 +7256,34 @@ fn t1_slab_layout(
     }
     offs.v1 = out_plan.reserve::<f32>(b);
     offs.h = out_plan.reserve::<f16>(b * c * CELLS);
+    (offs, in_plan.total_bytes(), out_plan.total_bytes())
+}
+
+/// Input slab layout for Wave-24 `tier1_board.onnx` (`u` unique public boards; outputs `(h, r_bias_pub)`
+/// bind directly into per-runner [`PubBoardBuf`] with zero intermediate D2D copy).
+fn t1_board_slab_layout(u: usize, n_scalars: usize, d_unit: usize) -> (GraphSlabOffs, usize) {
+    let mut in_plan = SlabPlan::default();
+    let mut offs = GraphSlabOffs::default();
+    offs.rboard = in_plan.reserve::<i32>(u * CELLS);
+    offs.rterr = in_plan.reserve::<i32>(u * CELLS);
+    offs.rscal = in_plan.reserve::<f32>(u * n_scalars);
+    offs.rreinf = in_plan.reserve::<f32>(u * MAX_ROSTER_SLOTS * 2);
+    offs.rtbl = in_plan.reserve::<f32>(u * MAX_ROSTER_SLOTS * d_unit);
+    offs.rt0_ctx = in_plan.reserve::<f32>(u * T0_CTX_DIM);
+    offs.rnecro = in_plan.reserve::<f32>(u * 2 * d_unit);
+    offs.rdur = in_plan.reserve::<u8>(u * RDUR_LEN);
+    (offs, in_plan.total_bytes())
+}
+
+/// Input/output slab layout for Wave-24 `tier1_world_head.onnx` (`b` world rows; `h_pub` & `r_bias_pub`
+/// bind directly to per-runner [`PubBoardBuf`]).
+fn t1_world_slab_layout(b: usize) -> (GraphSlabOffs, usize, usize) {
+    let mut in_plan = SlabPlan::default();
+    let mut out_plan = SlabPlan::default();
+    let mut offs = GraphSlabOffs::default();
+    offs.pub_idx = in_plan.reserve::<i32>(b);
+    offs.rspell = in_plan.reserve::<u8>(b * RSPELL_LEN);
+    offs.v1 = out_plan.reserve::<f32>(b);
     (offs, in_plan.total_bytes(), out_plan.total_bytes())
 }
 
@@ -6950,7 +7688,197 @@ unsafe fn pack_slab_t1_rnecro_tail(
     }
 }
 
-/// Narrow `src` (`f32`) to `f16` directly into `base + byte_off` and zero-fill `[src.len()..cap_elems)`.
+/// Gather `rows` slices of length `stride` (`T: Copy`) from `src` into `base + byte_off`
+/// and zero-fill trailing rows `[rows.len()..cap_rows)`.
+///
+/// # Safety
+/// `base` must point to at least `byte_off + cap_rows * stride * size_of::<T>()` writable bytes
+/// disjoint from `src`, aligned for `T`.
+unsafe fn pack_slab_copy_indexed<T: Copy>(
+    base: *mut u8,
+    byte_off: usize,
+    src: &[T],
+    stride: usize,
+    rows: &[usize],
+    cap_rows: usize,
+) {
+    debug_assert!(rows.len() <= cap_rows);
+    let dst = base.add(byte_off) as *mut T;
+    debug_assert_eq!((dst as usize) % align_of::<T>(), 0);
+    for (i, &r) in rows.iter().enumerate() {
+        let off = r * stride;
+        debug_assert!(off + stride <= src.len());
+        copy_nonoverlapping(src.as_ptr().add(off), dst.add(i * stride), stride);
+    }
+    let tail = (cap_rows - rows.len()) * stride;
+    if tail > 0 {
+        write_bytes(
+            dst.add(rows.len() * stride) as *mut u8,
+            0,
+            tail * size_of::<T>(),
+        );
+    }
+}
+
+/// Gather `rows` slices of length `stride` (`u8`) widened to `i32` into `base + byte_off`
+/// and zero-fill trailing rows `[rows.len()..cap_rows)`.
+///
+/// # Safety
+/// `base` must point to at least `byte_off + cap_rows * stride * size_of::<i32>()` writable bytes
+/// aligned for `i32`.
+unsafe fn pack_slab_u8_to_i32_indexed(
+    base: *mut u8,
+    byte_off: usize,
+    src: &[u8],
+    stride: usize,
+    rows: &[usize],
+    cap_rows: usize,
+) {
+    debug_assert!(rows.len() <= cap_rows);
+    let dst = base.add(byte_off) as *mut i32;
+    debug_assert_eq!((dst as usize) % align_of::<i32>(), 0);
+    for (i, &r) in rows.iter().enumerate() {
+        let s_row = &src[r * stride..(r + 1) * stride];
+        let d_row = from_raw_parts_mut(dst.add(i * stride), stride);
+        for (d, &s) in d_row.iter_mut().zip(s_row.iter()) {
+            *d = i32::from(s);
+        }
+    }
+    let tail = (cap_rows - rows.len()) * stride;
+    if tail > 0 {
+        write_bytes(
+            dst.add(rows.len() * stride) as *mut u8,
+            0,
+            tail * size_of::<i32>(),
+        );
+    }
+}
+
+/// Gather `rows` slices of length `stride` (`u8`) widened to `f32` into `base + byte_off`
+/// and zero-fill trailing rows `[rows.len()..cap_rows)`.
+///
+/// # Safety
+/// `base` must point to at least `byte_off + cap_rows * stride * size_of::<f32>()` writable bytes
+/// aligned for `f32`.
+unsafe fn pack_slab_u8_to_f32_indexed(
+    base: *mut u8,
+    byte_off: usize,
+    src: &[u8],
+    stride: usize,
+    rows: &[usize],
+    cap_rows: usize,
+) {
+    debug_assert!(rows.len() <= cap_rows);
+    let dst = base.add(byte_off) as *mut f32;
+    debug_assert_eq!((dst as usize) % align_of::<f32>(), 0);
+    for (i, &r) in rows.iter().enumerate() {
+        let s_row = &src[r * stride..(r + 1) * stride];
+        let d_row = from_raw_parts_mut(dst.add(i * stride), stride);
+        for (d, &s) in d_row.iter_mut().zip(s_row.iter()) {
+            *d = f32::from(s);
+        }
+    }
+    let tail = (cap_rows - rows.len()) * stride;
+    if tail > 0 {
+        write_bytes(
+            dst.add(rows.len() * stride) as *mut u8,
+            0,
+            tail * size_of::<f32>(),
+        );
+    }
+}
+
+/// Gather `t0s[rows[i]].rtbl_flat` into `base + byte_off` and zero-fill `[rows.len()..cap_rows)`.
+///
+/// # Safety
+/// `base` must point to at least `byte_off + cap_rows * MAX_ROSTER_SLOTS * d_unit * size_of::<f32>()`
+/// writable bytes aligned for `f32`.
+unsafe fn pack_slab_t1_rtbl_indexed(
+    base: *mut u8,
+    byte_off: usize,
+    t0s: &[Arc<T0Out>],
+    rows: &[usize],
+    cap_rows: usize,
+    d_unit: usize,
+) {
+    let stride = MAX_ROSTER_SLOTS * d_unit;
+    debug_assert!(rows.len() <= cap_rows);
+    let dst = base.add(byte_off) as *mut f32;
+    debug_assert_eq!((dst as usize) % align_of::<f32>(), 0);
+    for (i, &r) in rows.iter().enumerate() {
+        let t0 = &t0s[r];
+        debug_assert_eq!(t0.rtbl_flat.len(), stride);
+        copy_nonoverlapping(t0.rtbl_flat.as_ptr(), dst.add(i * stride), stride);
+    }
+    let tail = (cap_rows - rows.len()) * stride;
+    if tail > 0 {
+        write_bytes(
+            dst.add(rows.len() * stride) as *mut u8,
+            0,
+            tail * size_of::<f32>(),
+        );
+    }
+}
+
+/// Gather `t0s[rows[i]].ctx` into `base + byte_off` and zero-fill `[rows.len()..cap_rows)`.
+///
+/// # Safety
+/// `base` must point to at least `byte_off + cap_rows * T0_CTX_DIM * size_of::<f32>()`
+/// writable bytes aligned for `f32`.
+unsafe fn pack_slab_t1_ctx_indexed(
+    base: *mut u8,
+    byte_off: usize,
+    t0s: &[Arc<T0Out>],
+    rows: &[usize],
+    cap_rows: usize,
+) {
+    debug_assert!(rows.len() <= cap_rows);
+    let dst = base.add(byte_off) as *mut f32;
+    debug_assert_eq!((dst as usize) % align_of::<f32>(), 0);
+    for (i, &r) in rows.iter().enumerate() {
+        copy_nonoverlapping(t0s[r].ctx.as_ptr(), dst.add(i * T0_CTX_DIM), T0_CTX_DIM);
+    }
+    let tail = (cap_rows - rows.len()) * T0_CTX_DIM;
+    if tail > 0 {
+        write_bytes(
+            dst.add(rows.len() * T0_CTX_DIM) as *mut u8,
+            0,
+            tail * size_of::<f32>(),
+        );
+    }
+}
+
+/// Gather `t0s[rows[i]].rnecro_flat` into `base + byte_off` and zero-fill `[rows.len()..cap_rows)`.
+///
+/// # Safety
+/// `base` must point to at least `byte_off + cap_rows * 2 * d_unit * size_of::<f32>()`
+/// writable bytes aligned for `f32`.
+unsafe fn pack_slab_t1_rnecro_indexed(
+    base: *mut u8,
+    byte_off: usize,
+    t0s: &[Arc<T0Out>],
+    rows: &[usize],
+    cap_rows: usize,
+    d_unit: usize,
+) {
+    let stride = 2 * d_unit;
+    debug_assert!(rows.len() <= cap_rows);
+    let dst = base.add(byte_off) as *mut f32;
+    debug_assert_eq!((dst as usize) % align_of::<f32>(), 0);
+    for (i, &r) in rows.iter().enumerate() {
+        let t0 = &t0s[r];
+        debug_assert_eq!(t0.rnecro_flat.len(), stride);
+        copy_nonoverlapping(t0.rnecro_flat.as_ptr(), dst.add(i * stride), stride);
+    }
+    let tail = (cap_rows - rows.len()) * stride;
+    if tail > 0 {
+        write_bytes(
+            dst.add(rows.len() * stride) as *mut u8,
+            0,
+            tail * size_of::<f32>(),
+        );
+    }
+}
 ///
 /// # Safety
 /// `base` must point to at least `byte_off + cap_elems * size_of::<f16>()` writable bytes
@@ -7177,6 +8105,7 @@ struct GraphDev {
     rnecro: usize,
     rspell: usize,
     rdur: usize,
+    pub_idx: usize,
     v1: usize,
     h: usize,
     hs: usize,
@@ -7749,10 +8678,50 @@ impl HsCache {
 /// plain sessions. Replays skip the per-kernel launch cost that dominates
 /// small calls (2026-10-14: 16 rows 3.05 -> 1.08 ms, 128 rows 4.42 -> 2.44
 /// ms, copies included).
+/// Per-runner GPU-resident public-board handoff buffer for Wave-24 `t1_split_world`
+/// (`U_PUB = max(LATTICE_CG1_BOARD)`, ~1.25 MiB VRAM for `U=128, c_hs=48`).
+/// Every `g1_board` CUDA graph binds outputs `(h, r_bias_pub)` at offset `0` of these slabs,
+/// and every `g1_world` CUDA graph binds inputs `(h_pub, r_bias_pub)` to the EXACT same
+/// device pointers (zero intermediate D2D copy!).
+struct PubBoardBuf {
+    u_cap: usize,
+    h_ptr: usize,
+    h_slab: SlabDesc,
+    r_bias_slab: SlabDesc,
+    _h_tensor: Tensor<u8>,
+    _r_bias_tensor: Tensor<u8>,
+}
+
+impl PubBoardBuf {
+    fn new(alloc: &Allocator, cuda: &Cuda, u_cap: usize, c: usize) -> Result<Self> {
+        let h_bytes = u_cap * c * CELLS * size_of::<f16>();
+        let rb_bytes = u_cap * c * size_of::<f32>();
+        let h_dev = DeviceSlab::new(alloc, h_bytes)?;
+        let rb_dev = DeviceSlab::new(alloc, rb_bytes)?;
+        let h_slab = h_dev.desc();
+        let r_bias_slab = rb_dev.desc();
+        cuda.h2d(h_slab.dev_ptr, &vec![0u8; h_slab.bytes])?;
+        cuda.h2d(r_bias_slab.dev_ptr, &vec![0u8; r_bias_slab.bytes])?;
+        cuda.sync()?;
+        Ok(PubBoardBuf {
+            u_cap,
+            h_ptr: h_slab.dev_ptr,
+            h_slab,
+            r_bias_slab,
+            _h_tensor: h_dev.tensor,
+            _r_bias_tensor: rb_dev.tensor,
+        })
+    }
+}
+
 struct Graphs {
     cuda: Cuda,
     g1: Vec<Graph>,
     g1_rows: Vec<usize>,
+    g1_board: Vec<Graph>,
+    g1_board_rows: Vec<usize>,
+    g1_world: Vec<Graph>,
+    g1_world_rows: Vec<usize>,
     g2: Vec<Graph>,
     g2e: Vec<Graph>,
     g2e_rows: Vec<usize>,
@@ -7765,6 +8734,9 @@ struct Graphs {
     arb_compact: bool,
     per_side_necro: bool,
     d_unit: usize,
+    /// Per-runner GPU handoff buffer bound by `g1_board` (outputs) & `g1_world` (inputs);
+    /// MUST be declared AFTER `g1_board`/`g1_world` and BEFORE `_alloc` in drop order!
+    pub_board_buf: Option<PubBoardBuf>,
     /// Shared `hs` device tensor bound by all `g2` & `g2e` buckets across runners when
     /// `hs_cache` is enabled (kept alive after `g2`/`g2e` and before `_alloc` in drop order).
     shared_hs: Option<Arc<SharedHsBuf>>,
@@ -7806,6 +8778,12 @@ fn parse_bucket_list(raw: &str, dedup_sorted: bool) -> Vec<usize> {
 }
 
 fn default_cg_buckets(var: &str, static_trt: bool) -> Vec<usize> {
+    if var == "LATTICE_CG1_BOARD" {
+        return vec![16, 32, 64, 128];
+    }
+    if var == "LATTICE_CG1_WORLD" {
+        return vec![32, 64, 128, 256];
+    }
     if static_trt {
         if var == "LATTICE_CG2" {
             vec![32, 64, 128, 192, 224, 256, 384]
@@ -8253,6 +9231,43 @@ fn arb_root_fp(
     (u128::from(hi.finish()) << 64) | u128::from(lo.finish())
 }
 
+/// Public-board-only turn-start fingerprint for `t1_split_world` whole-batch dedup:
+/// mixes `(roster.hash64, avail, necros, rboard, rterr, rreinf, rscal[..n_scalars], rdur)`
+/// — strictly excluding world-private `rspell` so all `K=4` PIMC worlds sharing a public
+/// turn start collapse to ONE `tier1_board.onnx` evaluation and ONE shared `Trunk` (`Arc<[f16]>`).
+///
+/// Exact coverage proof of all 8 `tier1_board.onnx` inputs:
+/// - `rboard`, `rterr`, `rreinf`, `rscal[..n_scalars]`, `rdur` are hashed directly below.
+/// - `rtbl` (`pack_rtbl_for_roster`), `rnecro` (`pack_rnecro_for_d_unit`), and `rt0_ctx`
+///   (`T0Cache::get_or_eval`) are pure deterministic functions of `(roster, avail, necros)`
+///   (all three hashed below).
+fn arb_pub_board_fp(
+    roster_hash64: u64,
+    avail: [u32; 2],
+    necros: [NecroSpec; 2],
+    turn: &ArbTurnInputs,
+    n_scalars: usize,
+) -> u128 {
+    let mut lo = QualityFixedState::with_seed(0x6172_625f_7075_6231).build_hasher();
+    let mut hi = QualityFixedState::with_seed(0x7075_625f_626f_6172).build_hasher();
+    let spells = is_spells_model(n_scalars);
+    for h in [&mut lo, &mut hi] {
+        roster_hash64.hash(h);
+        avail.hash(h);
+        necros.hash(h);
+        turn.rboard.hash(h);
+        turn.rterr.hash(h);
+        turn.rreinf.hash(h);
+        for x in &turn.rscal[..n_scalars] {
+            x.to_bits().hash(h);
+        }
+        if spells {
+            turn.rdur.hash(h);
+        }
+    }
+    (u128::from(hi.finish()) << 64) | u128::from(lo.finish())
+}
+
 /// Tier-2 cache key for `arb24`: combines [`arb_root_fp`] with node decisions,
 /// projected reinforcements, global scalars, and child slot list.
 fn arb_t2_key<K: Hash>(
@@ -8649,6 +9664,7 @@ impl Graphs {
             false,
             false,
             false,
+            false,
             D_UNIT_LEGACY,
             false,
             1,
@@ -8676,6 +9692,7 @@ impl Graphs {
         arb_roster: bool,
         arb_folded: bool,
         arb_compact: bool,
+        t1_split_world: bool,
         has_t2_energy: bool,
         per_side_necro: bool,
         d_unit: usize,
@@ -8686,7 +9703,22 @@ impl Graphs {
     ) -> Result<(Self, Option<(Arc<SharedHsBuf>, Arc<Mutex<HsCache>>)>)> {
         let pad = (sparse_planes * CELLS) as i32;
         let e = |e: OrtError| anyhow!("{e}");
-        let b1 = cg_buckets_for("LATTICE_CG1", static_trt);
+        let b1 = if t1_split_world {
+            Vec::new()
+        } else {
+            cg_buckets_for("LATTICE_CG1", static_trt)
+        };
+        let (b1_board, b1_world) = if t1_split_world {
+            let bb = cg_buckets_for("LATTICE_CG1_BOARD", static_trt);
+            let bw = cg_buckets_for("LATTICE_CG1_WORLD", static_trt);
+            if bb.is_empty() || bw.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                (bb, bw)
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let b2 = cg2_buckets_for(static_trt, arb_roster);
         let b2e = if has_t2_energy && !b2.is_empty() {
             cg2e_buckets_for(static_trt)
@@ -8694,11 +9726,14 @@ impl Graphs {
             Vec::new()
         };
         ensure!(
-            !b1.is_empty() || !b2.is_empty(),
-            "LATTICE_CG1 and LATTICE_CG2 are both empty"
+            !b1.is_empty() || (!b1_board.is_empty() && !b1_world.is_empty()) || !b2.is_empty(),
+            "tier-1 and LATTICE_CG2 buckets are both empty"
         );
         let kpr = cg_kids_per_row(arb_roster);
         let m1 = *b1.iter().max().unwrap_or(&16);
+        let u_pub = *b1_board.iter().max().unwrap_or(&0);
+        let m1_board = u_pub.max(16);
+        let m1_world = *b1_world.iter().max().unwrap_or(&16);
         let m2 = b2
             .iter()
             .map(|&(r, _)| r)
@@ -8724,6 +9759,8 @@ impl Graphs {
                 tier1_profile_str(b, n_scalars)
             }
         };
+        let p1_board = |u: usize| tier1_board_profile_str_arb(u, n_scalars, d_unit);
+        let p1_world = |u: usize, b: usize| tier1_world_head_profile_str(u, b, c);
         let p2 = |b: usize, t: usize, u: usize| {
             if arb_roster && arb_compact {
                 tier2_profile_str_arb_compact_for(b, t, u, c, n_scalars, d_unit)
@@ -8748,6 +9785,43 @@ impl Graphs {
                 "tier1_cg".to_string()
             };
             let stem = trt_t1_cache_stem(&base, t1_quant);
+            dir.join(trt_cache_name_ext(
+                &stem,
+                sparse_planes,
+                n_scalars,
+                t1_lv,
+                arb_roster,
+                arb_folded,
+                arb_compact,
+                c,
+                d_unit,
+            ))
+        };
+        let t1_board_cache_path = |u: usize| -> PathBuf {
+            let base = if static_trt {
+                format!("tier1_board_st_b{u}")
+            } else {
+                "tier1_board_cg".to_string()
+            };
+            let stem = trt_t1_cache_stem(&base, t1_quant);
+            dir.join(trt_cache_name_ext(
+                &stem,
+                sparse_planes,
+                n_scalars,
+                t1_lv,
+                arb_roster,
+                arb_folded,
+                arb_compact,
+                c,
+                d_unit,
+            ))
+        };
+        let t1_world_cache_path = |b: usize| -> PathBuf {
+            let stem = if static_trt {
+                format!("tier1_world_head_st_u{u_pub}_b{b}")
+            } else {
+                format!("tier1_world_head_cg_u{u_pub}")
+            };
             dir.join(trt_cache_name_ext(
                 &stem,
                 sparse_planes,
@@ -8953,25 +10027,99 @@ impl Graphs {
             ensure_tier2_energy_matches(&sess, c, d_unit, n_scalars)?;
             Ok(sess)
         };
+        let mk1_board_idx_opts =
+            |idx: usize, timing_override: Option<&Path>, max_ws: Option<usize>| -> Result<Session> {
+                let u = b1_board[idx];
+                let p = dir.join("tier1_board.onnx");
+                let cache = t1_board_cache_path(u).to_string_lossy().into_owned();
+                let opts = TrtBuildOpts {
+                    timing_subdir: Some(&arch_sig_t1),
+                    timing_dir_override: timing_override,
+                    max_workspace_bytes: max_ws,
+                };
+                let sess = if static_trt {
+                    let s = p1_board(u);
+                    build_trt_profile_stream_with_opts(
+                        &p, fp16, t1_int8, &cache, &s, &s, &s, true, st, opts,
+                    )?
+                } else {
+                    build_trt_profile_stream_with_opts(
+                        &p,
+                        fp16,
+                        t1_int8,
+                        &cache,
+                        &p1_board(1),
+                        &p1_board(m1_board.min(64)),
+                        &p1_board(m1_board),
+                        true,
+                        st,
+                        opts,
+                    )?
+                };
+                ensure_tier1_board_matches(&sess, c, d_unit, n_scalars)?;
+                Ok(sess)
+            };
+        let mk1_world_idx_opts =
+            |idx: usize, timing_override: Option<&Path>, max_ws: Option<usize>| -> Result<Session> {
+                let b = b1_world[idx];
+                let p = dir.join("tier1_world_head.onnx");
+                let cache = t1_world_cache_path(b).to_string_lossy().into_owned();
+                let opts = TrtBuildOpts {
+                    timing_subdir: Some(&arch_sig_t2),
+                    timing_dir_override: timing_override,
+                    max_workspace_bytes: max_ws,
+                };
+                let sess = if static_trt {
+                    let s = p1_world(u_pub, b);
+                    build_trt_profile_stream_with_opts(
+                        &p, fp16, false, &cache, &s, &s, &s, true, st, opts,
+                    )?
+                } else {
+                    build_trt_profile_stream_with_opts(
+                        &p,
+                        fp16,
+                        false,
+                        &cache,
+                        &p1_world(u_pub, 1),
+                        &p1_world(u_pub, m1_world.min(128)),
+                        &p1_world(u_pub, m1_world),
+                        true,
+                        st,
+                        opts,
+                    )?
+                };
+                ensure_tier1_world_head_matches(&sess, c)?;
+                Ok(sess)
+            };
         let mk1_idx = |idx: usize| -> Result<Session> { mk1_idx_opts(idx, None, None) };
+        let mk1_board_idx = |idx: usize| -> Result<Session> { mk1_board_idx_opts(idx, None, None) };
+        let mk1_world_idx = |idx: usize| -> Result<Session> { mk1_world_idx_opts(idx, None, None) };
         let mk2_idx = |idx: usize| -> Result<Session> { mk2_idx_opts(idx, None, None) };
         let mk2e_idx = |idx: usize| -> Result<Session> { mk2e_idx_opts(idx, None, None) };
         let static_cold = static_trt
             && !caches_warm
             && !(b1.iter().all(|&b| trt_cache_has_engine(&t1_cache_path(b)))
+                && b1_board
+                    .iter()
+                    .all(|&u| trt_cache_has_engine(&t1_board_cache_path(u)))
+                && b1_world
+                    .iter()
+                    .all(|&b| trt_cache_has_engine(&t1_world_cache_path(b)))
                 && b2
                     .iter()
                     .all(|&(b, t)| trt_cache_has_engine(&t2_cache_path(b, t)))
                 && b2e.iter().all(|&b| trt_cache_has_engine(&t2e_cache_path(b))));
-        let (s1_list, s2_list, s2e_list) = if static_cold {
+        let (s1_list, s1_board_list, s1_world_list, s2_list, s2e_list) = if static_cold {
             let build_threads = trt_build_threads();
             let shared_tc = trt_timing_cache_dir_for_arch(
                 &dir.join(if !b1.is_empty() {
                     "tier1.onnx"
+                } else if !b1_board.is_empty() {
+                    "tier1_board.onnx"
                 } else {
                     "tier2.onnx"
                 }),
-                Some(if !b1.is_empty() {
+                Some(if !b1.is_empty() || !b1_board.is_empty() {
                     &arch_sig_t1
                 } else {
                     &arch_sig_t2
@@ -8979,13 +10127,21 @@ impl Graphs {
             );
             // When the arch timing cache has not been populated yet, build serially once
             // so all static buckets write into a single complete `.timing` file; on every
-            // subsequent generation (`tc_warm == true`), build `b1[0]` serially and fan out
-            // the remaining buckets across `LATTICE_TRT_BUILD_THREADS`.
+            // subsequent generation (`tc_warm == true`), build the first tier-1 bucket serially
+            // and fan out the remaining buckets across `LATTICE_TRT_BUILD_THREADS`.
             let tc_warm = shared_tc.as_deref().is_some_and(dir_has_timing_file);
             if build_threads <= 1 || !tc_warm {
                 let mut s1 = Vec::with_capacity(b1.len());
                 for i in 0..b1.len() {
                     s1.push(mk1_idx(i)?);
+                }
+                let mut s1_board = Vec::with_capacity(b1_board.len());
+                for i in 0..b1_board.len() {
+                    s1_board.push(mk1_board_idx(i)?);
+                }
+                let mut s1_world = Vec::with_capacity(b1_world.len());
+                for i in 0..b1_world.len() {
+                    s1_world.push(mk1_world_idx(i)?);
                 }
                 let mut s2 = Vec::with_capacity(b2.len());
                 for i in 0..b2.len() {
@@ -8995,7 +10151,7 @@ impl Graphs {
                 for i in 0..b2e.len() {
                     s2e.push(mk2e_idx(i)?);
                 }
-                (s1, s2, s2e)
+                (s1, s1_board, s1_world, s2, s2e)
             } else if !b1.is_empty() {
                 let first1 = mk1_idx(0)?;
                 let rem1 = b1.len().saturating_sub(1);
@@ -9016,7 +10172,33 @@ impl Graphs {
                 )?;
                 let s2e = s2_all.split_off(b2.len());
                 let s1: Vec<Session> = Some(first1).into_iter().chain(rest1).collect();
-                (s1, s2_all, s2e)
+                (s1, Vec::new(), Vec::new(), s2_all, s2e)
+            } else if !b1_board.is_empty() {
+                let first_board = mk1_board_idx(0)?;
+                let rem_board = b1_board.len().saturating_sub(1);
+                let n_w = b1_world.len();
+                let n_2 = b2.len();
+                let ws_cap = Some(COLD_PARALLEL_MAX_WORKSPACE_BYTES);
+                let (rest_board, mut other_all) = build_cold_static_parallel(
+                    rem_board,
+                    &|i, td| mk1_board_idx_opts(i + 1, td, ws_cap),
+                    n_w + n_2 + b2e.len(),
+                    &|j, td| {
+                        if j < n_w {
+                            mk1_world_idx_opts(j, td, ws_cap)
+                        } else if j < n_w + n_2 {
+                            mk2_idx_opts(j - n_w, td, ws_cap)
+                        } else {
+                            mk2e_idx_opts(j - n_w - n_2, td, ws_cap)
+                        }
+                    },
+                    build_threads,
+                    shared_tc.as_deref(),
+                )?;
+                let mut s2_all = other_all.split_off(n_w);
+                let s2e = s2_all.split_off(n_2);
+                let s1_board: Vec<Session> = Some(first_board).into_iter().chain(rest_board).collect();
+                (Vec::new(), s1_board, other_all, s2_all, s2e)
             } else {
                 let first2 = mk2_idx(0)?;
                 let rem2 = b2.len().saturating_sub(1);
@@ -9037,7 +10219,7 @@ impl Graphs {
                 )?;
                 let s2e = rest_all.split_off(rem2);
                 let s2: Vec<Session> = Some(first2).into_iter().chain(rest_all).collect();
-                (Vec::new(), s2, s2e)
+                (Vec::new(), Vec::new(), Vec::new(), s2, s2e)
             }
         } else {
             // Deserialize/build the first session of each tier serially before parallel workers run:
@@ -9045,32 +10227,50 @@ impl Graphs {
             // - In warm static mode (and on any fresh process), this guarantees ORT registers its
             //   global `"trt.plugins"` domain once on a single thread before parallel workers run.
             let first1 = (!b1.is_empty()).then(|| mk1_idx(0)).transpose()?;
+            let first1_board = (!b1_board.is_empty()).then(|| mk1_board_idx(0)).transpose()?;
+            let first1_world = (!b1_world.is_empty()).then(|| mk1_world_idx(0)).transpose()?;
             let first2 = (!b2.is_empty()).then(|| mk2_idx(0)).transpose()?;
             let first2e = (!b2e.is_empty()).then(|| mk2e_idx(0)).transpose()?;
             let rem1 = b1.len().saturating_sub(1);
+            let rem1_board = b1_board.len().saturating_sub(1);
+            let rem1_world = b1_world.len().saturating_sub(1);
             let rem2 = b2.len().saturating_sub(1);
             let rem2e = b2e.len().saturating_sub(1);
-            let (rest1, mut rest2_all) = deserialize_indexed_parallel(
-                rem1,
-                &|i| mk1_idx(i + 1),
-                rem2 + rem2e,
+            let (mut rest1_all, mut rest2_all) = deserialize_indexed_parallel(
+                rem1 + rem1_board,
                 &|i| {
-                    if i < rem2 {
-                        mk2_idx(i + 1)
+                    if i < rem1 {
+                        mk1_idx(i + 1)
                     } else {
-                        mk2e_idx(i - rem2 + 1)
+                        mk1_board_idx(i - rem1 + 1)
+                    }
+                },
+                rem1_world + rem2 + rem2e,
+                &|i| {
+                    if i < rem1_world {
+                        mk1_world_idx(i + 1)
+                    } else if i < rem1_world + rem2 {
+                        mk2_idx(i - rem1_world + 1)
+                    } else {
+                        mk2e_idx(i - rem1_world - rem2 + 1)
                     }
                 },
                 trt_load_threads(),
             )?;
-            let rest2e = rest2_all.split_off(rem2);
-            let s1: Vec<Session> = first1.into_iter().chain(rest1).collect();
-            let s2: Vec<Session> = first2.into_iter().chain(rest2_all).collect();
+            let rest1_board = rest1_all.split_off(rem1);
+            let mut rest2_tail = rest2_all.split_off(rem1_world);
+            let rest2e = rest2_tail.split_off(rem2);
+            let s1: Vec<Session> = first1.into_iter().chain(rest1_all).collect();
+            let s1_board: Vec<Session> = first1_board.into_iter().chain(rest1_board).collect();
+            let s1_world: Vec<Session> = first1_world.into_iter().chain(rest2_all).collect();
+            let s2: Vec<Session> = first2.into_iter().chain(rest2_tail).collect();
             let s2e: Vec<Session> = first2e.into_iter().chain(rest2e).collect();
-            (s1, s2, s2e)
+            (s1, s1_board, s1_world, s2, s2e)
         };
         let alloc_sess = s1_list
             .first()
+            .or_else(|| s1_board_list.first())
+            .or_else(|| s1_world_list.first())
             .or_else(|| s2_list.first())
             .expect("at least one graph session");
         let mem = MemoryInfo::new(
@@ -9286,7 +10486,16 @@ impl Graphs {
         } else {
             None
         };
+        // Declare `pub_board_buf` BEFORE `g1_board`/`g1_world` so early `?` returns drop
+        // all `IoBinding` views referencing `pub_board_buf` BEFORE freeing its CUDA tensors!
+        let pub_board_buf = if !b1_board.is_empty() && !b1_world.is_empty() {
+            Some(PubBoardBuf::new(&alloc, &cuda, u_pub, c)?)
+        } else {
+            None
+        };
         let mut s1_iter = s1_list.into_iter();
+        let mut s1_board_iter = s1_board_list.into_iter();
+        let mut s1_world_iter = s1_world_list.into_iter();
         let mut s2_iter = s2_list.into_iter();
         let mut s2e_iter = s2e_list.into_iter();
         let mut g1 = Vec::new();
@@ -9417,6 +10626,163 @@ impl Graphs {
                 g.run(true)?;
             }
             g1.push(g);
+        }
+        let mut g1_board = Vec::new();
+        let mut g1_world = Vec::new();
+        if let Some(ref pub_buf) = pub_board_buf {
+            for &u in &b1_board {
+                let sess = s1_board_iter.next().expect("tier-1 board bucket session");
+                let (offs, in_bytes) = t1_board_slab_layout(u, n_scalars, d_unit);
+                let in_slab_alloc = DeviceSlab::new(&alloc, in_bytes)?;
+                let in_slab = in_slab_alloc.desc();
+                let keep = vec![in_slab_alloc.tensor.into_dyn()];
+                let mut bind = sess.create_binding().map_err(e)?;
+                let mut dev = GraphDev::default();
+                let init = vec![0u8; in_slab.bytes];
+                cuda.h2d(in_slab.dev_ptr, &init)?;
+                cuda.sync()?;
+                // SAFETY: `keep` owns `in_slab_alloc`, and `pub_board_buf` outlives `g1_board`
+                // both on early `?` return (reverse local drop order) and in `Graphs` field drop order.
+                unsafe {
+                    dev.rboard =
+                        bind_slab_input::<i32>(&mut bind, "rboard", in_slab, offs.rboard, &[u, CELLS])?;
+                    dev.rterr =
+                        bind_slab_input::<i32>(&mut bind, "rterr", in_slab, offs.rterr, &[u, CELLS])?;
+                    dev.rscal = bind_slab_input::<f32>(
+                        &mut bind,
+                        "rscal",
+                        in_slab,
+                        offs.rscal,
+                        &[u, n_scalars],
+                    )?;
+                    dev.rreinf = bind_slab_input::<f32>(
+                        &mut bind,
+                        "rreinf",
+                        in_slab,
+                        offs.rreinf,
+                        &[u, MAX_ROSTER_SLOTS, 2],
+                    )?;
+                    dev.rtbl = bind_slab_input::<f32>(
+                        &mut bind,
+                        "rtbl",
+                        in_slab,
+                        offs.rtbl,
+                        &[u, MAX_ROSTER_SLOTS, d_unit],
+                    )?;
+                    dev.rt0_ctx = bind_slab_input::<f32>(
+                        &mut bind,
+                        "rt0_ctx",
+                        in_slab,
+                        offs.rt0_ctx,
+                        &[u, T0_CTX_DIM],
+                    )?;
+                    dev.rnecro = bind_slab_input::<f32>(
+                        &mut bind,
+                        "rnecro",
+                        in_slab,
+                        offs.rnecro,
+                        &[u, 2, d_unit],
+                    )?;
+                    dev.rdur = bind_slab_input::<u8>(
+                        &mut bind,
+                        "rdur",
+                        in_slab,
+                        offs.rdur,
+                        &[u, CELLS, RDUR_CHANNELS],
+                    )?;
+                    dev.h = bind_slab_output::<f16>(
+                        &mut bind,
+                        "h",
+                        pub_buf.h_slab,
+                        0,
+                        &[u, c, MAPN, MAPN],
+                    )?;
+                    let _ = bind_slab_output::<f32>(
+                        &mut bind,
+                        "r_bias_pub",
+                        pub_buf.r_bias_slab,
+                        0,
+                        &[u, c],
+                    )?;
+                }
+                let mut g = Graph {
+                    rows: u,
+                    kids: 0,
+                    trunks: 0,
+                    sess,
+                    bind,
+                    dev,
+                    in_slab,
+                    out_slab: SlabDesc::default(),
+                    offs,
+                    _keep: keep,
+                };
+                for _ in 0..3 {
+                    g.run(true)?;
+                }
+                g1_board.push(g);
+            }
+            for &b in &b1_world {
+                let sess = s1_world_iter.next().expect("tier-1 world bucket session");
+                let (offs, in_bytes, out_bytes) = t1_world_slab_layout(b);
+                let in_slab_alloc = DeviceSlab::new(&alloc, in_bytes)?;
+                let out_slab_alloc = DeviceSlab::new(&alloc, out_bytes)?;
+                let in_slab = in_slab_alloc.desc();
+                let out_slab = out_slab_alloc.desc();
+                let keep = vec![
+                    in_slab_alloc.tensor.into_dyn(),
+                    out_slab_alloc.tensor.into_dyn(),
+                ];
+                let mut bind = sess.create_binding().map_err(e)?;
+                let mut dev = GraphDev::default();
+                let init = vec![0u8; in_slab.bytes];
+                cuda.h2d(in_slab.dev_ptr, &init)?;
+                cuda.sync()?;
+                // SAFETY: `keep` owns `in_slab_alloc`/`out_slab_alloc`, and `pub_board_buf`
+                // outlives `g1_world` both on early `?` return and in `Graphs` field drop order.
+                unsafe {
+                    let _ = bind_slab_input::<f16>(
+                        &mut bind,
+                        "h_pub",
+                        pub_buf.h_slab,
+                        0,
+                        &[u_pub, c, MAPN, MAPN],
+                    )?;
+                    let _ = bind_slab_input::<f32>(
+                        &mut bind,
+                        "r_bias_pub",
+                        pub_buf.r_bias_slab,
+                        0,
+                        &[u_pub, c],
+                    )?;
+                    dev.pub_idx =
+                        bind_slab_input::<i32>(&mut bind, "pub_idx", in_slab, offs.pub_idx, &[b])?;
+                    dev.rspell = bind_slab_input::<u8>(
+                        &mut bind,
+                        "rspell",
+                        in_slab,
+                        offs.rspell,
+                        &[b, RSPELL_CHANNELS, NUM_SPELLS],
+                    )?;
+                    dev.v1 = bind_slab_output::<f32>(&mut bind, "v1", out_slab, offs.v1, &[b])?;
+                }
+                let mut g = Graph {
+                    rows: b,
+                    kids: 0,
+                    trunks: u_pub,
+                    sess,
+                    bind,
+                    dev,
+                    in_slab,
+                    out_slab,
+                    offs,
+                    _keep: keep,
+                };
+                for _ in 0..3 {
+                    g.run(true)?;
+                }
+                g1_world.push(g);
+            }
         }
         let mut g2 = Vec::new();
         for &(b, t) in &b2 {
@@ -9895,9 +11261,13 @@ impl Graphs {
             g2e.push(g);
         }
         g1.sort_by_key(|g| g.rows);
+        g1_board.sort_by_key(|g| g.rows);
+        g1_world.sort_by_key(|g| g.rows);
         g2.sort_by_key(|g| (g.rows, g.kids));
         g2e.sort_by_key(|g| g.rows);
         let g1_rows = g1.iter().map(|g| g.rows).collect();
+        let g1_board_rows = g1_board.iter().map(|g| g.rows).collect();
+        let g1_world_rows = g1_world.iter().map(|g| g.rows).collect();
         let g2e_rows = g2e.iter().map(|g| g.rows).collect();
         let (shared_hs, hs_cache) = match &shared_pair {
             Some((buf, cache)) => (Some(buf.clone()), Some(cache.clone())),
@@ -9908,6 +11278,10 @@ impl Graphs {
                 cuda,
                 g1,
                 g1_rows,
+                g1_board,
+                g1_board_rows,
+                g1_world,
+                g1_world_rows,
                 g2,
                 g2e,
                 g2e_rows,
@@ -9920,6 +11294,7 @@ impl Graphs {
                 arb_compact,
                 per_side_necro,
                 d_unit,
+                pub_board_buf,
                 shared_hs,
                 _alloc: alloc,
             },
@@ -10924,6 +12299,509 @@ impl Graphs {
             off = end;
             replays += 1;
         }
+        Ok(replays)
+    }
+
+    /// Wave-24 split Tier-1 CUDA-graph replay (`tier1_board.onnx` + `tier1_world_head.onnx`)
+    /// with whole-batch public-board deduplication, zero-D2D [`PubBoardBuf`] handoff, optional
+    /// GPU-direct `HsCache` D2D on the contiguous `[0..n_pub_tr)` unique prefix, and shared
+    /// `Arc<[f16]>` `Trunk` clones across all worlds sharing a public board.
+    #[allow(clippy::too_many_arguments)]
+    fn tier1_arb_split(
+        &mut self,
+        n1: usize,
+        n1_trunks: usize,
+        arb: &ArbBatch,
+        rscal: &[f32],
+        scratch: &mut RunScratch,
+    ) -> Result<usize> {
+        let Some(ref pub_buf) = self.pub_board_buf else {
+            return Ok(0);
+        };
+        if self.g1_board_rows.is_empty() || self.g1_world_rows.is_empty() {
+            return Ok(0);
+        }
+        let u_cap = pub_buf.u_cap;
+        let pub_h_ptr = pub_buf.h_ptr;
+        let hw = self.c * CELLS;
+        let ns = self.n_scalars;
+        let d_unit = self.d_unit;
+        let n1_tr = n1_trunks.min(n1);
+        scratch.out_v1.resize(n1, 0.0);
+        scratch.out_h.clear();
+        scratch.out_h_flat.clear();
+        scratch.split_out_h_opt.clear();
+        scratch.split_out_h_opt.resize(n1_tr, None);
+
+        fill_split_pub_fps(arb, rscal, n1, ns, &mut scratch.split_pub_fps);
+        let waves = plan_split_t1_waves(&scratch.split_pub_fps, n1, n1_tr, u_cap);
+        let use_d2d = hs_d2d_on()
+            && self.hs_cache.is_some()
+            && self.shared_hs.is_some()
+            && n1_tr > 0
+            && arb.t1_hs_meta.len() >= n1_tr;
+        let one = one_stream();
+        let board_row_bytes = t1_arb_board_row_bytes(ns, d_unit);
+        let mut replays = 0usize;
+
+        for wave in &waves {
+            let n_pub = wave.pub_src_rows.len();
+            let n_pub_tr = wave.n_pub_tr;
+            let n_w = wave.world_rows.len();
+            T1_SPLIT_STATS[0].fetch_add(n_pub as u64, Relaxed);
+            T1_SPLIT_STATS[1].fetch_add(n_w as u64, Relaxed);
+            let mut in_ns = 0u64;
+            let mut run_ns = 0u64;
+            let mut out_ns = 0u64;
+
+            // 1. Pack `n_pub` unique public board rows -> 1 slab H2D DMA -> replay `g1_board`.
+            let (b_idx, take_pub) = pick_tier1_chunk(n_pub, &self.g1_board_rows)
+                .expect("n_pub <= u_cap fits g1_board bucket");
+            debug_assert_eq!(take_pub, n_pub);
+            let t_bin = Instant::now();
+            {
+                let g_board = &mut self.g1_board[b_idx];
+                let b_u = g_board.rows;
+                let active_need = n_pub * board_row_bytes + 8 * SLAB_ALIGN;
+                if should_use_active_slice_h2d(n_pub, b_u, board_row_bytes)
+                    && self.cuda.pin_in_avail() >= active_need
+                {
+                    let pack_one = |dst: usize, bytes: usize, f: &dyn Fn(*mut u8)| -> Result<()> {
+                        let (pin_off, base) = self
+                            .cuda
+                            .pin_in_reserve(bytes)
+                            .expect("pin_in_avail pre-check guarantees active-slice board staging");
+                        f(base);
+                        self.cuda.h2d_commit_pin(dst, pin_off, bytes)
+                    };
+                    pack_one(g_board.dev.rboard, n_pub * CELLS * size_of::<i32>(), &|base| {
+                        // SAFETY: `base` points to `n_pub * CELLS * 4` 256B-aligned bytes in `pin_in`.
+                        unsafe {
+                            pack_slab_u8_to_i32_indexed(
+                                base,
+                                0,
+                                &arb.rboard,
+                                CELLS,
+                                &wave.pub_src_rows,
+                                n_pub,
+                            );
+                        }
+                    })?;
+                    pack_one(g_board.dev.rterr, n_pub * CELLS * size_of::<i32>(), &|base| {
+                        // SAFETY: `base` points to `n_pub * CELLS * 4` 256B-aligned bytes in `pin_in`.
+                        unsafe {
+                            pack_slab_u8_to_i32_indexed(
+                                base,
+                                0,
+                                &arb.rterr,
+                                CELLS,
+                                &wave.pub_src_rows,
+                                n_pub,
+                            );
+                        }
+                    })?;
+                    pack_one(g_board.dev.rscal, n_pub * ns * size_of::<f32>(), &|base| {
+                        // SAFETY: `base` points to `n_pub * ns * 4` 256B-aligned bytes in `pin_in`.
+                        unsafe {
+                            pack_slab_copy_indexed(
+                                base,
+                                0,
+                                rscal,
+                                ns,
+                                &wave.pub_src_rows,
+                                n_pub,
+                            );
+                        }
+                    })?;
+                    pack_one(
+                        g_board.dev.rreinf,
+                        n_pub * MAX_ROSTER_SLOTS * 2 * size_of::<f32>(),
+                        &|base| {
+                            // SAFETY: `base` points to `n_pub * 48 * 4` 256B-aligned bytes in `pin_in`.
+                            unsafe {
+                                pack_slab_u8_to_f32_indexed(
+                                    base,
+                                    0,
+                                    &arb.rreinf,
+                                    MAX_ROSTER_SLOTS * 2,
+                                    &wave.pub_src_rows,
+                                    n_pub,
+                                );
+                            }
+                        },
+                    )?;
+                    pack_one(
+                        g_board.dev.rtbl,
+                        n_pub * MAX_ROSTER_SLOTS * d_unit * size_of::<f32>(),
+                        &|base| {
+                            // SAFETY: `base` points to `n_pub * 24 * d_unit * 4` bytes in `pin_in`.
+                            unsafe {
+                                pack_slab_t1_rtbl_indexed(
+                                    base,
+                                    0,
+                                    &arb.t1_t0,
+                                    &wave.pub_src_rows,
+                                    n_pub,
+                                    d_unit,
+                                );
+                            }
+                        },
+                    )?;
+                    pack_one(
+                        g_board.dev.rt0_ctx,
+                        n_pub * T0_CTX_DIM * size_of::<f32>(),
+                        &|base| {
+                            // SAFETY: `base` points to `n_pub * 32 * 4` bytes in `pin_in`.
+                            unsafe {
+                                pack_slab_t1_ctx_indexed(
+                                    base,
+                                    0,
+                                    &arb.t1_t0,
+                                    &wave.pub_src_rows,
+                                    n_pub,
+                                );
+                            }
+                        },
+                    )?;
+                    pack_one(
+                        g_board.dev.rnecro,
+                        n_pub * 2 * d_unit * size_of::<f32>(),
+                        &|base| {
+                            // SAFETY: `base` points to `n_pub * 2 * d_unit * 4` bytes in `pin_in`.
+                            unsafe {
+                                pack_slab_t1_rnecro_indexed(
+                                    base,
+                                    0,
+                                    &arb.t1_t0,
+                                    &wave.pub_src_rows,
+                                    n_pub,
+                                    d_unit,
+                                );
+                            }
+                        },
+                    )?;
+                    pack_one(g_board.dev.rdur, n_pub * RDUR_LEN, &|base| {
+                        // SAFETY: `base` points to `n_pub * RDUR_LEN` bytes in `pin_in`.
+                        unsafe {
+                            pack_slab_copy_indexed(
+                                base,
+                                0,
+                                &arb.rdur,
+                                RDUR_LEN,
+                                &wave.pub_src_rows,
+                                n_pub,
+                            );
+                        }
+                    })?;
+                } else if let Some((pin_off, base)) =
+                    self.cuda.pin_in_reserve(g_board.in_slab.bytes)
+                {
+                    // SAFETY: `base` points to `g_board.in_slab.bytes` writable 256B-aligned bytes in `pin_in`.
+                    unsafe {
+                        pack_slab_u8_to_i32_indexed(
+                            base,
+                            g_board.offs.rboard,
+                            &arb.rboard,
+                            CELLS,
+                            &wave.pub_src_rows,
+                            b_u,
+                        );
+                        pack_slab_u8_to_i32_indexed(
+                            base,
+                            g_board.offs.rterr,
+                            &arb.rterr,
+                            CELLS,
+                            &wave.pub_src_rows,
+                            b_u,
+                        );
+                        pack_slab_copy_indexed(
+                            base,
+                            g_board.offs.rscal,
+                            rscal,
+                            ns,
+                            &wave.pub_src_rows,
+                            b_u,
+                        );
+                        pack_slab_u8_to_f32_indexed(
+                            base,
+                            g_board.offs.rreinf,
+                            &arb.rreinf,
+                            MAX_ROSTER_SLOTS * 2,
+                            &wave.pub_src_rows,
+                            b_u,
+                        );
+                        pack_slab_t1_rtbl_indexed(
+                            base,
+                            g_board.offs.rtbl,
+                            &arb.t1_t0,
+                            &wave.pub_src_rows,
+                            b_u,
+                            d_unit,
+                        );
+                        pack_slab_t1_ctx_indexed(
+                            base,
+                            g_board.offs.rt0_ctx,
+                            &arb.t1_t0,
+                            &wave.pub_src_rows,
+                            b_u,
+                        );
+                        pack_slab_t1_rnecro_indexed(
+                            base,
+                            g_board.offs.rnecro,
+                            &arb.t1_t0,
+                            &wave.pub_src_rows,
+                            b_u,
+                            d_unit,
+                        );
+                        pack_slab_copy_indexed(
+                            base,
+                            g_board.offs.rdur,
+                            &arb.rdur,
+                            RDUR_LEN,
+                            &wave.pub_src_rows,
+                            b_u,
+                        );
+                    }
+                    self.cuda.h2d_commit_pin(
+                        g_board.in_slab.dev_ptr,
+                        pin_off,
+                        g_board.in_slab.bytes,
+                    )?;
+                } else {
+                    gather_plain_split_board_inputs(
+                        arb,
+                        rscal,
+                        &wave.pub_src_rows,
+                        ns,
+                        d_unit,
+                        scratch,
+                    );
+                    self.cuda.h2d(g_board.dev.rboard, &scratch.widen_i32_a)?;
+                    self.cuda.h2d(g_board.dev.rterr, &scratch.widen_i32_b)?;
+                    self.cuda.h2d(g_board.dev.rscal, &scratch.split_rscal)?;
+                    self.cuda.h2d(g_board.dev.rreinf, &scratch.widen_f32_a)?;
+                    self.cuda.h2d(g_board.dev.rtbl, &scratch.widen_f32_b)?;
+                    self.cuda.h2d(g_board.dev.rt0_ctx, &scratch.widen_f32_c)?;
+                    self.cuda.h2d(g_board.dev.rnecro, &scratch.widen_f32_d)?;
+                    self.cuda.h2d(g_board.dev.rdur, &scratch.split_rdur)?;
+                }
+                if !one {
+                    self.cuda.sync()?;
+                }
+                in_ns += t_bin.elapsed().as_nanos() as u64;
+                let t_brun = Instant::now();
+                g_board.run(!one)?;
+                run_ns += t_brun.elapsed().as_nanos() as u64;
+            }
+
+            // 2. Pack `pub_idx[0..n_w]` (padded tail `0`) + `rspell[0..n_w]` -> replay `g1_world`
+            //    (chunked if `n_w > max_world_bucket`), queueing `v1` D2H right after each chunk.
+            scratch.split_wave_v1.resize(n_w, 0.0);
+            let mut w_off = 0usize;
+            while let Some((w_idx, take_w)) = pick_tier1_chunk(n_w - w_off, &self.g1_world_rows) {
+                let w_end = w_off + take_w;
+                let g_world = &mut self.g1_world[w_idx];
+                let b_w = g_world.rows;
+                let pub_idx_s = &wave.pub_idx[w_off..w_end];
+                let w_rows_s = &wave.world_rows[w_off..w_end];
+                let t_win = Instant::now();
+                let mut used_pin_in = false;
+                let active_need = b_w * size_of::<i32>() + take_w * RSPELL_LEN + 2 * SLAB_ALIGN;
+                if should_use_active_slice_h2d(take_w, b_w, RSPELL_LEN)
+                    && self.cuda.pin_in_avail() >= active_need
+                {
+                    let ok = self
+                        .cuda
+                        .h2d_pin_i32_padded(g_world.dev.pub_idx, pub_idx_s, b_w, 0)?;
+                    debug_assert!(ok, "pin_in_avail pre-check guarantees world pub_idx staging");
+                    let rspell_bytes = take_w * RSPELL_LEN;
+                    let (pin_off, base) = self
+                        .cuda
+                        .pin_in_reserve(rspell_bytes)
+                        .expect("pin_in_avail pre-check guarantees world rspell staging");
+                    // SAFETY: `base` points to `take_w * RSPELL_LEN` 256B-aligned bytes in `pin_in`.
+                    unsafe {
+                        pack_slab_copy_indexed(
+                            base,
+                            0,
+                            &arb.rspell,
+                            RSPELL_LEN,
+                            w_rows_s,
+                            take_w,
+                        );
+                    }
+                    self.cuda
+                        .h2d_commit_pin(g_world.dev.rspell, pin_off, rspell_bytes)?;
+                    used_pin_in = true;
+                } else if let Some((pin_off, base)) =
+                    self.cuda.pin_in_reserve(g_world.in_slab.bytes)
+                {
+                    // SAFETY: `base` points to `g_world.in_slab.bytes` writable 256B-aligned bytes in `pin_in`.
+                    unsafe {
+                        pack_slab_i32_tail(base, g_world.offs.pub_idx, pub_idx_s, b_w, 0);
+                        pack_slab_copy_indexed(
+                            base,
+                            g_world.offs.rspell,
+                            &arb.rspell,
+                            RSPELL_LEN,
+                            w_rows_s,
+                            b_w,
+                        );
+                    }
+                    self.cuda.h2d_commit_pin(
+                        g_world.in_slab.dev_ptr,
+                        pin_off,
+                        g_world.in_slab.bytes,
+                    )?;
+                    used_pin_in = true;
+                } else {
+                    scratch.widen_i32_a.clear();
+                    scratch.widen_i32_a.extend_from_slice(pub_idx_s);
+                    scratch.widen_i32_a.resize(b_w, 0);
+                    scratch.split_rspell.clear();
+                    scratch.split_rspell.reserve(take_w * RSPELL_LEN);
+                    for &r in w_rows_s {
+                        scratch
+                            .split_rspell
+                            .extend_from_slice(&arb.rspell[r * RSPELL_LEN..(r + 1) * RSPELL_LEN]);
+                    }
+                    self.cuda.h2d(g_world.dev.pub_idx, &scratch.widen_i32_a)?;
+                    self.cuda.h2d(g_world.dev.rspell, &scratch.split_rspell)?;
+                }
+                if !one {
+                    self.cuda.sync()?;
+                }
+                in_ns += t_win.elapsed().as_nanos() as u64;
+                let t_wrun = Instant::now();
+                g_world.run(!one)?;
+                run_ns += t_wrun.elapsed().as_nanos() as u64;
+                let t_wout = Instant::now();
+                self.cuda
+                    .d2h(&mut scratch.split_wave_v1[w_off..w_end], g_world.dev.v1)?;
+                if w_end < n_w && (!one || !used_pin_in) {
+                    self.cuda.sync()?;
+                }
+                out_ns += t_wout.elapsed().as_nanos() as u64;
+                w_off = w_end;
+            }
+
+            // 3. Optional `HS_D2D` on contiguous `0..n_pub_tr` + D2H of `PubBoardBuf.h[0..n_pub_tr]`
+            //    + ONE `cu.sync()` + materialize ONE `Trunk` (`Arc<[f16]>`) per unique public board!
+            let t_out = Instant::now();
+            scratch.split_wave_trunks.clear();
+            if use_d2d && n_pub_tr > 0 {
+                let hc_arc = self.hs_cache.as_ref().expect("hs_cache enabled");
+                let sh_ptr = self.shared_hs.as_ref().expect("shared_hs enabled").dev_ptr;
+                let d2d_slots = &mut self.hs_batch.d2d_slots;
+                {
+                    let mut hc = hc_arc.lock().unwrap_or_else(|p| p.into_inner());
+                    hc.acquire_d2d(n_pub_tr, d2d_slots);
+                }
+                let res = (|| -> Result<()> {
+                    if !d2d_slots.is_empty() {
+                        Self::d2d_h_runs(&self.cuda, d2d_slots, sh_ptr, pub_h_ptr, hw)?;
+                    }
+                    let h_pin_off = self.cuda.d2h_pin_f16(pub_h_ptr, n_pub_tr * hw)?;
+                    if h_pin_off.is_none() {
+                        ensure_len(&mut scratch.t1_h, n_pub_tr * hw, f16::ZERO);
+                        self.cuda
+                            .d2h(&mut scratch.t1_h[..n_pub_tr * hw], pub_h_ptr)?;
+                    }
+                    self.cuda.sync()?;
+                    if let Some(pin_off) = h_pin_off {
+                        self.cuda.read_trunks_from_pin(
+                            pin_off,
+                            n_pub_tr,
+                            hw,
+                            &mut scratch.split_wave_trunks,
+                        );
+                    } else {
+                        scratch.split_wave_trunks.extend(
+                            scratch.t1_h[..n_pub_tr * hw].chunks(hw).map(Trunk::from),
+                        );
+                    }
+                    Ok(())
+                })();
+                let ok = res.is_ok();
+                let d2d_n = d2d_slots.len();
+                if ok && d2d_n > 0 {
+                    scratch.split_pub_hs_meta.clear();
+                    scratch.split_pub_hs_meta.reserve(d2d_n);
+                    for &src_row in &wave.pub_src_rows[..d2d_n] {
+                        scratch.split_pub_hs_meta.push(arb.t1_hs_meta[src_row]);
+                    }
+                }
+                {
+                    let mut hc = hc_arc.lock().unwrap_or_else(|p| p.into_inner());
+                    hc.release_d2d(
+                        d2d_slots,
+                        &scratch.split_wave_trunks[..if ok { d2d_n } else { 0 }],
+                        if ok {
+                            Some(&scratch.split_pub_hs_meta[..d2d_n])
+                        } else {
+                            None
+                        },
+                        false,
+                        ok,
+                    );
+                }
+                d2d_slots.clear();
+                if ok && d2d_n > 0 {
+                    HS_D2D_STATS[0].fetch_add(d2d_n as u64, Relaxed);
+                }
+                res?;
+            } else {
+                let h_pin_off = if n_pub_tr > 0 {
+                    let p = self.cuda.d2h_pin_f16(pub_h_ptr, n_pub_tr * hw)?;
+                    if p.is_none() {
+                        ensure_len(&mut scratch.t1_h, n_pub_tr * hw, f16::ZERO);
+                        self.cuda
+                            .d2h(&mut scratch.t1_h[..n_pub_tr * hw], pub_h_ptr)?;
+                    }
+                    p
+                } else {
+                    None
+                };
+                self.cuda.sync()?;
+                if n_pub_tr > 0 {
+                    if let Some(pin_off) = h_pin_off {
+                        self.cuda.read_trunks_from_pin(
+                            pin_off,
+                            n_pub_tr,
+                            hw,
+                            &mut scratch.split_wave_trunks,
+                        );
+                    } else {
+                        scratch.split_wave_trunks.extend(
+                            scratch.t1_h[..n_pub_tr * hw].chunks(hw).map(Trunk::from),
+                        );
+                    }
+                }
+            }
+
+            // 4. Scatter `v1` and clone shared `Arc<[f16]>` `Trunk` into every world row `i < n1_tr`.
+            for (k, &orig_row) in wave.world_rows.iter().enumerate() {
+                scratch.out_v1[orig_row] = scratch.split_wave_v1[k];
+                if orig_row < n1_tr {
+                    scratch.split_out_h_opt[orig_row] =
+                        Some(scratch.split_wave_trunks[wave.pub_idx[k] as usize].clone());
+                }
+            }
+            out_ns += t_out.elapsed().as_nanos() as u64;
+            GRAPH_PROF[0].fetch_add(in_ns, Relaxed);
+            GRAPH_PROF[1].fetch_add(run_ns, Relaxed);
+            GRAPH_PROF[2].fetch_add(out_ns, Relaxed);
+            replays += 1;
+        }
+
+        scratch.out_h.clear();
+        scratch.out_h.reserve(n1_tr);
+        for t in scratch.split_out_h_opt.drain(..) {
+            scratch
+                .out_h
+                .push(t.expect("split tier-1 trunk materialized"));
+        }
+        scratch.split_wave_trunks.clear();
         Ok(replays)
     }
 
@@ -12192,6 +14070,11 @@ fn merge_jobs(
                         .t1_hs_meta
                         .extend_from_slice(&src_a.t1_hs_meta[..m1_tr]);
                 }
+                if src_a.t1_pub_fp.len() >= m1_tr {
+                    dst_a
+                        .t1_pub_fp
+                        .extend_from_slice(&src_a.t1_pub_fp[..m1_tr]);
+                }
                 all.rscal.extend_from_slice(&j.batch.rscal[..m1_tr * ns]);
             }
             dst_a.turn_meta.extend(src_a.turn_meta.drain(..));
@@ -12266,6 +14149,11 @@ fn merge_jobs(
                     dst_a
                         .t1_hs_meta
                         .extend_from_slice(&src_a.t1_hs_meta[m1_tr..]);
+                }
+                if src_a.t1_pub_fp.len() > m1_tr {
+                    dst_a
+                        .t1_pub_fp
+                        .extend_from_slice(&src_a.t1_pub_fp[m1_tr..]);
                 }
             } else {
                 all.ridx
@@ -12714,6 +14602,7 @@ fn runner(
     gather: bool,
     arb_folded: bool,
     arb_compact: bool,
+    t1_split_world: bool,
     has_t2_energy: bool,
     per_side_necro: bool,
     d_unit: usize,
@@ -12752,6 +14641,7 @@ fn runner(
                 gather,
                 arb_folded,
                 arb_compact,
+                t1_split_world,
                 has_t2_energy,
                 per_side_necro,
                 d_unit,
@@ -12794,6 +14684,7 @@ fn runner(
             gather,
             arb_folded,
             arb_compact,
+            t1_split_world,
             has_t2_energy,
             per_side_necro,
             d_unit,
@@ -12842,6 +14733,7 @@ struct ModelMeta {
     arb_roster: bool,
     arb_folded: bool,
     arb_compact: bool,
+    t1_split_world: bool,
     has_t2_energy: bool,
     per_side_necro: bool,
     d_unit: usize,
@@ -12907,6 +14799,10 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
     let arb_compact = meta["arb_compact"]
         .as_bool()
         .or_else(|| full_meta.as_ref().and_then(|m| m["arb_compact"].as_bool()))
+        .unwrap_or(false);
+    let t1_split_world = meta["t1_split_world"]
+        .as_bool()
+        .or_else(|| full_meta.as_ref().and_then(|m| m["t1_split_world"].as_bool()))
         .unwrap_or(false);
     let has_t2_energy = arb_compact && dir.join("tier2_energy.onnx").is_file();
     ensure!(
@@ -13068,6 +14964,11 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         );
         (ns, ls, false)
     };
+    ensure!(
+        !t1_split_world || (arb_roster && arb_compact && is_spells_model(n_scalars) && per_side_necro),
+        "t1_split_world=true requires arb_compact=true and spells_enabled (n_scalars >= {N_GLOBAL_SCALARS_S50}) in {}",
+        dir.display()
+    );
     let bootstrap_match_equity = meta["bootstrap_match_equity"]
         .as_bool()
         .or_else(|| {
@@ -13109,6 +15010,7 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         arb_roster,
         arb_folded,
         arb_compact,
+        t1_split_world,
         has_t2_energy,
         per_side_necro,
         d_unit,
@@ -13606,6 +15508,8 @@ struct ArbBaseLruSlot {
     pre: ArbBasePrecomp,
     fp_ns: usize,
     root_fp: u128,
+    pub_fp_ns: usize,
+    pub_fp: u128,
     meta_key: Option<(u64, bool)>,
     meta: Option<Arc<ArbTurnMeta>>,
 }
@@ -13662,6 +15566,8 @@ impl ArbBaseLru {
             pre: precompute_arb_base(base),
             fp_ns: 0,
             root_fp: 0,
+            pub_fp_ns: 0,
+            pub_fp: 0,
             meta_key: None,
             meta: None,
         });
@@ -13692,6 +15598,23 @@ impl ArbBaseLru {
         );
         slot.fp_ns = n_scalars;
         slot.root_fp = fp;
+        fp
+    }
+
+    fn pub_fp_at(&mut self, idx: usize, base: &MinionsState, n_scalars: usize) -> u128 {
+        let slot = self.slot_mut(idx);
+        if slot.pub_fp_ns == n_scalars {
+            return slot.pub_fp;
+        }
+        let fp = arb_pub_board_fp(
+            base.roster.hash64,
+            base.avail,
+            base.necros,
+            &slot.pre.turn,
+            n_scalars,
+        );
+        slot.pub_fp_ns = n_scalars;
+        slot.pub_fp = fp;
         fp
     }
 
@@ -13891,10 +15814,12 @@ fn prepare_batch_arb(
                 let s = states[i];
                 let (idx, _) = ps.lru.get_or_insert(&s.base);
                 let fp = ps.lru.root_fp_at(idx, &s.base, n_scalars);
+                let pub_fp = ps.lru.pub_fp_at(idx, &s.base, n_scalars);
                 let meta = ps.lru.meta_at(idx, &s.base, arb_folded, t0_cache)?;
                 arb.push_t1_row(
                     &ps.lru.slot(idx).pre.turn,
                     &meta,
+                    pub_fp,
                     &mut b.rscal,
                     n_scalars,
                 );
@@ -13987,9 +15912,11 @@ fn prepare_batch_arb(
                         } else {
                             T1_SRC[1].fetch_add(1, Relaxed);
                             let fp = ps.lru.root_fp_at(root_idx, &r.root.base, n_scalars);
+                            let pub_fp = ps.lru.pub_fp_at(root_idx, &r.root.base, n_scalars);
                             arb.push_t1_row(
                                 &ps.lru.slot(root_idx).pre.turn,
                                 &meta,
+                                pub_fp,
                                 &mut b.rscal,
                                 n_scalars,
                             );
@@ -14023,10 +15950,12 @@ fn prepare_batch_arb(
                     &mut val_only_plan,
                     &mut val_only_store,
                 ) {
+                    let pub_fp = ps.lru.pub_fp_at(idx, &s.base, n_scalars);
                     let meta = ps.lru.meta_at(idx, &s.base, arb_folded, t0_cache)?;
                     arb.push_t1_row(
                         &ps.lru.slot(idx).pre.turn,
                         &meta,
+                        pub_fp,
                         &mut b.rscal,
                         n_scalars,
                     );
@@ -14147,6 +16076,11 @@ impl OrtLatticeEval {
         self.arb_folded
     }
 
+    /// Whether this loaded model uses Wave-24 split Tier-1 (`tier1_board` + `tier1_world_head`).
+    pub fn t1_split_world(&self) -> bool {
+        self.t1_split_world
+    }
+
     /// Whether this loaded model supports per-side Necromancer variants (`s22` + `rnecro`).
     pub fn per_side_necro(&self) -> bool {
         self.per_side_necro
@@ -14202,6 +16136,7 @@ impl OrtLatticeEval {
             arb_roster,
             mut arb_folded,
             arb_compact,
+            t1_split_world,
             has_t2_energy,
             per_side_necro,
             d_unit,
@@ -14238,6 +16173,7 @@ impl OrtLatticeEval {
             arb_roster,
             arb_folded,
             arb_compact,
+            t1_split_world,
             has_t2_energy,
             per_side_necro,
             d_unit,
@@ -14246,8 +16182,14 @@ impl OrtLatticeEval {
             lv_slots,
             build_mu: Arc::new(Mutex::new(())),
         };
-        let has_cg_buckets = !cg_buckets_for("LATTICE_CG1", static_trt).is_empty()
-            || !cg2_buckets_for(static_trt, arb_roster).is_empty();
+        let has_t1_cg_buckets = if t1_split_world {
+            !cg_buckets_for("LATTICE_CG1_BOARD", static_trt).is_empty()
+                && !cg_buckets_for("LATTICE_CG1_WORLD", static_trt).is_empty()
+        } else {
+            !cg_buckets_for("LATTICE_CG1", static_trt).is_empty()
+        };
+        let has_cg_buckets =
+            has_t1_cg_buckets || !cg2_buckets_for(static_trt, arb_roster).is_empty();
         let use_graphs = ep == "trt" && gather && cuda_graph_on() && has_cg_buckets;
         let n_runners = runners.max(1);
         let queue = Arc::new(Queue::default());
@@ -14269,6 +16211,7 @@ impl OrtLatticeEval {
                     arb_roster,
                     arb_folded,
                     arb_compact,
+                    t1_split_world,
                     has_t2_energy,
                     per_side_necro,
                     d_unit,
@@ -14281,24 +16224,36 @@ impl OrtLatticeEval {
                     shared_hs = sh;
                 }
                 if runner_idx == 0 {
-                    if let Some(&max_b1) = gr.g1_rows.last() {
+                    let t1_b = if t1_split_world {
+                        &gr.g1_world_rows
+                    } else {
+                        &gr.g1_rows
+                    };
+                    if let Some(&max_b1) = t1_b.last() {
                         queue.t1_max_b.store(max_b1, Relaxed);
                     }
-                    let _ = queue.t1_buckets.set(gr.g1_rows.clone());
+                    let _ = queue.t1_buckets.set(t1_b.clone());
                     let buckets: Vec<(usize, usize)> =
                         gr.g2.iter().map(|g| (g.rows, g.kids)).collect();
                     let _ = queue.t2_buckets.set(buckets);
                 }
                 (PlainSessions::lazy(plain_cfg.clone()), Some(gr))
             } else {
-                let s1 = build_plain_s1(&plain_cfg)?;
                 let s2 = build_plain_s2(&plain_cfg)?;
                 let s2e = if has_t2_energy {
                     Some(build_plain_s2e(&plain_cfg)?)
                 } else {
                     None
                 };
-                (PlainSessions::eager_with_energy(s1, s2, s2e), None)
+                let ps = if t1_split_world {
+                    let s1_board = build_plain_s1_board(&plain_cfg)?;
+                    let s1_world = build_plain_s1_world(&plain_cfg)?;
+                    PlainSessions::eager_split_t1(s1_board, s1_world, s2, s2e)
+                } else {
+                    let s1 = build_plain_s1(&plain_cfg)?;
+                    PlainSessions::eager_with_energy(s1, s2, s2e)
+                };
+                (ps, None)
             };
             let q = queue.clone();
             hs.push(spawn(move || {
@@ -14309,6 +16264,7 @@ impl OrtLatticeEval {
                     gather,
                     arb_folded,
                     arb_compact,
+                    t1_split_world,
                     has_t2_energy,
                     per_side_necro,
                     d_unit,
@@ -14326,6 +16282,7 @@ impl OrtLatticeEval {
             arb_roster,
             arb_folded,
             arb_compact,
+            t1_split_world,
             per_side_necro,
             d_unit,
             t0_cache,
@@ -15027,7 +16984,7 @@ fn unpack_split_with_val_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env::{temp_dir, var as env_var};
+    use std::env::{set_var, temp_dir, var as env_var};
     use std::fs::{create_dir_all, remove_dir_all, write as write_file};
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::hint::black_box;
@@ -15071,6 +17028,7 @@ mod tests {
             g,
             c,
             gather,
+            false,
             false,
             false,
             false,
@@ -15193,6 +17151,7 @@ mod tests {
                     false,
                     false,
                     false,
+                    false,
                     D_UNIT_LEGACY,
                     &b,
                     &mut scratch,
@@ -15226,6 +17185,7 @@ mod tests {
                     None,
                     c,
                     gather,
+                    false,
                     false,
                     false,
                     false,
@@ -15339,6 +17299,7 @@ mod tests {
                     None,
                     c,
                     gather,
+                    false,
                     false,
                     false,
                     false,
@@ -16713,6 +18674,7 @@ mod tests {
             arb_roster: false,
             arb_folded: false,
             arb_compact: false,
+            t1_split_world: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -16736,6 +18698,7 @@ mod tests {
             arb_roster: false,
             arb_folded: false,
             arb_compact: false,
+            t1_split_world: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -18057,6 +20020,7 @@ mod tests {
             arb_roster: false,
             arb_folded: false,
             arb_compact: false,
+            t1_split_world: false,
             has_t2_energy: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
@@ -19025,6 +20989,7 @@ mod tests {
             arb_roster: false,
             arb_folded: false,
             arb_compact: false,
+            t1_split_world: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -19045,6 +21010,7 @@ mod tests {
             arb_roster: false,
             arb_folded: false,
             arb_compact: false,
+            t1_split_world: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -19065,6 +21031,7 @@ mod tests {
             arb_roster: false,
             arb_folded: false,
             arb_compact: false,
+            t1_split_world: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -19302,6 +21269,7 @@ mod tests {
             arb_roster: false,
             arb_folded: false,
             arb_compact: false,
+            t1_split_world: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -20924,6 +22892,7 @@ mod tests {
             arb_roster: true,
             arb_folded: true,
             arb_compact: false,
+            t1_split_world: false,
             per_side_necro: false,
             d_unit: D_UNIT,
             t0_cache: None,
@@ -21749,9 +23718,11 @@ mod tests {
             t1_row_s50,
             ActiveSliceMode::Auto
         ));
-        // Env parser for LATTICE_ACTIVE_SLICE_H2D.
-        assert_eq!(parse_active_slice_mode(None), ActiveSliceMode::Auto);
+        // Env parser for LATTICE_ACTIVE_SLICE_H2D (Wave 24: default Off on WSL2/WDDM).
+        assert_eq!(parse_active_slice_mode(None), ActiveSliceMode::Off);
         assert_eq!(parse_active_slice_mode(Some("1")), ActiveSliceMode::Auto);
+        assert_eq!(parse_active_slice_mode(Some("auto")), ActiveSliceMode::Auto);
+        assert_eq!(parse_active_slice_mode(Some("true")), ActiveSliceMode::Auto);
         assert_eq!(parse_active_slice_mode(Some("0")), ActiveSliceMode::Off);
         assert_eq!(parse_active_slice_mode(Some("false")), ActiveSliceMode::Off);
         assert_eq!(parse_active_slice_mode(Some("force")), ActiveSliceMode::Force);
@@ -22183,6 +24154,750 @@ mod tests {
             hs_d2d_on(),
             active_slice_mode(),
             hs_cache_report()
+        );
+    }
+
+    #[test]
+    fn wave24_t1_split_world_pub_fp_and_wave_partition() {
+        // 1. Metadata parsing & validation + default bucket ladders.
+        assert_eq!(default_cg_buckets("LATTICE_CG1_BOARD", true), vec![16, 32, 64, 128]);
+        assert_eq!(default_cg_buckets("LATTICE_CG1_WORLD", true), vec![32, 64, 128, 256]);
+        assert_eq!(default_cg_buckets("LATTICE_CG1_BOARD", false), vec![16, 32, 64, 128]);
+        assert_eq!(default_cg_buckets("LATTICE_CG1_WORLD", false), vec![32, 64, 128, 256]);
+
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root_dir = temp_dir().join(format!("lattice_ort_w24_meta_{}_{stamp}", process_id()));
+        let d_ok = root_dir.join("ok");
+        let d_no_compact = root_dir.join("no_compact");
+        let d_no_spells = root_dir.join("no_spells");
+        let d_legacy = root_dir.join("legacy");
+        for d in [&d_ok, &d_no_compact, &d_no_spells, &d_legacy] {
+            create_dir_all(d).unwrap();
+        }
+        write_file(
+            d_ok.join("lattice.json"),
+            r#"{"c_trunk": 128, "trunk_gather": true, "arb_roster": true, "arb_folded": true, "arb_compact": true, "c_hs": 48, "n_global_scalars": 50, "lv_slots": 104, "d_unit": 20, "per_side_necro": true, "t1_split_world": true}"#,
+        )
+        .unwrap();
+        write_file(
+            d_no_compact.join("lattice.json"),
+            r#"{"c_trunk": 128, "trunk_gather": true, "arb_roster": true, "arb_folded": true, "arb_compact": false, "c_hs": 48, "n_global_scalars": 50, "lv_slots": 104, "d_unit": 20, "per_side_necro": true, "t1_split_world": true}"#,
+        )
+        .unwrap();
+        write_file(
+            d_no_spells.join("lattice.json"),
+            r#"{"c_trunk": 128, "trunk_gather": true, "arb_roster": true, "arb_folded": true, "arb_compact": true, "c_hs": 48, "n_global_scalars": 18, "lv_slots": 67, "d_unit": 15, "per_side_necro": false, "t1_split_world": true}"#,
+        )
+        .unwrap();
+        write_file(
+            d_legacy.join("lattice.json"),
+            r#"{"c_trunk": 128, "trunk_gather": true, "arb_roster": true, "arb_folded": true, "arb_compact": true, "c_hs": 48, "n_global_scalars": 50, "lv_slots": 104, "d_unit": 20, "per_side_necro": true}"#,
+        )
+        .unwrap();
+        assert!(parse_model_meta(&d_ok).unwrap().t1_split_world);
+        assert!(!parse_model_meta(&d_legacy).unwrap().t1_split_world);
+        assert!(parse_model_meta(&d_no_compact).is_err());
+        assert!(parse_model_meta(&d_no_spells).is_err());
+        let _ = remove_dir_all(&root_dir);
+
+        // 2. Real `realize_for_spell_world` K=4 world-invariance test (including `settle_mana_debt_random`!):
+        //    proves `arb_pub_board_fp` is 100% IDENTICAL across all 4 sibling worlds while `rspell` & `arb_root_fp` differ!
+        let mut rng = ChaCha8Rng::seed_from_u64(0x5724_0001);
+        let (gy, water) = generate_random_map(&mut rng, true);
+        let mut root = MinionsState::with_map(gy, water);
+        let (tbl, avail) = sample_roster(&mut rng, RosterKind::Random);
+        root.roster = tbl;
+        root.avail = avail;
+        root.necros = [NECRO_BASIC, NECRO_RANGED];
+        root.spells_enabled = true;
+        root.spells = Some(Box::new(SpellState::new(
+            WAVE6_SPELL_MASK,
+            false,
+            0x5724_1111,
+        )));
+        root.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        root.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        root.cells[idx(2, 2) as usize] = encode_cell(0, Unit::ZOMBIE);
+        root.cells[idx(7, 7) as usize] = encode_cell(1, Unit::ZOMBIE);
+        if let Some(sp) = root.spells.as_deref_mut() {
+            let cold = Arc::make_mut(&mut sp.cold);
+            // Give opponent 3 cards from deck so sampled worlds differ on `my_hand` & `offer_mask`.
+            let mut opp_given = 0usize;
+            for sid in 0..NUM_SPELLS {
+                if cold.deck_counts[sid] > 0 {
+                    cold.deck_counts[sid] -= 1;
+                    cold.hands[1][sid] += 1;
+                    opp_given += 1;
+                    if opp_given >= 3 {
+                        break;
+                    }
+                }
+            }
+            // Give hero 3 cards + mana debt (-1) so `EndPhase` runs `settle_mana_debt_random`!
+            sp.mana = -1;
+            let mut hero_given = 0usize;
+            for sid in (0..NUM_SPELLS).rev() {
+                if cold.deck_counts[sid] > 0 && cold.hands[0][sid] == 0 {
+                    cold.deck_counts[sid] -= 1;
+                    cold.hands[0][sid] += 1;
+                    hero_given += 1;
+                    if hero_given >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        root.prime_nw_hist();
+        let worlds = root.sample_spell_worlds(4, 0x5724_2222);
+        assert_eq!(worlds.len(), 4);
+
+        // Step `StepState::begin(&root)` to a completed turn-1 sink carrying `pre_done`.
+        let mut sink = StepState::begin(&root, 0x5724_3333);
+        let mut guard = 0usize;
+        while !sink.has_pre_done() && !sink.is_terminal() && guard < 128 {
+            guard += 1;
+            if sink.stage.is_joint_stage() {
+                let opts = sink.spell_options();
+                assert!(!opts.is_empty(), "joint spell stage must have options");
+                let &(ch, cell) = opts.last().expect("pass/done option");
+                sink = sink.spell_child(ch, cell);
+            } else {
+                let ch = sink.children();
+                assert!(!ch.is_empty(), "non-terminal step must have children");
+                sink = sink.child(ch[0]);
+            }
+        }
+        assert!(sink.has_pre_done(), "must reach pre_done sink for K=4 realization");
+
+        let realized: Vec<StepState> = worlds
+            .iter()
+            .map(|w| sink.realize_for_spell_world(w, false))
+            .collect();
+        let turns: Vec<ArbTurnInputs> = realized.iter().map(|s| arb_turn_inputs(&s.base)).collect();
+        let pub_fps_k4: Vec<u128> = realized
+            .iter()
+            .zip(turns.iter())
+            .map(|(s, t)| {
+                arb_pub_board_fp(
+                    s.base.roster.hash64,
+                    s.base.avail,
+                    s.base.necros,
+                    t,
+                    N_GLOBAL_SCALARS_S50,
+                )
+            })
+            .collect();
+        let root_fps_k4: Vec<u128> = realized
+            .iter()
+            .zip(turns.iter())
+            .map(|(s, t)| {
+                arb_root_fp(
+                    s.base.roster.hash64,
+                    s.base.avail,
+                    s.base.necros,
+                    t,
+                    N_GLOBAL_SCALARS_S50,
+                )
+            })
+            .collect();
+        // ALL 4 realized worlds MUST share the exact same `arb_pub_board_fp` and ALL 8 public inputs!
+        for k in 1..4 {
+            assert_eq!(pub_fps_k4[k], pub_fps_k4[0], "pub_fp must match across K=4 worlds");
+            assert_eq!(realized[k].base.roster.hash64, realized[0].base.roster.hash64);
+            assert_eq!(realized[k].base.avail, realized[0].base.avail);
+            assert_eq!(realized[k].base.necros, realized[0].base.necros);
+            assert_eq!(turns[k].rboard, turns[0].rboard);
+            assert_eq!(turns[k].rterr, turns[0].rterr);
+            assert_eq!(turns[k].rreinf, turns[0].rreinf);
+            assert_eq!(turns[k].rscal[..N_GLOBAL_SCALARS_S50], turns[0].rscal[..N_GLOBAL_SCALARS_S50]);
+            assert_eq!(turns[k].rdur, turns[0].rdur);
+        }
+        // World-private `rspell` & full `arb_root_fp` MUST actually vary across the 4 worlds!
+        let distinct_rspell = (0..4).any(|k| turns[k].rspell != turns[0].rspell);
+        let distinct_root_fp = (0..4).any(|k| root_fps_k4[k] != root_fps_k4[0]);
+        assert!(distinct_rspell, "K=4 worlds must exercise distinct rspell inputs");
+        assert!(distinct_root_fp, "K=4 worlds must have distinct arb_root_fp");
+
+        // Verify `rtbl`, `rnecro`, and `roster_static` are deterministic pure functions of `(roster, avail, necros)`.
+        let rtbl_a = pack_rtbl_for_roster(realized[0].base.roster, D_UNIT_SPELLS_FULL);
+        let rtbl_b = pack_rtbl_for_roster(realized[1].base.roster, D_UNIT_SPELLS_FULL);
+        assert_eq!(rtbl_a, rtbl_b);
+        let rnecro_a = pack_rnecro_for_d_unit(
+            realized[0].base.necros[0].def,
+            realized[0].base.necros[1].def,
+            D_UNIT_SPELLS_FULL,
+        );
+        let rnecro_b = pack_rnecro_for_d_unit(
+            realized[1].base.necros[0].def,
+            realized[1].base.necros[1].def,
+            D_UNIT_SPELLS_FULL,
+        );
+        assert_eq!(rnecro_a, rnecro_b);
+
+        // Mutating ANY public input MUST change `arb_pub_board_fp`, while mutating `rspell` MUST NOT!
+        let base_fp = pub_fps_k4[0];
+        let base_r = realized[0].base.roster.hash64;
+        let base_av = realized[0].base.avail;
+        let base_nc = realized[0].base.necros;
+        assert_ne!(
+            arb_pub_board_fp(base_r ^ 1, base_av, base_nc, &turns[0], N_GLOBAL_SCALARS_S50),
+            base_fp
+        );
+        assert_ne!(
+            arb_pub_board_fp(base_r, [base_av[0] ^ 1, base_av[1]], base_nc, &turns[0], N_GLOBAL_SCALARS_S50),
+            base_fp
+        );
+        assert_ne!(
+            arb_pub_board_fp(base_r, base_av, [NECRO_ARCANE, base_nc[1]], &turns[0], N_GLOBAL_SCALARS_S50),
+            base_fp
+        );
+        {
+            let mut t = turns[0].clone();
+            t.rspell[0][0] ^= 1;
+            t.rspell[3][1] ^= 1;
+            assert_eq!(
+                arb_pub_board_fp(base_r, base_av, base_nc, &t, N_GLOBAL_SCALARS_S50),
+                base_fp,
+                "mutating rspell must NOT change arb_pub_board_fp"
+            );
+        }
+        {
+            let mut t = turns[0].clone();
+            t.rboard[0] ^= 1;
+            assert_ne!(arb_pub_board_fp(base_r, base_av, base_nc, &t, N_GLOBAL_SCALARS_S50), base_fp);
+        }
+        {
+            let mut t = turns[0].clone();
+            t.rterr[0] ^= 1;
+            assert_ne!(arb_pub_board_fp(base_r, base_av, base_nc, &t, N_GLOBAL_SCALARS_S50), base_fp);
+        }
+        {
+            let mut t = turns[0].clone();
+            t.rreinf[0][0] = t.rreinf[0][0].wrapping_add(1);
+            assert_ne!(arb_pub_board_fp(base_r, base_av, base_nc, &t, N_GLOBAL_SCALARS_S50), base_fp);
+        }
+        {
+            let mut t = turns[0].clone();
+            t.rscal[0] += 0.25;
+            assert_ne!(arb_pub_board_fp(base_r, base_av, base_nc, &t, N_GLOBAL_SCALARS_S50), base_fp);
+        }
+        {
+            let mut t = turns[0].clone();
+            t.rdur[0][0] ^= 1;
+            assert_ne!(arb_pub_board_fp(base_r, base_av, base_nc, &t, N_GLOBAL_SCALARS_S50), base_fp);
+        }
+
+        // 3. Single-wave & multi-wave `plan_split_t1_waves` invariants:
+        //    - contiguous `0..n_pub_tr` prefix in every wave,
+        //    - every row `0..n1` covered exactly once,
+        //    - `pub_fps[orig_row] == pub_fps[pub_src_rows[pub_idx]]`,
+        //    - `n_w > max_world_bucket` chunking with `pick_tier1_chunk` covers all `n_w` rows!
+        let mut fps_multi = Vec::new();
+        // 15 trunk-needed rows covering boards 0..6 (with duplicates) + 15 value-only rows
+        // covering boards 0..10 (some shared with trunk-needed boards, some new, non-adjacent!).
+        let pattern: [u128; 30] = [
+            10, 11, 10, 12, 13, 14, 15, 11, 12, 10, 14, 15, 13, 10, 11, // 0..15 trunk-needed (6 unique)
+            10, 16, 17, 15, 18, 19, 12, 16, 17, 18, 19, 13, 14, 16, 17, // 15..30 value-only (4 new unique)
+        ];
+        fps_multi.extend_from_slice(&pattern);
+        let waves = plan_split_t1_waves(&fps_multi, 30, 15, 4);
+        assert_eq!(waves.len(), 3, "10 unique boards with u_cap=4 -> ceil(10/4) = 3 waves");
+        let mut seen = vec![false; 30];
+        let mut total_pub = 0usize;
+        for w in &waves {
+            assert!(w.pub_src_rows.len() <= 4);
+            assert!(w.n_pub_tr <= w.pub_src_rows.len());
+            total_pub += w.pub_src_rows.len();
+            // Contiguous prefix check: every `p < n_pub_tr` came from `< 15`, every `p >= n_pub_tr` from `>= 15`.
+            for (p, &src_row) in w.pub_src_rows.iter().enumerate() {
+                if p < w.n_pub_tr {
+                    assert!(src_row < 15, "prefix pub board {p} must be trunk-needed");
+                } else {
+                    assert!(src_row >= 15, "suffix pub board {p} must be value-only");
+                }
+            }
+            for (&orig_row, &p_i32) in w.world_rows.iter().zip(w.pub_idx.iter()) {
+                let p = p_i32 as usize;
+                assert!(!seen[orig_row], "duplicate orig_row {orig_row}");
+                seen[orig_row] = true;
+                assert_eq!(fps_multi[orig_row], fps_multi[w.pub_src_rows[p]]);
+                if orig_row < 15 {
+                    assert!(p < w.n_pub_tr, "trunk-needed row {orig_row} must map into contiguous prefix 0..n_pub_tr");
+                }
+            }
+        }
+        assert!(seen.iter().all(|&x| x), "every row 0..30 must be covered");
+        assert_eq!(total_pub, 10, "exact 10 unique public boards across 3 waves (zero duplicate board evals!)");
+
+        // Verify `n_w > max_world_bucket` chunking with `[32, 64, 128, 256]`:
+        let world_buckets = [32, 64, 128, 256];
+        let chunks = plan_tier1_chunks(400, &world_buckets);
+        assert_eq!(chunks, vec![(3, 0, 256), (3, 256, 144)]);
+
+        // 4. `merge_jobs` & `split_independent_mixed_batch` preserve `t1_pub_fp` in exact `0..n1_tr` then `n1_tr..n1` order!
+        let dummy_t0 = Arc::new(T0Out {
+            ctx: [0.0; T0_CTX_DIM],
+            slot: [[0.0; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
+            rtbl_flat: vec![0.0; MAX_ROSTER_SLOTS * D_UNIT_SPELLS_FULL].into_boxed_slice(),
+            rnecro_flat: vec![0.0; 2 * D_UNIT_SPELLS_FULL].into_boxed_slice(),
+            folded: None,
+        });
+        let dummy_meta = Arc::new(ArbTurnMeta {
+            unfolded: None,
+            t0: Arc::clone(&dummy_t0),
+            roster_hash64: 0xAA,
+            avail: [1, 2],
+            necros: [NECRO_BASIC; 2],
+        });
+        let mk_job = |tr_fps: &[u128], vo_fps: &[u128], with_t2: bool| -> Job {
+            let mut b = Batch::default();
+            b.n_scalars = N_GLOBAL_SCALARS_S50;
+            b.slots = NET_SLOTS_ARB_K104;
+            let mut arb = ArbBatch::default();
+            for &fp in tr_fps.iter().chain(vo_fps.iter()) {
+                arb.push_t1_row(&turns[0], &dummy_meta, fp, &mut b.rscal, N_GLOBAL_SCALARS_S50);
+                b.n1 += 1;
+            }
+            b.n1_val_only = vo_fps.len();
+            if with_t2 {
+                let node_in = arb_node_inputs(&realized[0]);
+                b.trunk.push(TrunkSrc::Given(vec![f16::ZERO; 48 * CELLS].into()));
+                arb.push_t2_row(Arc::clone(&dummy_meta), &node_in, &mut b.nscal, N_GLOBAL_SCALARS_S50, true);
+                b.kids_len.push(0);
+            }
+            b.arb = Some(arb);
+            let (tx, _sl) = ReplySlot::new();
+            Job {
+                batch: b,
+                out: Outs::default(),
+                tx,
+                enqueued_at: Instant::now(),
+            }
+        };
+        let mut jobs = vec![mk_job(&[101, 102], &[201], false), mk_job(&[103], &[202, 203], true)];
+        let mut sizes = Vec::new();
+        let mut txs = Vec::new();
+        let mut recycled = Vec::new();
+        let mut merged = Batch::default();
+        merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut merged);
+        assert_eq!(merged.n1, 6);
+        assert_eq!(merged.n1_trunks(), 3);
+        assert_eq!(
+            merged.arb.as_ref().unwrap().t1_pub_fp,
+            vec![101, 102, 103, 201, 202, 203]
+        );
+        let (t2_part, _t2_out) = split_independent_mixed_batch(&mut merged).expect("independent mixed split");
+        assert_eq!(
+            merged.arb.as_ref().unwrap().t1_pub_fp,
+            vec![101, 102, 103, 201, 202, 203]
+        );
+        assert!(t2_part.arb.as_ref().unwrap().t1_pub_fp.is_empty());
+
+        // 5. Split slab layouts & indexed slab pack helpers (256B alignment + zero-tail + guard byte).
+        let (b_offs, b_in_bytes) = t1_board_slab_layout(16, N_GLOBAL_SCALARS_S50, D_UNIT_SPELLS_FULL);
+        assert_eq!(b_offs.rboard % SLAB_ALIGN, 0);
+        assert_eq!(b_offs.rdur % SLAB_ALIGN, 0);
+        assert!(b_in_bytes > b_offs.rdur);
+        let (w_offs, w_in_bytes, w_out_bytes) = t1_world_slab_layout(32);
+        assert_eq!(w_offs.pub_idx % SLAB_ALIGN, 0);
+        assert_eq!(w_offs.rspell % SLAB_ALIGN, 0);
+        assert!(w_in_bytes >= w_offs.rspell + 32 * RSPELL_LEN);
+        assert!(w_out_bytes >= 32 * size_of::<f32>());
+
+        let mut buf = vec![0x5Au8; 512];
+        let align_off = (SLAB_ALIGN - (buf.as_ptr() as usize % SLAB_ALIGN)) % SLAB_ALIGN;
+        let base = unsafe { buf.as_mut_ptr().add(align_off) };
+        let src_u8 = [10u8, 11, 20, 21, 30, 31];
+        unsafe {
+            pack_slab_u8_to_i32_indexed(base, 0, &src_u8, 2, &[2, 0], 3);
+            let got = from_raw_parts(base as *const i32, 6);
+            assert_eq!(got, &[30, 31, 10, 11, 0, 0]);
+            assert_eq!(*base.add(24), 0x5A);
+        }
+    }
+
+    fn ensure_ort_dylib_env() -> bool {
+        if env_var("ORT_DYLIB_PATH").is_ok() {
+            return true;
+        }
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+        let mut candidates = Vec::new();
+        if let Some(root) = repo_root {
+            candidates.push(root.join("python/.venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.1.26.0"));
+            candidates.push(root.join("python/.venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so"));
+        }
+        candidates.push(PathBuf::from(
+            "/home/matir/playground/python/.venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.1.26.0",
+        ));
+        for c in &candidates {
+            if c.exists() {
+                set_var("ORT_DYLIB_PATH", c);
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn wave24_t1_split_world_cpu_ort_parity() {
+        let dir = Path::new("/tmp/perf_profile/w24_py_test/split_net");
+        if !dir.join("tier1_board.onnx").is_file() || !dir.join("tier1_world_head.onnx").is_file() {
+            eprintln!(
+                "skipping wave24_t1_split_world_cpu_ort_parity: fixture {} not present",
+                dir.display()
+            );
+            return;
+        }
+        if !ensure_ort_dylib_env() {
+            eprintln!("skipping wave24_t1_split_world_cpu_ort_parity: libonnxruntime.so not found");
+            return;
+        }
+        let meta = parse_model_meta(dir).expect("parse split_net lattice.json");
+        assert!(meta.t1_split_world, "fixture must have t1_split_world=true");
+        assert!(meta.arb_compact && is_spells_model(meta.n_scalars));
+
+        let eval = OrtLatticeEval::load(dir, "cpu", false, 1).expect("load CPU split_net");
+        assert!(eval.t1_split_world());
+
+        // Build 4 unique public boards × 4 distinct `rspell` worlds = 16 states.
+        let mut states = Vec::with_capacity(16);
+        for board_idx in 0u64..4 {
+            let mut rng = ChaCha8Rng::seed_from_u64(0x5724_C000 + board_idx);
+            let (gy, water) = generate_random_map(&mut rng, true);
+            let mut base = MinionsState::with_map(gy, water);
+            let (tbl, avail) = sample_roster(&mut rng, RosterKind::Random);
+            base.roster = tbl;
+            base.avail = avail;
+            base.necros = [NECRO_BASIC, NECRO_RANGED];
+            base.spells_enabled = true;
+            base.spells = Some(Box::new(SpellState::new(
+                WAVE6_SPELL_MASK,
+                false,
+                0x5724_D000 + board_idx,
+            )));
+            base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+            base.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+            base.cells[idx((board_idx as u8 + 1) % 8, 2) as usize] = encode_cell(0, Unit::ZOMBIE);
+            base.prime_nw_hist();
+            for w in 0usize..4 {
+                let mut st = base.clone();
+                if let Some(sp) = st.spells.as_deref_mut() {
+                    let cold = Arc::make_mut(&mut sp.cold);
+                    cold.hands[0] = [0u8; NUM_SPELLS];
+                    // Give each world a distinct 2-card mover hand & offer mask while keeping
+                    // hand size (scalar `my_hand_size`) identical across all 4 worlds!
+                    let s0 = (board_idx as usize * 5 + w * 2) % NUM_SPELLS;
+                    let s1 = (board_idx as usize * 5 + w * 2 + 1) % NUM_SPELLS;
+                    cold.hands[0][s0] = 1;
+                    cold.hands[0][s1] = 1;
+                    cold.offered = Some((
+                        SpellId::from_u8(s0 as u8).unwrap(),
+                        SpellId::from_u8(s1 as u8).unwrap(),
+                    ));
+                }
+                states.push(StepState::begin(&st, 0x5724_E000 + board_idx * 4 + w as u64));
+            }
+        }
+
+        let sp_pub_before = T1_SPLIT_STATS[0].load(Relaxed);
+        let sp_world_before = T1_SPLIT_STATS[1].load(Relaxed);
+        let s_refs: Vec<&StepState> = states.iter().collect();
+        let (_, vals) = eval.both(&[], &s_refs).expect("batched 16-state split T1 CPU eval");
+        assert_eq!(vals.len(), 16);
+        let sp_pub_delta = T1_SPLIT_STATS[0].load(Relaxed) - sp_pub_before;
+        let sp_world_delta = T1_SPLIT_STATS[1].load(Relaxed) - sp_world_before;
+        assert_eq!(
+            (sp_pub_delta, sp_world_delta),
+            (4, 16),
+            "4 boards x 4 worlds must deduplicate to exact 4 tier1_board / 16 tier1_world_head rows"
+        );
+
+        // Verify shared `Arc::ptr_eq` across all 4 worlds of each board, distinct across boards,
+        // finite `v1`, and exact parity against single-state CPU evaluations.
+        for b in 0..4 {
+            let tr0 = vals[b * 4].trunk.as_ref().expect("trunk present");
+            let mut any_v1_diff = false;
+            for w in 0..4 {
+                let idx_s = b * 4 + w;
+                assert!(vals[idx_s].v.is_finite());
+                let tr = vals[idx_s].trunk.as_ref().expect("trunk present");
+                assert!(
+                    Arc::ptr_eq(tr0, tr),
+                    "board {b} world {w} must share exact Arc<[f16]> Trunk with world 0"
+                );
+                if (vals[idx_s].v - vals[b * 4].v).abs() > 1e-6 {
+                    any_v1_diff = true;
+                }
+            }
+            assert!(any_v1_diff, "board {b} v1 should vary across distinct rspell worlds");
+            if b > 0 {
+                let prev = vals[(b - 1) * 4].trunk.as_ref().unwrap();
+                assert!(!Arc::ptr_eq(prev, tr0), "distinct boards must have distinct Trunks");
+            }
+        }
+        // Single-row parity check on a subset (one per board, different worlds).
+        for &check_i in &[0usize, 5, 10, 15] {
+            let (_, single) = eval.both(&[], &[&states[check_i]]).expect("single CPU eval");
+            let dv = (single[0].v - vals[check_i].v).abs();
+            assert!(dv < 1e-4, "batched vs single v1 diff {dv} for row {check_i}");
+            let tr_b = vals[check_i].trunk.as_ref().unwrap();
+            let tr_s = single[0].trunk.as_ref().unwrap();
+            assert_eq!(tr_b.len(), tr_s.len());
+            let max_dh = tr_b
+                .iter()
+                .zip(tr_s.iter())
+                .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_dh < 2e-3, "batched vs single h diff {max_dh} for row {check_i}");
+        }
+
+        // End-to-end T2 expand + T2E zero-kid reusing the shared split-T1 Trunks.
+        let slot_ex = vec![(0u8, 0u8), (1, 1)];
+        let reqs = vec![
+            ExpandReq {
+                root: &states[0],
+                node: &states[0],
+                slots: &slot_ex,
+                trunk: vals[0].trunk.clone(),
+            },
+            ExpandReq {
+                root: &states[1],
+                node: &states[1],
+                slots: &[],
+                trunk: vals[1].trunk.clone(),
+            },
+        ];
+        let (ex, _) = eval.both(&reqs, &[]).expect("T2 + T2E on shared split-T1 trunks");
+        assert_eq!(ex.len(), 2);
+        assert!(ex[0].value.is_finite() && ex[0].logits.len() == 2);
+        assert!(ex[1].value.is_finite() && ex[1].energy.is_finite());
+    }
+
+    /// GPU-gated Wave-24 parity, multi-wave, and `LATTICE_SESSIONS=2` stress test for
+    /// `t1_split_world` (`tier1_board.onnx` + `tier1_world_head.onnx` + `PubBoardBuf`).
+    /// Run on a quiet GPU host with `LATTICE_CUDA_GRAPH=1 LATTICE_DIR=<split_model_dir>`.
+    #[test]
+    #[ignore]
+    fn wave24_gpu_t1_split_world_cuda_graph_vs_cpu_and_two_session_stress() {
+        let Ok(dir_str) = env_var("LATTICE_DIR") else {
+            eprintln!("set LATTICE_DIR");
+            return;
+        };
+        let dir = Path::new(&dir_str);
+        assert!(ensure_ort_dylib_env(), "libonnxruntime.so not found (set ORT_DYLIB_PATH)");
+        let meta = parse_model_meta(dir).expect("parse split lattice.json");
+        assert!(
+            meta.t1_split_world,
+            "LATTICE_DIR={} must have t1_split_world=true",
+            dir.display()
+        );
+
+        let eval_cpu = OrtLatticeEval::load(dir, "cpu", false, 1).expect("load CPU split_net");
+        let eval_gpu =
+            Arc::new(OrtLatticeEval::load(dir, "trt", true, 2).expect("load 2-session TRT split_net"));
+
+        let mk_worlds_for_boards = |n_boards: usize, k_worlds: usize, seed_base: u64| -> Vec<StepState> {
+            let mut out = Vec::with_capacity(n_boards * k_worlds);
+            for b in 0..n_boards {
+                let mut rng = ChaCha8Rng::seed_from_u64(seed_base + b as u64);
+                let (gy, water) = generate_random_map(&mut rng, true);
+                let mut base = MinionsState::with_map(gy, water);
+                let (tbl, avail) = sample_roster(&mut rng, RosterKind::Random);
+                base.roster = tbl;
+                base.avail = avail;
+                base.necros = [NECRO_BASIC, NECRO_RANGED];
+                base.spells_enabled = true;
+                base.spells = Some(Box::new(SpellState::new(
+                    WAVE6_SPELL_MASK,
+                    false,
+                    seed_base + 0x1000 + b as u64,
+                )));
+                base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+                base.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+                base.cells[idx(((b % 7) + 1) as u8, ((b / 7) % 7 + 1) as u8) as usize] =
+                    encode_cell(0, Unit::ZOMBIE);
+                base.prime_nw_hist();
+                for w in 0..k_worlds {
+                    let mut st = base.clone();
+                    if let Some(sp) = st.spells.as_deref_mut() {
+                        let cold = Arc::make_mut(&mut sp.cold);
+                        cold.hands[0] = [0u8; NUM_SPELLS];
+                        let s0 = (b * 5 + w * 2) % NUM_SPELLS;
+                        let s1 = (b * 5 + w * 2 + 1) % NUM_SPELLS;
+                        cold.hands[0][s0] = 1;
+                        cold.hands[0][s1] = 1;
+                        cold.offered = Some((
+                        SpellId::from_u8(s0 as u8).unwrap(),
+                        SpellId::from_u8(s1 as u8).unwrap(),
+                    ));
+                    }
+                    out.push(StepState::begin(
+                        &st,
+                        seed_base + 0x2000 + (b * k_worlds + w) as u64,
+                    ));
+                }
+            }
+            out
+        };
+
+        // 1. CPU vs GPU CUDA-graph parity on 16 unique boards × 4 worlds = 64 rows.
+        let states = mk_worlds_for_boards(16, 4, 0x5724_6000);
+        let s_refs: Vec<&StepState> = states.iter().collect();
+        let (_, vals_cpu) = eval_cpu.both(&[], &s_refs).expect("CPU split T1");
+        let (_, vals_gpu) = eval_gpu.both(&[], &s_refs).expect("GPU split T1");
+        assert_eq!(vals_cpu.len(), 64);
+        assert_eq!(vals_gpu.len(), 64);
+
+        let mut max_dv1 = 0.0f32;
+        let mut max_dh = 0.0f32;
+        let fnv_f32 = |h: &mut u64, x: f32| {
+            let bits = if x.is_nan() { 0x7fc0_0000u32 } else { x.to_bits() };
+            for b in bits.to_le_bytes() {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        let fnv_f16 = |h: &mut u64, x: f16| {
+            for b in x.to_bits().to_le_bytes() {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        let mut h_v1 = 0xcbf2_9ce4_8422_2325u64;
+        let mut h_tr = 0xcbf2_9ce4_8422_2325u64;
+        for b in 0..16 {
+            let tr0 = vals_gpu[b * 4].trunk.as_ref().expect("GPU trunk");
+            for w in 0..4 {
+                let i = b * 4 + w;
+                let dv = (vals_cpu[i].v - vals_gpu[i].v).abs();
+                max_dv1 = max_dv1.max(dv);
+                fnv_f32(&mut h_v1, vals_gpu[i].v);
+                let tr_g = vals_gpu[i].trunk.as_ref().expect("GPU trunk");
+                assert!(
+                    Arc::ptr_eq(tr0, tr_g),
+                    "GPU board {b} world {w} must share Arc<[f16]> Trunk with world 0"
+                );
+                let tr_c = vals_cpu[i].trunk.as_ref().expect("CPU trunk");
+                for (&xc, &xg) in tr_c.iter().zip(tr_g.iter()) {
+                    max_dh = max_dh.max((xc.to_f32() - xg.to_f32()).abs());
+                    fnv_f16(&mut h_tr, xg);
+                }
+            }
+        }
+        assert!(max_dv1 < 1e-2, "GPU vs CPU max |dv1| = {max_dv1} too large");
+        assert!(max_dh < 2e-2, "GPU vs CPU max |dh| = {max_dh} too large");
+
+        // 2. Multi-wave (`> U_PUB = 128`) AND multi-world-chunk (`> max_world_bucket = 256`) stress:
+        //    132 unique boards × 3 worlds = 396 rows in ONE batch!
+        let big_states = mk_worlds_for_boards(132, 3, 0x5724_8000);
+        let big_refs: Vec<&StepState> = big_states.iter().collect();
+        let need_tr: Vec<bool> = (0..big_states.len()).map(|i| i < 180).collect();
+        let (_, big_vals) = eval_gpu
+            .submit_with_trunks(&[], &big_refs, &need_tr)
+            .expect("multi-wave submit")
+            .wait()
+            .expect("multi-wave wait");
+        assert_eq!(big_vals.len(), 396);
+        for (i, v) in big_vals.iter().enumerate() {
+            assert!(v.v.is_finite(), "multi-wave v1[{i}] not finite");
+            assert_eq!(v.trunk.is_some(), i < 180);
+        }
+        for b in 0..60 {
+            let t0 = big_vals[b * 3].trunk.as_ref().unwrap();
+            assert!(Arc::ptr_eq(t0, big_vals[b * 3 + 1].trunk.as_ref().unwrap()));
+            assert!(Arc::ptr_eq(t0, big_vals[b * 3 + 2].trunk.as_ref().unwrap()));
+        }
+
+        // 3. 8-thread `LATTICE_SESSIONS=2` concurrent stress (200 total submits, mixed T1+T2+T2E).
+        let trunks_gpu: Vec<Trunk> = vals_gpu
+            .iter()
+            .map(|v| v.trunk.as_ref().unwrap().clone())
+            .collect();
+        let sample_slots: Vec<Vec<(u8, u8)>> = (0..states.len())
+            .map(|i| {
+                if i % 4 == 0 {
+                    Vec::new()
+                } else {
+                    vec![(0u8, 0u8), (1, 1), ((i as u8 * 3) % (CELLS as u8), 2)]
+                }
+            })
+            .collect();
+        let ref_reqs: Vec<ExpandReq> = states
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ExpandReq {
+                root: s,
+                node: s,
+                slots: &sample_slots[i],
+                trunk: Some(trunks_gpu[i].clone()),
+            })
+            .collect();
+        let (ex_ref, _) = eval_gpu.both(&ref_reqs, &[]).expect("GPU T2/T2E ref");
+
+        let states_arc = Arc::new(states);
+        let trunks_arc = Arc::new(trunks_gpu);
+        let slots_arc = Arc::new(sample_slots);
+        let ex_ref_arc = Arc::new(ex_ref);
+        let vals_ref_arc = Arc::new(vals_gpu);
+        thread_scope(|sc| {
+            for tid in 0..8usize {
+                let ev = Arc::clone(&eval_gpu);
+                let sts = Arc::clone(&states_arc);
+                let trs = Arc::clone(&trunks_arc);
+                let sls = Arc::clone(&slots_arc);
+                let erf = Arc::clone(&ex_ref_arc);
+                let vrf = Arc::clone(&vals_ref_arc);
+                sc.spawn(move || {
+                    for round in 0..25usize {
+                        let b_base = (tid * 2 + round) % 16;
+                        let idxs = [
+                            b_base * 4,
+                            b_base * 4 + 1,
+                            b_base * 4 + 2,
+                            b_base * 4 + 3,
+                        ];
+                        let t1_s: Vec<&StepState> = idxs.iter().map(|&k| &sts[k]).collect();
+                        let t2_r: Vec<ExpandReq> = idxs
+                            .iter()
+                            .map(|&k| ExpandReq {
+                                root: &sts[k],
+                                node: &sts[k],
+                                slots: &sls[k],
+                                trunk: Some(trs[k].clone()),
+                            })
+                            .collect();
+                        let need_tr = [true, true, round % 2 == 0, false];
+                        let (got_ex, got_v) = ev
+                            .submit_with_trunks(&t2_r, &t1_s, &need_tr)
+                            .expect("stress submit")
+                            .wait()
+                            .expect("stress wait");
+                        assert!(Arc::ptr_eq(
+                            got_v[0].trunk.as_ref().unwrap(),
+                            got_v[1].trunk.as_ref().unwrap()
+                        ));
+                        for (j, &k) in idxs.iter().enumerate() {
+                            assert_eq!(got_v[j].v.to_bits(), vrf[k].v.to_bits());
+                            assert_eq!(got_ex[j].value.to_bits(), erf[k].value.to_bits());
+                            assert_eq!(
+                                got_ex[j].logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                                erf[k].logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                            );
+                        }
+                    }
+                });
+            }
+        });
+
+        eprintln!(
+            "WAVE24_GPU_SPLIT_DIGEST d2d={} active_slice={:?} max_dv1={max_dv1:.6} max_dh={max_dh:.6} v1=0x{h_v1:016x} h=0x{h_tr:016x} {}",
+            hs_d2d_on(),
+            active_slice_mode(),
+            runner_report(1.0)
         );
     }
 
@@ -23277,6 +25992,7 @@ mod exile_tests {
             arb_roster: false,
             arb_folded: false,
             arb_compact: false,
+            t1_split_world: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -23297,6 +26013,7 @@ mod exile_tests {
             arb_roster: false,
             arb_folded: false,
             arb_compact: false,
+            t1_split_world: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
