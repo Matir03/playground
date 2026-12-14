@@ -50,7 +50,6 @@ const MAX_SHIFTS_PATH: usize = 10;
 const MAX_PORTALS: usize = 2;
 const INF_COST_I64: i64 = i64::MAX / 4;
 const SUBSOLVE_BUDGET_PARTIAL: u32 = 64;
-const SUBSOLVE_BUDGET_ESCALATE: u32 = 192;
 const SUBSOLVE_BUDGET_FEASIBLE: u32 = 512;
 const SUBSOLVE_BUDGET_PARETO: u32 = 4096;
 const PARTIAL_PIN_BUDGET: u32 = 4;
@@ -2842,7 +2841,7 @@ struct TypeSolution {
     exiled_mask_t: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UnitChoice {
     Walk(u8),
     Shift {
@@ -2857,7 +2856,7 @@ enum UnitChoice {
     UncommittedStay,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FreshNeed {
     dest: u8,
     spawn_hex: u8,
@@ -6449,7 +6448,6 @@ enum ProfileKind {
     NoRepoOnly,
     NoRepoGold,
     NoGrant,
-    RepoOverGrant,
     NoAdj,
     NoFar,
     NoRaise,
@@ -6506,7 +6504,7 @@ fn build_weight_profiles(ctx: &PcbCtx, full_pareto: bool) -> Vec<(ProfileKind, M
             p_repo_over_grant.w_repo = 200;
             p_repo_over_grant.w_adj_grant = 1500;
             p_repo_over_grant.w_far_grant = 2500;
-            profs.push((ProfileKind::RepoOverGrant, p_repo_over_grant));
+            profs.push((ProfileKind::Other, p_repo_over_grant));
         }
     }
 
@@ -7405,10 +7403,14 @@ fn solve_zero_portal_fixed(
     if is_refined {
         let keep = if full_pareto {
             4
-        } else if p0_outcome == CompileOutcome::BudgetExceeded {
-            3
+        } else if refine_depth == 0 && is_complete {
+            if p0_outcome == CompileOutcome::BudgetExceeded {
+                3
+            } else {
+                1
+            }
         } else {
-            1
+            3
         };
         if profiles.len() > keep {
             *capped = true;
@@ -7455,15 +7457,14 @@ fn solve_zero_portal_fixed(
             break;
         }
         let skip_profile = match kind {
-            ProfileKind::Default | ProfileKind::Other => false,
+            ProfileKind::Default
+            | ProfileKind::Other
+            | ProfileKind::GoldTight
+            | ProfileKind::PhiTight
+            | ProfileKind::CantripMax => false,
             ProfileKind::NoRepoOnly => p0_sum_repo == 0,
-            ProfileKind::NoRepoGold => {
-                (p0_sum_repo == 0 && p0_sum_gold == 0)
-                    || (!full_pareto && p0_outcome != CompileOutcome::BudgetExceeded)
-            }
-            ProfileKind::NoGrant | ProfileKind::RepoOverGrant => {
-                p0_sum_adj == 0 && p0_sum_far == 0
-            }
+            ProfileKind::NoRepoGold => p0_sum_repo == 0 && p0_sum_gold == 0,
+            ProfileKind::NoGrant => p0_sum_adj == 0 && p0_sum_far == 0,
             ProfileKind::NoAdj => p0_sum_adj == 0,
             ProfileKind::NoFar => p0_sum_far == 0,
             ProfileKind::NoRaise => p0_sum_raise == 0,
@@ -7474,18 +7475,6 @@ fn solve_zero_portal_fixed(
                     .iter()
                     .all(|&(_, ch)| !matches!(ch, UnitChoice::BlinkRespawn))
             }),
-            ProfileKind::GoldTight => {
-                !full_pareto
-                    && (p0_sum_gold == 0 || p0_outcome != CompileOutcome::BudgetExceeded)
-            }
-            ProfileKind::PhiTight => {
-                !full_pareto
-                    && ((p0_sum_repo == 0 && p0_sum_far == 0 && p0_sum_raise == 0)
-                        || p0_outcome != CompileOutcome::BudgetExceeded)
-            }
-            ProfileKind::CantripMax => {
-                !full_pareto && p0_outcome != CompileOutcome::BudgetExceeded
-            }
         };
         if skip_profile {
             continue;
@@ -7493,38 +7482,43 @@ fn solve_zero_portal_fixed(
 
         let mut sols = Vec::with_capacity(n_active);
         let mut all_solved = true;
+        let mut same_as_p0 = true;
         for (ord_i, &ti) in eval_order[..ord_len].iter().enumerate() {
             let ut = active_types[ti];
             let p0_ts = &p0_sols[ord_i];
-            let reuse_p0 = match kind {
-                ProfileKind::NoRepoOnly => p0_ts.repo_steps == 0,
-                ProfileKind::NoRepoGold => p0_ts.repo_steps == 0 && p0_ts.gold_spent == 0,
-                ProfileKind::NoGrant | ProfileKind::RepoOverGrant => {
-                    p0_ts.adj_grants == 0 && p0_ts.far_grants == 0
-                }
-                ProfileKind::NoAdj => p0_ts.adj_grants == 0,
-                ProfileKind::NoFar => p0_ts.far_grants == 0,
-                ProfileKind::NoRaise => p0_ts.raise_d1 == 0 && p0_ts.raise_d2 == 0,
-                ProfileKind::CapRepo1 => p0_ts.repo_steps <= 1,
-                ProfileKind::NoBlink => p0_ts
-                    .unit_actions
-                    .as_slice()
-                    .iter()
-                    .all(|&(_, ch)| !matches!(ch, UnitChoice::BlinkRespawn)),
-                _ => false,
-            };
+            let ns_empty = groups.s_slice(ut).is_empty();
+            let reuse_p0 = (ns_empty
+                && prof.max_repo_cap >= ctx.budget.c_repo
+                && prof.allow_retreat)
+                || match kind {
+                    ProfileKind::NoRepoOnly => p0_ts.repo_steps == 0,
+                    ProfileKind::NoRepoGold => p0_ts.repo_steps == 0 && p0_ts.gold_spent == 0,
+                    ProfileKind::NoGrant => p0_ts.adj_grants == 0 && p0_ts.far_grants == 0,
+                    ProfileKind::NoAdj => p0_ts.adj_grants == 0,
+                    ProfileKind::NoFar => p0_ts.far_grants == 0,
+                    ProfileKind::NoRaise => p0_ts.raise_d1 == 0 && p0_ts.raise_d2 == 0,
+                    ProfileKind::CapRepo1 => p0_ts.repo_steps <= 1,
+                    ProfileKind::NoBlink => p0_ts
+                        .unit_actions
+                        .as_slice()
+                        .iter()
+                        .all(|&(_, ch)| !matches!(ch, UnitChoice::BlinkRespawn)),
+                    _ => false,
+                };
             if reuse_p0 {
                 sols.push(p0_ts.clone());
                 continue;
             }
-            if *rem_subsolves == 0 {
-                *capped = true;
-                *escalatable = true;
-                *tier1_escalatable = true;
-                all_solved = false;
-                break;
+            if !ns_empty {
+                if *rem_subsolves == 0 {
+                    *capped = true;
+                    *escalatable = true;
+                    *tier1_escalatable = true;
+                    all_solved = false;
+                    break;
+                }
+                *rem_subsolves -= 1;
             }
-            *rem_subsolves -= 1;
             if let Some(ts) = solve_single_type(
                 ctx,
                 ut,
@@ -7540,6 +7534,12 @@ fn solve_zero_portal_fixed(
                 is_complete,
                 prof,
             ) {
+                if same_as_p0
+                    && (ts.unit_actions.as_slice() != p0_ts.unit_actions.as_slice()
+                        || ts.fresh_spawns.as_slice() != p0_ts.fresh_spawns.as_slice())
+                {
+                    same_as_p0 = false;
+                }
                 push_unique_type_sol(&mut type_fronts[ord_i], &ts, capped);
                 sols.push(ts);
             } else {
@@ -7547,7 +7547,7 @@ fn solve_zero_portal_fixed(
                 break;
             }
         }
-        if !all_solved {
+        if !all_solved || same_as_p0 {
             continue;
         }
 
@@ -9803,10 +9803,16 @@ fn build_dedup_necro_cands(
     // Build `conflict_bb`: every hex that any non-necro unit might walk to, start at,
     // shift through, or spawn at. Any `nf` outside `conflict_bb` can never block any unit!
     let mut conflict_bb: Bb = spawn_zone;
+    let mut unit_pos_bb: Bb = 0;
+    let mut unit_reach0_bb: Bb = 0;
+    let n_units_total = ctx.units.len();
+    let blocked_static = s_mask | ctx.e_keep | ctx.blockades;
     for u in &ctx.units {
         if u.is_necro {
             continue;
         }
+        unit_pos_bb |= bit(u.pos);
+        unit_reach0_bb |= u.reach_0;
         conflict_bb |= bit(u.pos) | u.reach_0;
         let max_sh = eff_repo + if u.attacked { ctx.budget.c_retreat } else { 0 };
         if max_sh > 0 {
@@ -9825,7 +9831,10 @@ fn build_dedup_necro_cands(
                 }
                 conflict_bb |= fwd & bwd;
             }
-            if !is_complete && s_mask != 0 {
+            if !is_complete
+                && s_mask != 0
+                && ((u.reach_0 & !blocked_static).count_ones() as usize) <= n_units_total
+            {
                 let mut esc = u.reach_0 | bit(u.pos);
                 for _ in 0..max_sh {
                     let nxt = esc | (dilate(esc) & u.enter_bb);
@@ -9893,10 +9902,21 @@ fn build_dedup_necro_cands(
             // A non-blocking cell with the exact same cover strictly dominates all other cells in this bucket.
             grouped.push(bf);
         } else {
-            // All cells in this cover bucket are in `conflict_bb`: prefer `necro_pos`, cap in `!full_pareto && !uncapped_blocking`.
-            blocking_list.sort_by_key(|e| (e.cell != ctx.necro_pos, e.cell));
-            let cap = if full_pareto || uncapped_blocking {
+            // All cells in this cover bucket are in `conflict_bb`: prefer cells outside friendly
+            // unit positions / `reach_0`, then `necro_pos`. Tier-0/1 cap at 2; Tier-2
+            // (`uncapped_blocking`) allows up to 4; `full_pareto` is uncapped.
+            blocking_list.sort_by_key(|e| {
+                (
+                    has(unit_pos_bb, e.cell),
+                    has(unit_reach0_bb, e.cell),
+                    e.cell != ctx.necro_pos,
+                    e.cell,
+                )
+            });
+            let cap = if full_pareto {
                 blocking_list.len()
+            } else if uncapped_blocking {
+                blocking_list.len().min(4)
             } else {
                 2
             };
@@ -10155,8 +10175,6 @@ fn solve_pcb_internal_mode_depth_ex(
         SUBSOLVE_BUDGET_PARETO
     } else if !is_complete && init_refine_depth <= 1 && pin_budget <= PARTIAL_PIN_BUDGET {
         SUBSOLVE_BUDGET_PARTIAL
-    } else if !is_complete && init_refine_depth <= 1 && pin_budget <= LAZY_ESCALATE_PIN_BUDGET {
-        SUBSOLVE_BUDGET_ESCALATE
     } else {
         SUBSOLVE_BUDGET_FEASIBLE
     };
@@ -10190,7 +10208,6 @@ fn solve_pcb_internal_mode_depth_ex(
     if zero_portal_possible {
         let zero_subset = [0u128];
         let mut union_checked = false;
-        let n_nfs_total = necro_cands.len();
         'zero_outer: for (nf_idx, &nf) in necro_cands.iter().enumerate() {
             if necro_final_opt.is_none()
                 && skip_necro_bb != 0
@@ -10219,22 +10236,12 @@ fn solve_pcb_internal_mode_depth_ex(
                 );
                 &spawn_subsets_dyn
             };
-            // On Tier-2 uncapped probes (`init_refine_depth >= 2`), bound per-`nf` subsolves
-            // fairly when multiple Necro candidates exist so `necro_cands[0]` cannot exhaust all
-            // `512` subsolves before trying `necro_cands[1..]`.
-            let rem_nfs = (n_nfs_total - nf_idx) as u32;
-            let mut nf_zero_rem = if !full_pareto && !is_complete && init_refine_depth >= 2 && rem_nfs > 1 {
-                (zero_rem / rem_nfs).max(48).min(zero_rem)
-            } else {
-                zero_rem
-            };
-            let nf_zero_start = nf_zero_rem;
             for (m_idx, &mask) in spawn_subsets.iter().enumerate() {
-                if nf_zero_rem == 0 {
+                if zero_rem == 0 {
                     capped = true;
                     zero_escalatable = true;
                     tier1_escalatable = true;
-                    break;
+                    break 'zero_outer;
                 }
                 let mut seen_pins = Vec::new();
                 if solve_zero_portal_fixed(
@@ -10254,14 +10261,13 @@ fn solve_pcb_internal_mode_depth_ex(
                     false,
                     &mut seen_pins,
                     &mut rem_pins,
-                    &mut nf_zero_rem,
+                    &mut zero_rem,
                     &mut capped,
                     &mut zero_escalatable,
                     &mut tier1_escalatable,
                     &mut raw,
                 ) && !full_pareto
                 {
-                    zero_rem = zero_rem.saturating_sub(nf_zero_start - nf_zero_rem);
                     let used = (total_budget - portal_reserve) - zero_rem;
                     return (PcbFeasVerdict::Feasible, raw, used, 2, true);
                 }
@@ -10317,12 +10323,10 @@ fn solve_pcb_internal_mode_depth_ex(
                         tier1_escalatable = false;
                         #[cfg(test)]
                         PCB_UNION_PRUNED_0PORTAL.with(|c| c.set(c.get() + 1));
-                        zero_rem = zero_rem.saturating_sub(nf_zero_start - nf_zero_rem);
                         break 'zero_outer;
                     }
                 }
             }
-            zero_rem = zero_rem.saturating_sub(nf_zero_start - nf_zero_rem);
         }
     }
 
@@ -10362,16 +10366,7 @@ fn solve_pcb_internal_mode_depth_ex(
                 portal_necro_cands
             };
             let prep = prepare_portal_p1(ctx, spawns);
-            let n_pnfs = portal_nfs.len();
-            let eff_portal_limit = if !full_pareto && !is_complete && n_pnfs > 1 {
-                portal_limit + 2
-            } else {
-                portal_limit
-            };
-            if !full_pareto && !is_complete && n_pnfs > 1 {
-                portal_work_rem = portal_work_rem.saturating_add(16);
-            }
-            for (pnf_idx, &nf) in portal_nfs.iter().enumerate() {
+            for &nf in portal_nfs {
                 if necro_final_opt.is_none()
                     && skip_necro_bb != 0
                     && nf != NO_CELL
@@ -10380,32 +10375,11 @@ fn solve_pcb_internal_mode_depth_ex(
                     skipped_any_necro = true;
                     continue;
                 }
-                if portal_subsolves >= eff_portal_limit || portal_rem == 0 || portal_work_rem == 0 {
+                if portal_subsolves >= portal_limit || portal_rem == 0 || portal_work_rem == 0 {
                     capped = true;
                     break;
                 }
-                // Preserve full `PARTIAL_PORTAL_LIMIT` (4) + `64` work for `portal_nfs[0]` while
-                // reserving `2` subsolves + `48` work + `>= 24` subsolve budget for `portal_nfs[1]`
-                // so a 2nd distinct Necro cover bucket is never starved on uncommitted-Necro boards.
-                let reserve_for_nf1 = !full_pareto && !is_complete && n_pnfs > 1 && pnf_idx == 0;
-                let nf_portal_limit = if reserve_for_nf1 {
-                    portal_limit
-                } else {
-                    eff_portal_limit
-                };
-                let mut nf_work_rem = if reserve_for_nf1 {
-                    portal_work_rem.saturating_sub(48).max(1)
-                } else {
-                    portal_work_rem
-                };
-                let mut nf_portal_rem = if reserve_for_nf1 && portal_rem >= 48 {
-                    portal_rem - 24
-                } else {
-                    portal_rem
-                };
-                let nf_work_start = nf_work_rem;
-                let nf_rem_start = nf_portal_rem;
-                let ok_portal = solve_with_portals(
+                if solve_with_portals(
                     ctx,
                     &prep,
                     nf,
@@ -10415,14 +10389,12 @@ fn solve_pcb_internal_mode_depth_ex(
                     full_pareto,
                     emit_mode,
                     &mut portal_subsolves,
-                    nf_portal_limit,
-                    &mut nf_portal_rem,
-                    &mut nf_work_rem,
+                    portal_limit,
+                    &mut portal_rem,
+                    &mut portal_work_rem,
                     &mut raw,
-                );
-                portal_work_rem = portal_work_rem.saturating_sub(nf_work_start - nf_work_rem);
-                portal_rem = portal_rem.saturating_sub(nf_rem_start - nf_portal_rem);
-                if ok_portal && !full_pareto {
+                ) && !full_pareto
+                {
                     let used = zero_used + (portal_rem_start - portal_rem);
                     #[cfg(test)]
                     PCB_LAST_PORTAL_SUBSOLVES.with(|c| c.set(portal_subsolves as u64));
@@ -11306,9 +11278,9 @@ fn build_fast_witness_from_plan(
     // `plan` itself (even when `plan` uses portals, `Spawn` grants, or Cat-3 spells): committing
     // any single `(utype, fin_h)` with `spawns[fin_h] == 0` preserves `plan` with zero changes.
     // On uncommitted-Necro portal plans (`!plan.portals.is_empty() && necro_move == NO_MOVE`),
-    // keep `fast_necro_bb` (so `settle_with_mode` still O(1)-exits via `lazy_has_other`) but do
-    // not seed spawn `fast_accept_bb`, since adding a spawn can shift `portal_necro_cands[0..2]`
-    // and make cold `apply_spell_choice_with_fast` diverge from warm `fast_accepted`.
+    // `abe59c8`'s seeding is sound, but we skip spawn `fast_accept_bb` (keeping `fast_necro_bb`
+    // and committed-Necro portal seeding) strictly for cold-vs-warm `portal_necro_cands[0..2]`
+    // ordering invariance.
     if !is_complete_plan && (plan.portals.is_empty() || necro_move != NO_MOVE) {
         for (wi, u) in ctx.units.iter().enumerate() {
             if u.is_necro {
@@ -17949,6 +17921,7 @@ mod tests {
             let mut n_t1_feas = 0usize;
             let mut n_t1_infeas = 0usize;
             let mut n_t1_cap = 0usize;
+            let mut n_t2_feas = 0usize;
             for sp in &probes {
                 let (v1, _) = pcb_partial_witness_tri(&ctx, NO_MOVE, sp);
                 match v1 {
@@ -17960,7 +17933,12 @@ mod tests {
                         match v2 {
                             PcbFeasVerdict::Feasible => n_t1_feas += 1,
                             PcbFeasVerdict::Infeasible => n_t1_infeas += 1,
-                            PcbFeasVerdict::Capped => n_t1_cap += 1,
+                            PcbFeasVerdict::Capped => {
+                                n_t1_cap += 1;
+                                if pcb_feasible_uncapped(&ctx, NO_MOVE, sp) {
+                                    n_t2_feas += 1;
+                                }
+                            }
                         }
                     }
                 }
@@ -17968,9 +17946,10 @@ mod tests {
             let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let reprobes = take_pcb_uncapped_reprobes();
             eprintln!(
-                "[w20_storm_bench has_portal={has_portal}] 120 lazy kids: {dt_ms:.2}ms \
-                 t0=(feas={n_t0_feas},infeas={n_t0_infeas},cap={n_t0_cap}) \
-                 t1=(feas={n_t1_feas},infeas={n_t1_infeas},cap={n_t1_cap}) reprobes={reprobes}"
+                "[w20_storm_bench has_portal={has_portal}] 120 lazy kids (full t0->t1->t2 chain): \
+                 {dt_ms:.2}ms t0=(feas={n_t0_feas},infeas={n_t0_infeas},cap={n_t0_cap}) \
+                 t1=(feas={n_t1_feas},infeas={n_t1_infeas},cap={n_t1_cap}) t2_f={n_t2_feas} \
+                 reprobes={reprobes}"
             );
             // Verify 0 false Infeasible refutes against Tier-2 uncapped!
             for sp in &probes {
@@ -18080,6 +18059,351 @@ mod tests {
         assert!(
             dth_ms < 250.0,
             "hard anchor-conflict 120-kid storm took {dth_ms:.2}ms (expected < 250ms)"
+        );
+    }
+
+    fn w20_eval_parity_corpus() -> ([u64; 10], [u64; 10], usize, usize) {
+        let mut partial_bits = [0u64; 10];
+        let mut complete_bits = [0u64; 10];
+        let mut idx_b = 0usize;
+        let mut record = |s: &MinionsState, ctx: &PcbCtx, nm: u8, sp: &[u8; NUM_CELLS]| {
+            clear_pcb_feas_cache();
+            clear_pcb_fast_cache();
+            clear_type_sol_cache();
+            let p_feas = match pcb_partial_witness_tri(ctx, nm, sp).0 {
+                PcbFeasVerdict::Feasible => true,
+                PcbFeasVerdict::Infeasible => false,
+                PcbFeasVerdict::Capped => match pcb_partial_witness_escalated(ctx, nm, sp).0 {
+                    PcbFeasVerdict::Feasible => true,
+                    PcbFeasVerdict::Infeasible => false,
+                    PcbFeasVerdict::Capped => {
+                        pcb_feasible_uncapped_tri(ctx, nm, sp) == PcbFeasVerdict::Feasible
+                    }
+                },
+            };
+            clear_pcb_feas_cache();
+            clear_pcb_fast_cache();
+            clear_type_sol_cache();
+            let c_feas = pcb_feasible_complete_checked(s, ctx, nm, sp);
+            let w = idx_b / 64;
+            let b = idx_b % 64;
+            if p_feas {
+                partial_bits[w] |= 1u64 << b;
+            }
+            if c_feas {
+                complete_bits[w] |= 1u64 << b;
+            }
+            idx_b += 1;
+        };
+
+        // 1) 64 boards from `pcb_lategame_multi_spawner_speedup_bench` (0..64)
+        {
+            let mut s = make_full46_state(
+                FULL_46_SPELL_MASK,
+                8,
+                2,
+                &[
+                    (SpellId::Reposition, 2),
+                    (SpellId::Retreat, 1),
+                    (SpellId::Spawn, 2),
+                    (SpellId::LesserSpawn, 1),
+                    (SpellId::Farspawn, 1),
+                    (SpellId::RaiseZombie, 1),
+                    (SpellId::Portal, 1),
+                ],
+                5,
+            );
+            s.water = 0;
+            s.necros[0] = NECRO_MOUNTED;
+            s.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] = 2;
+            s.reinforcements[0][Unit::WARG.reinforcement_slot().unwrap()] = 1;
+            let n0 = idx(2, 2);
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, idx(8, 8));
+            place(&mut s, 0, Unit::ZOMBIE, idx(1, 2));
+            place(&mut s, 0, Unit::ZOMBIE, idx(3, 2));
+            place(&mut s, 0, Unit::SKELETON, idx(2, 1));
+            place(&mut s, 0, Unit::SKELETON, idx(4, 2));
+            s.pstate[idx(4, 2) as usize] |= ATTACKED;
+            place(&mut s, 0, Unit::WARG, idx(2, 4));
+            place(&mut s, 0, Unit::GHOST, idx(3, 4));
+            place(&mut s, 0, Unit::WARG, idx(5, 3));
+            let combat_bb = bit(idx(4, 2)) | bit(idx(5, 3));
+            let ctx = PcbCtx::new(&s, &s, combat_bb, true);
+            let nm = offset_index(n0, n0).unwrap();
+            let mut rng = ChaCha8Rng::seed_from_u64(0x1A7E_6A4E_2026);
+            let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+            for _ in 0..64 {
+                let mut sp = ctx.forced_spawns;
+                for _ in 0..rng.gen_range(2..=5usize) {
+                    let c = idx(rng.gen_range(0..=7), rng.gen_range(0..=7));
+                    if sp[c as usize] == 0 && !has(ctx.e_keep, c) && c != n0 {
+                        sp[c as usize] = types[rng.gen_range(0..types.len())].0;
+                    }
+                }
+                record(&s, &ctx, nm, &sp);
+            }
+        }
+
+        // 2) 240 boards from `w20_storm_bench` (`has_portal = false` & `true`, 64..304)
+        for has_portal in [false, true] {
+            let mut hand = vec![
+                (SpellId::Reposition, 2),
+                (SpellId::Retreat, 1),
+                (SpellId::Spawn, 2),
+                (SpellId::LesserSpawn, 1),
+                (SpellId::Farspawn, 1),
+                (SpellId::RaiseZombie, 1),
+            ];
+            if has_portal {
+                hand.push((SpellId::Portal, 1));
+            }
+            let mut s = make_full46_state(FULL_46_SPELL_MASK, 6, 2, &hand, 4);
+            s.water = 0;
+            s.necros[0] = NECRO_MOUNTED;
+            s.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] = 1;
+            s.reinforcements[0][Unit::WARG.reinforcement_slot().unwrap()] = 1;
+            let n0 = idx(3, 3);
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, idx(9, 9));
+            let units = [
+                (Unit::ZOMBIE, idx(2, 2)),
+                (Unit::ZOMBIE, idx(4, 2)),
+                (Unit::SKELETON, idx(2, 4)),
+                (Unit::SKELETON, idx(4, 4)),
+                (Unit::WARG, idx(1, 3)),
+                (Unit::WARG, idx(5, 3)),
+                (Unit::GHOST, idx(3, 1)),
+                (Unit::GHOST, idx(3, 5)),
+                (Unit::SKELETON, idx(1, 5)),
+                (Unit::ZOMBIE, idx(5, 1)),
+            ];
+            for &(u, c) in &units {
+                place(&mut s, 0, u, c);
+            }
+            s.pstate[idx(4, 4) as usize] |= ATTACKED;
+            let combat_bb = bit(idx(4, 4));
+            let ctx = PcbCtx::new(&s, &s, combat_bb, false);
+            let mut base_sp = [0u8; NUM_CELLS];
+            base_sp[idx(6, 5) as usize] = Unit::ZOMBIE.0;
+            base_sp[idx(0, 1) as usize] = Unit::SKELETON.0;
+            base_sp[idx(6, 1) as usize] = Unit::WARG.0;
+            let mut rng = ChaCha8Rng::seed_from_u64(0x2026_4242_0001 ^ u64::from(has_portal));
+            let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+            let mut seen_cells = 0u128;
+            let mut n_added = 0usize;
+            while n_added < 120 {
+                let c = idx(rng.gen_range(0..=8), rng.gen_range(0..=8));
+                let t = types[rng.gen_range(0..types.len())];
+                let k = (c as u128) | ((t.0 as u128) << 7);
+                if base_sp[c as usize] != 0 || c == idx(9, 9) || has(seen_cells, (k % 120) as u8) {
+                    continue;
+                }
+                seen_cells |= bit((k % 120) as u8);
+                let mut sp = base_sp;
+                sp[c as usize] = t.0;
+                record(&s, &ctx, NO_MOVE, &sp);
+                n_added += 1;
+            }
+        }
+
+        // 3) 120 boards from `w20_hard_anchor_storm` (304..424)
+        {
+            let mut s_hard = make_full46_state(
+                FULL_46_SPELL_MASK,
+                4,
+                3,
+                &[
+                    (SpellId::Reposition, 1),
+                    (SpellId::Spawn, 1),
+                    (SpellId::LesserSpawn, 1),
+                    (SpellId::Farspawn, 1),
+                    (SpellId::RaiseZombie, 1),
+                ],
+                3,
+            );
+            s_hard.water = 0;
+            s_hard.necros[0] = NECRO_MOUNTED;
+            s_hard.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] = 2;
+            s_hard.reinforcements[0][Unit::WARG.reinforcement_slot().unwrap()] = 1;
+            let n0 = idx(0, 0);
+            place(&mut s_hard, 0, Unit::NECROMANCER, n0);
+            place(&mut s_hard, 1, Unit::NECROMANCER, idx(9, 9));
+            let hard_units = [
+                (Unit::WARG, idx(4, 4)),
+                (Unit::SKELETON, idx(1, 1)),
+                (Unit::SKELETON, idx(2, 1)),
+                (Unit::ZOMBIE, idx(1, 2)),
+                (Unit::ZOMBIE, idx(0, 2)),
+                (Unit::GHOST, idx(2, 2)),
+            ];
+            for &(u, c) in &hard_units {
+                place(&mut s_hard, 0, u, c);
+            }
+            let ctx_h = PcbCtx::new(&s_hard, &s_hard, 0, false);
+            let mut base_h = [0u8; NUM_CELLS];
+            base_h[idx(1, 7) as usize] = Unit::ZOMBIE.0;
+            base_h[idx(7, 1) as usize] = Unit::ZOMBIE.0;
+            let mut rng_h = ChaCha8Rng::seed_from_u64(0x4242_CAFE_9999);
+            let h_types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+            let mut n_h = 0usize;
+            while n_h < 120 {
+                let c = idx(rng_h.gen_range(0..=5), rng_h.gen_range(0..=5));
+                if base_h[c as usize] != 0 || c == n0 {
+                    continue;
+                }
+                let t = h_types[rng_h.gen_range(0..h_types.len())];
+                let mut sp = base_h;
+                sp[c as usize] = t.0;
+                record(&s_hard, &ctx_h, NO_MOVE, &sp);
+                n_h += 1;
+            }
+        }
+
+        // 4) 216 randomized multi-spell + portal + complete/partial boards (424..640)
+        {
+            let mut rng = ChaCha8Rng::seed_from_u64(0x2026_C049_7777);
+            let spells = [
+                SpellId::Reposition,
+                SpellId::Portal,
+                SpellId::Retreat,
+                SpellId::Spawn,
+                SpellId::LesserSpawn,
+                SpellId::Farspawn,
+                SpellId::RaiseZombie,
+            ];
+            let unit_pool = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+            for case in 0..216usize {
+                let mut hand: Vec<(SpellId, u8)> = Vec::new();
+                for &sp in &spells {
+                    if rng.gen_bool(0.45) {
+                        hand.push((sp, rng.gen_range(1..=2)));
+                    }
+                }
+                let money = rng.gen_range(0..=6);
+                let z_reinf = rng.gen_range(0..=2);
+                let mana = rng.gen_range(1..=5);
+                let mut s = make_full46_state(FULL_46_SPELL_MASK, money, z_reinf, &hand, mana);
+                s.water = 0;
+                if rng.gen_bool(0.35) {
+                    s.necros[0] = NECRO_MOUNTED;
+                }
+                let n0 = idx(rng.gen_range(1..=4), rng.gen_range(1..=4));
+                place(&mut s, 0, Unit::NECROMANCER, n0);
+                place(&mut s, 1, Unit::NECROMANCER, idx(9, 9));
+                let n_u = rng.gen_range(2..=5usize);
+                let mut placed: Vec<(Unit, u8)> = Vec::new();
+                for _ in 0..n_u {
+                    let c = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+                    if s.cells[c as usize] != 0 {
+                        continue;
+                    }
+                    let u = unit_pool[rng.gen_range(0..unit_pool.len())];
+                    place(&mut s, 0, u, c);
+                    placed.push((u, c));
+                }
+                let allow_exile = rng.gen_bool(0.4);
+                let ctx = PcbCtx::new(&s, &s, 0, allow_exile);
+                let nm = if rng.gen_bool(0.5) {
+                    NO_MOVE
+                } else {
+                    offset_index(n0, n0).unwrap()
+                };
+                let mut sp = [0u8; NUM_CELLS];
+                if case % 2 == 0 {
+                    // Complete-like target: shift/keep placed units + optional 1 fresh spawn.
+                    for &(u, c) in &placed {
+                        let c2 = if rng.gen_bool(0.6) {
+                            c
+                        } else {
+                            let cand = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+                            if sp[cand as usize] == 0 && cand != n0 && cand != idx(9, 9) {
+                                cand
+                            } else {
+                                c
+                            }
+                        };
+                        if sp[c2 as usize] == 0 && c2 != n0 {
+                            sp[c2 as usize] = u.0;
+                        }
+                    }
+                    if rng.gen_bool(0.5) {
+                        let c = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+                        if sp[c as usize] == 0 && c != n0 && c != idx(9, 9) {
+                            sp[c as usize] = unit_pool[rng.gen_range(0..unit_pool.len())].0;
+                        }
+                    }
+                } else {
+                    // Partial target: 2..=4 random spawns.
+                    for _ in 0..rng.gen_range(2..=4usize) {
+                        let c = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+                        if sp[c as usize] == 0 && c != n0 && c != idx(9, 9) {
+                            sp[c as usize] = unit_pool[rng.gen_range(0..unit_pool.len())].0;
+                        }
+                    }
+                }
+                record(&s, &ctx, nm, &sp);
+            }
+        }
+        assert_eq!(idx_b, 640);
+        let p_cnt: usize = partial_bits.iter().map(|w| w.count_ones() as usize).sum();
+        let c_cnt: usize = complete_bits.iter().map(|w| w.count_ones() as usize).sum();
+        (partial_bits, complete_bits, p_cnt, c_cnt)
+    }
+
+    /// Differential completeness regression test against FROZEN `7cc53e9` across 640 late-game
+    /// multi-spawner + randomized multi-spell/portal boards (evaluated verbatim on unmodified
+    /// `7cc53e9` to record the exact per-board `Feasible` bitmasks below):
+    /// - final-chain partial (`t0 -> t1 -> t2`) `7cc53e9 Feasible -> non-Feasible` MUST be `0`;
+    /// - `pcb_feasible_complete_checked` (`PCB_DONE`) `7cc53e9 Feasible -> non-Feasible` MUST be `0`.
+    #[test]
+    fn w20_frozen_7cc53e9_completeness_parity_oracle_and_lategame() {
+        const FROZEN_7CC53E9_PARTIAL_BITS: [u64; 10] = [
+            0xffde7ff7ff9ebfff,
+            0xeffffffffffffb7f,
+            0xffffefffbfffffff,
+            0xffefffffffffffff,
+            0xe9bafffeffffffff,
+            0xfeafe7bd1f74f3b7,
+            0x8945459ee24617fe,
+            0x4c2c12dd41974591,
+            0x904c65a8e9fcb741,
+            0x11024425024507d5,
+        ];
+        const FROZEN_7CC53E9_COMPLETE_BITS: [u64; 10] = [
+            0xffde7df7ff06bfe9,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0004040000000000,
+            0x0c20029140914411,
+            0x80444000480c2001,
+            0x0002040400040110,
+        ];
+        let (p_bits, c_bits, p_cnt, c_cnt) = w20_eval_parity_corpus();
+        let mut p_reg = 0usize;
+        let mut p_gain = 0usize;
+        let mut c_reg = 0usize;
+        let mut c_gain = 0usize;
+        for w in 0..10 {
+            p_reg += (FROZEN_7CC53E9_PARTIAL_BITS[w] & !p_bits[w]).count_ones() as usize;
+            p_gain += (p_bits[w] & !FROZEN_7CC53E9_PARTIAL_BITS[w]).count_ones() as usize;
+            c_reg += (FROZEN_7CC53E9_COMPLETE_BITS[w] & !c_bits[w]).count_ones() as usize;
+            c_gain += (c_bits[w] & !FROZEN_7CC53E9_COMPLETE_BITS[w]).count_ones() as usize;
+        }
+        eprintln!(
+            "[w20_frozen_7cc53e9_parity] 640 boards: partial={p_cnt}/640 (vs 455 on 7cc53e9: reg={p_reg}, gain=+{p_gain}) \
+             complete={c_cnt}/640 (vs 82 on 7cc53e9: reg={c_reg}, gain=+{c_gain})"
+        );
+        assert_eq!(
+            p_reg, 0,
+            "final-chain partial regressed {p_reg} boards from Feasible on frozen 7cc53e9 to non-Feasible!"
+        );
+        assert_eq!(
+            c_reg, 0,
+            "pcb_feasible_complete_checked regressed {c_reg} boards from Feasible on frozen 7cc53e9 to non-Feasible!"
         );
     }
 }
