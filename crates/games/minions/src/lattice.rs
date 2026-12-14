@@ -65,9 +65,9 @@ use crate::sat::{
     has_disp_spells, pure_sat_complete, spell_sat_complete, verify as sat_verify, Fix, SatResult,
 };
 use crate::spells::{
-    DurCast, EnemyDisp, SpellColdState, SpellId, SpellTurnSpec, TerrainOp, MAX_CS_TERRAIN_OPS,
-    MAX_DUR_CASTS, MAX_END_TERRAIN_OPS, MAX_ENEMY_DISPS, MAX_VOLUNTARY_DISCARDS,
-    TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
+    canonicalize_repeat_bounced, DurCast, EnemyDisp, SpellColdState, SpellId, SpellTurnSpec,
+    TerrainOp, MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS, MAX_END_TERRAIN_OPS, MAX_ENEMY_DISPS,
+    MAX_VOLUNTARY_DISCARDS, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
 use crate::steps::cand_log::{
     offers as cand_log_offers, on as cand_log_on, recycle as cand_log_recycle,
@@ -1774,14 +1774,27 @@ impl PcbNodeKey {
 }
 
 impl SpellNodeKey {
-    /// Single-line compact summary for diagnostics.
+    /// Single-line compact summary for diagnostics (includes `S0_ALT_CARD` counters).
     pub fn compact_summary(&self) -> String {
+        let fmt_nz = |a: &[u8]| -> String {
+            let mut v = Vec::new();
+            for (i, &c) in a.iter().enumerate() {
+                if c != 0 {
+                    v.push(format!("{i}:{c}"));
+                }
+            }
+            v.join(",")
+        };
         format!(
-            "Sp(durs={},eterr={},dd={},ad={},w={},disc={},d2={},rnd={},pick={},sink={})",
+            "Sp(durs={},eterr={},dd={},ad={},ca=[{}],c2a=[{}],ta=[{}],pa=[{}],w={},disc={},d2={},rnd={},pick={},sink={})",
             self.n_durs,
             self.n_end_terrain,
             self.durs_done,
             self.pcb_alt_done,
+            fmt_nz(&self.combat_alt),
+            fmt_nz(&self.cat2a_alt),
+            fmt_nz(&self.terr_alt),
+            fmt_nz(&self.pcb_alt_committed),
             self.well_state,
             self.n_discards,
             self.debt_done,
@@ -8596,7 +8609,10 @@ impl Lattice {
             return;
         }
         for n in 0..self.nodes.len() as u32 {
-            if n != self.dead_stub && self.nodes[n as usize].st.is_none() {
+            if n != self.dead_stub
+                && (n == 0 || !self.nodes[n as usize].parents.is_empty())
+                && self.nodes[n as usize].st.is_none()
+            {
                 self.ensure_state(n);
             }
         }
@@ -10030,6 +10046,23 @@ impl Lattice {
             return Vec::new();
         }
         self.ensure_state(n);
+        // Restore any evicted materialized dead partial kid while `n.kids` is still intact, so
+        // if full `prepare(n)` shrinks/drops that kid, neither the dropped node nor any evicted
+        // descendant chain can ever lose its rebuild parent (`#850/#851`).
+        let dead_evicted: Vec<u32> = self.nodes[n as usize]
+            .kids
+            .iter()
+            .filter_map(|k| {
+                (k.node != NONE
+                    && k.node != self.dead_stub
+                    && (k.dead || self.nodes[k.node as usize].kind == Kind::Dead)
+                    && self.nodes[k.node as usize].st.is_none())
+                .then_some(k.node)
+            })
+            .collect();
+        for cid in dead_evicted {
+            self.ensure_state(cid);
+        }
         let nd = &self.nodes[n as usize];
         let mut out = Vec::with_capacity(nd.kids.len());
         for (old_k, k) in nd.kids.iter().enumerate() {
@@ -10073,24 +10106,49 @@ impl Lattice {
                         }
                     }
                 }
-                if child_id != NONE && !touched_children.contains(&child_id) {
-                    touched_children.push(child_id);
-                }
             } else {
                 debug_assert!(
                     odead || child_id == NONE || self.nodes[child_id as usize].kind == Kind::Dead,
                     "live partial kid ({ov}, {oc}) missing after full prepare of node {n}"
                 );
             }
+            if child_id != NONE
+                && child_id != self.dead_stub
+                && !touched_children.contains(&child_id)
+            {
+                touched_children.push(child_id);
+            }
         }
+        let new_len = self.nodes[n as usize].kids.len();
         for cid in touched_children {
-            for (p, pk) in self.nodes[cid as usize].parents.iter_mut() {
-                if *p == n {
-                    let nk = old_to_new[*pk as usize];
-                    if nk != u16::MAX {
-                        *pk = nk;
-                    }
+            let nd = &mut self.nodes[cid as usize];
+            let had_parents = !nd.parents.is_empty();
+            let mut dropped_edge = false;
+            let mut i = 0usize;
+            while i < nd.parents.len() {
+                let (p, pk) = nd.parents[i];
+                if p != n {
+                    i += 1;
+                    continue;
                 }
+                let nk = old_to_new.get(pk as usize).copied().unwrap_or(u16::MAX);
+                if nk != u16::MAX && (nk as usize) < new_len {
+                    nd.parents[i].1 = nk;
+                    i += 1;
+                } else {
+                    nd.parents.remove(i);
+                    dropped_edge = true;
+                }
+            }
+            if dropped_edge {
+                if nd.st.is_some() {
+                    nd.set_pinned(true);
+                } else if had_parents && nd.parents.is_empty() {
+                    self.evicted = self.evicted.saturating_sub(1);
+                }
+            }
+            if had_parents && nd.parents.is_empty() {
+                self.wit_keep.remove(&cid);
             }
         }
         self.nodes[n as usize].kids.iter().any(|k| !k.dead)
@@ -20598,6 +20656,44 @@ impl Lattice {
             .ok())
     }
 
+    fn strip_post_combat_witness_spells(witness: &TurnSpec, strip_well: bool) -> TurnSpec {
+        let mut wit_fm = *witness;
+        wit_fm.spawns = [0; NUM_CELLS];
+        // Strip post-combat / settlement spell fields (`durs`, `end_terrain_ops`, `pcb_cards`,
+        // `discards`, `settle_random`, `pick_offer`) while preserving combat/CS-terrain/disp
+        // fields on `wit_fm`. Only strip `use_mana_well` (and any `ManaWell` bounce) for
+        // post-combat `spell_target` nodes (`EndDurations`/`CardSettlement`), preserving
+        // `#1617 M2.3` `use_mana_well` on combat-phase (`Fates`/`Moves`/`CombatSpells`/`PCB`)
+        // witnesses that may require `ManaWell` for Ward surcharges.
+        wit_fm.spells.durs = SpellTurnSpec::EMPTY.durs;
+        wit_fm.spells.n_durs = 0;
+        wit_fm.spells.end_terrain_ops = [TerrainOp::EMPTY; MAX_END_TERRAIN_OPS];
+        wit_fm.spells.n_end_terrain = 0;
+        wit_fm.spells.pcb_cards = [0; NUM_CAT3];
+        if strip_well {
+            wit_fm.spells.use_mana_well = 0;
+            let mw_code = (SpellId::ManaWell as u8) + 1;
+            let mut stripped_mw_count: u8 = 0;
+            for slot in &mut wit_fm.spells.repeat_bounced_plus1 {
+                if *slot == mw_code {
+                    *slot = 0;
+                    stripped_mw_count = stripped_mw_count.saturating_add(1);
+                }
+            }
+            if stripped_mw_count > 0 {
+                wit_fm.spells.repeat_bounced_plus1 =
+                    canonicalize_repeat_bounced(wit_fm.spells.repeat_bounced_plus1);
+                wit_fm.spells.repeat_spent =
+                    wit_fm.spells.repeat_spent.saturating_sub(stripped_mw_count);
+            }
+        }
+        wit_fm.spells.discards = [0; MAX_VOLUNTARY_DISCARDS];
+        wit_fm.spells.n_discards = 0;
+        wit_fm.spells.settle_random = 0;
+        wit_fm.spells.pick_offer = 0;
+        wit_fm
+    }
+
     fn try_reach_board_for_joint_diag(
         &mut self,
         target: &Key,
@@ -20606,18 +20702,50 @@ impl Lattice {
         spell_target: Option<&SpellNodeKey>,
         witness: &TurnSpec,
     ) -> Result<StdResult<u32, &'static str>> {
-        let mut wit_fm = *witness;
-        wit_fm.spawns = [0; NUM_CELLS];
-        // `#1617 M2.3`: preserve combat/repeat/CS-terrain/disp/`use_mana_well` spell fields on `wit_fm`.
-        wit_fm.spells.durs = SpellTurnSpec::EMPTY.durs;
-        wit_fm.spells.n_durs = 0;
-        wit_fm.spells.end_terrain_ops = [TerrainOp::EMPTY; MAX_END_TERRAIN_OPS];
-        wit_fm.spells.n_end_terrain = 0;
-        wit_fm.spells.pcb_cards = [0; NUM_CAT3];
-        wit_fm.spells.discards = [0; MAX_VOLUNTARY_DISCARDS];
-        wit_fm.spells.n_discards = 0;
-        wit_fm.spells.settle_random = 0;
-        wit_fm.spells.pick_offer = 0;
+        let base_wit = Self::strip_post_combat_witness_spells(witness, spell_target.is_some());
+        // When targeting a `CardSettlement` node inside `S0_ALT_CARD` (`durs_done != 0 &&
+        // pcb_alt_done == 0`), try seeding `combat_cards` / `repeat_spent` / `cat2a_cards` from
+        // `tsk`'s exact pre-`S0_ALT_CARD` counts first before falling back to `base_wit`.
+        if let Some(tsk) = spell_target.filter(|sk| sk.durs_done != 0 && sk.pcb_alt_done == 0) {
+            let mut seeded_wit = base_wit;
+            seeded_wit.spells.combat_cards.copy_from_slice(&tsk.combat_alt[..8]);
+            seeded_wit.spells.repeat_spent = tsk.combat_alt[8];
+            if seeded_wit.spells.repeat_spent == 0 {
+                seeded_wit.spells.repeat_bounced_plus1 = [0; 2];
+            }
+            seeded_wit.spells.cat2a_cards = tsk.cat2a_alt;
+            if seeded_wit.spells != base_wit.spells {
+                if let Ok(id) = self.try_reach_board_for_joint_with_wit_fm(
+                    target,
+                    cs_target,
+                    pcb_target,
+                    spell_target,
+                    seeded_wit,
+                    witness,
+                )? {
+                    return Ok(Ok(id));
+                }
+            }
+        }
+        self.try_reach_board_for_joint_with_wit_fm(
+            target,
+            cs_target,
+            pcb_target,
+            spell_target,
+            base_wit,
+            witness,
+        )
+    }
+
+    fn try_reach_board_for_joint_with_wit_fm(
+        &mut self,
+        target: &Key,
+        cs_target: Option<&CsNodeKey>,
+        pcb_target: Option<&PcbNodeKey>,
+        spell_target: Option<&SpellNodeKey>,
+        mut wit_fm: TurnSpec,
+        witness: &TurnSpec,
+    ) -> Result<StdResult<u32, &'static str>> {
         // Verify witness agrees with every fate/move committed in `target` (never repair a
         // mismatched witness — return `Err` so `reach_with_witness_full_diag` falls through cleanly
         // to `reach_walk`).
@@ -20731,7 +20859,7 @@ impl Lattice {
         }
         let replay_ck = cs_target
             .copied()
-            .unwrap_or_else(|| CsNodeKey::from_spell_spec(&witness.spells, 1));
+            .unwrap_or_else(|| CsNodeKey::from_spell_spec(&wit_fm.spells, 1));
         let post_fm_snapshot = (PooledState::new((*st).clone()), key, stepped_to_spawns);
 
         // `#1618 M6`: replay `Stage::CombatSpells` immediately after `Moves` before `Spawns`/`PostCombatBoard`.
@@ -20943,19 +21071,7 @@ impl Lattice {
         target: &Key,
         witness: &TurnSpec,
     ) -> Result<StdResult<u32, &'static str>> {
-        let mut wit_fm = *witness;
-        wit_fm.spawns = [0; NUM_CELLS];
-        // Strip post-combat spell fields on `wit_fm` while preserving combat/CS fields
-        // (matching `try_reach_board_for_joint` so `Stage::Fates`/`Moves` PCB/spell witnesses work).
-        wit_fm.spells.durs = SpellTurnSpec::EMPTY.durs;
-        wit_fm.spells.n_durs = 0;
-        wit_fm.spells.end_terrain_ops = [TerrainOp::EMPTY; MAX_END_TERRAIN_OPS];
-        wit_fm.spells.n_end_terrain = 0;
-        wit_fm.spells.pcb_cards = [0; NUM_CAT3];
-        wit_fm.spells.discards = [0; MAX_VOLUNTARY_DISCARDS];
-        wit_fm.spells.n_discards = 0;
-        wit_fm.spells.settle_random = 0;
-        wit_fm.spells.pick_offer = 0;
+        let mut wit_fm = Self::strip_post_combat_witness_spells(witness, false);
         // Verify witness agrees with every fate/move committed in `target`.
         for v in kbits(target.mask) {
             if v >= self.n_fm {
@@ -42186,20 +42302,21 @@ mod wave20_rooted_reach_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        set_evict_level_test_override, set_joint_transpo_fast_off, CsNodeKey, Cursor, ExpandOut,
-        Key, Kind, Lattice, Need, PcbNodeKey, SmallIds, SpellNodeKey, StepState, ValueOut,
-        INTERIOR_POST_CACHE_CAP, LAT_POOL_BYTES, NODE_POOL_BYTES, NONE, ROOT_POST_CACHE_CAP,
-        SCACHE_CAP,
+        set_evict_level_test_override, set_joint_transpo_fast_off, ArenaVec, CsNodeKey, Cursor,
+        ExpandOut, Key, Kid, Kind, Lattice, Need, PcbNodeKey, SmallIds, SpellNodeKey, StepState,
+        ValueOut, INTERIOR_POST_CACHE_CAP, LAT_POOL_BYTES, NODE_POOL_BYTES, NONE,
+        ROOT_POST_CACHE_CAP, SCACHE_CAP,
     };
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::map::{dist, idx, NUM_CELLS};
-    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::sat::{clear_sat_lru_caches, enumerate_combat_pareto, Fix};
+    use crate::spells::{CombatSpellPlan, SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{
         set_lazy_witness_test_override, turn_actions_exile, Stage, END_DUR_TERRAIN_BASE_CHOICE,
-        PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
+        PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE,
     };
-    use crate::turn::TurnSpec;
-    use crate::units::{TerrainKind, Unit, BUYABLE, NECRO_BASIC, NUM_BUYABLE};
+    use crate::turn::{TurnSpec, TARGET_KILL, TARGET_STAY};
+    use crate::units::{TerrainKind, Unit, UnitDef, UnitTable, BUYABLE, NECRO_BASIC, NUM_BUYABLE};
 
     fn buyable_slot(u: Unit) -> usize {
         BUYABLE.iter().position(|&x| x == u).expect("buyable unit")
@@ -43035,5 +43152,592 @@ mod wave20_rooted_reach_tests {
                 assert_eq!(*lat.nodes[sink as usize].state().done(), spec);
             }
         }
+    }
+
+    /// Wave-25 regression test for the exact `gens7.log:326` failure shape:
+    /// `Stage::CardSettlement (durs_done=1, pcb_alt_done=0)` with optional `S0_ALT_CARD` spells
+    /// committed afterward in the sink witness, replayed on a fresh Rooted-T2 `Lattice` with a
+    /// cold `SPELL_SAT_CACHE` (both with witness and without witness), plus warm-vs-cold
+    /// `enumerate_combat_pareto` invariance and `SpellNodeKey::compact_summary` alt-field display.
+    #[test]
+    fn wave25_card_settlement_s0_alt_card_reach_and_pareto_invariance() {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.spells_enabled = true;
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 88;
+        s.spawn_locked = false;
+        s.money = [0, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+
+        let n0 = idx(1, 2);
+        let n1 = idx(8, 8);
+        let f1 = idx(3, 3);
+        let e1 = idx(4, 3);
+        let e2 = idx(5, 5);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[f1 as usize] = encode_cell(0, Unit::SERPENT);
+        s.cells[e1 as usize] = encode_cell(1, Unit::GHOST);
+        s.cells[e2 as usize] = encode_cell(1, Unit::ZOMBIE);
+
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 8800);
+        sp.mana = 6;
+        sp.cold_mut().hands[0][SpellId::Fester.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::Dismember.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::CriticalHit.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::Cleave.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::Sunder.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::IntoTheVoid.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::UnholyMight.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::Repeat.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::ManaWell.index()] = 1;
+        sp.cold_mut().offered = Some((SpellId::Protection, SpellId::Shield));
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+
+        // 1. Verify warm vs cold `enumerate_combat_pareto` invariance on both 1-Ghost and 3-Ghost
+        //    multi-spell hands (old code missed 3/10 minimal plans on cold 3-Ghost due to
+        //    unminimized supersets exhausting `MAX_COMBAT_PARETO = 16`).
+        let fixes = vec![
+            Fix::Fate { cell: n1, t: TARGET_STAY },
+            Fix::Fate { cell: e1, t: TARGET_KILL },
+            Fix::Fate { cell: e2, t: TARGET_STAY },
+            Fix::Move { cell: n0, k: 0 },
+            Fix::Move { cell: f1, k: 0 },
+        ];
+        clear_sat_lru_caches();
+        let cold_plans = enumerate_combat_pareto(&s, &fixes, true);
+        clear_sat_lru_caches();
+        let warm_fixes_1 = vec![
+            Fix::Fate { cell: n1, t: TARGET_STAY },
+            Fix::Fate { cell: e1, t: TARGET_STAY },
+            Fix::Fate { cell: e2, t: TARGET_STAY },
+            Fix::Move { cell: n0, k: 0 },
+            Fix::Move { cell: f1, k: 0 },
+        ];
+        let _ = enumerate_combat_pareto(&s, &warm_fixes_1, true);
+        let warm_plans = enumerate_combat_pareto(&s, &fixes, true);
+        let plan_sig = |plans: &[CombatSpellPlan]| -> Vec<_> {
+            plans
+                .iter()
+                .map(|p| {
+                    (
+                        p.combat_cards,
+                        p.repeat_spent,
+                        p.repeat_bounced_plus1,
+                        p.combat_ward_mana,
+                        p.sorcery_mana,
+                        p.needs_bounce_headroom,
+                        p.attacked_mask,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            plan_sig(&cold_plans),
+            plan_sig(&warm_plans),
+            "1-Ghost enumerate_combat_pareto must be invariant across cold vs warm SPELL_SAT_CACHE"
+        );
+
+        let mut s2 = s.clone();
+        let f2 = idx(4, 5);
+        let f3 = idx(6, 3);
+        let e3 = idx(7, 3);
+        s2.cells[f2 as usize] = encode_cell(0, Unit::SERPENT);
+        s2.cells[e2 as usize] = encode_cell(1, Unit::GHOST);
+        s2.cells[f3 as usize] = encode_cell(0, Unit::SERPENT);
+        s2.cells[e3 as usize] = encode_cell(1, Unit::GHOST);
+        if let Some(sp2) = s2.spells.as_deref_mut() {
+            sp2.mana = 8;
+            sp2.cold_mut().hands[0][SpellId::Fester.index()] = 3;
+            sp2.cold_mut().hands[0][SpellId::Dismember.index()] = 3;
+            sp2.cold_mut().hands[0][SpellId::CriticalHit.index()] = 3;
+            sp2.cold_mut().hands[0][SpellId::ImpendingDoom.index()] = 3;
+        }
+        let fixes2 = vec![
+            Fix::Fate { cell: n1, t: TARGET_STAY },
+            Fix::Fate { cell: e1, t: TARGET_KILL },
+            Fix::Fate { cell: e2, t: TARGET_KILL },
+            Fix::Fate { cell: e3, t: TARGET_KILL },
+            Fix::Move { cell: n0, k: 0 },
+            Fix::Move { cell: f1, k: 0 },
+            Fix::Move { cell: f2, k: 0 },
+            Fix::Move { cell: f3, k: 0 },
+        ];
+        clear_sat_lru_caches();
+        let cold2 = enumerate_combat_pareto(&s2, &fixes2, true);
+        clear_sat_lru_caches();
+        for (t1, t2, t3) in [
+            (TARGET_KILL, TARGET_STAY, TARGET_STAY),
+            (TARGET_STAY, TARGET_KILL, TARGET_STAY),
+            (TARGET_STAY, TARGET_STAY, TARGET_KILL),
+            (TARGET_KILL, TARGET_KILL, TARGET_STAY),
+        ] {
+            let wf = vec![
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e1, t: t1 },
+                Fix::Fate { cell: e2, t: t2 },
+                Fix::Fate { cell: e3, t: t3 },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f1, k: 0 },
+                Fix::Move { cell: f2, k: 0 },
+                Fix::Move { cell: f3, k: 0 },
+            ];
+            let _ = enumerate_combat_pareto(&s2, &wf, true);
+        }
+        let warm2 = enumerate_combat_pareto(&s2, &fixes2, true);
+        assert_eq!(
+            plan_sig(&cold2),
+            plan_sig(&warm2),
+            "3-Ghost enumerate_combat_pareto must be invariant across cold vs warm SPELL_SAT_CACHE"
+        );
+        assert!(
+            cold2.len() >= 28,
+            "expected all 10 minimal base plans + Repeat bounce variants (got {})",
+            cold2.len()
+        );
+
+        // 2. Full T1 (warm SAT cache) -> fresh Rooted-T2 (cold SAT cache) reachability across
+        //    every `CardSettlement (durs_done=1, pcb_alt_done=0)` node on both boards (old code
+        //    had 14 failures with `wit_reason=Some("wit_joint_no_match")` and
+        //    `fail_reason="walk_spell_no_kid"`!).
+        let mut cs_ad0_tested = 0usize;
+        let mut saw_post_s0_alt_wit = false;
+        let mut sample_sk: Option<SpellNodeKey> = None;
+        for (bi, board) in [&s, &s2].iter().enumerate() {
+            let start = StepState::begin(board, 88001 + bi as u64);
+            let mut lat = Lattice::new_unpooled(start.clone()).unwrap();
+            lat.incremental = true;
+            lat.allow_exile = true;
+            for _ in 0..48 {
+                let mut cur = Cursor::at(0, 0.0);
+                for _ in 0..512 {
+                    match lat.advance(&mut cur, 1.5).unwrap() {
+                        Need::Expand(n) => {
+                            let out = det_expand(&lat, n);
+                            lat.feed_expand(n, &out);
+                        }
+                        Need::Value(n) => lat.feed_value(n, &det_val(n)),
+                        Need::Done { .. } | Need::Dead | Need::Wait => break,
+                        Need::Prepare(_) | Need::Child(_, _) => unreachable!(),
+                    }
+                }
+            }
+            for n in 0..lat.nodes.len() as u32 {
+                let nd = &lat.nodes[n as usize];
+                if nd.kind == Kind::Inner && nd.stage == Stage::CardSettlement {
+                    let Some(sk) = lat.node_spell_key(n) else {
+                        continue;
+                    };
+                    if sk.durs_done != 0 && sk.pcb_alt_done == 0 {
+                        cs_ad0_tested += 1;
+                        if sample_sk.is_none() && sk.combat_alt.iter().any(|&c| c > 0) {
+                            sample_sk = Some(sk);
+                        }
+                        let mut sink_at = n;
+                        while lat.nodes[sink_at as usize].kind == Kind::Inner {
+                            if !lat.nodes[sink_at as usize].prepared {
+                                let _ = lat.prepare(sink_at);
+                            }
+                            let Some(ki) = lat.nodes[sink_at as usize]
+                                .kids
+                                .iter()
+                                .position(|k| !k.dead && k.choice == SETTLE_ALT_CARD_CHOICE)
+                                .or_else(|| {
+                                    lat.nodes[sink_at as usize].kids.iter().position(|k| !k.dead)
+                                })
+                            else {
+                                break;
+                            };
+                            sink_at = lat.child(sink_at, ki).unwrap();
+                        }
+                        let wit = if lat.nodes[sink_at as usize].kind == Kind::Sink {
+                            lat.ensure_state(sink_at);
+                            let w = *lat.nodes[sink_at as usize].state().done();
+                            let w_ca = [
+                                w.spells.combat_cards[0],
+                                w.spells.combat_cards[1],
+                                w.spells.combat_cards[2],
+                                w.spells.combat_cards[3],
+                                w.spells.combat_cards[4],
+                                w.spells.combat_cards[5],
+                                w.spells.combat_cards[6],
+                                w.spells.combat_cards[7],
+                                w.spells.repeat_spent,
+                            ];
+                            if w_ca != sk.combat_alt {
+                                saw_post_s0_alt_wit = true;
+                            }
+                            Some(w)
+                        } else {
+                            None
+                        };
+                        let key = lat.nodes[n as usize].key;
+                        let ck = lat.node_cs_key(n);
+                        let pk = lat.node_pcb_key(n);
+                        for wit_opt in [wit.as_ref(), None] {
+                            clear_sat_lru_caches();
+                            let mut fresh = Lattice::new_unpooled(start.clone()).unwrap();
+                            fresh.incremental = true;
+                            fresh.allow_exile = true;
+                            let reached = fresh
+                                .reach_with_witness_full_diag(
+                                    &key,
+                                    ck.as_ref(),
+                                    pk.as_ref(),
+                                    Some(&sk),
+                                    wit_opt,
+                                )
+                                .unwrap()
+                                .unwrap_or_else(|diag| {
+                                    panic!(
+                                        "board {bi} CardSettlement(dd=1,ad=0) node {n} (wit={}) must be reachable; target={} diag={diag:?}",
+                                        wit_opt.is_some(),
+                                        sk.compact_summary(),
+                                    )
+                                });
+                            assert_eq!(fresh.node_spell_key(reached), Some(sk));
+                            assert_eq!(fresh.nodes[reached as usize].stage, Stage::CardSettlement);
+                            if wit_opt.is_some() {
+                                assert_eq!(
+                                    fresh.nodes[reached as usize].state().witness().spells.use_mana_well,
+                                    0,
+                                    "stripped witness on reached node must always clear use_mana_well"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cs_ad0_tested >= 20, "expected >=20 CardSettlement(dd=1,ad=0) targets, got {cs_ad0_tested}");
+        assert!(
+            saw_post_s0_alt_wit,
+            "expected at least one witness with post-S0_ALT_CARD spell committed after target node"
+        );
+
+        // 3. Verify `SpellNodeKey::compact_summary` displays all 4 alt-card arrays distinctly.
+        let mut sk_a = sample_sk.expect("expected sample SpellNodeKey with nonzero combat_alt");
+        sk_a.cat2a_alt[1] = 2;
+        sk_a.terr_alt[4] = 1;
+        sk_a.pcb_alt_committed[3] = 1;
+        let sum_a = sk_a.compact_summary();
+        assert!(sum_a.contains("ca=[") && sum_a.contains("c2a=[1:2]"), "summary={sum_a}");
+        assert!(sum_a.contains("ta=[4:1]") && sum_a.contains("pa=[3:1]"), "summary={sum_a}");
+        let mut sk_b = sk_a;
+        sk_b.combat_alt[0] = sk_b.combat_alt[0].wrapping_add(1);
+        assert_ne!(sk_a.compact_summary(), sk_b.compact_summary());
+    }
+
+    /// Wave-25 regression test for `#849/#850/#851` (`merge_partial_kids` + `snapshot_partial_kids`
+    /// + `restore_states`):
+    /// 1. Out-of-range shrink (dead partial kid `old_k = 1` dropped when `n.kids` shrinks to len 1)
+    ///    with an evicted descendant chain `d -> c -> n`: must strip `(n, 1)` from `c.parents`,
+    ///    restore+pin `c` before `n.kids` is overwritten, and restore `d` cleanly without panicking.
+    /// 2. In-range shrink (dead partial kid `old_k = 0` dropped when `n.kids` shrinks to len 2, so
+    ///    index `0` is STILL in range and now holds a DIFFERENT kid!): must strip `(n, 0)` from
+    ///    `c.parents` so `c` is NEVER silently rebuilt from the wrong kid's state!
+    /// 3. Multi-parent in-range shrink: when `c` also has another valid parent `(p2, k2)`, stripping
+    ///    stale `(n, 0)` leaves `(p2, k2)` intact as `c.parents[0]`.
+    #[test]
+    fn wave25_merge_partial_kids_dropped_dead_child_and_descendant_restore() {
+        let base = MinionsState::with_bid(3);
+        let start = StepState::begin(&base, 25084);
+
+        // --- Case 1: Out-of-range shrink + evicted descendant chain `d -> c -> 0` ---
+        let mut lat = Lattice::new_unpooled(start.clone()).unwrap();
+        assert!(lat.prepare(0).unwrap());
+        assert!(lat.nodes[0].kids.len() >= 2, "need >=2 kids at root");
+        let c = lat.child(0, 1).unwrap();
+        assert!(lat.prepare(c).unwrap());
+        assert!(!lat.nodes[c as usize].kids.is_empty());
+        let d = lat.child(c, 0).unwrap();
+        let orig_c_key = lat.nodes[c as usize].key;
+        let orig_c_stage = lat.nodes[c as usize].stage;
+        let orig_d_key = lat.nodes[d as usize].key;
+        let orig_d_stage = lat.nodes[d as usize].stage;
+
+        // Mark `c` and `d` dead (simulating refuted partial branch), then evict BOTH `c` and `d`.
+        lat.nodes[0].kids[1].dead = true;
+        lat.nodes[c as usize].kind = Kind::Dead;
+        lat.nodes[d as usize].kind = Kind::Dead;
+        assert!(lat.evict_state(d));
+        assert!(lat.evict_state(c));
+        assert_eq!(lat.evicted, 2);
+
+        // Snapshot partial kids, shrink `nodes[0].kids` to length 1 (dropping `old_k = 1`),
+        // merge partial kids, and call `restore_states()` (which panicked at `lattice.rs:8437`
+        // before the fix, or on `c.parents[0]` if `c` remained evicted!).
+        let old_kids = lat.snapshot_partial_kids(0);
+        let kept_kid = lat.nodes[0].kids[0];
+        lat.nodes[0].kids = ArenaVec::from_iter(&mut lat.arena, [kept_kid]);
+        let _ = lat.merge_partial_kids(0, &old_kids);
+        assert!(
+            lat.nodes[c as usize].parents.is_empty(),
+            "dropped out-of-range parent (0, 1) must be stripped from c.parents"
+        );
+        assert!(
+            lat.nodes[c as usize].pinned() && lat.nodes[c as usize].has_state(),
+            "dropped dead child c must be restored and pinned so descendant d can rebuild"
+        );
+        lat.restore_states();
+        assert_eq!(lat.evicted, 0);
+        assert!(lat.nodes[d as usize].has_state());
+        assert_eq!(lat.nodes[c as usize].key, orig_c_key);
+        assert_eq!(lat.nodes[c as usize].stage, orig_c_stage);
+        assert_eq!(lat.nodes[d as usize].key, orig_d_key);
+        assert_eq!(lat.nodes[d as usize].stage, orig_d_stage);
+
+        // --- Case 2: In-range shrink (`old_k = 0` dropped, new len >= 1 so index 0 is STILL in range!) ---
+        let mut lat2 = Lattice::new_unpooled(start.clone()).unwrap();
+        assert!(lat2.prepare(0).unwrap());
+        assert!(lat2.nodes[0].kids.len() >= 3, "need >=3 kids at root");
+        let c0 = lat2.child(0, 0).unwrap();
+        let c1 = lat2.child(0, 1).unwrap();
+        let orig_c0_digest = lat2.nodes[c0 as usize].state().digest();
+        let orig_c1_digest = lat2.nodes[c1 as usize].state().digest();
+        assert_ne!(
+            orig_c0_digest, orig_c1_digest,
+            "kid 0 and kid 1 must have distinct StepStates"
+        );
+
+        lat2.nodes[0].kids[0].dead = true;
+        lat2.nodes[c0 as usize].kind = Kind::Dead;
+        assert!(lat2.evict_state(c0));
+        assert_eq!(lat2.evicted, 1);
+
+        let old_kids2 = lat2.snapshot_partial_kids(0);
+        let new_kids2: Vec<Kid> = lat2.nodes[0].kids[1..].to_vec();
+        assert!(!new_kids2.is_empty(), "new_kids2 must keep index 0 in range");
+        lat2.nodes[0].kids = ArenaVec::from_iter(&mut lat2.arena, new_kids2);
+        let _ = lat2.merge_partial_kids(0, &old_kids2);
+        assert!(
+            lat2.nodes[c0 as usize].parents.is_empty(),
+            "dropped in-range parent (0, 0) must be stripped from c0.parents"
+        );
+        lat2.restore_states();
+        assert_eq!(lat2.evicted, 0);
+        assert_eq!(
+            lat2.nodes[c0 as usize].state().digest(),
+            orig_c0_digest,
+            "c0 must preserve its exact original StepState (never silently rebuilt from kid 1!)"
+        );
+
+        // --- Case 3: In-range shrink with a second valid parent `(p2, k2)` preserved ---
+        let mut lat3 = Lattice::new_unpooled(start).unwrap();
+        assert!(lat3.prepare(0).unwrap());
+        let c_shared = lat3.child(0, 0).unwrap();
+        let p2 = lat3.child(0, 1).unwrap();
+        let fake_p2_edge = (p2, 0u16);
+        lat3.nodes[c_shared as usize]
+            .parents
+            .push(&mut lat3.arena, fake_p2_edge);
+        lat3.nodes[0].kids[0].dead = true;
+        lat3.nodes[c_shared as usize].kind = Kind::Dead;
+        assert!(lat3.evict_state(c_shared));
+        let old_kids3 = lat3.snapshot_partial_kids(0);
+        let new_kids3: Vec<Kid> = lat3.nodes[0].kids[1..].to_vec();
+        lat3.nodes[0].kids = ArenaVec::from_iter(&mut lat3.arena, new_kids3);
+        let _ = lat3.merge_partial_kids(0, &old_kids3);
+        assert_eq!(
+            &lat3.nodes[c_shared as usize].parents[..],
+            &[fake_p2_edge],
+            "stale (0, 0) must be stripped while valid second parent (p2, 0) remains"
+        );
+    }
+
+    /// Wave-25 regression test (`#866` Request 1): verify that on a board where combat spells
+    /// require `use_mana_well == 1` (enemy Ward surcharge + pre-existing mana drain debt),
+    /// non-settlement targets (`Moves`, `CombatSpells`/`PostCombatBoard`) preserve
+    /// `use_mana_well == 1` on `wit_fm` (`#1617 M2.3`) and reach in 1 hop (`nodes.len() == 2`),
+    /// while post-combat `CardSettlement` targets strip `use_mana_well = 0` and still reach.
+    #[test]
+    fn wave25_mana_well_combat_ward_reach_preserves_well_on_non_settlement() {
+        let grunt = UnitDef::new(1, 1, 1, 3, 1, 1, false, false, false, false);
+        let ward_def = UnitDef::new(3, 1, 1, 4, 1, 1, false, false, false, false).with_ward(true);
+        let roster = UnitTable::from_slice(&[grunt, ward_def]);
+        let mask = roster.all_buyable_mask();
+        let u_grunt = Unit::slot(0);
+        let u_ward = Unit::slot(1);
+
+        let mut base = MinionsState::with_bid(0)
+            .with_roster(roster, [mask, mask])
+            .with_spells_empty_hands(FULL_46_SPELL_MASK, false, 25086);
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.water = 0;
+        base.side = 0;
+        base.phase = PHASE_ATTACK;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.money = [0, 0];
+        let n0 = idx(1, 1);
+        let f1 = idx(4, 4);
+        let f2 = idx(5, 4);
+        let f3 = idx(2, 2);
+        let e_ward = idx(4, 5);
+        let n1 = idx(8, 8);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[f1 as usize] = encode_cell(0, u_grunt);
+        base.cells[f2 as usize] = encode_cell(0, u_grunt);
+        base.cells[f3 as usize] = encode_cell(0, u_grunt);
+        base.cells[e_ward as usize] = encode_cell(1, u_ward);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        if let Some(sp) = base.spells.as_deref_mut() {
+            // Pre-existing drain debt (-2) with 4 cards (`m0 + h0 = 2`, so ManaWell + 1 net card
+            // is legal!). Without ManaWell, `Dismember` costs 1M + 1M Ward = 2M (`mana = -4` vs 3
+            // left => IMPOSSIBLE) and `Repeat + Dismember` costs 3M => IMPOSSIBLE. With ManaWell,
+            // BOTH `[Dismember]` and `[Repeat, Dismember]` are legal (2 Pareto plans), forcing a
+            // branching `CardSettlement (S0_ALT_CARD)` node on the path to the Sink!
+            sp.mana = -2;
+            let cold = sp.cold_mut();
+            cold.hands[0][SpellId::Dismember.index()] = 1;
+            cold.hands[0][SpellId::Repeat.index()] = 1;
+            cold.hands[0][SpellId::ManaWell.index()] = 1;
+            cold.hands[0][SpellId::Reposition.index()] = 1;
+            cold.offered = Some((SpellId::Fester, SpellId::Shield));
+        }
+        base.prime_nw_hist();
+
+        let start = StepState::begin(&base, 25086);
+        let mut lat = Lattice::new_unpooled(start.clone()).unwrap();
+        assert!(lat.use_pcb, "Reposition in hand must enable PCB stage");
+        // DFS preferring TARGET_KILL on `e_ward` and staying moves so we reach the Ward+Fester+
+        // ManaWell sink in a handful of nodes instead of fanning out over TARGET_STAY moves.
+        let mut stack = vec![0u32];
+        let mut seen = vec![0u32];
+        let mut well_sink: Option<u32> = None;
+        while let Some(n) = stack.pop() {
+            if lat.nodes.len() > 2000 {
+                break;
+            }
+            if lat.nodes[n as usize].kind == Kind::Sink {
+                let d = lat.nodes[n as usize].state().done();
+                if d.targets[e_ward as usize] == TARGET_KILL && d.spells.use_mana_well != 0 {
+                    well_sink = Some(n);
+                    break;
+                }
+                continue;
+            }
+            if lat.nodes[n as usize].kind == Kind::Dead {
+                continue;
+            }
+            let _ = lat.prepare(n).unwrap();
+            let stg = lat.nodes[n as usize].stage;
+            let nk = lat.nodes[n as usize].kids.len();
+            let mut next_kids: Vec<usize> = (0..nk)
+                .filter(|&k| !lat.nodes[n as usize].kids[k].dead)
+                .collect();
+            if stg == Stage::Fates {
+                next_kids.retain(|&k| lat.nodes[n as usize].kids[k].choice == TARGET_KILL);
+            } else if stg == Stage::Moves {
+                // Push stay (`0`) last so DFS pops it first.
+                next_kids.sort_by_key(|&k| usize::from(lat.nodes[n as usize].kids[k].choice == 0));
+            } else if stg == Stage::PostCombatBoard {
+                // Push `PCB_DONE_CHOICE` last so DFS pops it first (preserving all 4 cards for
+                // `CardSettlement` S0_ALT_CARD branching).
+                next_kids.sort_by_key(|&k| {
+                    usize::from(lat.nodes[n as usize].kids[k].choice == PCB_DONE_CHOICE)
+                });
+            }
+            for k in next_kids {
+                if let Ok(cid) = lat.child(n, k) {
+                    if lat.nodes[cid as usize].kind != Kind::Dead && !seen.contains(&cid) {
+                        seen.push(cid);
+                        stack.push(cid);
+                    }
+                }
+            }
+        }
+        let sink_id = well_sink.expect("expected Ward+Fester+ManaWell kill sink");
+        let sink_wit = *lat.nodes[sink_id as usize].state().done();
+        assert_eq!(sink_wit.spells.use_mana_well, 1);
+
+        // Walk back from `sink_id` to collect ancestor nodes at Moves, PCB/CombatSpells, and CardSettlement.
+        let mut path = Vec::new();
+        let mut cur = sink_id;
+        while cur != 0 {
+            path.push(cur);
+            cur = lat.nodes[cur as usize].parents[0].0;
+        }
+        let mut tested_moves = 0usize;
+        let mut tested_pcb_or_cs = 0usize;
+        let mut tested_settle = 0usize;
+        for &nid in &path {
+            let stg = lat.nodes[nid as usize].stage;
+            let key = lat.nodes[nid as usize].key;
+            let ck = lat.node_cs_key(nid);
+            let pk = lat.node_pcb_key(nid);
+            let sk = lat.node_spell_key(nid);
+            let mut fresh = Lattice::new_unpooled(start.clone()).unwrap();
+            if stg == Stage::Moves && ck.is_none() && pk.is_none() && sk.is_none() {
+                let reached = fresh
+                    .reach_with_witness_diag(&key, Some(&sink_wit))
+                    .unwrap()
+                    .expect("Moves node with ManaWell-required witness must reach");
+                assert_eq!(
+                    fresh.nodes.len(),
+                    2,
+                    "Moves node must hit 1-hop witness fast-path"
+                );
+                assert_eq!(
+                    fresh.nodes[reached as usize].state().witness().spells.use_mana_well,
+                    1,
+                    "Moves witness must preserve use_mana_well == 1 (#1617 M2.3)"
+                );
+                tested_moves += 1;
+            } else if matches!(stg, Stage::CombatSpells | Stage::PostCombatBoard) && sk.is_none() {
+                let reached = fresh
+                    .reach_with_witness_full_diag(&key, ck.as_ref(), pk.as_ref(), None, Some(&sink_wit))
+                    .unwrap()
+                    .expect("CombatSpells/PCB node with ManaWell-required witness must reach");
+                assert_eq!(
+                    fresh.nodes.len(),
+                    2,
+                    "CombatSpells/PCB node must hit 1-hop witness fast-path"
+                );
+                assert_eq!(
+                    fresh.nodes[reached as usize].state().witness().spells.use_mana_well,
+                    1,
+                    "CombatSpells/PCB witness must preserve use_mana_well == 1 (#1617 M2.3)"
+                );
+                tested_pcb_or_cs += 1;
+            } else if stg == Stage::CardSettlement && sk.is_some() {
+                let reached = fresh
+                    .reach_with_witness_full_diag(
+                        &key,
+                        ck.as_ref(),
+                        pk.as_ref(),
+                        sk.as_ref(),
+                        Some(&sink_wit),
+                    )
+                    .unwrap()
+                    .expect("CardSettlement node with ManaWell-required witness must reach");
+                assert_eq!(
+                    fresh.nodes.len(),
+                    2,
+                    "CardSettlement node must hit 1-hop witness fast-path"
+                );
+                assert_eq!(
+                    fresh.nodes[reached as usize].state().witness().spells.use_mana_well,
+                    0,
+                    "CardSettlement witness must strip use_mana_well = 0"
+                );
+                tested_settle += 1;
+            }
+        }
+        assert!(tested_moves >= 1, "expected >=1 Moves node on Ward+ManaWell path");
+        assert!(
+            tested_pcb_or_cs >= 1,
+            "expected >=1 CombatSpells/PCB node on Ward+ManaWell path"
+        );
+        assert!(
+            tested_settle >= 1,
+            "expected >=1 CardSettlement node on Ward+ManaWell path"
+        );
     }
 }
