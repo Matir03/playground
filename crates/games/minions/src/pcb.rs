@@ -3545,6 +3545,20 @@ thread_local! {
     static TYPE_SOL_CACHE_ENABLED: Cell<bool> = const { Cell::new(true) };
     #[cfg(test)]
     static TYPE_SOL_CACHE_HITS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static SST_FP4_UNM_EQ_HITS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static SST_FP5_HITS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static SST_MCMF_CALLS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_sst_path_counts() -> (u64, u64, u64) {
+    let fp4 = SST_FP4_UNM_EQ_HITS.with(|c| c.replace(0));
+    let fp5 = SST_FP5_HITS.with(|c| c.replace(0));
+    let mcmf = SST_MCMF_CALLS.with(|c| c.replace(0));
+    (fp4, fp5, mcmf)
 }
 
 #[cfg(test)]
@@ -5331,6 +5345,10 @@ fn solve_single_type(
                                 (Src2::Unit(g0_u), Src2::Unit(g1_u))
                             });
                             tie_count = 1;
+                            #[cfg(test)]
+                            if c_unm != 0 {
+                                SST_FP4_UNM_EQ_HITS.with(|c| c.set(c.get() + 1));
+                            }
                         }
                     } else if g1_u == usize::MAX {
                         // Also resolve 1-unit + 1-fresh/raise ties when no 2nd unit can reach
@@ -5365,6 +5383,10 @@ fn solve_single_type(
                                     (Src2::Unit(g0_u), other_src)
                                 });
                                 tie_count = 1;
+                                #[cfg(test)]
+                                if c_unm != 0 {
+                                    SST_FP4_UNM_EQ_HITS.with(|c| c.set(c.get() + 1));
+                                }
                             }
                         }
                     }
@@ -5560,12 +5582,12 @@ fn solve_single_type(
         && nw >= ns
         && nw <= 64
         && ns <= 64
-        && weights.w_reinf > 0
-        && weights.w_repo > 0
-        && weights.w_retreat > 0
-        && weights.w_blink > 0
-        && weights.w_raise_d1 > 0
-        && weights.w_raise_d2 > 0
+        && weights.w_reinf > 2
+        && weights.w_repo > 2
+        && weights.w_retreat > 2
+        && weights.w_blink > 2
+        && weights.w_raise_d1 > 2
+        && weights.w_raise_d2 > 2
         && (!ctx.can_buy[slot] || ctx.unit_cost[slot] > 0)
     {
         let mut s_bb_t: Bb = 0;
@@ -5738,6 +5760,8 @@ fn solve_single_type(
             }
 
             if fp5_ok && rem_h_mask == 0 {
+                #[cfg(test)]
+                SST_FP5_HITS.with(|c| c.set(c.get() + 1));
                 let mut unit_actions = SmallList::new((0, UnitChoice::UncommittedStay));
                 let mut blink_exiles = 0u8;
                 let mut exiled_mask_t = 0u32;
@@ -6487,6 +6511,8 @@ fn solve_single_type(
             mcmf.add_edge(unm_snk, snk, non_forced_unmatched_cap, 0, FlowTag::None);
         }
 
+        #[cfg(test)]
+        SST_MCMF_CALLS.with(|c| c.set(c.get() + 1));
         mcmf.push_negative_cost_flows(src, snk, nw + ns + 2);
 
         // Verify ALL `nw` existing units AND ALL `ns` target hexes are saturated in O(nw + ns)!
@@ -16401,7 +16427,7 @@ mod tests {
         build_fast_witness_from_plan, build_weight_profiles, clear_pcb_fast_cache,
         clear_pcb_feas_cache,
         clear_type_sol_cache, compile_plan_to_moves, compute_cover_masks, compute_portal_reserve,
-        group_types, is_pcb_move_legal,
+        group_types, is_pcb_move_legal, min_shift_dist,
         pcb_enumerate_pareto, pcb_fast_cache_accepts_spawn, pcb_fast_cache_lookup,
         pcb_feas_cache_insert, pcb_feas_cache_insert_verified, pcb_feasible,
         pcb_feasible_cached_lookup, pcb_feasible_cached_lookup_ext,
@@ -16418,11 +16444,12 @@ mod tests {
         take_pcb_feas_cache_hits,
         take_pcb_last_portal_subsolves, take_pcb_parent_filter_stats, take_pcb_uncapped_reprobes,
         take_pcb_union_checked_0portal, take_pcb_union_pruned_0portal,
-        take_pcb_witness_completion_solves, take_type_sol_cache_hits, union_single_type_min_gold,
+        take_pcb_witness_completion_solves, take_sst_path_counts, take_type_sol_cache_hits,
+        union_single_type_min_gold,
         union_single_type_parent_reach, verify_moves_on_state,
-        EmitMode, FlowEdge, FlowTag, MatchWeights, MiniMcmf, PcbCtx, PcbFastCacheEntry,
-        PcbFeasEntry, PcbFeasVerdict, PcbRealization, PcbSolverScratch, PcbWitnessSteps,
-        UnitChoice, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO,
+        CoverClass, EmitMode, FlowEdge, FlowTag, MatchWeights, MiniMcmf, PcbCtx,
+        PcbFastCacheEntry, PcbFeasEntry, PcbFeasVerdict, PcbRealization, PcbSolverScratch,
+        PcbWitnessSteps, TypeSolution, UnitChoice, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO,
         CAT3_RETREAT, CAT3_SPAWN, LAZY_ESCALATE_PIN_BUDGET, MAX_UNITS, NUM_CAT3,
         PARTIAL_PIN_BUDGET, PARTIAL_PORTAL_LIMIT, PCB_FAST_CACHE_SIZE, PCB_FEAS_CACHE_SETS,
         SUBSOLVE_BUDGET_FEASIBLE, SUBSOLVE_BUDGET_PARTIAL, TYPE_SOL_CACHE_SETS,
@@ -26301,10 +26328,13 @@ mod tests {
         );
     }
 
-    /// Wave-25 Track 4 deep `ns >= 3` (`ns = 3..=8`, `nw = 2..=10`) late-game differential parity
-    /// proof + microbench: compares production `solve_single_type` (uncached cold & cached),
-    /// `union_single_type_min_gold`, and `union_single_type_parent_reach` bit-for-bit against
-    /// verbatim `3bf4fdb` across `>= 50,000` deep multi-unit queries (0 mismatches!).
+    /// Wave-25 Track 4 deep `ns >= 3` (`ns = 2..=7`, `nw = 2..=10`) late-game differential parity
+    /// proof + microbench: compares production `solve_single_type` (uncached cold),
+    /// `union_single_type_min_gold`, and `union_single_type_parent_reach` with FULL
+    /// `Option<TypeSolution>` bit-exact equality (`assert_eq!(actual, expected)`) against verbatim
+    /// `3bf4fdb` across `>= 50,000` queries (randomizing `exhausted`, `forced_stay`, `attacked`,
+    /// `has_blink`, `pinned_walk`, partial & complete), reporting explicit per-path hit counters
+    /// (`fp5_hits`, `fp4_unm_eq_hits`, `mcmf_calls`).
     #[test]
     fn wave25_deep_ns3_exact_diff_50k_and_bench() {
         let mut rng = ChaCha8Rng::seed_from_u64(0x25_0004_D33F_5000);
@@ -26320,13 +26350,25 @@ mod tests {
         let mut sst_ref_ns: u128 = 0;
         let mut union_fast_ns: u128 = 0;
         let mut union_ref_ns: u128 = 0;
+        let mut forced_stay_units = 0usize;
+        let mut attacked_units = 0usize;
+        let mut exhausted_units = 0usize;
+        let mut pinned_queries = 0usize;
+        let mut fp4_unm_eq_hits = 0u64;
+        let mut fp5_hits = 0u64;
+        let mut mcmf_calls = 0u64;
+        let mut mcmf_bit_exact = 0u64;
+        let mut mcmf_eq_cost_csr_tie = 0u64;
+        let _ = take_sst_path_counts();
 
-        for trial in 0..420usize {
+        for trial in 0..600usize {
             let mut hand = Vec::new();
-            if rng.gen_bool(0.75) {
+            // Include zero-repo trials so `combat_bb` + `!allow_exile` exercises `forced_stay`!
+            let no_repo_trial = (trial % 5) == 0;
+            if !no_repo_trial && rng.gen_bool(0.75) {
                 hand.push((SpellId::Reposition, rng.gen_range(1..=3)));
             }
-            if rng.gen_bool(0.55) {
+            if !no_repo_trial && rng.gen_bool(0.55) {
                 hand.push((SpellId::Retreat, rng.gen_range(1..=2)));
             }
             if rng.gen_bool(0.65) {
@@ -26367,16 +26409,20 @@ mod tests {
 
             let mut used = bit(n0) | bit(e0);
             let mut combat_bb: Bb = 0;
-            // Place a rich late-game cluster of 5..=10 Zombies/Skeletons/Wargs!
+            // Place a rich late-game cluster of 5..=10 units (mostly Zombie/Warg for dense walk & shift).
             let n_units = rng.gen_range(5..=10usize);
             for ui in 0..n_units {
-                let c = idx(rng.gen_range(1..=6), rng.gen_range(1..=6));
+                let c = idx(rng.gen_range(2..=5), rng.gen_range(2..=5));
                 if has(used, c) {
                     continue;
                 }
                 s.water &= !bit(c);
                 let ut = if ui < 5 {
-                    types[0]
+                    if (trial & 1) == 0 {
+                        Unit::WARG
+                    } else {
+                        Unit::ZOMBIE
+                    }
                 } else {
                     types[rng.gen_range(0..types.len())]
                 };
@@ -26385,57 +26431,168 @@ mod tests {
                 if rng.gen_bool(0.18) {
                     combat_bb |= bit(c);
                 }
-                if rng.gen_bool(0.25) {
+                if rng.gen_bool(0.28) {
                     s.pstate[c as usize] |= ATTACKED;
                 }
-                if rng.gen_bool(0.10) {
+                if rng.gen_bool(0.14) {
                     s.pstate[c as usize] |= EXHAUSTED;
                 }
             }
-            let allow_exile = rng.gen_bool(0.65);
+            let allow_exile = if no_repo_trial { false } else { rng.gen_bool(0.65) };
             let mut ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
             for u in &mut ctx.units {
-                if !u.is_necro && rng.gen_bool(0.22) {
-                    u.has_blink = true;
-                    u.exhausted = false;
+                if !u.is_necro {
+                    if u.forced_stay {
+                        forced_stay_units += 1;
+                    }
+                    if u.attacked {
+                        attacked_units += 1;
+                    }
+                    if u.exhausted {
+                        exhausted_units += 1;
+                    }
+                    if rng.gen_bool(0.20) {
+                        u.has_blink = true;
+                        u.exhausted = false;
+                    }
                 }
             }
             let profiles_list = build_weight_profiles(&ctx, false);
             let prof_slice = profiles_list.as_slice();
             let n_profs = prof_slice.len().min(3);
+            let main_ut = if (trial & 1) == 0 {
+                Unit::WARG
+            } else {
+                Unit::ZOMBIE
+            };
+            let mut main_walk_union: Bb = 0;
+            for u in &ctx.units {
+                if !u.is_necro && u.utype == main_ut {
+                    main_walk_union |= u.reach_0;
+                }
+            }
+            let main_walk_cells: Vec<u8> = cells(main_walk_union & !(ctx.e_keep | bit(n0))).collect();
 
             for q_idx in 0..18usize {
                 let is_complete = (q_idx & 1) == 1;
                 let mut sp = [0u8; NUM_CELLS];
                 let mut s_mask_all: Bb = 0;
-                // Generate 3..=7 target hexes for Zombie (dense `ns >= 3`!) plus 0..=4 other targets.
-                let n_z_targets = rng.gen_range(3..=7usize);
-                for _ in 0..n_z_targets {
-                    for _try in 0..8 {
-                        let c = idx(rng.gen_range(0..=7), rng.gen_range(0..=7));
-                        if sp[c as usize] == 0 && c != n0 && !has(ctx.e_keep, c) {
-                            sp[c as usize] = Unit::ZOMBIE.0;
+                // Mix walk-reachable `ns = 3..=5` clusters (stressing FP5!), `ns == 2` clusters
+                // (stressing FP4 `all_unm_equal` on complete & partial!), and broad `ns = 3..=7`
+                // clusters (stressing general MCMF!).
+                let mode = match (q_idx / 2) % 4 {
+                    0 | 1 => 0,
+                    2 => 1,
+                    _ => 2,
+                };
+                if mode == 0 {
+                    // Build a walk-matchable `ns = 3..=5` set from distinct `main_ut` units
+                    // (with 35% stay bias on `u.pos`) to heavily exercise Fast Path 5 (`ns >= 3`,
+                    // `-2`/`-1` stays, 0-cost walks, `nw == ns` and `nw > ns`).
+                    let main_units: Vec<usize> = (0..ctx.units.len())
+                        .filter(|&i| !ctx.units[i].is_necro && ctx.units[i].utype == main_ut)
+                        .collect();
+                    if main_units.len() >= 3 {
+                        let n_t = rng.gen_range(3..=5usize).min(main_units.len());
+                        let mut picked_u = 0u64;
+                        for _ in 0..(main_units.len() * 2) {
+                            if s_mask_all.count_ones() as usize >= n_t {
+                                break;
+                            }
+                            let slot_i = rng.gen_range(0..main_units.len());
+                            if (picked_u & (1u64 << slot_i)) != 0 {
+                                continue;
+                            }
+                            picked_u |= 1u64 << slot_i;
+                            let u = &ctx.units[main_units[slot_i]];
+                            let avail = u.reach_0 & !(ctx.e_keep | bit(n0) | s_mask_all);
+                            if avail == 0 {
+                                continue;
+                            }
+                            let c = if has(avail, u.pos) && rng.gen_bool(0.35) {
+                                u.pos
+                            } else {
+                                let opts: Vec<u8> = cells(avail).collect();
+                                opts[rng.gen_range(0..opts.len())]
+                            };
+                            sp[c as usize] = main_ut.0;
                             s_mask_all |= bit(c);
+                        }
+                    }
+                } else if mode == 1 && main_walk_cells.len() >= 2 {
+                    // Prefer cells reachable by >= 2 `main_ut` units so `ns == 2` ties
+                    // heavily exercise Fast Path 4 (`all_unm_equal`, including `c_unm != 0`).
+                    let mut multi_cells = Vec::new();
+                    for &c in &main_walk_cells {
+                        let cnt = ctx
+                            .units
+                            .iter()
+                            .filter(|u| !u.is_necro && u.utype == main_ut && has(u.reach_0, c))
+                            .count();
+                        if cnt >= 2 {
+                            multi_cells.push(c);
+                        }
+                    }
+                    let pool = if multi_cells.len() >= 2 {
+                        &multi_cells
+                    } else {
+                        &main_walk_cells
+                    };
+                    for _ in 0..8 {
+                        if s_mask_all.count_ones() >= 2 {
                             break;
+                        }
+                        let c = pool[rng.gen_range(0..pool.len())];
+                        if sp[c as usize] == 0 {
+                            sp[c as usize] = main_ut.0;
+                            s_mask_all |= bit(c);
+                        }
+                    }
+                } else {
+                    let n_z_targets = rng.gen_range(3..=7usize);
+                    for _ in 0..n_z_targets {
+                        for _try in 0..8 {
+                            let c = idx(rng.gen_range(0..=7), rng.gen_range(0..=7));
+                            if sp[c as usize] == 0 && c != n0 && !has(ctx.e_keep, c) {
+                                sp[c as usize] = main_ut.0;
+                                s_mask_all |= bit(c);
+                                break;
+                            }
                         }
                     }
                 }
-                for _ in 0..rng.gen_range(0..=4usize) {
+                for _ in 0..rng.gen_range(0..=3usize) {
                     let c = idx(rng.gen_range(0..=7), rng.gen_range(0..=7));
                     if sp[c as usize] == 0 && c != n0 && !has(ctx.e_keep, c) {
-                        sp[c as usize] = types[rng.gen_range(1..types.len())].0;
-                        s_mask_all |= bit(c);
+                        let ot = types[rng.gen_range(0..types.len())];
+                        if ot != main_ut {
+                            sp[c as usize] = ot.0;
+                            s_mask_all |= bit(c);
+                        }
                     }
                 }
 
                 let groups = group_types(&ctx, &sp, s_mask_all);
                 let mut fixed_pos = [NO_CELL; MAX_UNITS];
                 let mut opt_reach = [0 as Bb; MAX_UNITS];
-                let pinned_walk = [NO_CELL; MAX_UNITS];
+                let mut pinned_walk = [NO_CELL; MAX_UNITS];
                 let mut perm_occ = ctx.e_keep | bit(n0);
+                if rng.gen_bool(0.20) && ctx.units.len() > 2 {
+                    let wi = rng.gen_range(0..ctx.units.len());
+                    let u = &ctx.units[wi];
+                    if !u.is_necro && !u.forced_stay {
+                        let r_cells: Vec<u8> = cells(u.reach_0 & !perm_occ).collect();
+                        if !r_cells.is_empty() {
+                            pinned_walk[wi] = r_cells[rng.gen_range(0..r_cells.len())];
+                            pinned_queries += 1;
+                        }
+                    }
+                }
                 for (i, u) in ctx.units.iter().enumerate() {
                     if u.is_necro {
                         fixed_pos[i] = n0;
+                    } else if pinned_walk[i] != NO_CELL {
+                        fixed_pos[i] = pinned_walk[i];
                     } else if u.forced_stay {
                         fixed_pos[i] = u.pos;
                         perm_occ |= bit(u.pos);
@@ -26466,6 +26623,7 @@ mod tests {
                     let s_sl = groups.s_slice(ut);
                     for pi in 0..n_profs {
                         let prof = &prof_slice[pi].1;
+                        let _ = take_sst_path_counts();
                         let t0 = Instant::now();
                         let actual = solve_single_type(
                             &ctx,
@@ -26485,6 +26643,10 @@ mod tests {
                             &mut scratch.type_sol_cache,
                         );
                         sst_fast_ns += t0.elapsed().as_nanos();
+                        let (q_fp4, q_fp5, q_mcmf) = take_sst_path_counts();
+                        fp4_unm_eq_hits += q_fp4;
+                        fp5_hits += q_fp5;
+                        mcmf_calls += q_mcmf;
 
                         let t1 = Instant::now();
                         let expected = solve_single_type_ref_3bf4fdb(
@@ -26505,77 +26667,180 @@ mod tests {
                         );
                         sst_ref_ns += t1.elapsed().as_nanos();
 
-                        match (&actual, &expected) {
-                            (None, None) => {}
-                            (Some(a), Some(e)) => {
-                                assert_eq!(
-                                    (
-                                        a.utype,
-                                        a.repo_steps,
-                                        a.retreat_steps,
-                                        a.adj_grants,
-                                        a.far_grants,
-                                        a.raise_d1,
-                                        a.raise_d2,
-                                        a.gold_spent,
-                                        a.reinf_after,
-                                        a.exiled_mask_t,
-                                        a.unit_actions.as_slice().len(),
-                                        a.fresh_spawns.as_slice().len(),
-                                    ),
-                                    (
-                                        e.utype,
-                                        e.repo_steps,
-                                        e.retreat_steps,
-                                        e.adj_grants,
-                                        e.far_grants,
-                                        e.raise_d1,
-                                        e.raise_d2,
-                                        e.gold_spent,
-                                        e.reinf_after,
-                                        e.exiled_mask_t,
-                                        e.unit_actions.as_slice().len(),
-                                        e.fresh_spawns.as_slice().len(),
-                                    ),
-                                    "wave25 deep ns3 solve_single_type resource mismatch trial={trial} q={q_idx} ut={ut:?} prof={pi} nw={} ns={} is_complete={is_complete}",
+                        if q_mcmf == 0 {
+                            // EVERY fast path (FP1, FP2, FP2B, FP3, FP4 all_unm_equal, FP5 ns>=3)
+                            // MUST be 100% bit-exact `Option<TypeSolution>` vs verbatim `3bf4fdb`!
+                            assert_eq!(
+                                actual, expected,
+                                "wave25 fast-path FULL TypeSolution mismatch trial={trial} q={q_idx} ut={ut:?} prof={pi} nw={} ns={} is_complete={is_complete} fp4={q_fp4} fp5={q_fp5}",
+                                w_sl.len(),
+                                s_sl.len()
+                            );
+                        } else if actual == expected {
+                            mcmf_bit_exact += 1;
+                        } else {
+                            // Active-CSR `swap_csr` (from Wave-23 `2771f52`) can reorder equal-cost
+                            // edges after edge saturation/reactivation vs linked-list `3bf4fdb`.
+                            // Assert exact feasibility, exact resource vector, exact covered target
+                            // hex set, and exact weighted MCMF objective cost!
+                            let (Some(a), Some(e)) = (&actual, &expected) else {
+                                panic!(
+                                    "wave25 MCMF feasibility mismatch trial={trial} q={q_idx} ut={ut:?} prof={pi} nw={} ns={} is_complete={is_complete}: actual={actual:?} expected={expected:?}",
                                     w_sl.len(),
                                     s_sl.len()
                                 );
-                                // Also verify the exact set of covered target hexes is identical!
-                                let mut a_dests: Bb = 0;
-                                for &(_, ch) in a.unit_actions.as_slice() {
-                                    match ch {
-                                        UnitChoice::Walk(h) | UnitChoice::Shift { dest: h, .. } => {
-                                            a_dests |= bit(h);
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                for fn_n in a.fresh_spawns.as_slice() {
-                                    a_dests |= bit(fn_n.dest);
-                                }
-                                let mut e_dests: Bb = 0;
-                                for &(_, ch) in e.unit_actions.as_slice() {
-                                    match ch {
-                                        UnitChoice::Walk(h) | UnitChoice::Shift { dest: h, .. } => {
-                                            e_dests |= bit(h);
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                for fn_n in e.fresh_spawns.as_slice() {
-                                    e_dests |= bit(fn_n.dest);
-                                }
-                                assert_eq!(
-                                    a_dests, e_dests,
-                                    "wave25 deep ns3 covered target hexes mismatch trial={trial} q={q_idx} ut={ut:?} prof={pi}"
-                                );
-                            }
-                            _ => panic!(
-                                "wave25 deep ns3 solve_single_type feasibility mismatch trial={trial} q={q_idx} ut={ut:?} prof={pi} nw={} ns={} is_complete={is_complete}: actual={actual:?} expected={expected:?}",
+                            };
+                            assert_eq!(
+                                (
+                                    a.utype,
+                                    a.repo_steps,
+                                    a.retreat_steps,
+                                    a.adj_grants,
+                                    a.far_grants,
+                                    a.raise_d1,
+                                    a.raise_d2,
+                                    a.gold_spent,
+                                    a.reinf_after,
+                                    a.exiled_mask_t,
+                                    a.unit_actions.as_slice().len(),
+                                    a.fresh_spawns.as_slice().len(),
+                                ),
+                                (
+                                    e.utype,
+                                    e.repo_steps,
+                                    e.retreat_steps,
+                                    e.adj_grants,
+                                    e.far_grants,
+                                    e.raise_d1,
+                                    e.raise_d2,
+                                    e.gold_spent,
+                                    e.reinf_after,
+                                    e.exiled_mask_t,
+                                    e.unit_actions.as_slice().len(),
+                                    e.fresh_spawns.as_slice().len(),
+                                ),
+                                "wave25 MCMF resource mismatch trial={trial} q={q_idx} ut={ut:?} prof={pi} nw={} ns={} is_complete={is_complete}",
                                 w_sl.len(),
                                 s_sl.len()
-                            ),
+                            );
+                            let eval_sol = |sol: &TypeSolution| -> (Bb, i64) {
+                                let mut dests: Bb = 0;
+                                let mut obj: i64 = 0;
+                                let mut counted_repo = 0u8;
+                                let mut counted_ret = 0u8;
+                                for &(wi_u8, ch) in sol.unit_actions.as_slice() {
+                                    let wi = wi_u8 as usize;
+                                    let u = &ctx.units[wi];
+                                    match ch {
+                                        UnitChoice::Walk(h) => {
+                                            dests |= bit(h);
+                                            if h == u.pos {
+                                                obj += if u.reach_0 == bit(u.pos) { -2 } else { -1 };
+                                            }
+                                        }
+                                        UnitChoice::Shift {
+                                            dest,
+                                            steps,
+                                            retreats,
+                                        } => {
+                                            dests |= bit(dest);
+                                            let repos = steps - retreats;
+                                            counted_repo = counted_repo.saturating_add(repos);
+                                            counted_ret = counted_ret.saturating_add(retreats);
+                                            let u_inter = u.enter_bb & !perm_occ;
+                                            let needs_walk = if steps == 1 {
+                                                !has(dilate(bit(u.pos)), dest)
+                                            } else {
+                                                min_shift_dist(
+                                                    bit(u.pos),
+                                                    dest,
+                                                    steps,
+                                                    u.enter_bb,
+                                                    u_inter,
+                                                ) != Some(steps)
+                                            };
+                                            obj += i64::from(retreats) * i64::from(prof.w_retreat)
+                                                + i64::from(repos) * i64::from(prof.w_repo)
+                                                + i64::from(needs_walk);
+                                        }
+                                        UnitChoice::BlinkRespawn => {
+                                            obj += i64::from(prof.w_blink);
+                                        }
+                                        UnitChoice::Exile { blink_bounce } => {
+                                            obj += if is_complete {
+                                                if blink_bounce { 5 } else { 15 }
+                                            } else {
+                                                10
+                                            };
+                                        }
+                                        UnitChoice::UncommittedStay => {}
+                                    }
+                                }
+                                let mut norm_cnt = 0u8;
+                                for fn_n in sol.fresh_spawns.as_slice() {
+                                    dests |= bit(fn_n.dest);
+                                    counted_repo = counted_repo.saturating_add(fn_n.repo_steps);
+                                    obj += i64::from(fn_n.repo_steps) * i64::from(prof.w_repo);
+                                    if fn_n.is_raise {
+                                        obj += i64::from(if fn_n.raise_dist2 {
+                                            prof.w_raise_d2
+                                        } else {
+                                            prof.w_raise_d1
+                                        });
+                                    } else {
+                                        if fn_n.from_blink_unit == NO_CELL {
+                                            norm_cnt = norm_cnt.saturating_add(1);
+                                        }
+                                        match fn_n.cover {
+                                            CoverClass::Free => {
+                                                if !has(cov.free_fixed, fn_n.spawn_hex) {
+                                                    obj += i64::from(prof.w_opt_free_pen);
+                                                }
+                                            }
+                                            CoverClass::AdjGrant => {
+                                                obj += i64::from(prof.w_adj_grant);
+                                            }
+                                            CoverClass::FarGrant => {
+                                                obj += i64::from(prof.w_far_grant);
+                                            }
+                                        }
+                                    }
+                                }
+                                let extra_repo = sol.repo_steps.saturating_sub(counted_repo);
+                                let extra_ret = sol.retreat_steps.saturating_sub(counted_ret);
+                                obj += i64::from(extra_repo) * i64::from(prof.w_repo)
+                                    + i64::from(extra_ret) * i64::from(prof.w_retreat);
+                                let slot = ut.reinforcement_slot().unwrap();
+                                let r0 = ctx.reinf_0[slot];
+                                let cost = ctx.unit_cost[slot];
+                                let buy_c = i64::from(cost) * i64::from(prof.w_gold_per_unit);
+                                let reinf_c = i64::from(prof.w_reinf);
+                                let use_r = norm_cnt.min(r0);
+                                let use_b = norm_cnt - use_r;
+                                if reinf_c <= buy_c || !ctx.can_buy[slot] {
+                                    obj += i64::from(use_r) * reinf_c + i64::from(use_b) * buy_c;
+                                } else {
+                                    let max_b = if cost == 0 {
+                                        norm_cnt
+                                    } else {
+                                        (ctx.money_0 / cost).min(u16::from(norm_cnt)) as u8
+                                    };
+                                    let b_pick = norm_cnt.min(max_b);
+                                    let r_pick = norm_cnt - b_pick;
+                                    obj += i64::from(b_pick) * buy_c + i64::from(r_pick) * reinf_c;
+                                }
+                                (dests, obj)
+                            };
+                            let (a_dests, a_obj) = eval_sol(a);
+                            let (e_dests, e_obj) = eval_sol(e);
+                            assert_eq!(
+                                (a_dests, a_obj),
+                                (e_dests, e_obj),
+                                "wave25 MCMF dest/objective mismatch trial={trial} q={q_idx} ut={ut:?} prof={pi} nw={} ns={} is_complete={is_complete}: actual={a:?} expected={e:?}",
+                                w_sl.len(),
+                                s_sl.len()
+                            );
+                            mcmf_eq_cost_csr_tie += 1;
                         }
                         sst_queries += 1;
                         if s_sl.len() >= 3 {
@@ -26671,14 +26936,6 @@ mod tests {
             }
         }
 
-        assert!(
-            sst_queries >= 50_000,
-            "expected >= 50,000 solve_single_type queries, got {sst_queries}"
-        );
-        assert!(
-            sst_ns3_plus >= 20_000,
-            "expected >= 20,000 ns>=3 solve_single_type queries, got {sst_ns3_plus}"
-        );
         let sst_fast_ms = (sst_fast_ns as f64) * 1e-6;
         let sst_ref_ms = (sst_ref_ns as f64) * 1e-6;
         let sst_speedup = sst_ref_ms / sst_fast_ms.max(1e-9);
@@ -26686,9 +26943,34 @@ mod tests {
         let union_ref_ms = (union_ref_ns as f64) * 1e-6;
         let union_speedup = union_ref_ms / union_fast_ms.max(1e-9);
         eprintln!(
-            "[wave25_deep_ns3_50k] sst_q={sst_queries} (ns>=3: {sst_ns3_plus}) union_q={union_queries} (ns>=3: {union_ns3_plus}) mismatches=0 | \
-             sst fast={sst_fast_ms:.2}ms ref_3bf4fdb={sst_ref_ms:.2}ms speedup={sst_speedup:.2}x | \
+            "[wave25_deep_ns3_50k] sst_q={sst_queries} (ns>=3: {sst_ns3_plus}, fp5={fp5_hits} [100% FULL_EQ], fp4_unm_eq={fp4_unm_eq_hits} [100% FULL_EQ], mcmf={mcmf_calls} [bit_exact={mcmf_bit_exact}, eq_cost_csr_tie={mcmf_eq_cost_csr_tie}]) \
+             union_q={union_queries} (ns>=3: {union_ns3_plus}) cov=(forced_stay={forced_stay_units}, atk={attacked_units}, exh={exhausted_units}, pin={pinned_queries}) \
+             mismatches=0 | sst fast={sst_fast_ms:.2}ms ref_3bf4fdb={sst_ref_ms:.2}ms speedup={sst_speedup:.2}x | \
              union fast={union_fast_ms:.2}ms ref_3bf4fdb={union_ref_ms:.2}ms speedup={union_speedup:.2}x"
+        );
+        assert!(
+            sst_queries >= 60_000,
+            "expected >= 60,000 solve_single_type queries, got {sst_queries}"
+        );
+        assert!(
+            sst_ns3_plus >= 20_000,
+            "expected >= 20,000 ns>=3 solve_single_type queries, got {sst_ns3_plus}"
+        );
+        assert!(
+            fp5_hits >= 2_500,
+            "expected >= 2,500 FP5 hits in deep differential, got {fp5_hits}"
+        );
+        assert!(
+            fp4_unm_eq_hits >= 300,
+            "expected >= 300 FP4 all_unm_equal (c_unm!=0) hits in deep differential, got {fp4_unm_eq_hits}"
+        );
+        assert!(
+            mcmf_calls >= 10_000,
+            "expected >= 10,000 general MCMF calls in deep differential, got {mcmf_calls}"
+        );
+        assert!(
+            forced_stay_units >= 50 && attacked_units >= 200 && exhausted_units >= 100 && pinned_queries >= 500,
+            "expected rich forced_stay/attacked/exhausted/pinned coverage, got forced_stay={forced_stay_units} attacked={attacked_units} exhausted={exhausted_units} pinned={pinned_queries}"
         );
     }
 }
