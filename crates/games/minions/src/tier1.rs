@@ -14,7 +14,7 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::env;
+use std::env::{self, var as env_var};
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem::{self, size_of, take};
@@ -85,14 +85,14 @@ pub enum SpecialTurn {
 
 /// Runtime interior-lattice drop policy under `spells_enabled && !t2_feedback`
 /// (`T1_DROP_INTERIOR`): `0` = off (`compact_cold` only), `1` = Rule A exact only
-/// (exhausted `widen_done`), `2` = Rule A + Rule B (cold low-visit `n <= 8`; default).
+/// (exhausted `widen_done`; default), `2` = Rule A + Rule B (cold low-visit `n <= 8`).
 fn t1_drop_interior_mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
-        env::var("T1_DROP_INTERIOR")
+        env_var("T1_DROP_INTERIOR")
             .ok()
             .and_then(|v| v.parse::<u8>().ok())
-            .map_or(2, |v| v.min(2))
+            .map_or(1, |v| v.min(2))
     })
 }
 
@@ -20925,8 +20925,8 @@ mod cross_world_share_tests {
         let exh_before = t1.stats.interior_lat_dropped_exhausted;
         let cold_before = t1.stats.interior_lat_dropped_cold;
 
-        // Sweep 1 at `base_now`: Rule A drops `t_exh`; `t_cold` is at idle=39 < 40 so stays live.
-        t1.sweep_cold_interior_lattices(base_now);
+        // Sweep 1 at `base_now` (mode=2): Rule A drops `t_exh`; `t_cold` is at idle=39 < 40 so stays live.
+        t1.sweep_cold_interior_lattices_mode(base_now, 2);
         assert!(t1.nodes[0].lattice.is_some(), "root lattice must NEVER be dropped");
         assert!(
             t1.nodes[t_exh as usize].lattice.is_none(),
@@ -20948,8 +20948,15 @@ mod cross_world_share_tests {
         assert!(t1.nodes[t_widening as usize].lattice.is_some());
         assert!(t1.nodes[t_pool as usize].lattice.is_some());
 
-        // Sweep 2 at `base_now + 1`: `t_cold` hits idle=40 >= 40 -> Rule B drops it!
-        t1.sweep_cold_interior_lattices(base_now + 1);
+        // Default mode=1 (exact Rule A only) must NOT drop cold non-exhausted `t_cold` even at idle=40.
+        t1.sweep_cold_interior_lattices_mode(base_now + 1, 1);
+        assert!(
+            t1.nodes[t_cold as usize].lattice.is_some(),
+            "mode=1 (exact Rule A only) must NOT drop cold non-exhausted lattice {t_cold}"
+        );
+
+        // Sweep 2 at `base_now + 1` (mode=2): `t_cold` hits idle=40 >= 40 -> Rule B drops it!
+        t1.sweep_cold_interior_lattices_mode(base_now + 1, 2);
         assert!(
             t1.nodes[t_cold as usize].lattice.is_none(),
             "Rule B must drop cold low-visit interior lattice {t_cold} at idle=40"
@@ -21090,10 +21097,10 @@ mod cross_world_share_tests {
         let n_before = t1.nodes[target as usize].n;
         let kids_before = t1.nodes[target as usize].children.len();
 
-        // Force `target` to look cold so Rule B drops its lattice.
+        // Force `target` to look cold so Rule B (`mode=2`) drops its lattice.
         t1.nodes[target as usize].last_visit = 0;
         let sweep_now = t1.visits_done.saturating_add(128);
-        t1.sweep_cold_interior_lattices(sweep_now);
+        t1.sweep_cold_interior_lattices_mode(sweep_now, 2);
         assert!(
             t1.nodes[target as usize].lattice.is_none(),
             "expected Rule B to drop cold interior lattice on {target}"
