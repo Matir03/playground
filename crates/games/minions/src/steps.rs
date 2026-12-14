@@ -77,11 +77,11 @@ use crate::pcb::{
     pcb_enumerate_pareto, pcb_fast_cache_accepts_necro, pcb_fast_cache_accepts_spawn,
     pcb_fast_cache_insert, pcb_fast_cache_lookup, pcb_feasible_cached_lookup,
     pcb_feasible_complete_checked, pcb_feasible_complete_checked_with_witness, pcb_feasible_tri,
-    pcb_feasible_uncapped, pcb_feasible_uncapped_tri, pcb_filter_parent_union_reachable,
+    pcb_feasible_uncapped, pcb_feasible_uncapped_tri, pcb_filter_parent_union_reachable_0portal,
     pcb_partial_witness, pcb_partial_witness_escalated, pcb_partial_witness_lazy_tier1,
-    pcb_partial_witness_tri, pcb_realize_to_moves, PcbCtx, PcbFastAccept, PcbFastWitness,
-    PcbFeasVerdict, PcbRealization,
-    CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
+    pcb_partial_witness_tri, pcb_portal_parent_bounds, pcb_realize_to_moves, pcb_valid_necro_bb,
+    PcbCtx, PcbFastAccept, PcbFastWitness, PcbFeasVerdict, PcbRealization, CAT3_FAR, CAT3_LESSER,
+    CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
 };
 use crate::sat::{
     enumerate_combat_pareto, has_combat_spells, has_disp_spells, maybe_log_sat_cache_stats,
@@ -6984,66 +6984,78 @@ impl StepState {
             }
         }
 
-        // In `early` mode, harvest all O(1) witness fast-accept Necro moves before any slow
-        // solver call; in `lazy_pcb` mode, emit all reachable unoccupied Necro moves without
-        // calling `pcb_feasible`; in exact full mode, check all Necro moves cleanly in one pass.
-        if let Some(ni) = ctx.necro_idx {
+        let parent_filter_on = pcb_parent_filter_enabled();
+        let valid_necro_bb: Bb = if let Some(ni) = ctx.necro_idx {
             if necro_move == NO_MOVE {
-                let reach = ctx.units[ni].reach_0;
-                let n_orig = ctx.necro_orig;
-                for k in 0..N_OFFSETS as u8 {
-                    let dst = MOVE_DEST[n_orig as usize][k as usize];
-                    if dst == NO_CELL
-                        || !has(reach, dst)
-                        || self.spec.spawns[dst as usize] != 0
-                        || has(fast_necro_pushed, dst)
-                    {
-                        continue;
+                if parent_filter_on && !only_forced_spawns {
+                    pcb_valid_necro_bb(ctx, necro_move, &self.spec.spawns)
+                } else {
+                    ctx.units[ni].reach_0 & !s_mask
+                }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        // In `early` mode, harvest all O(1) witness fast-accept Necro moves before any slow
+        // solver call; in `lazy_pcb` mode, emit all preimage-filtered reachable unoccupied Necro
+        // moves without calling `pcb_feasible`; in exact full mode, check all Necro moves cleanly.
+        if ctx.necro_idx.is_some() && necro_move == NO_MOVE {
+            let n_orig = ctx.necro_orig;
+            for k in 0..N_OFFSETS as u8 {
+                let dst = MOVE_DEST[n_orig as usize][k as usize];
+                if dst == NO_CELL
+                    || !has(valid_necro_bb, dst)
+                    || self.spec.spawns[dst as usize] != 0
+                    || has(fast_necro_pushed, dst)
+                {
+                    continue;
+                }
+                if lazy_pcb {
+                    out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                    continue;
+                }
+                let is_fast = (only_forced_spawns
+                    && (dst == ctx.necro_pos || !has(non_necro_pos_bb, dst)))
+                    || witness_opt
+                        .as_ref()
+                        .is_some_and(|w| has(w.fast_necro_bb, dst));
+                if is_fast {
+                    out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                    fast_necro_pushed |= bit(dst);
+                    if early && out.len() >= limit {
+                        return (out, witness_opt, false);
                     }
-                    if lazy_pcb {
-                        out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                        continue;
-                    }
-                    let is_fast = (only_forced_spawns
-                        && (dst == ctx.necro_pos || !has(non_necro_pos_bb, dst)))
-                        || witness_opt
-                            .as_ref()
-                            .is_some_and(|w| has(w.fast_necro_bb, dst));
-                    if is_fast {
-                        out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                        fast_necro_pushed |= bit(dst);
-                        if early && out.len() >= limit {
-                            return (out, witness_opt, false);
+                } else if !early {
+                    match pcb_feasible_tri(ctx, k, &self.spec.spawns, false) {
+                        PcbFeasVerdict::Feasible => {
+                            out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
                         }
-                    } else if !early {
-                        match pcb_feasible_tri(ctx, k, &self.spec.spawns, false) {
-                            PcbFeasVerdict::Feasible => {
-                                out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                            }
-                            PcbFeasVerdict::Capped => {
-                                match pcb_partial_witness_escalated(ctx, k, &self.spec.spawns).0 {
-                                    PcbFeasVerdict::Feasible => {
-                                        out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                        PcbFeasVerdict::Capped => {
+                            match pcb_partial_witness_escalated(ctx, k, &self.spec.spawns).0 {
+                                PcbFeasVerdict::Feasible => {
+                                    out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                                }
+                                PcbFeasVerdict::Infeasible => {}
+                                PcbFeasVerdict::Capped => {
+                                    if pcb_feasible_uncapped_tri(
+                                        ctx,
+                                        necro_move,
+                                        &self.spec.spawns,
+                                    ) == PcbFeasVerdict::Infeasible
+                                    {
+                                        out.sort_unstable();
+                                        return (out, witness_opt, false);
                                     }
-                                    PcbFeasVerdict::Infeasible => {}
-                                    PcbFeasVerdict::Capped => {
-                                        if pcb_feasible_uncapped_tri(
-                                            ctx,
-                                            necro_move,
-                                            &self.spec.spawns,
-                                        ) == PcbFeasVerdict::Infeasible
-                                        {
-                                            out.sort_unstable();
-                                            return (out, witness_opt, false);
-                                        }
-                                        if pcb_feasible_uncapped(ctx, k, &self.spec.spawns) {
-                                            out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                                        }
+                                    if pcb_feasible_uncapped(ctx, k, &self.spec.spawns) {
+                                        out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
                                     }
                                 }
                             }
-                            PcbFeasVerdict::Infeasible => {}
                         }
+                        PcbFeasVerdict::Infeasible => {}
                     }
                 }
             }
@@ -7074,7 +7086,7 @@ impl StepState {
 
         let uncommitted_necro_avail: Option<Bb> =
             if necro_final.is_none() && ctx.necro_pos != NO_CELL {
-                ctx.necro_idx.map(|ni| ctx.units[ni].reach_0 & !s_mask)
+                ctx.necro_idx.map(|_| valid_necro_bb)
             } else {
                 None
             };
@@ -7086,62 +7098,17 @@ impl StepState {
                 {
                     out.push((PCB_DONE_CHOICE, 0));
                 }
-                if out.len() < limit {
-                    if let Some(ni) = ctx.necro_idx {
-                        if necro_move == NO_MOVE {
-                            let reach = ctx.units[ni].reach_0;
-                            let n_orig = ctx.necro_orig;
-                            let mut capped_necro: Vec<u8> = Vec::new();
-                            for k in 0..N_OFFSETS as u8 {
-                                let dst = MOVE_DEST[n_orig as usize][k as usize];
-                                if dst == NO_CELL
-                                    || !has(reach, dst)
-                                    || self.spec.spawns[dst as usize] != 0
-                                    || has(fast_necro_pushed, dst)
-                                {
-                                    continue;
-                                }
-                                match pcb_feasible_tri(ctx, k, &self.spec.spawns, false) {
-                                    PcbFeasVerdict::Feasible => {
-                                        out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                                        if out.len() >= limit {
-                                            return (out, witness_opt, false);
-                                        }
-                                    }
-                                    PcbFeasVerdict::Capped => capped_necro.push(k),
-                                    PcbFeasVerdict::Infeasible => {}
-                                }
-                            }
-                            for k in capped_necro {
-                                let ok = match pcb_partial_witness_escalated(
-                                    ctx,
-                                    k,
-                                    &self.spec.spawns,
-                                )
-                                .0
-                                {
-                                    PcbFeasVerdict::Feasible => true,
-                                    PcbFeasVerdict::Infeasible => false,
-                                    PcbFeasVerdict::Capped => {
-                                        pcb_feasible_uncapped(ctx, k, &self.spec.spawns)
-                                    }
-                                };
-                                if ok {
-                                    out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                                    if out.len() >= limit {
-                                        return (out, witness_opt, false);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
             out.sort_unstable();
             return (out, witness_opt, false);
         }
 
         let has_portal = ctx.budget.c_portal > 0 && ctx.budget.phi_budget > 0;
+        let portal_bounds_opt = if has_portal && parent_filter_on {
+            pcb_portal_parent_bounds(ctx, necro_move, &self.spec.spawns)
+        } else {
+            None
+        };
         let repo_cap = if ctx.budget.phi_budget > 0 {
             ctx.budget.c_repo.min(ctx.budget.phi_budget)
         } else {
@@ -7173,16 +7140,20 @@ impl StepState {
             }
         }
 
-        // Reuse precomputed static `PcbCtx` reachability (`exist_cand_bb`, `sp_norm_non_necro`,
-        // `sp_raise_raw`), adding only the dynamic Necro anchor contribution.
-        let exist_cand_bb = &st_ctx.exist_cand_bb;
+        // Reuse precomputed static `PcbCtx` 0-portal reachability (`exist_cand_bb`,
+        // `sp_norm_non_necro`, `sp_raise_raw`), adding only the dynamic Necro anchor contribution.
+        let exist_cand_bb = if has_portal && !parent_filter_on {
+            &st_ctx.exist_enter_bb
+        } else {
+            &st_ctx.exist_cand_bb
+        };
         let mut sp_norm_raw = st_ctx.sp_norm_non_necro;
         if st_ctx.necro_d1_spawn || st_ctx.necro_d2_spawn {
-            if let Some(ni) = ctx.necro_idx {
+            if ctx.necro_idx.is_some() {
                 let anchor_r = if let Some(nf) = necro_final {
                     bit(nf)
                 } else {
-                    ctx.units[ni].reach_0 & !s_mask
+                    valid_necro_bb
                 };
                 if anchor_r != 0 {
                     let mut n_sp: Bb = 0;
@@ -7199,10 +7170,15 @@ impl StepState {
         }
         let sp_raise_raw = st_ctx.sp_raise_raw;
 
+        let singleton_necro_mask: Bb = match uncommitted_necro_avail {
+            Some(navail) if navail.count_ones() == 1 => navail,
+            _ => 0,
+        };
+        let mut cand_0portal = [0 as Bb; NUM_UNITS];
         let mut cand_by_type = [0 as Bb; NUM_UNITS];
         for t in 1..NUM_UNITS as u8 {
             let ti = t as usize;
-            if !ctx.type_occupied[ti] {
+            if !ctx.type_occupied[ti] && w_cnt[ti] == 0 {
                 continue;
             }
             let unit = Unit(t);
@@ -7250,7 +7226,7 @@ impl StepState {
             }
             if can_norm_spawn_t || can_raise_t {
                 let enter_t = ctx.type_spawn_enter_bb[ti];
-                if has_portal {
+                if has_portal && !parent_filter_on {
                     cand_bb |= enter_t;
                 } else {
                     let mut sr: Bb = 0;
@@ -7267,11 +7243,11 @@ impl StepState {
                     cand_bb |= sr;
                 }
             }
-            cand_bb &= ctx.type_allowed_final_bb[ti] & !occupied;
-            if let Some(navail) = uncommitted_necro_avail {
-                if navail.count_ones() == 1 {
-                    cand_bb &= !navail;
-                }
+            let legal_mask = ctx.type_allowed_final_bb[ti] & !occupied & !singleton_necro_mask;
+            cand_bb &= legal_mask;
+            cand_0portal[ti] = cand_bb;
+            if let Some(ref pb) = portal_bounds_opt {
+                cand_bb |= pb.portal_cand_by_type[ti] & legal_mask;
             }
             cand_by_type[ti] = cand_bb;
 
@@ -7299,16 +7275,15 @@ impl StepState {
         let mut done_already_checked = false;
         let n_necro_o1: usize = if early && lazy_settle {
             let mut n = 0usize;
-            if let Some(ni) = ctx.necro_idx {
-                if necro_move == NO_MOVE {
-                    let reach = ctx.units[ni].reach_0;
-                    let n_orig = ctx.necro_orig;
-                    for k in 0..N_OFFSETS as u8 {
-                        let dst = MOVE_DEST[n_orig as usize][k as usize];
-                        if dst != NO_CELL && has(reach, dst) && self.spec.spawns[dst as usize] == 0
-                        {
-                            n += 1;
-                        }
+            if ctx.necro_idx.is_some() && necro_move == NO_MOVE {
+                let n_orig = ctx.necro_orig;
+                for k in 0..N_OFFSETS as u8 {
+                    let dst = MOVE_DEST[n_orig as usize][k as usize];
+                    if dst != NO_CELL
+                        && has(valid_necro_bb, dst)
+                        && self.spec.spawns[dst as usize] == 0
+                    {
+                        n += 1;
                     }
                 }
             }
@@ -7330,35 +7305,32 @@ impl StepState {
             }
         }
         if early {
-            if let Some(ni) = ctx.necro_idx {
-                if necro_move == NO_MOVE {
-                    let reach = ctx.units[ni].reach_0;
-                    let n_orig = ctx.necro_orig;
-                    for k in 0..N_OFFSETS as u8 {
-                        let dst = MOVE_DEST[n_orig as usize][k as usize];
-                        if dst == NO_CELL
-                            || !has(reach, dst)
-                            || self.spec.spawns[dst as usize] != 0
-                            || has(fast_necro_pushed, dst)
-                        {
-                            continue;
-                        }
-                        if let Some(v) =
-                            pcb_feasible_cached_lookup(ctx, k, &self.spec.spawns, false)
-                        {
-                            slow_necro_done_bb |= bit(dst);
-                            match v {
-                                PcbFeasVerdict::Feasible => {
-                                    out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                                    if out.len() >= limit {
-                                        return (out, witness_opt, false);
-                                    }
+            if ctx.necro_idx.is_some() && necro_move == NO_MOVE {
+                let n_orig = ctx.necro_orig;
+                for k in 0..N_OFFSETS as u8 {
+                    let dst = MOVE_DEST[n_orig as usize][k as usize];
+                    if dst == NO_CELL
+                        || !has(valid_necro_bb, dst)
+                        || self.spec.spawns[dst as usize] != 0
+                        || has(fast_necro_pushed, dst)
+                    {
+                        continue;
+                    }
+                    if let Some(v) =
+                        pcb_feasible_cached_lookup(ctx, k, &self.spec.spawns, false)
+                    {
+                        slow_necro_done_bb |= bit(dst);
+                        match v {
+                            PcbFeasVerdict::Feasible => {
+                                out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                                if out.len() >= limit {
+                                    return (out, witness_opt, false);
                                 }
-                                PcbFeasVerdict::Capped => {
-                                    capped_cands.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                                }
-                                PcbFeasVerdict::Infeasible => {}
                             }
+                            PcbFeasVerdict::Capped => {
+                                capped_cands.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                            }
+                            PcbFeasVerdict::Infeasible => {}
                         }
                     }
                 }
@@ -7408,14 +7380,16 @@ impl StepState {
             }
         }
 
-        // Exact 100%-sound parent-side bulk union-relaxation reachability filter (`#555` 16B):
-        // on 0-portal boards (`!has_portal`), run ONE parent union max-flow + residual BFS per
-        // `ns >= 1` type to drop provably unreachable `(t, h)` candidates in O(1) before emitting
-        // lazy children or probing `slow_bb`.
-        // P1b: skip any type `ti` whose `cand_by_type[ti]` is ALREADY a subset of `fast_accept_bb[ti]`,
-        // and skip calling `pcb_filter_parent_union_reachable` altogether when every type is covered.
-        if !has_portal && pcb_parent_filter_enabled() {
-            let any_cand = cand_by_type[1..NUM_UNITS].iter().any(|&cb| cb != 0);
+        // Exact 100%-sound parent-side bulk union-relaxation reachability filter (`#555` 16B +
+        // Wave 28 portal union reach, cross-type spell/`phi_budget` slack, Necro preimage,
+        // forced-unit pinning, and Blink fix):
+        // - Always filters 0-portal candidates (`cand_0portal`) in O(1) via `pcb_filter_parent_union_reachable_0portal`.
+        // - When `portal_bounds_opt` is `Some(pb)`, unions filtered 0-portal candidates with
+        //   exact O(1) portal union reach `pb.portal_cand_by_type`.
+        // - When `has_portal` is true but `portal_bounds_opt` is `None` (0 `phi`/supply/reach left
+        //   for any portal), runs the FULL 0-portal filter directly!
+        if parent_filter_on {
+            let any_cand = cand_0portal[1..NUM_UNITS].iter().any(|&cb| cb != 0);
             if any_cand {
                 let lazy_fast_wit: Option<PcbFastWitness> = if lazy_pcb {
                     if let Some(fa) = self.pcb_fast.as_deref() {
@@ -7435,7 +7409,7 @@ impl StepState {
                 let mut filter_cands = [0 as Bb; NUM_UNITS];
                 let mut need_filter = false;
                 for ti in 1..NUM_UNITS {
-                    let cb = cand_by_type[ti];
+                    let cb = cand_0portal[ti];
                     if cb == 0 {
                         continue;
                     }
@@ -7451,25 +7425,45 @@ impl StepState {
                         let mut fb = [0 as Bb; NUM_UNITS];
                         if let Some(w) = fast_wit_ref {
                             for ti in 1..NUM_UNITS {
-                                fb[ti] = filter_cands[ti] & w.fast_accept_bb[ti];
+                                fb[ti] = cand_by_type[ti] & w.fast_accept_bb[ti];
                             }
                         }
                         fb
                     };
-                    let parent_ok = pcb_filter_parent_union_reachable(
+                    let parent_0_ok = pcb_filter_parent_union_reachable_0portal(
                         ctx,
                         necro_move,
                         &self.spec.spawns,
                         &mut filter_cands,
                     );
-                    if !parent_ok {
-                        cand_by_type.fill(0);
+                    if !parent_0_ok {
+                        if let Some(ref pb) = portal_bounds_opt {
+                            for ti in 1..NUM_UNITS {
+                                let legal_mask = ctx.type_allowed_final_bb[ti]
+                                    & !occupied
+                                    & !singleton_necro_mask;
+                                cand_by_type[ti] = pb.portal_cand_by_type[ti] & legal_mask;
+                            }
+                        } else {
+                            cand_by_type.fill(0);
+                        }
                     } else {
                         for ti in 1..NUM_UNITS {
                             let fast_t = fast_wit_ref.map_or(0, |w| w.fast_accept_bb[ti]);
-                            if (cand_by_type[ti] & !fast_t) != 0 {
-                                cand_by_type[ti] = filter_cands[ti];
-                            }
+                            let c0 = if (cand_0portal[ti] & !fast_t) != 0 {
+                                filter_cands[ti]
+                            } else {
+                                cand_0portal[ti]
+                            };
+                            let cp = if let Some(ref pb) = portal_bounds_opt {
+                                let legal_mask = ctx.type_allowed_final_bb[ti]
+                                    & !occupied
+                                    & !singleton_necro_mask;
+                                pb.portal_cand_by_type[ti] & legal_mask
+                            } else {
+                                0
+                            };
+                            cand_by_type[ti] = c0 | cp;
                         }
                     }
                     #[cfg(debug_assertions)]
@@ -7541,35 +7535,32 @@ impl StepState {
                     return (out, witness_opt, true);
                 }
             }
-            if let Some(ni) = ctx.necro_idx {
-                if necro_move == NO_MOVE {
-                    let reach = ctx.units[ni].reach_0;
-                    let n_orig = ctx.necro_orig;
-                    for k in 0..N_OFFSETS as u8 {
-                        let dst = MOVE_DEST[n_orig as usize][k as usize];
-                        if dst == NO_CELL
-                            || !has(reach, dst)
-                            || self.spec.spawns[dst as usize] != 0
-                            || has(fast_necro_pushed, dst)
-                            || has(slow_necro_done_bb, dst)
-                        {
-                            continue;
-                        }
-                        match pcb_feasible_tri(ctx, k, &self.spec.spawns, false) {
-                            PcbFeasVerdict::Feasible => {
-                                out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                                if out.len() >= limit {
-                                    return (out, witness_opt, false);
-                                }
-                                if lazy_has_other(&out) {
-                                    return (out, witness_opt, true);
-                                }
+            if ctx.necro_idx.is_some() && necro_move == NO_MOVE {
+                let n_orig = ctx.necro_orig;
+                for k in 0..N_OFFSETS as u8 {
+                    let dst = MOVE_DEST[n_orig as usize][k as usize];
+                    if dst == NO_CELL
+                        || !has(valid_necro_bb, dst)
+                        || self.spec.spawns[dst as usize] != 0
+                        || has(fast_necro_pushed, dst)
+                        || has(slow_necro_done_bb, dst)
+                    {
+                        continue;
+                    }
+                    match pcb_feasible_tri(ctx, k, &self.spec.spawns, false) {
+                        PcbFeasVerdict::Feasible => {
+                            out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                            if out.len() >= limit {
+                                return (out, witness_opt, false);
                             }
-                            PcbFeasVerdict::Capped => {
-                                capped_cands.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                            if lazy_has_other(&out) {
+                                return (out, witness_opt, true);
                             }
-                            PcbFeasVerdict::Infeasible => {}
                         }
+                        PcbFeasVerdict::Capped => {
+                            capped_cands.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                        }
+                        PcbFeasVerdict::Infeasible => {}
                     }
                 }
             }
@@ -13851,6 +13842,7 @@ struct PcbCtxStatic {
     w_cnt: [u8; NUM_UNITS],
     has_blink_t: [bool; NUM_UNITS],
     exist_cand_bb: [Bb; NUM_UNITS],
+    exist_enter_bb: [Bb; NUM_UNITS],
     sp_norm_non_necro: Bb,
     sp_raise_raw: Bb,
     non_enemy_blk: Bb,
@@ -13865,6 +13857,7 @@ impl PcbCtxStatic {
         w_cnt: [0; NUM_UNITS],
         has_blink_t: [false; NUM_UNITS],
         exist_cand_bb: [0; NUM_UNITS],
+        exist_enter_bb: [0; NUM_UNITS],
         sp_norm_non_necro: 0,
         sp_raise_raw: 0,
         non_enemy_blk: 0,
@@ -13877,7 +13870,7 @@ impl PcbCtxStatic {
         let mut w_cnt = [0u8; NUM_UNITS];
         let mut has_blink_t = [false; NUM_UNITS];
         let mut exist_cand_bb = [0 as Bb; NUM_UNITS];
-        let has_portal = ctx.budget.c_portal > 0 && ctx.budget.phi_budget > 0;
+        let mut exist_enter_bb = [0 as Bb; NUM_UNITS];
         let repo_cap = if ctx.budget.phi_budget > 0 {
             ctx.budget.c_repo.min(ctx.budget.phi_budget)
         } else {
@@ -13903,16 +13896,13 @@ impl PcbCtxStatic {
                 if u.has_blink && !u.exhausted {
                     has_blink_t[ti] = true;
                 }
-                if has_portal {
-                    exist_cand_bb[ti] |= u.enter_bb | bit(u.pos);
-                } else {
-                    let mut r = u.reach_0;
-                    let max_sh = repo_cap + if u.attacked { ctx.budget.c_retreat } else { 0 };
-                    for _ in 0..max_sh {
-                        r |= dilate(r) & u.enter_bb;
-                    }
-                    exist_cand_bb[ti] |= r | bit(u.pos);
+                exist_enter_bb[ti] |= u.enter_bb | bit(u.pos);
+                let mut r = u.reach_0;
+                let max_sh = repo_cap + if u.attacked { ctx.budget.c_retreat } else { 0 };
+                for _ in 0..max_sh {
+                    r |= dilate(r) & u.enter_bb;
                 }
+                exist_cand_bb[ti] |= r | bit(u.pos);
             }
             if ctx.allow_spawn && !u.exhausted {
                 if u.is_necro {
@@ -13967,6 +13957,7 @@ impl PcbCtxStatic {
             w_cnt,
             has_blink_t,
             exist_cand_bb,
+            exist_enter_bb,
             sp_norm_non_necro,
             sp_raise_raw,
             non_enemy_blk,
@@ -27873,7 +27864,7 @@ mod spells_wave3456_tests {
         pcb_ctx_static_get, pcb_done_o1_plausible_spawns, pure_unit_complete_bound_ok,
         realize_sequential, reconcile_combat_disps, relaxed_dp, resolve_terrain_verdict_for_pcb,
         retreated_orig_bb_for_moves, sat_complete_fallback, set_lazy_witness_test_override,
-        side_bb, spell_hall_check_for_direct, spell_hall_feasible_spec, take_refute_core,
+        set_pcb_parent_filter_test_override, side_bb, spell_hall_check_for_direct, spell_hall_feasible_spec, take_refute_core,
         take_undecided, terrain_clear_masks, tl_exact_sat_fallback_count,
         tl_finish_moves_fail_count, turn_actions, undec_reason_snapshot,
         CsState, DpOutcome, ExactMemo, FastCheck, MoveSpellRelaxedCtx, PcbCtxStatic, SpellEvalCtx,
@@ -32444,15 +32435,38 @@ mod spells_wave3456_tests {
             "expected >= 4 seeded Capped children, got {seeded_children}"
         );
         let _ = take_pcb_uncapped_reprobes();
-        let (opts_b2, _, more_b2) =
+        // Wave 28: with parent filter ON, Necro cover preimage immediately proves the parent
+        // infeasible in O(1) with 0 uncapped probes!
+        let (opts_b2_pf, _, more_b2_pf) =
             st_infeas.pcb_options_mode_with_witness(&post, &ctx, 2, false, true, None);
-        assert!(opts_b2.is_empty());
-        assert!(!more_b2);
+        assert!(opts_b2_pf.is_empty());
+        assert!(!more_b2_pf);
         assert_eq!(
             take_pcb_uncapped_reprobes(),
-            1,
-            "Fix B2: parent-first guard must do exactly 1 parent uncapped probe and 0 child probes across {seeded_children} capped_cands"
+            0,
+            "Wave 28: Necro cover preimage filter must prove infeasible parent in 0 uncapped probes"
         );
+        // With parent filter disabled, verify Fix B2's parent-first guard still proves the parent
+        // `Infeasible` in exactly 1 uncapped probe and 0 child probes across `seeded_children`.
+        struct FixB2PfGuard(Option<bool>);
+        impl Drop for FixB2PfGuard {
+            fn drop(&mut self) {
+                set_pcb_parent_filter_test_override(self.0);
+            }
+        }
+        {
+            let _pf_guard = FixB2PfGuard(set_pcb_parent_filter_test_override(Some(false)));
+            let _ = take_pcb_uncapped_reprobes();
+            let (opts_b2, _, more_b2) =
+                st_infeas.pcb_options_mode_with_witness(&post, &ctx, 2, false, true, None);
+            assert!(opts_b2.is_empty());
+            assert!(!more_b2);
+            assert_eq!(
+                take_pcb_uncapped_reprobes(),
+                1,
+                "Fix B2: parent-first guard must do exactly 1 parent uncapped probe and 0 child probes across {seeded_children} capped_cands"
+            );
+        }
         assert_eq!(
             pcb_feasible_cached_lookup(&ctx, nm, &st_infeas.spec.spawns, false),
             Some(PcbFeasVerdict::Infeasible),
@@ -34371,6 +34385,410 @@ mod wave26_leak_a_pcb_tests {
             old_make_ns / new_dead_ns.max(1e-9),
             old_job_ns / new_dead_ns.max(1e-9),
             old_live_job_ns / new_live_ns.max(1e-9),
+        );
+    }
+}
+
+#[cfg(test)]
+mod wave28_pcb_filter_tests {
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        clear_pcb_ctx_static_cache, set_lazy_witness_test_override,
+        set_pcb_parent_filter_test_override, Stage, StepState, CS_DONE_CHOICE, PCB_DONE_CHOICE,
+    };
+    use crate::bitboard::{bit, has};
+    use crate::game::{encode_cell, MinionsState, ATTACKED, EXHAUSTED, MOVED, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::pcb::{clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache};
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::turn::TARGET_STAY;
+    use crate::units::{
+        Unit, UnitDef, UnitTable, CAT_SKELETON, CAT_SORCERER, CAT_VOID, CAT_WARG, DEF_ZOMBIE,
+        NECRO_BASIC, NECRO_MOUNTED, NUM_BUYABLE,
+    };
+
+    struct W28OverrideGuard {
+        prev_lazy: Option<bool>,
+        prev_pf: Option<bool>,
+    }
+
+    impl Drop for W28OverrideGuard {
+        fn drop(&mut self) {
+            set_lazy_witness_test_override(self.prev_lazy);
+            set_pcb_parent_filter_test_override(self.prev_pf);
+        }
+    }
+
+    fn stay_to_pcb(s: &MinionsState, seed: u64) -> Option<StepState> {
+        let mut st = StepState::begin(s, seed);
+        for _ in 0..80 {
+            if st.invalid {
+                return None;
+            }
+            match st.stage {
+                Stage::Fates => {
+                    let opts = st.options();
+                    let ch = if opts.contains(&TARGET_STAY) {
+                        TARGET_STAY
+                    } else {
+                        *opts.first()?
+                    };
+                    st = st.child(ch);
+                }
+                Stage::Moves => {
+                    let opts = st.options();
+                    st = st.child(*opts.first()?);
+                }
+                Stage::CombatSpells => {
+                    st = st.spell_child(CS_DONE_CHOICE, 0);
+                }
+                Stage::PostCombatBoard => return Some(st),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Wave 28 Track 3 frozen differential:
+    /// Tests `>= 100,000` `(parent, kid)` pairs across diverse `PostCombatBoard` states covering:
+    /// - High-`Portal` (1..=2) + `Retreat` (1..=2) + `ATTACKED` existing units + `0`-supply existing
+    ///   units (`#1012` Traps A, B, C),
+    /// - `rem_phi == 0` cantrip edge cases (`Retreat` and `LesserSpawn` usable at 0 remaining phi),
+    /// - `2x Reposition`, `Blink` (via custom Blink roster), `Farspawn`, `RaiseZombie`, `Spawn`,
+    /// - Uncommitted and committed `NECRO_BASIC` / `NECRO_MOUNTED`, depths 0..=3, tight gold/reinf.
+    ///
+    /// Asserts `filtered_cands ⊇ exact_feasible(spell_options())` (`0` false prunes!) and reports
+    /// exact % of dead `lazy_pcb` kids pruned BEFORE `prepare()`.
+    #[test]
+    fn w28_parent_filter_100k_diff_and_dead_kid_kill_rate() {
+        let _guard = W28OverrideGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+            prev_pf: set_pcb_parent_filter_test_override(None),
+        };
+        let blink_roster = UnitTable::from_slice(&[
+            DEF_ZOMBIE,
+            CAT_SKELETON,
+            CAT_WARG,
+            UnitDef::new(3, 1, 1, 1, 2, 1, false, true, false, false),
+            CAT_VOID,
+            CAT_SORCERER,
+            UnitDef::new(4, 1, 2, 2, 2, 1, false, false, false, false).with_keywords(false, true),
+        ]);
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x2828_F117_0100_0001);
+        let all_spells = [
+            SpellId::Portal,
+            SpellId::Retreat,
+            SpellId::Reposition,
+            SpellId::Spawn,
+            SpellId::LesserSpawn,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+        ];
+
+        let mut total_pairs_unfiltered = 0usize;
+        let mut total_exact = 0usize;
+        let mut total_dead_before = 0usize;
+        let mut total_dead_after = 0usize;
+        let mut portal_dead_before = 0usize;
+        let mut portal_dead_after = 0usize;
+        let mut zero_portal_dead_before = 0usize;
+        let mut zero_portal_dead_after = 0usize;
+        let mut parents_checked = 0usize;
+        let mut portal_parents = 0usize;
+        let mut trap_a_parents = 0usize;
+        let mut trap_b_parents = 0usize;
+        let mut trap_c_parents = 0usize;
+        let mut blink_parents = 0usize;
+
+        for trial in 0..900u32 {
+            if total_pairs_unfiltered >= 115_000 && parents_checked >= 500 {
+                break;
+            }
+            let use_blink_roster = trial % 4 == 0;
+            let mut s = if use_blink_roster {
+                MinionsState::with_map_and_bid(0, 0, 0)
+                    .with_roster(blink_roster, [blink_roster.all_buyable_mask(); 2])
+            } else {
+                MinionsState::with_map_and_bid(0, 0, 0)
+            }
+            .with_necros([
+                if trial % 3 == 0 {
+                    NECRO_MOUNTED
+                } else {
+                    NECRO_BASIC
+                },
+                NECRO_BASIC,
+            ]);
+            s.spells_enabled = true;
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.water = 0;
+            if trial % 5 == 0 {
+                s.water |= bit(idx(rng.gen_range(2..=6), rng.gen_range(2..=6)));
+                s.water |= bit(idx(rng.gen_range(2..=6), rng.gen_range(2..=6)));
+            }
+            s.side = 0;
+            s.phase = PHASE_ATTACK;
+            s.turn = 8;
+            s.spawn_locked = false;
+            s.reinforcements = [[0; NUM_BUYABLE]; 2];
+
+            // Scenario buckets to stress Traps A/B/C, 2x Repo, Blink, Raise/Far/Lesser, and 0-portal:
+            let bucket = trial % 6;
+            let zero_supply_mode = bucket == 1 || bucket == 2;
+            s.money = if zero_supply_mode {
+                [0, 0]
+            } else {
+                [rng.gen_range(0..=7), 4]
+            };
+            let n_roster_u = if use_blink_roster { 7usize } else { 4usize };
+            let roster_units: [Unit; 7] = if use_blink_roster {
+                [
+                    Unit(1),
+                    Unit(2),
+                    Unit(3),
+                    Unit(4),
+                    Unit(5),
+                    Unit(6),
+                    Unit(7),
+                ]
+            } else {
+                [
+                    Unit::ZOMBIE,
+                    Unit::SKELETON,
+                    Unit::WARG,
+                    Unit::GHOST,
+                    Unit::ZOMBIE,
+                    Unit::SKELETON,
+                    Unit::WARG,
+                ]
+            };
+            if !zero_supply_mode {
+                for slot in 0..n_roster_u.min(4) {
+                    if rng.gen_bool(0.45) {
+                        s.reinforcements[0][slot] = rng.gen_range(1..=2);
+                    }
+                }
+            }
+
+            let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 28_000 + u64::from(trial));
+            let mana = match bucket {
+                0 => rng.gen_range(1..=3), // High-Portal + Retreat + ATTACKED (Trap A)
+                1 => rng.gen_range(1..=2), // Trap B: Portal + 0-supply existing units
+                2 => 0,                    // Trap C: rem_phi == 0 + Retreat + LesserSpawn + Portal
+                3 => rng.gen_range(2..=4), // 2x Reposition + Farspawn + RaiseZombie + Spawn
+                4 => rng.gen_range(1..=3), // Mixed Portal + full Cat-3
+                _ => rng.gen_range(0..=3), // 0-Portal tight Cat-3
+            };
+            sp.mana = mana;
+            {
+                let c = sp.cold_mut();
+                match bucket {
+                    0 => {
+                        c.hands[0][SpellId::Portal.index()] = rng.gen_range(1..=2);
+                        c.hands[0][SpellId::Retreat.index()] = rng.gen_range(1..=2);
+                        if rng.gen_bool(0.5) {
+                            c.hands[0][SpellId::Reposition.index()] = 1;
+                        }
+                        if rng.gen_bool(0.4) {
+                            c.hands[0][SpellId::Spawn.index()] = 1;
+                        }
+                    }
+                    1 => {
+                        c.hands[0][SpellId::Portal.index()] = rng.gen_range(1..=2);
+                        c.hands[0][SpellId::Retreat.index()] = rng.gen_range(0..=2);
+                        c.hands[0][SpellId::Reposition.index()] = rng.gen_range(0..=1);
+                    }
+                    2 => {
+                        c.hands[0][SpellId::Portal.index()] = 1;
+                        c.hands[0][SpellId::Retreat.index()] = rng.gen_range(1..=2);
+                        c.hands[0][SpellId::LesserSpawn.index()] = rng.gen_range(1..=2);
+                        c.hands[0][SpellId::Reposition.index()] = 1;
+                        c.hands[0][SpellId::Farspawn.index()] = 1;
+                    }
+                    3 => {
+                        c.hands[0][SpellId::Reposition.index()] = 2;
+                        c.hands[0][SpellId::Farspawn.index()] = rng.gen_range(0..=1);
+                        c.hands[0][SpellId::RaiseZombie.index()] = rng.gen_range(0..=1);
+                        c.hands[0][SpellId::LesserSpawn.index()] = rng.gen_range(0..=1);
+                        c.hands[0][SpellId::Spawn.index()] = rng.gen_range(0..=1);
+                    }
+                    4 => {
+                        c.hands[0][SpellId::Portal.index()] = 1;
+                        for &sid in &all_spells[1..] {
+                            if rng.gen_bool(0.35) {
+                                c.hands[0][sid.index()] = rng.gen_range(1..=2);
+                            }
+                        }
+                    }
+                    _ => {
+                        for &sid in &all_spells[1..] {
+                            if rng.gen_bool(0.40) {
+                                c.hands[0][sid.index()] = rng.gen_range(1..=2);
+                            }
+                        }
+                    }
+                }
+            }
+            s.spells = Some(Box::new(sp));
+
+            let n0 = idx(rng.gen_range(1..=4), rng.gen_range(1..=4));
+            let n1 = idx(rng.gen_range(7..=9), rng.gen_range(7..=9));
+            s.water &= !(bit(n0) | bit(n1));
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            let mut used = bit(n0) | bit(n1);
+
+            let n_friends = rng.gen_range(3..=6usize);
+            let mut has_attacked = false;
+            for fi in 0..n_friends {
+                let c = idx(rng.gen_range(0..=7), rng.gen_range(0..=7));
+                if has(used, c) {
+                    continue;
+                }
+                let u = if use_blink_roster && fi == 0 {
+                    Unit(5) // CAT_VOID (Blink)
+                } else {
+                    roster_units[rng.gen_range(0..n_roster_u)]
+                };
+                if !s.buyable_stats(u).flying {
+                    s.water &= !bit(c);
+                }
+                used |= bit(c);
+                s.cells[c as usize] = encode_cell(0, u);
+                if bucket == 0 || bucket == 2 || rng.gen_bool(0.40) {
+                    s.pstate[c as usize] |= ATTACKED;
+                    has_attacked = true;
+                } else if rng.gen_bool(0.25) {
+                    s.pstate[c as usize] |= MOVED;
+                } else if rng.gen_bool(0.15) {
+                    s.pstate[c as usize] |= EXHAUSTED;
+                }
+            }
+            // Place 1 enemy non-adjacent so Fates are minimal and fast.
+            let e_cell = idx(rng.gen_range(7..=9), rng.gen_range(0..=2));
+            if !has(used, e_cell) {
+                s.water &= !bit(e_cell);
+                s.cells[e_cell as usize] = encode_cell(1, Unit::ZOMBIE);
+            }
+            s.prime_nw_hist();
+
+            let Some(mut st) = stay_to_pcb(&s, 28_900 + u64::from(trial)) else {
+                continue;
+            };
+
+            // Check root PCB parent AND 1..=2 random legal child depths (including committed Necro & committed spawns).
+            for depth in 0..=2usize {
+                if st.stage != Stage::PostCombatBoard || st.invalid {
+                    break;
+                }
+                clear_pcb_feas_cache();
+                clear_pcb_fast_cache();
+                clear_type_sol_cache();
+                clear_pcb_ctx_static_cache();
+
+                let exact = st.spell_options();
+                set_pcb_parent_filter_test_override(Some(false));
+                let lazy_unfiltered = st.spell_options_lazy();
+                set_pcb_parent_filter_test_override(Some(true));
+                let lazy_filtered = st.spell_options_lazy();
+                set_pcb_parent_filter_test_override(None);
+
+                let has_portal = st
+                    .pcb_ctx
+                    .as_deref()
+                    .map(|c| c.budget.c_portal > 0 && c.budget.phi_budget > 0)
+                    .unwrap_or(false);
+
+                for &(ch, cell) in &exact {
+                    assert!(
+                        lazy_filtered.contains(&(ch, cell)),
+                        "FALSE PRUNE trial={trial} bucket={bucket} depth={depth} has_portal={has_portal} blink={use_blink_roster} nm={} tri={:?}: exact legal ({ch}, {cell}) dropped!",
+                        st.pcb_necro_move(),
+                        st.is_pcb_option_feasible_tri(ch, cell),
+                    );
+                }
+
+                let dead_before = lazy_unfiltered
+                    .iter()
+                    .filter(|opt| !exact.contains(opt))
+                    .count();
+                let dead_after = lazy_filtered
+                    .iter()
+                    .filter(|opt| !exact.contains(opt))
+                    .count();
+
+                total_pairs_unfiltered += lazy_unfiltered.len();
+                total_exact += exact.len();
+                total_dead_before += dead_before;
+                total_dead_after += dead_after;
+                if has_portal {
+                    portal_dead_before += dead_before;
+                    portal_dead_after += dead_after;
+                    portal_parents += 1;
+                } else {
+                    zero_portal_dead_before += dead_before;
+                    zero_portal_dead_after += dead_after;
+                }
+                if bucket == 0 && has_attacked {
+                    trap_a_parents += 1;
+                }
+                if bucket == 1 {
+                    trap_b_parents += 1;
+                }
+                if bucket == 2 {
+                    trap_c_parents += 1;
+                }
+                if use_blink_roster {
+                    blink_parents += 1;
+                }
+                parents_checked += 1;
+
+                if depth < 2 {
+                    let non_done: Vec<(u8, u8)> = exact
+                        .iter()
+                        .copied()
+                        .filter(|&(ch, _)| ch != PCB_DONE_CHOICE)
+                        .collect();
+                    if non_done.is_empty() {
+                        break;
+                    }
+                    let (ch, cell) = non_done[rng.gen_range(0..non_done.len())];
+                    let nxt = st.spell_child_pooled(ch, cell);
+                    if nxt.invalid || nxt.stage != Stage::PostCombatBoard {
+                        break;
+                    }
+                    st = (*nxt).clone();
+                }
+            }
+        }
+
+        let kill_all_pct = 100.0
+            * (total_dead_before.saturating_sub(total_dead_after) as f64)
+            / (total_dead_before.max(1) as f64);
+        let kill_portal_pct = 100.0
+            * (portal_dead_before.saturating_sub(portal_dead_after) as f64)
+            / (portal_dead_before.max(1) as f64);
+        let kill_0p_pct = 100.0
+            * (zero_portal_dead_before.saturating_sub(zero_portal_dead_after) as f64)
+            / (zero_portal_dead_before.max(1) as f64);
+        eprintln!(
+            "[w28_parent_filter_100k_diff] parents={parents_checked} (portal={portal_parents}, trapA={trap_a_parents}, trapB={trap_b_parents}, trapC={trap_c_parents}, blink={blink_parents}) \
+             pairs={total_pairs_unfiltered} exact={total_exact} false_prunes=0 | \
+             dead_kids: {total_dead_before} -> {total_dead_after} ({kill_all_pct:.2}% killed) | \
+             portal_dead: {portal_dead_before} -> {portal_dead_after} ({kill_portal_pct:.2}% killed) | \
+             0portal_dead: {zero_portal_dead_before} -> {zero_portal_dead_after} ({kill_0p_pct:.2}% killed)"
+        );
+        assert!(
+            total_pairs_unfiltered >= 100_000,
+            "expected >= 100,000 (parent, kid) pairs, got {total_pairs_unfiltered}"
+        );
+        assert!(
+            kill_all_pct >= 60.0 && kill_0p_pct >= 75.0,
+            "expected >= 60% overall and >= 75% 0-portal dead lazy_pcb kids pruned on adversarial 67%-portal corpus, got all={kill_all_pct:.2}% 0portal={kill_0p_pct:.2}%"
         );
     }
 }
