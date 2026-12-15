@@ -23,7 +23,7 @@ use std::fs::{
     rename as rename_file,
 };
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::mem::{align_of, forget, size_of, size_of_val, swap};
+use std::mem::{align_of, forget, size_of, size_of_val, swap, take};
 use std::path::{Path, PathBuf};
 use std::process::id as process_id;
 use std::ptr::{copy_nonoverlapping, eq as ptr_eq, null_mut, write_bytes, NonNull};
@@ -2389,20 +2389,88 @@ fn t1_coalesce_target() -> usize {
     })
 }
 
-/// Cap on T1 micro-gather when the GPU is completely idle (`busy == 0`) and no pure-T2
-/// jobs are queued: avoids sleeping 15 ms idle when workers only produced a sub-target T1 wave.
+/// Default cap on T1 micro-gather when the GPU is completely idle (`busy == 0`) and no pure-T2
+/// jobs are queued (used when `LATTICE_T1_GATHER_US` and `LATTICE_T1_IDLE_GATHER_CAP_US` are unset).
 const T1_IDLE_GATHER_CAP_US: u64 = 1_500;
 
-/// Cap on T1 micro-gather when `t1_jobs` contains an un-splittable mixed job (`n2 > 0` with
-/// `TrunkSrc::Row`): prevents dependent T2 rows from being held hostage behind long T1 windows.
+/// Default cap on T1 micro-gather when `t1_jobs` contains an un-splittable mixed job (`n2 > 0` with
+/// `TrunkSrc::Row`, used when `LATTICE_T1_GATHER_US` and `LATTICE_T1_MIXED_GATHER_CAP_US` are unset).
 const T1_MIXED_GATHER_CAP_US: u64 = 2_000;
+
+/// Explicit `LATTICE_T1_GATHER_US` env override (`None` when unset).
+fn t1_gather_us_explicit() -> Option<u64> {
+    static V: OnceLock<Option<u64>> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("LATTICE_T1_GATHER_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    })
+}
+
+/// Optional explicit `LATTICE_T1_IDLE_GATHER_CAP_US` env override (`None` when unset).
+fn t1_idle_gather_cap_explicit() -> Option<u64> {
+    static V: OnceLock<Option<u64>> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("LATTICE_T1_IDLE_GATHER_CAP_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    })
+}
+
+/// Optional explicit `LATTICE_T1_MIXED_GATHER_CAP_US` env override (`None` when unset).
+fn t1_mixed_gather_cap_explicit() -> Option<u64> {
+    static V: OnceLock<Option<u64>> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("LATTICE_T1_MIXED_GATHER_CAP_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    })
+}
+
+/// Resolve `(idle_cap_us, mixed_cap_us)` for tier-1 micro-gather:
+/// - Explicit `LATTICE_T1_IDLE_GATHER_CAP_US` / `LATTICE_T1_MIXED_GATHER_CAP_US` win when set.
+/// - Otherwise an explicit `LATTICE_T1_GATHER_US` is honored without clamping down to `1.5–2 ms`.
+/// - When unset, preserves legacy low-concurrency caps (`1500` / `2000` us).
+#[inline]
+fn resolve_t1_gather_caps(
+    explicit_gather: Option<u64>,
+    explicit_idle: Option<u64>,
+    explicit_mixed: Option<u64>,
+) -> (u64, u64) {
+    let idle_cap = explicit_idle
+        .or(explicit_gather)
+        .unwrap_or(T1_IDLE_GATHER_CAP_US);
+    let mixed_cap = explicit_mixed
+        .or(explicit_gather)
+        .unwrap_or(T1_MIXED_GATHER_CAP_US);
+    (idle_cap, mixed_cap)
+}
+
+/// Effective tier-1 micro-gather window given base `t1_gather_us`, resolved `(idle_cap_us, mixed_cap_us)`,
+/// whether any queued T1 job carries dependent `TrunkSrc::Row` T2 rows (`has_mixed`), and whether the
+/// GPU is completely idle with no pure-T2 jobs queued (`gpu_idle_no_t2`).
+#[inline]
+fn eff_t1_gather_for(
+    t1_gather_us: u64,
+    idle_cap_us: u64,
+    mixed_cap_us: u64,
+    has_mixed: bool,
+    gpu_idle_no_t2: bool,
+) -> Duration {
+    let mut us = t1_gather_us;
+    if has_mixed {
+        us = us.min(mixed_cap_us);
+    }
+    if gpu_idle_no_t2 {
+        us = us.min(idle_cap_us);
+    }
+    Duration::from_micros(us)
+}
 
 /// Max micro-wait for coalescing `n1 > 0` jobs (`LATTICE_T1_GATHER_US`, default `3000` us
 /// when `sessions >= 2`, `2000` us when `sessions <= 1`; `0` = off).
 fn t1_gather_us_for(sessions: usize) -> u64 {
-    static V: OnceLock<Option<u64>> = OnceLock::new();
-    let explicit = *V.get_or_init(|| env_var("LATTICE_T1_GATHER_US").ok().and_then(|v| v.parse().ok()));
-    explicit.unwrap_or(if sessions >= 2 { 3_000 } else { 2_000 })
+    t1_gather_us_explicit().unwrap_or(if sessions >= 2 { 3_000 } else { 2_000 })
 }
 
 /// `LATTICE_T2_IDLE_US` (default `1000` us; `0` = off): when `sessions >= 2`, `LATTICE_PIPE=1`,
@@ -2419,27 +2487,32 @@ fn t2_idle_us() -> u64 {
     })
 }
 
-/// `LATTICE_T2_IDLE_MIN` (default `32` rows, matching the smallest `b32` Tier-2 CUDA-graph bucket;
-/// `0` = off): row threshold ceiling that immediately ends `LATTICE_T2_IDLE_US` micro-gather
-/// when `busy == 0` and `sessions >= 2`.
-fn t2_idle_min_rows() -> usize {
-    static V: OnceLock<usize> = OnceLock::new();
+/// Explicit `LATTICE_T2_IDLE_MIN` env override (`None` when unset).
+fn t2_idle_min_explicit() -> Option<usize> {
+    static V: OnceLock<Option<usize>> = OnceLock::new();
     *V.get_or_init(|| {
         env_var("LATTICE_T2_IDLE_MIN")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(32)
     })
 }
 
-/// Adapt `LATTICE_T2_IDLE_MIN` down to the observed per-session wave (`wave / sessions`,
-/// floored at `32` to match the smallest `b32` static TRT CUDA-graph bucket) once `wave16 > 0`,
-/// so a CPU-limited workload does not sleep out the full `LATTICE_T2_IDLE_US` idle timeout
-/// waiting for rows above its wave while Rooted-T2 never fires half-empty `<32`-row `b32` replays.
+/// `LATTICE_T2_IDLE_MIN` (default `32` rows, matching the smallest `b32` Tier-2 CUDA-graph bucket;
+/// `0` = off): row threshold that immediately ends `LATTICE_T2_IDLE_US` micro-gather
+/// when `busy == 0` and `sessions >= 2`.
+fn t2_idle_min_rows() -> usize {
+    t2_idle_min_explicit().unwrap_or(32)
+}
+
+/// Effective pure-T2 idle micro-gather row threshold.
+/// When `explicit` is `true` (configured via `LATTICE_T2_IDLE_MIN`), honors `t2_idle_min` directly
+/// without clamping back down to `wave / sessions` (`per.max(32)`).
+/// When `explicit` is `false` (default unset), adapts down to `per.max(32)` once `wave16 > 0`
+/// so low-concurrency callers never sleep out the idle timeout waiting above their steady-state wave.
 #[inline]
-fn effective_t2_idle_min(q: &Queue, t2_idle_min: usize) -> usize {
-    if t2_idle_min == 0 {
-        return 0;
+fn effective_t2_idle_min_for(q: &Queue, t2_idle_min: usize, explicit: bool) -> usize {
+    if t2_idle_min == 0 || explicit {
+        return t2_idle_min;
     }
     let w = (q.wave16.load(Relaxed) / 16) as usize;
     if w == 0 {
@@ -2447,6 +2520,11 @@ fn effective_t2_idle_min(q: &Queue, t2_idle_min: usize) -> usize {
     }
     let per = w / q.sessions.load(Relaxed).max(1);
     t2_idle_min.min(per.max(32))
+}
+
+#[inline]
+fn effective_t2_idle_min(q: &Queue, t2_idle_min: usize) -> usize {
+    effective_t2_idle_min_for(q, t2_idle_min, t2_idle_min_explicit().is_some())
 }
 
 /// Bucket-aligned tier-1 popping (`LATTICE_T1_BUCKET_ALIGN`, default `1`): stop popping
@@ -14752,33 +14830,50 @@ fn split_outputs_single(mut j: Job, scratch: &mut RunScratch) {
 /// Returns `false` when the queue is closed and drained.
 fn pop_batch_from_queue(q: &Queue, jobs: &mut Vec<Job>) -> bool {
     let sessions = q.sessions.load(Relaxed);
-    pop_batch_from_queue_cfg(
+    let (t1_idle_cap_us, t1_mixed_cap_us) = resolve_t1_gather_caps(
+        t1_gather_us_explicit(),
+        t1_idle_gather_cap_explicit(),
+        t1_mixed_gather_cap_explicit(),
+    );
+    pop_batch_from_queue_full(
         q,
         jobs,
         pipe_single_us(),
         t1_coalesce_target(),
         t1_gather_us_for(sessions),
+        t1_idle_cap_us,
+        t1_mixed_cap_us,
         t2_bucket_align_on(),
         t2_idle_us(),
         t2_idle_min_rows(),
+        t2_idle_min_explicit().is_some(),
     )
 }
 
 #[cfg(test)]
 fn pop_batch_from_queue_with(q: &Queue, jobs: &mut Vec<Job>, single_us: u64) -> bool {
     let sessions = q.sessions.load(Relaxed);
-    pop_batch_from_queue_cfg(
+    let (t1_idle_cap_us, t1_mixed_cap_us) = resolve_t1_gather_caps(
+        t1_gather_us_explicit(),
+        t1_idle_gather_cap_explicit(),
+        t1_mixed_gather_cap_explicit(),
+    );
+    pop_batch_from_queue_full(
         q,
         jobs,
         single_us,
         t1_coalesce_target(),
         t1_gather_us_for(sessions),
+        t1_idle_cap_us,
+        t1_mixed_cap_us,
         t2_bucket_align_on(),
         0,
         0,
+        false,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn pop_batch_from_queue_cfg(
     q: &Queue,
@@ -14790,13 +14885,41 @@ fn pop_batch_from_queue_cfg(
     t2_idle_us: u64,
     t2_idle_min: usize,
 ) -> bool {
+    pop_batch_from_queue_full(
+        q,
+        jobs,
+        single_us,
+        t1_target,
+        t1_gather_us,
+        T1_IDLE_GATHER_CAP_US,
+        T1_MIXED_GATHER_CAP_US,
+        bucket_align,
+        t2_idle_us,
+        t2_idle_min,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pop_batch_from_queue_full(
+    q: &Queue,
+    jobs: &mut Vec<Job>,
+    single_us: u64,
+    t1_target: usize,
+    t1_gather_us: u64,
+    t1_idle_cap_us: u64,
+    t1_mixed_cap_us: u64,
+    bucket_align: bool,
+    t2_idle_us: u64,
+    t2_idle_min: usize,
+    t2_idle_min_explicit: bool,
+) -> bool {
     jobs.clear();
     let t1_cap = {
         let mb = q.t1_max_b.load(Relaxed);
         if mb > 0 { mb.min(MAX_ROWS) } else { MAX_ROWS }
     };
     let eff_t1_target = t1_target.max(1).min(t1_cap);
-    let t1_gather = Duration::from_micros(t1_gather_us);
     let t1_buckets = q.t1_buckets.get().map(Vec::as_slice).unwrap_or(&[]);
     let t1_align = bucket_align && t1_bucket_align_on();
     let t2_buckets = q.t2_buckets.get().map(Vec::as_slice).unwrap_or(&[]);
@@ -14811,15 +14934,14 @@ fn pop_batch_from_queue_cfg(
             g.idle_waiters -= 1;
         }
         let now = Instant::now();
-        let eff_t1_gather_for = |g: &QueueInner, busy: usize| -> Duration {
-            let mut d = t1_gather;
-            if g.queued_t1_n2 > 0 {
-                d = d.min(Duration::from_micros(T1_MIXED_GATHER_CAP_US));
-            }
-            if busy == 0 && g.t2_jobs.is_empty() {
-                d = d.min(Duration::from_micros(T1_IDLE_GATHER_CAP_US));
-            }
-            d
+        let eff_t1_gather = |g: &QueueInner, busy: usize| -> Duration {
+            eff_t1_gather_for(
+                t1_gather_us,
+                t1_idle_cap_us,
+                t1_mixed_cap_us,
+                g.queued_t1_n2 > 0,
+                busy == 0 && g.t2_jobs.is_empty(),
+            )
         };
         let t1_is_ready = |g: &QueueInner, now: Instant| -> bool {
             let Some(front) = g.t1_jobs.front() else {
@@ -14829,7 +14951,7 @@ fn pop_batch_from_queue_cfg(
                 return true;
             }
             let busy = q.busy.load(Acquire);
-            now.saturating_duration_since(front.enqueued_at) >= eff_t1_gather_for(g, busy)
+            now.saturating_duration_since(front.enqueued_at) >= eff_t1_gather(g, busy)
         };
         if t1_is_ready(&g, now) {
             let (mut t1, mut t2) = (0usize, 0usize);
@@ -14891,7 +15013,8 @@ fn pop_batch_from_queue_cfg(
                         break;
                     }
                     if busy == 0 && !single_gather {
-                        let eff_idle_min = effective_t2_idle_min(q, t2_idle_min);
+                        let eff_idle_min =
+                            effective_t2_idle_min_for(q, t2_idle_min, t2_idle_min_explicit);
                         let elapsed = now.saturating_duration_since(front_enq);
                         if !idle_gather || queued >= eff_idle_min || elapsed >= t2_idle_dur {
                             let busy_target = pipe_target(q, 1);
@@ -14938,7 +15061,7 @@ fn pop_batch_from_queue_cfg(
                 };
                 if let Some(front) = g.t1_jobs.front() {
                     let busy = q.busy.load(Acquire);
-                    let t1_rem = eff_t1_gather_for(&g, busy)
+                    let t1_rem = eff_t1_gather(&g, busy)
                         .saturating_sub(now.saturating_duration_since(front.enqueued_at));
                     wait_dur = wait_dur.min(t1_rem);
                 }
@@ -15000,7 +15123,7 @@ fn pop_batch_from_queue_cfg(
             continue;
         };
         let busy = q.busy.load(Acquire);
-        let rem = eff_t1_gather_for(&g, busy)
+        let rem = eff_t1_gather(&g, busy)
             .saturating_sub(now.saturating_duration_since(front.enqueued_at));
         if rem.is_zero() {
             continue;
@@ -15041,7 +15164,7 @@ fn finish_batch_on_queue(q: &Queue, enq0: u64) {
             if g.gather_waiters > 0 {
                 let target = pipe_target(q, busy);
                 let eff_target = if busy == 0 && idle_active {
-                    target.min(effective_t2_idle_min(q, t2_idle_min_rows()))
+                    effective_t2_idle_min(q, t2_idle_min_rows())
                 } else {
                     target
                 };
@@ -17051,23 +17174,32 @@ impl LatticeEval for OrtLatticeEval {
         let n1_tr = b.n1_trunks();
         let sessions = self.queue.sessions.load(Relaxed);
         let allow_split = sessions >= 2 || t1_gather_us_for(sessions) > 0;
-        let slots = if b.rows() == 0 {
+        let (slots, split_map) = if b.rows() == 0 {
             recycle_bundle(b, out);
-            SubmitSlots::None
+            (SubmitSlots::None, SplitT2Map::AllT2)
         } else if allow_split {
-            if let Some((b_t2, out_t2)) = split_independent_mixed_batch(&mut b) {
+            if let Some((b_t2, out_t2, split_map)) = split_independent_mixed_batch(&mut b) {
                 debug_assert!(
-                    computed.iter().all(Option::is_none),
-                    "split mixed batch must not depend on computed tier-1 trunks"
+                    match &split_map {
+                        SplitT2Map::AllT2 => computed.iter().all(Option::is_none),
+                        SplitT2Map::Partial(mask) => {
+                            mask.len() == computed.len()
+                                && mask
+                                    .iter()
+                                    .zip(&computed)
+                                    .all(|(&in_t2, c)| !in_t2 || c.is_none())
+                        }
+                    },
+                    "split mixed batch must not move rows depending on computed tier-1 trunks"
                 );
                 let t2 = self.enqueue(b_t2, out_t2);
                 let t1 = self.enqueue(b, out);
-                SubmitSlots::Split { t1, t2 }
+                (SubmitSlots::Split { t1, t2 }, split_map)
             } else {
-                SubmitSlots::Single(self.enqueue(b, out))
+                (SubmitSlots::Single(self.enqueue(b, out)), SplitT2Map::AllT2)
             }
         } else {
-            SubmitSlots::Single(self.enqueue(b, out))
+            (SubmitSlots::Single(self.enqueue(b, out)), SplitT2Map::AllT2)
         };
         let n_reqs = keys.len();
         let tau = self.value_prior_tau;
@@ -17113,6 +17245,7 @@ impl LatticeEval for OrtLatticeEval {
                         unpack_split_with_val_plan(
                             o1,
                             o2,
+                            &split_map,
                             n_reqs,
                             n1_tr,
                             &computed,
@@ -17166,16 +17299,111 @@ impl SubmitSlots {
     }
 }
 
-/// Split a mixed `(n1 > 0, n2 > 0)` batch whose tier-2 rows all already carry
-/// `TrunkSrc::Given` (zero dependency on this batch's tier-1 outputs) into an
-/// independent pure-T1 batch (left in `b`) and a pure-T2 batch (returned).
-/// Moves each tier's `Vec`s in O(1) with zero element copies so pure-T2 rows
-/// never stall behind `LATTICE_T1_GATHER_US` coalescing.
-fn split_independent_mixed_batch(b: &mut Batch) -> Option<(Batch, Outs)> {
+/// Routing map for tier-2 rows after [`split_independent_mixed_batch`].
+#[derive(Debug, PartialEq, Eq)]
+enum SplitT2Map {
+    /// Every tier-2 row lives in `o_t2` (either unsplit `o_t1 == o_t2`, or all-`Given` full split).
+    AllT2,
+    /// Partial split: `mask[i] == true` means original T2 row `i` was split into `o_t2` (in order);
+    /// `mask[i] == false` means it stayed in `o_t1` alongside its `TrunkSrc::Row(_)` dependency.
+    Partial(Vec<bool>),
+}
+
+/// Partition a fixed-stride `Copy` buffer in-place: rows with `mask[i] == true` are appended to
+/// `dst`, while `mask[i] == false` rows are compacted to the front of `src` in original order.
+fn partition_strided<T: Copy>(src: &mut Vec<T>, dst: &mut Vec<T>, mask: &[bool], stride: usize) {
+    if src.is_empty() || stride == 0 {
+        return;
+    }
+    debug_assert_eq!(src.len(), mask.len() * stride);
+    let mut keep = 0usize;
+    for (i, &to_dst) in mask.iter().enumerate() {
+        let start = i * stride;
+        let end = start + stride;
+        if to_dst {
+            dst.extend_from_slice(&src[start..end]);
+        } else {
+            if keep != start {
+                src.copy_within(start..end, keep);
+            }
+            keep += stride;
+        }
+    }
+    src.truncate(keep);
+}
+
+/// Partition a variable-length flat child buffer using original `kids_len` and `mask`:
+/// rows with `mask[i] == true` are appended to `dst`, while `mask[i] == false` rows are
+/// compacted to the front of `src` in original order.
+fn partition_ragged<T: Copy>(src: &mut Vec<T>, dst: &mut Vec<T>, kids_len: &[u32], mask: &[bool]) {
+    if src.is_empty() {
+        return;
+    }
+    debug_assert_eq!(kids_len.len(), mask.len());
+    let mut off = 0usize;
+    let mut keep = 0usize;
+    for (&len, &to_dst) in kids_len.iter().zip(mask) {
+        let k = len as usize;
+        let end = off + k;
+        if to_dst {
+            dst.extend_from_slice(&src[off..end]);
+        } else {
+            if keep != off {
+                src.copy_within(off..end, keep);
+            }
+            keep += k;
+        }
+        off = end;
+    }
+    debug_assert_eq!(off, src.len());
+    src.truncate(keep);
+}
+
+/// Partition a 1-per-row owned `Vec<T>` in original order without cloning elements:
+/// `mask[i] == true` elements move to `dst`, `mask[i] == false` elements stay in `src`.
+fn partition_owned<T>(
+    src: &mut Vec<T>,
+    dst: &mut Vec<T>,
+    mask: &[bool],
+    n_keep: usize,
+    n_split: usize,
+) {
+    if src.is_empty() {
+        return;
+    }
+    debug_assert_eq!(src.len(), mask.len());
+    let orig = take(src);
+    src.reserve(n_keep);
+    dst.reserve(n_split);
+    for (item, &to_dst) in orig.into_iter().zip(mask) {
+        if to_dst {
+            dst.push(item);
+        } else {
+            src.push(item);
+        }
+    }
+}
+
+/// Split independent (`TrunkSrc::Given`) tier-2 rows out of a mixed `(n1 > 0, n2 > 0)` batch
+/// into a pure-T2 batch (returned) so pure-T2 work never stalls behind `LATTICE_T1_GATHER_US`:
+/// - If ZERO T2 rows are `TrunkSrc::Given`, returns `None` (all T2 rows depend on T1).
+/// - If ALL T2 rows are `TrunkSrc::Given`, moves each tier's `Vec`s in O(1) with zero element
+///   copies (`SplitT2Map::AllT2`).
+/// - If SOME T2 rows are `TrunkSrc::Given` and others use `TrunkSrc::Row(_)`, partial-splits all
+///   `Given` rows into the pure-T2 batch while keeping ONLY `TrunkSrc::Row(_)` rows paired with
+///   their T1 rows in `b` (`SplitT2Map::Partial(mask)`), preserving exact T1 indices and reply order.
+fn split_independent_mixed_batch(b: &mut Batch) -> Option<(Batch, Outs, SplitT2Map)> {
     if b.n1 == 0 || b.n2() == 0 {
         return None;
     }
-    if b.trunk.iter().any(|t| matches!(t, TrunkSrc::Row(_))) {
+    let n2 = b.n2();
+    debug_assert_eq!(b.trunk.len(), n2);
+    let n_given = b
+        .trunk
+        .iter()
+        .filter(|t| matches!(t, TrunkSrc::Given(_)))
+        .count();
+    if n_given == 0 {
         return None;
     }
     let BatchBundle {
@@ -17185,27 +17413,112 @@ fn split_independent_mixed_batch(b: &mut Batch) -> Option<(Batch, Outs)> {
     t2.clear();
     t2.slots = b.slots;
     t2.n_scalars = b.n_scalars;
-    swap(&mut t2.trunk, &mut b.trunk);
-    swap(&mut t2.nidx, &mut b.nidx);
-    swap(&mut t2.nscal, &mut b.nscal);
-    swap(&mut t2.kids_flat, &mut b.kids_flat);
-    swap(&mut t2.kids_len, &mut b.kids_len);
+    if n_given == n2 {
+        swap(&mut t2.trunk, &mut b.trunk);
+        swap(&mut t2.nidx, &mut b.nidx);
+        swap(&mut t2.nscal, &mut b.nscal);
+        swap(&mut t2.kids_flat, &mut b.kids_flat);
+        swap(&mut t2.kids_len, &mut b.kids_len);
+        if let Some(src_arb) = &mut b.arb {
+            let mut dst_arb = t2.arb.take().unwrap_or_default();
+            dst_arb.clear();
+            swap(&mut dst_arb.turn_meta, &mut src_arb.turn_meta);
+            swap(&mut dst_arb.nfinal, &mut src_arb.nfinal);
+            swap(&mut dst_arb.nflags, &mut src_arb.nflags);
+            swap(&mut dst_arb.nreinf, &mut src_arb.nreinf);
+            swap(&mut dst_arb.nspell, &mut src_arb.nspell);
+            swap(&mut dst_arb.ndur, &mut src_arb.ndur);
+            swap(&mut dst_arb.nscal_f16, &mut src_arb.nscal_f16);
+            swap(&mut dst_arb.packed_kids, &mut src_arb.packed_kids);
+            t2.arb = Some(dst_arb);
+        } else {
+            t2.arb = None;
+        }
+        return Some((t2, t2_out, SplitT2Map::AllT2));
+    }
+
+    let n_keep = n2 - n_given;
+    let mask: Vec<bool> = b
+        .trunk
+        .iter()
+        .map(|t| matches!(t, TrunkSrc::Given(_)))
+        .collect();
+    let ns = b.stride_scalars();
+    let split_kids: usize = b
+        .kids_len
+        .iter()
+        .zip(&mask)
+        .filter(|&(_, &in_t2)| in_t2)
+        .map(|(&k, _)| k as usize)
+        .sum();
+    if !b.nidx.is_empty() {
+        t2.nidx.reserve(n_given * MAX_ACTIVE);
+    }
+    if !b.nscal.is_empty() {
+        t2.nscal.reserve(n_given * ns);
+    }
+    if !b.kids_flat.is_empty() {
+        t2.kids_flat.reserve(split_kids);
+    }
+    t2.kids_len.reserve(n_given);
+    partition_ragged(&mut b.kids_flat, &mut t2.kids_flat, &b.kids_len, &mask);
     if let Some(src_arb) = &mut b.arb {
         let mut dst_arb = t2.arb.take().unwrap_or_default();
         dst_arb.clear();
-        swap(&mut dst_arb.turn_meta, &mut src_arb.turn_meta);
-        swap(&mut dst_arb.nfinal, &mut src_arb.nfinal);
-        swap(&mut dst_arb.nflags, &mut src_arb.nflags);
-        swap(&mut dst_arb.nreinf, &mut src_arb.nreinf);
-        swap(&mut dst_arb.nspell, &mut src_arb.nspell);
-        swap(&mut dst_arb.ndur, &mut src_arb.ndur);
-        swap(&mut dst_arb.nscal_f16, &mut src_arb.nscal_f16);
-        swap(&mut dst_arb.packed_kids, &mut src_arb.packed_kids);
+        if !src_arb.packed_kids.is_empty() {
+            dst_arb.packed_kids.reserve(split_kids);
+        }
+        partition_ragged(
+            &mut src_arb.packed_kids,
+            &mut dst_arb.packed_kids,
+            &b.kids_len,
+            &mask,
+        );
+        partition_owned(
+            &mut src_arb.turn_meta,
+            &mut dst_arb.turn_meta,
+            &mask,
+            n_keep,
+            n_given,
+        );
+        if !src_arb.nfinal.is_empty() {
+            dst_arb.nfinal.reserve(n_given * CELLS);
+        }
+        partition_strided(&mut src_arb.nfinal, &mut dst_arb.nfinal, &mask, CELLS);
+        if !src_arb.nflags.is_empty() {
+            dst_arb.nflags.reserve(n_given * CELLS);
+        }
+        partition_strided(&mut src_arb.nflags, &mut dst_arb.nflags, &mask, CELLS);
+        if !src_arb.nreinf.is_empty() {
+            dst_arb.nreinf.reserve(n_given * MAX_ROSTER_SLOTS * 2);
+        }
+        partition_strided(
+            &mut src_arb.nreinf,
+            &mut dst_arb.nreinf,
+            &mask,
+            MAX_ROSTER_SLOTS * 2,
+        );
+        if !src_arb.nspell.is_empty() {
+            dst_arb.nspell.reserve(n_given * RSPELL_LEN);
+        }
+        partition_strided(&mut src_arb.nspell, &mut dst_arb.nspell, &mask, RSPELL_LEN);
+        if !src_arb.ndur.is_empty() {
+            dst_arb.ndur.reserve(n_given * RDUR_LEN);
+        }
+        partition_strided(&mut src_arb.ndur, &mut dst_arb.ndur, &mask, RDUR_LEN);
+        if !src_arb.nscal_f16.is_empty() {
+            dst_arb.nscal_f16.reserve(n_given * ns);
+        }
+        partition_strided(&mut src_arb.nscal_f16, &mut dst_arb.nscal_f16, &mask, ns);
         t2.arb = Some(dst_arb);
     } else {
         t2.arb = None;
     }
-    Some((t2, t2_out))
+    partition_strided(&mut b.nidx, &mut t2.nidx, &mask, MAX_ACTIVE);
+    partition_strided(&mut b.nscal, &mut t2.nscal, &mask, ns);
+    partition_strided(&mut b.kids_len, &mut t2.kids_len, &mask, 1);
+    partition_owned(&mut b.trunk, &mut t2.trunk, &mask, n_keep, n_given);
+    Some((t2, t2_out, SplitT2Map::Partial(mask)))
 }
 
 #[inline]
@@ -17285,10 +17598,37 @@ fn unpack_kid_lv_f16(
     (logits, values)
 }
 
+#[inline]
+fn unpack_row_kids(
+    o_kid_lv: Option<&[f16]>,
+    o_logit: &[f32],
+    o_value: &[f32],
+    at: usize,
+    k: usize,
+    value_prior_tau: f32,
+    prior_temp: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    if let Some(klv) = o_kid_lv {
+        unpack_kid_lv_f16(&klv[at * 2..(at + k) * 2], value_prior_tau, prior_temp)
+    } else {
+        let val_slice = &o_value[at..at + k];
+        let values = val_slice.to_vec();
+        let logits = if value_prior_tau > 0.0 {
+            val_slice.iter().map(|v| v / value_prior_tau).collect()
+        } else if prior_temp != 1.0 {
+            o_logit[at..at + k].iter().map(|l| l / prior_temp).collect()
+        } else {
+            o_logit[at..at + k].to_vec()
+        };
+        (logits, values)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn unpack_from_outs(
     o_t1: &Outs,
     o_t2: &Outs,
+    split_map: &SplitT2Map,
     n_reqs: usize,
     n1_tr: usize,
     computed: &[Option<usize>],
@@ -17323,39 +17663,93 @@ fn unpack_from_outs(
                 .clone()
         }
     };
-    let mut at = 0usize;
     let mut out = Vec::with_capacity(n_reqs);
     let (v1_tr, v1_vo) = o_t1.v1_slices(n1_tr);
-    let o_kids_len = o_t2.kids_len_slice();
-    let o_kid_lv = o_t2.kid_lv_slice();
-    let o_value = o_t2.value_slice();
-    let o_logit = o_t2.logit_slice();
-    let o_v2 = o_t2.v2_slice();
-    let o_energy = o_t2.energy_slice();
-    for i in 0..n_reqs {
-        let k = o_kids_len[i] as usize;
-        let (logits, values) = if let Some(klv) = o_kid_lv {
-            unpack_kid_lv_f16(&klv[at * 2..(at + k) * 2], value_prior_tau, prior_temp)
-        } else {
-            let val_slice = &o_value[at..at + k];
-            let values = val_slice.to_vec();
-            let logits = if value_prior_tau > 0.0 {
-                val_slice.iter().map(|v| v / value_prior_tau).collect()
-            } else if prior_temp != 1.0 {
-                o_logit[at..at + k].iter().map(|l| l / prior_temp).collect()
-            } else {
-                o_logit[at..at + k].to_vec()
-            };
-            (logits, values)
-        };
-        at += k;
-        out.push(ExpandOut {
-            logits,
-            values,
-            value: o_v2[i],
-            energy: o_energy.get(i).copied().unwrap_or(f32::NAN),
-            trunk: computed[i].map(&mut get_trunk),
-        });
+    let o2_kids_len = o_t2.kids_len_slice();
+    let o2_kid_lv = o_t2.kid_lv_slice();
+    let o2_value = o_t2.value_slice();
+    let o2_logit = o_t2.logit_slice();
+    let o2_v2 = o_t2.v2_slice();
+    let o2_energy = o_t2.energy_slice();
+    match split_map {
+        SplitT2Map::AllT2 => {
+            let mut at = 0usize;
+            for i in 0..n_reqs {
+                let k = o2_kids_len[i] as usize;
+                let (logits, values) = unpack_row_kids(
+                    o2_kid_lv,
+                    o2_logit,
+                    o2_value,
+                    at,
+                    k,
+                    value_prior_tau,
+                    prior_temp,
+                );
+                at += k;
+                out.push(ExpandOut {
+                    logits,
+                    values,
+                    value: o2_v2[i],
+                    energy: o2_energy.get(i).copied().unwrap_or(f32::NAN),
+                    trunk: computed[i].map(&mut get_trunk),
+                });
+            }
+        }
+        SplitT2Map::Partial(mask) => {
+            debug_assert_eq!(mask.len(), n_reqs);
+            let o1_kids_len = o_t1.kids_len_slice();
+            let o1_kid_lv = o_t1.kid_lv_slice();
+            let o1_value = o_t1.value_slice();
+            let o1_logit = o_t1.logit_slice();
+            let o1_v2 = o_t1.v2_slice();
+            let o1_energy = o_t1.energy_slice();
+            let (mut row1, mut at1) = (0usize, 0usize);
+            let (mut row2, mut at2) = (0usize, 0usize);
+            for (i, &in_t2) in mask.iter().enumerate() {
+                let (logits, values, value, energy) = if in_t2 {
+                    let k = o2_kids_len[row2] as usize;
+                    let (logits, values) = unpack_row_kids(
+                        o2_kid_lv,
+                        o2_logit,
+                        o2_value,
+                        at2,
+                        k,
+                        value_prior_tau,
+                        prior_temp,
+                    );
+                    let value = o2_v2[row2];
+                    let energy = o2_energy.get(row2).copied().unwrap_or(f32::NAN);
+                    row2 += 1;
+                    at2 += k;
+                    (logits, values, value, energy)
+                } else {
+                    let k = o1_kids_len[row1] as usize;
+                    let (logits, values) = unpack_row_kids(
+                        o1_kid_lv,
+                        o1_logit,
+                        o1_value,
+                        at1,
+                        k,
+                        value_prior_tau,
+                        prior_temp,
+                    );
+                    let value = o1_v2[row1];
+                    let energy = o1_energy.get(row1).copied().unwrap_or(f32::NAN);
+                    row1 += 1;
+                    at1 += k;
+                    (logits, values, value, energy)
+                };
+                out.push(ExpandOut {
+                    logits,
+                    values,
+                    value,
+                    energy,
+                    trunk: computed[i].map(&mut get_trunk),
+                });
+            }
+            debug_assert_eq!(row1, o1_kids_len.len());
+            debug_assert_eq!(row2, o2_kids_len.len());
+        }
     }
     let mut vals: Vec<ValueOut> = terminal
         .iter()
@@ -17405,6 +17799,7 @@ fn unpack_with_val_plan(
     let res = unpack_from_outs(
         &o,
         &o,
+        &SplitT2Map::AllT2,
         n_reqs,
         n1_tr,
         computed,
@@ -17424,6 +17819,7 @@ fn unpack_with_val_plan(
 fn unpack_split_with_val_plan(
     o_t1: Outs,
     o_t2: Outs,
+    split_map: &SplitT2Map,
     n_reqs: usize,
     n1_tr: usize,
     computed: &[Option<usize>],
@@ -17438,6 +17834,7 @@ fn unpack_split_with_val_plan(
     let res = unpack_from_outs(
         &o_t1,
         &o_t2,
+        split_map,
         n_reqs,
         n1_tr,
         computed,
@@ -17462,7 +17859,6 @@ mod tests {
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::hint::black_box;
     use std::iter::repeat_n;
-    use std::mem::take;
     use std::process::{self, id as process_id};
     use std::sync::atomic::Ordering::SeqCst;
     use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
@@ -25397,7 +25793,9 @@ mod tests {
             merged.arb.as_ref().unwrap().t1_pub_fp,
             vec![101, 102, 103, 201, 202, 203]
         );
-        let (t2_part, _t2_out) = split_independent_mixed_batch(&mut merged).expect("independent mixed split");
+        let (t2_part, _t2_out, split_map) =
+            split_independent_mixed_batch(&mut merged).expect("independent mixed split");
+        assert_eq!(split_map, SplitT2Map::AllT2);
         assert_eq!(
             merged.arb.as_ref().unwrap().t1_pub_fp,
             vec![101, 102, 103, 201, 202, 203]
@@ -26303,8 +26701,9 @@ mod tests {
             n_scalars: N_GLOBAL_SCALARS_S50,
             arb: Some(arb),
         };
-        let (t2, _t2_out) =
+        let (t2, _t2_out, split_map) =
             split_independent_mixed_batch(&mut b).expect("independent mixed batch must split");
+        assert_eq!(split_map, SplitT2Map::AllT2);
         assert_eq!(b.n1, 2);
         assert_eq!(b.n1_val_only, 1);
         assert_eq!(b.n2(), 0);
@@ -26331,20 +26730,40 @@ mod tests {
         assert_eq!(t2_arb.ndur.len(), 2 * RDUR_LEN);
         assert_eq!(t2_arb.packed_kids.len(), 3);
 
-        // 2. Mixed batch with `TrunkSrc::Row(0)` MUST NOT split.
-        let mut dep = Batch {
+        // 2. Mixed batch with ONLY `TrunkSrc::Row(_)` MUST NOT split, while mixed
+        //    `[Given, Row(0)]` partial-splits the `Given` row out and keeps `Row(0)` paired with T1.
+        let mut all_dep = Batch {
             n1: 1,
-            trunk: vec![TrunkSrc::Given(trunk_a.clone()), TrunkSrc::Row(0)],
+            trunk: vec![TrunkSrc::Row(0), TrunkSrc::Row(0)],
             kids_len: vec![1, 1],
             kids_flat: vec![0, 1],
             ..Default::default()
         };
         assert!(
-            split_independent_mixed_batch(&mut dep).is_none(),
-            "batch with TrunkSrc::Row dependency must remain unsplit"
+            split_independent_mixed_batch(&mut all_dep).is_none(),
+            "batch where all T2 rows depend on TrunkSrc::Row must remain unsplit"
         );
+        assert_eq!(all_dep.n1, 1);
+        assert_eq!(all_dep.n2(), 2);
+
+        let mut dep = Batch {
+            n1: 1,
+            trunk: vec![TrunkSrc::Given(trunk_a.clone()), TrunkSrc::Row(0)],
+            kids_len: vec![1, 1],
+            kids_flat: vec![10, 20],
+            ..Default::default()
+        };
+        let (dep_t2, _dep_t2_out, dep_map) = split_independent_mixed_batch(&mut dep)
+            .expect("mixed [Given, Row(0)] batch must partial-split");
+        assert_eq!(dep_map, SplitT2Map::Partial(vec![true, false]));
         assert_eq!(dep.n1, 1);
-        assert_eq!(dep.n2(), 2);
+        assert_eq!(dep.n2(), 1);
+        assert_eq!(dep.kids_flat, vec![20]);
+        assert!(matches!(dep.trunk[0], TrunkSrc::Row(0)));
+        assert_eq!(dep_t2.n1, 0);
+        assert_eq!(dep_t2.n2(), 1);
+        assert_eq!(dep_t2.kids_flat, vec![10]);
+        assert!(matches!(dep_t2.trunk[0], TrunkSrc::Given(_)));
 
         // 3. Bit-identical unpack comparison between single combined `Outs` and split `(o_t1, o_t2)`.
         let tr_out: Trunk = vec![f16::from_f32(0.75); 8].into();
@@ -26393,6 +26812,7 @@ mod tests {
         let (exp_p, val_p) = unpack_split_with_val_plan(
             o_t1,
             o_t2,
+            &SplitT2Map::AllT2,
             2,
             1,
             &[None, None],
@@ -26444,27 +26864,29 @@ mod tests {
         let q = Arc::new(Queue::default());
         q.sessions.store(2, Relaxed);
 
-        // Cold queue (`wave16 == 0`) keeps configured `t2_idle_min`.
-        assert_eq!(effective_t2_idle_min(&q, 64), 64);
-        assert_eq!(effective_t2_idle_min(&q, 32), 32);
+        if env_var("LATTICE_T2_IDLE_MIN").is_err() {
+            // Cold queue (`wave16 == 0`) keeps configured `t2_idle_min`.
+            assert_eq!(effective_t2_idle_min(&q, 64), 64);
+            assert_eq!(effective_t2_idle_min(&q, 32), 32);
 
-        // Mid-sized wave (`wave == 96`, `sessions == 2` -> `per == 48`): adapts 64 -> 48, preserves 32.
-        q.wave16.store(16 * 96, Relaxed);
-        assert_eq!(effective_t2_idle_min(&q, 64), 48);
-        assert_eq!(effective_t2_idle_min(&q, 32), 32);
-        // CPU-starved wave (`wave == 40`, `sessions == 2` -> `per == 20`): floors at 32 (`b32` bucket),
-        // never exceeding configured `t2_idle_min`.
-        q.wave16.store(16 * 40, Relaxed);
-        assert_eq!(effective_t2_idle_min(&q, 64), 32);
-        assert_eq!(effective_t2_idle_min(&q, 32), 32);
-        assert_eq!(effective_t2_idle_min(&q, 16), 16);
-        // Very small wave (`wave == 16`, `per == 8`): still floors at 32, never exceeds `t2_idle_min`.
-        q.wave16.store(16 * 16, Relaxed);
-        assert_eq!(effective_t2_idle_min(&q, 64), 32);
-        assert_eq!(effective_t2_idle_min(&q, 8), 8);
-        // GPU-bound queue (`wave == 240`, `per == 120`): preserves full `t2_idle_min`.
-        q.wave16.store(16 * 240, Relaxed);
-        assert_eq!(effective_t2_idle_min(&q, 64), 64);
+            // Mid-sized wave (`wave == 96`, `sessions == 2` -> `per == 48`): adapts 64 -> 48, preserves 32.
+            q.wave16.store(16 * 96, Relaxed);
+            assert_eq!(effective_t2_idle_min(&q, 64), 48);
+            assert_eq!(effective_t2_idle_min(&q, 32), 32);
+            // CPU-starved wave (`wave == 40`, `sessions == 2` -> `per == 20`): floors at 32 (`b32` bucket),
+            // never exceeding configured `t2_idle_min`.
+            q.wave16.store(16 * 40, Relaxed);
+            assert_eq!(effective_t2_idle_min(&q, 64), 32);
+            assert_eq!(effective_t2_idle_min(&q, 32), 32);
+            assert_eq!(effective_t2_idle_min(&q, 16), 16);
+            // Very small wave (`wave == 16`, `per == 8`): still floors at 32, never exceeds `t2_idle_min`.
+            q.wave16.store(16 * 16, Relaxed);
+            assert_eq!(effective_t2_idle_min(&q, 64), 32);
+            assert_eq!(effective_t2_idle_min(&q, 8), 8);
+            // GPU-bound queue (`wave == 240`, `per == 120`): preserves full `t2_idle_min`.
+            q.wave16.store(16 * 240, Relaxed);
+            assert_eq!(effective_t2_idle_min(&q, 64), 64);
+        }
 
         let mk_t2 = |rows: usize| {
             let mut b = Batch::default();
@@ -26704,7 +27126,7 @@ mod tests {
                 let tr = trunk.clone();
                 workers.push(spawn(move || {
                     for iter in 0..24usize {
-                        match (w + iter) % 4 {
+                        match (w + iter) % 5 {
                             0 => {
                                 // Pure T1
                                 let mut b = Batch::default();
@@ -26726,14 +27148,15 @@ mod tests {
                                 recycle_outs(o);
                             }
                             2 => {
-                                // Splittable mixed (`TrunkSrc::Given`)
+                                // Fully splittable mixed (all `TrunkSrc::Given`)
                                 let mut b = Batch::default();
                                 b.n1 = 3;
                                 b.trunk = vec![TrunkSrc::Given(tr.clone()); 5];
                                 b.kids_len = vec![2; 5];
                                 b.kids_flat = vec![0; 10];
-                                let (t2_b, t2_o) = split_independent_mixed_batch(&mut b)
+                                let (t2_b, t2_o, split_map) = split_independent_mixed_batch(&mut b)
                                     .expect("must split independent mixed batch");
+                                assert_eq!(split_map, SplitT2Map::AllT2);
                                 let s2 = enqueue_on(&qc, t2_b, t2_o);
                                 let s1 = enqueue_on(&qc, b, Outs::default());
                                 let o2 = s2.recv().unwrap();
@@ -26743,11 +27166,37 @@ mod tests {
                                 recycle_outs(o1);
                                 recycle_outs(o2);
                             }
-                            _ => {
-                                // Un-splittable mixed (`TrunkSrc::Row`)
+                            3 => {
+                                // Partial-splittable mixed (`TrunkSrc::Row` + `TrunkSrc::Given`)
                                 let mut b = Batch::default();
                                 b.n1 = 2;
-                                b.trunk = vec![TrunkSrc::Row(0), TrunkSrc::Given(tr.clone())];
+                                b.trunk = vec![
+                                    TrunkSrc::Given(tr.clone()),
+                                    TrunkSrc::Row(0),
+                                    TrunkSrc::Given(tr.clone()),
+                                ];
+                                b.kids_len = vec![3, 1, 2];
+                                b.kids_flat = vec![0; 6];
+                                let (t2_b, t2_o, split_map) = split_independent_mixed_batch(&mut b)
+                                    .expect("must partial-split mixed batch");
+                                assert_eq!(split_map, SplitT2Map::Partial(vec![true, false, true]));
+                                let s2 = enqueue_on(&qc, t2_b, t2_o);
+                                let s1 = enqueue_on(&qc, b, Outs::default());
+                                let o2 = s2.recv().unwrap();
+                                let o1 = s1.recv().unwrap();
+                                assert_eq!(o1.v1.len(), 2);
+                                assert_eq!(o1.v2.len(), 1);
+                                assert_eq!(o1.kids_len, vec![1]);
+                                assert_eq!(o2.v2.len(), 2);
+                                assert_eq!(o2.kids_len, vec![3, 2]);
+                                recycle_outs(o1);
+                                recycle_outs(o2);
+                            }
+                            _ => {
+                                // Truly un-splittable mixed (all `TrunkSrc::Row`)
+                                let mut b = Batch::default();
+                                b.n1 = 2;
+                                b.trunk = vec![TrunkSrc::Row(0), TrunkSrc::Row(1)];
                                 b.kids_len = vec![2, 2];
                                 b.kids_flat = vec![0; 4];
                                 assert!(split_independent_mixed_batch(&mut b).is_none());
@@ -26787,6 +27236,505 @@ mod tests {
             assert_eq!(g.queued_t2_only, 0);
             assert_eq!(g.queued_rows, 0);
         }
+    }
+
+    #[test]
+    fn partial_split_mixed_batch_preserves_all_buffers_indices_and_replies() {
+        let trunk_a: Trunk = vec![f16::from_f32(0.125); 8].into();
+        let trunk_b: Trunk = vec![f16::from_f32(-0.25); 8].into();
+        let trunk_c: Trunk = vec![f16::from_f32(0.5); 8].into();
+        let dummy_t0 = Arc::new(T0Out {
+            ctx: [0.0; T0_CTX_DIM],
+            slot: [[0.0; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
+            rtbl_flat: vec![0.0; MAX_ROSTER_SLOTS * D_UNIT].into_boxed_slice(),
+            rnecro_flat: vec![0.0; 2 * D_UNIT].into_boxed_slice(),
+            folded: None,
+        });
+        let mk_meta = |hash: u64| {
+            Arc::new(ArbTurnMeta {
+                unfolded: None,
+                t0: Arc::clone(&dummy_t0),
+                roster_hash64: hash,
+                avail: [0, 0],
+                necros: [NECRO_BASIC, NECRO_BASIC],
+            })
+        };
+
+        // 1. Arb24 + spells + folded + compact mixed batch with 5 interleaved T2 rows:
+        //    [Given(A), Row(1), Given(B), Row(0), Given(C)] and variable kid counts [3, 1, 0, 4, 2].
+        let ns = N_GLOBAL_SCALARS_S50;
+        let kids_counts = [3u32, 1, 0, 4, 2];
+        let mut arb = ArbBatch::default();
+        arb.rboard.extend_from_slice(&[11u8; 3 * CELLS]);
+        arb.rterr.extend_from_slice(&[12u8; 3 * CELLS]);
+        arb.rreinf.extend_from_slice(&[13u8; 3 * MAX_ROSTER_SLOTS * 2]);
+        arb.rspell.extend_from_slice(&[14u8; 3 * RSPELL_LEN]);
+        arb.rdur.extend_from_slice(&[15u8; 3 * RDUR_LEN]);
+        for _ in 0..3 {
+            arb.t1_t0.push(Arc::clone(&dummy_t0));
+        }
+        arb.t1_pub_fp.extend_from_slice(&[1001, 1002, 1003]);
+
+        let mut expected_kids_per_row: Vec<Vec<PackedKid>> = Vec::new();
+        for (row, &k) in kids_counts.iter().enumerate() {
+            let tag = (row + 1) as u8;
+            arb.turn_meta.push(mk_meta(100 + row as u64));
+            arb.nfinal.extend(repeat_n(tag, CELLS));
+            arb.nflags.extend(repeat_n(tag + 10, CELLS));
+            arb.nreinf.extend(repeat_n(tag + 20, MAX_ROSTER_SLOTS * 2));
+            arb.nspell.extend(repeat_n(tag + 30, RSPELL_LEN));
+            arb.ndur.extend(repeat_n(tag + 40, RDUR_LEN));
+            arb.nscal_f16
+                .extend((0..ns).map(|j| f16::from_f32((row * 100 + j) as f32 * 0.25)));
+            let row_kids: Vec<PackedKid> = (0..k as usize)
+                .map(|j| PackedKid::pack(row * 10 + j, j + 1))
+                .collect();
+            arb.packed_kids.extend_from_slice(&row_kids);
+            expected_kids_per_row.push(row_kids);
+        }
+
+        let mut b = Batch {
+            ridx: Vec::new(),
+            rscal: vec![0.75; 3 * ns],
+            n1: 3,
+            n1_val_only: 1,
+            trunk: vec![
+                TrunkSrc::Given(trunk_a.clone()),
+                TrunkSrc::Row(1),
+                TrunkSrc::Given(trunk_b.clone()),
+                TrunkSrc::Row(0),
+                TrunkSrc::Given(trunk_c.clone()),
+            ],
+            nidx: Vec::new(),
+            nscal: Vec::new(),
+            kids_flat: Vec::new(),
+            kids_len: kids_counts.to_vec(),
+            slots: NET_SLOTS_ARB_K104,
+            n_scalars: ns,
+            arb: Some(arb),
+        };
+
+        let (t2, _t2_out, split_map) =
+            split_independent_mixed_batch(&mut b).expect("mixed batch must partial-split");
+        assert_eq!(split_map, SplitT2Map::Partial(vec![true, false, true, false, true]));
+
+        // Verify pure-T2 split batch (`rows [0, 2, 4]`).
+        assert_eq!(t2.n1, 0);
+        assert_eq!(t2.n1_val_only, 0);
+        assert_eq!(t2.n2(), 3);
+        assert_eq!(t2.slots, NET_SLOTS_ARB_K104);
+        assert_eq!(t2.n_scalars, ns);
+        assert_eq!(t2.kids_len, vec![3, 0, 2]);
+        assert_eq!(t2.trunk.len(), 3);
+        assert!(matches!(&t2.trunk[0], TrunkSrc::Given(t) if t == &trunk_a));
+        assert!(matches!(&t2.trunk[1], TrunkSrc::Given(t) if t == &trunk_b));
+        assert!(matches!(&t2.trunk[2], TrunkSrc::Given(t) if t == &trunk_c));
+        let t2_arb = t2.arb.as_ref().expect("t2 arb");
+        assert!(t2_arb.rboard.is_empty() && t2_arb.rspell.is_empty() && t2_arb.t1_t0.is_empty());
+        assert_eq!(
+            t2_arb.turn_meta.iter().map(|m| m.roster_hash64).collect::<Vec<_>>(),
+            vec![100, 102, 104]
+        );
+        for (dst_i, &orig_row) in [0usize, 2, 4].iter().enumerate() {
+            let tag = (orig_row + 1) as u8;
+            assert!(t2_arb.nfinal[dst_i * CELLS..(dst_i + 1) * CELLS].iter().all(|&v| v == tag));
+            assert!(t2_arb.nflags[dst_i * CELLS..(dst_i + 1) * CELLS]
+                .iter()
+                .all(|&v| v == tag + 10));
+            assert!(
+                t2_arb.nreinf[dst_i * MAX_ROSTER_SLOTS * 2..(dst_i + 1) * MAX_ROSTER_SLOTS * 2]
+                    .iter()
+                    .all(|&v| v == tag + 20)
+            );
+            assert!(t2_arb.nspell[dst_i * RSPELL_LEN..(dst_i + 1) * RSPELL_LEN]
+                .iter()
+                .all(|&v| v == tag + 30));
+            assert!(t2_arb.ndur[dst_i * RDUR_LEN..(dst_i + 1) * RDUR_LEN]
+                .iter()
+                .all(|&v| v == tag + 40));
+            let exp_scal: Vec<f16> = (0..ns)
+                .map(|j| f16::from_f32((orig_row * 100 + j) as f32 * 0.25))
+                .collect();
+            assert_eq!(&t2_arb.nscal_f16[dst_i * ns..(dst_i + 1) * ns], exp_scal.as_slice());
+        }
+        let mut exp_t2_kids = Vec::new();
+        exp_t2_kids.extend_from_slice(&expected_kids_per_row[0]);
+        exp_t2_kids.extend_from_slice(&expected_kids_per_row[2]);
+        exp_t2_kids.extend_from_slice(&expected_kids_per_row[4]);
+        assert_eq!(t2_arb.packed_kids, exp_t2_kids);
+
+        // Verify retained T1+Row batch (`rows [1, 3]` with exact `Row(1), Row(0)` indices).
+        assert_eq!(b.n1, 3);
+        assert_eq!(b.n1_val_only, 1);
+        assert_eq!(b.n2(), 2);
+        assert_eq!(b.kids_len, vec![1, 4]);
+        assert!(matches!(b.trunk[0], TrunkSrc::Row(1)));
+        assert!(matches!(b.trunk[1], TrunkSrc::Row(0)));
+        let b_arb = b.arb.as_ref().expect("b arb");
+        assert_eq!(b_arb.rboard.len(), 3 * CELLS);
+        assert_eq!(b_arb.rspell.len(), 3 * RSPELL_LEN);
+        assert_eq!(b_arb.rdur.len(), 3 * RDUR_LEN);
+        assert_eq!(b_arb.t1_pub_fp, vec![1001, 1002, 1003]);
+        assert_eq!(
+            b_arb.turn_meta.iter().map(|m| m.roster_hash64).collect::<Vec<_>>(),
+            vec![101, 103]
+        );
+        for (dst_i, &orig_row) in [1usize, 3].iter().enumerate() {
+            let tag = (orig_row + 1) as u8;
+            assert!(b_arb.nfinal[dst_i * CELLS..(dst_i + 1) * CELLS].iter().all(|&v| v == tag));
+            assert!(b_arb.nflags[dst_i * CELLS..(dst_i + 1) * CELLS]
+                .iter()
+                .all(|&v| v == tag + 10));
+            assert!(
+                b_arb.nreinf[dst_i * MAX_ROSTER_SLOTS * 2..(dst_i + 1) * MAX_ROSTER_SLOTS * 2]
+                    .iter()
+                    .all(|&v| v == tag + 20)
+            );
+            assert!(b_arb.nspell[dst_i * RSPELL_LEN..(dst_i + 1) * RSPELL_LEN]
+                .iter()
+                .all(|&v| v == tag + 30));
+            assert!(b_arb.ndur[dst_i * RDUR_LEN..(dst_i + 1) * RDUR_LEN]
+                .iter()
+                .all(|&v| v == tag + 40));
+            let exp_scal: Vec<f16> = (0..ns)
+                .map(|j| f16::from_f32((orig_row * 100 + j) as f32 * 0.25))
+                .collect();
+            assert_eq!(&b_arb.nscal_f16[dst_i * ns..(dst_i + 1) * ns], exp_scal.as_slice());
+        }
+        let mut exp_b_kids = Vec::new();
+        exp_b_kids.extend_from_slice(&expected_kids_per_row[1]);
+        exp_b_kids.extend_from_slice(&expected_kids_per_row[3]);
+        assert_eq!(b_arb.packed_kids, exp_b_kids);
+
+        // 2. Classic non-arb batch partial split (`nidx`, `nscal`, `kids_flat`, `kids_len`).
+        let mut classic = Batch {
+            ridx: vec![7; 2 * MAX_ACTIVE],
+            rscal: vec![0.5; 2 * N_SCALARS],
+            n1: 2,
+            n1_val_only: 0,
+            trunk: vec![
+                TrunkSrc::Row(0),
+                TrunkSrc::Given(trunk_a.clone()),
+                TrunkSrc::Row(1),
+                TrunkSrc::Given(trunk_b.clone()),
+            ],
+            nidx: (0..4)
+                .flat_map(|r| repeat_n(r as i32 + 10, MAX_ACTIVE))
+                .collect(),
+            nscal: (0..4)
+                .flat_map(|r| repeat_n(r as f32 + 1.0, N_SCALARS))
+                .collect(),
+            kids_flat: vec![10, 11, 20, 21, 22, 30, 40, 41],
+            kids_len: vec![2, 3, 1, 2],
+            slots: NET_SLOTS,
+            n_scalars: N_SCALARS,
+            arb: None,
+        };
+        let (c_t2, _c_t2_out, c_map) =
+            split_independent_mixed_batch(&mut classic).expect("classic batch must partial-split");
+        assert_eq!(c_map, SplitT2Map::Partial(vec![false, true, false, true]));
+        assert_eq!(classic.n1, 2);
+        assert_eq!(classic.n2(), 2);
+        assert!(matches!(classic.trunk[0], TrunkSrc::Row(0)));
+        assert!(matches!(classic.trunk[1], TrunkSrc::Row(1)));
+        assert_eq!(classic.kids_len, vec![2, 1]);
+        assert_eq!(classic.kids_flat, vec![10, 11, 30]);
+        assert!(classic.nidx[..MAX_ACTIVE].iter().all(|&x| x == 10));
+        assert!(classic.nidx[MAX_ACTIVE..].iter().all(|&x| x == 12));
+        assert!(classic.nscal[..N_SCALARS].iter().all(|&x| x == 1.0));
+        assert!(classic.nscal[N_SCALARS..].iter().all(|&x| x == 3.0));
+        assert_eq!(c_t2.n1, 0);
+        assert_eq!(c_t2.n2(), 2);
+        assert_eq!(c_t2.kids_len, vec![3, 2]);
+        assert_eq!(c_t2.kids_flat, vec![20, 21, 22, 40, 41]);
+        assert!(c_t2.nidx[..MAX_ACTIVE].iter().all(|&x| x == 11));
+        assert!(c_t2.nidx[MAX_ACTIVE..].iter().all(|&x| x == 13));
+        assert!(c_t2.nscal[..N_SCALARS].iter().all(|&x| x == 2.0));
+        assert!(c_t2.nscal[N_SCALARS..].iter().all(|&x| x == 4.0));
+
+        // 3. Bit-identical unpack comparison between single combined `Outs` and partial-split `(o_t1, o_t2)`
+        //    for BOTH direct `f32` outputs and compact `f16` (`kid_lv`) outputs!
+        let tr0: Trunk = vec![f16::from_f32(0.25); 8].into();
+        let tr1: Trunk = vec![f16::from_f32(-0.75); 8].into();
+        let computed = [None, Some(1), None, Some(0), None];
+        let val_plan = vec![(1usize, ValOnlySrc::ValRow(0))];
+        let val_store = vec![(0xcafe_babeu128, ValOnlySrc::ValRow(0))];
+
+        for compact_lv in [false, true] {
+            let logits_all = vec![0.1, 0.2, 0.3, 1.1, 3.1, 3.2, 3.3, 3.4, 4.1, 4.2];
+            let values_all = vec![0.01, 0.02, 0.03, 0.11, 0.31, 0.32, 0.33, 0.34, 0.41, 0.42];
+            let mk_lv = |ls: &[f32], vs: &[f32]| -> Vec<f16> {
+                ls.iter()
+                    .zip(vs)
+                    .flat_map(|(&l, &v)| [f16::from_f32(l), f16::from_f32(v)])
+                    .collect()
+            };
+            let combined = Outs {
+                v1: vec![0.15, -0.25, 0.85],
+                h: vec![tr0.clone(), tr1.clone()],
+                logit: if compact_lv { Vec::new() } else { logits_all.clone() },
+                value: if compact_lv { Vec::new() } else { values_all.clone() },
+                kid_lv: if compact_lv {
+                    mk_lv(&logits_all, &values_all)
+                } else {
+                    Vec::new()
+                },
+                kids_len: vec![3, 1, 0, 4, 2],
+                v2: vec![0.10, 0.20, 0.30, 0.40, 0.50],
+                energy: vec![1.0, 2.0, 3.0, 4.0, 5.0],
+                shared: None,
+                recycle: None,
+            };
+            // Rows [1, 3] stayed in o_t1 (kids: [1, 4] -> slice [3..4] + [4..8]).
+            let o1_logits = vec![1.1, 3.1, 3.2, 3.3, 3.4];
+            let o1_values = vec![0.11, 0.31, 0.32, 0.33, 0.34];
+            let o_t1 = Outs {
+                v1: combined.v1.clone(),
+                h: combined.h.clone(),
+                logit: if compact_lv { Vec::new() } else { o1_logits.clone() },
+                value: if compact_lv { Vec::new() } else { o1_values.clone() },
+                kid_lv: if compact_lv {
+                    mk_lv(&o1_logits, &o1_values)
+                } else {
+                    Vec::new()
+                },
+                kids_len: vec![1, 4],
+                v2: vec![0.20, 0.40],
+                energy: vec![2.0, 4.0],
+                shared: None,
+                recycle: None,
+            };
+            // Rows [0, 2, 4] split to o_t2 (kids: [3, 0, 2] -> slice [0..3] + [] + [8..10]).
+            let o2_logits = vec![0.1, 0.2, 0.3, 4.1, 4.2];
+            let o2_values = vec![0.01, 0.02, 0.03, 0.41, 0.42];
+            let o_t2 = Outs {
+                logit: if compact_lv { Vec::new() } else { o2_logits.clone() },
+                value: if compact_lv { Vec::new() } else { o2_values.clone() },
+                kid_lv: if compact_lv {
+                    mk_lv(&o2_logits, &o2_values)
+                } else {
+                    Vec::new()
+                },
+                kids_len: vec![3, 0, 2],
+                v2: vec![0.10, 0.30, 0.50],
+                energy: vec![1.0, 3.0, 5.0],
+                ..Default::default()
+            };
+            let cache_single = T1ValCache::new(64);
+            let cache_split = T1ValCache::new(64);
+            let (exp_s, val_s) = unpack_with_val_plan(
+                combined,
+                5,
+                2,
+                &computed,
+                &[0.0, 0.0],
+                &[0],
+                &val_plan,
+                &val_store,
+                Some(&cache_single),
+                0.0,
+                1.0,
+            );
+            let (exp_p, val_p) = unpack_split_with_val_plan(
+                o_t1,
+                o_t2,
+                &split_map,
+                5,
+                2,
+                &computed,
+                &[0.0, 0.0],
+                &[0],
+                &val_plan,
+                &val_store,
+                Some(&cache_split),
+                0.0,
+                1.0,
+            );
+            assert_eq!(exp_s.len(), 5);
+            assert_eq!(exp_p.len(), 5);
+            for (idx, (a, b)) in exp_s.iter().zip(&exp_p).enumerate() {
+                assert_eq!(a.value.to_bits(), b.value.to_bits(), "row {idx} v2 mismatch");
+                assert_eq!(a.energy.to_bits(), b.energy.to_bits(), "row {idx} energy mismatch");
+                assert_eq!(
+                    a.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    b.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "row {idx} logits mismatch"
+                );
+                assert_eq!(
+                    a.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    b.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "row {idx} values mismatch"
+                );
+                assert_eq!(a.trunk.as_deref(), b.trunk.as_deref(), "row {idx} trunk mismatch");
+            }
+            assert!(exp_p[0].trunk.is_none());
+            assert_eq!(exp_p[1].trunk.as_deref(), Some(tr1.as_ref()));
+            assert!(exp_p[2].trunk.is_none());
+            assert_eq!(exp_p[3].trunk.as_deref(), Some(tr0.as_ref()));
+            assert!(exp_p[4].trunk.is_none());
+            assert_eq!(val_s.len(), val_p.len());
+            for (a, b) in val_s.iter().zip(&val_p) {
+                assert_eq!(a.v.to_bits(), b.v.to_bits());
+                assert_eq!(a.trunk.as_deref(), b.trunk.as_deref());
+            }
+            assert_eq!(
+                cache_single.get(0xcafe_babeu128).map(f32::to_bits),
+                cache_split.get(0xcafe_babeu128).map(f32::to_bits)
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_t2_idle_min_and_t1_gather_us_honor_overrides_and_preserve_defaults() {
+        let q = Arc::new(Queue::default());
+        q.sessions.store(2, Relaxed);
+        q.wave16.store(16 * 40, Relaxed); // per == 20 < 32
+
+        // 1. `effective_t2_idle_min_for`:
+        //    - Legacy unset (`explicit == false`): clamps 96 -> 32 under CPU-limited wave=40.
+        //    - Explicit `LATTICE_T2_IDLE_MIN` (`explicit == true`): honors 96 / 128 without clamping to 32!
+        assert_eq!(effective_t2_idle_min_for(&q, 96, false), 32);
+        assert_eq!(effective_t2_idle_min_for(&q, 96, true), 96);
+        assert_eq!(effective_t2_idle_min_for(&q, 128, true), 128);
+        assert_eq!(effective_t2_idle_min_for(&q, 0, true), 0);
+        q.wave16.store(16 * 96, Relaxed); // per == 48
+        assert_eq!(effective_t2_idle_min_for(&q, 96, false), 48);
+        assert_eq!(effective_t2_idle_min_for(&q, 96, true), 96);
+
+        // 2. `resolve_t1_gather_caps` + `eff_t1_gather_for`:
+        //    - Unset (`None`): preserves legacy low-concurrency caps (1500 us idle, 2000 us mixed).
+        let (legacy_idle, legacy_mixed) = resolve_t1_gather_caps(None, None, None);
+        assert_eq!((legacy_idle, legacy_mixed), (T1_IDLE_GATHER_CAP_US, T1_MIXED_GATHER_CAP_US));
+        assert_eq!(
+            eff_t1_gather_for(3_000, legacy_idle, legacy_mixed, false, true),
+            Duration::from_micros(1_500)
+        );
+        assert_eq!(
+            eff_t1_gather_for(3_000, legacy_idle, legacy_mixed, true, false),
+            Duration::from_micros(2_000)
+        );
+        assert_eq!(
+            eff_t1_gather_for(3_000, legacy_idle, legacy_mixed, false, false),
+            Duration::from_micros(3_000)
+        );
+
+        //    - Explicit `LATTICE_T1_GATHER_US=10000`: honored on BOTH idle GPU and mixed batches!
+        let (exp_idle, exp_mixed) = resolve_t1_gather_caps(Some(10_000), None, None);
+        assert_eq!((exp_idle, exp_mixed), (10_000, 10_000));
+        assert_eq!(
+            eff_t1_gather_for(10_000, exp_idle, exp_mixed, false, true),
+            Duration::from_micros(10_000)
+        );
+        assert_eq!(
+            eff_t1_gather_for(10_000, exp_idle, exp_mixed, true, false),
+            Duration::from_micros(10_000)
+        );
+        assert_eq!(
+            eff_t1_gather_for(10_000, exp_idle, exp_mixed, true, true),
+            Duration::from_micros(10_000)
+        );
+
+        //    - Explicit `LATTICE_T1_GATHER_US=0` (`eval_match`): zero gather window everywhere.
+        let (z_idle, z_mixed) = resolve_t1_gather_caps(Some(0), None, None);
+        assert_eq!((z_idle, z_mixed), (0, 0));
+        assert_eq!(
+            eff_t1_gather_for(0, z_idle, z_mixed, true, true),
+            Duration::ZERO
+        );
+
+        //    - Explicit per-cap env overrides win over `LATTICE_T1_GATHER_US`.
+        let (ov_idle, ov_mixed) = resolve_t1_gather_caps(Some(10_000), Some(6_000), Some(4_000));
+        assert_eq!((ov_idle, ov_mixed), (6_000, 4_000));
+        assert_eq!(
+            eff_t1_gather_for(10_000, ov_idle, ov_mixed, false, true),
+            Duration::from_micros(6_000)
+        );
+        assert_eq!(
+            eff_t1_gather_for(10_000, ov_idle, ov_mixed, true, false),
+            Duration::from_micros(4_000)
+        );
+
+        // 3. End-to-end queue verification: explicit `t2_idle_min=96` under `wave=40` coalesces
+        //    32 + 64 = 96 rows on idle GPU instead of firing early at 32!
+        let mk_t2 = |rows: usize| {
+            let mut b = Batch::default();
+            b.kids_len.resize(rows, 4);
+            b.kids_flat.resize(rows * 4, 0);
+            b
+        };
+        q.wave16.store(16 * 40, Relaxed);
+        let _s1 = enqueue_on(&q, mk_t2(32), Outs::default());
+        let qc = Arc::clone(&q);
+        let producer = spawn(move || {
+            sleep(Duration::from_millis(5));
+            enqueue_on(&qc, mk_t2(64), Outs::default())
+        });
+        let t0 = Instant::now();
+        let mut popped = Vec::new();
+        assert!(pop_batch_from_queue_full(
+            &q,
+            &mut popped,
+            0,
+            192,
+            0,
+            T1_IDLE_GATHER_CAP_US,
+            T1_MIXED_GATHER_CAP_US,
+            false,
+            40_000,
+            96,
+            true,
+        ));
+        let elapsed = t0.elapsed();
+        let _keep = producer.join().unwrap();
+        let sum_rows: usize = popped.iter().map(|j| j.batch.n2()).sum();
+        assert_eq!(
+            sum_rows, 96,
+            "explicit t2_idle_min=96 must coalesce 32+64=96 rows instead of clamping to 32"
+        );
+        assert!(
+            elapsed < Duration::from_millis(30),
+            "hitting explicit t2_idle_min=96 must wake immediately before 40ms cap (elapsed={elapsed:?})"
+        );
+        finish_batch_on_queue(&q, 0);
+
+        // 4. End-to-end queue verification: explicit `t1_gather_us=30ms` with matching idle/mixed caps
+        //    coalesces T1 jobs arriving 5ms apart on an idle GPU instead of firing at 1.5ms!
+        let mk_t1 = |n1: usize| Batch {
+            n1,
+            ..Default::default()
+        };
+        let _t1a = enqueue_on(&q, mk_t1(24), Outs::default());
+        let qc2 = Arc::clone(&q);
+        let producer2 = spawn(move || {
+            sleep(Duration::from_millis(5));
+            enqueue_on(&qc2, mk_t1(170), Outs::default())
+        });
+        let t1 = Instant::now();
+        assert!(pop_batch_from_queue_full(
+            &q,
+            &mut popped,
+            0,
+            192,
+            30_000,
+            30_000,
+            30_000,
+            false,
+            0,
+            0,
+            false,
+        ));
+        let t1_elapsed = t1.elapsed();
+        let _keep2 = producer2.join().unwrap();
+        let sum_n1: usize = popped.iter().map(|j| j.batch.n1).sum();
+        assert_eq!(
+            sum_n1, 194,
+            "explicit t1_gather_us=30ms must coalesce 24+170=194 T1 rows across 5ms gap on idle GPU"
+        );
+        assert!(
+            t1_elapsed < Duration::from_millis(25),
+            "hitting t1_target=192 must wake immediately before 30ms cap (elapsed={t1_elapsed:?})"
+        );
+        finish_batch_on_queue(&q, 0);
     }
 }
 
