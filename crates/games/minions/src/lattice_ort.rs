@@ -28599,7 +28599,7 @@ mod spells_wave1_tests {
 
         let mut st_ed = sroot.clone();
         st_ed.stage = Stage::EndDurations;
-        st_ed.post = Some(Arc::new(sb.clone()));
+        st_ed.set_post(Some(Arc::new(sb.clone())));
         let ed_slots: Vec<(u8, u8)> = st_ed
             .spell_options()
             .into_iter()
@@ -28610,7 +28610,7 @@ mod spells_wave1_tests {
         let mut st_cs = StepState::begin(&sb_cs, 14);
         st_cs.stage = Stage::CardSettlement;
         st_cs.spell_phase = SPELL_PHASE_S1_WELL;
-        st_cs.post = Some(Arc::new(sb_cs));
+        st_cs.set_post(Some(Arc::new(sb_cs)));
         let cs_slots: Vec<(u8, u8)> = st_cs
             .spell_options()
             .into_iter()
