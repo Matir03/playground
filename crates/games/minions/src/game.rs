@@ -5161,16 +5161,24 @@ impl Minions {
                 .as_deref()
                 .map_or(0, |sp| sp.crit_stacks[target as usize]);
             let crit_mult = if rem_crit > 0 { 2u16 } else { 1u16 };
+            // Each Absorb-popping strike consumes one `crit_stacks` charge BEFORE Absorb resolves,
+            // so the final unabsorbed strike sees `rem_crit > abs_cnt`.
+            let final_crit_mult = if rem_crit > abs_cnt { 2u16 } else { 1u16 };
 
-            // Collect candidate legal strikes on stack sorted deterministically weakest/cheapest first:
-            // `(priority, from, explicit_dmg)`
+            // Collect candidate legal strikes on stack: `(priority, from, explicit_dmg)`.
+            // When `abs_cnt > 0`, pop Absorb with non-chipper/lethal/strongest attackers FIRST
+            // (saving non-lethal chippers for the final unabsorbed strike) to eliminate `m!/(m-k)!`
+            // factorial permutation blowup!
             let mut cands = [(0u16, 0u8, None); NUM_CELLS];
             let mut n_cands = 0usize;
+            let mut total_strikes = 0usize;
+            let mut any_final_chip = false;
             for from in cells(sim.side_bb(sim.side)) {
                 let Some((_, att_u)) = sim.piece_at(from) else {
                     continue;
                 };
-                if !sim.can_attack_piece(from, att_u) {
+                let cap = usize::from(sim.remaining_attack_capacity(from, att_u));
+                if cap == 0 {
                     continue;
                 }
                 let att_st = sim.unsticky_stats_at(from);
@@ -5181,20 +5189,39 @@ impl Minions {
                     continue;
                 }
                 if abs_cnt > 0 {
-                    // Any legal strike pops 1 Absorb (`0` damage); prefer Flurry AttackSplit(1)
-                    // then weakest numeric attacker, then symbolic star attacker.
+                    let can_final_chip = match att_st.attack {
+                        Attack::Damage(0) => false,
+                        Attack::Damage(_) if att_st.flurry => final_crit_mult < rem_hp,
+                        Attack::Damage(d) => {
+                            let deal = u16::from(d).saturating_mul(final_crit_mult);
+                            deal >= 1 && deal < rem_hp
+                        }
+                        Attack::Unsummon(_) => def_stats.persistent && final_crit_mult < rem_hp,
+                    };
+                    if !matches!(att_st.attack, Attack::Damage(0)) {
+                        total_strikes = total_strikes.saturating_add(cap);
+                        any_final_chip |= can_final_chip;
+                    }
+                    let pop_tier: u16 = if !can_final_chip {
+                        0
+                    } else if cap >= 2 {
+                        1000
+                    } else {
+                        2000
+                    };
                     match att_st.attack {
                         Attack::Damage(0) => {}
                         Attack::Damage(_) if att_st.flurry => {
-                            cands[n_cands] = (0, from, Some(1));
+                            cands[n_cands] = (pop_tier + 500, from, Some(1));
                             n_cands += 1;
                         }
                         Attack::Damage(d) => {
-                            cands[n_cands] = (u16::from(d), from, None);
+                            let strength_key = 400u16.saturating_sub(u16::from(d));
+                            cands[n_cands] = (pop_tier + strength_key, from, None);
                             n_cands += 1;
                         }
                         Attack::Unsummon(_) => {
-                            cands[n_cands] = (300, from, None);
+                            cands[n_cands] = (pop_tier, from, None);
                             n_cands += 1;
                         }
                     }
@@ -5225,6 +5252,12 @@ impl Minions {
                 }
             }
             if n_cands == 0 {
+                return false;
+            }
+            if abs_cnt > 0
+                && need.len() == 1
+                && (total_strikes <= usize::from(abs_cnt) || !any_final_chip)
+            {
                 return false;
             }
             cands[..n_cands].sort_unstable();

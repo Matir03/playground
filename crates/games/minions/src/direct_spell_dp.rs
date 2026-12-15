@@ -111,7 +111,7 @@ struct DirectDpMemoEntry {
     val: DirectDpMemoVal,
 }
 
-const DP_BASE_SETS: usize = 16;
+const DP_BASE_SETS: usize = 32;
 const DP_BASE_WAYS: usize = 4;
 
 /// Static per-friend board-only reachability precomputed once per `(board_hash, clearable_masks)`.
@@ -350,6 +350,8 @@ thread_local! {
         RefCell::new(Stage2DispScratch {
             s1: None,
             s_try: None,
+            hoisted_s: [None, None],
+            hoisted_prefix: [Vec::new(), Vec::new()],
             prefix: Vec::new(),
             fixes2: Vec::new(),
         })
@@ -359,6 +361,8 @@ thread_local! {
 struct Stage2DispScratch {
     s1: Option<MinionsState>,
     s_try: Option<MinionsState>,
+    hoisted_s: [Option<MinionsState>; 2],
+    hoisted_prefix: [Vec<MinionsMove>; 2],
     prefix: Vec<MinionsMove>,
     fixes2: Vec<Fix>,
 }
@@ -9212,11 +9216,199 @@ fn try_stage2_disp_witness(
         let mut local = Stage2DispScratch {
             s1: None,
             s_try: None,
+            hoisted_s: [None, None],
+            hoisted_prefix: [Vec::with_capacity(4), Vec::with_capacity(4)],
             prefix: Vec::with_capacity(6),
             fixes2: Vec::with_capacity(fixes.len()),
         };
         try_stage2_disp_witness_with_scratch(base, prof, q, fixes, e_fate, &mut local)
     })
+}
+
+/// Epoch-1 single-attack non-lethal chip helper for [`try_stage2_disp_witness_with_scratch`]
+/// with O(1) distance and non-lethal pre-filters before `move_reach_raw` / `clone_from`.
+/// Returns `Some((moved_fi, moved_dst))` on success (`(None, NO_CELL)` if stationary).
+#[allow(clippy::too_many_arguments)]
+fn stage2_disp_epoch1_chip(
+    base_side: u8,
+    s1: &mut MinionsState,
+    prefix: &mut Vec<MinionsMove>,
+    f_pos: &mut [u8; MAX_UNITS],
+    q: &ParsedQuery,
+    h1: u8,
+    forbid_cell: u8,
+    s_try_slot: &mut Option<MinionsState>,
+) -> Option<(Option<usize>, u8)> {
+    if s1.unit_dur_at(h1).absorb_count() > 0 {
+        return None;
+    }
+    let h1_st = s1.effective_stats_at(h1);
+    let rem_hp = h1_st.defense;
+    let h1_pers = h1_st.persistent;
+    let rem_crit = s1
+        .spells
+        .as_deref()
+        .map_or(0, |sp| sp.crit_stacks[h1 as usize]);
+    let crit_mult = if rem_crit > 0 { 2u16 } else { 1u16 };
+
+    // First try a stationary / already-at-dest chipper.
+    for fi in 0..q.nf {
+        let p = f_pos[fi];
+        let fr = &q.friends[fi];
+        if let Some(k) = fr.fixed_move {
+            if k != MOVE_EXILE && fr.fixed_dest != p {
+                continue;
+            }
+        }
+        if matches!(fr.attack, Attack::Damage(0)) || dist(p, h1) > u32::from(fr.range) {
+            continue;
+        }
+        let Some((sd, u)) = s1.piece_at(p) else {
+            continue;
+        };
+        if sd != base_side || !s1.can_attack_piece(p, u) || !s1.taunt_allows(p, h1) {
+            continue;
+        }
+        let fst = s1.effective_stats_at(p);
+        if dist(p, h1) > u32::from(fst.range) {
+            continue;
+        }
+        let mv_opt = match fst.attack {
+            Attack::Damage(0) => None,
+            Attack::Damage(_) if fst.flurry && crit_mult < rem_hp => {
+                Some(MinionsMove::AttackSplit {
+                    from: p,
+                    to: h1,
+                    dmg: 1,
+                })
+            }
+            Attack::Damage(d) => {
+                let deal = u16::from(d).saturating_mul(crit_mult);
+                if deal >= 1 && deal < rem_hp {
+                    Some(MinionsMove::Attack { from: p, to: h1 })
+                } else {
+                    None
+                }
+            }
+            Attack::Unsummon(_) if h1_pers && crit_mult < rem_hp => {
+                Some(MinionsMove::Attack { from: p, to: h1 })
+            }
+            _ => None,
+        };
+        if let Some(amv) = mv_opt {
+            if Minions::is_legal(s1, &amv) {
+                s1.apply_in_place(&amv);
+                prefix.push(amv);
+                if s1.damage_on(h1) > 0 {
+                    return Some((None, NO_CELL));
+                }
+                return None;
+            }
+        }
+    }
+
+    // Otherwise try moving one ready non-lumbering friend into range of `h1` and chipping.
+    let forbid_bb = if forbid_cell == NO_CELL {
+        0
+    } else {
+        bit(forbid_cell)
+    };
+    for fi in 0..q.nf {
+        let p = f_pos[fi];
+        let fr = &q.friends[fi];
+        if fr.lumbering
+            || !fr.can_attack
+            || matches!(fr.attack, Attack::Damage(0))
+            || !s1.can_move_piece(p)
+        {
+            continue;
+        }
+        // O(1) distance pre-filter BEFORE `effective_stats_at` / `move_reach_raw`!
+        if dist(p, h1) > u32::from(fr.speed) + u32::from(fr.range) {
+            continue;
+        }
+        let fst = s1.effective_stats_at(p);
+        if fst.lumbering || matches!(fst.attack, Attack::Damage(0)) {
+            continue;
+        }
+        // O(1) non-lethal chip pre-filter BEFORE `move_reach_raw` / `clone_from`!
+        let can_chip = match fst.attack {
+            Attack::Damage(0) => false,
+            Attack::Damage(_) if fst.flurry => crit_mult < rem_hp,
+            Attack::Damage(d) => {
+                let deal = u16::from(d).saturating_mul(crit_mult);
+                deal >= 1 && deal < rem_hp
+            }
+            Attack::Unsummon(_) => h1_pers && crit_mult < rem_hp,
+        };
+        if !can_chip {
+            continue;
+        }
+        let ring = attack_ring(h1, fst.range) & !bit(h1);
+        let cand_m = match fr.fixed_move {
+            Some(k) if k != MOVE_EXILE && has(ring, fr.fixed_dest) => bit(fr.fixed_dest),
+            None => s1.move_reach_raw(p) & ring,
+            _ => 0,
+        } & s1.empty_bb()
+            & !forbid_bb;
+        for mcell in cells(cand_m) {
+            let mmv = MinionsMove::Move { from: p, to: mcell };
+            if !Minions::is_legal(s1, &mmv) {
+                continue;
+            }
+            let s_try = match s_try_slot.as_mut() {
+                Some(s) => {
+                    s.clone_from(s1);
+                    s
+                }
+                None => s_try_slot.insert(s1.clone()),
+            };
+            s_try.apply_in_place(&mmv);
+            let rem_hp_t = s_try.effective_stats_at(h1).defense;
+            let amv_opt = match fst.attack {
+                Attack::Damage(_) if fst.flurry && crit_mult < rem_hp_t => {
+                    Some(MinionsMove::AttackSplit {
+                        from: mcell,
+                        to: h1,
+                        dmg: 1,
+                    })
+                }
+                Attack::Damage(d) => {
+                    let deal = u16::from(d).saturating_mul(crit_mult);
+                    if deal >= 1 && deal < rem_hp_t {
+                        Some(MinionsMove::Attack {
+                            from: mcell,
+                            to: h1,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Attack::Unsummon(_)
+                    if s_try.effective_stats_at(h1).persistent && crit_mult < rem_hp_t =>
+                {
+                    Some(MinionsMove::Attack {
+                        from: mcell,
+                        to: h1,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(amv) = amv_opt {
+                if Minions::is_legal(s_try, &amv) {
+                    s_try.apply_in_place(&amv);
+                    if s_try.damage_on(h1) > 0 {
+                        swap(s1, s_try);
+                        prefix.push(mmv);
+                        prefix.push(amv);
+                        f_pos[fi] = mcell;
+                        return Some((Some(fi), mcell));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn try_stage2_disp_witness_with_scratch(
@@ -9228,19 +9420,63 @@ fn try_stage2_disp_witness_with_scratch(
     scratch: &mut Stage2DispScratch,
 ) -> Option<(TurnSpec, Vec<MinionsMove>)> {
     let mut fixed_dest_bb: Bb = 0;
+    let mut committed_mover_dsts: Bb = 0;
+    let mut mover_path_blockers: Bb = 0;
     let mut stay_bb: Bb = 0;
-    for fi in 0..q.nf {
-        if let Some(k) = q.friends[fi].fixed_move {
-            if k != MOVE_EXILE && q.friends[fi].fixed_dest != NO_CELL {
-                fixed_dest_bb |= bit(q.friends[fi].fixed_dest);
-            }
-        }
-    }
+    let mut num_targets = 0usize;
     for ei in 0..q.ne {
         if e_fate[ei] == TARGET_STAY {
             stay_bb |= bit(q.enemies[ei].cell);
+        } else {
+            num_targets += 1;
         }
     }
+    let has_any_kill_or_uns = num_targets > 0;
+    let mut max_f_range: u8 = 0;
+    for fi in 0..q.nf {
+        let fr = &q.friends[fi];
+        if fr.range > max_f_range {
+            max_f_range = fr.range;
+        }
+        match fr.fixed_move {
+            Some(k) if k != MOVE_EXILE && fr.fixed_dest != NO_CELL => {
+                fixed_dest_bb |= bit(fr.fixed_dest);
+                if fr.fixed_dest != fr.cell {
+                    committed_mover_dsts |= bit(fr.fixed_dest);
+                    mover_path_blockers |= bit(fr.fixed_dest);
+                    if fr.speed >= 2 {
+                        mover_path_blockers |=
+                            REACH_BALL[fr.cell as usize][(fr.speed as usize).min(6)];
+                    }
+                }
+            }
+            None if has_any_kill_or_uns
+                && !fr.lumbering
+                && !matches!(fr.attack, Attack::Damage(0))
+                && fr.can_move =>
+            {
+                mover_path_blockers |= REACH_BALL[fr.cell as usize][(fr.speed as usize).min(6)];
+            }
+            _ => {}
+        }
+    }
+    let mut target_atk_rings: Bb = 0;
+    if has_any_kill_or_uns && max_f_range > 0 {
+        for ei in 0..q.ne {
+            if e_fate[ei] != TARGET_STAY {
+                target_atk_rings |= attack_ring(q.enemies[ei].cell, max_f_range);
+            }
+        }
+    }
+    let needed_clear_bb = committed_mover_dsts | target_atk_rings;
+    let mut open_blocking_friend_bb: Bb = 0;
+    for fi in 0..q.nf {
+        let fr = &q.friends[fi];
+        if fr.fixed_move.is_none() && has(needed_clear_bb, fr.cell) {
+            open_blocking_friend_bb |= bit(fr.cell);
+        }
+    }
+    let allow_stay_prune = num_targets <= 3;
 
     // Prioritize combat targets, enemies sitting on a fixed mover's dest, and Taunt/Sticky enemies.
     let mut e_order = [0usize; MAX_UNITS];
@@ -9267,57 +9503,101 @@ fn try_stage2_disp_witness_with_scratch(
 
     let max_r = if prof.hand_dstumble > 0 { 2usize } else { 1usize };
     let mut budget = DISP_WITNESS_BUDGET;
+    let mw_opts: &[bool] = if prof.has_mode_b {
+        &[false, true]
+    } else {
+        &[false]
+    };
 
     for &ei in &e_order[..ne_ord] {
         let e = &q.enemies[ei];
         let h1 = e.cell;
+        // Ported O(1) chip pre-filter (`legal.rs:6828-6864`): `try_stage2_disp_witness` performs
+        // at most a single non-lethal chip attack, so undamaged 1-HP, ForceBacked, Absorb>0, or
+        // unchippable enemies can never be chipped alive at `h1` — skip BEFORE `cells(b_r)`!
+        if e.init_dmg == 0 {
+            if e.def <= 1 || base.is_force_backed(h1) || e.absorb > 0 {
+                continue;
+            }
+            let rem_crit = base
+                .spells
+                .as_deref()
+                .map_or(0, |sp| sp.crit_stacks[h1 as usize]);
+            let crit_mult = if rem_crit > 0 { 2u16 } else { 1u16 };
+            let mut any_nonlethal = false;
+            for fi in 0..q.nf {
+                let fr = &q.friends[fi];
+                if !fr.can_attack || matches!(fr.attack, Attack::Damage(0)) {
+                    continue;
+                }
+                let can_chip = match fr.attack {
+                    Attack::Damage(0) => false,
+                    Attack::Damage(_) if fr.flurry => crit_mult < e.def,
+                    Attack::Damage(d) => {
+                        let deal = u16::from(d).saturating_mul(crit_mult);
+                        deal >= 1 && deal < e.def
+                    }
+                    Attack::Unsummon(_) => e.persistent && crit_mult < e.def,
+                };
+                if !can_chip {
+                    continue;
+                }
+                let can_reach = match fr.fixed_move {
+                    Some(MOVE_EXILE) => dist(fr.cell, h1) <= u32::from(fr.range),
+                    Some(_) => {
+                        (fr.fixed_dest == fr.cell && dist(fr.cell, h1) <= u32::from(fr.range))
+                            || (!fr.lumbering
+                                && fr.can_move
+                                && dist(fr.fixed_dest, h1) <= u32::from(fr.range))
+                    }
+                    None => {
+                        dist(fr.cell, h1) <= u32::from(fr.range)
+                            || (!fr.lumbering
+                                && fr.can_move
+                                && dist(fr.cell, h1) <= u32::from(fr.speed) + u32::from(fr.range))
+                    }
+                };
+                if can_reach {
+                    any_nonlethal = true;
+                    break;
+                }
+            }
+            if !any_nonlethal {
+                continue;
+            }
+        }
+
         let est = base.unsticky_stats_at(h1);
         let enter_bb = FULL & !base.blocked_enter_bb_for_stats(&est);
-        let b_r = (REACH_BALL[h1 as usize][max_r] & !bit(h1))
+        let mut b_r = (REACH_BALL[h1 as usize][max_r] & !bit(h1))
             & enter_bb
             & !(stay_bb & !bit(h1))
             & !fixed_dest_bb;
         if b_r == 0 {
             continue;
         }
+        // Ported O(1) stay-relevance filter (`legal.rs:6876-6884`).
+        let is_target = e_fate[ei] != TARGET_STAY;
+        let has_aura = e.has_taunt || e.has_sticky;
+        let unblocks = has(mover_path_blockers, h1);
+        if allow_stay_prune && !is_target && !has_aura && !unblocks {
+            b_r &= open_blocking_friend_bb;
+            if b_r == 0 {
+                continue;
+            }
+        }
+
+        let mut hoisted_status = [0u8; 2];
+        let mut hoisted_chip_fi: [Option<usize>; 2] = [None, None];
+        let mut hoisted_chip_dst = [NO_CELL; 2];
+
         for h_prime in cells(b_r) {
             if budget == 0 {
                 return None;
             }
-            budget -= 1;
-
-            let mw_opts: &[bool] = if prof.has_mode_b {
-                &[false, true]
-            } else {
-                &[false]
-            };
-            for &use_mw in mw_opts {
-                let s1 = match scratch.s1.as_mut() {
-                    Some(s) => {
-                        s.clone_from(base);
-                        s
-                    }
-                    None => scratch.s1.insert(base.clone()),
-                };
-                scratch.prefix.clear();
-                let mut f_pos = [NO_CELL; MAX_UNITS];
-                for fi in 0..q.nf {
-                    f_pos[fi] = q.friends[fi].cell;
-                }
-                if use_mw {
-                    let mv = MinionsMove::CastSpell {
-                        spell: SpellId::ManaWell,
-                        target: NO_CELL,
-                    };
-                    if !Minions::is_legal(s1, &mv) {
-                        continue;
-                    }
-                    s1.apply_in_place(&mv);
-                    scratch.prefix.push(mv);
-                }
-
-                // Clear `h_prime` if a friendly unit stands there and can move away.
-                if let Some((sd, _)) = s1.piece_at(h_prime) {
+            // Pre-filter un-clearable `h_prime` occupants BEFORE decrementing `budget` or cloning.
+            let hp_empty = match base.piece_at(h_prime) {
+                Some((sd, _)) => {
                     if sd != base.side {
                         continue;
                     }
@@ -9326,159 +9606,188 @@ fn try_stage2_disp_witness_with_scratch(
                         continue;
                     }
                     let fbi = fblk as usize;
-                    let dst_opt = match q.friends[fbi].fixed_move {
-                        Some(k) if k != MOVE_EXILE && q.friends[fbi].fixed_dest != h_prime => {
-                            Some(q.friends[fbi].fixed_dest)
-                        }
-                        None => {
-                            let reach_bb =
-                                s1.move_reach_raw(h_prime) & s1.empty_bb() & !bit(h1);
-                            cells(reach_bb).next()
-                        }
-                        _ => None,
-                    };
-                    let Some(d_clr) = dst_opt else { continue };
-                    let mv = MinionsMove::Move {
-                        from: h_prime,
-                        to: d_clr,
-                    };
-                    if !Minions::is_legal(s1, &mv) {
+                    if !q.friends[fbi].can_move {
                         continue;
                     }
-                    s1.apply_in_place(&mv);
-                    scratch.prefix.push(mv);
-                    f_pos[fbi] = d_clr;
+                    match q.friends[fbi].fixed_move {
+                        Some(k) if k != MOVE_EXILE && q.friends[fbi].fixed_dest != h_prime => false,
+                        None => false,
+                        _ => continue,
+                    }
+                }
+                None => true,
+            };
+            if hp_empty && mw_opts.iter().all(|&mw| hoisted_status[usize::from(mw)] == 1) {
+                continue;
+            }
+            budget -= 1;
+
+            for &use_mw in mw_opts {
+                let mw_i = usize::from(use_mw);
+                if hp_empty && hoisted_status[mw_i] == 1 {
+                    continue;
+                }
+                let mut f_pos = [NO_CELL; MAX_UNITS];
+
+                if hp_empty && hoisted_status[mw_i] == 0 {
+                    let sh = match scratch.hoisted_s[mw_i].as_mut() {
+                        Some(s) => {
+                            s.clone_from(base);
+                            s
+                        }
+                        None => scratch.hoisted_s[mw_i].insert(base.clone()),
+                    };
+                    let hp = &mut scratch.hoisted_prefix[mw_i];
+                    hp.clear();
+                    for fi in 0..q.nf {
+                        f_pos[fi] = q.friends[fi].cell;
+                    }
+                    if use_mw {
+                        let mv = MinionsMove::CastSpell {
+                            spell: SpellId::ManaWell,
+                            target: NO_CELL,
+                        };
+                        if !Minions::is_legal(sh, &mv) {
+                            hoisted_status[mw_i] = 1;
+                            continue;
+                        }
+                        sh.apply_in_place(&mv);
+                        hp.push(mv);
+                    }
+                    let mut c_fi: Option<usize> = None;
+                    let mut c_dst = NO_CELL;
+                    let ok = if sh.damage_on(h1) == 0 {
+                        match stage2_disp_epoch1_chip(
+                            base.side,
+                            sh,
+                            hp,
+                            &mut f_pos,
+                            q,
+                            h1,
+                            NO_CELL,
+                            &mut scratch.s_try,
+                        ) {
+                            Some((mfi, mdst)) => {
+                                c_fi = mfi;
+                                c_dst = mdst;
+                                sh.damage_on(h1) > 0
+                            }
+                            None => false,
+                        }
+                    } else {
+                        true
+                    };
+                    if ok {
+                        hoisted_status[mw_i] = 2;
+                        hoisted_chip_fi[mw_i] = c_fi;
+                        hoisted_chip_dst[mw_i] = c_dst;
+                    } else {
+                        hoisted_status[mw_i] = 1;
+                        continue;
+                    }
                 }
 
-                // Epoch 1: chip `h1` non-lethally if undamaged.
-                if s1.damage_on(h1) == 0 {
-                    let mut chipped = false;
-                    // First try a stationary / already-at-dest chipper.
+                let s1 = if hp_empty
+                    && hoisted_status[mw_i] == 2
+                    && hoisted_chip_dst[mw_i] != h_prime
+                {
+                    let sh = scratch.hoisted_s[mw_i].as_ref().expect("hoisted_s ready");
+                    let s1 = match scratch.s1.as_mut() {
+                        Some(s) => {
+                            s.clone_from(sh);
+                            s
+                        }
+                        None => scratch.s1.insert(sh.clone()),
+                    };
+                    scratch.prefix.clear();
+                    scratch
+                        .prefix
+                        .extend_from_slice(&scratch.hoisted_prefix[mw_i]);
                     for fi in 0..q.nf {
-                        let p = f_pos[fi];
-                        if let Some(k) = q.friends[fi].fixed_move {
-                            if k != MOVE_EXILE && q.friends[fi].fixed_dest != p {
-                                continue;
-                            }
+                        f_pos[fi] = q.friends[fi].cell;
+                    }
+                    if let Some(cfi) = hoisted_chip_fi[mw_i] {
+                        f_pos[cfi] = hoisted_chip_dst[mw_i];
+                    }
+                    s1
+                } else {
+                    let s1 = match scratch.s1.as_mut() {
+                        Some(s) => {
+                            s.clone_from(base);
+                            s
                         }
-                        let Some((sd, u)) = s1.piece_at(p) else {
-                            continue;
+                        None => scratch.s1.insert(base.clone()),
+                    };
+                    scratch.prefix.clear();
+                    for fi in 0..q.nf {
+                        f_pos[fi] = q.friends[fi].cell;
+                    }
+                    if use_mw {
+                        let mv = MinionsMove::CastSpell {
+                            spell: SpellId::ManaWell,
+                            target: NO_CELL,
                         };
-                        if sd != base.side || !s1.can_attack_piece(p, u) {
+                        if !Minions::is_legal(s1, &mv) {
                             continue;
                         }
-                        let fst = s1.effective_stats_at(p);
-                        if dist(p, h1) > u32::from(fst.range) || !s1.taunt_allows(p, h1) {
+                        s1.apply_in_place(&mv);
+                        scratch.prefix.push(mv);
+                    }
+
+                    // Clear `h_prime` if a friendly unit stands there and can move away.
+                    if let Some((sd, _)) = s1.piece_at(h_prime) {
+                        if sd != base.side {
                             continue;
                         }
-                        let rem_hp = s1.effective_stats_at(h1).defense;
-                        let mv_opt = match fst.attack {
-                            Attack::Damage(0) => None,
-                            Attack::Damage(_) if fst.flurry && rem_hp > 1 => {
-                                Some(MinionsMove::AttackSplit {
-                                    from: p,
-                                    to: h1,
-                                    dmg: 1,
-                                })
+                        let fblk = q.friend_idx[h_prime as usize];
+                        if fblk == NO_CELL {
+                            continue;
+                        }
+                        let fbi = fblk as usize;
+                        let dst_opt = match q.friends[fbi].fixed_move {
+                            Some(k) if k != MOVE_EXILE && q.friends[fbi].fixed_dest != h_prime => {
+                                Some(q.friends[fbi].fixed_dest)
                             }
-                            Attack::Damage(d) if u16::from(d) < rem_hp => {
-                                Some(MinionsMove::Attack { from: p, to: h1 })
-                            }
-                            Attack::Unsummon(_)
-                                if s1.effective_stats_at(h1).persistent && rem_hp > 1 =>
-                            {
-                                Some(MinionsMove::Attack { from: p, to: h1 })
+                            None => {
+                                let reach_bb =
+                                    s1.move_reach_raw(h_prime) & s1.empty_bb() & !bit(h1);
+                                cells(reach_bb).next()
                             }
                             _ => None,
                         };
-                        if let Some(amv) = mv_opt {
-                            if Minions::is_legal(s1, &amv) {
-                                s1.apply_in_place(&amv);
-                                scratch.prefix.push(amv);
-                                if s1.damage_on(h1) > 0 {
-                                    chipped = true;
-                                    break;
-                                }
-                            }
+                        let Some(d_clr) = dst_opt else { continue };
+                        let mv = MinionsMove::Move {
+                            from: h_prime,
+                            to: d_clr,
+                        };
+                        if !Minions::is_legal(s1, &mv) {
+                            continue;
                         }
+                        s1.apply_in_place(&mv);
+                        scratch.prefix.push(mv);
+                        f_pos[fbi] = d_clr;
                     }
-                    // Otherwise try moving one ready non-lumbering friend into range of `h1` and chipping.
-                    if !chipped {
-                        for fi in 0..q.nf {
-                            let p = f_pos[fi];
-                            if !s1.can_move_piece(p) {
-                                continue;
-                            }
-                            let fst = s1.effective_stats_at(p);
-                            if fst.lumbering || matches!(fst.attack, Attack::Damage(0)) {
-                                continue;
-                            }
-                            let ring = attack_ring(h1, fst.range) & !bit(h1);
-                            let cand_m = match q.friends[fi].fixed_move {
-                                Some(k)
-                                    if k != MOVE_EXILE && has(ring, q.friends[fi].fixed_dest) =>
-                                {
-                                    bit(q.friends[fi].fixed_dest)
-                                }
-                                None => s1.move_reach_raw(p) & ring,
-                                _ => 0,
-                            } & s1.empty_bb()
-                                & !bit(h_prime);
-                            for mcell in cells(cand_m) {
-                                let mmv = MinionsMove::Move { from: p, to: mcell };
-                                if !Minions::is_legal(s1, &mmv) {
-                                    continue;
-                                }
-                                let s_try = match scratch.s_try.as_mut() {
-                                    Some(s) => {
-                                        s.clone_from(s1);
-                                        s
-                                    }
-                                    None => scratch.s_try.insert(s1.clone()),
-                                };
-                                s_try.apply_in_place(&mmv);
-                                let rem_hp = s_try.effective_stats_at(h1).defense;
-                                let amv_opt = match fst.attack {
-                                    Attack::Damage(_) if fst.flurry && rem_hp > 1 => {
-                                        Some(MinionsMove::AttackSplit {
-                                            from: mcell,
-                                            to: h1,
-                                            dmg: 1,
-                                        })
-                                    }
-                                    Attack::Damage(d) if u16::from(d) < rem_hp => {
-                                        Some(MinionsMove::Attack { from: mcell, to: h1 })
-                                    }
-                                    Attack::Unsummon(_)
-                                        if s_try.effective_stats_at(h1).persistent
-                                            && rem_hp > 1 =>
-                                    {
-                                        Some(MinionsMove::Attack { from: mcell, to: h1 })
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(amv) = amv_opt {
-                                    if Minions::is_legal(s_try, &amv) {
-                                        s_try.apply_in_place(&amv);
-                                        if s_try.damage_on(h1) > 0 {
-                                            swap(s1, s_try);
-                                            scratch.prefix.push(mmv);
-                                            scratch.prefix.push(amv);
-                                            f_pos[fi] = mcell;
-                                            chipped = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            if chipped {
-                                break;
-                            }
-                        }
-                    }
-                    if !chipped || s1.damage_on(h1) == 0 {
+
+                    // Epoch 1: chip `h1` non-lethally if undamaged.
+                    if s1.damage_on(h1) == 0
+                        && stage2_disp_epoch1_chip(
+                            base.side,
+                            s1,
+                            &mut scratch.prefix,
+                            &mut f_pos,
+                            q,
+                            h1,
+                            h_prime,
+                            &mut scratch.s_try,
+                        )
+                        .is_none()
+                    {
                         continue;
                     }
+                    s1
+                };
+                if s1.damage_on(h1) == 0 {
+                    continue;
                 }
 
                 // Cast cheapest legal displacement spell `h1 -> h_prime`.
