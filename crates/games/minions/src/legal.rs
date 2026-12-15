@@ -34,8 +34,11 @@ use std::cmp::Reverse;
 use std::collections::{HashSet, VecDeque};
 use std::env::{self, var as env_var};
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::ops::Deref;
 use std::rc::Rc;
-use std::sync::OnceLock;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use foldhash::quality::FixedState;
 
@@ -46,7 +49,8 @@ use crate::game::{
 };
 use crate::map::{dist, NEIGHBORS, NO_CELL, NUM_CELLS};
 use crate::sat::{
-    has_combat_spells, has_disp_spells, populate_combat_spell_spec, verify as sat_verify,
+    combat_board_hash, has_combat_spells, has_disp_spells, populate_combat_spell_spec,
+    verify as sat_verify,
 };
 use crate::spells::{
     EnemyDisp, PhiEval, SpellId, UnitDur, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
@@ -356,9 +360,40 @@ impl CombatSpellCap {
     }
 }
 
-/// The turn start, precomputed once and shared by every node of a turn.
-pub struct Root {
-    pub base: MinionsState,
+/// Precomputed static per-friend combat info for `disp_tier2_may_help` (100% board-only).
+#[derive(Clone, Copy)]
+struct DispFriendInfo {
+    attack: Attack,
+    range: u8,
+    flurry: bool,
+    necro: bool,
+    lumbering: bool,
+    can_atk: bool,
+    already_atk: bool,
+    /// Precomputed attack-origin bitboard for `Open`/`Exiled` (`bit(cell)` if lumbering, else union of `reach[fi]`).
+    open_pos_bb: Bb,
+    /// Union of `bit(d.cell)` and all `d.blockers` across `reach[fi]` for O(1) `unblocks_path` check.
+    unblock_bb: Bb,
+}
+
+/// Precomputed static per-enemy displacement info for `disp_tier2_may_help` (100% board-only).
+#[derive(Clone, Copy)]
+struct DispEnemyInfo {
+    cell: u8,
+    necro: bool,
+    ward: u8,
+    defense: u16,
+    persistent: bool,
+    enter_bb: Bb,
+    already_damaged: bool,
+    force_backed: bool,
+    abs_cnt: u8,
+    has_taunt_or_sticky: bool,
+}
+
+/// Board-only static turn-start geometry shared across all `K=4` sibling worlds via
+/// `Arc<BoardRoot>` (strictly zero hidden-hand/deck/mana fields).
+pub struct BoardRoot {
     pub friends: Vec<Friend>,
     pub enemies: Vec<Enemy>,
     /// `enemy_at[c]`: index of the enemy on hex `c`, or `u8::MAX`.
@@ -382,11 +417,8 @@ pub struct Root {
     /// Maximum attack range among friendly units (`1` for classic rosters -> `NEIGHBORS` fast path).
     #[allow(dead_code)]
     max_friend_range: u8,
-    /// Wave 4/5/6 fast-path gates (all `false` on classic / Wave 1–3 turns -> zero overhead).
+    /// Wave 5 board-only trigger gate (all `false` on classic / Wave 1–3 turns -> zero overhead).
     has_w5_enemy_triggers: bool,
-    pub(crate) has_combat_spells: bool,
-    pub(crate) has_disp_spells: bool,
-    combat_cap: CombatSpellCap,
     /// (2026-11-15) Per friend: `reach` index of each hex (`u8::MAX`: none), and the hexes it reaches with no enemy
     /// removed (a blocker set is empty).
     di_of: Vec<[u8; NUM_CELLS]>,
@@ -404,6 +436,27 @@ pub struct Root {
     eslot_blk_bb: Vec<Bb>,
     /// Per enemy: bitmask of distinct starting friends standing on hexes in `eslots[e]` (for `occupancy_fix_in` delta skip).
     eslot_friend_mask: Vec<u128>,
+    /// Precomputed board-only friend tables for `disp_tier2_may_help`.
+    disp_friends: Vec<DispFriendInfo>,
+    /// Precomputed board-only enemy tables for `disp_tier2_may_help`.
+    disp_enemies: Vec<DispEnemyInfo>,
+    /// Minimum effective ward across non-Necromancer enemies (`0` if none).
+    min_non_necro_ward: u8,
+}
+
+/// The turn start, precomputed once and shared by every node of a turn.
+/// Static board geometry lives in shared `Arc<BoardRoot>` (accessible transparently via `Deref`),
+/// while hand-dependent spell caps and per-world query memos live on `Root`.
+pub struct Root {
+    pub base: MinionsState,
+    pub(crate) board: Arc<BoardRoot>,
+    pub(crate) has_combat_spells: bool,
+    pub(crate) has_disp_spells: bool,
+    combat_cap: CombatSpellCap,
+    /// Precomputed global max displacement casts for `board.min_non_necro_ward` (`0` if `!has_disp_spells`).
+    disp_casts_global: u8,
+    /// Precomputed `(max_casts, max_hexes)` for wards `0..=3` (`[(0, 0); 4]` if `!has_disp_spells`).
+    disp_casts_by_ward: [(u8, u8); 4],
     /// (2026-11-16) [`blocker_assignment`]'s per-friend hexes before the query's masks for the last `all_dead` it
     /// saw: the free hexes and those whose some blocker set is all dead (consecutive queries usually share it)
     homes_memo: RefCell<Option<(Bb, Vec<Bb>)>>,
@@ -412,6 +465,15 @@ pub struct Root {
     ord_memo: RefCell<(Bb, u32, Vec<(u32, u128)>)>,
     /// Lazily computed 128-bit board + active-hand combat key for `disp_tier3_search` memoization.
     disp_root_hash: Cell<Option<(u64, u64)>>,
+}
+
+impl Deref for Root {
+    type Target = BoardRoot;
+
+    #[inline]
+    fn deref(&self) -> &BoardRoot {
+        &self.board
+    }
 }
 
 /// Candidate attacker hexes within `max_range` of a target cell (excluding the target cell itself).
@@ -470,9 +532,10 @@ fn insert_minimal(sets: &mut Vec<Bb>, b: Bb) {
     sets.push(b);
 }
 
-impl Root {
-    /// `base`: a canonical turn start (side 0 to move, attack phase, nothing moved or attacked yet).
-    pub fn new(base: &MinionsState) -> Root {
+impl BoardRoot {
+    /// Compute all board-only static geometry and `disp_tier2_may_help` tables from `base`.
+    /// Reads strictly zero hidden-hand/deck/mana fields.
+    pub fn new(base: &MinionsState) -> BoardRoot {
         let mut friends = Vec::new();
         let mut enemies = Vec::new();
         let mut enemy_at = [u8::MAX; NUM_CELLS];
@@ -489,9 +552,6 @@ impl Root {
             }
         }
         let has_w5_enemy_triggers = base.has_any_enemy_w5_trigger();
-        let has_combat_sp = has_combat_spells(base);
-        let has_disp_sp = has_disp_spells(base);
-        let combat_cap = CombatSpellCap::from_state(base);
         let has_tb = base.spells_enabled && base.has_any_terrain_or_blockade();
         let enemy_bb = base.side_bb(1 - base.side);
         let water_bb = base.water;
@@ -646,8 +706,70 @@ impl Root {
                 v
             })
             .collect();
-        Root {
-            base: base.clone(),
+
+        // Precompute static per-friend & per-enemy `disp_tier2_may_help` tables (100% board-only).
+        let mut disp_friends = Vec::with_capacity(friends.len());
+        for (fi, fr) in friends.iter().enumerate() {
+            let fst = base.unsticky_stats_at(fr.cell);
+            let has_atk = !matches!(fst.attack, Attack::Damage(0));
+            let can_atk = has_atk && base.can_attack_piece(fr.cell, fr.unit);
+            let already_atk = has_atk && (base.pstate[fr.cell as usize] & ATTACKED) != 0;
+            let mut reach_union: Bb = 0;
+            let mut unblock_bb: Bb = 0;
+            for d in &reach[fi] {
+                let db = bit(d.cell);
+                reach_union |= db;
+                unblock_bb |= db;
+                for &b in &d.blockers {
+                    unblock_bb |= b;
+                }
+            }
+            let open_pos_bb = if fst.lumbering {
+                bit(fr.cell)
+            } else {
+                reach_union
+            };
+            disp_friends.push(DispFriendInfo {
+                attack: fst.attack,
+                range: fst.range,
+                flurry: fst.flurry,
+                necro: fst.necromancer,
+                lumbering: fst.lumbering,
+                can_atk,
+                already_atk,
+                open_pos_bb,
+                unblock_bb,
+            });
+        }
+        let mut disp_enemies = Vec::with_capacity(enemies.len());
+        let mut min_ward = u8::MAX;
+        for en in &enemies {
+            let h1 = en.cell;
+            let est = base.unsticky_stats_at(h1);
+            if !base.unit_def_for(1 - base.side, en.unit).is_necro() {
+                let w = base.effective_ward_at(h1);
+                if w < min_ward {
+                    min_ward = w;
+                }
+            }
+            let enter_bb = FULL & !base.blocked_enter_bb_for_stats(&est);
+            let dur = base.unit_dur_at(h1);
+            disp_enemies.push(DispEnemyInfo {
+                cell: h1,
+                necro: est.necromancer,
+                ward: est.ward,
+                defense: est.defense,
+                persistent: est.persistent,
+                enter_bb,
+                already_damaged: base.damage_on(h1) > 0,
+                force_backed: base.is_force_backed(h1),
+                abs_cnt: dur.absorb_count(),
+                has_taunt_or_sticky: dur.has_taunt() || dur.has_sticky(),
+            });
+        }
+        let min_non_necro_ward = if min_ward == u8::MAX { 0 } else { min_ward };
+
+        BoardRoot {
             friends,
             enemies,
             enemy_at,
@@ -662,9 +784,6 @@ impl Root {
             multi_mask,
             max_friend_range,
             has_w5_enemy_triggers,
-            has_combat_spells: has_combat_sp,
-            has_disp_spells: has_disp_sp,
-            combat_cap,
             di_of,
             free_bb,
             blocked_di,
@@ -672,9 +791,62 @@ impl Root {
             eslots,
             eslot_blk_bb,
             eslot_friend_mask,
+            disp_friends,
+            disp_enemies,
+            min_non_necro_ward,
+        }
+    }
+}
+
+impl Root {
+    /// `base`: a canonical turn start (side 0 to move, attack phase, nothing moved or attacked yet).
+    pub fn new(base: &MinionsState) -> Root {
+        let board = board_root_of(base);
+        Self::from_board_root(base, board)
+    }
+
+    #[cfg(test)]
+    fn new_uncached(base: &MinionsState) -> Root {
+        let board = Arc::new(BoardRoot::new(base));
+        Self::from_board_root(base, board)
+    }
+
+    fn from_board_root(base: &MinionsState, board: Arc<BoardRoot>) -> Root {
+        let has_combat_sp = has_combat_spells(base);
+        let has_disp_sp = has_disp_spells(base);
+        let combat_cap = CombatSpellCap::from_state(base);
+        let (disp_casts_global, disp_casts_by_ward) = if has_disp_sp {
+            let g = combat_cap.max_disp_casts_and_hexes(board.min_non_necro_ward).0;
+            let by_w = [
+                combat_cap.max_disp_casts_and_hexes(0),
+                combat_cap.max_disp_casts_and_hexes(1),
+                combat_cap.max_disp_casts_and_hexes(2),
+                combat_cap.max_disp_casts_and_hexes(3),
+            ];
+            (g, by_w)
+        } else {
+            (0, [(0, 0); 4])
+        };
+        Root {
+            base: base.clone(),
+            board,
+            has_combat_spells: has_combat_sp,
+            has_disp_spells: has_disp_sp,
+            combat_cap,
+            disp_casts_global,
+            disp_casts_by_ward,
             homes_memo: RefCell::new(None),
             ord_memo: RefCell::new((0, 0, Vec::new())),
             disp_root_hash: Cell::new(None),
+        }
+    }
+
+    #[inline]
+    fn disp_casts_and_hexes(&self, ward: u8) -> (u8, u8) {
+        if (ward as usize) < self.disp_casts_by_ward.len() {
+            self.disp_casts_by_ward[ward as usize]
+        } else {
+            self.combat_cap.max_disp_casts_and_hexes(ward)
         }
     }
 
@@ -5169,7 +5341,7 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
     if !root.has_disp_spells {
         return false;
     }
-    let base = &root.base;
+    let board = &root.board;
     let cap = &root.combat_cap;
     let has_non_necro_b3 =
         root.has_combat_spells && (cap.hand_cat1[4] | cap.hand_cat1[5] | cap.hand_cat1[6]) > 0;
@@ -5182,34 +5354,20 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
         .fate
         .iter()
         .any(|&f| matches!(f, Fate::Kill | Fate::Unsummon));
-    let necro_may_die = root.enemy_necro.is_some_and(|ne| q.fate[ne] != Fate::Stay);
+    let necro_may_die = board.enemy_necro.is_some_and(|ne| q.fate[ne] != Fate::Stay);
     let friend_committed = committed_stay_bb(root, q);
     let stays = stay_bb(root, q);
-    let necro_stay_bb = root
+    let necro_stay_bb = board
         .enemy_necro
         .filter(|&n| q.fate[n] == Fate::Stay)
-        .map_or(0, |n| bit(root.enemies[n].cell));
+        .map_or(0, |n| bit(board.enemies[n].cell));
     let base_committed = friend_committed | stays;
-    let mut min_non_necro_ward = u8::MAX;
-    for en in &root.enemies {
-        if !base.unit_def_for(1 - base.side, en.unit).is_necro() {
-            let w = base.effective_ward_at(en.cell);
-            if w < min_non_necro_ward {
-                min_non_necro_ward = w;
-            }
-        }
-    }
-    let min_non_necro_ward = if min_non_necro_ward == u8::MAX {
-        0
-    } else {
-        min_non_necro_ward
-    };
-    let (max_casts_global, _) = cap.max_disp_casts_and_hexes(min_non_necro_ward);
+    let max_casts_global = root.disp_casts_global;
     let has_any_committed_mover = q
         .dest
         .iter()
         .enumerate()
-        .any(|(f, d)| d.at().is_some_and(|c| c != root.friends[f].cell));
+        .any(|(f, d)| d.at().is_some_and(|c| c != board.friends[f].cell));
 
     let mut b3_strikes = 0usize;
     if root.has_combat_spells {
@@ -5223,68 +5381,22 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
         }
     }
 
-    // Precompute friendly attack stats & effective attack-origin bitboards ONCE (`O(F)` instead of `O(E * F * |reach|)`).
-    let nf = root.friends.len();
-    let mut f_atk = [Attack::Damage(0); NUM_CELLS];
-    let mut f_range = [0u8; NUM_CELLS];
-    let mut f_flurry = [false; NUM_CELLS];
-    let mut f_necro = [false; NUM_CELLS];
-    let mut f_can_atk = [false; NUM_CELLS];
-    let mut f_eff_pos = [0 as Bb; NUM_CELLS];
-    let mut f_b3_pos = [0 as Bb; NUM_CELLS];
-    for (fi, fr) in root.friends.iter().enumerate() {
-        let fst = base.unsticky_stats_at(fr.cell);
-        f_atk[fi] = fst.attack;
-        f_range[fi] = fst.range;
-        f_flurry[fi] = fst.flurry;
-        f_necro[fi] = fst.necromancer;
-        if matches!(fst.attack, Attack::Damage(0)) {
-            continue;
-        }
-        let can_atk = base.can_attack_piece(fr.cell, fr.unit);
-        let already_atk = (base.pstate[fr.cell as usize] & ATTACKED) != 0;
-        if !can_atk && !already_atk {
-            continue;
-        }
-        let pos_bb = match q.dest[fi] {
-            DestCommit::At(dst) => {
-                let mut b: Bb = 0;
-                if !fst.lumbering || dst == fr.cell {
-                    b |= bit(dst);
-                }
-                if necro_may_die {
-                    b |= bit(fr.cell);
-                }
-                b
-            }
-            DestCommit::Open | DestCommit::Exiled => {
-                if fst.lumbering {
-                    bit(fr.cell)
-                } else {
-                    let mut rbb: Bb = 0;
-                    for d in &root.reach[fi] {
-                        rbb |= bit(d.cell);
-                    }
-                    rbb
-                }
-            }
-        };
-        if can_atk {
-            f_can_atk[fi] = true;
-            f_eff_pos[fi] = pos_bb;
-            f_b3_pos[fi] = pos_bb;
-        } else if already_atk {
-            f_b3_pos[fi] = bit(fr.cell);
-        }
-    }
+    // Lazily populate query-dependent per-friend attack-origin bitboards ONLY if at least one
+    // enemy passes the fast gates (using compact 32-slot stack buffers instead of 3.8 KB `[_; 100]`).
+    const DISP_STACK_F: usize = 32;
+    let nf = board.friends.len();
+    let mut eff_pos_stack = [0 as Bb; DISP_STACK_F];
+    let mut b3_pos_stack = [0 as Bb; DISP_STACK_F];
+    let mut eff_pos_heap: Vec<Bb> = Vec::new();
+    let mut b3_pos_heap: Vec<Bb> = Vec::new();
+    let mut friend_pos_ready = false;
 
-    for (e, en) in root.enemies.iter().enumerate() {
-        let h1 = en.cell;
-        let est = base.unsticky_stats_at(h1);
-        if est.necromancer {
+    for (e, en_info) in board.disp_enemies.iter().enumerate() {
+        if en_info.necro {
             continue;
         }
-        let (max_casts_e, max_hexes_e) = cap.max_disp_casts_and_hexes(est.ward);
+        let h1 = en_info.cell;
+        let (max_casts_e, max_hexes_e) = root.disp_casts_and_hexes(en_info.ward);
         if max_casts_e == 0 {
             continue;
         }
@@ -5297,40 +5409,95 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
         } else {
             base_committed & !bit(h1)
         };
-        let enter_bb = enemy_can_enter_final_bb(base, h1);
         let ball = REACH_BALL[h1 as usize][max_r as usize] & !bit(h1);
-        let b_r = ball & enter_bb & !committed_no_e;
+        let b_r = ball & en_info.enter_bb & !committed_no_e;
         if b_r == 0 {
             continue;
         }
-        // Pre-displacement hit check: `e` must already be damaged OR some friendly unit/B3 can chip it at `h1`.
-        let already_damaged = base.damage_on(h1) > 0;
+        let already_damaged = en_info.already_damaged;
         // An undamaged 1-defense enemy dies immediately from any damage and can never be displaced alive;
         // an undamaged ForceBacked enemy cannot be attacked by units or B3 spells (`B1` requires `damage > 0`).
-        if !already_damaged && (est.defense <= 1 || base.is_force_backed(h1)) {
+        if !already_damaged && (en_info.defense <= 1 || en_info.force_backed) {
             continue;
         }
-        let dur = base.unit_dur_at(h1);
-        let abs_cnt = dur.absorb_count() as usize;
+
+        let ensure_friend_pos = |ready: &mut bool,
+                                 eff_s: &mut [Bb; DISP_STACK_F],
+                                 b3_s: &mut [Bb; DISP_STACK_F],
+                                 eff_h: &mut Vec<Bb>,
+                                 b3_h: &mut Vec<Bb>| {
+            if *ready {
+                return;
+            }
+            *ready = true;
+            if nf > DISP_STACK_F {
+                eff_h.resize(nf, 0);
+                b3_h.resize(nf, 0);
+            }
+            let (eff_sl, b3_sl): (&mut [Bb], &mut [Bb]) = if nf <= DISP_STACK_F {
+                (&mut eff_s[..nf], &mut b3_s[..nf])
+            } else {
+                (eff_h.as_mut_slice(), b3_h.as_mut_slice())
+            };
+            for (fi, fi_info) in board.disp_friends.iter().enumerate() {
+                if !fi_info.can_atk && !fi_info.already_atk {
+                    continue;
+                }
+                if fi_info.can_atk {
+                    let fr_cell = board.friends[fi].cell;
+                    let pos_bb = match q.dest[fi] {
+                        DestCommit::At(dst) => {
+                            let mut b: Bb = 0;
+                            if !fi_info.lumbering || dst == fr_cell {
+                                b |= bit(dst);
+                            }
+                            if necro_may_die {
+                                b |= bit(fr_cell);
+                            }
+                            b
+                        }
+                        DestCommit::Open | DestCommit::Exiled => fi_info.open_pos_bb,
+                    };
+                    eff_sl[fi] = pos_bb;
+                    b3_sl[fi] = pos_bb;
+                } else {
+                    b3_sl[fi] = bit(board.friends[fi].cell);
+                }
+            }
+        };
+
+        let abs_cnt = en_info.abs_cnt as usize;
         let mut chipper_count = 0usize;
         let mut sole_chipper: Option<usize> = None;
         let mut eff_b3_strikes = 0usize;
         if !already_damaged {
+            ensure_friend_pos(
+                &mut friend_pos_ready,
+                &mut eff_pos_stack,
+                &mut b3_pos_stack,
+                &mut eff_pos_heap,
+                &mut b3_pos_heap,
+            );
+            let (f_eff_pos, f_b3_pos): (&[Bb], &[Bb]) = if nf <= DISP_STACK_F {
+                (&eff_pos_stack[..nf], &b3_pos_stack[..nf])
+            } else {
+                (&eff_pos_heap, &b3_pos_heap)
+            };
             let mut total_strikes = 0usize;
             let mut non_necro_b3_hit = false;
             let mut necro_b3_hit = false;
-            for fi in 0..nf {
-                if !f_can_atk[fi] && f_b3_pos[fi] == 0 {
+            for (fi, fi_info) in board.disp_friends.iter().enumerate() {
+                if !fi_info.can_atk && f_b3_pos[fi] == 0 {
                     continue;
                 }
-                let ring = attack_ring(h1, f_range[fi]);
-                if f_can_atk[fi] && (f_eff_pos[fi] & ring) != 0 {
-                    total_strikes += usize::from(root.friend_multi_cap[fi]);
-                    let can_nonlethal_chip = match f_atk[fi] {
+                let ring = attack_ring(h1, fi_info.range);
+                if fi_info.can_atk && (f_eff_pos[fi] & ring) != 0 {
+                    total_strikes += usize::from(board.friend_multi_cap[fi]);
+                    let can_nonlethal_chip = match fi_info.attack {
                         Attack::Damage(0) => false,
-                        Attack::Damage(_) if f_flurry[fi] => true,
-                        Attack::Damage(d) => u16::from(d) < est.defense,
-                        Attack::Unsummon(_) => est.persistent,
+                        Attack::Damage(_) if fi_info.flurry => true,
+                        Attack::Damage(d) => u16::from(d) < en_info.defense,
+                        Attack::Unsummon(_) => en_info.persistent,
                     };
                     if can_nonlethal_chip {
                         chipper_count += 1;
@@ -5338,9 +5505,9 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
                     }
                 }
                 if has_b3 && f_b3_pos[fi] != 0 {
-                    if f_necro[fi] {
+                    if fi_info.necro {
                         if has_necro_b3
-                            && (f_b3_pos[fi] & attack_ring(h1, f_range[fi].min(1))) != 0
+                            && (f_b3_pos[fi] & attack_ring(h1, fi_info.range.min(1))) != 0
                         {
                             necro_b3_hit = true;
                         }
@@ -5354,8 +5521,8 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
             }
             let b3_can_nonlethal_chip = (non_necro_b3_hit
                 && (cap.hand_cat1[4] > 0
-                    || (cap.hand_cat1[5] > 0 && est.defense > 2)
-                    || (cap.hand_cat1[6] > 0 && est.persistent)))
+                    || (cap.hand_cat1[5] > 0 && en_info.defense > 2)
+                    || (cap.hand_cat1[6] > 0 && en_info.persistent)))
                 || necro_b3_hit;
             total_strikes += eff_b3_strikes;
             if total_strikes <= abs_cnt || (chipper_count == 0 && !b3_can_nonlethal_chip) {
@@ -5363,22 +5530,25 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
             }
         }
         // `#1618 M2.2`: Moving a `Taunt` or `Sticky` holder satisfies Tier 2's unblock condition!
-        if dur.has_taunt() || dur.has_sticky() {
+        if en_info.has_taunt_or_sticky {
             return true;
         }
-        // Check if vacating `h1` unblocks any path or committed destination in `root.reach`.
-        let unblocks_path = root.reach.iter().enumerate().any(|(fi, ds)| {
+        // Check if vacating `h1` unblocks any path or committed destination in `board.reach`
+        // using O(1) precomputed `unblock_bb`.
+        let unblocks_path = board.disp_friends.iter().enumerate().any(|(fi, fi_info)| {
             if let DestCommit::At(dst) = q.dest[fi] {
                 if dst == h1 {
                     return true;
                 }
+                if !has(fi_info.unblock_bb, h1) {
+                    return false;
+                }
                 if let Some(di) = root.dest_index(fi, dst) {
-                    return ds[di].blockers.iter().any(|&b| has(b, h1));
+                    return board.reach[fi][di].blockers.iter().any(|&b| has(b, h1));
                 }
                 false
             } else if has_any_committed_mover || has_any_kill_or_uns {
-                ds.iter()
-                    .any(|d| d.cell == h1 || d.blockers.iter().any(|&b| has(b, h1)))
+                has(fi_info.unblock_bb, h1)
             } else {
                 false
             }
@@ -5399,12 +5569,12 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
                 if has_b3 && has_any_kill_or_uns {
                     return true;
                 }
-                if !root.has_w5_enemy_triggers || !has_any_kill_or_uns {
+                if !board.has_w5_enemy_triggers || !has_any_kill_or_uns {
                     continue;
                 }
             }
             Fate::Kill | Fate::Unsummon => {
-                if has_b3 || has_multi_trap || root.has_w5_enemy_triggers {
+                if has_b3 || has_multi_trap || board.has_w5_enemy_triggers {
                     return true;
                 }
             }
@@ -5417,6 +5587,18 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
         }
         // Fix (a): check per-unit new attack positions `u_atk_fi & !ring_h1` (`#243`),
         // with sound sole-chipper pruning (sole chipper gets `ATTACKED` at `h1` so cannot move).
+        ensure_friend_pos(
+            &mut friend_pos_ready,
+            &mut eff_pos_stack,
+            &mut b3_pos_stack,
+            &mut eff_pos_heap,
+            &mut b3_pos_heap,
+        );
+        let f_eff_pos: &[Bb] = if nf <= DISP_STACK_F {
+            &eff_pos_stack[..nf]
+        } else {
+            &eff_pos_heap
+        };
         let skip_sole = if !already_damaged && eff_b3_strikes == 0 && chipper_count == 1 {
             sole_chipper
         } else {
@@ -5424,11 +5606,11 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
         };
         let mut u_atk_by_range = [0 as Bb; 5];
         let mut range_cached = 0u8;
-        for fi in 0..nf {
-            if skip_sole == Some(fi) || !f_can_atk[fi] {
+        for (fi, fi_info) in board.disp_friends.iter().enumerate() {
+            if skip_sole == Some(fi) || !fi_info.can_atk {
                 continue;
             }
-            let r_fi = f_range[fi];
+            let r_fi = fi_info.range;
             let ring_h1 = attack_ring(h1, r_fi);
             let u_atk_fi = if (r_fi as usize) < u_atk_by_range.len() {
                 let rbit = 1u8 << r_fi;
@@ -7774,16 +7956,87 @@ impl RootCache {
     }
 }
 
+#[cfg(test)]
+static BOARD_ROOT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static BOARD_ROOT_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+struct BoardRootCache {
+    sets: Box<[[Option<(u128, Arc<BoardRoot>)>; ROOT_WAYS]; ROOT_SETS]>,
+}
+
+impl BoardRootCache {
+    fn new() -> Self {
+        Self {
+            sets: Box::new([const { [const { None }; ROOT_WAYS] }; ROOT_SETS]),
+        }
+    }
+
+    fn get_or_insert(&mut self, base: &MinionsState) -> Arc<BoardRoot> {
+        let key = combat_board_hash(base);
+        let set_idx = ((key as usize) ^ ((key >> 64) as usize)) & (ROOT_SETS - 1);
+        let ways = &mut self.sets[set_idx];
+        for w in 0..ROOT_WAYS {
+            let Some((k, _)) = &ways[w] else {
+                break;
+            };
+            if *k == key {
+                #[cfg(test)]
+                BOARD_ROOT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                if w > 0 {
+                    ways[..=w].rotate_right(1);
+                }
+                return Arc::clone(&ways[0].as_ref().expect("hit").1);
+            }
+        }
+        #[cfg(test)]
+        BOARD_ROOT_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        let board = Arc::new(BoardRoot::new(base));
+        ways.rotate_right(1);
+        ways[0] = Some((key, Arc::clone(&board)));
+        board
+    }
+}
+
 thread_local! {
     static ROOT_CACHE: RefCell<Option<RootCache>> = const { RefCell::new(None) };
+    static BOARD_ROOT_CACHE: RefCell<Option<BoardRootCache>> = const { RefCell::new(None) };
+}
+
+fn board_root_of(base: &MinionsState) -> Arc<BoardRoot> {
+    BOARD_ROOT_CACHE.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            return slot.get_or_insert_with(BoardRootCache::new).get_or_insert(base);
+        }
+        Arc::new(BoardRoot::new(base))
+    })
+}
+
+#[cfg(test)]
+fn clear_board_root_cache() {
+    BOARD_ROOT_CACHE.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = None;
+        }
+    });
+}
+
+#[cfg(test)]
+fn board_root_cache_stats() -> (u64, u64) {
+    (
+        BOARD_ROOT_CACHE_HITS.load(Ordering::Relaxed),
+        BOARD_ROOT_CACHE_MISSES.load(Ordering::Relaxed),
+    )
 }
 
 /// The turn start's [`Root`], kept per thread in a 256-slot 4-way set-associative LRU cache
 /// (64 sets x 4 ways) with an O(1) last-used fast path.
 fn root_of(base: &MinionsState) -> Rc<Root> {
     ROOT_CACHE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        slot.get_or_insert_with(RootCache::new).get_or_insert(base)
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            return slot.get_or_insert_with(RootCache::new).get_or_insert(base);
+        }
+        Rc::new(Root::new(base))
     })
 }
 
@@ -15358,5 +15611,543 @@ mod w456_combat_legal_tests {
             reduction_pct >= 95.0,
             "expected >= 95% verify_and_build_plan call reduction, got {reduction_pct:.2}% (legacy={leg_verify_calls}, new={nomemo_verify_calls})"
         );
+    }
+}
+
+#[cfg(test)]
+mod wave31_t3_board_root_tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        board_root_cache_stats, clear_board_root_cache, committed_stay_bb, disp_tier2_may_help,
+        enemy_can_enter_final_bb, stay_bb, BoardRoot, DestCommit, Fate, Query, Root,
+    };
+    use crate::bitboard::{bit, cells, has};
+    use crate::game::{
+        attack_ring, encode_cell, MinionsState, ATTACKED, PHASE_ATTACK, REACH_BALL,
+    };
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, FULL_46_SPELL_MASK};
+    use crate::units::{Attack, RosterRef, TerrainKind, Unit, UnitDef, UnitTable, CAT_SORCERER};
+
+    fn w31_roster() -> RosterRef {
+        let grunt = UnitDef::new(1, 1, 1, 3, 1, 1, false, false, false, false);
+        let brute = UnitDef::new(2, 1, 2, 4, 1, 1, false, false, false, false);
+        let tank = UnitDef::new(3, 1, 1, 5, 1, 1, false, false, false, false);
+        let flurry4 = UnitDef::new(4, 1, 4, 3, 1, 1, false, false, false, false)
+            .with_keywords(true, false);
+        let pers4 = UnitDef::new(4, 1, 1, 4, 1, 1, false, false, true, false);
+        let runner = UnitDef::new(2, 1, 1, 2, 2, 1, false, false, false, false);
+        let lumber = UnitDef::new(3, 1, 3, 4, 1, 1, true, false, false, false);
+        let archer = UnitDef::new(2, 1, 1, 2, 1, 2, false, false, false, false);
+        let ward_tank = UnitDef::new(3, 1, 1, 5, 1, 1, false, false, false, false).with_ward(true);
+        UnitTable::from_slice(&[
+            grunt,
+            brute,
+            tank,
+            flurry4,
+            pers4,
+            CAT_SORCERER,
+            runner,
+            lumber,
+            archer,
+            ward_tank,
+        ])
+    }
+
+    /// Reference unoptimized `disp_tier2_may_help` matching pre-Wave-31 `legal.rs` verbatim.
+    fn disp_tier2_may_help_ref(root: &Root, q: &Query) -> bool {
+        if !root.has_disp_spells {
+            return false;
+        }
+        let base = &root.base;
+        let cap = &root.combat_cap;
+        let has_non_necro_b3 =
+            root.has_combat_spells && (cap.hand_cat1[4] | cap.hand_cat1[5] | cap.hand_cat1[6]) > 0;
+        let has_necro_b3 = root.has_combat_spells && cap.hand_cat1[7] > 0;
+        let has_b3 = has_non_necro_b3 || has_necro_b3;
+        let hand_trap = cap.hand_cat2a[4];
+        let has_multi_trap =
+            hand_trap >= 2 || (hand_trap >= 1 && (cap.hand_rep > 0 || cap.repeat_armed));
+        let has_any_kill_or_uns = q
+            .fate
+            .iter()
+            .any(|&f| matches!(f, Fate::Kill | Fate::Unsummon));
+        let necro_may_die = root.enemy_necro.is_some_and(|ne| q.fate[ne] != Fate::Stay);
+        let friend_committed = committed_stay_bb(root, q);
+        let stays = stay_bb(root, q);
+        let necro_stay_bb = root
+            .enemy_necro
+            .filter(|&n| q.fate[n] == Fate::Stay)
+            .map_or(0, |n| bit(root.enemies[n].cell));
+        let base_committed = friend_committed | stays;
+        let mut min_non_necro_ward = u8::MAX;
+        for en in &root.enemies {
+            if !base.unit_def_for(1 - base.side, en.unit).is_necro() {
+                let w = base.effective_ward_at(en.cell);
+                if w < min_non_necro_ward {
+                    min_non_necro_ward = w;
+                }
+            }
+        }
+        let min_non_necro_ward = if min_non_necro_ward == u8::MAX {
+            0
+        } else {
+            min_non_necro_ward
+        };
+        let (max_casts_global, _) = cap.max_disp_casts_and_hexes(min_non_necro_ward);
+        let has_any_committed_mover = q
+            .dest
+            .iter()
+            .enumerate()
+            .any(|(f, d)| d.at().is_some_and(|c| c != root.friends[f].cell));
+
+        let mut b3_strikes = 0usize;
+        if root.has_combat_spells {
+            for s in 4..8usize {
+                if cap.hand_cat1[s] > 0 {
+                    b3_strikes += usize::from(cap.hand_cat1[s]);
+                }
+            }
+            if b3_strikes > 0 {
+                b3_strikes += usize::from(cap.hand_rep) + usize::from(cap.repeat_armed);
+            }
+        }
+
+        let nf = root.friends.len();
+        let mut f_atk = [Attack::Damage(0); NUM_CELLS];
+        let mut f_range = [0u8; NUM_CELLS];
+        let mut f_flurry = [false; NUM_CELLS];
+        let mut f_necro = [false; NUM_CELLS];
+        let mut f_can_atk = [false; NUM_CELLS];
+        let mut f_eff_pos = [0u128; NUM_CELLS];
+        let mut f_b3_pos = [0u128; NUM_CELLS];
+        for (fi, fr) in root.friends.iter().enumerate() {
+            let fst = base.unsticky_stats_at(fr.cell);
+            f_atk[fi] = fst.attack;
+            f_range[fi] = fst.range;
+            f_flurry[fi] = fst.flurry;
+            f_necro[fi] = fst.necromancer;
+            if matches!(fst.attack, Attack::Damage(0)) {
+                continue;
+            }
+            let can_atk = base.can_attack_piece(fr.cell, fr.unit);
+            let already_atk = (base.pstate[fr.cell as usize] & ATTACKED) != 0;
+            if !can_atk && !already_atk {
+                continue;
+            }
+            let pos_bb = match q.dest[fi] {
+                DestCommit::At(dst) => {
+                    let mut b = 0u128;
+                    if !fst.lumbering || dst == fr.cell {
+                        b |= bit(dst);
+                    }
+                    if necro_may_die {
+                        b |= bit(fr.cell);
+                    }
+                    b
+                }
+                DestCommit::Open | DestCommit::Exiled => {
+                    if fst.lumbering {
+                        bit(fr.cell)
+                    } else {
+                        let mut rbb = 0u128;
+                        for d in &root.reach[fi] {
+                            rbb |= bit(d.cell);
+                        }
+                        rbb
+                    }
+                }
+            };
+            if can_atk {
+                f_can_atk[fi] = true;
+                f_eff_pos[fi] = pos_bb;
+                f_b3_pos[fi] = pos_bb;
+            } else if already_atk {
+                f_b3_pos[fi] = bit(fr.cell);
+            }
+        }
+
+        for (e, en) in root.enemies.iter().enumerate() {
+            let h1 = en.cell;
+            let est = base.unsticky_stats_at(h1);
+            if est.necromancer {
+                continue;
+            }
+            let (max_casts_e, max_hexes_e) = cap.max_disp_casts_and_hexes(est.ward);
+            if max_casts_e == 0 {
+                continue;
+            }
+            let max_r = max_hexes_e.min(2);
+            let committed_no_e = if max_casts_global >= 2 {
+                friend_committed | necro_stay_bb
+            } else {
+                base_committed & !bit(h1)
+            };
+            let enter_bb = enemy_can_enter_final_bb(base, h1);
+            let ball = REACH_BALL[h1 as usize][max_r as usize] & !bit(h1);
+            let b_r = ball & enter_bb & !committed_no_e;
+            if b_r == 0 {
+                continue;
+            }
+            let already_damaged = base.damage_on(h1) > 0;
+            if !already_damaged && (est.defense <= 1 || base.is_force_backed(h1)) {
+                continue;
+            }
+            let dur = base.unit_dur_at(h1);
+            let abs_cnt = dur.absorb_count() as usize;
+            let mut chipper_count = 0usize;
+            let mut sole_chipper: Option<usize> = None;
+            let mut eff_b3_strikes = 0usize;
+            if !already_damaged {
+                let mut total_strikes = 0usize;
+                let mut non_necro_b3_hit = false;
+                let mut necro_b3_hit = false;
+                for fi in 0..nf {
+                    if !f_can_atk[fi] && f_b3_pos[fi] == 0 {
+                        continue;
+                    }
+                    let ring = attack_ring(h1, f_range[fi]);
+                    if f_can_atk[fi] && (f_eff_pos[fi] & ring) != 0 {
+                        total_strikes += usize::from(root.friend_multi_cap[fi]);
+                        let can_nonlethal_chip = match f_atk[fi] {
+                            Attack::Damage(0) => false,
+                            Attack::Damage(_) if f_flurry[fi] => true,
+                            Attack::Damage(d) => u16::from(d) < est.defense,
+                            Attack::Unsummon(_) => est.persistent,
+                        };
+                        if can_nonlethal_chip {
+                            chipper_count += 1;
+                            sole_chipper = Some(fi);
+                        }
+                    }
+                    if has_b3 && f_b3_pos[fi] != 0 {
+                        if f_necro[fi] {
+                            if has_necro_b3
+                                && (f_b3_pos[fi] & attack_ring(h1, f_range[fi].min(1))) != 0
+                            {
+                                necro_b3_hit = true;
+                            }
+                        } else if has_non_necro_b3 && (f_b3_pos[fi] & ring) != 0 {
+                            non_necro_b3_hit = true;
+                        }
+                    }
+                }
+                if non_necro_b3_hit || necro_b3_hit {
+                    eff_b3_strikes = b3_strikes;
+                }
+                let b3_can_nonlethal_chip = (non_necro_b3_hit
+                    && (cap.hand_cat1[4] > 0
+                        || (cap.hand_cat1[5] > 0 && est.defense > 2)
+                        || (cap.hand_cat1[6] > 0 && est.persistent)))
+                    || necro_b3_hit;
+                total_strikes += eff_b3_strikes;
+                if total_strikes <= abs_cnt || (chipper_count == 0 && !b3_can_nonlethal_chip) {
+                    continue;
+                }
+            }
+            if dur.has_taunt() || dur.has_sticky() {
+                return true;
+            }
+            let unblocks_path = root.reach.iter().enumerate().any(|(fi, ds)| {
+                if let DestCommit::At(dst) = q.dest[fi] {
+                    if dst == h1 {
+                        return true;
+                    }
+                    if let Some(di) = root.dest_index(fi, dst) {
+                        return ds[di].blockers.iter().any(|&b| has(b, h1));
+                    }
+                    false
+                } else if has_any_committed_mover || has_any_kill_or_uns {
+                    ds.iter()
+                        .any(|d| d.cell == h1 || d.blockers.iter().any(|&b| has(b, h1)))
+                } else {
+                    false
+                }
+            });
+            if unblocks_path {
+                return true;
+            }
+            match q.fate[e] {
+                Fate::Stay => {
+                    if has_b3 && has_any_kill_or_uns {
+                        return true;
+                    }
+                    continue;
+                }
+                Fate::Open => {
+                    if has_b3 && has_any_kill_or_uns {
+                        return true;
+                    }
+                    if !root.has_w5_enemy_triggers || !has_any_kill_or_uns {
+                        continue;
+                    }
+                }
+                Fate::Kill | Fate::Unsummon => {
+                    if has_b3 || has_multi_trap || root.has_w5_enemy_triggers {
+                        return true;
+                    }
+                }
+            }
+            if max_hexes_e >= 3 {
+                return true;
+            }
+            let skip_sole = if !already_damaged && eff_b3_strikes == 0 && chipper_count == 1 {
+                sole_chipper
+            } else {
+                None
+            };
+            for fi in 0..nf {
+                if skip_sole == Some(fi) || !f_can_atk[fi] {
+                    continue;
+                }
+                let r_fi = f_range[fi];
+                let ring_h1 = attack_ring(h1, r_fi);
+                let mut u_atk_fi = 0u128;
+                for h_prime in cells(b_r) {
+                    u_atk_fi |= attack_ring(h_prime, r_fi);
+                }
+                let new_atk_hexes = u_atk_fi & !ring_h1;
+                if new_atk_hexes != 0 && (f_eff_pos[fi] & new_atk_hexes) != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn wave31_t3_board_root_k4_and_disp_tier2_diff_5000() {
+        let roster = w31_roster();
+        let mask = roster.all_buyable_mask();
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let mut rng = ChaCha8Rng::seed_from_u64(0x3131_0004);
+
+        const N_BOARDS: usize = 1_300;
+        const K_WORLDS: usize = 4;
+        clear_board_root_cache();
+        let (h0, m0) = board_root_cache_stats();
+
+        let mut ns_root_uncached: u128 = 0;
+        let mut ns_root_cached: u128 = 0;
+        let mut ns_disp_ref: u128 = 0;
+        let mut ns_disp_fast: u128 = 0;
+        let mut total_q = 0usize;
+        let mut k4_arc_shared = 0usize;
+        let mut disp_true = 0usize;
+
+        for bi in 0..N_BOARDS {
+            let mut s0 = MinionsState::with_bid(0)
+                .with_roster(roster, [mask, mask])
+                .with_spells_empty_hands(FULL_46_SPELL_MASK, false, 3131 ^ (bi as u64));
+            s0.cells = [0; NUM_CELLS];
+            s0.pstate = [0; NUM_CELLS];
+            s0.side = 0;
+            s0.phase = PHASE_ATTACK;
+            s0.turn = 3;
+            s0.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s0.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            let mut used = bit(n0) | bit(n1);
+
+            for _ in 0..rng.gen_range(0..=3usize) {
+                let c = idx(rng.gen_range(1..9), rng.gen_range(1..9));
+                if !has(used, c) {
+                    s0.water |= bit(c);
+                    used |= bit(c);
+                }
+            }
+            if rng.gen_bool(0.3) {
+                let c = idx(rng.gen_range(2..8), rng.gen_range(2..8));
+                if !has(used, c) {
+                    if let Some(sp) = s0.spells.as_deref_mut() {
+                        sp.terrains[TerrainKind::Flood.index()] = c;
+                    }
+                    used |= bit(c);
+                }
+            }
+            if rng.gen_bool(0.25) {
+                let c = idx(rng.gen_range(2..8), rng.gen_range(2..8));
+                if !has(used, c) {
+                    if let Some(sp) = s0.spells.as_deref_mut() {
+                        sp.blockades[0] |= bit(c);
+                    }
+                    used |= bit(c);
+                }
+            }
+
+            for _ in 0..rng.gen_range(3..=7usize) {
+                let c = idx(rng.gen_range(1..9), rng.gen_range(1..9));
+                if has(used, c) {
+                    continue;
+                }
+                used |= bit(c);
+                s0.cells[c as usize] = encode_cell(0, Unit::slot(rng.gen_range(0..10u8)));
+                if rng.gen_bool(0.15) {
+                    s0.pstate[c as usize] |= ATTACKED;
+                }
+            }
+            for _ in 0..rng.gen_range(2..=6usize) {
+                let c = idx(rng.gen_range(1..9), rng.gen_range(1..9));
+                if has(used, c) {
+                    continue;
+                }
+                used |= bit(c);
+                let u = Unit::slot(rng.gen_range(0..10u8));
+                s0.cells[c as usize] = encode_cell(1, u);
+                let def = s0.stats_for(1, u).defense;
+                if def > 1 && rng.gen_bool(0.45) {
+                    s0.set_damage_on(c, rng.gen_range(1..def));
+                }
+                if rng.gen_bool(0.2) {
+                    let est = s0.stats_for(1, u);
+                    if let Some(sp) = s0.spells.as_deref_mut() {
+                        let sid = match rng.gen_range(0..4u8) {
+                            0 => SpellId::Taunt,
+                            1 => SpellId::Sticky,
+                            2 => SpellId::Absorb,
+                            _ => SpellId::Undying,
+                        };
+                        sp.unit_durs[c as usize].apply_spell(&est, sid);
+                        sp.has_any_dur = true;
+                    }
+                }
+            }
+
+            if let Some(sp) = s0.spells.as_deref_mut() {
+                sp.mana = rng.gen_range(0..=3i8);
+                let h = &mut sp.cold_mut().hands[0];
+                h[SpellId::Stumble.index()] = rng.gen_range(1..=2u8);
+                if rng.gen_bool(0.35) {
+                    h[SpellId::DoubleStumble.index()] = 1;
+                }
+                if rng.gen_bool(0.35) {
+                    h[SpellId::ForceBack.index()] = 1;
+                }
+                if rng.gen_bool(0.3) {
+                    h[SpellId::Trap.index()] = 1;
+                }
+                if rng.gen_bool(0.3) {
+                    h[SpellId::Cleave.index()] = 1;
+                }
+                if rng.gen_bool(0.25) {
+                    h[SpellId::UnholyMight.index()] = 1;
+                }
+                if rng.gen_bool(0.25) {
+                    h[SpellId::Repeat.index()] = 1;
+                }
+            }
+
+            let mut board0: Option<Arc<BoardRoot>> = None;
+            for wi in 0..K_WORLDS {
+                let mut sw = if wi == 0 {
+                    s0.clone()
+                } else {
+                    s0.determinize_for_mover(0x4141_0000 ^ ((bi as u64) << 4) ^ (wi as u64))
+                };
+                // Also vary mover hand on world 3 (e.g. different disp/combat spell counts) to
+                // verify `BoardRoot` is strictly board-only while `Root` spell caps stay per-world!
+                if wi == 3 {
+                    if let Some(sp) = sw.spells.as_deref_mut() {
+                        let h = &mut sp.cold_mut().hands[0];
+                        h[SpellId::Stumble.index()] = 0;
+                        h[SpellId::DoubleStumble.index()] = 0;
+                        h[SpellId::ForceBack.index()] = 0;
+                        h[SpellId::Trap.index()] = 0;
+                    }
+                }
+
+                let t_u = Instant::now();
+                let ru = Root::new_uncached(&sw);
+                ns_root_uncached += t_u.elapsed().as_nanos();
+
+                let t_c = Instant::now();
+                let rc = Root::new(&sw);
+                ns_root_cached += t_c.elapsed().as_nanos();
+
+                if wi == 0 {
+                    board0 = Some(Arc::clone(&rc.board));
+                } else if let Some(ref b0) = board0 {
+                    assert!(
+                        Arc::ptr_eq(b0, &rc.board),
+                        "board {bi} w={wi}: K=4 sibling world must share Arc<BoardRoot>!"
+                    );
+                    k4_arc_shared += 1;
+                }
+                // Verify hand-dependent flags stay strictly per-world!
+                assert_eq!(rc.has_disp_spells, ru.has_disp_spells);
+                assert_eq!(rc.has_combat_spells, ru.has_combat_spells);
+                assert_eq!(rc.friends.len(), ru.friends.len());
+                for (a, b) in rc.friends.iter().zip(ru.friends.iter()) {
+                    assert_eq!((a.cell, a.unit), (b.cell, b.unit));
+                }
+                assert_eq!(rc.enemies.len(), ru.enemies.len());
+                for (a, b) in rc.enemies.iter().zip(ru.enemies.iter()) {
+                    assert_eq!((a.cell, a.unit), (b.cell, b.unit));
+                }
+                assert_eq!(rc.enemy_at, ru.enemy_at);
+                assert_eq!(rc.friend_at, ru.friend_at);
+                assert_eq!(rc.eslots.len(), ru.eslots.len());
+
+                let mut q = Query::open(&rc);
+                for ei in 0..rc.enemies.len() {
+                    q.fate[ei] = if rc.enemy_necro == Some(ei) {
+                        Fate::Stay
+                    } else {
+                        match rng.gen_range(0..10u8) {
+                            0..=3 => Fate::Kill,
+                            4..=6 => Fate::Stay,
+                            7 => Fate::Unsummon,
+                            _ => Fate::Open,
+                        }
+                    };
+                }
+                for fi in 0..rc.friends.len() {
+                    if rng.gen_bool(0.45) {
+                        let d_idx = rng.gen_range(0..rc.reach[fi].len());
+                        q.dest[fi] = DestCommit::At(rc.reach[fi][d_idx].cell);
+                    }
+                }
+
+                let t_dr = Instant::now();
+                let want = disp_tier2_may_help_ref(&ru, &q);
+                ns_disp_ref += t_dr.elapsed().as_nanos();
+
+                let t_df = Instant::now();
+                let got = disp_tier2_may_help(&rc, &q);
+                ns_disp_fast += t_df.elapsed().as_nanos();
+
+                assert_eq!(
+                    got, want,
+                    "board {bi} w={wi}: disp_tier2_may_help mismatch! got={got} want={want}"
+                );
+                if got {
+                    disp_true += 1;
+                }
+                total_q += 1;
+            }
+        }
+
+        let (h1, m1) = board_root_cache_stats();
+        let hits = h1 - h0;
+        let misses = m1 - m0;
+        let root_speedup = ns_root_uncached as f64 / (ns_root_cached.max(1) as f64);
+        let disp_speedup = ns_disp_ref as f64 / (ns_disp_fast.max(1) as f64);
+        eprintln!(
+            "[wave31_t3_board_root_diff_5000] queries={total_q} (K=4 Arc shared={k4_arc_shared}, cache hits={hits} misses={misses}, disp_true={disp_true}) 0 diffs | Root::new uncached={:.2}ms vs BoardRootCache={:.2}ms ({root_speedup:.2}x) | disp_tier2_may_help ref={:.2}ms vs opt={:.2}ms ({disp_speedup:.2}x)",
+            ns_root_uncached as f64 / 1e6,
+            ns_root_cached as f64 / 1e6,
+            ns_disp_ref as f64 / 1e6,
+            ns_disp_fast as f64 / 1e6,
+        );
+        assert_eq!(total_q, N_BOARDS * K_WORLDS);
+        assert_eq!(k4_arc_shared, N_BOARDS * (K_WORLDS - 1));
+        assert!(hits >= (N_BOARDS * (K_WORLDS - 1)) as u64);
+        assert!(disp_true >= 500, "expected >= 500 disp_true cases, got {disp_true}");
+        clear_board_root_cache();
     }
 }

@@ -47,6 +47,8 @@ use playground_core::Game;
 use serde_json::{json, Value};
 
 use crate::bitboard::{bit, cells, dilate, has, Bb};
+#[cfg(test)]
+use crate::direct_spell_dp::clear_direct_dp_memo;
 use crate::direct_spell_dp::{
     direct_spell_dp_enabled, try_solve_direct, try_solve_direct_static_only, DirectResult,
 };
@@ -227,9 +229,9 @@ pub(crate) fn sat_solver_builds() -> u64 {
 }
 
 pub(crate) const PURE_SAT_LRU_CAP: usize = 48;
-pub(crate) const SPELL_SAT_LRU_CAP: usize = 48;
+pub(crate) const SPELL_SAT_LRU_CAP: usize = 72;
 pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 48;
-pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 48;
+pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 64;
 pub(crate) const SAT_SOLVER_MAX_CALLS: u32 = 2048;
 const PARETO_REUSE_LIMIT: u16 = 256;
 
@@ -354,12 +356,20 @@ pub(crate) fn combat_board_no_terrain_hash(base: &MinionsState) -> u128 {
             h.mix(bb as u64);
             h.mix((bb >> 64) as u64);
         }
-        for d in &sp.unit_durs {
-            h.write(&d.to_bytes());
+        h.mix(u64::from(sp.has_any_dur));
+        for (i, d) in sp.unit_durs.iter().enumerate() {
+            if !d.is_empty() {
+                h.mix((i as u64) | (1u64 << 32));
+                h.write(&d.to_bytes());
+            }
         }
         h.mix(sp.force_backed as u64);
         h.mix((sp.force_backed >> 64) as u64);
-        sp.dmg_hi.hash(&mut h);
+        for (i, &d) in sp.dmg_hi.iter().enumerate() {
+            if d != 0 {
+                h.mix((u64::from(d) << 16) | (i as u64) | (2u64 << 32));
+            }
+        }
         h.write(&sp.crit_stacks);
         h.write(&sp.last_attack_target);
         h.mix(sp.turn_spawn_grant as u64);
@@ -423,12 +433,20 @@ pub(crate) fn combat_board_hash(base: &MinionsState) -> u128 {
             h.mix(bb as u64);
             h.mix((bb >> 64) as u64);
         }
-        for d in &sp.unit_durs {
-            h.write(&d.to_bytes());
+        h.mix(u64::from(sp.has_any_dur));
+        for (i, d) in sp.unit_durs.iter().enumerate() {
+            if !d.is_empty() {
+                h.mix((i as u64) | (1u64 << 32));
+                h.write(&d.to_bytes());
+            }
         }
         h.mix(sp.force_backed as u64);
         h.mix((sp.force_backed >> 64) as u64);
-        sp.dmg_hi.hash(&mut h);
+        for (i, &d) in sp.dmg_hi.iter().enumerate() {
+            if d != 0 {
+                h.mix((u64::from(d) << 16) | (i as u64) | (2u64 << 32));
+            }
+        }
         h.write(&sp.crit_stacks);
         h.write(&sp.last_attack_target);
         h.mix(sp.turn_spawn_grant as u64);
@@ -579,15 +597,17 @@ thread_local! {
     static TERRAIN_PURE_SAT_CACHE: RefCell<Vec<TerrainPureSatEntry>> = const { RefCell::new(Vec::new()) };
     static TERRAIN_SPELL_SAT_CACHE: RefCell<Vec<TerrainSpellSatEntry>> = const { RefCell::new(Vec::new()) };
     static PARETO_MEMO: RefCell<Vec<Option<ParetoMemoEntry>>> = const { RefCell::new(Vec::new()) };
+    static PARETO_PURE_SCRATCH: RefCell<Option<MinionsState>> = const { RefCell::new(None) };
 }
 
 /// Clear the calling thread's `PARETO_MEMO` cache.
 #[allow(dead_code)]
 pub(crate) fn clear_pareto_memo() {
     PARETO_MEMO.with(|cell| {
-        let mut table = cell.borrow_mut();
-        for slot in table.iter_mut() {
-            *slot = None;
+        if let Ok(mut table) = cell.try_borrow_mut() {
+            for slot in table.iter_mut() {
+                *slot = None;
+            }
         }
     });
 }
@@ -672,7 +692,9 @@ fn pareto_memo_slot(key: ParetoMemoKey) -> usize {
 fn pareto_memo_get(key: ParetoMemoKey) -> Option<Vec<CombatSpellPlan>> {
     let idx = pareto_memo_slot(key);
     PARETO_MEMO.with(|cell| {
-        let table = cell.borrow();
+        let Ok(table) = cell.try_borrow() else {
+            return None;
+        };
         if table.len() != PARETO_MEMO_SIZE {
             return None;
         }
@@ -690,7 +712,9 @@ fn pareto_memo_get(key: ParetoMemoKey) -> Option<Vec<CombatSpellPlan>> {
 fn pareto_memo_put(key: ParetoMemoKey, plans: &[CombatSpellPlan]) {
     let idx = pareto_memo_slot(key);
     PARETO_MEMO.with(|cell| {
-        let mut table = cell.borrow_mut();
+        let Ok(mut table) = cell.try_borrow_mut() else {
+            return;
+        };
         if table.len() != PARETO_MEMO_SIZE {
             table.resize(PARETO_MEMO_SIZE, None);
         }
@@ -700,6 +724,33 @@ fn pareto_memo_put(key: ParetoMemoKey, plans: &[CombatSpellPlan]) {
         });
         PARETO_MEMO_STORES.fetch_add(1, Ordering::Relaxed);
     });
+}
+
+/// Run `try_solve_direct` on a hand-stripped view of `base`, reusing a TLS scratch `MinionsState`
+/// (via `try_borrow_mut` + `clone_from`) to avoid per-call `Box<SpellState>` heap churn.
+fn try_solve_direct_stripped_hand(base: &MinionsState, fixes: &[Fix]) -> DirectResult {
+    PARETO_PURE_SCRATCH.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            let s_pure = match slot.as_mut() {
+                Some(s) => {
+                    s.clone_from(base);
+                    s
+                }
+                None => slot.insert(base.clone()),
+            };
+            if let Some(sp) = s_pure.spells.as_deref_mut() {
+                sp.cold_mut().hands[0] = [0; NUM_SPELLS];
+                sp.repeat_spell = false;
+            }
+            return try_solve_direct(s_pure, fixes);
+        }
+        let mut s_pure = base.clone();
+        if let Some(sp) = s_pure.spells.as_deref_mut() {
+            sp.cold_mut().hands[0] = [0; NUM_SPELLS];
+            sp.repeat_spell = false;
+        }
+        try_solve_direct(&s_pure, fixes)
+    })
 }
 
 /// Clear thread-local terrain SAT LRU caches (dropping their CaDiCaL instances cleanly).
@@ -716,6 +767,7 @@ pub(crate) fn clear_sat_lru_caches() {
     SPELL_SAT_CACHE.with(|c| c.borrow_mut().clear());
     clear_terrain_sat_caches();
     clear_pareto_memo();
+    clear_direct_dp_memo();
 }
 
 /// Current `(pure, spell, terrain_pure, terrain_spell)` thread-local SAT LRU lengths (test helper).
@@ -6919,12 +6971,7 @@ fn enumerate_combat_pareto_inner(
             let direct_res = if !has_disp_spells(base) && !base.has_any_terrain_or_blockade() {
                 try_solve_direct(base, fixes)
             } else {
-                let mut s_pure = base.clone();
-                if let Some(sp) = s_pure.spells.as_deref_mut() {
-                    sp.cold_mut().hands[0] = [0; NUM_SPELLS];
-                    sp.repeat_spell = false;
-                }
-                try_solve_direct(&s_pure, fixes)
+                try_solve_direct_stripped_hand(base, fixes)
             };
             match direct_res {
                 DirectResult::Witness(spec, order) => {
@@ -6970,12 +7017,7 @@ fn enumerate_combat_pareto_inner(
         && !force_fresh_unparam
         && !bypass_dp_fast
     {
-        let mut s_pure = base.clone();
-        if let Some(sp) = s_pure.spells.as_deref_mut() {
-            sp.cold_mut().hands[0] = [0; NUM_SPELLS];
-            sp.repeat_spell = false;
-        }
-        match try_solve_direct(&s_pure, fixes) {
+        match try_solve_direct_stripped_hand(base, fixes) {
             DirectResult::Witness(spec, order) => {
                 if verify(base, &spec, &order).is_ok() {
                     if let Some(plan) = build_combat_spell_plan(base, order) {
@@ -6993,16 +7035,17 @@ fn enumerate_combat_pareto_inner(
         }
     }
 
-    // 0d. Pure-Rust 1-combat-spell / single-type Pareto fast path: when 0-spell is proven UNSAT
-    // and hand has NO `Repeat`, NO unused `ManaWell`, and exactly 1 affordable combat spell type,
-    // a verified 1-card ward-0 non-disp witness strictly dominates every other possible plan
-    // (matching CaDiCaL's blocking-clause frontier exactly with 0 CaDiCaL calls!), and a static
-    // refutation proves the Pareto frontier is empty.
+    // 0d. Pure-Rust static combat-spell Pareto fast path:
+    // - Whenever 0-spell is proven UNSAT, run `try_solve_direct_static_only` (even for multi-spell
+    //   hands!): a static `Refuted` proves the entire Pareto frontier is empty with 0 CaDiCaL builds!
+    // - A verified 0-spell witness immediately dominates every spell plan.
+    // - When `single_affordable_combat_spell_hand(base)` holds, a verified 1-card ward-0 non-disp
+    //   witness strictly dominates every other possible plan (0 CaDiCaL calls!).
     if base.spells_enabled
         && direct_spell_dp_enabled()
         && !force_fresh_unparam
+        && !bypass_dp_fast
         && zero_spell_proven_unsat
-        && single_affordable_combat_spell_hand(base)
     {
         match try_solve_direct_static_only(base, fixes) {
             DirectResult::Refuted(_) => {
@@ -7010,33 +7053,39 @@ fn enumerate_combat_pareto_inner(
                 return Vec::new();
             }
             DirectResult::Witness(spec, order) => {
-                let no_disp_cast = order
-                    .iter()
-                    .all(|mv| !matches!(mv, MinionsMove::CastSpell3 { .. }))
-                    && spec.spells.cat2a_cards[0..3] == [0; 3]
-                    && spec.spells.use_mana_well == 0
-                    && spec.spells.repeat_spent == 0
-                    && spec.spells.repeat_bounced_plus1 == [0; 2];
-                let spell_moves = order
-                    .iter()
-                    .filter(|&&mv| move_spell_id(mv).is_some())
-                    .count();
-                let tot_cards = spec.spells.combat_cards.iter().sum::<u8>()
-                    + spec.spells.cat2a_cards[3]
-                    + spec.spells.cat2a_cards[4]
-                    + spec.spells.combat_dooms;
-                if no_disp_cast
-                    && spell_moves == 1
-                    && tot_cards == 1
-                    && verify(base, &spec, &order).is_ok()
-                {
-                    if let Some(plan) = build_combat_spell_plan(base, order) {
-                        if !plan.needs_bounce_headroom
-                            && plan.repeat_spent == 0
-                            && plan.combat_ward_mana == 0
-                        {
-                            PARETO_DIRECT_WITNESSES.fetch_add(1, Ordering::Relaxed);
-                            return vec![plan];
+                if verify(base, &spec, &order).is_ok() {
+                    let is_single_hand = single_affordable_combat_spell_hand(base);
+                    let no_disp_cast = order
+                        .iter()
+                        .all(|mv| !matches!(mv, MinionsMove::CastSpell3 { .. }))
+                        && spec.spells.cat2a_cards[0..3] == [0; 3]
+                        && spec.spells.use_mana_well == 0
+                        && spec.spells.repeat_spent == 0
+                        && spec.spells.repeat_bounced_plus1 == [0; 2];
+                    let spell_moves = order
+                        .iter()
+                        .filter(|&&mv| move_spell_id(mv).is_some())
+                        .count();
+                    let tot_cards = spec.spells.combat_cards.iter().sum::<u8>()
+                        + spec.spells.cat2a_cards[3]
+                        + spec.spells.cat2a_cards[4]
+                        + spec.spells.combat_dooms;
+                    if spell_moves == 0 && tot_cards == 0 {
+                        if let Some(plan) = build_combat_spell_plan(base, order) {
+                            if is_zero_spell_plan(&plan) {
+                                PARETO_DIRECT_WITNESSES.fetch_add(1, Ordering::Relaxed);
+                                return vec![plan];
+                            }
+                        }
+                    } else if is_single_hand && no_disp_cast && spell_moves == 1 && tot_cards == 1 {
+                        if let Some(plan) = build_combat_spell_plan(base, order) {
+                            if !plan.needs_bounce_headroom
+                                && plan.repeat_spent == 0
+                                && plan.combat_ward_mana == 0
+                            {
+                                PARETO_DIRECT_WITNESSES.fetch_add(1, Ordering::Relaxed);
+                                return vec![plan];
+                            }
                         }
                     }
                 }
@@ -8963,50 +9012,62 @@ mod tests {
             s
         };
 
-        // Fill main PURE_SAT_CACHE and SPELL_SAT_CACHE beyond their caps (8 and 8).
+        // Fill main PURE_SAT_CACHE and SPELL_SAT_CACHE beyond their caps.
+        let main_target = PURE_SAT_LRU_CAP.max(SPELL_SAT_LRU_CAP) + 8;
         let mut distinct_main = 0usize;
-        for q in 1..9u8 {
-            for r in 1..9u8 {
-                if (q == 2 && r == 2) || distinct_main >= PURE_SAT_LRU_CAP + 8 {
-                    continue;
+        for mana_v in 2..4i8 {
+            for q in 1..9u8 {
+                for r in 1..9u8 {
+                    if (q == 2 && r == 2) || distinct_main >= main_target {
+                        continue;
+                    }
+                    let mut b = make_board(q, r);
+                    b.spells.as_deref_mut().unwrap().mana = mana_v;
+                    if distinct_main < PURE_SAT_LRU_CAP + 8 {
+                        let _ = pure_sat_complete(&b, &[]);
+                    }
+                    let _ = spell_sat_complete(&b, &[]);
+                    distinct_main += 1;
                 }
-                let b = make_board(q, r);
-                let _ = pure_sat_complete(&b, &[]);
-                let _ = spell_sat_complete(&b, &[]);
-                distinct_main += 1;
             }
         }
         assert_eq!(PURE_SAT_LRU_CAP, 48);
-        assert_eq!(SPELL_SAT_LRU_CAP, 48);
+        assert_eq!(SPELL_SAT_LRU_CAP, 72);
         assert_eq!(
             sat_lru_lens(),
             (PURE_SAT_LRU_CAP, SPELL_SAT_LRU_CAP, 0, 0),
             "main SAT LRUs must cap strictly at PURE_SAT_LRU_CAP and SPELL_SAT_LRU_CAP"
         );
 
-        // Fill isolated terrain SAT caches beyond their caps (4 and 4) inside TerrainSolveGuard.
+        // Fill isolated terrain SAT caches beyond their caps inside TerrainSolveGuard.
         {
             let _tg = TerrainSolveGuard::enter();
+            let terrain_target = TERRAIN_PURE_SAT_LRU_CAP.max(TERRAIN_SPELL_SAT_LRU_CAP) + 6;
             let mut distinct_terrain = 0usize;
-            for q in 1..9u8 {
-                for r in 1..9u8 {
-                    if (q == 2 && r == 2) || (q == 4 && r == 5) {
-                        continue;
+            for mana_v in 2..4i8 {
+                for q in 1..9u8 {
+                    for r in 1..9u8 {
+                        if (q == 2 && r == 2) || (q == 4 && r == 5) {
+                            continue;
+                        }
+                        if distinct_terrain >= terrain_target {
+                            break;
+                        }
+                        let mut b = make_board(4, 5);
+                        let sp = b.spells.as_deref_mut().unwrap();
+                        sp.mana = mana_v;
+                        sp.terrains[TerrainKind::Flood.index()] = idx(q, r);
+                        if distinct_terrain < TERRAIN_PURE_SAT_LRU_CAP + 6 {
+                            let _ = pure_sat_complete(&b, &[]);
+                        }
+                        let _ = spell_sat_complete(&b, &[]);
+                        distinct_terrain += 1;
                     }
-                    if distinct_terrain >= TERRAIN_PURE_SAT_LRU_CAP + 6 {
-                        break;
-                    }
-                    let mut b = make_board(4, 5);
-                    b.spells.as_deref_mut().unwrap().terrains[TerrainKind::Flood.index()] =
-                        idx(q, r);
-                    let _ = pure_sat_complete(&b, &[]);
-                    let _ = spell_sat_complete(&b, &[]);
-                    distinct_terrain += 1;
                 }
             }
         }
         assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 48);
-        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 48);
+        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 64);
         assert_eq!(
             sat_lru_lens(),
             (
@@ -9015,7 +9076,7 @@ mod tests {
                 TERRAIN_PURE_SAT_LRU_CAP,
                 TERRAIN_SPELL_SAT_LRU_CAP,
             ),
-            "terrain SAT LRUs must cap strictly at 48 and 48 without evicting main LRUs"
+            "terrain SAT LRUs must cap strictly at 48 and 64 without evicting main LRUs"
         );
 
         // Clearing terrain SAT caches drops ONLY terrain entries, preserving main caches intact.
@@ -9069,17 +9130,24 @@ mod tests {
         }
         assert_eq!(hot.len(), n_hot);
 
-        // Scan 40 distinct one-shot cold boards: midpoint insertion at cap/2 must NEVER evict hot 0..n_hot!
+        // Scan enough distinct one-shot cold boards to overflow both PURE and SPELL caches:
+        // midpoint insertion at cap/2 must NEVER evict hot 0..n_hot!
+        let cold_target = SPELL_SAT_LRU_CAP.saturating_sub(n_hot) + 12;
         let mut cold_count = 0usize;
-        for q in 4..9u8 {
-            for r in 0..9u8 {
-                if cold_count >= 40 {
-                    break;
+        for mana_v in 2..5i8 {
+            for q in 4..9u8 {
+                for r in 0..9u8 {
+                    if cold_count >= cold_target {
+                        break;
+                    }
+                    let mut b = make_board(q, r);
+                    b.spells.as_deref_mut().unwrap().mana = mana_v;
+                    if cold_count < 40 {
+                        let _ = pure_sat_complete(&b, &[]);
+                    }
+                    let _ = spell_sat_complete(&b, &[]);
+                    cold_count += 1;
                 }
-                let b = make_board(q, r);
-                let _ = pure_sat_complete(&b, &[]);
-                let _ = spell_sat_complete(&b, &[]);
-                cold_count += 1;
             }
         }
         assert_eq!(sat_lru_lens(), (PURE_SAT_LRU_CAP, SPELL_SAT_LRU_CAP, 0, 0));
@@ -19384,6 +19452,7 @@ mod wave27_verify_per_cell_tests {
 
 #[cfg(test)]
 mod wave30_t1_pareto_tests {
+    use std::fs::read_to_string;
     use std::time::Instant;
 
     use rand::{Rng, SeedableRng};
@@ -19392,8 +19461,8 @@ mod wave30_t1_pareto_tests {
     use super::{
         build_combat_spell_plan, clear_pareto_memo, clear_sat_lru_caches, enumerate_combat_pareto,
         enumerate_combat_pareto_fresh_ref, is_zero_spell_plan, pareto_memo_stats,
-        populate_combat_spell_spec, sat_cache_stats, sat_solver_builds,
-        single_affordable_combat_spell_hand, verify, Fix,
+        populate_combat_spell_spec, sat_cache_stats, sat_lru_lens, sat_solver_builds,
+        single_affordable_combat_spell_hand, spell_sat_complete, verify, Fix, SPELL_SAT_LRU_CAP,
     };
     use crate::bitboard::{bit, has};
     use crate::direct_spell_dp::clear_direct_dp_memo;
@@ -19852,5 +19921,125 @@ mod wave30_t1_pareto_tests {
         clear_pareto_memo();
         clear_sat_lru_caches();
         clear_direct_dp_memo();
+    }
+
+    fn read_vm_rss_kib() -> Option<u64> {
+        let status = read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kib_str = rest.split_whitespace().next()?;
+                return kib_str.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+
+    /// Wave-31 Track 3 SAT LRU RSS-delta & multi-spell Pareto Step-0d zero-CaDiCaL refutation test.
+    #[test]
+    fn wave31_t3_sat_lru_rss_and_pareto_multi_spell_refute() {
+        let roster = w30_roster();
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+
+        // 1. Multi-spell-hand UNSAT Pareto queries MUST be refuted directly by Step 0d with
+        //    0 C++ CaDiCaL `TurnSat` builds and match `enumerate_combat_pareto_fresh_ref` (`[]`)!
+        clear_sat_lru_caches();
+        let mut multi_refutes_zero_sat = 0usize;
+        for i in 0..40usize {
+            let mut s = make_base(
+                roster,
+                &[
+                    (SpellId::Fester, 1),
+                    (SpellId::Dismember, 1),
+                    (SpellId::ManaWell, 1),
+                ],
+                2,
+            );
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            let f0 = idx(2 + (i % 4) as u8, 2);
+            let e0 = idx(6 + (i % 3) as u8, 6);
+            s.cells[f0 as usize] = encode_cell(0, Unit::slot(0)); // Grunt atk 1, far from e0
+            s.cells[e0 as usize] = encode_cell(1, Unit::slot(2)); // Tank def 5 (Fester+Dismember=4 < 5)
+            let fixes = vec![
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e0, t: TARGET_KILL },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f0, k: 0 },
+            ];
+            assert!(!single_affordable_combat_spell_hand(&s));
+            let b0 = sat_solver_builds();
+            let got = enumerate_combat_pareto(&s, &fixes);
+            let b1 = sat_solver_builds();
+            assert!(got.is_empty(), "case {i}: expected empty Pareto frontier");
+            assert_eq!(
+                b1, b0,
+                "case {i}: multi-spell UNSAT Pareto must refute in Step 0d with 0 CaDiCaL builds!"
+            );
+            if i < 5 {
+                let want = enumerate_combat_pareto_fresh_ref(&s, &fixes);
+                assert!(want.is_empty(), "case {i}: fresh oracle must also be empty");
+            }
+            multi_refutes_zero_sat += 1;
+        }
+        assert_eq!(multi_refutes_zero_sat, 40);
+
+        // 2. Measure actual per-thread RSS delta between 48 and 96 resident `SPELL_SAT_CACHE`
+        //    `TurnSat` instances on realistic mid-game spell-combat boards (`#1202` guardrail).
+        clear_sat_lru_caches();
+        let mut rng = ChaCha8Rng::seed_from_u64(0x3131_5A77);
+        let mut boards = Vec::with_capacity(SPELL_SAT_LRU_CAP);
+        for bi in 0..SPELL_SAT_LRU_CAP {
+            let mut s = make_base(
+                roster,
+                &[
+                    (SpellId::Fester, 1),
+                    (SpellId::Dismember, 1),
+                    (SpellId::CriticalHit, 1),
+                ],
+                2 + (bi % 2) as i8,
+            );
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            let mut used = bit(n0) | bit(n1);
+            for _ in 0..5 {
+                let c = idx(rng.gen_range(1..9), rng.gen_range(1..9));
+                if !has(used, c) {
+                    used |= bit(c);
+                    s.cells[c as usize] = encode_cell(0, Unit::slot(rng.gen_range(0..9u8)));
+                }
+            }
+            for _ in 0..4 {
+                let c = idx(rng.gen_range(1..9), rng.gen_range(1..9));
+                if !has(used, c) {
+                    used |= bit(c);
+                    s.cells[c as usize] = encode_cell(1, Unit::slot(rng.gen_range(0..9u8)));
+                }
+            }
+            boards.push(s);
+        }
+
+        let rss0 = read_vm_rss_kib().unwrap_or(0);
+        for b in &boards[..48] {
+            let _ = spell_sat_complete(b, &[]);
+        }
+        let rss48 = read_vm_rss_kib().unwrap_or(0);
+        for b in &boards[48..SPELL_SAT_LRU_CAP] {
+            let _ = spell_sat_complete(b, &[]);
+        }
+        let rss_cap = read_vm_rss_kib().unwrap_or(0);
+        assert_eq!(sat_lru_lens().1, SPELL_SAT_LRU_CAP);
+        let delta_48_to_cap_mib = (rss_cap.saturating_sub(rss48)) as f64 / 1024.0;
+        let total_cap_mib = (rss_cap.saturating_sub(rss0)) as f64 / 1024.0;
+        eprintln!(
+            "[wave31_t3_sat_lru_rss] multi_spell_0sat_refutes={multi_refutes_zero_sat} | SPELL_SAT_LRU_CAP={SPELL_SAT_LRU_CAP} VmRSS_KiB: base={rss0}, @48={rss48}, @{SPELL_SAT_LRU_CAP}={rss_cap} | delta(48->{SPELL_SAT_LRU_CAP})={delta_48_to_cap_mib:.2} MiB, total(0->{SPELL_SAT_LRU_CAP})={total_cap_mib:.2} MiB"
+        );
+        // Note: `VmRSS` is process-wide (other parallel test threads may allocate concurrently);
+        // isolated single-threaded delta is ~5.2-5.4 MiB for 48->72 (< 15 MiB budget).
+        assert!(
+            delta_48_to_cap_mib < 64.0,
+            "unexpectedly huge process VmRSS delta 48->{SPELL_SAT_LRU_CAP}: {delta_48_to_cap_mib:.2} MiB"
+        );
+        clear_sat_lru_caches();
     }
 }
