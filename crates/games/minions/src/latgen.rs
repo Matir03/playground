@@ -1044,12 +1044,26 @@ pub struct GenConfig {
     pub spells_wave: u8,
     /// Paired-CRN PIMC root determinization count `K` for Spell Era self-play & rooted T2 (`1` = legacy single-world).
     pub spells_det_k: usize,
+    /// Opt-in rooted T2 determinization count override (`0` = inherit `spells_det_k`; `1` = single-world; `>= 2` = `K` paired-CRN worlds).
+    pub rooted_det_k: usize,
 }
 
 impl GenConfig {
     #[inline]
     pub fn carryover_enabled(&self) -> bool {
         self.carryover_in.is_some() || self.carryover_out.is_some()
+    }
+
+    /// Effective paired-CRN PIMC determinization count `K` for rooted tier-2 searches.
+    /// Returns `self.rooted_det_k` when nonzero, otherwise inherits `self.spells_det_k` (clamped `>= 1`).
+    #[inline]
+    pub fn effective_rooted_det_k(&self) -> usize {
+        let raw = if self.rooted_det_k > 0 {
+            self.rooted_det_k
+        } else {
+            self.spells_det_k
+        };
+        raw.max(1)
     }
 }
 
@@ -5568,16 +5582,13 @@ impl Worker<'_> {
         lat.canon_spawns = self.cfg.t1.canon_spawns;
         lat.incremental = true;
         lat.trunk = trunk;
-        if lat.start.base.spells_enabled && self.cfg.spells_det_k > 1 {
+        let rk = self.cfg.effective_rooted_det_k();
+        if lat.start.base.spells_enabled && rk > 1 {
             let seed = self.cfg.seed
                 ^ lat.start.salt
                 ^ u64::from(lat.start.base.turn).wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 ^ 0xA1A2_51E1_1D37_0001;
-            let worlds = lat
-                .start
-                .base
-                .state
-                .sample_spell_worlds(self.cfg.spells_det_k, seed);
+            let worlds = lat.start.base.state.sample_spell_worlds(rk, seed);
             let keep_sinks = self.cfg.rooted_keep > 0 && self.cfg.rank_visits > 0;
             lat.set_spell_worlds(worlds, keep_sinks);
         }
@@ -11998,6 +12009,7 @@ mod tests {
             necro_used_sample_prob: 0.0,
             spells_wave: 0,
             spells_det_k: 1,
+            rooted_det_k: 0,
         }
     }
 
@@ -20160,5 +20172,103 @@ mod wave28_latgen_tests {
             assert_eq!(got.2, want.2);
             assert_eq!(got.3, want.3);
         }
+    }
+
+    #[test]
+    fn w34_rooted_det_k_default_inherits_and_override_applies() {
+        let dir = temp_dir().join(format!("minions_w34_rooted_det_k_{}", process_id()));
+        let t1_dir = dir.join("t1");
+        let t2_dir = dir.join("t2");
+        let _ = create_dir_all(&t1_dir);
+        let _ = create_dir_all(&t2_dir);
+
+        let base = MinionsState::with_bid(2).with_spells_wave(6, 34_001);
+        assert!(base.spells_enabled);
+        let start = StepState::begin(&base, 34_001);
+
+        // 1. Default `rooted_det_k == 0` inherits `spells_det_k == 4` identically.
+        let mut cfg_inherit = base_cfg(dir.clone());
+        cfg_inherit.spells_wave = 6;
+        cfg_inherit.spells_det_k = 4;
+        cfg_inherit.rooted_det_k = 0;
+        assert_eq!(cfg_inherit.effective_rooted_det_k(), 4);
+        let c = GenCounters::default();
+        let wk_inherit = make_worker(&cfg_inherit, 0, true, 0, &t1_dir, &t2_dir, &c);
+        assert_eq!(wk_inherit.t1_params().spells_det_k, 4);
+        let lat_inherit = wk_inherit.make_rooted_lattice(start.clone(), None).unwrap();
+        assert_eq!(
+            lat_inherit.spell_worlds.len(),
+            4,
+            "rooted_det_k == 0 must inherit spells_det_k == 4"
+        );
+        let expected_seed = cfg_inherit.seed
+            ^ start.salt
+            ^ u64::from(start.base.turn).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ 0xA1A2_51E1_1D37_0001;
+        let expected_worlds = start.base.state.sample_spell_worlds(4, expected_seed);
+        assert_eq!(lat_inherit.spell_worlds, expected_worlds);
+
+        // 2. Opt-in `rooted_det_k == 1` keeps self-play T1 at K=4 while rooted T2 uses 1 determinized world cleanly.
+        let mut cfg_one = cfg_inherit.clone();
+        cfg_one.rooted_det_k = 1;
+        assert_eq!(cfg_one.effective_rooted_det_k(), 1);
+        let wk_one = make_worker(&cfg_one, 0, true, 0, &t1_dir, &t2_dir, &c);
+        assert_eq!(wk_one.t1_params().spells_det_k, 4);
+        let mut lat_one = wk_one.make_rooted_lattice(start.clone(), None).unwrap();
+        assert!(
+            lat_one.spell_worlds.is_empty(),
+            "rooted_det_k == 1 must run rooted T2 on a single determinized world (no multi-world vector)"
+        );
+        let mut cur = Cursor::at(0, 0.0);
+        for _ in 0..16 {
+            match lat_one.advance(&mut cur, 1.5).unwrap() {
+                Need::Expand(n) => {
+                    let nk = lat_one.nodes[n as usize].kids.len();
+                    lat_one.feed_expand(
+                        n,
+                        &ExpandOut {
+                            logits: vec![0.0; nk],
+                            values: vec![0.5; nk],
+                            value: 0.5,
+                            energy: 0.0,
+                            trunk: None,
+                        },
+                    );
+                }
+                Need::Value(n) => {
+                    lat_one.feed_value(
+                        n,
+                        &ValueOut {
+                            v: 0.5,
+                            trunk: None,
+                        },
+                    );
+                }
+                Need::Done { .. } | Need::Dead => cur = Cursor::at(0, 0.0),
+                Need::Wait | Need::Prepare(_) | Need::Child(_, _) => {}
+            }
+        }
+        lat_one.abandon(&mut cur);
+
+        // 3. Opt-in `rooted_det_k == 2` overrides rooted T2 to K=2 while keeping T1 at K=4.
+        let mut cfg_two = cfg_inherit.clone();
+        cfg_two.rooted_det_k = 2;
+        assert_eq!(cfg_two.effective_rooted_det_k(), 2);
+        let wk_two = make_worker(&cfg_two, 0, true, 0, &t1_dir, &t2_dir, &c);
+        assert_eq!(wk_two.t1_params().spells_det_k, 4);
+        let lat_two = wk_two.make_rooted_lattice(start, None).unwrap();
+        assert_eq!(
+            lat_two.spell_worlds.len(),
+            2,
+            "rooted_det_k == 2 must attach exactly 2 paired-CRN worlds"
+        );
+
+        // 4. Non-spell legacy boards never attach spell_worlds regardless of rooted_det_k.
+        let legacy_base = MinionsState::with_bid(0);
+        let legacy_start = StepState::begin(&legacy_base, 34_002);
+        let lat_legacy = wk_two.make_rooted_lattice(legacy_start, None).unwrap();
+        assert!(lat_legacy.spell_worlds.is_empty());
+
+        let _ = remove_dir_all(&dir);
     }
 }

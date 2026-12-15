@@ -24917,21 +24917,48 @@ mod tests {
     #[test]
     fn trt_trimmed_production_buckets_preserve_max_limits_no_overflow() {
         let b1_board = parse_bucket_list("32,64,128", true);
-        let b1_world = parse_bucket_list("64,256", true);
-        let b2 = parse_t2_bucket_list("32:2048,128:8192,256:16384", DEFAULT_CG_KIDS_ARB, true);
+        let b1_world = parse_bucket_list("64,128,256", true);
+        let b2 = parse_t2_bucket_list(
+            "32:2048,64:4096,128:8192,192:8192,256:16384",
+            DEFAULT_CG_KIDS_ARB,
+            true,
+        );
         let b2e = parse_bucket_list("64", true);
         assert_eq!(b1_board, vec![32, 64, 128]);
-        assert_eq!(b1_world, vec![64, 256]);
-        assert_eq!(b2, vec![(32, 2048), (128, 8192), (256, 16384)]);
+        assert_eq!(b1_world, vec![64, 128, 256]);
+        assert_eq!(
+            b2,
+            vec![
+                (32, 2048),
+                (64, 4096),
+                (128, 8192),
+                (192, 8192),
+                (256, 16384),
+            ]
+        );
         assert_eq!(b2e, vec![64]);
-        // Max limits are 100% preserved across all 4 roles (15 -> 9 engines, 0 new overflow).
-        assert_eq!(b1_board.len() + b1_world.len() + b2.len() + b2e.len(), 9);
+        // Exact 12-engine production bucket config (3 + 3 + 5 + 1), max limits preserved, 0 overflow.
+        assert_eq!(b1_board.len() + b1_world.len() + b2.len() + b2e.len(), 12);
         assert_eq!(b1_board.last().copied(), Some(128));
         assert_eq!(b1_world.last().copied(), Some(256));
         assert_eq!(b2.last().copied(), Some((256, 16384)));
         assert_eq!(b2e.last().copied(), Some(64));
 
-        // Dropping 64:4096 and 192:8192 routes cleanly to 128:8192 and 256:16384 (zero plain fallback).
+        // Zero plain-graph fallback across all 4 roles up to max limits, and middle buckets hit directly.
+        let pick_1d = |buckets: &[usize], rows: usize| -> Option<usize> {
+            buckets.iter().copied().find(|&br| br >= rows)
+        };
+        assert_eq!(pick_1d(&b1_board, 1), Some(32));
+        assert_eq!(pick_1d(&b1_board, 32), Some(32));
+        assert_eq!(pick_1d(&b1_board, 64), Some(64));
+        assert_eq!(pick_1d(&b1_board, 128), Some(128));
+        assert_eq!(pick_1d(&b1_world, 1), Some(64));
+        assert_eq!(pick_1d(&b1_world, 64), Some(64));
+        assert_eq!(pick_1d(&b1_world, 128), Some(128));
+        assert_eq!(pick_1d(&b1_world, 256), Some(256));
+        assert_eq!(pick_1d(&b2e, 1), Some(64));
+        assert_eq!(pick_1d(&b2e, 64), Some(64));
+
         let pick = |rows: usize, kids: usize| -> Option<(usize, usize)> {
             b2.iter()
                 .copied()
@@ -24939,9 +24966,9 @@ mod tests {
                 .min_by_key(|&(br, bk)| t2_bucket_cost(br, bk))
         };
         assert_eq!(pick(32, 2048), Some((32, 2048)));
-        assert_eq!(pick(64, 4096), Some((128, 8192)));
+        assert_eq!(pick(64, 4096), Some((64, 4096)));
         assert_eq!(pick(128, 8192), Some((128, 8192)));
-        assert_eq!(pick(192, 8192), Some((256, 16384)));
+        assert_eq!(pick(192, 8192), Some((192, 8192)));
         assert_eq!(pick(192, 10000), Some((256, 16384)));
         assert_eq!(pick(256, 16384), Some((256, 16384)));
     }
