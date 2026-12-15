@@ -2324,6 +2324,10 @@ pub struct StepState {
     /// Set if [`Self::finish_moves`] failed in release builds so the state is classified as
     /// `Kind::Dead` rather than emitting a bogus `winner == 0` terminal draw.
     pub(crate) invalid: bool,
+    /// True ONLY when `settle_with_mode_ex` deferred `pcb_partial_witness_tri` for a
+    /// `fast_accepted_pcb && !has_portal` child with >=2 O(1)-plausible options; cleared on
+    /// expansion by [`Self::ensure_pcb_fast_for_prepare`]. Fits in existing struct padding (0B).
+    pcb_fast_deferred: bool,
     /// Turn counter of the search root (used ONLY in [`Self::terminal_value`] so no-cap
     /// searches and `turns_left > MAX_TURNS` tiebreaks measure depth from the current root).
     pub root_turn: u16,
@@ -2406,8 +2410,13 @@ pub(crate) enum LazyPcbPrecheck {
         capped: bool,
     },
     /// Feasible (O(1) fast-accept or `pcb_partial_witness_lazy_tier1`), carrying the optional
-    /// precomputed witness so applying it skips Tier-1 completely.
-    Feasible(Option<PcbFastWitness>),
+    /// precomputed witness so applying it skips Tier-1 completely, plus `fast_accepted` (`true`
+    /// iff deterministically fast-accepted from parent's `pcb_fast` so `settle_with_mode_ex` can
+    /// defer `pcb_partial_witness_tri` until expansion).
+    Feasible {
+        wit: Option<PcbFastWitness>,
+        fast_accepted: bool,
+    },
 }
 
 /// Stack-sized payload for offloading a non-DONE lazy `Stage::PostCombatBoard` Tier-1 check onto a
@@ -2425,8 +2434,12 @@ pub(crate) enum LazyPcbJobPlan {
     NotApplicable,
     /// Dead in O(1) without cloning `StepState` or dispatching a worker job.
     Dead { exact_infeasible: bool },
-    /// O(1) `is_fast_accepted_pcb_option` hit with optional cached child witness.
-    FastAccepted(Option<PcbFastWitness>),
+    /// O(1) `is_fast_accepted_pcb_option` hit with optional cached child witness and deterministic
+    /// `det_fast_accepted` flag (identical to `LazyPcbPrecheck::Feasible { fast_accepted, .. }`).
+    FastAccepted {
+        wit: Option<PcbFastWitness>,
+        det_fast_accepted: bool,
+    },
     /// Cache miss: offload `pcb_partial_witness_lazy_tier1` via `LazyPcbWorkerProbe` (ZERO clones).
     NeedsWorkerProbe(LazyPcbWorkerProbe),
 }
@@ -2526,10 +2539,38 @@ impl StepPoolBatch<'_> {
     }
 }
 
+thread_local! {
+    /// Set to `true` on the background drop-reaper thread so `PooledState::drop`,
+    /// `with_step_pool_batch`, `Lattice::drop`, and `ScacheBuf` never leak recycled allocations
+    /// into dead reaper TLS pools.
+    static IS_REAPER_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+pub(crate) fn is_reaper_thread() -> bool {
+    IS_REAPER_THREAD.try_with(Cell::get).unwrap_or(false)
+}
+
+#[inline]
+pub(crate) fn set_reaper_thread(v: bool) {
+    let _ = IS_REAPER_THREAD.try_with(|c| c.set(v));
+}
+
+#[cfg(test)]
+pub(crate) fn step_pool_len() -> usize {
+    STEP_POOL
+        .try_with(|p| p.try_borrow().map_or(0, |v| v.len()))
+        .unwrap_or(0)
+}
+
 /// Run `f` with a single borrow of TLS `STEP_POOL` (gracefully falling back to direct `drop`
-/// during thread destruction or re-entrant borrows if `STEP_POOL` is already mutably borrowed).
+/// during thread destruction, on the background drop-reaper thread, or on re-entrant borrows).
 #[inline]
 pub(crate) fn with_step_pool_batch<R>(f: impl FnOnce(&mut StepPoolBatch<'_>) -> R) -> R {
+    if is_reaper_thread() {
+        let mut batch = StepPoolBatch { pool: None };
+        return f(&mut batch);
+    }
     let mut f = Some(f);
     match STEP_POOL.try_with(|p| {
         let mut batch = StepPoolBatch {
@@ -2590,6 +2631,7 @@ impl Drop for PooledState {
             flipped: _,
             lists_ready: _,
             invalid: _,
+            pcb_fast_deferred: _,
             root_turn: _,
             spec: _,
             enemies: _,
@@ -2617,13 +2659,15 @@ impl Drop for PooledState {
             drop_in_place(raw);
             let uninit: Box<MaybeUninit<StepState>> =
                 Box::from_raw(raw.cast::<MaybeUninit<StepState>>());
-            let _ = STEP_POOL.try_with(|p| {
-                if let Ok(mut pool) = p.try_borrow_mut() {
-                    if pool.len() < STEP_POOL_CAP {
-                        pool.push(uninit);
+            if !is_reaper_thread() {
+                let _ = STEP_POOL.try_with(|p| {
+                    if let Ok(mut pool) = p.try_borrow_mut() {
+                        if pool.len() < STEP_POOL_CAP {
+                            pool.push(uninit);
+                        }
                     }
-                }
-            });
+                });
+            }
         }
     }
 }
@@ -2958,8 +3002,14 @@ fn resolve_terrain_verdict_for_pcb(
             if sched.needs_mana_well {
                 fc_spec.spells.use_mana_well = 1;
             }
-            if let Ok((s_cs, _)) = realize_combat_with_cspell(base, fc_spec) {
-                out.post_state = s_cs;
+            if let Ok((s_cs, acts)) = realize_combat_with_cspell(base, fc_spec) {
+                if let Some(ext) = extract_combat_plan_spends(base, &acts, true) {
+                    fill_ext(&mut out, ext);
+                } else {
+                    out.post_state = s_cs;
+                }
+            } else if let Some(ext) = extract_combat_plan_spends(base, &sched.actions, true) {
+                fill_ext(&mut out, ext);
             } else {
                 out.post_state = sched.end_state;
             }
@@ -3340,6 +3390,7 @@ impl StepState {
             flipped,
             lists_ready: terminal || pick_necro,
             invalid: false,
+            pcb_fast_deferred: false,
             root_turn,
             spec: TurnSpec::empty(),
             enemies: CellList::new(),
@@ -3525,7 +3576,13 @@ impl StepState {
         allow_lazy_pcb_dead: bool,
         precomputed_pcb_witness: Option<PcbFastWitness>,
     ) {
-        self.settle_with_mode_ex(lazy_next, allow_lazy_pcb_dead, precomputed_pcb_witness, false);
+        self.settle_with_mode_ex(
+            lazy_next,
+            allow_lazy_pcb_dead,
+            precomputed_pcb_witness,
+            false,
+            false,
+        );
     }
 
     fn settle_with_mode_ex(
@@ -3534,6 +3591,7 @@ impl StepState {
         mut allow_lazy_pcb_dead: bool,
         mut precomputed_pcb_witness: Option<PcbFastWitness>,
         mut witness_certified_pcb: bool,
+        mut fast_accepted_pcb: bool,
     ) {
         loop {
             if self.invalid || !self.lists_ready {
@@ -3626,6 +3684,18 @@ impl StepState {
                                     self.pcb_fast = PcbFastAccept::from_witness(w).map(Arc::new);
                                     return;
                                 }
+                                let has_portal =
+                                    ctx.budget.c_portal > 0 && ctx.budget.phi_budget > 0;
+                                if fast_accepted_pcb && !has_portal {
+                                    // Child is already certified Feasible by parent's verified
+                                    // `PcbPlan` witness and has >=2 O(1)-plausible options on a
+                                    // non-portal board: defer `pcb_partial_witness_tri` until
+                                    // `prepare_inner` expansion so unexpanded leaves pay 0
+                                    // witness-solve CPU while preserving exact cold == warm
+                                    // invariance on portal boards (where Tier-0 can `Capped`).
+                                    self.pcb_fast_deferred = true;
+                                    return;
+                                }
                                 let nm = self.pcb_necro_move();
                                 if !allow_lazy_pcb_dead
                                     && nm == NO_MOVE
@@ -3703,6 +3773,7 @@ impl StepState {
                     }
                     allow_lazy_pcb_dead = false;
                     witness_certified_pcb = false;
+                    fast_accepted_pcb = false;
                     if opts.len() == 1 && !lazy_has_more {
                         let (choice, cell) = opts[0];
                         self.apply_pcb_choice_inner(choice, cell);
@@ -4633,13 +4704,42 @@ impl StepState {
                     if sched.needs_mana_well {
                         cspec.spells.use_mana_well = 1;
                     }
-                    if let Ok((st_after, _)) = realize_combat_with_cspell(&self.base, &cspec) {
-                        let st_post = if st_after.winner == 0 && st_after.phase == PHASE_ATTACK {
-                            Minions::apply(&st_after, &MinionsMove::EndPhase)
+                    let mut apply_sched_ext = |ext: ExtractedCombatSpends| {
+                        combat_cards = ext.combat_cards;
+                        combat_repeat_spent = ext.repeat_spent;
+                        combat_repeat_bounced = ext.repeat_bounced_plus1;
+                        combat_ward_mana = ext.extra.combat_ward_mana;
+                        combat_dooms = ext.extra.combat_dooms;
+                        combat_doom_ward = ext.extra.combat_doom_ward_mana;
+                        for i in 0..5 {
+                            combat_cat2a[i] = ext.extra.combat_cat2a_nondisp[i]
+                                .saturating_add(ext.extra.combat_cat2a_disp[i]);
+                        }
+                        combat_cat2a_fixed = combat_cat2a;
+                        combat_delta_after_no_well = ext.extra.delta_after_no_well;
+                        combat_delta_after_with_well = ext.extra.delta_after_with_well;
+                        combat_disps = ext.combat_disps;
+                        let mut st_p = ext.post_state;
+                        if st_p.winner == 0 && st_p.phase == PHASE_ATTACK && !st_p.spawn_locked {
+                            st_p = Minions::apply(&st_p, &MinionsMove::EndPhase);
+                        }
+                        post_opt = Some(st_p);
+                    };
+                    if let Ok((st_after, acts)) = realize_combat_with_cspell(&self.base, &cspec) {
+                        if let Some(ext) = extract_combat_plan_spends(&self.base, &acts, false) {
+                            apply_sched_ext(ext);
                         } else {
-                            st_after
-                        };
-                        post_opt = Some(st_post);
+                            let st_post = if st_after.winner == 0 && st_after.phase == PHASE_ATTACK {
+                                Minions::apply(&st_after, &MinionsMove::EndPhase)
+                            } else {
+                                st_after
+                            };
+                            post_opt = Some(st_post);
+                        }
+                    } else if let Some(ext) =
+                        extract_combat_plan_spends(&self.base, &sched.actions, false)
+                    {
+                        apply_sched_ext(ext);
                     } else {
                         let st_post = if sched.end_state.winner == 0
                             && sched.end_state.phase == PHASE_ATTACK
@@ -5719,6 +5819,7 @@ impl StepState {
             flipped: self.flipped,
             lists_ready: self.lists_ready,
             invalid: self.invalid,
+            pcb_fast_deferred: self.pcb_fast_deferred,
             root_turn: self.root_turn,
             spec: self.spec,
             enemies: self.enemies.clone(),
@@ -6412,6 +6513,7 @@ impl StepState {
             flipped: _,
             lists_ready: _,
             invalid: _,
+            pcb_fast_deferred: _,
             root_turn: _,
             spec: _,
             enemies: _,
@@ -6435,6 +6537,7 @@ impl StepState {
             addr_of_mut!((*p).flipped).write(self.flipped);
             addr_of_mut!((*p).lists_ready).write(self.lists_ready);
             addr_of_mut!((*p).invalid).write(self.invalid);
+            addr_of_mut!((*p).pcb_fast_deferred).write(false);
             addr_of_mut!((*p).root_turn).write(self.root_turn);
             addr_of_mut!((*p).spec).write(self.spec);
             self.enemies.copy_to_uninit(addr_of_mut!((*p).enemies));
@@ -6489,6 +6592,7 @@ impl StepState {
             flipped: self.flipped,
             lists_ready: self.lists_ready,
             invalid: self.invalid,
+            pcb_fast_deferred: false,
             root_turn: self.root_turn,
             spec: self.spec,
             enemies: self.enemies.clone(),
@@ -7545,6 +7649,105 @@ impl StepState {
     /// O(1) sound fast-accept check for a single `PostCombatBoard` option `(choice, cell)` using
     /// the cached parent `PcbFastAccept` (either from `StepState::pcb_fast` or `PCB_FAST_CACHE`).
     #[inline]
+    /// Deterministic O(1) fast-accept check using ONLY parent's in-state `fast_opt` (never reading
+    /// warm-only `PCB_FAST_CACHE`). Used to gate `settle_with_mode_ex` witness deferral identically
+    /// across cold and warm caches.
+    fn is_fast_accepted_pcb_option_det(
+        &self,
+        choice: u8,
+        cell: u8,
+        fast_opt: Option<&PcbFastAccept>,
+    ) -> bool {
+        let Some(f) = fast_opt else {
+            return false;
+        };
+        let Some(ctx) = self.pcb_ctx() else {
+            return false;
+        };
+        let necro_move = self.pcb_necro_move();
+        if (1..NUM_UNITS as u8).contains(&choice) {
+            if (cell as usize) >= NUM_CELLS || self.spec.spawns[cell as usize] != 0 {
+                return false;
+            }
+            f.accepts_spawn(choice, cell)
+        } else if choice >= PCB_NECRO_BASE_CHOICE
+            && ((choice - PCB_NECRO_BASE_CHOICE) as usize) < N_OFFSETS
+        {
+            if ctx.necro_orig == NO_CELL || necro_move != NO_MOVE {
+                return false;
+            }
+            let k = choice - PCB_NECRO_BASE_CHOICE;
+            let dst = MOVE_DEST[ctx.necro_orig as usize][k as usize];
+            if dst == NO_CELL || self.spec.spawns[dst as usize] != 0 {
+                return false;
+            }
+            f.accepts_necro_dest(dst)
+        } else {
+            false
+        }
+    }
+
+    /// Compute the deferred `PcbFastAccept` witness off-thread (`&self`) for a
+    /// `Stage::PostCombatBoard` node whose witness was deferred in `settle_with_mode_ex`.
+    /// Returns `None` if `!self.pcb_fast_deferred` (nothing deferred), or `Some(fa_opt)` when
+    /// deferred (also populating `PCB_FAST_CACHE`).
+    pub(crate) fn compute_deferred_pcb_fast(&self) -> Option<Option<Arc<PcbFastAccept>>> {
+        if !self.pcb_fast_deferred {
+            return None;
+        }
+        if self.invalid
+            || self.stage != Stage::PostCombatBoard
+            || self.pcb_fast.is_some()
+            || !lazy_witness()
+        {
+            return Some(None);
+        }
+        let Some(ctx) = self.pcb_ctx() else {
+            return Some(None);
+        };
+        let nm = self.pcb_necro_move();
+        if let Some(fa) = pcb_fast_cache_lookup(ctx, nm, &self.spec.spawns) {
+            return Some(Some(Arc::new(fa)));
+        }
+        // Preserve root PCB free-necro fast-exit (`steps.rs:3630`): when `nm == NO_MOVE` and only
+        // forced spawns are committed with >=2 free Necro moves, `pcb_options_mode_with_witness`
+        // handles witness population only if `!done_plausible`.
+        let only_forced_spawns = self
+            .spec
+            .spawns
+            .iter()
+            .enumerate()
+            .all(|(c, &code)| code == 0 || ctx.forced_spawns[c] == code);
+        if nm == NO_MOVE && only_forced_spawns && self.pcb_has_two_free_necro_root_moves(ctx) {
+            return Some(None);
+        }
+        let (v, w) = pcb_partial_witness_tri(ctx, nm, &self.spec.spawns);
+        if v == PcbFeasVerdict::Feasible {
+            return Some(PcbFastAccept::from_witness(&w).map(Arc::new));
+        }
+        Some(None)
+    }
+
+    /// Apply the result of [`Self::compute_deferred_pcb_fast`] onto `self` (clearing
+    /// `pcb_fast_deferred` and installing `pcb_fast` if still `None`).
+    pub(crate) fn apply_deferred_pcb_fast(&mut self, deferred: Option<Option<Arc<PcbFastAccept>>>) {
+        let Some(fa_opt) = deferred else {
+            return;
+        };
+        self.pcb_fast_deferred = false;
+        if self.pcb_fast.is_none() {
+            self.pcb_fast = fa_opt;
+        }
+    }
+
+    /// Lazily populate `self.pcb_fast` + `PCB_FAST_CACHE` ONCE at `prepare_inner` expansion (and
+    /// on rebuilt already-`prepared` PCB parents under `LATTICE_EVICT=3`) for
+    /// `Stage::PostCombatBoard` nodes whose witness was deferred in `settle_with_mode_ex`.
+    pub(crate) fn ensure_pcb_fast_for_prepare(&mut self) {
+        let deferred = self.compute_deferred_pcb_fast();
+        self.apply_deferred_pcb_fast(deferred);
+    }
+
     fn is_fast_accepted_pcb_option(
         &self,
         choice: u8,
@@ -8944,36 +9147,9 @@ impl StepState {
                             && (touched_cs_kinds & (1u8 << ti)) == 0
                     });
                     if has_reloc_terr {
-                        // Build pre-CS base terrain board for `t = 0` validation when combat used spells (`B11b`).
-                        // Avoid cloning `self.base.state` whenever no `cs_terrain_ops` modified it yet!
-                        let combat_used_spells = self.combat_pareto().is_some()
-                            || self.spec.spells.combat_dooms > 0
-                            || self.spec.spells.n_disps > 0;
-                        let base_for_cs_owned: Option<MinionsState> =
-                            if combat_used_spells && self.spec.spells.n_cs_terrain > 0 {
-                                let mut b = self.base.state.clone();
-                                if let Some(bsp) = b.spells.as_deref_mut() {
-                                    for &op in self.spec.spells.cs_terrain_ops_slice() {
-                                        if (op.kind as usize) < NUM_TERRAINS {
-                                            bsp.terrains[op.kind as usize] =
-                                                if op.op == TERRAIN_OP_NORMALIZE {
-                                                    NO_CELL
-                                                } else {
-                                                    op.dst
-                                                };
-                                        }
-                                    }
-                                }
-                                Some(b)
-                            } else {
-                                None
-                            };
-                        let base_for_cs_ref: Option<&MinionsState> = if combat_used_spells {
-                            Some(base_for_cs_owned.as_ref().unwrap_or(&self.base.state))
-                        } else {
-                            None
-                        };
-                        let board_for_src = base_for_cs_ref.unwrap_or(post);
+                        // Always validate post-combat `CS_RELOCATE` on the live `post` board
+                        // where `Stage::CombatSpells` executes (never on pre-combat `t = 0` base).
+                        let board_for_src = post;
                         // M1: Hoist `PhiEval` legality by `(src.cards, src.raw_mana)` out of the
                         // `4 x NUM_CELLS` terrain-relocation loop.
                         let mut cs_terr_phi_0_0: Option<bool> = None;
@@ -9020,11 +9196,6 @@ impl StepState {
                             for h in 0..NUM_CELLS as u8 {
                                 if !post.is_empty_plain(h) {
                                     continue;
-                                }
-                                if let Some(b) = base_for_cs_ref {
-                                    if !b.is_empty_plain(h) {
-                                        continue;
-                                    }
                                 }
                                 let pareto: TerrainSourcePareto = select_terrain_sources(
                                     board_for_src,
@@ -9920,6 +10091,7 @@ impl StepState {
         let allow_lazy_pcb_dead =
             self.stage == Stage::PostCombatBoard && lazy_witness();
         let mut precomputed_pcb_witness: Option<PcbFastWitness> = None;
+        let mut fast_accepted_pcb = false;
         match self.stage {
             Stage::CombatSpells => {
                 if choice == CS_DONE_CHOICE {
@@ -9958,35 +10130,8 @@ impl StepState {
                             } else {
                                 ctx.phi.phi_no
                             };
-                            let combat_used_spells = self.combat_pareto().is_some()
-                                || self.spec.spells.combat_dooms > 0
-                                || self.spec.spells.n_disps > 0;
-                            let base_for_cs_owned: Option<MinionsState> =
-                                if combat_used_spells && self.spec.spells.n_cs_terrain > 0 {
-                                    let mut b = self.base.state.clone();
-                                    if let Some(bsp) = b.spells.as_deref_mut() {
-                                        for &op in self.spec.spells.cs_terrain_ops_slice() {
-                                            if (op.kind as usize) < NUM_TERRAINS {
-                                                bsp.terrains[op.kind as usize] =
-                                                    if op.op == TERRAIN_OP_NORMALIZE {
-                                                        NO_CELL
-                                                    } else {
-                                                        op.dst
-                                                    };
-                                            }
-                                        }
-                                    }
-                                    Some(b)
-                                } else {
-                                    None
-                                };
-                            let board_for_src: &MinionsState = if combat_used_spells {
-                                base_for_cs_owned.as_ref().unwrap_or(&self.base.state)
-                            } else {
-                                &post_arc
-                            };
                             let pareto = select_terrain_sources(
-                                board_for_src,
+                                &post_arc,
                                 kind,
                                 cell,
                                 &ctx.rem_hand,
@@ -10100,10 +10245,15 @@ impl StepState {
                 }
             }
             Stage::PostCombatBoard => {
-                let fast_accepted = allow_lazy_pcb_dead
+                let det_fast_accepted = allow_lazy_pcb_dead
                     && !self.invalid
                     && choice != PCB_DONE_CHOICE
-                    && self.is_fast_accepted_pcb_option(choice, cell, parent_fast);
+                    && self.is_fast_accepted_pcb_option_det(choice, cell, parent_fast);
+                let fast_accepted = det_fast_accepted
+                    || (allow_lazy_pcb_dead
+                        && !self.invalid
+                        && choice != PCB_DONE_CHOICE
+                        && self.is_fast_accepted_pcb_option(choice, cell, parent_fast));
                 self.apply_pcb_choice_inner(choice, cell);
                 if allow_lazy_pcb_dead
                     && !self.invalid
@@ -10119,6 +10269,7 @@ impl StepState {
                         precomputed_pcb_witness =
                             pcb_fast_cache_lookup(ctx, nm, &self.spec.spawns)
                                 .map(|fa| fa.to_witness());
+                        fast_accepted_pcb = det_fast_accepted;
                     } else {
                         let (verdict, wit) =
                             pcb_partial_witness_lazy_tier1(ctx, nm, &self.spec.spawns);
@@ -10377,7 +10528,13 @@ impl StepState {
             },
             _ => {}
         }
-        self.settle_with_mode(lazy_next, allow_lazy_pcb_dead, precomputed_pcb_witness);
+        self.settle_with_mode_ex(
+            lazy_next,
+            allow_lazy_pcb_dead,
+            precomputed_pcb_witness,
+            false,
+            fast_accepted_pcb,
+        );
     }
 
     /// Child state after taking `(choice, cell)` in a joint stage (`PostCombatBoard`, `EndDurations`,
@@ -10409,14 +10566,18 @@ impl StepState {
             return (self.spell_child_pooled(choice, cell), false);
         }
         let mut c = self.child_raw_pooled_arc(Arc::clone(&self.witness));
-        let fast_accepted = !c.invalid
-            && c.is_fast_accepted_pcb_option(choice, cell, self.pcb_fast.as_deref());
+        let det_fast_accepted = !c.invalid
+            && c.is_fast_accepted_pcb_option_det(choice, cell, self.pcb_fast.as_deref());
+        let fast_accepted = det_fast_accepted
+            || (!c.invalid
+                && c.is_fast_accepted_pcb_option(choice, cell, self.pcb_fast.as_deref()));
         c.apply_pcb_choice_inner(choice, cell);
         if c.invalid {
             return (c, false);
         }
         let mut escalated = false;
         let mut precomputed_pcb_witness: Option<PcbFastWitness> = None;
+        let mut fast_accepted_pcb = false;
         if c.stage == Stage::PostCombatBoard {
             let Some(ctx) = c.pcb_ctx() else {
                 c.invalid = true;
@@ -10426,6 +10587,7 @@ impl StepState {
             if fast_accepted {
                 precomputed_pcb_witness =
                     pcb_fast_cache_lookup(ctx, nm, &c.spec.spawns).map(|fa| fa.to_witness());
+                fast_accepted_pcb = det_fast_accepted;
             } else {
                 let (verdict, wit) = pcb_partial_witness_lazy_tier1(ctx, nm, &c.spec.spawns);
                 match verdict {
@@ -10463,7 +10625,7 @@ impl StepState {
                 }
             }
         }
-        c.settle_with_mode(true, true, precomputed_pcb_witness);
+        c.settle_with_mode_ex(true, true, precomputed_pcb_witness, false, fast_accepted_pcb);
         (c, escalated)
     }
 
@@ -10687,7 +10849,7 @@ impl StepState {
                     }
                 }
             };
-            c.settle_with_mode_ex(true, true, precomputed, witness_certified);
+            c.settle_with_mode_ex(true, true, precomputed, witness_certified, false);
         }
         if c.invalid {
             return None;
@@ -10832,6 +10994,7 @@ impl StepState {
     /// Apply a precomputed valid [`PcbDoneMemoVal`] in place on a fresh `child_raw_pooled` seed.
     pub(crate) fn apply_prechecked_pcb_done_in_place(&mut self, val: PcbDoneMemoVal) {
         self.pcb_fast = None;
+        self.pcb_fast_deferred = false;
         self.apply_pcb_done_val(val);
         self.settle_with_mode(true, false, None);
     }
@@ -10855,8 +11018,11 @@ impl StepState {
         if self.stage != Stage::PostCombatBoard || choice == PCB_DONE_CHOICE || !lazy_witness() {
             return LazyPcbPrecheck::NotApplicable;
         }
-        let fast_accepted = !self.invalid
-            && self.is_fast_accepted_pcb_option(choice, cell, self.pcb_fast.as_deref());
+        let det_fast_accepted = !self.invalid
+            && self.is_fast_accepted_pcb_option_det(choice, cell, self.pcb_fast.as_deref());
+        let fast_accepted = det_fast_accepted
+            || (!self.invalid
+                && self.is_fast_accepted_pcb_option(choice, cell, self.pcb_fast.as_deref()));
         let Some((ctx_arc, nm_next, spawns_next, _)) = self.lazy_pcb_next_spec(choice, cell) else {
             return LazyPcbPrecheck::Dead {
                 exact_infeasible: false,
@@ -10866,7 +11032,10 @@ impl StepState {
         if fast_accepted {
             let wit =
                 pcb_fast_cache_lookup(ctx_arc, nm_next, &spawns_next).map(|fa| fa.to_witness());
-            return LazyPcbPrecheck::Feasible(wit);
+            return LazyPcbPrecheck::Feasible {
+                wit,
+                fast_accepted: det_fast_accepted,
+            };
         }
         let cached = pcb_feasible_cached_lookup(ctx_arc, nm_next, &spawns_next, false);
         if cached == Some(PcbFeasVerdict::Infeasible) {
@@ -10888,7 +11057,10 @@ impl StepState {
                 capped: verdict == PcbFeasVerdict::Capped,
             };
         }
-        LazyPcbPrecheck::Feasible(wit.has_witness.then_some(wit))
+        LazyPcbPrecheck::Feasible {
+            wit: wit.has_witness.then_some(wit),
+            fast_accepted: false,
+        }
     }
 
     /// O(1) pre-dispatch planner for `child_job` on a non-DONE `Stage::PostCombatBoard` kid:
@@ -10899,8 +11071,11 @@ impl StepState {
         if self.stage != Stage::PostCombatBoard || choice == PCB_DONE_CHOICE || !lazy_witness() {
             return LazyPcbJobPlan::NotApplicable;
         }
-        let fast_accepted = !self.invalid
-            && self.is_fast_accepted_pcb_option(choice, cell, self.pcb_fast.as_deref());
+        let det_fast_accepted = !self.invalid
+            && self.is_fast_accepted_pcb_option_det(choice, cell, self.pcb_fast.as_deref());
+        let fast_accepted = det_fast_accepted
+            || (!self.invalid
+                && self.is_fast_accepted_pcb_option(choice, cell, self.pcb_fast.as_deref()));
         let Some((ctx_arc, nm_next, spawns_next, p_nm)) = self.lazy_pcb_next_spec(choice, cell)
         else {
             return LazyPcbJobPlan::Dead {
@@ -10910,7 +11085,10 @@ impl StepState {
         if fast_accepted {
             let wit =
                 pcb_fast_cache_lookup(ctx_arc, nm_next, &spawns_next).map(|fa| fa.to_witness());
-            return LazyPcbJobPlan::FastAccepted(wit);
+            return LazyPcbJobPlan::FastAccepted {
+                wit,
+                det_fast_accepted,
+            };
         }
         if pcb_feasible_cached_lookup(ctx_arc, nm_next, &spawns_next, false)
             == Some(PcbFeasVerdict::Infeasible)
@@ -10935,9 +11113,10 @@ impl StepState {
         choice: u8,
         cell: u8,
         precomputed_pcb_witness: Option<PcbFastWitness>,
+        fast_accepted_pcb: bool,
     ) -> PooledState {
         let mut c = self.child_raw_pooled_arc(Arc::clone(&self.witness));
-        c.apply_prechecked_pcb_in_place(choice, cell, precomputed_pcb_witness);
+        c.apply_prechecked_pcb_in_place(choice, cell, precomputed_pcb_witness, fast_accepted_pcb);
         c
     }
 
@@ -10975,10 +11154,11 @@ impl StepState {
         choice: u8,
         cell: u8,
         precomputed_pcb_witness: Option<PcbFastWitness>,
+        fast_accepted_pcb: bool,
     ) {
         self.apply_pcb_choice_inner(choice, cell);
         if !self.invalid {
-            self.settle_with_mode(true, true, precomputed_pcb_witness);
+            self.settle_with_mode_ex(true, true, precomputed_pcb_witness, false, fast_accepted_pcb);
         }
     }
 
@@ -14470,19 +14650,25 @@ thread_local! {
     static EXACT_CACHE_BYPASS: Cell<u32> = const { Cell::new(0) };
 }
 
-struct ExactCacheBypassGuard {
+pub(crate) struct ExactCacheBypassGuard {
     prev: u32,
 }
 
 impl ExactCacheBypassGuard {
     #[inline]
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         let prev = EXACT_CACHE_BYPASS.with(|c| {
             let p = c.get();
             c.set(p.saturating_add(1));
             p
         });
         Self { prev }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn new() -> Self {
+        Self::enter()
     }
 }
 
@@ -37933,7 +38119,10 @@ mod wave26_leak_a_pcb_tests {
                                 capped_cnt += 1;
                             }
                         }
-                        LazyPcbPrecheck::Feasible(wit_opt) => {
+                        LazyPcbPrecheck::Feasible {
+                            wit: wit_opt,
+                            fast_accepted,
+                        } => {
                             assert_eq!(
                                 step_raw_clone_count(),
                                 0,
@@ -37943,8 +38132,12 @@ mod wave26_leak_a_pcb_tests {
                                 !old_child.invalid,
                                 "precheck returned Feasible but frozen spell_child_pooled was invalid: trial={trial} opt=({ch},{cell})"
                             );
-                            let new_child =
-                                cur.spell_child_pooled_prechecked_pcb(ch, cell, wit_opt);
+                            let new_child = cur.spell_child_pooled_prechecked_pcb(
+                                ch,
+                                cell,
+                                wit_opt,
+                                fast_accepted,
+                            );
                             assert_eq!(
                                 step_raw_clone_count(),
                                 1,
@@ -38189,8 +38382,10 @@ mod wave26_leak_a_pcb_tests {
         let mut new_live = 0u64;
         for i in 0..live_iters {
             let (ch, cell) = live_opts[i % live_opts.len()];
-            if let LazyPcbPrecheck::Feasible(wit) = st.precheck_lazy_pcb_option(ch, cell) {
-                let c = st.spell_child_pooled_prechecked_pcb(ch, cell, wit);
+            if let LazyPcbPrecheck::Feasible { wit, fast_accepted } =
+                st.precheck_lazy_pcb_option(ch, cell)
+            {
+                let c = st.spell_child_pooled_prechecked_pcb(ch, cell, wit, fast_accepted);
                 new_live += u64::from(!c.invalid);
             }
         }
@@ -40609,5 +40804,419 @@ mod w34_t2_tests {
             checked += 1;
         }
         assert!(checked >= 10);
+    }
+}
+
+#[cfg(all(test, feature = "board10"))]
+mod w35_t3_tests {
+    use super::{
+        clear_pcb_done_memo, decide_with_terrain_cached, offset_index,
+        resolve_terrain_verdict_for_pcb, select_terrain_sources, set_lazy_witness_test_override,
+        side_bb, LazyPcbPrecheck, Stage, StepState, CS_DONE_CHOICE, CS_RELOCATE_BASE_CHOICE,
+        PCB_DONE_CHOICE,
+    };
+    use crate::bitboard::cells;
+    use crate::game::{Minions, MinionsMove, MinionsState};
+    use crate::map::NUM_CELLS;
+    use crate::pcb::clear_pcb_feas_cache;
+    use crate::spells::SpellId;
+    use crate::terrain_solve::TerrainCombatVerdict;
+    use crate::turn::{TurnSpec, MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON};
+    use crate::units::{TerrainKind, NUM_UNITS};
+    use playground_core::Game;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    const H2H1_L36_HEX: &str = "00020200000000001c000000003131001b00001c0000313131310031000002023131000000000000000002000000000000000202020000001c1c00000202020031001c1c0000000b0031311c1c000000000b0131311c0000001c001a000000001c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b000900000000000000000000000000f4ffffffeffff9ffe6ff00001800bd0100000002010840020000200400080201000000180000001871c0082000008000000000340000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000204200302804400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000104010205034082000000000000000000000000000000000000000000000000000000000000000003010201050344400000000000000000000000000000000001020301060344000000000000000000000000000000000001010202030242000503010103014000000000000000000002060101030140100002010204026004000f020100007b000200000a01010000790802002040080201ffffffffff3f0000377972b930df3c99000000000c0c031e07020600010201020601010202000102020102010401010001010205010200010102020102020201020100010101000000000000000000010000000000000000000000000000000100000000000000000000000000000000000000000000010000000000010000000000000000000000000000000000000000000000000000000000000000000000000003000201010001000300010000020000000100000200000200000001000001000000000100000000000000000000000000000000000000000000000001000000000001010100000000010100000101000000000000010000010101000000010000000000000000000000000000000001030000000100000300000000000000000000000000010100000100003fff29350000";
+
+    const H2H2_L48_HEX: &str = "00000000000000000000000000000200000000000000000202000000000000000102002e0000000000001400313100000000001400001b2e001c1c0002000000001c1c0000000214081c1c1c00000000000008001c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000006000600000000000000000000000200fdff0300fbff0000f9ff00000c009c00000000004108000210800404000108000000004080010ac4800121000008000000000034000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000b2064a01b2064a0100000000000000000000000000000000020401020503400000030301050160000000000000000000010c01010502580000000000000000000404010104024802040603010805400400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002010301050340000000000000000000040101010302401000000000000000000000000000000000050a010208054002000000000000000001010201040350000000000000000000000a0101000079080200030f010100007d0102004010080201ffffffffff3f0000cd01b93a554a4d470000000006061b1f08010802020202020501020200010102010202020901020202020208020202010202010102010201020101010202010001000000000002010000000000000000000000000000000000000000000000000000000000000000000000000101010000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000100000000000100010000000100000000000000000000000000000000000001000000000000000000000000000001000000020000000000000000000000000000010000000000000100000000000001000000000000000000000000010000000001000000000000000100000000000000000000000000000001000000000101000000001affffff0000";
+
+    fn decode_hex_state(hex: &str) -> MinionsState {
+        let raw = hex.as_bytes();
+        let mut bytes = Vec::with_capacity(raw.len() / 2);
+        let mut i = 0usize;
+        while i + 1 < raw.len() {
+            let hi = (raw[i] as char).to_digit(16).expect("hex hi") as u8;
+            let lo = (raw[i + 1] as char).to_digit(16).expect("hex lo") as u8;
+            bytes.push((hi << 4) | lo);
+            i += 2;
+        }
+        Minions::decode_state(&bytes).expect("decode_state")
+    }
+
+    /// Wave-35 Track 3 Bug 2 regression (`h2h_2 L48` `error_state_hex`):
+    /// `U19 @42 (def=1)` exiles at `43` after attacking+unsummoning `44`. `Stage::CombatSpells`
+    /// MUST validate `CS_RELOCATE` on live `post` (never pre-combat `t=0` `base`), so
+    /// `SpawnTerrain { unit: 42, Firestorm, dst: 43 }` is NEVER offered!
+    #[test]
+    fn w35_t3_bug2_h2h2_l48_cs_relocate_on_post() {
+        let base = decode_hex_state(H2H2_L48_HEX);
+        assert_eq!(base.side, 0);
+        let (_, u42) = base.piece_at(42).expect("friendly U19 @42");
+        assert_eq!(base.stats_for(0, u42).defense, 1);
+
+        let mut st = StepState::begin(&base, 35_002);
+        while !st.invalid && st.stage == Stage::Fates {
+            let c = st.undecided()[0];
+            let (opts, wits) = st.lattice_options();
+            let want = if c == 44 { TARGET_UNSUMMON } else { TARGET_STAY };
+            let idx = opts
+                .iter()
+                .position(|&x| x == want)
+                .or_else(|| opts.iter().position(|&x| x == TARGET_STAY))
+                .unwrap_or(0);
+            st = st.lattice_child_at(Some(c), opts[idx], wits[idx]);
+        }
+        assert_eq!(st.stage, Stage::Moves);
+        // Move `42 -> 43` with exile (`MOVE_EXILE`) while keeping other friends at `NO_MOVE`/stay.
+        let want_42_exile = MOVE_EXILE;
+        while !st.invalid && st.stage == Stage::Moves {
+            let c = st.undecided()[0];
+            let (opts, wits) = st.lattice_options();
+            let idx = if c == 42 {
+                opts.iter()
+                    .position(|&x| x == want_42_exile)
+                    .expect("42->43 exile must be legal on L48")
+            } else {
+                opts.iter()
+                    .position(|&x| x == NO_MOVE)
+                    .or_else(|| opts.iter().position(|&x| x == 0))
+                    .unwrap_or(0)
+            };
+            st = st.lattice_child_at(Some(c), opts[idx], wits[idx]);
+        }
+        assert!(
+            !st.invalid && st.stage == Stage::CombatSpells,
+            "expected live Stage::CombatSpells on L48 after 42->43 exile, got invalid={} stage={:?}",
+            st.invalid,
+            st.stage
+        );
+        assert!(
+            st.combat_pareto().is_some(),
+            "Unsummon 44 must trigger combat_pareto == Some"
+        );
+        let post = st.post().expect("post state");
+        assert!(
+            post.piece_at(42).is_none() && post.piece_at(43).is_none(),
+            "42 must have vacated and exiled at 43 on live post"
+        );
+
+        let fire_choice = CS_RELOCATE_BASE_CHOICE + TerrainKind::Firestorm as u8;
+        let opts = st.spell_options_lazy();
+        assert!(
+            !opts.contains(&(fire_choice, 43)),
+            "Bug 2: Stage::CombatSpells MUST NEVER offer Firestorm relocation to 43 after 42 exiles at 43! opts={opts:?}"
+        );
+        // Every offered `CS_RELOCATE` must have a legal source on live `post` (never exiled `42`).
+        let ctx = st
+            .eval_spell_ctx(post, &st.spec.spells, false, st.pcb_extra_phi_drop())
+            .expect("spell ctx");
+        let phi_avail = if ctx.phi.can_use_well {
+            ctx.phi.phi_no.max(ctx.phi.phi_well)
+        } else {
+            ctx.phi.phi_no
+        };
+        for &(ch, h) in &opts {
+            if (CS_RELOCATE_BASE_CHOICE..CS_RELOCATE_BASE_CHOICE + 4).contains(&ch) {
+                let kind = TerrainKind::ALL[(ch - CS_RELOCATE_BASE_CHOICE) as usize];
+                let pareto = select_terrain_sources(
+                    post,
+                    kind,
+                    h,
+                    &ctx.rem_hand,
+                    phi_avail,
+                    ctx.base_inf_mana,
+                    ctx.phi.can_use_well,
+                );
+                let src = pareto
+                    .primary
+                    .expect("every offered CS_RELOCATE must be valid on live post");
+                assert_ne!(
+                    src.anchor, 42,
+                    "exiled unit @42 must never be selected as a CS_RELOCATE anchor"
+                );
+                let child = st.spell_child(ch, h);
+                assert!(!child.invalid, "offered CS_RELOCATE ({ch},{h}) must apply cleanly");
+            }
+        }
+    }
+
+    /// Wave-35 Track 3 Bug 3 regression (`h2h_1 L36` `error_state_hex`):
+    /// When `resolve_terrain_verdict_for_pcb` takes the `schedule: Some(sched)` arm (`WW->70` +
+    /// combat `DoubleStumble`), it MUST extract combat spends via `extract_combat_plan_spends` so
+    /// `combat_cat2a[DoubleStumble] == 1` and downstream `PostCombatBoard` sees exact `phi_budget == 0`!
+    #[test]
+    fn w35_t3_bug3_h2h1_l36_resolve_terrain_verdict_extracts_spends() {
+        let base = decode_hex_state(H2H1_L36_HEX);
+        assert_eq!(base.side, 0);
+        let ds_ci = SpellId::DoubleStumble.index() - 8;
+
+        let fated: Vec<u8> = cells(side_bb(&base, 1)).collect();
+        let moved: Vec<u8> = cells(side_bb(&base, 0)).collect();
+        let bk = base.key();
+        let oh = base.obs_hash();
+
+        // Find the deterministic combat spec on L36 where `decide_with_terrain_cached` returns
+        // `Accept { schedule: Some(_), .. }` using `DoubleStumble` (WW->70 clears the terrain and
+        // DoubleStumble finishes combat!).
+        let mut verified_sched_ds = 0usize;
+        let mut st_base = StepState::begin(&base, 35_003);
+        let enemies: Vec<u8> = st_base.enemies.iter().copied().collect();
+        // Enumerate single-enemy kills with a friendly unit moving onto the WW-blocked approach
+        // (or deterministic DFS over L36's Fates/Moves) until we hit a `schedule: Some(sched)`
+        // combat spec that casts `DoubleStumble`!
+        let mut checked_specs = 0usize;
+        for &e_kill in &enemies {
+            for &f_att in &moved {
+                let Some((_, fu)) = base.piece_at(f_att) else {
+                    continue;
+                };
+                if base.stats_for(0, fu).necromancer {
+                    continue;
+                }
+                for dst in 0..NUM_CELLS as u8 {
+                    let Some(off) = offset_index(f_att, dst) else {
+                        continue;
+                    };
+                    if off == 0 {
+                        continue;
+                    }
+                    let mut fc_spec = TurnSpec::empty();
+                    for &e in &enemies {
+                        fc_spec.targets[e as usize] =
+                            if e == e_kill { TARGET_KILL } else { TARGET_STAY };
+                    }
+                    for &f in &moved {
+                        fc_spec.moves[f as usize] = if f == f_att { off } else { NO_MOVE };
+                    }
+                    checked_specs += 1;
+                    let verdict = decide_with_terrain_cached(&base, bk, oh, &fc_spec, &fated, &moved);
+                    let has_sched_ds = matches!(
+                        &verdict,
+                        TerrainCombatVerdict::Accept {
+                            schedule: Some(sched),
+                            ..
+                        } if sched.actions.iter().any(|mv| matches!(
+                            mv,
+                            MinionsMove::CastSpell2 { spell, .. }
+                                if *spell == SpellId::DoubleStumble
+                        ))
+                    );
+                    if !has_sched_ds {
+                        continue;
+                    }
+                    let mut fc_mut = fc_spec;
+                    let accept = resolve_terrain_verdict_for_pcb(&base, &mut fc_mut, verdict)
+                        .expect("resolve_terrain_verdict_for_pcb must accept");
+                    assert_eq!(
+                        accept.combat_cat2a[ds_ci], 1,
+                        "Bug 3: resolve_terrain_verdict_for_pcb must extract combat_cat2a[DoubleStumble] == 1 (got {:?})",
+                        accept.combat_cat2a
+                    );
+                    assert_eq!(accept.combat_cat2a_fixed[ds_ci], 1);
+                    verified_sched_ds += 1;
+                    break;
+                }
+                if verified_sched_ds > 0 {
+                    break;
+                }
+            }
+            if verified_sched_ds > 0 {
+                break;
+            }
+        }
+        // Also drive a full `StepState` rollout on `H2H1_L36_HEX` into `PostCombatBoard` for any
+        // `schedule: Some` + `DoubleStumble` combat and verify `pcb_ctx.budget.phi_budget == 0`!
+        let mut rng = ChaCha8Rng::seed_from_u64(35_003);
+        let mut verified_pcb_phi = 0usize;
+        for trial in 0..80u64 {
+            let mut st = StepState::begin(&base, 35_100 + trial);
+            while !st.invalid && matches!(st.stage, Stage::Fates | Stage::Moves) {
+                let c = st.undecided()[0];
+                let (opts, wits) = st.lattice_options();
+                if opts.is_empty() {
+                    break;
+                }
+                // Bias toward killing enemies and moving non-Necro units (especially `@71`/`@81`).
+                let pick = if st.stage == Stage::Fates {
+                    opts.iter()
+                        .position(|&x| x == TARGET_KILL)
+                        .filter(|_| (trial + u64::from(c)) % 3 == 0)
+                        .unwrap_or_else(|| rng.gen_range(0..opts.len()))
+                } else {
+                    rng.gen_range(0..opts.len())
+                };
+                st = st.lattice_child_at(Some(c), opts[pick], wits[pick]);
+            }
+            if st.invalid {
+                continue;
+            }
+            if st.stage == Stage::CombatSpells {
+                let has_sched_ds = st.spec.spells.n_cs_terrain > 0
+                    && st.spec.spells.cat2a_cards[ds_ci] > 0;
+                if has_sched_ds {
+                    let cs_opts = st.spell_options_lazy();
+                    let st_pcb = st.spell_child(CS_DONE_CHOICE, 0);
+                    if !st_pcb.invalid && st_pcb.stage == Stage::PostCombatBoard {
+                        let ctx = st_pcb.pcb_ctx().expect("pcb ctx");
+                        assert_eq!(
+                            ctx.budget.phi_budget, 0,
+                            "Bug 3: after combat DoubleStumble + WW->70 on L36, PostCombatBoard phi_budget must be 0 (got {}, cs_opts_len={})",
+                            ctx.budget.phi_budget,
+                            cs_opts.len()
+                        );
+                        verified_pcb_phi += 1;
+                        if verified_pcb_phi >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = &mut st_base;
+        assert!(
+            verified_sched_ds >= 1,
+            "expected >= 1 schedule:Some + DoubleStumble combat spec on L36 (checked {checked_specs})"
+        );
+        eprintln!(
+            "[w35_t3_bug3_h2h1_l36] verified_sched_ds={verified_sched_ds} verified_pcb_phi={verified_pcb_phi} checked={checked_specs}"
+        );
+    }
+
+    /// Wave-35 Track 3 witness-deferral parity test:
+    /// Verifies `settle_with_mode_ex` skips `pcb_partial_witness_tri` on cold `fast_accepted_pcb`
+    /// children with >=2 O(1)-plausible options, `ensure_pcb_fast_for_prepare` populates `pcb_fast`
+    /// lazily ONCE on expansion, and cold vs warm produce 100% identical `(stage, invalid, digest,
+    /// spell_options_lazy())`.
+    struct LazyWitnessGuard(Option<bool>);
+    impl LazyWitnessGuard {
+        fn on() -> Self {
+            Self(set_lazy_witness_test_override(Some(true)))
+        }
+    }
+    impl Drop for LazyWitnessGuard {
+        fn drop(&mut self) {
+            set_lazy_witness_test_override(self.0);
+        }
+    }
+
+    #[test]
+    fn w35_t3_settle_fast_accepted_pcb_deferral_cold_warm_parity() {
+        let _lazy_guard = LazyWitnessGuard::on();
+        let mut deferred_checked = 0usize;
+        for (hex_idx, hex) in [H2H1_L36_HEX, H2H2_L48_HEX].iter().enumerate() {
+            let base = decode_hex_state(hex);
+            let mut st = StepState::begin(&base, 35_004 + hex_idx as u64);
+            while !st.invalid && matches!(st.stage, Stage::Fates | Stage::Moves) {
+                let c = st.undecided()[0];
+                let (opts, wits) = st.lattice_options();
+                let pick = if st.stage == Stage::Fates {
+                    opts.iter().position(|&x| x == TARGET_STAY).unwrap_or(0)
+                } else {
+                    opts.iter()
+                        .position(|&x| x == NO_MOVE)
+                        .or_else(|| opts.iter().position(|&x| x == 0))
+                        .unwrap_or(0)
+                };
+                st = st.lattice_child_at(Some(c), opts[pick], wits[pick]);
+            }
+            if st.stage == Stage::CombatSpells {
+                st = st.spell_child(CS_DONE_CHOICE, 0);
+            }
+            assert_eq!(st.stage, Stage::PostCombatBoard);
+
+            // Pick a non-Necro spawn option so `parent` still has `necro_move == NO_MOVE` and
+            // `only_forced_spawns == false`, guaranteeing `ensure_pcb_fast_for_prepare` populates
+            // `parent.pcb_fast` with >=1 witness-covered option!
+            let opts0 = st.spell_options_lazy();
+            let Some(&(sp_ch, sp_cell)) = opts0
+                .iter()
+                .find(|&&(ch, _)| (1..NUM_UNITS as u8).contains(&ch))
+            else {
+                continue;
+            };
+            let mut parent = st.spell_child(sp_ch, sp_cell);
+            if parent.invalid || parent.stage != Stage::PostCombatBoard {
+                continue;
+            }
+            parent.ensure_pcb_fast_for_prepare();
+            assert!(
+                parent.pcb_fast.is_some(),
+                "ensure_pcb_fast_for_prepare must lazily populate parent.pcb_fast"
+            );
+
+            let p_opts = parent.spell_options_lazy();
+            for &(ch, cell) in &p_opts {
+                if ch == PCB_DONE_CHOICE {
+                    continue;
+                }
+                // Cold check: clear PCB caches before probing/applying.
+                clear_pcb_feas_cache();
+                clear_pcb_done_memo();
+                let pre_cold = parent.precheck_lazy_pcb_option(ch, cell);
+                let LazyPcbPrecheck::Feasible {
+                    wit: wit_cold,
+                    fast_accepted,
+                } = pre_cold
+                else {
+                    continue;
+                };
+                if !fast_accepted {
+                    continue;
+                }
+                assert!(wit_cold.is_none(), "cold cache must have wit == None");
+                let mut c_cold =
+                    parent.spell_child_pooled_prechecked_pcb(ch, cell, wit_cold, fast_accepted);
+                assert!(!c_cold.invalid && c_cold.stage == Stage::PostCombatBoard);
+                if c_cold
+                    .pcb_ctx()
+                    .is_some_and(|ctx| c_cold.pcb_has_at_least_two_o1_plausible(ctx))
+                {
+                    assert!(
+                        c_cold.pcb_fast.is_none(),
+                        "cold fast_accepted_pcb child with >=2 plausible options must defer pcb_partial_witness_tri!"
+                    );
+                }
+                let cold_digest = c_cold.digest();
+                let cold_stage = c_cold.stage;
+                // Now lazily populate `c_cold` as `prepare_inner` does!
+                c_cold.ensure_pcb_fast_for_prepare();
+                let cold_opts = c_cold.spell_options_lazy();
+                assert!(
+                    c_cold.pcb_fast.is_some(),
+                    "ensure_pcb_fast_for_prepare must populate deferred child's pcb_fast"
+                );
+
+                // Warm check: `PCB_FAST_CACHE` is now warm for `(ch, cell)`!
+                let LazyPcbPrecheck::Feasible {
+                    wit: wit_warm,
+                    fast_accepted: fa_warm,
+                } = parent.precheck_lazy_pcb_option(ch, cell)
+                else {
+                    panic!("warm precheck must also be Feasible");
+                };
+                assert_eq!(fa_warm, fast_accepted);
+                let mut c_warm =
+                    parent.spell_child_pooled_prechecked_pcb(ch, cell, wit_warm, fa_warm);
+                assert_eq!(c_warm.invalid, c_cold.invalid);
+                assert_eq!(c_warm.stage, cold_stage);
+                assert_eq!(c_warm.digest(), cold_digest);
+                c_warm.ensure_pcb_fast_for_prepare();
+                assert_eq!(c_warm.spell_options_lazy(), cold_opts);
+
+                deferred_checked += 1;
+                if deferred_checked >= 8 {
+                    break;
+                }
+            }
+            if deferred_checked >= 8 {
+                break;
+            }
+        }
+        assert!(
+            deferred_checked >= 1,
+            "expected >= 1 fast-accepted deferred PCB child checked"
+        );
+        eprintln!("[w35_t3_deferral] deferred_checked={deferred_checked}");
     }
 }

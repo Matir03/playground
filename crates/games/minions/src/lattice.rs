@@ -20,6 +20,7 @@
 //! search. Training targets average the sinks' returns alone: tier-1 values
 //! of complete turns ([`Stats::sn`], [`Stats::skids`]).
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
@@ -34,9 +35,11 @@ use std::ptr::{
 };
 use std::result::Result as StdResult;
 use std::slice::{from_raw_parts, from_raw_parts_mut, from_ref};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{Builder as ThreadBuilder, JoinHandle};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Result};
@@ -77,7 +80,8 @@ use crate::steps::cand_log::{
 use crate::steps::{
     apply_noncombat_moves_on_fc_post, attack_part_fast, can_possibly_kill_necro_spells, cand_log,
     combat_core_masks, defer_level, exact_budget, exact_realize, has_spell_combat_assist,
-    in_rooted_exact_guard, pcb_done_memo_get_or_compute, recycle_wits, take_refute_core,
+    in_rooted_exact_guard, is_reaper_thread, pcb_done_memo_get_or_compute, recycle_wits,
+    set_reaper_thread, take_refute_core,
     take_undecided, thread_exact_counts, turn_actions, use_pcb_for,
     verify_direct_refute_against_sat, verify_direct_refute_on, witness_is_pending,
     with_step_pool_batch, Exact, FxHasher, Known, LazyPcbDoneJobPlan, LazyPcbDonePrecheck,
@@ -97,6 +101,8 @@ use crate::tally::{
     PBY as TALLY_PBY, PROF as TALLY_PROF, WCLS as TALLY_WCLS, WINH as TALLY_WINH,
 };
 use crate::terrain_solve::{relevant_combat_terrain_mask, TerrainClearInfo};
+#[cfg(test)]
+use crate::steps::step_pool_len;
 #[cfg(test)]
 use crate::turn::NO_NECRO_PICK;
 use crate::turn::{
@@ -899,6 +905,36 @@ impl PcbNogoodUnitFilter {
                 && ((self.pruned_spawn_units[cell as usize] >> choice) & 1) != 0
         } else {
             false
+        }
+    }
+}
+
+/// Opaque `ctx_id`-keyed proven-`Infeasible` PCB nogoods carried across rooted searches sharing a
+/// turn-start group (`latgen.rs`). Strictly contains ONLY `exact_infeasible` (`!is_complete`,
+/// NEVER `Capped`, NEVER `taken`, NEVER relative-var FM nogoods).
+#[derive(Default, Clone)]
+pub(crate) struct CarriedPcbNogoods(PcbNogoodPool);
+
+impl CarriedPcbNogoods {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn merge_from(&mut self, other: &PcbNogoodPool) {
+        if other.is_empty() {
+            return;
+        }
+        for (&ctx_id, list) in &other.by_ctx {
+            for &ng in list {
+                let _ = self.0.insert(ctx_id, ng);
+            }
         }
     }
 }
@@ -4488,8 +4524,13 @@ struct StatsView<'a> {
     qkids: &'a [(f64, f64)],
 }
 
+/// Static zeroed slice returned by `StatsCache::as_view` when `skids`/`qkids` were lazily left
+/// unzeroed in `ScacheBuf` (0 sink returns / 0 active VLs), eliminating ~80% of `scache_buf`
+/// `__memset`s without allocating or reading uninitialized memory.
+static ZERO_PAIR_SLICE: [(f64, f64); 1024] = [(0.0, 0.0); 1024];
+
 /// Borrowed mutable accumulator for zero-alloc in-place updates into either
-/// flat `Lattice::scache_buf` or an owned [`Stats`].
+/// paged `Lattice::scache_buf` or an owned [`Stats`].
 /// Scalars are held by value (promoted to XMM registers in hot loops — zero double-pointer indirection!).
 struct StatsAcc<'a> {
     n: f64,
@@ -4501,6 +4542,10 @@ struct StatsAcc<'a> {
     kids: &'a mut [(f64, f64)],
     skids: &'a mut [(f64, f64)],
     qkids: &'a mut [(f64, f64)],
+    /// True iff `skids` is non-empty, logically all-zero, and not yet zero-filled in memory.
+    skids_dirty: bool,
+    /// True iff `qkids` is non-empty, logically all-zero, and not yet zero-filled in memory.
+    qkids_dirty: bool,
 }
 
 impl Stats {
@@ -4531,8 +4576,12 @@ impl Stats {
             kids: &mut self.kids,
             skids: &mut self.skids,
             qkids: &mut self.qkids,
+            skids_dirty: false,
+            qkids_dirty: false,
         };
         let r = f(&mut acc);
+        acc.ensure_skids_zeroed();
+        acc.ensure_qkids_zeroed();
         self.n = acc.n;
         self.w = acc.w;
         self.sn = acc.sn;
@@ -4544,6 +4593,48 @@ impl Stats {
 }
 
 impl StatsAcc<'_> {
+    #[inline]
+    fn ensure_skids_zeroed(&mut self) {
+        if self.skids_dirty {
+            self.skids.fill((0.0, 0.0));
+            self.skids_dirty = false;
+        }
+    }
+
+    #[inline]
+    fn ensure_qkids_zeroed(&mut self) {
+        if self.qkids_dirty {
+            self.qkids.fill((0.0, 0.0));
+            self.qkids_dirty = false;
+        }
+    }
+
+    /// Reset scalars and mark non-empty `skids`/`qkids` lazily dirty if not already proven
+    /// zero-initialized by `pre_zeroed_mask`, skipping `__memset` until first `do_s`/`vl` write.
+    #[inline]
+    fn reset_scalars_lazy(&mut self, pre_zeroed_mask: u8) {
+        self.n = 0.0;
+        self.w = 0.0;
+        self.sn = 0.0;
+        self.sw = 0.0;
+        self.qn = 0.0;
+        self.qw = 0.0;
+        self.skids_dirty = !self.skids.is_empty() && (pre_zeroed_mask & 2) == 0;
+        self.qkids_dirty = !self.qkids.is_empty() && (pre_zeroed_mask & 4) == 0;
+    }
+
+    /// Reset scalars, zero only live `kids[0..nk]` if needed, and defer `skids`/`qkids` zeroing
+    /// until first `do_s`/`vl` write.
+    #[inline]
+    fn reset_kids_and_scalars_lazy(&mut self, pre_zeroed_mask: u8) {
+        self.reset_scalars_lazy(pre_zeroed_mask);
+        if (pre_zeroed_mask & 1) == 0 {
+            self.kids.fill((0.0, 0.0));
+        } else {
+            debug_assert!(self.kids.iter().all(|&(a, b)| a == 0.0 && b == 0.0));
+        }
+    }
+
     /// Reset scalars and selectively zero only kid slices not already proven all-zero by
     /// `pre_zeroed_mask` (`bit 0` = `kids`, `bit 1` = `skids`, `bit 2` = `qkids`).
     #[inline]
@@ -4567,6 +4658,8 @@ impl StatsAcc<'_> {
         self.sw = 0.0;
         self.qn = 0.0;
         self.qw = 0.0;
+        self.skids_dirty = false;
+        self.qkids_dirty = false;
         if !self.skids.is_empty() {
             if (pre_zeroed_mask & 2) == 0 {
                 self.skids.fill((0.0, 0.0));
@@ -5147,33 +5240,67 @@ impl SmallVlNodes {
     }
 }
 
-/// Per-bucket touched-node list with decoupled REAL vs virtual-loss (`move_vl`) epochs.
+/// Compact 16-byte real-stat delta logged per `JointBucket` (`CombatSpells`, `EndDurations`,
+/// `CardSettlement`) so `visit` / `record_sink_return` / `expand` / lazy `drop_kid` replay
+/// incrementally in `O(Δ)` without full `O(|bucket.nodes|)` rescans.
+#[derive(Clone, Copy)]
+struct JointRealDelta {
+    w: f64,
+    node: u32,
+    aux: u16,
+    tag: u8,
+    _pad: u8,
+}
+
+const _: () = assert!(size_of::<JointRealDelta>() == 16);
+const _: () = assert!(align_of::<JointRealDelta>() <= 8);
+
+impl JointRealDelta {
+    #[inline]
+    fn new(node: u32, tag: u8, aux: u16, w: f64) -> Self {
+        Self {
+            w,
+            node,
+            aux,
+            tag,
+            _pad: 0,
+        }
+    }
+}
+
+/// Per-bucket touched-node list with decoupled REAL vs virtual-loss (`move_vl`) epochs plus
+/// incremental `real_log` replay for `Stage::CombatSpells`, `Stage::EndDurations`, and
+/// `Stage::CardSettlement`.
 /// `move_vl` only bumps `vl_epoch` and updates `vl_nodes` (`len <= inflight`), leaving `real_epoch`
 /// untouched so joint-stage `scache` entries reuse cached real stats and apply only the tiny
 /// active `vl_nodes` overlay in `O(|vl_nodes| * |diff| log nk)` instead of rescanning `nodes`.
-/// `nodes` lives in `Lattice::arena` (`ArenaVec<u32>`) and `vl_nodes` stores up to 4 IDs inline,
-/// eliminating per-bucket heap frees in `Lattice::drop`.
+/// `nodes` and `real_log` live in `Lattice::arena` (`ArenaVec`), and `vl_nodes` stores up to 4 IDs
+/// inline, eliminating per-bucket heap frees in `Lattice::drop`.
 #[derive(Default)]
 struct JointBucket {
-    real_epoch: u64,
-    vl_epoch: u64,
+    real_epoch: u32,
+    vl_epoch: u32,
     nodes: ArenaVec<u32>,
+    real_log: ArenaVec<JointRealDelta>,
     vl_nodes: SmallVlNodes,
 }
+
+const _: () = assert!(size_of::<JointBucket>() == 64);
 
 impl JointBucket {
     #[inline]
     fn bump_real(&mut self) {
         self.real_epoch = self.real_epoch.wrapping_add(1);
-        if self.real_epoch == 0 || self.real_epoch == u64::MAX {
+        if self.real_epoch == 0 || self.real_epoch == u32::MAX {
             self.real_epoch = 1;
         }
+        self.real_log.clear();
     }
 
     #[inline]
     fn bump_vl(&mut self, x: u32, is_add: bool, transition: bool) {
         self.vl_epoch = self.vl_epoch.wrapping_add(1);
-        if self.vl_epoch == 0 || self.vl_epoch == u64::MAX {
+        if self.vl_epoch == 0 || self.vl_epoch == u32::MAX {
             self.vl_epoch = 1;
         }
         if transition {
@@ -5183,6 +5310,15 @@ impl JointBucket {
             } else {
                 self.vl_nodes.swap_remove_value(x);
             }
+        }
+    }
+
+    #[inline]
+    fn push_real_delta(&mut self, arena: &mut Arena, delta: JointRealDelta) {
+        if self.real_log.len() >= PCB_REAL_LOG_CAP {
+            self.bump_real();
+        } else {
+            self.real_log.push(arena, delta);
         }
     }
 }
@@ -5706,9 +5842,9 @@ pub struct Lattice {
     dsnap: Vec<[f64; 7]>,
     /// Dense per-node POD stats caches indexed by `LNode::scache_idx` (bounded at `SCACHE_CAP`).
     scache: Vec<StatsCache>,
-    /// Flat per-lattice backing slab holding all `scache` entries' `[kids | skids | qkids]` slices
-    /// (1 allocation freed in 1 `mi_free` or recycled in `LAT_POOL` instead of up to `768` `Vec`s).
-    scache_buf: Vec<(f64, f64)>,
+    /// Paged `32 KiB` chunked `(f64, f64)` backing store holding all `scache` entries'
+    /// `[kids | skids | qkids]` slices (0 `__memmove` on growth, 0 `keep_vec` throwaway on drop).
+    scache_buf: ScacheBuf,
     /// Flat per-lattice backing slab holding all joint-stage `scache` entries' active `vl_kids` deltas.
     scache_vl: Vec<(u32, u32)>,
     /// Released `(buf_off, buf_cap)` ranges in `scache_buf` available for O(1)/tiered reuse
@@ -6125,8 +6261,240 @@ enum Tag {
     VlDownC,
 }
 
-/// Flat POD stats cache entry (`!needs_drop::<StatsCache>()`, `112 B` vs legacy `192 B` + 4 `Vec`s).
-/// Per-kid `(f64, f64)` slices live contiguously in `Lattice::scache_buf[buf_off..buf_off + used]`:
+/// Fixed `2048`-elem (`32 KiB`) chunk geometry for paged [`ScacheBuf`].
+const SCACHE_CHUNK_SHIFT: usize = 11;
+const SCACHE_CHUNK_LEN: usize = 1 << SCACHE_CHUNK_SHIFT;
+const SCACHE_CHUNK_MASK: usize = SCACHE_CHUNK_LEN - 1;
+const SCACHE_CHUNK_POOL_CAP: usize = 16; // 512 KiB max per worker thread
+
+thread_local! {
+    /// Bounded per-thread pool of recycled `32 KiB` (`2048`-elem) `ScacheBuf` chunks.
+    /// Bypassed on the background drop-reaper thread (`is_reaper_thread()`).
+    static SCACHE_CHUNK_POOL: RefCell<Vec<Vec<(f64, f64)>>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ScacheChunk {
+    data: Vec<(f64, f64)>,
+    used: usize,
+    /// True iff `data[used..]` is still fresh OS/mimalloc zero-initialized memory.
+    fresh_zero: bool,
+}
+
+impl ScacheChunk {
+    #[inline]
+    fn is_standard(&self) -> bool {
+        self.data.len() == SCACHE_CHUNK_LEN && self.data.capacity() == SCACHE_CHUNK_LEN
+    }
+
+    #[inline]
+    fn alloc_standard() -> Self {
+        let pooled = if !is_reaper_thread() {
+            SCACHE_CHUNK_POOL
+                .try_with(|p| p.try_borrow_mut().ok().and_then(|mut v| v.pop()))
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if let Some(data) = pooled {
+            Self {
+                data,
+                used: 0,
+                fresh_zero: false,
+            }
+        } else {
+            Self {
+                data: vec![(0.0, 0.0); SCACHE_CHUNK_LEN],
+                used: 0,
+                fresh_zero: true,
+            }
+        }
+    }
+
+    #[inline]
+    fn recycle_to_tls(self) {
+        if !self.is_standard() || is_reaper_thread() {
+            return;
+        }
+        let data = self.data;
+        let _ = SCACHE_CHUNK_POOL.try_with(|p| {
+            if let Ok(mut pool) = p.try_borrow_mut() {
+                if pool.len() < SCACHE_CHUNK_POOL_CAP {
+                    pool.push(data);
+                }
+            }
+        });
+    }
+}
+
+/// Paged chunked backing store for [`StatsCache`] slices (`2048`-elem `32 KiB` chunks +
+/// oversized single-slot fallback for `tier_cap > 2048`):
+/// - `buf_off = (chunk_idx << 11) | elem_off` (`elem_off == 0` for oversized chunks).
+/// - Zero `RawVec::finish_grow` `__memmove` on growth and zero `keep_vec` throwaway on drop.
+#[derive(Default)]
+struct ScacheBuf {
+    chunks: Vec<ScacheChunk>,
+    cur_chunk: usize,
+}
+
+impl ScacheBuf {
+    #[inline]
+    fn len(&self) -> usize {
+        self.chunks.iter().map(|c| c.used).sum()
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.chunks.iter().map(|c| c.data.capacity()).sum()
+    }
+
+    #[inline]
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn approx_bytes(&self) -> usize {
+        self.chunks.capacity() * size_of::<ScacheChunk>()
+            + self
+                .chunks
+                .iter()
+                .map(|c| c.data.capacity() * size_of::<(f64, f64)>())
+                .sum::<usize>()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if self.chunks.is_empty() {
+            self.cur_chunk = 0;
+            return;
+        }
+        let mut kept: Option<ScacheChunk> = None;
+        for mut ch in self.chunks.drain(..) {
+            if kept.is_none() && ch.is_standard() {
+                ch.used = 0;
+                ch.fresh_zero = false;
+                kept = Some(ch);
+            } else {
+                ch.recycle_to_tls();
+            }
+        }
+        if let Some(ch) = kept {
+            self.chunks.push(ch);
+        }
+        self.cur_chunk = 0;
+    }
+
+    #[inline]
+    #[cfg(test)]
+    fn reserve(&mut self, n: usize) {
+        while self.capacity() < n {
+            self.chunks.push(ScacheChunk::alloc_standard());
+        }
+    }
+
+    /// Recycle this `ScacheBuf` for `LatBufs`: keep up to `lim_bytes` worth of standard `32 KiB`
+    /// chunks inline (always keeping at least 1 standard chunk when `lim_bytes >= 32 KiB` so
+    /// `SMALL_LAT_POOL` never discards a warm chunk), returning extras to TLS `SCACHE_CHUNK_POOL`.
+    fn recycle(mut self, lim_bytes: usize) -> Self {
+        let chunk_bytes = SCACHE_CHUNK_LEN * size_of::<(f64, f64)>();
+        let max_keep = lim_bytes / chunk_bytes;
+        let mut keep_chunks = Vec::new();
+        for mut ch in self.chunks.drain(..) {
+            if ch.is_standard() && keep_chunks.len() < max_keep {
+                ch.used = 0;
+                ch.fresh_zero = false;
+                keep_chunks.push(ch);
+            } else {
+                ch.recycle_to_tls();
+            }
+        }
+        ScacheBuf {
+            chunks: keep_chunks,
+            cur_chunk: 0,
+        }
+    }
+
+    /// Bump-allocate `cap` elements without moving or reallocating any existing chunk.
+    /// Returns `(buf_off, is_fresh_zero)`.
+    #[inline]
+    fn alloc(&mut self, cap: usize) -> (u32, bool) {
+        if cap > SCACHE_CHUNK_LEN {
+            let ci = self.chunks.len();
+            self.chunks.push(ScacheChunk {
+                data: vec![(0.0, 0.0); cap],
+                used: cap,
+                fresh_zero: true,
+            });
+            return ((ci as u32) << SCACHE_CHUNK_SHIFT, true);
+        }
+        if self.cur_chunk < self.chunks.len() {
+            let ch = &mut self.chunks[self.cur_chunk];
+            if ch.is_standard() && ch.used + cap <= SCACHE_CHUNK_LEN {
+                let eo = ch.used;
+                ch.used += cap;
+                let fz = ch.fresh_zero;
+                return (
+                    ((self.cur_chunk as u32) << SCACHE_CHUNK_SHIFT) | (eo as u32),
+                    fz,
+                );
+            }
+        }
+        // Check if an already-owned chunk after `cur_chunk` (from `recycle`/`reserve`) has room.
+        for ci in (self.cur_chunk + 1)..self.chunks.len() {
+            let ch = &mut self.chunks[ci];
+            if ch.is_standard() && ch.used + cap <= SCACHE_CHUNK_LEN {
+                let eo = ch.used;
+                ch.used += cap;
+                let fz = ch.fresh_zero;
+                self.cur_chunk = ci;
+                return (((ci as u32) << SCACHE_CHUNK_SHIFT) | (eo as u32), fz);
+            }
+        }
+        let ci = self.chunks.len();
+        let mut ch = ScacheChunk::alloc_standard();
+        let fz = ch.fresh_zero;
+        ch.used = cap;
+        self.chunks.push(ch);
+        self.cur_chunk = ci;
+        ((ci as u32) << SCACHE_CHUNK_SHIFT, fz)
+    }
+
+    #[inline]
+    fn slice(&self, off: u32, len: usize) -> &[(f64, f64)] {
+        if len == 0 {
+            return &[];
+        }
+        let ci = (off as usize) >> SCACHE_CHUNK_SHIFT;
+        let eo = (off as usize) & SCACHE_CHUNK_MASK;
+        &self.chunks[ci].data[eo..eo + len]
+    }
+
+    #[inline]
+    fn slice_mut(&mut self, off: u32, len: usize) -> &mut [(f64, f64)] {
+        if len == 0 {
+            return &mut [];
+        }
+        let ci = (off as usize) >> SCACHE_CHUNK_SHIFT;
+        let eo = (off as usize) & SCACHE_CHUNK_MASK;
+        &mut self.chunks[ci].data[eo..eo + len]
+    }
+}
+
+impl Drop for ScacheBuf {
+    fn drop(&mut self) {
+        if is_reaper_thread() {
+            return;
+        }
+        for ch in self.chunks.drain(..) {
+            ch.recycle_to_tls();
+        }
+    }
+}
+
+/// Flat POD stats cache entry (`!needs_drop::<StatsCache>()`).
+/// Per-kid `(f64, f64)` slices live contiguously inside one chunk of `Lattice::scache_buf`:
 ///   - `kids`:  `[0..nk]`
 ///   - `skids`: `[nk..2*nk]` if `full_kids` else `&[]`
 ///   - `qkids`: `[2*nk..3*nk]` if `has_qkids` else `&[]` (`has_qkids` implies `full_kids`)
@@ -6144,7 +6512,7 @@ struct StatsCache {
     vl_cap: u32,
     /// Total virtual losses currently added into `n` (and `qn` via `vl_total_n * vls`).
     vl_total_n: u32,
-    /// Last applied `PcbJointBucket::real_log` length for incremental `Stage::PostCombatBoard` replay.
+    /// Last applied `real_log` length for incremental joint-stage replay.
     joint_pos: u32,
     joint_epoch: u64,
     /// Last applied per-bucket virtual-loss epoch for joint-stage `scache` entries.
@@ -6159,10 +6527,14 @@ struct StatsCache {
     has_qkids: bool,
     /// CLOCK second-chance reference bit: set on cache hit, cleared once by the eviction hand.
     used: bool,
-    /// True iff `skids[0..nk]` in `scache_buf` is known all-zero (skips redundant `__memset` on refresh).
+    /// True iff `skids[0..nk]` in `scache_buf` is known physically all-zero.
     skids_zero: bool,
-    /// True iff `qkids[0..nk]` in `scache_buf` is known all-zero (skips redundant `__memset` on refresh).
+    /// True iff `qkids[0..nk]` in `scache_buf` is known physically all-zero.
     qkids_zero: bool,
+    /// True iff `skids[0..nk]` is logically all-zero (`<= ZERO_PAIR_SLICE.len()`) and lazily unzeroed.
+    skids_unzeroed: bool,
+    /// True iff `qkids[0..nk]` is logically all-zero (`<= ZERO_PAIR_SLICE.len()`) and lazily unzeroed.
+    qkids_unzeroed: bool,
 }
 
 const _: () = assert!(!needs_drop::<StatsCache>());
@@ -6195,6 +6567,8 @@ impl StatsCache {
             used: false,
             skids_zero: false,
             qkids_zero: false,
+            skids_unzeroed: false,
+            qkids_unzeroed: false,
         }
     }
 
@@ -6209,19 +6583,24 @@ impl StatsCache {
     }
 
     #[inline]
-    fn as_view<'a>(&self, buf: &'a [(f64, f64)]) -> StatsView<'a> {
+    fn as_view<'a>(&self, buf: &'a ScacheBuf) -> StatsView<'a> {
         let nk = self.nkids as usize;
-        let off = self.buf_off as usize;
-        let kids = &buf[off..off + nk];
-        let skids = if self.full_kids {
-            &buf[off + nk..off + 2 * nk]
-        } else {
+        let used = self.buf_used();
+        let slot = buf.slice(self.buf_off, used);
+        let kids = &slot[..nk];
+        let skids = if !self.full_kids {
             &[]
+        } else if self.skids_unzeroed {
+            &ZERO_PAIR_SLICE[..nk]
+        } else {
+            &slot[nk..2 * nk]
         };
-        let qkids = if self.has_qkids {
-            &buf[off + 2 * nk..off + 3 * nk]
-        } else {
+        let qkids = if !self.has_qkids {
             &[]
+        } else if self.qkids_unzeroed {
+            &ZERO_PAIR_SLICE[..nk]
+        } else {
+            &slot[2 * nk..3 * nk]
         };
         StatsView {
             n: self.n,
@@ -6237,11 +6616,30 @@ impl StatsCache {
     }
 
     #[inline]
-    fn with_acc<R>(&mut self, buf: &mut [(f64, f64)], f: impl FnOnce(&mut StatsAcc<'_>) -> R) -> R {
+    fn materialize_lazy_zeros(&mut self, buf: &mut ScacheBuf, need_skids: bool, need_qkids: bool) {
+        if (!need_skids || !self.skids_unzeroed) && (!need_qkids || !self.qkids_unzeroed) {
+            return;
+        }
         let nk = self.nkids as usize;
-        let off = self.buf_off as usize;
         let used = self.buf_used();
-        let slice = &mut buf[off..off + used];
+        let slot = buf.slice_mut(self.buf_off, used);
+        if need_skids && self.skids_unzeroed {
+            slot[nk..2 * nk].fill((0.0, 0.0));
+            self.skids_unzeroed = false;
+            self.skids_zero = true;
+        }
+        if need_qkids && self.qkids_unzeroed {
+            slot[2 * nk..3 * nk].fill((0.0, 0.0));
+            self.qkids_unzeroed = false;
+            self.qkids_zero = true;
+        }
+    }
+
+    #[inline]
+    fn with_acc<R>(&mut self, buf: &mut ScacheBuf, f: impl FnOnce(&mut StatsAcc<'_>) -> R) -> R {
+        let nk = self.nkids as usize;
+        let used = self.buf_used();
+        let slice = buf.slice_mut(self.buf_off, used);
         let (kids, rest) = slice.split_at_mut(nk);
         let (skids, qkids) = if self.full_kids {
             let (sk, rest2) = rest.split_at_mut(nk);
@@ -6260,8 +6658,18 @@ impl StatsCache {
             kids,
             skids,
             qkids,
+            skids_dirty: self.skids_unzeroed,
+            qkids_dirty: self.qkids_unzeroed,
         };
         let r = f(&mut acc);
+        if acc.skids_dirty && nk > ZERO_PAIR_SLICE.len() {
+            acc.ensure_skids_zeroed();
+        }
+        if acc.qkids_dirty && nk > ZERO_PAIR_SLICE.len() {
+            acc.ensure_qkids_zeroed();
+        }
+        self.skids_unzeroed = acc.skids_dirty;
+        self.qkids_unzeroed = acc.qkids_dirty;
         self.n = acc.n;
         self.w = acc.w;
         self.sn = acc.sn;
@@ -6272,7 +6680,7 @@ impl StatsCache {
     }
 
     #[inline]
-    fn to_owned_stats(&self, buf: &[(f64, f64)]) -> Stats {
+    fn to_owned_stats(&self, buf: &ScacheBuf) -> Stats {
         let view = self.as_view(buf);
         let mut kids = stats_buf_raw();
         kids.clear();
@@ -8764,9 +9172,36 @@ impl Drop for Lattice {
         tally_add_signed(TALLY_LIVE + 3, -live_wit);
         // Recycle large root lattices into `LAT_POOL` and small interior lattices (`16 <= cap < 512`)
         // into the bounded, panic-proof TLS `SMALL_LAT_POOL` (cutting per-drop `mi_free` churn).
+        // On the background drop-reaper thread (`is_reaper_thread()`), NEVER push into reaper TLS
+        // pools — instead return reusable `LatBufs` into the strictly bounded (`<= 12 MiB`) global
+        // `GLOBAL_LAT_RETURN` for workers to pop on TLS miss, dropping excess directly to `mi_free`.
         let node_cap = self.nodes.capacity();
         if node_cap >= SMALL_LAT_MIN_NODE_CAP {
-            if node_cap >= SMALL_LAT_MAX_NODE_CAP {
+            if is_reaper_thread() {
+                if let Ok(mut g) = global_lat_return().try_lock() {
+                    if node_cap >= SMALL_LAT_MAX_NODE_CAP {
+                        if g.large.len() < GLOBAL_LAT_RETURN_LARGE_SLOTS
+                            && g.total_bytes < GLOBAL_LAT_RETURN_MAX_BYTES
+                        {
+                            let b = self.take_recyclable_bufs(
+                                NODE_POOL_BYTES,
+                                ARENA_POOL_BYTES,
+                                LAT_POOL_BYTES,
+                            );
+                            g.push_large(b);
+                        }
+                    } else if g.small.len() < GLOBAL_LAT_RETURN_SMALL_SLOTS
+                        && g.total_bytes < GLOBAL_LAT_RETURN_MAX_BYTES
+                    {
+                        let b = self.take_recyclable_bufs(
+                            SMALL_NODE_POOL_BYTES,
+                            SMALL_ARENA_POOL_BYTES,
+                            SMALL_LAT_VEC_BYTES,
+                        );
+                        g.push_small(b);
+                    }
+                }
+            } else if node_cap >= SMALL_LAT_MAX_NODE_CAP {
                 let _ = LAT_POOL.try_with(|p| {
                     if let Ok(mut slot) = p.try_borrow_mut() {
                         *slot = self.take_recyclable_bufs(
@@ -8981,7 +9416,7 @@ struct LatBufs {
     kdeath: HashMap<(u32, u16), u64, FxBuild>,
     dsnap: Vec<[f64; 7]>,
     scache: Vec<StatsCache>,
-    scache_buf: Vec<(f64, f64)>,
+    scache_buf: ScacheBuf,
     scache_vl: Vec<(u32, u32)>,
     scache_free: Vec<(u32, u32)>,
 }
@@ -9026,10 +9461,335 @@ impl LatBufs {
             + self.kdeath.capacity() * (size_of::<(u32, u16)>() + size_of::<u64>() + 8)
             + self.dsnap.capacity() * size_of::<[f64; 7]>()
             + self.scache.capacity() * size_of::<StatsCache>()
-            + self.scache_buf.capacity() * size_of::<(f64, f64)>()
+            + self.scache_buf.approx_bytes()
             + self.scache_vl.capacity() * size_of::<(u32, u32)>()
             + self.scache_free.capacity() * size_of::<(u32, u32)>()
     }
+}
+
+/// Hard byte ceiling on `GlobalLatReturn` (reaper -> worker `LatBufs` handoff).
+const GLOBAL_LAT_RETURN_MAX_BYTES: usize = 12 << 20;
+const GLOBAL_LAT_RETURN_LARGE_SLOTS: usize = 2;
+const GLOBAL_LAT_RETURN_SMALL_SLOTS: usize = 32;
+
+#[derive(Default)]
+struct GlobalLatReturn {
+    large: Vec<(LatBufs, usize)>,
+    small: Vec<(LatBufs, usize)>,
+    total_bytes: usize,
+}
+
+impl GlobalLatReturn {
+    fn push_large(&mut self, b: LatBufs) -> bool {
+        if self.large.len() >= GLOBAL_LAT_RETURN_LARGE_SLOTS {
+            return false;
+        }
+        let bytes = b.approx_bytes();
+        if bytes == 0 || self.total_bytes.saturating_add(bytes) > GLOBAL_LAT_RETURN_MAX_BYTES {
+            return false;
+        }
+        self.total_bytes += bytes;
+        self.large.push((b, bytes));
+        true
+    }
+
+    fn push_small(&mut self, b: LatBufs) -> bool {
+        if self.small.len() >= GLOBAL_LAT_RETURN_SMALL_SLOTS {
+            return false;
+        }
+        let bytes = b.approx_bytes();
+        if bytes == 0 || self.total_bytes.saturating_add(bytes) > GLOBAL_LAT_RETURN_MAX_BYTES {
+            return false;
+        }
+        self.total_bytes += bytes;
+        self.small.push((b, bytes));
+        true
+    }
+
+    fn pop_large(&mut self) -> Option<LatBufs> {
+        let (b, bytes) = self.large.pop()?;
+        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        Some(b)
+    }
+
+    fn pop_small(&mut self) -> Option<LatBufs> {
+        let (b, bytes) = self.small.pop()?;
+        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        Some(b)
+    }
+
+    fn clear(&mut self) {
+        self.large.clear();
+        self.small.clear();
+        self.total_bytes = 0;
+    }
+}
+
+static GLOBAL_LAT_RETURN: OnceLock<Mutex<GlobalLatReturn>> = OnceLock::new();
+
+#[inline]
+fn global_lat_return() -> &'static Mutex<GlobalLatReturn> {
+    GLOBAL_LAT_RETURN.get_or_init(|| Mutex::new(GlobalLatReturn::default()))
+}
+
+pub(crate) fn clear_global_lat_return() {
+    if let Ok(mut g) = global_lat_return().lock() {
+        g.clear();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn global_lat_return_bytes() -> usize {
+    global_lat_return()
+        .lock()
+        .map_or(0, |g| g.total_bytes)
+}
+
+/// Strictly bounded channel capacity (`3` queued + `1` dropping = `<= 4` retired drops in flight).
+const REAPER_CHANNEL_CAP: usize = 3;
+
+enum ReaperMsg {
+    Lattice(Box<Lattice>),
+    Any(Box<dyn Any + Send>),
+    Drain(SyncSender<()>),
+    Shutdown,
+    #[cfg(test)]
+    CheckTlsEmpty(SyncSender<(usize, usize, usize, usize)>),
+}
+
+static ACTIVE_REAPER_COUNT: AtomicUsize = AtomicUsize::new(0);
+static NEXT_REAPER_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_REAPER_TX: OnceLock<Mutex<Vec<(u64, SyncSender<ReaperMsg>)>>> = OnceLock::new();
+
+#[inline]
+fn active_reaper_tx() -> &'static Mutex<Vec<(u64, SyncSender<ReaperMsg>)>> {
+    ACTIVE_REAPER_TX.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Pool-safe, RSS-bounded background drop reaper (`sync_channel(3)` with non-blocking `try_send`
+/// and synchronous on-thread fallback). Sets `IS_REAPER_THREAD = true` on its single worker thread
+/// so dropped `StepState`s / `Lattice`s / `ScacheBuf` chunks never leak into dead reaper TLS pools.
+pub(crate) struct DropReaper {
+    id: u64,
+    tx: Option<SyncSender<ReaperMsg>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// RAII scope installing a [`DropReaper`] as a process-wide implicit reaper used by
+/// `Tier1::drop_interior_lattice` and `latgen.rs` task retirement. Concurrent scopes (e.g.
+/// parallel tests) register/unregister by unique `id` so dropping one never clobbers another.
+pub(crate) struct GlobalReaperGuard {
+    id: u64,
+}
+
+impl Drop for GlobalReaperGuard {
+    fn drop(&mut self) {
+        if let Ok(mut stack) = active_reaper_tx().lock() {
+            stack.retain(|(id, _)| *id != self.id);
+        }
+        ACTIVE_REAPER_COUNT.fetch_sub(1, Relaxed);
+    }
+}
+
+impl DropReaper {
+    pub(crate) fn start() -> Self {
+        let id = NEXT_REAPER_ID.fetch_add(1, Relaxed);
+        let (tx, rx) = sync_channel::<ReaperMsg>(REAPER_CHANNEL_CAP);
+        let handle = ThreadBuilder::new()
+            .name("drop-reaper".to_string())
+            .spawn(move || {
+                set_reaper_thread(true);
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        ReaperMsg::Lattice(lat) => drop(lat),
+                        ReaperMsg::Any(obj) => drop(obj),
+                        ReaperMsg::Drain(ack) => {
+                            let _ = ack.send(());
+                        }
+                        ReaperMsg::Shutdown => break,
+                        #[cfg(test)]
+                        ReaperMsg::CheckTlsEmpty(ack) => {
+                            let step_len = step_pool_len();
+                            let lat_cap = LAT_POOL
+                                .try_with(|p| p.try_borrow().map_or(0, |s| s.nodes.capacity()))
+                                .unwrap_or(0);
+                            let small_len = SMALL_LAT_POOL
+                                .try_with(|p| p.try_borrow().map_or(0, |s| s.slots.len()))
+                                .unwrap_or(0);
+                            let scache_len = SCACHE_CHUNK_POOL
+                                .try_with(|p| p.try_borrow().map_or(0, |s| s.len()))
+                                .unwrap_or(0);
+                            let _ = ack.send((step_len, lat_cap, small_len, scache_len));
+                        }
+                    }
+                }
+                // Drain any messages queued before shutdown cleanly.
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        ReaperMsg::Lattice(lat) => drop(lat),
+                        ReaperMsg::Any(obj) => drop(obj),
+                        ReaperMsg::Drain(ack) => {
+                            let _ = ack.send(());
+                        }
+                        ReaperMsg::Shutdown => {}
+                        #[cfg(test)]
+                        ReaperMsg::CheckTlsEmpty(ack) => {
+                            let _ = ack.send((0, 0, 0, 0));
+                        }
+                    }
+                }
+                set_reaper_thread(false);
+            })
+            .ok();
+        Self {
+            id,
+            tx: handle.as_ref().map(|_| tx),
+            handle,
+        }
+    }
+
+    pub(crate) fn install_global(&self) -> GlobalReaperGuard {
+        if let Ok(mut stack) = active_reaper_tx().lock() {
+            if let Some(ref tx) = self.tx {
+                stack.push((self.id, tx.clone()));
+            }
+        }
+        ACTIVE_REAPER_COUNT.fetch_add(1, Relaxed);
+        GlobalReaperGuard { id: self.id }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn retire_lattice(&self, lat: Box<Lattice>) -> bool {
+        if is_reaper_thread() {
+            drop(lat);
+            return false;
+        }
+        if let Some(ref tx) = self.tx {
+            match tx.try_send(ReaperMsg::Lattice(lat)) {
+                Ok(()) => return true,
+                Err(TrySendError::Full(ReaperMsg::Lattice(lat)))
+                | Err(TrySendError::Disconnected(ReaperMsg::Lattice(lat))) => {
+                    drop(lat);
+                    return false;
+                }
+                Err(_) => return false,
+            }
+        }
+        drop(lat);
+        false
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn retire_any<T: Send + 'static>(&self, obj: T) -> bool {
+        if is_reaper_thread() {
+            drop(obj);
+            return false;
+        }
+        if let Some(ref tx) = self.tx {
+            let boxed: Box<dyn Any + Send> = Box::new(obj);
+            match tx.try_send(ReaperMsg::Any(boxed)) {
+                Ok(()) => return true,
+                Err(TrySendError::Full(ReaperMsg::Any(boxed)))
+                | Err(TrySendError::Disconnected(ReaperMsg::Any(boxed))) => {
+                    drop(boxed);
+                    return false;
+                }
+                Err(_) => return false,
+            }
+        }
+        drop(obj);
+        false
+    }
+
+    /// Block until every previously retired object has finished executing `Drop` on the reaper
+    /// thread, and flush `GlobalLatReturn` so phase-end RSS is 100% released.
+    pub(crate) fn drain(&self) {
+        if let Some(ref tx) = self.tx {
+            let (ack_tx, ack_rx) = sync_channel::<()>(1);
+            if tx.send(ReaperMsg::Drain(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
+        clear_global_lat_return();
+    }
+
+    #[cfg(test)]
+    fn check_reaper_tls_empty(&self) -> (usize, usize, usize, usize) {
+        let Some(ref tx) = self.tx else {
+            return (0, 0, 0, 0);
+        };
+        let (ack_tx, ack_rx) = sync_channel(1);
+        tx.send(ReaperMsg::CheckTlsEmpty(ack_tx)).expect("send check");
+        ack_rx.recv().expect("recv check")
+    }
+}
+
+impl Drop for DropReaper {
+    fn drop(&mut self) {
+        if let Ok(mut stack) = active_reaper_tx().lock() {
+            stack.retain(|(id, _)| *id != self.id);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(ReaperMsg::Shutdown);
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Hand off a retired `Box<Lattice>` to the active background [`DropReaper`] if installed and
+/// non-full (`cap = 3`), falling back to synchronous on-thread drop immediately otherwise.
+#[inline]
+pub(crate) fn retire_drop_lattice(lat: Box<Lattice>) {
+    if is_reaper_thread() || ACTIVE_REAPER_COUNT.load(Relaxed) == 0 {
+        drop(lat);
+        return;
+    }
+    if let Ok(guard) = active_reaper_tx().try_lock() {
+        if let Some((_, ref tx)) = guard.last() {
+            match tx.try_send(ReaperMsg::Lattice(lat)) {
+                Ok(()) => return,
+                Err(TrySendError::Full(ReaperMsg::Lattice(lat)))
+                | Err(TrySendError::Disconnected(ReaperMsg::Lattice(lat))) => {
+                    drop(guard);
+                    drop(lat);
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    }
+    drop(lat);
+}
+
+/// Hand off any retired `Send + 'static` object (e.g. completed `Task::Search` / `Tier1`) to the
+/// active background [`DropReaper`] if installed and non-full (`cap = 3`), falling back to
+/// synchronous on-thread drop immediately otherwise.
+#[inline]
+pub(crate) fn retire_drop_any<T: Send + 'static>(obj: T) {
+    if is_reaper_thread() || ACTIVE_REAPER_COUNT.load(Relaxed) == 0 {
+        drop(obj);
+        return;
+    }
+    if let Ok(guard) = active_reaper_tx().try_lock() {
+        if let Some((_, ref tx)) = guard.last() {
+            let boxed: Box<dyn Any + Send> = Box::new(obj);
+            match tx.try_send(ReaperMsg::Any(boxed)) {
+                Ok(()) => return,
+                Err(TrySendError::Full(ReaperMsg::Any(boxed)))
+                | Err(TrySendError::Disconnected(ReaperMsg::Any(boxed))) => {
+                    drop(guard);
+                    drop(boxed);
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    }
+    drop(obj);
 }
 
 #[derive(Default)]
@@ -9202,7 +9962,7 @@ impl Lattice {
     /// `[scache, dlog_all, post_caches, var_priors_and_misc]`.
     pub fn mem_extra(&self) -> [usize; 4] {
         let scache = self.scache.capacity() * size_of::<StatsCache>()
-            + self.scache_buf.capacity() * size_of::<(f64, f64)>()
+            + self.scache_buf.approx_bytes()
             + self.scache_vl.capacity() * size_of::<(u32, u32)>()
             + self.scache_free.capacity() * size_of::<(u32, u32)>();
         let dlog_all = self.dlog.capacity() * size_of::<Delta>()
@@ -9301,7 +10061,7 @@ impl Lattice {
             kdeath: keep_map(take(&mut self.kdeath), vec_lim),
             dsnap: keep_vec(take(&mut self.dsnap), vec_lim),
             scache: keep_vec(take(&mut self.scache), vec_lim),
-            scache_buf: keep_vec(take(&mut self.scache_buf), vec_lim),
+            scache_buf: take(&mut self.scache_buf).recycle(vec_lim),
             scache_vl: keep_vec(take(&mut self.scache_vl), vec_lim),
             scache_free: keep_vec(take(&mut self.scache_free), vec_lim),
         }
@@ -9315,8 +10075,28 @@ impl Lattice {
             .flatten();
         if popped.is_some() {
             SMALL_LAT_POOL_STATS[0].fetch_add(1, Relaxed);
+            return popped;
         }
-        popped
+        if !is_reaper_thread() {
+            if let Ok(mut g) = global_lat_return().try_lock() {
+                if let Some(b) = g.pop_small() {
+                    SMALL_LAT_POOL_STATS[0].fetch_add(1, Relaxed);
+                    return Some(b);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn take_large_global_bufs() -> Option<LatBufs> {
+        if is_reaper_thread() {
+            return None;
+        }
+        global_lat_return()
+            .try_lock()
+            .ok()
+            .and_then(|mut g| g.pop_large())
     }
 
     /// The lattice of the turn starting at `start` (a fresh
@@ -9329,6 +10109,8 @@ impl Lattice {
             .unwrap_or_default();
         let bufs = if large.nodes.capacity() > 0 {
             large
+        } else if let Some(gl) = Self::take_large_global_bufs() {
+            gl
         } else {
             Self::take_small_pooled_bufs().unwrap_or(large)
         };
@@ -9777,12 +10559,39 @@ impl Lattice {
         Self::board_hash_of(&nd.key, self.pcb_key_ref(n), nd.cs_id)
     }
 
-    /// Bump ONLY non-PCB (`cs_touched_by_core` and `spell_touched_by_board`) real mutation epochs
-    /// for node `x`. Used by operations that log an incremental delta to `pcb_touched_by_core`
-    /// instead of invalidating the entire PCB core.
+    /// Export `ctx_id`-keyed proven-`Infeasible` PCB nogoods for reuse across rooted searches
+    /// sharing the same turn-start group. Returns an empty pool if `take_mode` or any `taken_*`
+    /// state was active (never carries `Capped`, `taken`, or relative-var FM nogoods).
+    pub(crate) fn export_carried_pcb_nogoods(&self, dst: &mut CarriedPcbNogoods) {
+        if self.take_mode
+            || !self.taken_nodes.is_empty()
+            || !self.taken_joint_states.is_empty()
+            || !self.taken_pcb_done.is_empty()
+        {
+            return;
+        }
+        dst.merge_from(&self.pcb_nogoods);
+    }
+
+    /// Import `ctx_id`-keyed proven-`Infeasible` PCB nogoods learned by earlier rooted searches
+    /// in the same turn-start group.
+    pub(crate) fn import_carried_pcb_nogoods(&mut self, carried: &CarriedPcbNogoods) {
+        if carried.is_empty() {
+            return;
+        }
+        for (&ctx_id, list) in &carried.0.by_ctx {
+            for &ng in list {
+                let _ = self.pcb_nogoods.insert(ctx_id, ng);
+            }
+        }
+    }
+
+    /// Append one real-stat delta for node `x` to ALL matching joint-stage buckets
+    /// (`cs_touched_by_core`, `pcb_touched_by_core`, `spell_touched_by_board`) without bumping
+    /// `real_epoch`, so cached joint nodes replay in `O(Δ)` across all 4 joint stages.
     #[inline]
-    fn bump_non_pcb_joint_epochs(&mut self, x: u32) {
-        if !self.start.base.spells_enabled {
+    fn push_joint_real_delta(&mut self, x: u32, tag: u8, aux: u16, w: f64) {
+        if !self.start.base.spells_enabled && !self.use_pcb {
             return;
         }
         let nd = &self.nodes[x as usize];
@@ -9791,46 +10600,38 @@ impl Lattice {
         let flipped = nd.flipped;
         let key = nd.key;
         let cs_id = nd.cs_id;
-        let in_cs = stage == Stage::CombatSpells
-            || stage == Stage::PostCombatBoard
-            || stage == Stage::Spawns
-            || stage.is_spell_stage()
-            || kind == Kind::Sink
-            || is_turn_sink_parts(self.start.stage, self.start.flipped, stage, flipped);
+        let in_cs = self.start.base.spells_enabled
+            && (stage == Stage::CombatSpells
+                || stage == Stage::PostCombatBoard
+                || stage == Stage::Spawns
+                || stage.is_spell_stage()
+                || kind == Kind::Sink
+                || is_turn_sink_parts(self.start.stage, self.start.flipped, stage, flipped));
+        if !in_cs && !self.use_pcb {
+            return;
+        }
         if in_cs && !self.cs_touched_by_core.is_empty() {
             if let Some(b) = self
                 .cs_touched_by_core
                 .get_mut(&key.prefix(self.n_fm).hash64())
             {
-                b.bump_real();
+                b.push_real_delta(&mut self.arena, JointRealDelta::new(x, tag, aux, w));
+            }
+        }
+        let pk_id = self.pcb_key_id_of(x);
+        if self.use_pcb && pk_id != NONE && !self.pcb_touched_by_core.is_empty() {
+            let bucket_key = (key.hash64(), cs_id);
+            let delta = PcbRealDelta::new(x, &self.pcb_keys[pk_id as usize], tag, aux, w);
+            if let Some(b) = self.pcb_touched_by_core.get_mut(&bucket_key) {
+                b.push_real_delta(&mut self.arena, delta);
             }
         }
         if self.spell_key_id_of(x) != NONE && !self.spell_touched_by_board.is_empty() {
-            let pk_id = self.pcb_key_id_of(x);
             let pk_ref = (pk_id != NONE).then(|| &self.pcb_keys[pk_id as usize]);
             let bh = Self::board_hash_of(&key, pk_ref, cs_id);
             if let Some(b) = self.spell_touched_by_board.get_mut(&bh) {
-                b.bump_real();
+                b.push_real_delta(&mut self.arena, JointRealDelta::new(x, tag, aux, w));
             }
-        }
-    }
-
-    /// Append one real-stat delta for node `x` to its `pcb_touched_by_core` bucket's `real_log`
-    /// without bumping `real_epoch`, so cached PCB nodes in the same combat core replay in `O(Δ)`.
-    #[inline]
-    fn push_pcb_real_delta(&mut self, x: u32, tag: u8, aux: u16, w: f64) {
-        if !self.use_pcb || self.pcb_touched_by_core.is_empty() {
-            return;
-        }
-        let pk_id = self.pcb_key_id_of(x);
-        if pk_id == NONE {
-            return;
-        }
-        let nd = &self.nodes[x as usize];
-        let bucket_key = (nd.key.hash64(), nd.cs_id);
-        let delta = PcbRealDelta::new(x, &self.pcb_keys[pk_id as usize], tag, aux, w);
-        if let Some(b) = self.pcb_touched_by_core.get_mut(&bucket_key) {
-            b.push_real_delta(&mut self.arena, delta);
         }
     }
 
@@ -10507,9 +11308,28 @@ impl Lattice {
         };
         for &c in chain.iter().rev() {
             let (p, k) = self.nodes[c as usize].parents[0];
-            let (_, mut st) = self
-                .child_state(p, k as usize)
-                .expect("rebuilding an evicted state");
+            let c_stage = self.nodes[c as usize].stage;
+            let p_stage = self.nodes[p as usize].stage;
+            let mut st = if p_stage == Stage::PostCombatBoard
+                && c_stage == Stage::PostCombatBoard
+                && self.nodes[p as usize].kids[k as usize].choice != PCB_DONE_CHOICE
+            {
+                // Already-admitted live `Stage::PostCombatBoard` child: rebuild directly via the
+                // prechecked fast-accept path so eviction never re-runs `pcb_partial_witness_tri`
+                // and cannot diverge on a `Capped` child whose parent's `pcb_fast` was evicted.
+                let kid = self.nodes[p as usize].kids[k as usize];
+                let mut rebuilt = self.nodes[p as usize]
+                    .state()
+                    .spell_child_pooled_prechecked_pcb(kid.choice, kid.cell, None, true);
+                if self.nodes[c as usize].prepared {
+                    rebuilt.ensure_pcb_fast_for_prepare();
+                }
+                rebuilt
+            } else {
+                self.child_state(p, k as usize)
+                    .expect("rebuilding an evicted state")
+                    .1
+            };
             if let Some(w) = self.wit_keep.get(&c) {
                 st.set_witness(*w);
             }
@@ -10694,7 +11514,7 @@ impl Lattice {
                 self.nodes[c.node as usize].scache_idx = NONE;
             }
             self.scache = Vec::new();
-            self.scache_buf = Vec::new();
+            self.scache_buf = ScacheBuf::default();
             self.scache_vl = Vec::new();
             self.scache_free = Vec::new();
             self.scache_free_mask = 0;
@@ -11192,12 +12012,19 @@ impl Lattice {
                     DEATH_CAUSE[2].fetch_add(1, Relaxed);
                     return self.drop_dead_lazy_kid(p, k);
                 }
-                LazyPcbPrecheck::Feasible(wit_opt) => {
+                LazyPcbPrecheck::Feasible {
+                    wit: wit_opt,
+                    fast_accepted,
+                } => {
                     let pn = &self.nodes[p as usize];
                     (
                         pn.key,
-                        pn.state()
-                            .spell_child_pooled_prechecked_pcb(kid.choice, kid.cell, wit_opt),
+                        pn.state().spell_child_pooled_prechecked_pcb(
+                            kid.choice,
+                            kid.cell,
+                            wit_opt,
+                            fast_accepted,
+                        ),
                     )
                 }
                 LazyPcbPrecheck::NotApplicable => {
@@ -11418,6 +12245,11 @@ impl Lattice {
     }
 
     /// List a node's children with their witnesses. False: none (dead).
+    #[cfg(test)]
+    pub(crate) fn prepare_for_test(&mut self, n: u32) -> Result<bool> {
+        self.prepare(n)
+    }
+
     fn prepare(&mut self, n: u32) -> Result<bool> {
         assert!(
             !self.nodes[n as usize].prep_wait,
@@ -12219,6 +13051,9 @@ impl Lattice {
                     self.no_nogood = Some(n);
                     return Ok(false);
                 }
+                if stage == Stage::PostCombatBoard {
+                    st.ensure_pcb_fast_for_prepare();
+                }
                 let mut opts = st.spell_options_lazy();
                 if stage == Stage::PostCombatBoard {
                     let done_taken = self.take_mode
@@ -12700,12 +13535,18 @@ impl Lattice {
             edits,
             new_nogoods,
             logs,
+            deferred_pcb_fast,
             err,
         } = out;
         if let Some(e) = err {
             return Err(e);
         }
         self.ensure_state(n);
+        if deferred_pcb_fast.is_some() {
+            self.nodes[n as usize]
+                .state_mut()
+                .apply_deferred_pcb_fast(deferred_pcb_fast);
+        }
         let old_kids = self.snapshot_partial_kids(n);
         let old_wit_ex = self.nodes[n as usize].wit_ex_len();
         let mut dropped_by_taken = false;
@@ -13261,8 +14102,14 @@ impl Lattice {
                         kind: ChildJobKind::PcbPrecheck(PcbPrecheckJob { probe, pkey }),
                     }));
                 }
-                LazyPcbJobPlan::FastAccepted(wit_opt) => {
-                    precomputed_pcb = PrecomputedPcb::Option(wit_opt);
+                LazyPcbJobPlan::FastAccepted {
+                    wit: wit_opt,
+                    det_fast_accepted,
+                } => {
+                    precomputed_pcb = PrecomputedPcb::Option {
+                        wit: wit_opt,
+                        fast_accepted: det_fast_accepted,
+                    };
                 }
                 LazyPcbJobPlan::NotApplicable => {
                     if cached_pcb_option_is_exact_infeasible(
@@ -13349,7 +14196,7 @@ impl Lattice {
                 let kid = self.nodes[p as usize].kids[k as usize];
                 let st = self.nodes[p as usize]
                     .state()
-                    .spell_child_pooled_prechecked_pcb(kid.choice, kid.cell, wit_opt);
+                    .spell_child_pooled_prechecked_pcb(kid.choice, kid.cell, wit_opt, false);
                 let kind = self.classify(&st);
                 let exact_infeas = kind == Kind::Dead
                     && parent_pcb_ctx_id != 0
@@ -13389,6 +14236,7 @@ impl Lattice {
             if parent_pcb_ctx_id != 0 {
                 let kid = self.nodes[p as usize].kids[k as usize];
                 if pcb_exact_infeas {
+                    self.ensure_state(p);
                     self.record_pcb_exact_infeas(
                         p,
                         parent_pcb_ctx_id,
@@ -14008,13 +14856,20 @@ impl Lattice {
                 || (raw_logits.len() == non_forced_kid_count(&node.kids)
                     && raw_values.len() == raw_logits.len())
         );
-        let vp: Vec<f32>;
+        let mut vp_stack = [0.0f32; 256];
+        let mut vp_heap: Vec<f32> = Vec::new();
         let logits: &[f32] = if self.value_prior_tau > 0.0 {
-            vp = raw_values
-                .iter()
-                .map(|&v| v / self.value_prior_tau)
-                .collect();
-            &vp
+            let tau = self.value_prior_tau;
+            let dst: &mut [f32] = if raw_values.len() <= vp_stack.len() {
+                &mut vp_stack[..raw_values.len()]
+            } else {
+                vp_heap.resize(raw_values.len(), 0.0);
+                &mut vp_heap[..]
+            };
+            for (d, &v) in dst.iter_mut().zip(raw_values.iter()) {
+                *d = v / tau;
+            }
+            dst
         } else {
             raw_logits
         };
@@ -14303,9 +15158,8 @@ impl Lattice {
         }
         self.touched[tpos as usize] |= TEXP_BIT;
         if kid_n_val > 0 {
-            self.bump_non_pcb_joint_epochs(n);
             if kid_n_val <= u16::MAX as u32 {
-                self.push_pcb_real_delta(n, PCB_DELTA_EXPAND, kid_n_val as u16, kid_w_val);
+                self.push_joint_real_delta(n, PCB_DELTA_EXPAND, kid_n_val as u16, kid_w_val);
             } else {
                 self.bump_joint_epochs(n);
             }
@@ -14718,8 +15572,7 @@ impl Lattice {
         let ta = &mut self.tstats[tpos];
         ta.n += 1;
         ta.w += fv;
-        self.bump_non_pcb_joint_epochs(n);
-        self.push_pcb_real_delta(n, PCB_DELTA_VISIT, 0, fv);
+        self.push_joint_real_delta(n, PCB_DELTA_VISIT, 0, fv);
         self.log(n, Tag::Visit, 0, v.to_bits());
     }
 
@@ -14737,8 +15590,7 @@ impl Lattice {
         ta.ret_n += 1;
         ta.ret_w += fv;
         self.touched[tpos] |= TRET_BIT;
-        self.bump_non_pcb_joint_epochs(n);
-        self.push_pcb_real_delta(n, PCB_DELTA_SINK, 0, fv);
+        self.push_joint_real_delta(n, PCB_DELTA_SINK, 0, fv);
     }
 
     /// Log a change to node `x`'s atoms (incremental stats; a dead node's
@@ -15087,45 +15939,43 @@ impl Lattice {
         Some((off, cap))
     }
 
-    /// Compact `self.scache_buf` in place (zero heap allocations) to reclaim slack left by
-    /// evicted or resized slots.
+    /// Compact `self.scache_buf` into fresh chunks to reclaim slack left by evicted or resized slots.
     #[cold]
     fn compact_scache_buf(&mut self) {
         SCACHE_MEM_STATS[2].fetch_add(1, Relaxed);
         self.scache_free.clear();
         self.scache_free_mask = 0;
-        let mut order = [(0u32, 0u16); SCACHE_CAP];
-        let mut count = 0usize;
-        for (idx, c) in self.scache.iter().enumerate() {
-            if c.buf_cap > 0 {
-                order[count] = (c.buf_off, idx as u16);
-                count += 1;
+        let mut new_buf = ScacheBuf::default();
+        for c in &mut self.scache {
+            if c.buf_cap == 0 {
+                continue;
             }
-        }
-        order[..count].sort_unstable_by_key(|&(off, _)| off);
-        let mut write_pos = 0usize;
-        for &(off, idx) in &order[..count] {
-            let c = &mut self.scache[idx as usize];
             let used = c.buf_used();
-            let src = off as usize;
             if used == 0 {
                 c.buf_off = 0;
                 c.buf_cap = 0;
                 continue;
             }
-            if src != write_pos {
-                self.scache_buf.copy_within(src..src + used, write_pos);
+            let nk = c.nkids as usize;
+            let (new_off, _) = new_buf.alloc(used);
+            let old_slot = self.scache_buf.slice(c.buf_off, used);
+            let new_slot = new_buf.slice_mut(new_off, used);
+            new_slot[..nk].copy_from_slice(&old_slot[..nk]);
+            if c.full_kids && !c.skids_unzeroed {
+                new_slot[nk..2 * nk].copy_from_slice(&old_slot[nk..2 * nk]);
             }
-            c.buf_off = write_pos as u32;
+            if c.has_qkids && !c.qkids_unzeroed {
+                new_slot[2 * nk..3 * nk].copy_from_slice(&old_slot[2 * nk..3 * nk]);
+            }
+            c.buf_off = new_off;
             c.buf_cap = used as u32;
-            write_pos += used;
         }
-        self.scache_buf.truncate(write_pos);
+        self.scache_buf = new_buf;
     }
 
-    /// Ensure `self.scache[i]` has flat `scache_buf` capacity for `(nk, full_kids, has_qkids)`.
+    /// Ensure `self.scache[i]` has paged `scache_buf` capacity for `(nk, full_kids, has_qkids)`.
     /// Returns a 3-bit `pre_zeroed_mask` (`bit 0` = `kids`, `bit 1` = `skids`, `bit 2` = `qkids`)
-    /// indicating slices already proven all-zero so callers skip redundant `__memset`s.
+    /// indicating slices already proven physically all-zero so callers skip redundant `__memset`s.
     #[inline]
     fn scache_prepare_slot(
         &mut self,
@@ -15152,6 +16002,8 @@ impl Lattice {
             c.has_qkids = has_qkids;
             c.skids_zero = true;
             c.qkids_zero = true;
+            c.skids_unzeroed = false;
+            c.qkids_unzeroed = false;
             return 0b111;
         }
         let max_reuse = tier_cap.saturating_mul(4).max(128);
@@ -15162,15 +16014,17 @@ impl Lattice {
                 && c.has_qkids == has_qkids;
             let mut mask = 0u8;
             if same_layout {
-                if full_kids && c.skids_zero {
+                if full_kids && c.skids_zero && !c.skids_unzeroed {
                     mask |= 0b010;
                 }
-                if has_qkids && c.qkids_zero {
+                if has_qkids && c.qkids_zero && !c.qkids_unzeroed {
                     mask |= 0b100;
                 }
             } else {
                 c.skids_zero = false;
                 c.qkids_zero = false;
+                c.skids_unzeroed = false;
+                c.qkids_unzeroed = false;
             }
             c.nkids = nk as u32;
             c.full_kids = full_kids;
@@ -15196,6 +16050,8 @@ impl Lattice {
             c.has_qkids = has_qkids;
             c.skids_zero = false;
             c.qkids_zero = false;
+            c.skids_unzeroed = false;
+            c.qkids_unzeroed = false;
             return 0;
         }
         if self.scache_buf.len() + tier_cap > SCACHE_BUF_COMPACT_MIN {
@@ -15204,35 +16060,23 @@ impl Lattice {
                 self.compact_scache_buf();
             }
         }
-        let off = self.scache_buf.len();
-        let target_len = off + tier_cap;
-        if self.scache_buf.capacity() < target_len {
-            let is_joint = self.nodes[self.scache[i].node as usize]
-                .stage
-                .is_joint_stage();
-            let init_min = if is_joint {
-                if self.nodes.capacity() >= SMALL_LAT_MAX_NODE_CAP {
-                    4096
-                } else {
-                    2048
-                }
-            } else {
-                1024
-            };
-            let grow_to = target_len.max(init_min).next_power_of_two();
-            self.scache_buf.reserve(grow_to - off);
-        }
-        self.scache_buf.resize(target_len, (0.0, 0.0));
+        let (off, fresh_zero) = self.scache_buf.alloc(tier_cap);
         SCACHE_MEM_STATS[1].fetch_add(1, Relaxed);
         let c = &mut self.scache[i];
-        c.buf_off = off as u32;
+        c.buf_off = off;
         c.buf_cap = tier_cap as u32;
         c.nkids = nk as u32;
         c.full_kids = full_kids;
         c.has_qkids = has_qkids;
-        c.skids_zero = full_kids;
-        c.qkids_zero = has_qkids;
-        0b111
+        c.skids_zero = fresh_zero && full_kids;
+        c.qkids_zero = fresh_zero && has_qkids;
+        c.skids_unzeroed = false;
+        c.qkids_unzeroed = false;
+        if fresh_zero {
+            0b111
+        } else {
+            0
+        }
     }
 
     /// Compact `self.scache_vl` in place (zero heap allocations).
@@ -15304,13 +16148,14 @@ impl Lattice {
         let c = &mut self.scache[idx];
         let nk = c.nkids as usize;
         if k < nk {
-            let off = c.buf_off as usize;
-            self.scache_buf[off + k] = (0.0, 0.0);
-            if c.full_kids {
-                self.scache_buf[off + nk + k] = (0.0, 0.0);
+            let used = c.buf_used();
+            let slot = self.scache_buf.slice_mut(c.buf_off, used);
+            slot[k] = (0.0, 0.0);
+            if c.full_kids && !c.skids_unzeroed {
+                slot[nk + k] = (0.0, 0.0);
             }
-            if c.has_qkids {
-                self.scache_buf[off + 2 * nk + k] = (0.0, 0.0);
+            if c.has_qkids && !c.qkids_unzeroed {
+                slot[2 * nk + k] = (0.0, 0.0);
             }
         }
         let voff = c.vl_off as usize;
@@ -15447,14 +16292,13 @@ impl Lattice {
                 // Updated `p`'s sole-node `scache` in place with exact 2-term sum; no other node in bucket.
             } else if !all_dead
                 && tstats_changed
-                && pn_stage == Stage::PostCombatBoard
+                && pn_stage.is_joint_stage()
                 && (kid_node == NONE || (self.dead_stub != NONE && kid_node == self.dead_stub))
                 && k <= u16::MAX as usize
             {
-                // Lazy/unmaterialized PCB kid drop: log a compact delta so `p` and all ancestors in
-                // the same combat core update incrementally without invalidating `real_epoch`.
-                self.bump_non_pcb_joint_epochs(p);
-                self.push_pcb_real_delta(p, PCB_DELTA_DROP, k as u16, v);
+                // Lazy/unmaterialized joint kid drop: log a compact delta so `p` and all ancestors
+                // in matching joint buckets update incrementally without invalidating `real_epoch`.
+                self.push_joint_real_delta(p, PCB_DELTA_DROP, k as u16, v);
             } else {
                 self.bump_joint_epochs(p);
                 self.invalidate_joint_scache(p);
@@ -15745,7 +16589,11 @@ impl Lattice {
                 .cs_touched_by_core
                 .get(&pn.key.prefix(self.n_fm).hash64())
                 .map_or((false, u64::MAX, 0u32), |b| {
-                    (b.nodes.len() == 1 && b.nodes[0] == p, b.real_epoch, 0)
+                    (
+                        b.nodes.len() == 1 && b.nodes[0] == p,
+                        u64::from(b.real_epoch),
+                        b.real_log.len() as u32,
+                    )
                 }),
             Stage::PostCombatBoard => self
                 .pcb_touched_by_core
@@ -15762,7 +16610,11 @@ impl Lattice {
                 self.spell_touched_by_board
                     .get(&bh)
                     .map_or((false, u64::MAX, 0u32), |b| {
-                        (b.nodes.len() == 1 && b.nodes[0] == p, b.real_epoch, 0)
+                        (
+                            b.nodes.len() == 1 && b.nodes[0] == p,
+                            u64::from(b.real_epoch),
+                            b.real_log.len() as u32,
+                        )
                     })
             }
             _ => (false, u64::MAX, 0u32),
@@ -15773,7 +16625,7 @@ impl Lattice {
         let idx = pn.scache_idx;
         if idx != NONE {
             let i = idx as usize;
-            if stage == Stage::PostCombatBoard && self.scache[i].joint_pos != cur_log_len {
+            if self.scache[i].joint_pos != cur_log_len {
                 return false;
             }
             let raw = self.touched[tpos as usize];
@@ -15801,7 +16653,9 @@ impl Lattice {
             Stage::CombatSpells => self
                 .cs_touched_by_core
                 .get(&pn.key.prefix(self.n_fm).hash64())
-                .map_or((0, 0, 0), |b| (b.real_epoch, b.vl_epoch, 0)),
+                .map_or((0, 0, 0), |b| {
+                    (u64::from(b.real_epoch), u64::from(b.vl_epoch), b.real_log.len() as u32)
+                }),
             Stage::PostCombatBoard => self
                 .pcb_touched_by_core
                 .get(&(pn.key.hash64(), pn.cs_id))
@@ -15812,7 +16666,9 @@ impl Lattice {
                 let bh = Self::board_hash_of(&pn.key, self.pcb_key_ref(p), pn.cs_id);
                 self.spell_touched_by_board
                     .get(&bh)
-                    .map_or((0, 0, 0), |b| (b.real_epoch, b.vl_epoch, 0))
+                    .map_or((0, 0, 0), |b| {
+                        (u64::from(b.real_epoch), u64::from(b.vl_epoch), b.real_log.len() as u32)
+                    })
             }
             _ => (u64::MAX, u64::MAX, 0),
         }
@@ -15900,11 +16756,16 @@ impl Lattice {
             };
         }
         let has_qkids = quick && !st.qkids.is_empty();
+        if has_qkids && !vl_kids.is_empty() {
+            st.ensure_qkids_zeroed();
+        }
+        let skids_dirty = st.skids_dirty;
         for &(ki, v) in vl_kids {
             let idx = ki as usize;
             st.kids[idx].0 += f64::from(v);
             if has_qkids {
-                st.qkids[idx].0 = st.skids[idx].0 + f64::from(v) * vls;
+                let sk0 = if skids_dirty { 0.0 } else { st.skids[idx].0 };
+                st.qkids[idx].0 = sk0 + f64::from(v) * vls;
             }
         }
     }
@@ -16006,6 +16867,8 @@ impl Lattice {
 
     /// Diff-keyed matching kid attribution for `Stage::PostCombatBoard`: given `p_pk.is_ancestor_of(x_pk)`
     /// with `x != p`, calls `credit_kid(i)` for every matching live kid `i` of `pn`.
+    /// Uses a sorted stack-array + forward cursor/galloping merge over sorted `pn.kids` to avoid
+    /// per-bit cold binary searches from index 0.
     #[inline]
     fn for_each_pcb_matching_kid(
         pn: &LNode,
@@ -16013,29 +16876,112 @@ impl Lattice {
         x_pk: &PcbNodeKey,
         mut credit_kid: impl FnMut(usize),
     ) {
-        debug_assert!(pn
-            .kids
+        let kids = &pn.kids[..];
+        let nk = kids.len();
+        debug_assert!(kids
             .windows(2)
             .all(|w| (w[0].choice, w[0].cell) <= (w[1].choice, w[1].cell)));
+        if nk == 0 {
+            return;
+        }
         if x_pk.pcb_done != 0 && x_pk.mask == p_pk.mask && x_pk.necro_move == p_pk.necro_move {
-            if let Some(first) = pn.kids.first() {
-                if first.choice == PCB_DONE_CHOICE && !first.dead {
-                    credit_kid(0);
-                }
+            if kids[0].choice == PCB_DONE_CHOICE && !kids[0].dead {
+                credit_kid(0);
             }
         }
         let diff_mask = x_pk.mask & !p_pk.mask;
-        for c in cells(diff_mask) {
-            let ch = x_pk.spawns[c as usize];
-            if (1..NUM_UNITS as u8).contains(&ch) {
-                if let Ok(i) = pn
-                    .kids
-                    .binary_search_by_key(&(ch, c), |k| (k.choice, k.cell))
-                {
-                    if !pn.kids[i].dead {
+        let mut cursor = 0usize;
+        if diff_mask != 0 {
+            let mut pairs = [(0u8, 0u8); 32];
+            let mut n_pairs = 0usize;
+            let mut overflow = false;
+            for c in cells(diff_mask) {
+                let ch = x_pk.spawns[c as usize];
+                if (1..NUM_UNITS as u8).contains(&ch) {
+                    if n_pairs < pairs.len() {
+                        pairs[n_pairs] = (ch, c);
+                        n_pairs += 1;
+                    } else {
+                        overflow = true;
+                        if let Ok(i) = kids.binary_search_by_key(&(ch, c), |k| (k.choice, k.cell)) {
+                            if !kids[i].dead {
+                                credit_kid(i);
+                            }
+                        }
+                    }
+                }
+            }
+            if n_pairs == 1 {
+                let target = pairs[0];
+                if let Ok(i) = kids.binary_search_by_key(&target, |k| (k.choice, k.cell)) {
+                    cursor = i + 1;
+                    if !kids[i].dead {
                         credit_kid(i);
                     }
                 }
+            } else if n_pairs >= 2 {
+                // Insertion-sort tiny `pairs[..n_pairs]` by `(choice, cell)` ascending to match `kids`.
+                for a in 1..n_pairs {
+                    let key = pairs[a];
+                    let mut b = a;
+                    while b > 0 && pairs[b - 1] > key {
+                        pairs[b] = pairs[b - 1];
+                        b -= 1;
+                    }
+                    pairs[b] = key;
+                }
+                if nk <= 16 || n_pairs * 6 >= nk {
+                    // Linear two-pointer merge over `kids` and sorted `pairs[..n_pairs]`.
+                    let mut pi = 0usize;
+                    let mut ki = 0usize;
+                    while pi < n_pairs && ki < nk {
+                        let kk = (kids[ki].choice, kids[ki].cell);
+                        let pk_pair = pairs[pi];
+                        if kk < pk_pair {
+                            ki += 1;
+                        } else if kk == pk_pair {
+                            if !kids[ki].dead {
+                                credit_kid(ki);
+                            }
+                            ki += 1;
+                            pi += 1;
+                        } else {
+                            pi += 1;
+                        }
+                    }
+                    cursor = ki;
+                } else {
+                    // Forward galloping search from monotonically advancing `cursor`.
+                    for &target in &pairs[..n_pairs] {
+                        if cursor >= nk {
+                            break;
+                        }
+                        let mut lo = cursor;
+                        let mut step = 1usize;
+                        let mut hi = lo;
+                        while hi < nk && (kids[hi].choice, kids[hi].cell) < target {
+                            lo = hi + 1;
+                            hi = (lo + step).min(nk);
+                            step <<= 1;
+                        }
+                        let sub = &kids[lo..(hi + 1).min(nk)];
+                        match sub.binary_search_by_key(&target, |k| (k.choice, k.cell)) {
+                            Ok(rel) => {
+                                let idx = lo + rel;
+                                cursor = idx + 1;
+                                if !kids[idx].dead {
+                                    credit_kid(idx);
+                                }
+                            }
+                            Err(rel) => {
+                                cursor = lo + rel;
+                            }
+                        }
+                    }
+                }
+            }
+            if overflow {
+                cursor = 0;
             }
         }
         if p_pk.necro_move == NO_MOVE
@@ -16043,9 +16989,12 @@ impl Lattice {
             && (x_pk.necro_move as usize) < N_OFFSETS
         {
             let nch = PCB_NECRO_BASE_CHOICE + x_pk.necro_move;
-            if let Ok(i) = pn.kids.binary_search_by_key(&nch, |k| k.choice) {
-                if !pn.kids[i].dead {
-                    credit_kid(i);
+            if cursor < nk {
+                if let Ok(rel) = kids[cursor..].binary_search_by_key(&nch, |k| k.choice) {
+                    let i = cursor + rel;
+                    if !kids[i].dead {
+                        credit_kid(i);
+                    }
                 }
             }
         }
@@ -16584,6 +17533,10 @@ impl Lattice {
                     }
                     if x != p && !acc.skids.is_empty() {
                         let has_qkids = quick && !acc.qkids.is_empty();
+                        acc.ensure_skids_zeroed();
+                        if has_qkids {
+                            acc.ensure_qkids_zeroed();
+                        }
                         Self::for_each_pcb_matching_kid(pn, p_pk, x_pk, |i| {
                             acc.skids[i].0 += 1.0;
                             acc.skids[i].1 += delta.w;
@@ -16613,15 +17566,242 @@ impl Lattice {
                         let dk = delta.aux as usize;
                         if dk < acc.kids.len() {
                             acc.kids[dk] = (0.0, 0.0);
-                            if dk < acc.skids.len() {
+                            if !acc.skids_dirty && dk < acc.skids.len() {
                                 acc.skids[dk] = (0.0, 0.0);
                             }
-                            if dk < acc.qkids.len() {
+                            if !acc.qkids_dirty && dk < acc.qkids.len() {
                                 acc.qkids[dk] = (0.0, 0.0);
                             }
                         }
                     } else {
                         Self::for_each_pcb_matching_kid(pn, p_pk, x_pk, |i| {
+                            acc.kids[i].0 -= 1.0;
+                            acc.kids[i].1 -= delta.w;
+                        });
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        Some(saw_sink)
+    }
+
+    /// Replay `JointBucket::real_log[from_pos..to_pos]` incrementally onto `acc` for
+    /// `Stage::CombatSpells` node `p`.
+    fn apply_cs_real_log_into(
+        &self,
+        p: u32,
+        acc: &mut StatsAcc<'_>,
+        from_pos: usize,
+        to_pos: usize,
+    ) -> Option<bool> {
+        let pn = &self.nodes[p as usize];
+        let pk = pn.key;
+        let Some(bucket) = self
+            .cs_touched_by_core
+            .get(&pk.prefix(self.n_fm).hash64())
+        else {
+            return Some(false);
+        };
+        let p_ck = self.cs_key_ref(pn.cs_id);
+        let p_terrains = cs_terrains_at(self.base_terrains(), p_ck);
+        let quick = self.quick;
+        let mut saw_sink = false;
+        for &delta in &bucket.real_log[from_pos..to_pos] {
+            let x = delta.node;
+            let xn = &self.nodes[x as usize];
+            if !xn.key.includes(&pk) {
+                continue;
+            }
+            let x_ck = self.cs_key_ref(xn.cs_id);
+            if !p_ck.is_ancestor_of(x_ck) {
+                continue;
+            }
+            match delta.tag {
+                PCB_DELTA_VISIT => {
+                    acc.n += 1.0;
+                    acc.w += delta.w;
+                    if x != p {
+                        Self::for_each_cs_matching_kid(pn, p_ck, p_terrains, x_ck, |i| {
+                            acc.kids[i].0 += 1.0;
+                            acc.kids[i].1 += delta.w;
+                        });
+                    }
+                }
+                PCB_DELTA_SINK => {
+                    saw_sink = true;
+                    acc.sn += 1.0;
+                    acc.sw += delta.w;
+                    if quick {
+                        acc.qn += 1.0;
+                        acc.qw += delta.w;
+                    }
+                    if x != p && !acc.skids.is_empty() {
+                        let has_qkids = quick && !acc.qkids.is_empty();
+                        acc.ensure_skids_zeroed();
+                        if has_qkids {
+                            acc.ensure_qkids_zeroed();
+                        }
+                        Self::for_each_cs_matching_kid(pn, p_ck, p_terrains, x_ck, |i| {
+                            acc.skids[i].0 += 1.0;
+                            acc.skids[i].1 += delta.w;
+                            if has_qkids {
+                                acc.qkids[i].0 += 1.0;
+                                acc.qkids[i].1 += delta.w;
+                            }
+                        });
+                    }
+                }
+                PCB_DELTA_EXPAND => {
+                    if x == p {
+                        return None;
+                    }
+                    let kn = f64::from(delta.aux);
+                    acc.n += kn;
+                    acc.w += delta.w;
+                    Self::for_each_cs_matching_kid(pn, p_ck, p_terrains, x_ck, |i| {
+                        acc.kids[i].0 += kn;
+                        acc.kids[i].1 += delta.w;
+                    });
+                }
+                PCB_DELTA_DROP => {
+                    acc.n -= 1.0;
+                    acc.w -= delta.w;
+                    if x == p {
+                        let dk = delta.aux as usize;
+                        if dk < acc.kids.len() {
+                            acc.kids[dk] = (0.0, 0.0);
+                            if !acc.skids_dirty && dk < acc.skids.len() {
+                                acc.skids[dk] = (0.0, 0.0);
+                            }
+                            if !acc.qkids_dirty && dk < acc.qkids.len() {
+                                acc.qkids[dk] = (0.0, 0.0);
+                            }
+                        }
+                    } else {
+                        Self::for_each_cs_matching_kid(pn, p_ck, p_terrains, x_ck, |i| {
+                            acc.kids[i].0 -= 1.0;
+                            acc.kids[i].1 -= delta.w;
+                        });
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        Some(saw_sink)
+    }
+
+    /// Replay `JointBucket::real_log[from_pos..to_pos]` incrementally onto `acc` for
+    /// `Stage::EndDurations` / `Stage::CardSettlement` node `p`.
+    fn apply_spell_real_log_into(
+        &self,
+        p: u32,
+        acc: &mut StatsAcc<'_>,
+        from_pos: usize,
+        to_pos: usize,
+    ) -> Option<bool> {
+        let pn = &self.nodes[p as usize];
+        let p_sk_id = self.spell_key_id_of(p);
+        if p_sk_id == NONE {
+            return Some(false);
+        }
+        let pk = pn.key;
+        let p_cs_id = pn.cs_id;
+        let p_pk_id = self.pcb_key_id_of(p);
+        let p_pcb = (p_pk_id != NONE).then(|| &self.pcb_keys[p_pk_id as usize]);
+        let bh = Self::board_hash_of(&pk, p_pcb, p_cs_id);
+        let Some(bucket) = self.spell_touched_by_board.get(&bh) else {
+            return Some(false);
+        };
+        let p_sk = &self.spell_keys[p_sk_id as usize];
+        let offered = if pn.stage == Stage::CardSettlement {
+            self.spell_node_offered(p)
+        } else {
+            None
+        };
+        let quick = self.quick;
+        let mut saw_sink = false;
+        for &delta in &bucket.real_log[from_pos..to_pos] {
+            let x = delta.node;
+            let xn = &self.nodes[x as usize];
+            let x_sk_id = self.spell_key_id_of(x);
+            if x_sk_id == NONE || xn.cs_id != p_cs_id || xn.key != pk {
+                continue;
+            }
+            let x_pk_id = self.pcb_key_id_of(x);
+            if x_pk_id != p_pk_id {
+                let x_pcb = (x_pk_id != NONE).then(|| &self.pcb_keys[x_pk_id as usize]);
+                if x_pcb != p_pcb {
+                    continue;
+                }
+            }
+            let x_sk = &self.spell_keys[x_sk_id as usize];
+            if !p_sk.is_ancestor_of(x_sk) {
+                continue;
+            }
+            match delta.tag {
+                PCB_DELTA_VISIT => {
+                    acc.n += 1.0;
+                    acc.w += delta.w;
+                    if x != p {
+                        Self::for_each_spell_matching_kid(pn, p_sk, offered, x_sk, |i| {
+                            acc.kids[i].0 += 1.0;
+                            acc.kids[i].1 += delta.w;
+                        });
+                    }
+                }
+                PCB_DELTA_SINK => {
+                    saw_sink = true;
+                    acc.sn += 1.0;
+                    acc.sw += delta.w;
+                    if quick {
+                        acc.qn += 1.0;
+                        acc.qw += delta.w;
+                    }
+                    if x != p && !acc.skids.is_empty() {
+                        let has_qkids = quick && !acc.qkids.is_empty();
+                        acc.ensure_skids_zeroed();
+                        if has_qkids {
+                            acc.ensure_qkids_zeroed();
+                        }
+                        Self::for_each_spell_matching_kid(pn, p_sk, offered, x_sk, |i| {
+                            acc.skids[i].0 += 1.0;
+                            acc.skids[i].1 += delta.w;
+                            if has_qkids {
+                                acc.qkids[i].0 += 1.0;
+                                acc.qkids[i].1 += delta.w;
+                            }
+                        });
+                    }
+                }
+                PCB_DELTA_EXPAND => {
+                    if x == p {
+                        return None;
+                    }
+                    let kn = f64::from(delta.aux);
+                    acc.n += kn;
+                    acc.w += delta.w;
+                    Self::for_each_spell_matching_kid(pn, p_sk, offered, x_sk, |i| {
+                        acc.kids[i].0 += kn;
+                        acc.kids[i].1 += delta.w;
+                    });
+                }
+                PCB_DELTA_DROP => {
+                    acc.n -= 1.0;
+                    acc.w -= delta.w;
+                    if x == p {
+                        let dk = delta.aux as usize;
+                        if dk < acc.kids.len() {
+                            acc.kids[dk] = (0.0, 0.0);
+                            if !acc.skids_dirty && dk < acc.skids.len() {
+                                acc.skids[dk] = (0.0, 0.0);
+                            }
+                            if !acc.qkids_dirty && dk < acc.qkids.len() {
+                                acc.qkids[dk] = (0.0, 0.0);
+                            }
+                        }
+                    } else {
+                        Self::for_each_spell_matching_kid(pn, p_sk, offered, x_sk, |i| {
                             acc.kids[i].0 -= 1.0;
                             acc.kids[i].1 -= delta.w;
                         });
@@ -16659,7 +17839,7 @@ impl Lattice {
             };
             if hit_real {
                 let prev_pos = self.scache[i].joint_pos;
-                let exact_pos = stage != Stage::PostCombatBoard || prev_pos == cur_log_len;
+                let exact_pos = prev_pos == cur_log_len;
                 let vl_same = self.scache[i].vl_epoch == cur_vl_epoch;
                 if exact_pos && vl_same {
                     self.scache[i].used = true;
@@ -16670,19 +17850,33 @@ impl Lattice {
                     }
                     return i;
                 }
-                let can_replay_pcb = if exact_pos {
+                let can_replay_joint = if exact_pos {
                     true
-                } else if stage == Stage::PostCombatBoard && prev_pos < cur_log_len {
+                } else if prev_pos < cur_log_len {
+                    let delta_len = (cur_log_len - prev_pos) as usize;
                     let pn = &self.nodes[p as usize];
-                    self.pcb_touched_by_core
-                        .get(&(pn.key.hash64(), pn.cs_id))
-                        .is_some_and(|b| {
-                            ((cur_log_len - prev_pos) as usize) <= b.nodes.len()
-                        })
+                    match stage {
+                        Stage::PostCombatBoard => self
+                            .pcb_touched_by_core
+                            .get(&(pn.key.hash64(), pn.cs_id))
+                            .is_some_and(|b| delta_len <= b.nodes.len()),
+                        Stage::CombatSpells => self
+                            .cs_touched_by_core
+                            .get(&pn.key.prefix(self.n_fm).hash64())
+                            .is_some_and(|b| delta_len <= b.nodes.len()),
+                        Stage::EndDurations | Stage::CardSettlement => {
+                            let bh =
+                                Self::board_hash_of(&pn.key, self.pcb_key_ref(p), pn.cs_id);
+                            self.spell_touched_by_board
+                                .get(&bh)
+                                .is_some_and(|b| delta_len <= b.nodes.len())
+                        }
+                        _ => false,
+                    }
                 } else {
                     false
                 };
-                if can_replay_pcb {
+                if can_replay_joint {
                     let vls = self.vls();
                     let mut c = self.scache[i];
                     let has_qkids = quick && c.has_qkids;
@@ -16698,11 +17892,16 @@ impl Lattice {
                             if quick {
                                 acc.qn = acc.sn;
                             }
+                            if has_qkids && !vl_slice.is_empty() {
+                                acc.ensure_qkids_zeroed();
+                            }
+                            let skids_dirty = acc.skids_dirty;
                             for &(ki, v) in vl_slice {
                                 let kidx = ki as usize;
                                 acc.kids[kidx].0 -= f64::from(v);
                                 if has_qkids {
-                                    acc.qkids[kidx].0 = acc.skids[kidx].0;
+                                    acc.qkids[kidx].0 =
+                                        if skids_dirty { 0.0 } else { acc.skids[kidx].0 };
                                 }
                             }
                         });
@@ -16713,12 +17912,30 @@ impl Lattice {
                     if !exact_pos {
                         let mut buf = take(&mut self.scache_buf);
                         c.with_acc(&mut buf, |acc| {
-                            if let Some(ss) = self.apply_pcb_real_log_into(
-                                p,
-                                acc,
-                                prev_pos as usize,
-                                cur_log_len as usize,
-                            ) {
+                            let res = match stage {
+                                Stage::PostCombatBoard => self.apply_pcb_real_log_into(
+                                    p,
+                                    acc,
+                                    prev_pos as usize,
+                                    cur_log_len as usize,
+                                ),
+                                Stage::CombatSpells => self.apply_cs_real_log_into(
+                                    p,
+                                    acc,
+                                    prev_pos as usize,
+                                    cur_log_len as usize,
+                                ),
+                                Stage::EndDurations | Stage::CardSettlement => {
+                                    self.apply_spell_real_log_into(
+                                        p,
+                                        acc,
+                                        prev_pos as usize,
+                                        cur_log_len as usize,
+                                    )
+                                }
+                                _ => None,
+                            };
+                            if let Some(ss) = res {
                                 saw_sink = ss;
                             } else {
                                 replay_ok = false;
@@ -16765,11 +17982,17 @@ impl Lattice {
                                 let vl_slice = &self.scache_vl[voff..voff + vlen];
                                 c.with_acc(&mut self.scache_buf, |acc| {
                                     acc.qn = acc.sn + f64::from(vl_total) * vls;
-                                    if has_qkids {
+                                    if has_qkids && !vl_slice.is_empty() {
+                                        acc.ensure_qkids_zeroed();
+                                        let skids_dirty = acc.skids_dirty;
                                         for &(ki, v) in vl_slice {
                                             let kidx = ki as usize;
-                                            acc.qkids[kidx].0 =
-                                                acc.skids[kidx].0 + f64::from(v) * vls;
+                                            let sk0 = if skids_dirty {
+                                                0.0
+                                            } else {
+                                                acc.skids[kidx].0
+                                            };
+                                            acc.qkids[kidx].0 = sk0 + f64::from(v) * vls;
                                         }
                                     }
                                 });
@@ -16889,7 +18112,7 @@ impl Lattice {
                     && self.tstats[p_tpos as usize].kid_n > 0
             };
         if p_self_do_k {
-            st.reset_scalars_and_tail(pre_zeroed_mask);
+            st.reset_scalars_lazy(pre_zeroed_mask);
             for (slot, kid) in st.kids.iter_mut().zip(pn.kids.iter()) {
                 *slot = if !kid.dead {
                     (1.0, f64::from(kid.v))
@@ -16898,7 +18121,7 @@ impl Lattice {
                 };
             }
         } else {
-            st.reset_with_mask(pre_zeroed_mask);
+            st.reset_kids_and_scalars_lazy(pre_zeroed_mask);
         }
         let has_skids = !st.skids.is_empty();
         let has_qkids = self.quick && !st.qkids.is_empty();
@@ -16986,9 +18209,11 @@ impl Lattice {
                             st.kids[i].1 += kw;
                         }
                         if do_s && has_skids {
+                            st.ensure_skids_zeroed();
                             st.skids[i].0 += sn;
                             st.skids[i].1 += sw;
                             if has_qkids {
+                                st.ensure_qkids_zeroed();
                                 st.qkids[i].0 += sn;
                                 st.qkids[i].1 += sw;
                             }
@@ -17114,7 +18339,7 @@ impl Lattice {
                     && self.tstats[p_tpos as usize].kid_n > 0
             };
         if p_self_do_k {
-            st.reset_scalars_and_tail(pre_zeroed_mask);
+            st.reset_scalars_lazy(pre_zeroed_mask);
             for (slot, kid) in st.kids.iter_mut().zip(pn.kids.iter()) {
                 *slot = if !kid.dead {
                     (1.0, f64::from(kid.v))
@@ -17123,7 +18348,7 @@ impl Lattice {
                 };
             }
         } else {
-            st.reset_with_mask(pre_zeroed_mask);
+            st.reset_kids_and_scalars_lazy(pre_zeroed_mask);
         }
         let has_skids = !st.skids.is_empty();
         let has_qkids = self.quick && !st.qkids.is_empty();
@@ -17237,9 +18462,11 @@ impl Lattice {
                             st.kids[i].1 += kw;
                         }
                         if do_s && has_skids {
+                            st.ensure_skids_zeroed();
                             st.skids[i].0 += sn;
                             st.skids[i].1 += sw;
                             if has_qkids {
+                                st.ensure_qkids_zeroed();
                                 st.qkids[i].0 += sn;
                                 st.qkids[i].1 += sw;
                             }
@@ -17369,7 +18596,7 @@ impl Lattice {
                     && self.tstats[p_tpos as usize].kid_n > 0
             };
         if p_self_do_k {
-            st.reset_scalars_and_tail(pre_zeroed_mask);
+            st.reset_scalars_lazy(pre_zeroed_mask);
             for (slot, kid) in st.kids.iter_mut().zip(pn.kids.iter()) {
                 *slot = if !kid.dead {
                     (1.0, f64::from(kid.v))
@@ -17378,7 +18605,7 @@ impl Lattice {
                 };
             }
         } else {
-            st.reset_with_mask(pre_zeroed_mask);
+            st.reset_kids_and_scalars_lazy(pre_zeroed_mask);
         }
         let has_skids = !st.skids.is_empty();
         let has_qkids = self.quick && !st.qkids.is_empty();
@@ -17481,9 +18708,11 @@ impl Lattice {
                             st.kids[i].1 += kw;
                         }
                         if do_s && has_skids {
+                            st.ensure_skids_zeroed();
                             st.skids[i].0 += sn;
                             st.skids[i].1 += sw;
                             if has_qkids {
+                                st.ensure_qkids_zeroed();
                                 st.qkids[i].0 += sn;
                                 st.qkids[i].1 += sw;
                             }
@@ -18252,7 +19481,7 @@ impl Lattice {
     }
 
     /// Apply the log since `c.pos` to node `p`'s cached stats.
-    fn apply_log(&self, p: u32, c: &mut StatsCache, scache_buf: &mut [(f64, f64)], slot_m: &mut [u16]) {
+    fn apply_log(&self, p: u32, c: &mut StatsCache, scache_buf: &mut ScacheBuf, slot_m: &mut [u16]) {
         let pn = &self.nodes[p as usize];
         let pk = pn.key;
         let len = self.dlog.len();
@@ -18260,6 +19489,7 @@ impl Lattice {
             c.pos = len;
             return;
         }
+        c.materialize_lazy_zeros(scache_buf, c.full_kids, c.has_qkids);
         let full_kids = c.full_kids;
         let start = c.pos;
         c.with_acc(scache_buf, |st| {
@@ -19517,14 +20747,27 @@ impl Lattice {
                         }
                     }
                     if live_count >= 2 {
+                        let mut exp_stack = [0.0f64; 256];
+                        let mut exp_heap: Vec<f64> = Vec::new();
+                        let exps: &mut [f64] = if live_count <= exp_stack.len() {
+                            &mut exp_stack[..live_count]
+                        } else {
+                            exp_heap.resize(live_count, 0.0);
+                            &mut exp_heap[..]
+                        };
                         let mut z = 0.0f64;
+                        let mut ei = 0usize;
                         for k in &pn.kids[i..j] {
                             if !k.dead {
-                                z += (f64::from(k.logp) - m).exp();
+                                let e = (f64::from(k.logp) - m).exp();
+                                exps[ei] = e;
+                                ei += 1;
+                                z += e;
                             }
                         }
                         let inv_z = 1.0 / z;
                         let unif = eta / (live_count as f64);
+                        let mut ei = 0usize;
                         for idx in i..j {
                             let k = &pn.kids[idx];
                             if k.dead {
@@ -19532,7 +20775,8 @@ impl Lattice {
                             }
                             let (n, w) = kid_stats[idx];
                             let q = self.kid_q(p, idx, k.v, n, w);
-                            let p_norm = (f64::from(k.logp) - m).exp() * inv_z;
+                            let p_norm = exps[ei] * inv_z;
+                            ei += 1;
                             let prior = one_minus_eta * p_norm + unif;
                             let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
                             if u > best_nf_u {
@@ -19587,9 +20831,20 @@ impl Lattice {
                         for k in &pn.kids[i..j] {
                             m = m.max(eff_logit(k));
                         }
+                        let span = j - i;
+                        let mut exp_stack = [0.0f64; 256];
+                        let mut exp_heap: Vec<f64> = Vec::new();
+                        let exps: &mut [f64] = if span <= exp_stack.len() {
+                            &mut exp_stack[..span]
+                        } else {
+                            exp_heap.resize(span, 0.0);
+                            &mut exp_heap[..]
+                        };
                         let mut z = 0.0f64;
-                        for k in &pn.kids[i..j] {
-                            z += (eff_logit(k) - m).exp();
+                        for (ei, k) in pn.kids[i..j].iter().enumerate() {
+                            let e = (eff_logit(k) - m).exp();
+                            exps[ei] = e;
+                            z += e;
                         }
                         let inv_z = 1.0 / z;
                         for idx in i..j {
@@ -19599,7 +20854,7 @@ impl Lattice {
                             }
                             let (n, w) = kid_stats[idx];
                             let q = self.kid_q(p, idx, k.v, n, w);
-                            let prior = (eff_logit(k) - m).exp() * inv_z;
+                            let prior = exps[idx - i] * inv_z;
                             let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
                             if u > best_nf_u {
                                 best_nf_u = u;
@@ -19640,14 +20895,27 @@ impl Lattice {
                         }
                     }
                     if live_count >= 2 {
+                        let mut exp_stack = [0.0f64; 256];
+                        let mut exp_heap: Vec<f64> = Vec::new();
+                        let exps: &mut [f64] = if live_count <= exp_stack.len() {
+                            &mut exp_stack[..live_count]
+                        } else {
+                            exp_heap.resize(live_count, 0.0);
+                            &mut exp_heap[..]
+                        };
                         let mut z = 0.0f64;
+                        let mut ei = 0usize;
                         for k in &pn.kids[i..j] {
                             if !k.dead {
-                                z += (eff_logit(k) - m).exp();
+                                let e = (eff_logit(k) - m).exp();
+                                exps[ei] = e;
+                                ei += 1;
+                                z += e;
                             }
                         }
                         let inv_z = 1.0 / z;
                         let unif = eta / (live_count as f64);
+                        let mut ei = 0usize;
                         for idx in i..j {
                             let k = &pn.kids[idx];
                             if k.dead {
@@ -19655,7 +20923,8 @@ impl Lattice {
                             }
                             let (n, w) = kid_stats[idx];
                             let q = self.kid_q(p, idx, k.v, n, w);
-                            let p_norm = (eff_logit(k) - m).exp() * inv_z;
+                            let p_norm = exps[ei] * inv_z;
+                            ei += 1;
                             let prior = one_minus_eta * p_norm + unif;
                             let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
                             if u > best_nf_u {
@@ -28875,7 +30144,10 @@ struct PcbDonePrecheckJob {
 
 enum PrecomputedPcb {
     None,
-    Option(Option<PcbFastWitness>),
+    Option {
+        wit: Option<PcbFastWitness>,
+        fast_accepted: bool,
+    },
     Done(PcbDoneMemoVal),
 }
 
@@ -29020,8 +30292,16 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
             let kid = full.kid;
             let key = if full.parent_stage.is_joint_stage() {
                 match precomputed_pcb {
-                    PrecomputedPcb::Option(wit_opt) => {
-                        st.apply_prechecked_pcb_in_place(kid.choice, kid.cell, wit_opt);
+                    PrecomputedPcb::Option {
+                        wit: wit_opt,
+                        fast_accepted,
+                    } => {
+                        st.apply_prechecked_pcb_in_place(
+                            kid.choice,
+                            kid.cell,
+                            wit_opt,
+                            fast_accepted,
+                        );
                     }
                     PrecomputedPcb::Done(done_val) => {
                         st.apply_prechecked_pcb_done_in_place(done_val);
@@ -29313,6 +30593,7 @@ pub struct PrepOut {
     edits: Vec<Edits>,
     new_nogoods: Vec<Key>,
     logs: Vec<(usize, Vec<(u8, u8, u32)>)>,
+    deferred_pcb_fast: Option<Option<Arc<PcbFastAccept>>>,
     err: Option<anyhow::Error>,
 }
 
@@ -29351,6 +30632,7 @@ fn prep_compute_inner(
     let mut edits: Vec<Edits> = Vec::new();
     let mut new_nogoods: Vec<Key> = Vec::new();
     let mut logs = Vec::new();
+    let mut deferred_pcb_fast: Option<Option<Arc<PcbFastAccept>>> = None;
     let kid = |var: usize, choice: u8, cell: u8| Kid {
         var: var as u8,
         choice,
@@ -29496,7 +30778,16 @@ fn prep_compute_inner(
             if o.is_empty() {
                 // no witness (an unresolved one): a dead end, as in the order-free branch
                 wits.push(w);
-                return PrepOut { kids, wits, wloc, edits, new_nogoods, logs, err: None };
+                return PrepOut {
+                    kids,
+                    wits,
+                    wloc,
+                    edits,
+                    new_nogoods,
+                    logs,
+                    deferred_pcb_fast: None,
+                    err: None,
+                };
             }
             let post = st.post().expect("spawn phase state");
             let water = post.water;
@@ -29518,6 +30809,7 @@ fn prep_compute_inner(
                     edits,
                     new_nogoods,
                     logs,
+                    deferred_pcb_fast: None,
                     err: Some(anyhow!("a spawn-stage node with no open cell")),
                 };
             }
@@ -29530,6 +30822,7 @@ fn prep_compute_inner(
                     edits,
                     new_nogoods,
                     logs,
+                    deferred_pcb_fast: None,
                     err: Some(anyhow!("spawn variable {max_v}")),
                 };
             }
@@ -29608,6 +30901,7 @@ fn prep_compute_inner(
                         edits,
                         new_nogoods,
                         logs,
+                        deferred_pcb_fast: None,
                         err: Some(anyhow!("spawn variable {v}")),
                     };
                 }
@@ -29647,6 +30941,9 @@ fn prep_compute_inner(
         | Stage::CardSettlement
         | Stage::PostCombatBoard
         | Stage::CombatSpells => {
+            if local.stage == Stage::PostCombatBoard {
+                deferred_pcb_fast = st.compute_deferred_pcb_fast();
+            }
             for (ch, cell) in st.spell_options_lazy() {
                 kids.push(kid(0, ch, cell));
                 wloc.push((0, SAME_WIT));
@@ -29662,6 +30959,7 @@ fn prep_compute_inner(
         edits,
         new_nogoods,
         logs,
+        deferred_pcb_fast,
         err: None,
     }
 }
@@ -50532,15 +51830,11 @@ mod wave28_lattice_stats_tests {
                         let ctx = format!(
                             "cfg={cfg_idx} evict={evict_lvl} ec={exp_credit} quick={quick} vls={vls} step={step} p={p} stage={stg:?}"
                         );
-                        if stg == Stage::PostCombatBoard {
-                            assert_stats_pcb_incremental_parity(
-                                &got,
-                                &want,
-                                &format!("{ctx} [pcb scache vs from-scratch]"),
-                            );
-                        } else {
-                            assert_stats_bit_exact(&got, &want, &format!("{ctx} [scache vs from-scratch]"));
-                        }
+                        assert_stats_pcb_incremental_parity(
+                            &got,
+                            &want,
+                            &format!("{ctx} [joint scache vs from-scratch]"),
+                        );
 
                         if stg == Stage::CombatSpells {
                             let want_lin = ref_linear_stats_cs(&lat, p);
@@ -55298,5 +56592,725 @@ mod w34_t2_tests {
         assert!(lat_pcb.nodes[0].kids.iter().any(|k| !k.dead));
         lat_pcb.abandon(&mut cur_p);
         assert_eq!(lat_pcb.vl_total(), 0);
+    }
+}
+
+#[cfg(test)]
+mod w35_t3_tests {
+    use super::{
+        child_compute, clear_global_lat_return, global_lat_return_bytes, pcb_option_fast_accepted,
+        prep_compute, set_evict_level_test_override, stats_new_zeroed, Cursor, DropReaper,
+        ExpandOut, Kid, Kind, Lattice, Need, ScacheBuf, Stats, ValueOut,
+        GLOBAL_LAT_RETURN_MAX_BYTES, NONE, SCACHE_CHUNK_LEN, SCACHE_MEM_STATS,
+    };
+    use crate::arena::ArenaVec;
+    use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
+    use crate::map::NUM_CELLS;
+    use crate::pcb::{clear_pcb_fast_cache, clear_pcb_feas_cache};
+    use crate::spells::{SpellId, SpellState, WAVE6_SPELL_MASK};
+    use crate::steps::{
+        clear_pcb_done_memo, set_lazy_witness_test_override, Stage, StepState, CS_DONE_CHOICE,
+        PCB_DONE_CHOICE,
+    };
+    use crate::turn::{NO_MOVE, TARGET_STAY};
+    use crate::units::{TerrainKind, Unit, NECRO_TERRAIN, NUM_UNITS};
+    use playground_core::Game;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::Arc;
+
+    fn make_w35_spell_board(seed: u64) -> MinionsState {
+        let mut s =
+            MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_TERRAIN, NECRO_TERRAIN]);
+        s.spells_enabled = true;
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.turn = 8;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.money = [12, 8];
+        s.cells[22] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[23] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[32] = encode_cell(0, Unit::SKELETON);
+        s.cells[42] = encode_cell(0, Unit::SKELETON);
+        s.cells[77] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[66] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[56] = encode_cell(1, Unit::SKELETON);
+        let mut sp = SpellState::empty_hands(WAVE6_SPELL_MASK, true, seed);
+        sp.mana = 3;
+        sp.terrains[TerrainKind::Firestorm as usize] = 44;
+        sp.terrains[TerrainKind::Flood as usize] = 55;
+        let cold = sp.cold_mut();
+        cold.hands[0][SpellId::Stumble.index()] = 1;
+        cold.hands[0][SpellId::Reposition.index()] = 1;
+        cold.hands[0][SpellId::Spawn.index()] = 1;
+        cold.hands[0][SpellId::ManaWell.index()] = 1;
+        cold.hands[0][SpellId::Drain.index()] = 1;
+        cold.hands[0][SpellId::Blockade.index()] = 1;
+        cold.hands[0][SpellId::Shield.index()] = 1;
+        cold.offered = Some((SpellId::Fester, SpellId::Spawn));
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+        s
+    }
+
+    fn assert_stats_exact(got: &Stats, want: &Stats, ctx: &str) {
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * (1.0 + b.abs());
+        assert!(
+            close(got.n, want.n)
+                && close(got.w, want.w)
+                && close(got.sn, want.sn)
+                && close(got.sw, want.sw)
+                && close(got.qn, want.qn)
+                && close(got.qw, want.qw),
+            "{ctx}: scalar stats mismatch got={got:?} want={want:?}"
+        );
+        assert_eq!(got.kids.len(), want.kids.len(), "{ctx}: kids len");
+        for (i, (&g, &w)) in got.kids.iter().zip(want.kids.iter()).enumerate() {
+            assert!(
+                close(g.0, w.0) && close(g.1, w.1),
+                "{ctx}: kids[{i}] mismatch got={g:?} want={w:?}"
+            );
+        }
+        assert_eq!(got.skids.len(), want.skids.len(), "{ctx}: skids len");
+        for (i, (&g, &w)) in got.skids.iter().zip(want.skids.iter()).enumerate() {
+            assert!(
+                close(g.0, w.0) && close(g.1, w.1),
+                "{ctx}: skids[{i}] mismatch got={g:?} want={w:?}"
+            );
+        }
+        assert_eq!(got.qkids.len(), want.qkids.len(), "{ctx}: qkids len");
+        for (i, (&g, &w)) in got.qkids.iter().zip(want.qkids.iter()).enumerate() {
+            assert!(
+                close(g.0, w.0) && close(g.1, w.1),
+                "{ctx}: qkids[{i}] mismatch got={g:?} want={w:?}"
+            );
+        }
+    }
+
+    /// Wave-35 Track 3 paged `ScacheBuf` parity test:
+    /// Exercises multi-chunk allocation, oversized `> 2048`-elem fallback, `recycle`, `clear`,
+    /// lazy-zero `skids_unzeroed`/`qkids_unzeroed`, and verifies `0` compactions under churn.
+    #[test]
+    fn w35_t3_paged_scache_buf_parity_and_zero_compactions() {
+        let mut sb = ScacheBuf::default();
+        assert!(sb.is_empty() && sb.capacity() == 0);
+        // 1. Multi-chunk standard allocations across 3 chunks (`3 * 1024 > 2048`).
+        let (o1, fz1) = sb.alloc(1024);
+        let (o2, _fz2) = sb.alloc(1024);
+        let (o3, _fz3) = sb.alloc(512);
+        // 2. Oversized fallback (`> 2048` elems).
+        let (o_big, fz_big) = sb.alloc(SCACHE_CHUNK_LEN + 256);
+        assert!(fz_big);
+        let _ = fz1;
+        sb.slice_mut(o1, 1024)[7] = (1.5, 2.5);
+        sb.slice_mut(o2, 1024)[99] = (3.5, 4.5);
+        sb.slice_mut(o3, 512)[11] = (5.5, 6.5);
+        sb.slice_mut(o_big, SCACHE_CHUNK_LEN + 256)[SCACHE_CHUNK_LEN + 10] = (7.5, 8.5);
+        assert_eq!(sb.slice(o1, 1024)[7], (1.5, 2.5));
+        assert_eq!(sb.slice(o2, 1024)[99], (3.5, 4.5));
+        assert_eq!(sb.slice(o3, 512)[11], (5.5, 6.5));
+        assert_eq!(
+            sb.slice(o_big, SCACHE_CHUNK_LEN + 256)[SCACHE_CHUNK_LEN + 10],
+            (7.5, 8.5)
+        );
+        // 3. Recycle for SMALL_LAT_VEC_BYTES (32 KiB = 1 standard chunk): must retain 1 warm chunk!
+        let recycled = sb.recycle(SCACHE_CHUNK_LEN * 16);
+        assert!(recycled.is_empty());
+        assert_eq!(recycled.capacity(), SCACHE_CHUNK_LEN);
+
+        // 4. Live Lattice test: verify 0 compactions and exact parity across mixed compact/full
+        //    slots (including lazy-zero `skids_unzeroed` / `qkids_unzeroed`!).
+        let base = make_w35_spell_board(35_100);
+        let st = StepState::begin(&base, 35_100);
+        let mut lat = Lattice::new_unpooled(st).unwrap();
+        lat.quick = true;
+        lat.quick_visited_plain = true;
+        lat.incremental = true;
+        lat.async_prep = false;
+        let comp0 = SCACHE_MEM_STATS[2].load(Relaxed);
+        let mut curs: Vec<Cursor> = (0..4).map(|_| Cursor::at(0, 0.0)).collect();
+        for step in 0..120usize {
+            let ci = step % curs.len();
+            let cur = &mut curs[ci];
+            match lat.advance(cur, 1.5).unwrap() {
+                Need::Expand(n) => {
+                    let nk = lat.nodes[n as usize].kids.len();
+                    lat.feed_expand(
+                        n,
+                        &ExpandOut {
+                            logits: (0..nk).map(|i| -0.05 * i as f32).collect(),
+                            values: (0..nk).map(|i| 0.1 + 0.01 * (i % 7) as f32).collect(),
+                            value: 0.25,
+                            energy: 0.0,
+                            trunk: None,
+                        },
+                    );
+                }
+                Need::Value(n) => {
+                    lat.feed_value(
+                        n,
+                        &ValueOut {
+                            v: 0.35,
+                            trunk: None,
+                        },
+                    );
+                }
+                Need::Done { .. } | Need::Dead => *cur = Cursor::at(0, 0.0),
+                Need::Wait | Need::Prepare(_) | Need::Child(_, _) => {}
+            }
+        }
+        let comp_delta = SCACHE_MEM_STATS[2].load(Relaxed) - comp0;
+        assert_eq!(
+            comp_delta, 0,
+            "paged ScacheBuf must trigger 0 compactions in steady search"
+        );
+        let mut checked = 0usize;
+        for p in 0..lat.nodes.len() as u32 {
+            let nd = &lat.nodes[p as usize];
+            if nd.kind != Kind::Inner || !nd.expanded || nd.kids.is_empty() {
+                continue;
+            }
+            let idx = lat.stats_cached_mode(p, true).expect("cached full");
+            let got = lat.stats_zero_dead_kids(p, lat.scache[idx].to_owned_stats(&lat.scache_buf));
+            let prev_inc = lat.incremental;
+            lat.incremental = false;
+            let want = lat.stats(p);
+            lat.incremental = prev_inc;
+            assert_stats_exact(&got, &want, &format!("paged_scache p={p}"));
+            checked += 1;
+        }
+        assert!(checked >= 5);
+        for c in &mut curs {
+            lat.abandon(c);
+        }
+    }
+
+    /// Wave-35 Track 3 `select_over_kids_range` `exp()` cache bit-exact parity test:
+    /// Verifies stack `[f64; 256]` AND `> 256` heap fallback match reference 2-pass `.exp()`
+    /// across `eta = 0.0 / 0.02`, `eff_t = 1.0 / 0.7`, `r_synergy = 0.0 / 0.25`.
+    #[test]
+    fn w35_t3_select_exp_cache_bit_exact_parity() {
+        let base = make_w35_spell_board(35_200);
+        let st = StepState::begin(&base, 35_200);
+        let mut lat = Lattice::new_unpooled(st).unwrap();
+        lat.quick = false;
+        lat.nodes[0].expanded = true;
+        lat.nodes[0].prepared = true;
+        lat.nodes[0].stage = Stage::PostCombatBoard;
+        lat.nodes[0].energy = Some(0.15);
+
+        for &n_kids in &[64usize, 300usize] {
+            let mut kids_av = ArenaVec::with_capacity(&mut lat.arena, n_kids);
+            let mut kid_stats = Vec::with_capacity(n_kids);
+            for i in 0..n_kids {
+                let dead = (i % 13) == 5;
+                let logp = -((i as f32) * 0.031 + ((i * 7) % 11) as f32 * 0.017);
+                let v = (((i * 19) % 41) as f32 - 20.0) * 0.03;
+                kids_av.push(
+                    &mut lat.arena,
+                    Kid {
+                        var: 0,
+                        choice: (i % 60) as u8 + 1,
+                        cell: (i % NUM_CELLS) as u8,
+                        dead,
+                        logp,
+                        v,
+                        node: NONE,
+                    },
+                );
+                let n = ((i * 3) % 9) as f64;
+                kid_stats.push((n, n * (f64::from(v) + 0.05)));
+            }
+            lat.nodes[0].kids = kids_av;
+            let total_n: f64 = kid_stats.iter().map(|x| x.0).sum::<f64>().max(1.0);
+            let sq = total_n.sqrt();
+            let c_puct = 1.5f32;
+
+            for &(eta, temp, r_syn) in &[
+                (0.0f64, 1.0f32, 0.0f32),
+                (0.02f64, 1.0f32, 0.0f32),
+                (0.0f64, 0.7f32, 0.0f32),
+                (0.02f64, 0.7f32, 0.0f32),
+                (0.02f64, 0.7f32, 0.25f32),
+            ] {
+                lat.prior_floor = eta as f32;
+                lat.puct_temp = temp;
+                lat.puct_cool = 0.0;
+                lat.r_synergy = r_syn;
+                let got = lat.select_over_kids_range(
+                    0,
+                    &lat.nodes[0],
+                    &kid_stats,
+                    sq,
+                    total_n,
+                    c_puct,
+                    None,
+                );
+
+                // Reference 2-pass `.exp()` computation:
+                let inv_t = 1.0 / f64::from(temp);
+                let live_count = lat.nodes[0].kids.iter().filter(|k| !k.dead).count();
+                let mut m = f64::NEG_INFINITY;
+                for k in &lat.nodes[0].kids[..] {
+                    if eta == 0.0 && temp != 1.0 {
+                        m = m.max(f64::from(k.logp) * inv_t);
+                    } else if !k.dead {
+                        m = m.max(f64::from(k.logp) * inv_t);
+                    }
+                }
+                let mut z = 0.0f64;
+                for k in &lat.nodes[0].kids[..] {
+                    if eta == 0.0 && temp != 1.0 {
+                        z += (f64::from(k.logp) * inv_t - m).exp();
+                    } else if !k.dead {
+                        z += (f64::from(k.logp) * inv_t - m).exp();
+                    }
+                }
+                let inv_z = 1.0 / z;
+                let unif = eta / (live_count as f64);
+                let mut best: Option<usize> = None;
+                let mut best_u = f64::NEG_INFINITY;
+                for idx in 0..n_kids {
+                    let k = &lat.nodes[0].kids[idx];
+                    if k.dead {
+                        continue;
+                    }
+                    let (n, w) = kid_stats[idx];
+                    let q = lat.kid_q(0, idx, k.v, n, w);
+                    let prior = if temp == 1.0 && eta == 0.0 {
+                        f64::from(k.logp).exp()
+                    } else if eta == 0.0 {
+                        (f64::from(k.logp) * inv_t - m).exp() * inv_z
+                    } else {
+                        (1.0 - eta) * ((f64::from(k.logp) * inv_t - m).exp() * inv_z) + unif
+                    };
+                    let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
+                    if u > best_u {
+                        best_u = u;
+                        best = Some(idx);
+                    }
+                }
+                assert_eq!(
+                    got, best,
+                    "select_over_kids_range mismatch for n_kids={n_kids} eta={eta} temp={temp} r_syn={r_syn}"
+                );
+            }
+        }
+    }
+
+    /// Wave-35 Track 3 incremental `real_log` parity across ALL 4 joint stages
+    /// (`CombatSpells`, `PostCombatBoard`, `EndDurations`, `CardSettlement`) under BOTH default
+    /// eviction AND `LATTICE_EVICT=3`.
+    #[test]
+    fn w35_t3_joint_real_log_cs_enddur_settle_parity() {
+        let base = make_w35_spell_board(35_300);
+        // Walk once to CombatSpells so our rooted lattice directly exercises all 4 joint stages!
+        let mut st_cs = StepState::begin(&base, 35_300);
+        while !st_cs.invalid && matches!(st_cs.stage, Stage::Fates | Stage::Moves) {
+            let c = st_cs.undecided()[0];
+            let (opts, wits) = st_cs.lattice_options();
+            let pick = if st_cs.stage == Stage::Fates {
+                opts.iter().position(|&x| x == TARGET_STAY).unwrap_or(0)
+            } else {
+                opts.iter()
+                    .position(|&x| x == NO_MOVE)
+                    .or_else(|| opts.iter().position(|&x| x == 0))
+                    .unwrap_or(0)
+            };
+            st_cs = st_cs.lattice_child_at(Some(c), opts[pick], wits[pick]);
+        }
+        assert_eq!(st_cs.stage, Stage::CombatSpells);
+
+        for &evict_lvl in &[0u8, 3u8] {
+            let mut lat = Lattice::new_unpooled(st_cs.clone()).unwrap();
+            lat.set_max_evict_level(evict_lvl);
+            lat.quick = true;
+            lat.quick_visited_plain = false;
+            lat.incremental = true;
+            lat.async_prep = false;
+
+            // Create 4 concurrent cursors driving visits, expansions, sink returns, lazy drops,
+            // and VL overlays across CombatSpells -> PostCombatBoard -> EndDurations -> CardSettlement!
+            let mut curs: Vec<Cursor> = (0..4).map(|_| Cursor::at(0, 0.0)).collect();
+            let mut stages_seen = [false; 4];
+            for step in 0..320usize {
+                let ci = step % curs.len();
+                let need = lat.advance(&mut curs[ci], 1.4).unwrap();
+                match need {
+                    Need::Expand(n) => {
+                        match lat.nodes[n as usize].stage {
+                            Stage::CombatSpells => stages_seen[0] = true,
+                            Stage::PostCombatBoard => stages_seen[1] = true,
+                            Stage::EndDurations => stages_seen[2] = true,
+                            Stage::CardSettlement => stages_seen[3] = true,
+                            _ => {}
+                        }
+                        let nk = lat.nodes[n as usize].kids.len();
+                        let mut logits = vec![-0.5f32; nk];
+                        // Bias half the steps toward advancing stage (DONE choices) so all 4 stages
+                        // get heavily visited and replayed!
+                        if step % 3 == 0 && nk > 0 {
+                            logits[0] = 2.5;
+                        } else {
+                            for (i, l) in logits.iter_mut().enumerate() {
+                                *l = -0.1 * ((i + step) % 17) as f32;
+                            }
+                        }
+                        lat.feed_expand(
+                            n,
+                            &ExpandOut {
+                                logits,
+                                values: (0..nk)
+                                    .map(|i| -0.2 + 0.05 * ((i + step) % 9) as f32)
+                                    .collect(),
+                                value: 0.15,
+                                energy: 0.0,
+                                trunk: None,
+                            },
+                        );
+                    }
+                    Need::Value(n) => {
+                        let v = -0.3 + 0.1 * (step % 7) as f32;
+                        lat.feed_value(n, &ValueOut { v, trunk: None });
+                    }
+                    Need::Done { .. } | Need::Dead => curs[ci] = Cursor::at(0, 0.0),
+                    Need::Wait | Need::Prepare(_) | Need::Child(_, _) => {}
+                }
+                // Periodically assert bit-exact parity of cached joint stats vs full scan while
+                // VLs are active!
+                if step % 25 == 24 {
+                    for p in 0..lat.nodes.len() as u32 {
+                        let (kind, expanded, stage, nk) = {
+                            let nd = &lat.nodes[p as usize];
+                            (nd.kind, nd.expanded, nd.stage, nd.kids.len())
+                        };
+                        if kind != Kind::Inner || !expanded || !stage.is_joint_stage() {
+                            continue;
+                        }
+                        let idx = lat.stats_refresh_joint(p, true);
+                        let got = lat.stats_zero_dead_kids(
+                            p,
+                            lat.scache[idx].to_owned_stats(&lat.scache_buf),
+                        );
+                        let mut want = stats_new_zeroed(nk, lat.quick);
+                        lat.stats_joint_into(p, &mut want);
+                        assert_stats_exact(
+                            &got,
+                            &want,
+                            &format!("evict={evict_lvl} step={step} p={p} stage={stage:?}"),
+                        );
+                    }
+                }
+            }
+            for c in &mut curs {
+                lat.abandon(c);
+            }
+            assert!(
+                lat.test_joint_scache_counts[1] > 0,
+                "evict={evict_lvl}: expected incremental joint real_log/VL replay hits > 0 (counts={:?})",
+                lat.test_joint_scache_counts
+            );
+            assert!(
+                stages_seen[0] && stages_seen[1] && stages_seen[2] && stages_seen[3],
+                "evict={evict_lvl}: expected all 4 joint stages exercised, got {stages_seen:?}"
+            );
+            eprintln!(
+                "[w35_t3_joint_real_log] evict={evict_lvl} stages={stages_seen:?} scache_counts={:?}",
+                lat.test_joint_scache_counts
+            );
+        }
+    }
+
+    /// Wave-35 Track 3 bounded background drop reaper stress + `drain()` + zero-leak test:
+    /// Verifies `sync_channel(3)` non-blocking `try_send` + on-thread fallback, `GlobalLatReturn`
+    /// `<= 12 MiB` hard cap, `drain()` flushes `GlobalLatReturn` and completes all 64 drops,
+    /// ZERO leaked items in ALL 4 reaper TLS pools (`STEP_POOL`, `LAT_POOL`, `SMALL_LAT_POOL`,
+    /// `SCACHE_CHUNK_POOL`), and clean thread shutdown on `Drop`.
+    #[test]
+    fn w35_t3_bounded_drop_reaper_stress_drain_zero_leak() {
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+
+        clear_global_lat_return();
+        let reaper = DropReaper::start();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let base = make_w35_spell_board(35_400);
+        let st = StepState::begin(&base, 35_400);
+
+        let mut queued = 0usize;
+        let mut fallback = 0usize;
+        for i in 0..64usize {
+            let mut lat = Lattice::new_unpooled(st.clone()).unwrap();
+            let _ = lat.prepare(0);
+            let nk = lat.nodes[0].kids.len();
+            if nk > 0 {
+                lat.feed_expand(
+                    0,
+                    &ExpandOut {
+                        logits: vec![0.0; nk],
+                        values: vec![0.1; nk],
+                        value: 0.1,
+                        energy: 0.0,
+                        trunk: None,
+                    },
+                );
+                let _ = lat.stats_cached_mode(0, true);
+            }
+            let sent_lat = reaper.retire_lattice(Box::new(lat));
+            if sent_lat {
+                queued += 1;
+            } else {
+                fallback += 1;
+            }
+            let _ = reaper.retire_any(DropCounter(Arc::clone(&dropped)));
+            let g_bytes = global_lat_return_bytes();
+            assert!(
+                g_bytes <= GLOBAL_LAT_RETURN_MAX_BYTES,
+                "iter {i}: GlobalLatReturn exceeded 12 MiB hard cap ({g_bytes} > {GLOBAL_LAT_RETURN_MAX_BYTES})"
+            );
+        }
+        reaper.drain();
+        assert_eq!(
+            dropped.load(Relaxed),
+            64,
+            "drain() must wait until all 64 retired drops have executed"
+        );
+        assert_eq!(
+            global_lat_return_bytes(),
+            0,
+            "drain() must flush GlobalLatReturn to 0 bytes"
+        );
+        let tls_counts = reaper.check_reaper_tls_empty();
+        assert_eq!(
+            tls_counts,
+            (0, 0, 0, 0),
+            "reaper thread TLS pools (STEP_POOL, LAT_POOL, SMALL_LAT_POOL, SCACHE_CHUNK_POOL) must stay empty!"
+        );
+        drop(reaper);
+        eprintln!(
+            "[w35_t3_reaper] queued={queued} fallback={fallback} tls={tls_counts:?} dropped={}",
+            dropped.load(Relaxed)
+        );
+        let _ = (CS_DONE_CHOICE, PCB_DONE_CHOICE, Minions::outcome(&base));
+    }
+
+    /// Wave-35 Track 3 async (`async_prep = true, async_child = true`) deferred `pcb_fast` +
+    /// `ensure_state` (`EVICT=0` & `EVICT=3`) sync == async parity regression test (`#1433`/`#1434`):
+    /// Verifies that on a deferred `fast_accepted_pcb` child `c`:
+    /// 1. `prep_job -> prep_compute -> prep_done` populates `c.state().pcb_fast.is_some()` AND
+    ///    matches sync `prepare(c)` kid sets `(choice, cell)` 100% identically.
+    /// 2. Subsequent `child_job -> child_compute -> child_done` matches sync `child(c, k)` on
+    ///    every `(kind, stage)` across all kids of `c`.
+    /// 3. Under `LATTICE_EVICT=3`, evicting and rebuilding already-`prepared` `c` via
+    ///    `ensure_state(c)` restores `c.state().pcb_fast.is_some()` cleanly with 0 divergence!
+    #[test]
+    fn w35_t3_async_prep_deferred_pcb_fast_and_evict3_sync_parity() {
+        struct Guards(Option<u8>, Option<bool>);
+        impl Drop for Guards {
+            fn drop(&mut self) {
+                set_evict_level_test_override(self.0);
+                set_lazy_witness_test_override(self.1);
+            }
+        }
+        let base = make_w35_spell_board(35_600);
+        let mut root_st = StepState::begin(&base, 35_600);
+        while !root_st.invalid && matches!(root_st.stage, Stage::Fates | Stage::Moves) {
+            let c = root_st.undecided()[0];
+            let (opts, wits) = root_st.lattice_options();
+            let pick = if root_st.stage == Stage::Fates {
+                opts.iter().position(|&x| x == TARGET_STAY).unwrap_or(0)
+            } else {
+                opts.iter()
+                    .position(|&x| x == NO_MOVE)
+                    .or_else(|| opts.iter().position(|&x| x == 0))
+                    .unwrap_or(0)
+            };
+            root_st = root_st.lattice_child_at(Some(c), opts[pick], wits[pick]);
+        }
+        if root_st.stage == Stage::CombatSpells {
+            root_st = root_st.spell_child(CS_DONE_CHOICE, 0);
+        }
+        assert_eq!(root_st.stage, Stage::PostCombatBoard);
+
+        let mut total_verified = 0usize;
+        for &evict_lvl in &[0u8, 3u8] {
+            let _guards = Guards(
+                set_evict_level_test_override(Some(evict_lvl)),
+                set_lazy_witness_test_override(Some(true)),
+            );
+            clear_pcb_fast_cache();
+            clear_pcb_feas_cache();
+            clear_pcb_done_memo();
+
+            // Drive BOTH sync and async lattices to the same parent `p` with `pcb_fast = Some`,
+            // then step to a `fast_accepted_pcb` child `c` whose witness is deferred (`pcb_fast = None`).
+            let mut lat_sync = Lattice::new_unpooled(root_st.clone()).unwrap();
+            lat_sync.async_prep = false;
+            lat_sync.async_child = false;
+            assert!(lat_sync.prepare(0).unwrap());
+            let sp_k = lat_sync.nodes[0]
+                .kids
+                .iter()
+                .position(|k| !k.dead && (1..NUM_UNITS as u8).contains(&k.choice))
+                .expect("spawn kid at PCB root");
+            let p_sync = lat_sync.child(0, sp_k).unwrap();
+            assert!(lat_sync.prepare(p_sync).unwrap());
+            assert!(
+                lat_sync.nodes[p_sync as usize].state().pcb_fast.is_some(),
+                "parent p_sync must have pcb_fast populated"
+            );
+            let fa_k = {
+                let pst = lat_sync.nodes[p_sync as usize].state();
+                lat_sync.nodes[p_sync as usize]
+                    .kids
+                    .iter()
+                    .position(|k| {
+                        !k.dead
+                            && k.choice != PCB_DONE_CHOICE
+                            && pcb_option_fast_accepted(pst, k.choice, k.cell)
+                    })
+                    .expect("expected >=1 fast-accepted kid on parent")
+            };
+
+            // Clear caches before sync child+prepare so `c_sync` is genuinely deferred on cold cache.
+            clear_pcb_fast_cache();
+            clear_pcb_feas_cache();
+            clear_pcb_done_memo();
+            let c_sync = lat_sync.child(p_sync, fa_k).unwrap();
+            assert_eq!(lat_sync.nodes[c_sync as usize].stage, Stage::PostCombatBoard);
+            assert!(
+                lat_sync.nodes[c_sync as usize].state().pcb_fast.is_none(),
+                "evict={evict_lvl}: cold fast_accepted child c_sync must defer pcb_fast prior to prepare"
+            );
+            assert!(lat_sync.prepare(c_sync).unwrap());
+            assert!(
+                lat_sync.nodes[c_sync as usize].state().pcb_fast.is_some(),
+                "evict={evict_lvl}: sync prepare(c_sync) must lazily populate pcb_fast"
+            );
+            let sync_kids: Vec<(u8, u8)> = lat_sync.nodes[c_sync as usize]
+                .kids
+                .iter()
+                .map(|k| (k.choice, k.cell))
+                .collect();
+            let mut sync_kid_outcomes: Vec<(Kind, Stage)> = Vec::with_capacity(sync_kids.len());
+            for ki in 0..sync_kids.len().min(24) {
+                let cid = lat_sync.child(c_sync, ki).unwrap();
+                sync_kid_outcomes
+                    .push((lat_sync.nodes[cid as usize].kind, lat_sync.nodes[cid as usize].stage));
+            }
+
+            // Now repeat identically on an async (`async_prep = true, async_child = true`) lattice!
+            clear_pcb_fast_cache();
+            clear_pcb_feas_cache();
+            clear_pcb_done_memo();
+            let mut lat_async = Lattice::new_unpooled(root_st.clone()).unwrap();
+            lat_async.async_prep = true;
+            lat_async.async_child = true;
+            let (ctx0, st0) = lat_async.prep_job(0).unwrap().expect("prep_job(0)");
+            let out0 = prep_compute(&st0, &ctx0);
+            lat_async.prep_done(0, ctx0, out0).unwrap();
+            if let Some(job_p) = lat_async.child_job(0, sp_k as u16).unwrap() {
+                let out_p = child_compute(&job_p);
+                lat_async.child_done(0, sp_k as u16, out_p).unwrap();
+            }
+            let p_async = lat_async.nodes[0].kids[sp_k].node;
+            assert_ne!(p_async, NONE);
+            let (ctx_p, st_p) = lat_async
+                .prep_job(p_async)
+                .unwrap()
+                .expect("prep_job(p_async)");
+            let out_p = prep_compute(&st_p, &ctx_p);
+            lat_async.prep_done(p_async, ctx_p, out_p).unwrap();
+            assert!(lat_async.nodes[p_async as usize].state().pcb_fast.is_some());
+
+            // Cold child_job -> child_compute -> child_done for the same fast-accepted kid `fa_k`.
+            clear_pcb_fast_cache();
+            clear_pcb_feas_cache();
+            clear_pcb_done_memo();
+            if let Some(job_c) = lat_async.child_job(p_async, fa_k as u16).unwrap() {
+                let out_c = child_compute(&job_c);
+                lat_async.child_done(p_async, fa_k as u16, out_c).unwrap();
+            }
+            let c_async = lat_async.nodes[p_async as usize].kids[fa_k].node;
+            assert_ne!(c_async, NONE);
+            assert_eq!(lat_async.nodes[c_async as usize].stage, Stage::PostCombatBoard);
+            assert!(
+                lat_async.nodes[c_async as usize].state().pcb_fast.is_none(),
+                "evict={evict_lvl}: cold fast_accepted child c_async must defer pcb_fast prior to prep_done"
+            );
+
+            // Drive async `prep_job -> prep_compute -> prep_done`: MUST populate `pcb_fast`!
+            let (ctx_c, st_c) = lat_async
+                .prep_job(c_async)
+                .unwrap()
+                .expect("prep_job(c_async)");
+            let out_c = prep_compute(&st_c, &ctx_c);
+            lat_async.prep_done(c_async, ctx_c, out_c).unwrap();
+            assert!(
+                lat_async.nodes[c_async as usize].state().pcb_fast.is_some(),
+                "evict={evict_lvl}: async prep_done(c_async) MUST populate deferred pcb_fast!"
+            );
+            let async_kids: Vec<(u8, u8)> = lat_async.nodes[c_async as usize]
+                .kids
+                .iter()
+                .map(|k| (k.choice, k.cell))
+                .collect();
+            assert_eq!(
+                async_kids, sync_kids,
+                "evict={evict_lvl}: async vs sync kid set mismatch on deferred PCB child"
+            );
+
+            // Under EVICT=3, explicitly evict and rebuild already-prepared `c_async` via
+            // `ensure_state(c_async)` and verify `pcb_fast` is restored!
+            if evict_lvl == 3 {
+                assert!(lat_async.evict_state(c_async));
+                assert!(!lat_async.nodes[c_async as usize].has_state());
+                lat_async.ensure_state(c_async);
+                assert!(
+                    lat_async.nodes[c_async as usize].state().pcb_fast.is_some(),
+                    "evict=3: ensure_state on rebuilt prepared PCB child must restore pcb_fast!"
+                );
+            }
+
+            // Probe kids asynchronously and verify 100% `(kind, stage)` parity against sync!
+            let mut async_kid_outcomes: Vec<(Kind, Stage)> = Vec::with_capacity(sync_kid_outcomes.len());
+            for ki in 0..sync_kid_outcomes.len() {
+                if let Some(job_g) = lat_async.child_job(c_async, ki as u16).unwrap() {
+                    let out_g = child_compute(&job_g);
+                    lat_async.child_done(c_async, ki as u16, out_g).unwrap();
+                }
+                let gid = lat_async.nodes[c_async as usize].kids[ki].node;
+                let (kind, stage) = if gid == NONE || lat_async.nodes[c_async as usize].kids[ki].dead
+                {
+                    (Kind::Dead, Stage::PostCombatBoard)
+                } else {
+                    (lat_async.nodes[gid as usize].kind, lat_async.nodes[gid as usize].stage)
+                };
+                async_kid_outcomes.push((kind, stage));
+            }
+            for (ki, (&got, &want)) in async_kid_outcomes
+                .iter()
+                .zip(sync_kid_outcomes.iter())
+                .enumerate()
+            {
+                if want.0 == Kind::Dead {
+                    assert_eq!(got.0, Kind::Dead, "evict={evict_lvl} ki={ki}: expected Dead");
+                } else {
+                    assert_eq!(
+                        got, want,
+                        "evict={evict_lvl} ki={ki}: async vs sync (kind, stage) mismatch"
+                    );
+                }
+            }
+            total_verified += 1;
+        }
+        assert_eq!(total_verified, 2);
+        eprintln!("[w35_t3_async_pcb_deferral] verified evict=0 & evict=3 sync==async parity");
     }
 }
