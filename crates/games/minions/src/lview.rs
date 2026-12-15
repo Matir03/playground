@@ -269,11 +269,12 @@ fn decided_of(s: &StepState) -> Decided<'_> {
             all(&s.friends),
             all(&s.spawn_cells[..s.idx]),
         ),
-        Stage::Terminal
-        | Stage::EndDurations
-        | Stage::CardSettlement
-        | Stage::PostCombatBoard
-        | Stage::CombatSpells => {
+        Stage::PostCombatBoard | Stage::EndDurations | Stage::CardSettlement => (
+            s.base.side_bb(1),
+            s.base.side_bb(0),
+            all(&s.spawn_cells),
+        ),
+        Stage::Terminal | Stage::CombatSpells => {
             (all(&s.enemies), all(&s.friends), all(&s.spawn_cells))
         }
         Stage::PickNecro => (0, 0, 0),
@@ -396,7 +397,7 @@ fn node_features_with_base_impl<const V2: bool>(
     act.extend_from_slice(&pre.base_act[..pre.base_len as usize]);
     decided_planes_impl::<V2>(&s.base, &d, d.fated, d.movers, d.spawns, act);
     act.truncate(MAX_ACTIVE);
-    if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
+    if let (Stage::Spawns, Some(p)) = (s.stage, s.post()) {
         post_only_scalars::<V2>(s, p, sc);
     } else {
         scalars_with_board::<V2>(
@@ -866,7 +867,7 @@ fn node_features_impl<const V2: bool>(
     sc: &mut [f32; N_SCALARS],
 ) {
     let d = decided_of(s);
-    if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
+    if let (Stage::Spawns, Some(p)) = (s.stage, s.post()) {
         base_planes_only(&s.base, act);
         decided_planes_impl::<V2>(&s.base, &d, d.fated, d.movers, d.spawns, act);
         act.truncate(MAX_ACTIVE);
@@ -899,7 +900,7 @@ pub fn node_scalars_ver(s: &StepState, v2: bool, sc: &mut [f32; N_SCALARS]) {
 }
 
 fn node_scalars_impl<const V2: bool>(s: &StepState, sc: &mut [f32; N_SCALARS]) {
-    if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
+    if let (Stage::Spawns, Some(p)) = (s.stage, s.post()) {
         post_only_scalars::<V2>(s, p, sc);
     } else {
         scalars_with_board::<V2>(&s.base, &decided_of(s), None, sc);
@@ -1010,7 +1011,7 @@ fn step_delta_parts_impl<const V2: bool>(
         c.spawns & !p.spawns,
         out,
     );
-    if let (Stage::Spawns, Some(post)) = (child.stage, child.post.as_ref()) {
+    if let (Stage::Spawns, Some(post)) = (child.stage, child.post()) {
         post_only_scalars::<V2>(child, post, sc);
     } else {
         scalars_with_board::<V2>(&child.base, &c, None, sc);
@@ -1169,7 +1170,7 @@ pub fn decl_state(start: &StepState, spec: &TurnSpec) -> StepState {
     s.spawn_cells = cells(byte_mask(&spec.spawns, 1, u8::MAX)).collect();
     s.stage = Stage::Terminal;
     s.idx = 0;
-    s.post = None;
+    s.set_post(None);
     s
 }
 
@@ -2767,11 +2768,11 @@ pub(crate) fn arb_node_inputs_with_base(s: &StepState, pre: &ArbBasePrecomp) -> 
         | Stage::EndDurations
         | Stage::CardSettlement,
         Some(p),
-    ) = (s.stage, s.post.as_ref())
+    ) = (s.stage, s.post())
     {
         arb_decided_arrays(&s.base, &d, &mut nfinal, &mut nflags);
         if s.stage == Stage::PostCombatBoard {
-            if let Some(ctx) = s.pcb_ctx.as_deref() {
+            if let Some(ctx) = s.pcb_ctx() {
                 arb_pcb_scalars(s, p, ctx, &mut nreinf, &mut nscal);
             } else {
                 arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
@@ -2852,11 +2853,11 @@ pub fn arb_node_inputs(s: &StepState) -> ArbNodeInputs {
         | Stage::EndDurations
         | Stage::CardSettlement,
         Some(p),
-    ) = (s.stage, s.post.as_ref())
+    ) = (s.stage, s.post())
     {
         arb_decided_arrays(&s.base, &d, &mut nfinal, &mut nflags);
         if s.stage == Stage::PostCombatBoard {
-            if let Some(ctx) = s.pcb_ctx.as_deref() {
+            if let Some(ctx) = s.pcb_ctx() {
                 arb_pcb_scalars(s, p, ctx, &mut nreinf, &mut nscal);
             } else {
                 arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
@@ -3144,7 +3145,7 @@ mod tests {
         }
         sc[12] = f32::from(s.base.turns_left().min(MAX_TURNS)) / f32::from(MAX_TURNS);
         write_mp_scalars(&s.base, &mut sc);
-        if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
+        if let (Stage::Spawns, Some(p)) = (s.stage, s.post()) {
             sc[0] = f32::from(p.money[0]) / 10.0;
             sc[1] = f32::from(p.money[1]) / 10.0;
             for (side, r) in p.reinforcements.iter().enumerate() {
@@ -3608,7 +3609,7 @@ mod tests {
     }
 
     fn ref_post_scalars(s: &StepState, v2: bool, sc: &mut [f32; N_SCALARS]) {
-        if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
+        if let (Stage::Spawns, Some(p)) = (s.stage, s.post()) {
             sc[0] = f32::from(p.money[0]) / 10.0;
             sc[1] = f32::from(p.money[1]) / 10.0;
             for (side, r) in p.reinforcements.iter().enumerate() {
@@ -3848,7 +3849,7 @@ mod tests {
         let (states, _, decls) = collect_sample_states();
         let spawn_states: Vec<&StepState> = states
             .iter()
-            .filter(|s| s.stage == Stage::Spawns && s.post.is_some())
+            .filter(|s| s.stage == Stage::Spawns && s.post().is_some())
             .collect();
         assert!(!states.is_empty() && !spawn_states.is_empty() && !decls.is_empty());
 
@@ -4231,7 +4232,7 @@ mod tests {
                     let opts = sp.options();
                     sp = sp.child(opts[0]);
                 }
-                assert!(sp.post.is_some());
+                assert!(sp.post().is_some());
 
                 let mut sc_sp_v1 = [999.0f32; N_SCALARS];
                 let mut sc_sp_v2 = [999.0f32; N_SCALARS];
@@ -4633,7 +4634,7 @@ mod tests {
         st_sp0.stage = Stage::Spawns;
         st_sp0.spawn_cells = vec![c_respawn].into();
         st_sp0.idx = 0;
-        st_sp0.post = Some(Arc::new(post_attack.clone()));
+        st_sp0.set_post(Some(Arc::new(post_attack.clone())));
 
         let ni_sp0_post = arb_node_inputs(&st_sp0);
         let ni_sp0_pre = arb_node_inputs_with_base(&st_sp0, &pre_arb);
@@ -4644,7 +4645,7 @@ mod tests {
 
         // Compare against Decided-only encoding (s.post = None) for BOTH arb24 AND legacy lview_v2!
         let mut st_sp0_nopost = st_sp0.clone();
-        st_sp0_nopost.post = None;
+        st_sp0_nopost.set_post(None);
         let ni_sp0_dec = arb_node_inputs(&st_sp0_nopost);
         let ni_sp0_dec_pre = arb_node_inputs_with_base(&st_sp0_nopost, &pre_arb);
         assert_eq!(ni_sp0_dec, ni_sp0_post);
@@ -4673,11 +4674,11 @@ mod tests {
         st_sp1.spec = spec_respawn;
         st_sp1.spawn_cells = vec![c_respawn, idx(0, 2)].into();
         st_sp1.idx = 1;
-        st_sp1.post = Some(Arc::new(post_respawn.clone()));
+        st_sp1.set_post(Some(Arc::new(post_respawn.clone())));
 
         let ni_sp1_post = arb_node_inputs(&st_sp1);
         let mut st_sp1_nopost = st_sp1.clone();
-        st_sp1_nopost.post = None;
+        st_sp1_nopost.set_post(None);
         let ni_sp1_dec = arb_node_inputs(&st_sp1_nopost);
         let ni_sp1_dec_pre = arb_node_inputs_with_base(&st_sp1_nopost, &pre_arb);
         assert_eq!(ni_sp1_dec, ni_sp1_post);
@@ -5312,11 +5313,11 @@ mod exile_tests {
             let mut n1 = start.clone();
             n1.stage = stage;
             n1.spell_phase = phase;
-            n1.post = Some(Arc::new(s1.clone()));
+            n1.set_post(Some(Arc::new(s1.clone())));
             let mut n2 = start2.clone();
             n2.stage = stage;
             n2.spell_phase = phase;
-            n2.post = Some(Arc::new(s2.clone()));
+            n2.set_post(Some(Arc::new(s2.clone())));
             assert_eq!(arb_node_inputs(&n1), arb_node_inputs(&n2));
         }
     }
@@ -5715,7 +5716,7 @@ mod exile_tests {
                 st_post.ensure_turn_lists();
                 st_post.spec = spec;
                 st_post.stage = Stage::CardSettlement;
-                st_post.post = Some(Arc::new(post));
+                st_post.set_post(Some(Arc::new(post)));
                 let post_ni = arb_node_inputs(&st_post);
 
                 // Exact sc[6..=8] (opp_bb retains b AND c, clears a) and sc[40] (relocated Shield Ward).
@@ -5813,7 +5814,7 @@ mod exile_tests {
                 st_post.ensure_turn_lists();
                 st_post.spec = spec;
                 st_post.stage = Stage::CardSettlement;
-                st_post.post = Some(Arc::new(post));
+                st_post.set_post(Some(Arc::new(post)));
                 let post_ni = arb_node_inputs(&st_post);
 
                 assert_eq!(expected.nscal[6].to_bits(), post_ni.nscal[6].to_bits());
@@ -5902,7 +5903,7 @@ mod exile_tests {
                 st_post.ensure_turn_lists();
                 st_post.spec = spec;
                 st_post.stage = Stage::CardSettlement;
-                st_post.post = Some(Arc::new(post));
+                st_post.set_post(Some(Arc::new(post)));
                 let post_ni = arb_node_inputs(&st_post);
 
                 assert_eq!(expected.nscal[6].to_bits(), post_ni.nscal[6].to_bits());
