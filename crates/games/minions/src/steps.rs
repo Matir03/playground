@@ -23,7 +23,7 @@
 //! Everything runs in the mover's canonical frame (the mover is side 0).
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, RefMut};
 use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -32,7 +32,7 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::fs::{create_dir_all, write as fs_write};
 use std::hash::{Hash, Hasher};
 use std::iter::once;
-use std::mem::{replace, size_of, take, ManuallyDrop, MaybeUninit};
+use std::mem::{forget, replace, size_of, take, ManuallyDrop, MaybeUninit};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::ptr::{addr_of_mut, drop_in_place, eq as ptr_eq};
@@ -2334,8 +2334,9 @@ pub struct StepState {
     ictx: Option<Arc<MinionsState>>,
 }
 
-/// Per-thread `Box<StepState>` pool cap (`512 * ~1 KiB = 512 KiB/thread`, `<= 8 MiB` across 16 threads).
-const STEP_POOL_CAP: usize = 512;
+/// Per-thread `Box<StepState>` pool cap (`2048 * ~1.3 KiB ~= 2.6 MiB/thread`, `<= 42 MiB` across 16 threads),
+/// absorbing full `Lattice::drop` and `compact_cold` eviction bursts without spilling to `mi_free`.
+const STEP_POOL_CAP: usize = 2048;
 
 thread_local! {
     static STEP_POOL: RefCell<Vec<Box<MaybeUninit<StepState>>>> =
@@ -2359,8 +2360,13 @@ pub(crate) enum LazyPcbPrecheck {
     /// Not applicable (`!lazy_witness()`, non-`PostCombatBoard`, or `choice == PCB_DONE_CHOICE`).
     NotApplicable,
     /// Proven dead without cloning `StepState`. `exact_infeasible` is true iff
-    /// `pcb_partial_witness_lazy_tier1` returned `PcbFeasVerdict::Infeasible`.
-    Dead { exact_infeasible: bool },
+    /// `pcb_partial_witness_lazy_tier1` (or `PCB_FEAS_CACHE`) returned `PcbFeasVerdict::Infeasible`;
+    /// `capped` is true iff a fresh `pcb_partial_witness_lazy_tier1` probe returned `PcbFeasVerdict::Capped`
+    /// (for exact-keyed `Lattice::pcb_capped_dead` caching ONLY — never monotone `pcb_exact_infeas`!).
+    Dead {
+        exact_infeasible: bool,
+        capped: bool,
+    },
     /// Feasible (O(1) fast-accept or `pcb_partial_witness_lazy_tier1`), carrying the optional
     /// precomputed witness so applying it skips Tier-1 completely.
     Feasible(Option<PcbFastWitness>),
@@ -2421,6 +2427,59 @@ impl PooledState {
         let mut me = ManuallyDrop::new(self);
         // SAFETY: `me` will not run `PooledState::drop`, so taking `me.0` transfers ownership once.
         unsafe { ManuallyDrop::take(&mut me.0) }
+    }
+
+    #[inline]
+    fn drop_into_pool(mut self, pool: &mut Vec<Box<MaybeUninit<StepState>>>) {
+        // SAFETY: `self.0` is taken once and `forget(self)` suppresses `PooledState::drop`.
+        let boxed: Box<StepState> = unsafe { ManuallyDrop::take(&mut self.0) };
+        forget(self);
+        let raw: *mut StepState = Box::into_raw(boxed);
+        // SAFETY: `raw` points to an initialized `StepState` allocated via `Box`.
+        unsafe {
+            drop_in_place(raw);
+            let uninit: Box<MaybeUninit<StepState>> =
+                Box::from_raw(raw.cast::<MaybeUninit<StepState>>());
+            if pool.len() < STEP_POOL_CAP {
+                pool.push(uninit);
+            }
+        }
+    }
+}
+
+/// Scoped handle borrowing TLS `STEP_POOL` once across a bulk teardown (`Lattice::drop`, `compact_cold`),
+/// eliminating per-node TLS lookups and `RefCell` borrows.
+pub(crate) struct StepPoolBatch<'a> {
+    pool: Option<RefMut<'a, Vec<Box<MaybeUninit<StepState>>>>>,
+}
+
+impl StepPoolBatch<'_> {
+    #[inline]
+    pub(crate) fn recycle(&mut self, st: PooledState) {
+        if let Some(pool) = self.pool.as_mut() {
+            st.drop_into_pool(pool);
+        } else {
+            drop(st);
+        }
+    }
+}
+
+/// Run `f` with a single borrow of TLS `STEP_POOL` (gracefully falling back to direct `drop`
+/// during thread destruction if TLS is already torn down).
+#[inline]
+pub(crate) fn with_step_pool_batch<R>(f: impl FnOnce(&mut StepPoolBatch<'_>) -> R) -> R {
+    let mut f = Some(f);
+    match STEP_POOL.try_with(|p| {
+        let mut batch = StepPoolBatch {
+            pool: Some(p.borrow_mut()),
+        };
+        f.take().expect("batch closure called once")(&mut batch)
+    }) {
+        Ok(r) => r,
+        Err(_) => {
+            let mut batch = StepPoolBatch { pool: None };
+            f.take().expect("batch closure called once")(&mut batch)
+        }
     }
 }
 
@@ -9590,6 +9649,18 @@ impl StepState {
     /// option. Matches `apply_spell_choice_with_fast` bit-for-bit without cloning `StepState` on
     /// dead options and returns the precomputed witness so feasible kids never re-run Tier-1.
     pub(crate) fn precheck_lazy_pcb_option(&self, choice: u8, cell: u8) -> LazyPcbPrecheck {
+        self.precheck_lazy_pcb_option_with_capped(choice, cell, || false)
+    }
+
+    /// Like [`Self::precheck_lazy_pcb_option`], consulting exact-keyed `is_capped_dead()` strictly
+    /// AFTER `fast_accepted == false` and cached exact-infeasible lookup, avoiding repeated Tier-1
+    /// probes on exact `(ctx_id, PcbNodeKey)` states that previously returned `PcbFeasVerdict::Capped`.
+    pub(crate) fn precheck_lazy_pcb_option_with_capped(
+        &self,
+        choice: u8,
+        cell: u8,
+        is_capped_dead: impl FnOnce() -> bool,
+    ) -> LazyPcbPrecheck {
         if self.stage != Stage::PostCombatBoard || choice == PCB_DONE_CHOICE || !lazy_witness() {
             return LazyPcbPrecheck::NotApplicable;
         }
@@ -9598,6 +9669,7 @@ impl StepState {
         let Some((ctx_arc, nm_next, spawns_next, _)) = self.lazy_pcb_next_spec(choice, cell) else {
             return LazyPcbPrecheck::Dead {
                 exact_infeasible: false,
+                capped: false,
             };
         };
         if fast_accepted {
@@ -9605,10 +9677,25 @@ impl StepState {
                 pcb_fast_cache_lookup(ctx_arc, nm_next, &spawns_next).map(|fa| fa.to_witness());
             return LazyPcbPrecheck::Feasible(wit);
         }
+        if pcb_feasible_cached_lookup(ctx_arc, nm_next, &spawns_next, false)
+            == Some(PcbFeasVerdict::Infeasible)
+        {
+            return LazyPcbPrecheck::Dead {
+                exact_infeasible: true,
+                capped: false,
+            };
+        }
+        if is_capped_dead() {
+            return LazyPcbPrecheck::Dead {
+                exact_infeasible: false,
+                capped: false,
+            };
+        }
         let (verdict, wit) = pcb_partial_witness_lazy_tier1(ctx_arc, nm_next, &spawns_next);
         if verdict != PcbFeasVerdict::Feasible {
             return LazyPcbPrecheck::Dead {
                 exact_infeasible: verdict == PcbFeasVerdict::Infeasible,
+                capped: verdict == PcbFeasVerdict::Capped,
             };
         }
         LazyPcbPrecheck::Feasible(wit.has_witness.then_some(wit))
@@ -36113,7 +36200,9 @@ mod wave26_leak_a_pcb_tests {
                         LazyPcbPrecheck::NotApplicable => {
                             panic!("non-DONE PCB option with lazy_witness=true must not be NotApplicable");
                         }
-                        LazyPcbPrecheck::Dead { exact_infeasible } => {
+                        LazyPcbPrecheck::Dead {
+                            exact_infeasible, ..
+                        } => {
                             assert_eq!(
                                 step_raw_clone_count(),
                                 0,
@@ -36243,11 +36332,17 @@ mod wave26_leak_a_pcb_tests {
             reset_step_raw_clone_count();
             assert!(matches!(
                 st.precheck_lazy_pcb_option(Unit::SKELETON.0, NUM_CELLS as u8),
-                LazyPcbPrecheck::Dead { exact_infeasible: false }
+                LazyPcbPrecheck::Dead {
+                    exact_infeasible: false,
+                    capped: false,
+                }
             ));
             assert!(matches!(
                 st.precheck_lazy_pcb_option(250, 0),
-                LazyPcbPrecheck::Dead { exact_infeasible: false }
+                LazyPcbPrecheck::Dead {
+                    exact_infeasible: false,
+                    capped: false,
+                }
             ));
             assert_eq!(step_raw_clone_count(), 0);
 
