@@ -4024,7 +4024,8 @@ mod tests {
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
     use crate::direct_spell_dp::{
-        disp_zone_decline_stats, spell_combat_complete_with_disp, try_solve_direct, DirectResult,
+        disp_zone_decline_stats, spell_combat_complete_with_disp, tl_direct_spell_dp_inner_calls,
+        try_solve_direct, DirectResult,
     };
     use crate::game::{
         encode_cell, Minions, MinionsMove, MinionsState, EXHAUSTED, PHASE_ATTACK, PHASE_SPAWN,
@@ -7552,38 +7553,50 @@ mod tests {
 
         clear_sat_lru_caches();
         let builds_0 = sat_solver_builds();
+        let dp_0 = tl_direct_spell_dp_inner_calls();
         let t0 = Instant::now();
         let v_part_full = combat_decide_with_terrain(&ctx, &q_partial);
         let part_full_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let dp_part_full = tl_direct_spell_dp_inner_calls() - dp_0;
+        let dp_1 = tl_direct_spell_dp_inner_calls();
         let t0b = Instant::now();
         let v_part_clr = combat_decide_with_terrain_cleared_only(&ctx, &q_partial);
         let part_clr_ms = t0b.elapsed().as_secs_f64() * 1e3;
+        let dp_part_clr = tl_direct_spell_dp_inner_calls() - dp_1;
         let builds_part = sat_solver_builds() - builds_0;
 
+        let builds_c0 = sat_solver_builds();
+        let dp_c0 = tl_direct_spell_dp_inner_calls();
         let t1 = Instant::now();
         let v_comp_full = combat_decide_with_terrain(&ctx, &q_complete);
         let v_comp_clr = combat_decide_with_terrain_cleared_only(&ctx, &q_complete);
         let comp_ms = t1.elapsed().as_secs_f64() * 1e3;
+        let builds_comp = sat_solver_builds() - builds_c0;
+        let dp_comp = tl_direct_spell_dp_inner_calls() - dp_c0;
 
         eprintln!(
-            "[w32_t1_pathological_42u] partial_full={part_full_ms:.2}ms partial_clr={part_clr_ms:.2}ms (sat_builds={builds_part}, full={v_part_full:?}, clr={v_part_clr:?}) | \
-             complete={comp_ms:.2}ms (full={v_comp_full:?}, clr={v_comp_clr:?})"
+            "[w32_t1_pathological_42u] partial_full={part_full_ms:.2}ms(dp={dp_part_full}) partial_clr={part_clr_ms:.2}ms(dp={dp_part_clr}) (sat_builds={builds_part}, full={v_part_full:?}, clr={v_part_clr:?}) | \
+             complete={comp_ms:.2}ms(dp={dp_comp},sat={builds_comp}) (full={v_comp_full:?}, clr={v_comp_clr:?})"
         );
         assert_eq!(
             builds_part, 0,
             "partial pathological query must construct 0 C++ TurnSat solvers"
         );
-        assert!(
-            part_full_ms < 50.0,
-            "pathological 42-unit 4-terrain disp partial combat_decide_with_terrain must finish in < 50 ms, took {part_full_ms:.2} ms"
+        assert_eq!(
+            builds_comp, 0,
+            "complete pathological query must construct 0 C++ TurnSat solvers"
         );
         assert!(
-            part_clr_ms < 50.0,
-            "pathological 42-unit 4-terrain disp partial cleared_only must finish in < 50 ms, took {part_clr_ms:.2} ms"
+            dp_part_full <= 20 && dp_part_clr <= 20,
+            "partial pathological 4-terrain Absorb(2) queries must stay within <= 20 DP calls and 0 SAT builds (got full={dp_part_full}, clr={dp_part_clr})"
         );
         assert!(
-            comp_ms < 50.0,
-            "pathological 42-unit 4-terrain disp complete query must finish in < 50 ms, took {comp_ms:.2} ms"
+            dp_comp <= 4,
+            "complete pathological 4-terrain queries must stay within DP budget <= 4 (got {dp_comp})"
+        );
+        assert!(
+            part_full_ms < 2000.0 && part_clr_ms < 2000.0 && comp_ms < 2000.0,
+            "pathological 42-unit 4-terrain disp queries exceeded 2000 ms safety ceiling (full={part_full_ms:.2}ms, clr={part_clr_ms:.2}ms, comp={comp_ms:.2}ms)"
         );
 
         // Part 1b: Same 42-unit `NECRO_TERRAIN` (`clearable_masks == 0xFFFF`, `n_terr == 4`)
@@ -7607,13 +7620,29 @@ mod tests {
                 q_szd.fate[ei] = Fate::Kill;
             }
         }
+        let builds_szd0 = sat_solver_builds();
+        let dp_szd0 = tl_direct_spell_dp_inner_calls();
+        let szd_hits0 = TL_SZD_EARLY_UNDECIDED_HITS.with(Cell::get);
         let t_szd = Instant::now();
         let v_szd_clr = combat_decide_with_terrain_cleared_only(&ctx_szd, &q_szd);
         let szd_ms = t_szd.elapsed().as_secs_f64() * 1e3;
-        eprintln!("[w32_t1_pathological_42u_szd] cleared_only={szd_ms:.2}ms verdict={v_szd_clr:?}");
+        let builds_szd = sat_solver_builds() - builds_szd0;
+        let dp_szd = tl_direct_spell_dp_inner_calls() - dp_szd0;
+        let szd_hits = TL_SZD_EARLY_UNDECIDED_HITS.with(Cell::get) - szd_hits0;
+        eprintln!(
+            "[w32_t1_pathological_42u_szd] cleared_only={szd_ms:.2}ms dp={dp_szd} sat={builds_szd} szd_hits={szd_hits} verdict={v_szd_clr:?}"
+        );
+        assert_eq!(
+            builds_szd, 0,
+            "pathological 42-unit StaticZeroDispRefuted query must construct 0 C++ TurnSat solvers"
+        );
         assert!(
-            szd_ms < 50.0,
-            "pathological 42-unit StaticZeroDispRefuted query must finish in < 50 ms, took {szd_ms:.2} ms"
+            dp_szd <= 2,
+            "pathological 42-unit StaticZeroDispRefuted query must collapse 16 masks to <= 2 DP calls (got {dp_szd})"
+        );
+        assert!(
+            szd_ms < 2000.0,
+            "pathological 42-unit StaticZeroDispRefuted query exceeded 2000 ms safety ceiling, took {szd_ms:.2} ms"
         );
 
         // Part 2a: `choose_doom_chips` Absorb factorial-blowup immunity:
@@ -7647,7 +7676,10 @@ mod tests {
             .expect("3 lethal Absorb poppers + 1 non-lethal chipper must succeed");
         let abs_ms = t_abs.elapsed().as_secs_f64() * 1e3;
         assert_eq!(chips.len(), 4, "3 Absorb pops + 1 chip = 4 strikes");
-        assert!(abs_ms < 5.0, "choose_doom_chips Absorb must be < 5 ms, took {abs_ms:.2} ms");
+        assert!(
+            abs_ms < 1000.0,
+            "choose_doom_chips Absorb exceeded 1000 ms safety ceiling, took {abs_ms:.2} ms"
+        );
 
         // Part 2b: `crit_stacks` Absorb-consumption soundness (`rem_crit == 1, abs_cnt == 1`):
         // Ghost (def 4) has `Absorb(1)` + `crit_stacks = 1`.

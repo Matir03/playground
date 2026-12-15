@@ -73,8 +73,10 @@ use crate::bitboard::{bit, cells, has, reachable, Bb, FULL};
 #[cfg(test)]
 use crate::game::encode_cell;
 use crate::game::{
-    byte_mask, Minions, MinionsMove, MinionsState, ATTACKED, MAX_CYCLE, PHASE_ATTACK, PHASE_SPAWN,
+    byte_mask, Minions, MinionsMove, MinionsState, ATTACKED, MAX_CYCLE, MOVED, PHASE_ATTACK,
+    PHASE_SPAWN,
 };
+use crate::legal::query_from as legal_query_from;
 use crate::direct_spell_dp::{
     direct_spell_dp_enabled, spell_combat_complete, try_solve_direct, DirectResult,
 };
@@ -92,8 +94,8 @@ use crate::spells::{
 };
 use crate::steps::{combat_core_masks, turn_actions};
 use crate::terrain_solve::{
-    apply_end_durations_and_settlement, terrain_op_to_move, verify_actions_legal,
-    TerrainSolveGuard,
+    apply_end_durations_and_settlement, combat_decide_with_terrain, terrain_op_to_move,
+    verify_actions_legal, TerrainClearCtx, TerrainCombatVerdict, TerrainSolveGuard,
 };
 use crate::units::{
     Attack, TerrainKind, Unit, UnitStats, ADV_NECRO_FULL_NAMES, BUYABLE, N_ADV_NECROS,
@@ -3110,6 +3112,423 @@ pub fn realize_combat_with_cspell(
     Err("combat terrain relocation schedule failed")
 }
 
+/// Hard cap on `attack_part_combat_only` solves inside [`realize_pcb_combat_cspell_fallback`].
+const MAX_PCB_CSPELL_FALLBACK_SOLVES: usize = 16;
+
+/// Strict replay + combat-spec + `pcb_mode == 1` pin preservation verifier for
+/// [`realize_pcb_combat_cspell_fallback`]:
+/// 1. Every emitted atomic action replays legally from `base` (`Minions::is_legal`).
+/// 2. Unless a mid-turn win or board reset occurred:
+///    - All declared enemy kills/unsummons in `fc.targets` are removed and all staying enemies remain.
+///    - Every friendly unit with `fc.moves[c] == NO_MOVE` (non-combat PCB unit) stays on `c`
+///      completely untouched (identical piece, unchanged `MOVED | ATTACKED` bits).
+///    - Every friendly unit with declared move `fc.moves[c] == k < N_OFFSETS` arrives at
+///      `MOVE_DEST[c][k]` with its exact unit type, and surviving friendly count matches exiles.
+///    - Every terrain kind touched by `cs_ops` ends on its final declared cell (or cleared).
+fn verify_pcb_combat_fallback(
+    base: &MinionsState,
+    s_fin: &MinionsState,
+    fc: &TurnSpec,
+    cs_ops: &[TerrainOp],
+    acts: &[MinionsMove],
+    start_post_reset: bool,
+    start_scores: [u8; 2],
+) -> bool {
+    if !verify_actions_legal(base, acts) {
+        return false;
+    }
+    let ended = s_fin.winner != 0
+        || (!start_post_reset && s_fin.post_reset_same_turn)
+        || s_fin.scores != start_scores;
+    if ended {
+        return true;
+    }
+    let has_disp = acts.iter().any(|mv| {
+        matches!(
+            mv,
+            MinionsMove::CastSpell2 { spell, .. } if spell.is_cat2a_disp()
+        )
+    });
+    if !has_disp {
+        if !cells(side_bb(s_fin, 1)).all(|e| fc.targets[e as usize] == TARGET_STAY) {
+            return false;
+        }
+        for e in cells(side_bb(base, 1)) {
+            if fc.targets[e as usize] == TARGET_STAY
+                && !s_fin.piece_at(e).is_some_and(|(sd, _)| sd == 1)
+            {
+                return false;
+            }
+        }
+    } else {
+        let stay_count = cells(side_bb(base, 1))
+            .filter(|&e| fc.targets[e as usize] == TARGET_STAY)
+            .count();
+        if side_bb(s_fin, 1).count_ones() as usize != stay_count {
+            return false;
+        }
+    }
+    // Verify EVERY friendly unit matches `fc.moves` AND `pcb_mode == 1` `NO_MOVE` units NEVER moved!
+    let mut base_friends = 0usize;
+    let mut declared_exiles = 0usize;
+    for c in cells(side_bb(base, 0)) {
+        base_friends += 1;
+        let k = fc.moves[c as usize];
+        if k == NO_MOVE {
+            if s_fin.piece_at(c) != base.piece_at(c) {
+                return false;
+            }
+            let mask = MOVED | ATTACKED;
+            if (s_fin.pstate[c as usize] & mask) != (base.pstate[c as usize] & mask) {
+                return false;
+            }
+        } else if k == MOVE_EXILE {
+            declared_exiles += 1;
+        } else if (k as usize) < N_OFFSETS {
+            let d = MOVE_DEST[c as usize][k as usize];
+            if d == NO_CELL || s_fin.piece_at(d) != base.piece_at(c) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    if side_bb(s_fin, 0).count_ones() as usize + declared_exiles != base_friends {
+        return false;
+    }
+    // Verify final terrain placements for all terrain kinds declared in `cs_ops`.
+    let mut expected_terr = base.terrains();
+    let mut touched_mask = 0u8;
+    for &op in cs_ops {
+        let Some(tk) = op.terrain_kind() else {
+            return false;
+        };
+        let ti = tk.index();
+        touched_mask |= 1u8 << ti;
+        expected_terr[ti] = if op.op == TERRAIN_OP_NORMALIZE {
+            NO_CELL
+        } else {
+            op.dst
+        };
+    }
+    let fin_terr = s_fin.terrains();
+    for ti in 0..expected_terr.len() {
+        if (touched_mask & (1u8 << ti)) != 0 && fin_terr[ti] != expected_terr[ti] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Apply `ops` in any valid permutation on `s_start`, returning the resulting state & appended moves.
+fn try_apply_reloc_subset(
+    s_start: &MinionsState,
+    ops: &[TerrainOp],
+) -> Option<(MinionsState, Vec<MinionsMove>)> {
+    if ops.is_empty() {
+        return Some((s_start.clone(), Vec::new()));
+    }
+    for perm in index_permutations(ops.len()) {
+        let mut s_try = s_start.clone();
+        let mut out = Vec::with_capacity(ops.len());
+        let mut ok = true;
+        for &idx in &perm {
+            let Ok(mv) = terrain_op_to_move(ops[idx]) else {
+                ok = false;
+                break;
+            };
+            if !Minions::is_legal(&s_try, &mv) {
+                ok = false;
+                break;
+            }
+            s_try.apply_in_place(&mv);
+            out.push(mv);
+        }
+        if ok {
+            return Some((s_try, out));
+        }
+    }
+    None
+}
+
+/// Strictly failure-only fallback called EXCLUSIVELY from [`realize_pcb_turn`] when
+/// [`realize_combat_with_cspell`] returns `Err(_)` (leaving `steps.rs` search calls to
+/// `realize_combat_with_cspell` 100% untouched):
+/// 1. Queries `combat_decide_with_terrain` on the `NO_MOVE -> 0` pinned combat spec (reproducing
+///    `steps.rs:2921`'s exact verified `sched.actions` + `sched.end_state` in 1 call, plus any
+///    trailing post-combat `Stage::CombatSpells` terrain ops).
+/// 2. Bounded (`<= MAX_PCB_CSPELL_FALLBACK_SOLVES = 16` solves, strictly keeping `pcb_mode == 1`
+///    pins — NEVER moving any `NO_MOVE` PCB unit!) post-combat (`combat -> relocs`) and
+///    `relocs.len() <= 3` `(pre_ops, post_ops)` split fallback.
+///
+/// Every candidate is strictly gated by [`verify_pcb_combat_fallback`].
+fn realize_pcb_combat_cspell_fallback(
+    base: &MinionsState,
+    spec: &TurnSpec,
+) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
+    let cs_ops = spec.spells.cs_terrain_ops_slice();
+    let hoist_well = base.spells_enabled
+        && spec.spells.use_mana_well != 0
+        && !base.side_has_inf_mana(0);
+    if cs_ops.is_empty() && !hoist_well {
+        return Err("combat terrain relocation schedule failed");
+    }
+
+    let start_post_reset = base.post_reset_same_turn;
+    let start_scores = base.scores;
+
+    // Build exact combat-core spec `fc` (identical to `realize_combat_with_cspell`) and
+    // `fc_pinned` (`NO_MOVE -> 0` on all non-combat friends, matching `steps.rs:3817`).
+    let mut fc = *spec;
+    fc.spawns = [0; NUM_CELLS];
+    fc.spells = SpellTurnSpec::EMPTY;
+    fc.spells.pcb_mode = spec.spells.pcb_mode;
+    fc.spells.pcb_cards = spec.spells.pcb_cards;
+    for &op in cs_ops {
+        let _ = fc.spells.push_cs_terrain_op(op);
+    }
+    fc.spells.disps = spec.spells.disps;
+    fc.spells.n_disps = spec.spells.n_disps;
+    fc.spells.combat_cards = spec.spells.combat_cards;
+    fc.spells.repeat_spent = spec.spells.repeat_spent;
+    fc.spells.repeat_bounced_plus1 = spec.spells.repeat_bounced_plus1;
+    fc.spells.combat_ward_mana = spec.spells.combat_ward_mana;
+    fc.spells.combat_dooms = spec.spells.combat_dooms;
+    fc.spells.combat_doom_ward_mana = spec.spells.combat_doom_ward_mana;
+    fc.spells.cat2a_cards = spec.spells.cat2a_cards;
+    fc.spells.use_mana_well = spec.spells.use_mana_well;
+    if spec.spells.pcb_mode == 1 {
+        let (combat_mask, _) = combat_mask_with_cspell_relocators(base, spec);
+        for c in 0..NUM_CELLS {
+            if !has(combat_mask, c as u8) {
+                fc.moves[c] = NO_MOVE;
+            }
+        }
+    }
+
+    let mut fc_pinned = fc;
+    fc_pinned.spells = SpellTurnSpec::EMPTY;
+    fc_pinned.spells.pcb_mode = spec.spells.pcb_mode;
+    for f in cells(side_bb(base, 0)) {
+        if fc_pinned.moves[f as usize] == NO_MOVE {
+            fc_pinned.moves[f as usize] = 0;
+        }
+    }
+
+    // Stage 1 (1 call): Reconstruct `steps.rs:2921`'s exact verified `TerrainRelocSchedule`
+    // (`sched.actions` + `sched.end_state`) via `combat_decide_with_terrain`, then append any
+    // remaining post-combat `Stage::CombatSpells` terrain ops not yet present on `sched.end_state`.
+    if base.spells_enabled && base.has_any_terrain_or_blockade() {
+        let ctx = TerrainClearCtx::new(base);
+        let root0 = ctx.root_for_mask(0);
+        let fated: Vec<u8> = cells(side_bb(base, 1)).collect();
+        let moved: Vec<u8> = cells(side_bb(base, 0)).collect();
+        let q = legal_query_from(&root0, &fc_pinned, &fated, &moved);
+        let sched_opt: Option<(MinionsState, Vec<MinionsMove>)> =
+            match combat_decide_with_terrain(&ctx, &q) {
+                TerrainCombatVerdict::Accept {
+                    schedule: Some(sched),
+                    ..
+                } => Some((sched.end_state, sched.actions)),
+                TerrainCombatVerdict::Accept {
+                    schedule: None,
+                    plan,
+                    ..
+                } => Some((plan.end, plan.actions)),
+                _ => None,
+            };
+        if let Some((s_sched, mut sched_acts)) = sched_opt {
+            let ended = s_sched.winner != 0
+                || (!start_post_reset && s_sched.post_reset_same_turn)
+                || s_sched.scores != start_scores;
+            if ended {
+                if verify_pcb_combat_fallback(
+                    base,
+                    &s_sched,
+                    &fc,
+                    cs_ops,
+                    &sched_acts,
+                    start_post_reset,
+                    start_scores,
+                ) {
+                    return Ok((s_sched, sched_acts));
+                }
+            } else {
+                let rem_post_ops: Vec<TerrainOp> = cs_ops
+                    .iter()
+                    .copied()
+                    .filter(|op| match op.op {
+                        TERRAIN_OP_NORMALIZE => s_sched.terrain_at(op.dst).is_some(),
+                        _ => op
+                            .terrain_kind()
+                            .is_some_and(|tk| s_sched.terrain_at(op.dst) != Some(tk)),
+                    })
+                    .collect();
+                if let Some((s_fin, extra_acts)) = try_apply_reloc_subset(&s_sched, &rem_post_ops) {
+                    sched_acts.extend(extra_acts);
+                    if verify_pcb_combat_fallback(
+                        base,
+                        &s_fin,
+                        &fc,
+                        cs_ops,
+                        &sched_acts,
+                        start_post_reset,
+                        start_scores,
+                    ) {
+                        return Ok((s_fin, sched_acts));
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 2 (bounded <= MAX_PCB_CSPELL_FALLBACK_SOLVES, strictly keeping `pcb_mode == 1` pins):
+    // handles post-combat `Stage::CombatSpells` relocations (`combat -> relocs`) and mixed
+    // `(pre_ops, post_ops)` splits for `relocs.len() <= 3`.
+    let _terrain_guard = TerrainSolveGuard::enter();
+    let mut s0 = base.clone();
+    let mut acts0: Vec<MinionsMove> = Vec::with_capacity(cs_ops.len() + 1);
+    let mut hoisted_out = SpellTurnSpec::EMPTY;
+    if hoist_well {
+        maybe_hoist_mana_well(&mut s0, &spec.spells, Some(&mut hoisted_out), &mut acts0);
+    }
+    let mut relocs: Vec<TerrainOp> = Vec::with_capacity(cs_ops.len());
+    for &op in cs_ops {
+        if op.op == TERRAIN_OP_NORMALIZE {
+            let mv = terrain_op_to_move(op)?;
+            if !Minions::is_legal(&s0, &mv) {
+                return Err("illegal combat Normalize");
+            }
+            s0.apply_in_place(&mv);
+            acts0.push(mv);
+        } else {
+            relocs.push(op);
+        }
+    }
+    if relocs.is_empty() {
+        return Err("combat terrain relocation schedule failed");
+    }
+
+    let mut fc_s2 = fc;
+    fc_s2.spells.repeat_spent = spec
+        .spells
+        .repeat_spent
+        .saturating_sub(hoisted_out.repeat_spent);
+    if hoisted_out.repeat_spent > 0 {
+        let mw_code = (SpellId::ManaWell as u8) + 1;
+        for slot in &mut fc_s2.spells.repeat_bounced_plus1 {
+            if *slot == mw_code {
+                *slot = 0;
+                break;
+            }
+        }
+        if fc_s2.spells.repeat_bounced_plus1[0] == 0 && fc_s2.spells.repeat_bounced_plus1[1] != 0 {
+            fc_s2.spells.repeat_bounced_plus1.swap(0, 1);
+        }
+    }
+    fc_s2.spells.use_mana_well = if hoist_well { 0 } else { spec.spells.use_mana_well };
+
+    let mut solves_used = 0usize;
+
+    // Stage 2a (1 solve): Combat FIRST (with exact `pcb_mode == 1` pins), then apply `relocs`.
+    if solves_used < MAX_PCB_CSPELL_FALLBACK_SOLVES {
+        solves_used += 1;
+        if let Ok((s_after, combat_acts)) = attack_part_combat_only(&s0, &fc_s2) {
+            let mut base_acts = acts0.clone();
+            base_acts.extend(combat_acts);
+            let ended = s_after.winner != 0
+                || (!start_post_reset && s_after.post_reset_same_turn)
+                || s_after.scores != start_scores;
+            if ended {
+                if verify_pcb_combat_fallback(
+                    base,
+                    &s_after,
+                    &fc,
+                    cs_ops,
+                    &base_acts,
+                    start_post_reset,
+                    start_scores,
+                ) {
+                    return Ok((s_after, base_acts));
+                }
+            } else if let Some((s_fin, reloc_acts)) = try_apply_reloc_subset(&s_after, &relocs) {
+                base_acts.extend(reloc_acts);
+                if verify_pcb_combat_fallback(
+                    base,
+                    &s_fin,
+                    &fc,
+                    cs_ops,
+                    &base_acts,
+                    start_post_reset,
+                    start_scores,
+                ) {
+                    return Ok((s_fin, base_acts));
+                }
+            }
+        }
+    }
+
+    // Stage 2b (at most 6 solves for `relocs.len() in 2..=3`): `(pre_ops, post_ops)` subset splits
+    // keeping exact `pcb_mode == 1` pins.
+    if relocs.len() >= 2 && relocs.len() <= 3 {
+        for pre_mask in 1usize..((1usize << relocs.len()) - 1) {
+            if solves_used >= MAX_PCB_CSPELL_FALLBACK_SOLVES {
+                break;
+            }
+            let mut pre_ops = Vec::with_capacity(relocs.len());
+            let mut post_ops = Vec::with_capacity(relocs.len());
+            for (i, &op) in relocs.iter().enumerate() {
+                if ((pre_mask >> i) & 1) != 0 {
+                    pre_ops.push(op);
+                } else {
+                    post_ops.push(op);
+                }
+            }
+            if let Some((s_pre, pre_acts)) = try_apply_reloc_subset(&s0, &pre_ops) {
+                solves_used += 1;
+                if let Ok((s_mid, combat_acts)) = attack_part_combat_only(&s_pre, &fc_s2) {
+                    let mut cand_acts = acts0.clone();
+                    cand_acts.extend_from_slice(&pre_acts);
+                    cand_acts.extend(combat_acts);
+                    let ended = s_mid.winner != 0
+                        || (!start_post_reset && s_mid.post_reset_same_turn)
+                        || s_mid.scores != start_scores;
+                    if ended {
+                        if verify_pcb_combat_fallback(
+                            base,
+                            &s_mid,
+                            &fc,
+                            cs_ops,
+                            &cand_acts,
+                            start_post_reset,
+                            start_scores,
+                        ) {
+                            return Ok((s_mid, cand_acts));
+                        }
+                    } else if let Some((s_fin, post_acts)) =
+                        try_apply_reloc_subset(&s_mid, &post_ops)
+                    {
+                        cand_acts.extend(post_acts);
+                        if verify_pcb_combat_fallback(
+                            base,
+                            &s_fin,
+                            &fc,
+                            cs_ops,
+                            &cand_acts,
+                            start_post_reset,
+                            start_scores,
+                        ) {
+                            return Ok((s_fin, cand_acts));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err("combat terrain relocation schedule failed")
+}
+
 /// Realize a complete Wave-2/3 `pcb_mode == 1` [`TurnSpec`] from `base` (`M2` + `M3` single source
 /// of truth): runs [`realize_combat_with_cspell`] (hoisted `ManaWell` + pre-PCB `cs_terrain_ops`
 /// interleaved with combat), guards mid-turn Necro kill / board reset, compiles the post-combat
@@ -3132,7 +3551,10 @@ pub fn realize_pcb_turn(
     }
 
     let (_, committed_combat_dests) = combat_mask_with_cspell_relocators(base, spec);
-    let (mut s_cs, mut acts) = realize_combat_with_cspell(base, spec)?;
+    let (mut s_cs, mut acts) = match realize_combat_with_cspell(base, spec) {
+        Ok(res) => res,
+        Err(_) => realize_pcb_combat_cspell_fallback(base, spec)?,
+    };
 
     let board_reset =
         (!base.post_reset_same_turn && s_cs.post_reset_same_turn) || s_cs.scores != base.scores;
@@ -6455,14 +6877,18 @@ mod pcb_turn_tests {
 
 #[cfg(test)]
 mod w456_combat_turn_tests {
+    use std::time::Instant;
+
     use super::{
         attack_part_combat_only, attack_pass, chip_enemy_preferring, offset_index, realize,
-        realize_combat_with_cspell, wants_combat_spells, Fidelity, TurnSpec, TARGET_KILL,
-        TARGET_UNSUMMON,
+        realize_combat_with_cspell, realize_pcb_combat_cspell_fallback, realize_pcb_turn,
+        wants_combat_spells, Fidelity, TurnSpec, TARGET_KILL, TARGET_UNSUMMON,
     };
     use crate::bitboard::bit;
     use crate::direct_spell_dp::MAX_UNITS;
-    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::game::{
+        encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, MOVED, PHASE_ATTACK,
+    };
     use crate::map::{dist, idx, NO_CELL, NUM_CELLS};
     use crate::sat::{clear_sat_lru_caches, has_cached_pure_sat, sat_solver_builds};
     use crate::spells::{
@@ -7155,5 +7581,223 @@ mod w456_combat_turn_tests {
             b0,
             "Fix 2E: 0-spell refute in realize_combat_with_pure_sat must use try_solve_direct (0 CaDiCaL builds)"
         );
+    }
+
+    #[test]
+    fn w33_t2_combat_terrain_reloc_schedule_fallback_regression() {
+        let roster = w456_roster();
+        let u_grunt = Unit::slot(0); // atk 1, def 3, spd 1
+        let u_flier = Unit::slot(1); // atk 1, def 4, spd 2, flying
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+
+        // Case 1 (Stage 2a — post-combat `Stage::CombatSpells` relocation after combat spell `Fester`
+        // kills an enemy on `c_dst`, WITH a non-combat `NO_MOVE` PCB unit on board):
+        // - `realize_combat_with_cspell` MUST still return `Err("combat terrain relocation schedule failed")`
+        //   (proving `steps.rs` calls to `realize_combat_with_cspell` are 100% unchanged!).
+        // - `realize_pcb_turn` MUST succeed via `realize_pcb_combat_cspell_fallback`, replay 100%
+        //   legally, place `Firestorm` at `c_dst`, preserve declared kill, AND leave the `NO_MOVE`
+        //   PCB unit completely untouched on its hex!
+        {
+            let mut s = base_turn(
+                roster,
+                &[(SpellId::Fester, 1), (SpellId::Firestorm, 1)],
+                4,
+            );
+            s.water = 0;
+            s.graveyards = 0;
+            let c_anc = idx(2, 3);
+            let c_dst = idx(3, 3); // enemy stands here (1 HP left, killed by Fester)
+            let c_pcb = idx(0, 4); // non-combat `NO_MOVE` PCB unit: MUST NOT MOVE!
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_anc as usize] = encode_cell(0, u_grunt);
+            s.cells[c_pcb as usize] = encode_cell(0, u_grunt);
+            s.cells[c_dst as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(c_dst, 2); // 1 HP left -> Fester kills it (c_anc is exhausted!)
+            s.pstate[c_anc as usize] |= ATTACKED | MOVED;
+            let mut spec = TurnSpec::empty();
+            spec.spells.pcb_mode = 1;
+            spec.spells.combat_cards[SpellId::Fester.index()] = 1;
+            spec.targets[c_dst as usize] = TARGET_KILL;
+            spec.moves[n0 as usize] = 0;
+            spec.moves[c_anc as usize] = 0;
+            // `spec.moves[c_pcb]` is `NO_MOVE` -> must stay untouched!
+            spec.spawns[c_anc as usize] = u_grunt.0;
+            spec.spawns[c_pcb as usize] = u_grunt.0;
+            assert!(spec.spells.push_cs_terrain_op(TerrainOp::new(
+                TerrainKind::Firestorm,
+                TERRAIN_OP_SPELL,
+                c_dst,
+                c_anc,
+            )));
+            assert!(
+                realize_combat_with_cspell(&s, &spec).is_err(),
+                "Case 1 precondition: realize_combat_with_cspell stays unchanged and returns Err"
+            );
+            let (s_cs, c_acts) = realize_pcb_combat_cspell_fallback(&s, &spec)
+                .expect("Case 1: realize_pcb_combat_cspell_fallback must succeed via Stage 2a");
+            let _ = assert_legal_seq(&s, &c_acts);
+            assert_eq!(s_cs.terrain_at(c_dst), Some(TerrainKind::Firestorm));
+            assert!(s_cs.piece_at(c_dst).is_none(), "declared enemy kill must be preserved");
+            assert_eq!(s_cs.piece_at(c_pcb), Some((0, u_grunt)), "NO_MOVE PCB unit must stay put");
+            assert_eq!(s_cs.pstate[c_pcb as usize] & (MOVED | ATTACKED), 0, "NO_MOVE PCB unit must stay unmoved");
+
+            let full_acts = realize_pcb_turn(&s, &spec)
+                .expect("Case 1: full realize_pcb_turn must succeed end-to-end");
+            let end_full = assert_legal_seq(&s, &full_acts);
+            assert_eq!(end_full.terrain_at(c_dst), Some(TerrainKind::Firestorm));
+            assert!(end_full.piece_at(c_dst).is_none());
+            assert_eq!(end_full.piece_at(c_pcb), Some((0, u_grunt)));
+        }
+
+        // Case 2 (Stage 1 + Stage 2b — mixed `(pre_op, post_op)` with 2 relocations):
+        // - Pre-combat `Whirlwind` clears `idx(3, 3)` so flier moves `idx(2, 3) -> idx(4, 3)` and kills `idx(5, 3)`.
+        // - Combat spell `Fester` kills enemy on `idx(1, 5)` (which is `c_fs_dst`, adj to `c_anc2 = idx(1, 4)`).
+        // - Post-combat `Firestorm` places on `idx(1, 5)` after `Fester` vacates it.
+        // - Non-combat `NO_MOVE` PCB unit at `idx(0, 5)` stays untouched!
+        {
+            let mut s = base_turn(
+                roster,
+                &[
+                    (SpellId::Whirlwind, 1),
+                    (SpellId::Firestorm, 1),
+                    (SpellId::Fester, 1),
+                ],
+                6,
+            );
+            s.water = 0;
+            s.graveyards = 0;
+            let c_anc1 = idx(0, 2);
+            let c_ww_old = idx(3, 3);
+            let c_ww_new = idx(0, 3); // adj to c_anc1
+            let c_flier_from = idx(2, 3);
+            let c_flier_to = idx(4, 3);
+            let c_e1 = idx(5, 3);
+            let c_anc2 = idx(1, 4);
+            let c_fs_dst = idx(1, 5); // enemy e2 stands here, killed ONLY by Fester!
+            let c_pcb = idx(0, 8); // far non-combat NO_MOVE PCB unit!
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_anc1 as usize] = encode_cell(0, u_grunt);
+            s.cells[c_flier_from as usize] = encode_cell(0, u_flier);
+            s.cells[c_anc2 as usize] = encode_cell(0, u_grunt);
+            s.cells[c_pcb as usize] = encode_cell(0, u_grunt);
+            s.cells[c_e1 as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(c_e1, 2); // 1 HP -> flier kills from c_flier_to
+            s.cells[c_fs_dst as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(c_fs_dst, 2); // 1 HP -> Fester kills (c_anc2 exhausted!)
+            s.pstate[c_anc2 as usize] |= ATTACKED | MOVED;
+            if let Some(sp) = s.spells.as_deref_mut() {
+                sp.terrains[TerrainKind::Whirlwind.index()] = c_ww_old;
+                sp.refresh_has_any_dur();
+            }
+            let mut spec = TurnSpec::empty();
+            spec.spells.pcb_mode = 1;
+            spec.spells.combat_cards[SpellId::Fester.index()] = 1;
+            spec.targets[c_e1 as usize] = TARGET_KILL;
+            spec.targets[c_fs_dst as usize] = TARGET_KILL;
+            spec.moves[n0 as usize] = 0;
+            spec.moves[c_flier_from as usize] = offset_index(c_flier_from, c_flier_to).unwrap();
+            spec.moves[c_anc1 as usize] = 0;
+            spec.moves[c_anc2 as usize] = 0;
+            spec.spawns[c_anc1 as usize] = u_grunt.0;
+            spec.spawns[c_flier_to as usize] = u_flier.0;
+            spec.spawns[c_anc2 as usize] = u_grunt.0;
+            spec.spawns[c_pcb as usize] = u_grunt.0;
+            assert!(spec.spells.push_cs_terrain_op(TerrainOp::new(
+                TerrainKind::Whirlwind,
+                TERRAIN_OP_SPELL,
+                c_ww_new,
+                c_anc1,
+            )));
+            assert!(spec.spells.push_cs_terrain_op(TerrainOp::new(
+                TerrainKind::Firestorm,
+                TERRAIN_OP_SPELL,
+                c_fs_dst,
+                c_anc2,
+            )));
+            assert!(
+                realize_combat_with_cspell(&s, &spec).is_err(),
+                "Case 2 precondition: realize_combat_with_cspell stays unchanged and returns Err"
+            );
+            let full_acts = realize_pcb_turn(&s, &spec)
+                .expect("Case 2: realize_pcb_turn mixed (pre, post) fallback must succeed");
+            let end_full = assert_legal_seq(&s, &full_acts);
+            assert_eq!(end_full.terrain_at(c_ww_new), Some(TerrainKind::Whirlwind));
+            assert_eq!(end_full.terrain_at(c_fs_dst), Some(TerrainKind::Firestorm));
+            assert!(end_full.piece_at(c_e1).is_none());
+            assert!(end_full.piece_at(c_fs_dst).is_none());
+            assert_eq!(end_full.piece_at(c_flier_to), Some((0, u_flier)));
+            assert_eq!(end_full.piece_at(c_pcb), Some((0, u_grunt)));
+        }
+
+        // Case 3 (Strict pin guard): when a non-combat `NO_MOVE` PCB unit sits directly on a
+        // combat mover's declared destination, `realize_pcb_combat_cspell_fallback` MUST REFUSE
+        // to move the `NO_MOVE` PCB unit (preserving exact `PcbCtx` invariants!) and finish
+        // quickly within the bounded `<= 16` solve cap!
+        {
+            let mut s = base_turn(
+                roster,
+                &[
+                    (SpellId::Whirlwind, 1),
+                    (SpellId::Firestorm, 1),
+                    (SpellId::Flood, 1),
+                ],
+                6,
+            );
+            s.water = 0;
+            s.graveyards = 0;
+            let c_anc = idx(1, 3);
+            let c_flier_from = idx(2, 3);
+            let c_flier_to = idx(4, 3);
+            let c_e = idx(5, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_anc as usize] = encode_cell(0, u_grunt);
+            s.cells[c_flier_from as usize] = encode_cell(0, u_flier);
+            s.cells[c_flier_to as usize] = encode_cell(0, u_grunt); // NO_MOVE PCB blocker!
+            s.cells[c_e as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(c_e, 2);
+            if let Some(sp) = s.spells.as_deref_mut() {
+                sp.terrains[TerrainKind::Whirlwind.index()] = idx(3, 3);
+                sp.refresh_has_any_dur();
+            }
+            let mut spec = TurnSpec::empty();
+            spec.spells.pcb_mode = 1;
+            spec.targets[c_e as usize] = TARGET_KILL;
+            spec.moves[c_flier_from as usize] = offset_index(c_flier_from, c_flier_to).unwrap();
+            spec.moves[c_anc as usize] = 0;
+            assert!(spec.spells.push_cs_terrain_op(TerrainOp::new(
+                TerrainKind::Whirlwind,
+                TERRAIN_OP_SPELL,
+                idx(1, 4),
+                c_anc,
+            )));
+            assert!(spec.spells.push_cs_terrain_op(TerrainOp::new(
+                TerrainKind::Firestorm,
+                TERRAIN_OP_SPELL,
+                idx(1, 2),
+                c_anc,
+            )));
+            assert!(spec.spells.push_cs_terrain_op(TerrainOp::new(
+                TerrainKind::Flood,
+                TERRAIN_OP_SPELL,
+                idx(0, 3),
+                c_anc,
+            )));
+            let t0 = Instant::now();
+            let res = realize_pcb_combat_cspell_fallback(&s, &spec);
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            eprintln!("[w33_t2_pcb_cspell_fallback_bounded_fail] 3-reloc impossible fail in {ms:.2}ms");
+            assert!(
+                res.is_err(),
+                "Case 3: fallback must NEVER move a pcb_mode==1 NO_MOVE unit to satisfy combat"
+            );
+            assert!(
+                ms < 500.0,
+                "Case 3: bounded fallback must fail quickly (< 500ms), took {ms:.2}ms"
+            );
+        }
     }
 }

@@ -79,6 +79,8 @@ pub static DIRECT_DP_MEMO_STORES: AtomicU64 = AtomicU64::new(0);
 /// Live counter: `DIRECT_DP_MEMO` hits on `RefutedStaticZeroDisp` (kept separate from fresh
 /// `DISP_ZONE_DECLINE[5]` counts so memo hits never double-count `static_bypass`).
 pub static DIRECT_DP_MEMO_STATIC_BYPASS_HITS: AtomicU64 = AtomicU64::new(0);
+/// Live counter: `DIRECT_DP_MEMO` hits on cached `spell_sat_complete` outcomes (`SatWitness`/`SatRefuted`).
+pub static DIRECT_DP_MEMO_SAT_HITS: AtomicU64 = AtomicU64::new(0);
 
 const DIRECT_DP_MEMO_SIZE: usize = 32_768;
 const DIRECT_DP_MEMO_MASK: usize = DIRECT_DP_MEMO_SIZE - 1;
@@ -103,6 +105,10 @@ enum DirectDpMemoVal {
     RefutedFull(Box<[Fix]>),
     /// `bool`: whether `DISP_ZONE_DECLINE[5]` has already been counted for this entry.
     RefutedStaticZeroDisp(bool),
+    /// Cached resolved `spell_sat_complete` witness (`disp_exhausted = false, used_sat = true`).
+    SatWitness(Box<(TurnSpec, Box<[MinionsMove]>)>),
+    /// Cached resolved `spell_sat_complete` refutation (`disp_exhausted = false, used_sat = true`).
+    SatRefuted(Box<[Fix]>),
 }
 
 #[derive(Clone, Default)]
@@ -497,6 +503,10 @@ fn direct_dp_memo_get(
     fixes: &[Fix],
     count_static_bypass: bool,
 ) -> Option<DirectInnerOutcome> {
+    #[cfg(test)]
+    if TEST_DISABLE_DIRECT_DP_MEMO.with(Cell::get) {
+        return None;
+    }
     let idx = direct_dp_memo_slot(key);
     DIRECT_DP_MEMO.with(|cell| {
         let Ok(mut table) = cell.try_borrow_mut() else {
@@ -531,10 +541,43 @@ fn direct_dp_memo_get(
                     }
                     DirectInnerOutcome::RefutedStaticZeroDisp(fixes.to_vec())
                 }
+                DirectDpMemoVal::SatWitness(w) => {
+                    DIRECT_DP_MEMO_SAT_HITS.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(test)]
+                    TL_DIRECT_DP_MEMO_SAT_HITS.with(|c| c.set(c.get() + 1));
+                    DirectInnerOutcome::SatWitness(w.0, w.1.to_vec())
+                }
+                DirectDpMemoVal::SatRefuted(core) => {
+                    DIRECT_DP_MEMO_SAT_HITS.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(test)]
+                    TL_DIRECT_DP_MEMO_SAT_HITS.with(|c| c.set(c.get() + 1));
+                    DirectInnerOutcome::SatRefuted(core.to_vec())
+                }
             });
         }
         None
     })
+}
+
+#[inline]
+fn direct_dp_memo_put_val(key: DirectDpMemoKey, val: DirectDpMemoVal) {
+    #[cfg(test)]
+    if TEST_DISABLE_DIRECT_DP_MEMO.with(Cell::get) {
+        return;
+    }
+    let idx = direct_dp_memo_slot(key);
+    DIRECT_DP_MEMO.with(|cell| {
+        let Ok(mut table) = cell.try_borrow_mut() else {
+            return;
+        };
+        if table.len() != DIRECT_DP_MEMO_SIZE {
+            table.resize(DIRECT_DP_MEMO_SIZE, DirectDpMemoEntry::default());
+        }
+        table[idx] = DirectDpMemoEntry { key, val };
+        DIRECT_DP_MEMO_STORES.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        TL_DIRECT_DP_MEMO_STORES.with(|c| c.set(c.get() + 1));
+    });
 }
 
 #[inline]
@@ -553,23 +596,25 @@ fn direct_dp_memo_put(
         DirectInnerOutcome::RefutedStaticZeroDisp(_) => {
             DirectDpMemoVal::RefutedStaticZeroDisp(count_static_bypass)
         }
-        DirectInnerOutcome::EscalateToSat => {
+        DirectInnerOutcome::SatWitness(..)
+        | DirectInnerOutcome::SatRefuted(..)
+        | DirectInnerOutcome::EscalateToSat => {
             return;
         }
     };
-    let idx = direct_dp_memo_slot(key);
-    DIRECT_DP_MEMO.with(|cell| {
-        let Ok(mut table) = cell.try_borrow_mut() else {
-            return;
-        };
-        if table.len() != DIRECT_DP_MEMO_SIZE {
-            table.resize(DIRECT_DP_MEMO_SIZE, DirectDpMemoEntry::default());
+    direct_dp_memo_put_val(key, val);
+}
+
+#[inline]
+fn direct_dp_memo_put_sat(key: DirectDpMemoKey, res: &SatResult) {
+    let val = match res {
+        SatResult::Witness(spec, order) => {
+            DirectDpMemoVal::SatWitness(Box::new((*spec, order.clone().into_boxed_slice())))
         }
-        table[idx] = DirectDpMemoEntry { key, val };
-        DIRECT_DP_MEMO_STORES.fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
-        TL_DIRECT_DP_MEMO_STORES.with(|c| c.set(c.get() + 1));
-    });
+        SatResult::Refuted(core) => DirectDpMemoVal::SatRefuted(core.clone().into_boxed_slice()),
+        SatResult::Unknown => return,
+    };
+    direct_dp_memo_put_val(key, val);
 }
 #[cfg(test)]
 thread_local! {
@@ -581,6 +626,10 @@ thread_local! {
     static TL_DIRECT_DP_MEMO_STATIC_BYPASS_HITS: Cell<u64> = const { Cell::new(0) };
     static TL_DIRECT_DP_MEMO_HITS: Cell<u64> = const { Cell::new(0) };
     static TL_DIRECT_DP_MEMO_STORES: Cell<u64> = const { Cell::new(0) };
+    static TL_DIRECT_DP_MEMO_SAT_HITS: Cell<u64> = const { Cell::new(0) };
+    static TEST_DISABLE_DIRECT_DP_MEMO: Cell<bool> = const { Cell::new(false) };
+    static TEST_LEGACY_DFS_UNIFIED: Cell<bool> = const { Cell::new(false) };
+    static TL_LAST_DFS_NODES: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1212,7 +1261,8 @@ pub(crate) fn spell_combat_complete(base: &MinionsState, fixes: &[Fix]) -> SatRe
     if !direct_spell_dp_enabled() || !base.spells_enabled {
         return spell_sat_complete(base, fixes);
     }
-    match try_solve_direct_inner_opts(base, fixes, false) {
+    let (outcome, memo_key) = try_solve_direct_inner_opts_with_key(base, fixes, false, false);
+    match outcome {
         DirectInnerOutcome::Witness(spec, order) => {
             DIRECT_SPELL_DP_WITNESS.fetch_add(1, Ordering::Relaxed);
             SatResult::Witness(spec, order)
@@ -1233,15 +1283,22 @@ pub(crate) fn spell_combat_complete(base: &MinionsState, fixes: &[Fix]) -> SatRe
             DIRECT_SPELL_DP_REFUTED.fetch_add(1, Ordering::Relaxed);
             SatResult::Refuted(core)
         }
+        DirectInnerOutcome::SatWitness(spec, order) => SatResult::Witness(spec, order),
+        DirectInnerOutcome::SatRefuted(core) => SatResult::Refuted(core),
         DirectInnerOutcome::EscalateToSat => {
             DIRECT_SPELL_DP_ESCALATE.fetch_add(1, Ordering::Relaxed);
-            spell_sat_complete(base, fixes)
+            let res = spell_sat_complete(base, fixes);
+            if let Some(key) = memo_key {
+                direct_dp_memo_put_sat(key, &res);
+            }
+            res
         }
     }
 }
 
 /// Internal outcome distinguishing full-game refutations (including displacements) from
-/// static 0-disp `TurnSat` refutations where displacement may still help (`#276` Item 2b).
+/// static 0-disp `TurnSat` refutations where displacement may still help (`#276` Item 2b),
+/// plus cached `spell_sat_complete` outcomes (`SatWitness` / `SatRefuted`).
 enum DirectInnerOutcome {
     /// Complete combat declaration + legal action sequence verified by `sat::verify`.
     Witness(TurnSpec, Vec<MinionsMove>),
@@ -1250,13 +1307,17 @@ enum DirectInnerOutcome {
     /// Proven UNSAT for static 0-disp `TurnSat` (`spell_sat_complete`), while displacement may still
     /// rescue the query (`disp_exhausted = false`): avoids calling C++ `spell_sat_complete`!
     RefutedStaticZeroDisp(Vec<Fix>),
+    /// Cached `spell_sat_complete` witness (`disp_exhausted = false, used_sat = true`).
+    SatWitness(TurnSpec, Vec<MinionsMove>),
+    /// Cached `spell_sat_complete` refutation (`disp_exhausted = false, used_sat = true`).
+    SatRefuted(Vec<Fix>),
     /// Outside the direct domain or search-capped -> escalate to `TurnSat`.
     EscalateToSat,
 }
 
 /// Same as [`spell_combat_complete_with_disp`], also returning `used_ca_sat: bool`:
-/// `true` ONLY when C++ `spell_sat_complete` was actually invoked (`DirectInnerOutcome::EscalateToSat`
-/// or disabled direct DP).
+/// `true` ONLY when C++ `spell_sat_complete` was actually invoked (or served from a cached
+/// `spell_sat_complete` memo outcome, keeping `disp_exhausted = false, used_ca_sat = true`).
 pub fn spell_combat_complete_with_disp_and_sat(
     base: &MinionsState,
     fixes: &[Fix],
@@ -1264,7 +1325,8 @@ pub fn spell_combat_complete_with_disp_and_sat(
     if !direct_spell_dp_enabled() || !base.spells_enabled {
         return (spell_sat_complete(base, fixes), false, true);
     }
-    match try_solve_direct_inner(base, fixes) {
+    let (outcome, memo_key) = try_solve_direct_inner_opts_with_key(base, fixes, true, true);
+    match outcome {
         DirectInnerOutcome::Witness(spec, order) => {
             DIRECT_SPELL_DP_WITNESS.fetch_add(1, Ordering::Relaxed);
             (SatResult::Witness(spec, order), false, false)
@@ -1285,11 +1347,19 @@ pub fn spell_combat_complete_with_disp_and_sat(
             DIRECT_SPELL_DP_REFUTED.fetch_add(1, Ordering::Relaxed);
             (SatResult::Refuted(core), false, false)
         }
+        DirectInnerOutcome::SatWitness(spec, order) => {
+            (SatResult::Witness(spec, order), false, true)
+        }
+        DirectInnerOutcome::SatRefuted(core) => (SatResult::Refuted(core), false, true),
         DirectInnerOutcome::EscalateToSat => {
             DIRECT_SPELL_DP_ESCALATE.fetch_add(1, Ordering::Relaxed);
             #[cfg(test)]
             TL_DIRECT_SPELL_DP_ESCALATE.with(|c| c.set(c.get() + 1));
-            (spell_sat_complete(base, fixes), false, true)
+            let res = spell_sat_complete(base, fixes);
+            if let Some(key) = memo_key {
+                direct_dp_memo_put_sat(key, &res);
+            }
+            (res, false, true)
         }
     }
 }
@@ -1309,7 +1379,7 @@ pub(crate) fn spell_combat_complete_with_disp(
 /// - `DirectInnerOutcome::Witness(s, a)` -> `(DirectResult::Witness(s, a), false)`
 /// - `DirectInnerOutcome::RefutedFull(core)` -> `(DirectResult::Refuted(core), true)`
 /// - `DirectInnerOutcome::RefutedStaticZeroDisp(core)` -> `(DirectResult::Refuted(core), false)`
-/// - `DirectInnerOutcome::EscalateToSat` -> `(DirectResult::EscalateToSat, false)`
+/// - `DirectInnerOutcome::EscalateToSat | SatWitness | SatRefuted` -> `(DirectResult::EscalateToSat, false)`
 pub fn try_solve_direct_with_disp(base: &MinionsState, fixes: &[Fix]) -> (DirectResult, bool) {
     match try_solve_direct_inner(base, fixes) {
         DirectInnerOutcome::Witness(spec, acts) => (DirectResult::Witness(spec, acts), false),
@@ -1325,7 +1395,9 @@ pub fn try_solve_direct_with_disp(base: &MinionsState, fixes: &[Fix]) -> (Direct
             }
             (DirectResult::Refuted(core), false)
         }
-        DirectInnerOutcome::EscalateToSat => (DirectResult::EscalateToSat, false),
+        DirectInnerOutcome::SatWitness(..)
+        | DirectInnerOutcome::SatRefuted(..)
+        | DirectInnerOutcome::EscalateToSat => (DirectResult::EscalateToSat, false),
     }
 }
 
@@ -1334,9 +1406,10 @@ pub fn try_solve_direct(base: &MinionsState, fixes: &[Fix]) -> DirectResult {
     match try_solve_direct_inner_opts_ex(base, fixes, true, false) {
         DirectInnerOutcome::Witness(spec, acts) => DirectResult::Witness(spec, acts),
         DirectInnerOutcome::RefutedFull(core) => DirectResult::Refuted(core),
-        DirectInnerOutcome::RefutedStaticZeroDisp(_) | DirectInnerOutcome::EscalateToSat => {
-            DirectResult::EscalateToSat
-        }
+        DirectInnerOutcome::RefutedStaticZeroDisp(_)
+        | DirectInnerOutcome::SatWitness(..)
+        | DirectInnerOutcome::SatRefuted(..)
+        | DirectInnerOutcome::EscalateToSat => DirectResult::EscalateToSat,
     }
 }
 
@@ -1350,7 +1423,9 @@ pub(crate) fn try_solve_direct_static_only(base: &MinionsState, fixes: &[Fix]) -
         DirectInnerOutcome::RefutedFull(core) | DirectInnerOutcome::RefutedStaticZeroDisp(core) => {
             DirectResult::Refuted(core)
         }
-        DirectInnerOutcome::EscalateToSat => DirectResult::EscalateToSat,
+        DirectInnerOutcome::SatWitness(..)
+        | DirectInnerOutcome::SatRefuted(..)
+        | DirectInnerOutcome::EscalateToSat => DirectResult::EscalateToSat,
     }
 }
 
@@ -1358,6 +1433,7 @@ fn try_solve_direct_inner(base: &MinionsState, fixes: &[Fix]) -> DirectInnerOutc
     try_solve_direct_inner_opts_ex(base, fixes, true, true)
 }
 
+#[cfg(test)]
 fn try_solve_direct_inner_opts(
     base: &MinionsState,
     fixes: &[Fix],
@@ -1372,10 +1448,19 @@ fn try_solve_direct_inner_opts_ex(
     allow_disp_witness: bool,
     count_static_bypass: bool,
 ) -> DirectInnerOutcome {
+    try_solve_direct_inner_opts_with_key(base, fixes, allow_disp_witness, count_static_bypass).0
+}
+
+fn try_solve_direct_inner_opts_with_key(
+    base: &MinionsState,
+    fixes: &[Fix],
+    allow_disp_witness: bool,
+    count_static_bypass: bool,
+) -> (DirectInnerOutcome, Option<DirectDpMemoKey>) {
     #[cfg(test)]
     TL_DIRECT_SPELL_DP_INNER_CALLS.with(|c| c.set(c.get() + 1));
     if !base.spells_enabled || base.side != 0 {
-        return DirectInnerOutcome::EscalateToSat;
+        return (DirectInnerOutcome::EscalateToSat, None);
     }
     // Compute `clearable_masks` lazily (1 ns when no terrain/blockade is on the board).
     // Inside `terrain_solve` (`in_terrain_solve()`), the board ALREADY has a fixed cleared mask,
@@ -1395,7 +1480,7 @@ fn try_solve_direct_inner_opts_ex(
     );
     if let Some(key) = memo_key {
         if let Some(cached) = direct_dp_memo_get(key, fixes, count_static_bypass) {
-            return cached;
+            return (cached, memo_key);
         }
     }
     let outcome = try_solve_direct_inner_uncached(
@@ -1408,7 +1493,7 @@ fn try_solve_direct_inner_opts_ex(
     if let Some(key) = memo_key {
         direct_dp_memo_put(key, &outcome, count_static_bypass);
     }
-    outcome
+    (outcome, memo_key)
 }
 
 fn try_solve_direct_inner_uncached(
@@ -4469,16 +4554,23 @@ struct UnifiedSearchCtx<'a> {
     e_fate: &'a [u8; MAX_UNITS],
     stay_enemies_bb: Bb,
     atk_hexes: &'a [Bb; MAX_UNITS],
+    static_hit_mask: &'a [u8; MAX_UNITS],
     targets: [TargetInfo; MAX_DIRECT_TARGETS],
     m: usize,
     n_uns: usize,
     coupled: &'a [CoupledAttacker; MAX_UNITS],
     nc: usize,
     rem_max_dmg: &'a [[u16; MAX_DIRECT_TARGETS]; MAX_UNITS + 1],
-    rem_can_uns: &'a [[bool; MAX_DIRECT_TARGETS]; MAX_UNITS + 1],
-    rem_can_chip: &'a [[bool; MAX_DIRECT_TARGETS]; MAX_UNITS + 1],
+    rem_can_uns_mask: &'a [u8; MAX_UNITS + 1],
+    rem_can_chip_mask: &'a [u8; MAX_UNITS + 1],
     rem_total_dmg: &'a [u32; MAX_UNITS + 1],
     max_global_spell_dmg: u32,
+    can_bounce_spell: bool,
+    b3_can_bounce_mask: u8,
+    b3_can_chip_uns_mask: u8,
+    b3_can_dmg_mask: u8,
+    zc_bounced_mask: u8,
+    zc_chipped_mask: u8,
     b3_relax: Option<B3RelaxInfo>,
     zone_charge: Option<ZoneDispChargeCfg>,
     /// Refutation-only `SingleCard` origin-chip requirement: `(ti, static_b3_can_chip_at_h1)`.
@@ -4497,8 +4589,10 @@ struct UnifiedSearchCtx<'a> {
 
 struct LeafState {
     unit_dmg: [u16; MAX_DIRECT_TARGETS],
-    bounced: [bool; MAX_DIRECT_TARGETS],
-    chipped: [bool; MAX_DIRECT_TARGETS],
+    bounced_mask: u8,
+    chipped_mask: u8,
+    static_bounced_mask: u8,
+    static_chipped_mask: u8,
     crit_top3: [[u16; 3]; MAX_DIRECT_TARGETS],
     strikes: [StrikeEntry; MAX_STRIKES],
     n_strikes: usize,
@@ -4508,8 +4602,10 @@ impl LeafState {
     fn new_zeroed() -> Self {
         Self {
             unit_dmg: [0; MAX_DIRECT_TARGETS],
-            bounced: [false; MAX_DIRECT_TARGETS],
-            chipped: [false; MAX_DIRECT_TARGETS],
+            bounced_mask: 0,
+            chipped_mask: 0,
+            static_bounced_mask: 0,
+            static_chipped_mask: 0,
             crit_top3: [[0; 3]; MAX_DIRECT_TARGETS],
             strikes: [StrikeEntry::default(); MAX_STRIKES],
             n_strikes: 0,
@@ -4517,15 +4613,42 @@ impl LeafState {
     }
 
     #[inline]
+    fn is_bounced(&self, ti: usize) -> bool {
+        ((self.bounced_mask >> ti) & 1) != 0
+    }
+
+    #[inline]
+    fn is_chipped(&self, ti: usize) -> bool {
+        ((self.chipped_mask >> ti) & 1) != 0
+    }
+
+    #[inline]
+    fn set_bounced(&mut self, ti: usize) {
+        self.bounced_mask |= 1u8 << ti;
+    }
+
+    #[inline]
+    fn set_chipped(&mut self, ti: usize) {
+        self.chipped_mask |= 1u8 << ti;
+    }
+
+    #[inline]
     fn reset(&mut self, targets: &[TargetInfo; MAX_DIRECT_TARGETS], m: usize) {
         self.unit_dmg = [0; MAX_DIRECT_TARGETS];
-        self.bounced = [false; MAX_DIRECT_TARGETS];
-        self.chipped = [false; MAX_DIRECT_TARGETS];
+        self.bounced_mask = 0;
+        self.chipped_mask = 0;
+        self.static_bounced_mask = 0;
+        self.static_chipped_mask = 0;
         self.crit_top3 = [[0; 3]; MAX_DIRECT_TARGETS];
         self.n_strikes = 0;
+        let mut init_chip = 0u8;
         for ti in 0..m {
-            self.chipped[ti] = targets[ti].init_dmg > 0;
+            if targets[ti].init_dmg > 0 {
+                init_chip |= 1u8 << ti;
+            }
         }
+        self.chipped_mask = init_chip;
+        self.static_chipped_mask = init_chip;
     }
 
     #[inline]
@@ -4544,12 +4667,13 @@ impl LeafState {
 struct UnifiedSolveScratch {
     atk_hexes: [Bb; MAX_UNITS],
     cat1c_hexes: [Bb; MAX_UNITS],
+    static_hit_mask: [u8; MAX_UNITS],
     zone_rings_by_range: [[Bb; MAX_DIRECT_TARGETS]; 7],
     e_arm_ring: [Bb; MAX_UNITS],
     coupled: [CoupledAttacker; MAX_UNITS],
     rem_max_dmg: [[u16; MAX_DIRECT_TARGETS]; MAX_UNITS + 1],
-    rem_can_uns: [[bool; MAX_DIRECT_TARGETS]; MAX_UNITS + 1],
-    rem_can_chip: [[bool; MAX_DIRECT_TARGETS]; MAX_UNITS + 1],
+    rem_can_uns_mask: [u8; MAX_UNITS + 1],
+    rem_can_chip_mask: [u8; MAX_UNITS + 1],
     rem_total_dmg: [u32; MAX_UNITS + 1],
     leaf: LeafState,
 }
@@ -4559,12 +4683,13 @@ impl UnifiedSolveScratch {
         Self {
             atk_hexes: [0; MAX_UNITS],
             cat1c_hexes: [0; MAX_UNITS],
+            static_hit_mask: [0; MAX_UNITS],
             zone_rings_by_range: [[0; MAX_DIRECT_TARGETS]; 7],
             e_arm_ring: [0; MAX_UNITS],
             coupled: [CoupledAttacker::default(); MAX_UNITS],
             rem_max_dmg: [[0; MAX_DIRECT_TARGETS]; MAX_UNITS + 1],
-            rem_can_uns: [[false; MAX_DIRECT_TARGETS]; MAX_UNITS + 1],
-            rem_can_chip: [[false; MAX_DIRECT_TARGETS]; MAX_UNITS + 1],
+            rem_can_uns_mask: [0; MAX_UNITS + 1],
+            rem_can_chip_mask: [0; MAX_UNITS + 1],
             rem_total_dmg: [0; MAX_UNITS + 1],
             leaf: LeafState::new_zeroed(),
         }
@@ -4825,12 +4950,13 @@ fn solve_unified_exact(
         let UnifiedSolveScratch {
             ref mut atk_hexes,
             ref mut cat1c_hexes,
+            ref mut static_hit_mask,
             ref mut zone_rings_by_range,
             ref mut e_arm_ring,
             ref mut coupled,
             ref mut rem_max_dmg,
-            ref mut rem_can_uns,
-            ref mut rem_can_chip,
+            ref mut rem_can_uns_mask,
+            ref mut rem_can_chip_mask,
             ref mut rem_total_dmg,
             ref mut leaf,
         } = *scratch;
@@ -5224,8 +5350,8 @@ fn solve_unified_exact(
             } else if (t.fate == TARGET_UNSUMMON && !t.persistent && is_uns)
                 || (t.fate == TARGET_KILL && t.doom_star_ok && is_uns)
             {
-                if !leaf.bounced[ti] {
-                    leaf.bounced[ti] = true;
+                if !leaf.is_bounced(ti) {
+                    leaf.set_bounced(ti);
                     if !leaf.push_strike(StrikeEntry {
                         fi: fi as u8,
                         ti: ti as u8,
@@ -5238,9 +5364,9 @@ fn solve_unified_exact(
                     }
                 }
             } else if t.fate == TARGET_UNSUMMON && !t.sc_uns_via_dmg {
-                if !leaf.bounced[ti] && !leaf.chipped[ti] {
+                if !leaf.is_bounced(ti) && !leaf.is_chipped(ti) {
                     let chip_amt = if is_flurry { 1 } else { dmg };
-                    leaf.chipped[ti] = true;
+                    leaf.set_chipped(ti);
                     leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(u16::from(chip_amt));
                     if !leaf.push_strike(StrikeEntry {
                         fi: fi as u8,
@@ -5255,7 +5381,7 @@ fn solve_unified_exact(
                 }
             } else if is_uns {
                 let stars = fr.rem_cap.min(t.need.min(u16::from(u8::MAX)) as u8).max(1);
-                leaf.chipped[ti] = true;
+                leaf.set_chipped(ti);
                 leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(u16::from(stars));
                 for _ in 0..stars {
                     push_top3(&mut leaf.crit_top3[ti], 1);
@@ -5272,7 +5398,7 @@ fn solve_unified_exact(
                 }
             } else if is_flurry {
                 let cap = fr.rem_cap;
-                leaf.chipped[ti] = true;
+                leaf.set_chipped(ti);
                 leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(u16::from(cap));
                 push_top3(&mut leaf.crit_top3[ti], u16::from(cap));
                 if !leaf.push_strike(StrikeEntry {
@@ -5286,7 +5412,7 @@ fn solve_unified_exact(
                     return UnifiedOutcome::CappedOrRealizeFailed;
                 }
             } else {
-                leaf.chipped[ti] = true;
+                leaf.set_chipped(ti);
                 leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(u16::from(dmg));
                 push_top3(&mut leaf.crit_top3[ti], u16::from(dmg));
                 if !leaf.push_strike(StrikeEntry {
@@ -5323,45 +5449,48 @@ fn solve_unified_exact(
 
     // Precompute suffix upper bounds for exact admissible pruning (zero only row `nc`!).
     rem_max_dmg[nc] = [0; MAX_DIRECT_TARGETS];
-    rem_can_uns[nc] = [false; MAX_DIRECT_TARGETS];
-    rem_can_chip[nc] = [false; MAX_DIRECT_TARGETS];
+    rem_can_uns_mask[nc] = 0;
+    rem_can_chip_mask[nc] = 0;
     rem_total_dmg[nc] = 0;
     let mut max_unit_crit: u16 = 0;
 
     for idx in (0..nc).rev() {
         let a = coupled[idx];
         rem_max_dmg[idx] = rem_max_dmg[idx + 1];
-        rem_can_uns[idx] = rem_can_uns[idx + 1];
-        rem_can_chip[idx] = rem_can_chip[idx + 1];
+        let mut uns_m = rem_can_uns_mask[idx + 1];
+        let mut chip_m = rem_can_chip_mask[idx + 1];
         let a_cap = if a.is_flurry || a.is_uns {
             u16::from(a.rem_cap)
         } else {
             u16::from(a.dmg)
         };
         let mut hits_kill = false;
-        for ti in 0..m {
-            if ((a.union_mask >> ti) & 1) == 0 {
-                continue;
-            }
+        let mut um = a.union_mask;
+        while um != 0 {
+            let ti = um.trailing_zeros() as usize;
+            um &= um - 1;
+            let bit_ti = 1u8 << ti;
             let t = &targets[ti];
             if t.fate == TARGET_UNSUMMON {
                 if a.is_uns && !t.persistent {
-                    rem_can_uns[idx][ti] = true;
+                    uns_m |= bit_ti;
                 } else if t.sc_uns_via_dmg {
                     hits_kill = true;
                     rem_max_dmg[idx][ti] = rem_max_dmg[idx][ti].saturating_add(a_cap);
-                    rem_can_chip[idx][ti] = true;
+                    chip_m |= bit_ti;
                 } else {
-                    rem_can_chip[idx][ti] = true;
+                    chip_m |= bit_ti;
                 }
             } else if a.is_uns && !t.persistent {
-                rem_can_uns[idx][ti] = true;
+                uns_m |= bit_ti;
             } else {
                 hits_kill = true;
                 rem_max_dmg[idx][ti] = rem_max_dmg[idx][ti].saturating_add(a_cap);
-                rem_can_chip[idx][ti] = true;
+                chip_m |= bit_ti;
             }
         }
+        rem_can_uns_mask[idx] = uns_m;
+        rem_can_chip_mask[idx] = chip_m;
         rem_total_dmg[idx] =
             rem_total_dmg[idx + 1] + if hits_kill { u32::from(a_cap) } else { 0 };
         let cb = if a.is_uns { 1 } else { a_cap };
@@ -5484,6 +5613,71 @@ fn solve_unified_exact(
         (ti, static_b3_ok)
     });
 
+    // Precompute `static_hit_mask` + initial `leaf.static_*_mask` once when `zone_charge.is_some()`
+    // so `dfs_unified` / `dfs_flurry_split_sig` / `dfs_multi_uns_split_sig` check static strikes in O(1)!
+    if zone_charge.is_some() {
+        for fi in 0..q.nf {
+            let ah = atk_hexes[fi];
+            let mut sm = 0u8;
+            if ah != 0 {
+                let rng = q.friends[fi].range;
+                for ti in 0..m {
+                    let tc = targets[ti].cell;
+                    if (ah & (attack_ring(tc, rng) & !bit(tc))) != 0 {
+                        sm |= 1u8 << ti;
+                    }
+                }
+            }
+            static_hit_mask[fi] = sm;
+        }
+        let mut sb = 0u8;
+        let mut sc = leaf.static_chipped_mask;
+        for &st in &leaf.strikes[..leaf.n_strikes] {
+            let bit_ti = 1u8 << st.ti;
+            if (static_hit_mask[st.fi as usize] & bit_ti) != 0 {
+                sc |= bit_ti;
+                if st.is_uns_attack {
+                    sb |= bit_ti;
+                }
+            }
+        }
+        leaf.static_bounced_mask = sb;
+        leaf.static_chipped_mask = sc;
+    }
+
+    let can_bounce_spell =
+        prof.can_cast_any && prof.phi_0 >= 1 && (prof.hand_unsummon > 0 || prof.hand_wc > 0);
+    let mut b3_can_bounce_mask = 0u8;
+    let mut b3_can_chip_uns_mask = 0u8;
+    let mut b3_can_dmg_mask = 0u8;
+    if let Some(b3) = b3_relax.as_ref() {
+        for ti in 0..m {
+            let bit_ti = 1u8 << ti;
+            if b3.can_bounce[ti] {
+                b3_can_bounce_mask |= bit_ti;
+            }
+            if b3.can_chip_uns[ti] {
+                b3_can_chip_uns_mask |= bit_ti;
+            }
+            if b3.can_dmg[ti] {
+                b3_can_dmg_mask |= bit_ti;
+            }
+        }
+    }
+    let mut zc_bounced_mask = 0u8;
+    let mut zc_chipped_mask = 0u8;
+    if let Some(zc) = zone_charge.as_ref() {
+        for ti in 0..m {
+            let bit_ti = 1u8 << ti;
+            if zc.deg1.bounced[ti] {
+                zc_bounced_mask |= bit_ti;
+            }
+            if zc.deg1.chipped[ti] {
+                zc_chipped_mask |= bit_ti;
+            }
+        }
+    }
+
     let mut ctx = UnifiedSearchCtx {
         base,
         prof,
@@ -5492,16 +5686,23 @@ fn solve_unified_exact(
         e_fate,
         stay_enemies_bb,
         atk_hexes,
+        static_hit_mask,
         targets,
         m,
         n_uns,
         coupled,
         nc,
         rem_max_dmg,
-        rem_can_uns,
-        rem_can_chip,
+        rem_can_uns_mask,
+        rem_can_chip_mask,
         rem_total_dmg,
         max_global_spell_dmg,
+        can_bounce_spell,
+        b3_can_bounce_mask,
+        b3_can_chip_uns_mask,
+        b3_can_dmg_mask,
+        zc_bounced_mask,
+        zc_chipped_mask,
         b3_relax,
         zone_charge,
         single_card_origin_chip,
@@ -5517,7 +5718,24 @@ fn solve_unified_exact(
         witness: None,
     };
 
-    dfs_unified(&mut ctx, 0, leaf);
+    #[cfg(test)]
+    let use_legacy_dfs = TEST_LEGACY_DFS_UNIFIED.with(Cell::get);
+    #[cfg(not(test))]
+    let use_legacy_dfs = false;
+
+    if use_legacy_dfs {
+        #[cfg(test)]
+        dfs_unified_legacy(&mut ctx, 0, leaf);
+    } else {
+        match (ctx.b3_relax.is_some(), ctx.zone_charge.is_some()) {
+            (false, false) => dfs_unified::<false, false>(&mut ctx, 0, leaf),
+            (true, false) => dfs_unified::<true, false>(&mut ctx, 0, leaf),
+            (false, true) => dfs_unified::<false, true>(&mut ctx, 0, leaf),
+            (true, true) => dfs_unified::<true, true>(&mut ctx, 0, leaf),
+        }
+    }
+    #[cfg(test)]
+    TL_LAST_DFS_NODES.with(|c| c.set(ctx.nodes));
 
     if let Some((spec, acts)) = ctx.witness {
         UnifiedOutcome::Witness(spec, acts)
@@ -5531,7 +5749,11 @@ fn solve_unified_exact(
     })
 }
 
-fn dfs_unified(ctx: &mut UnifiedSearchCtx<'_>, idx: usize, leaf: &mut LeafState) {
+fn dfs_unified<const HAS_B3: bool, const HAS_ZC: bool>(
+    ctx: &mut UnifiedSearchCtx<'_>,
+    idx: usize,
+    leaf: &mut LeafState,
+) {
     if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
         return;
     }
@@ -5541,7 +5763,503 @@ fn dfs_unified(ctx: &mut UnifiedSearchCtx<'_>, idx: usize, leaf: &mut LeafState)
         return;
     }
 
-    // Admissible pruning against suffix remaining capacity (borrow `b3`/`zc` by ref — 0 copies!).
+    // Admissible pruning against suffix remaining capacity (bitmask + const-specialized!).
+    let zc_deg1_dmg = if HAS_ZC {
+        ctx.zone_charge.as_ref().map(|zc| &zc.deg1.dmg)
+    } else {
+        None
+    };
+    let bounced_any = leaf.bounced_mask
+        | ctx.rem_can_uns_mask[idx]
+        | if HAS_ZC { ctx.zc_bounced_mask } else { 0 }
+        | if HAS_B3 { ctx.b3_can_bounce_mask } else { 0 };
+    let chipped_base = leaf.chipped_mask
+        | ctx.rem_can_chip_mask[idx]
+        | if HAS_ZC { ctx.zc_chipped_mask } else { 0 };
+    let chipped_uns_any = chipped_base | if HAS_B3 { ctx.b3_can_chip_uns_mask } else { 0 };
+    let chipped_dmg_any =
+        leaf.chipped_mask | if HAS_ZC { ctx.zc_chipped_mask } else { 0 } | if HAS_B3 {
+            ctx.b3_can_dmg_mask
+        } else {
+            0
+        };
+    let can_bounce_spell = ctx.can_bounce_spell;
+
+    let mut total_deficit: u32 = 0;
+    for ti in 0..ctx.n_uns {
+        let bit_ti = 1u8 << ti;
+        let t = ctx.targets[ti];
+        let can_bounce_ok = !t.persistent
+            && ((bounced_any & bit_ti) != 0
+                || (can_bounce_spell && (chipped_uns_any & bit_ti) != 0));
+        if !t.sc_uns_via_dmg {
+            if !can_bounce_ok {
+                return;
+            }
+        } else {
+            let z_dmg = if HAS_ZC {
+                zc_deg1_dmg.map_or(0, |d| d[ti])
+            } else {
+                0
+            };
+            let need = t.need.saturating_sub(leaf.unit_dmg[ti].saturating_add(z_dmg));
+            let can_dmg_ok =
+                need == 0 || (chipped_dmg_any & bit_ti) != 0 || ctx.rem_max_dmg[idx][ti] > 0;
+            if !can_bounce_ok && !can_dmg_ok {
+                return;
+            }
+            if !can_bounce_ok {
+                total_deficit += u32::from(need);
+            }
+        }
+    }
+    let has_doom = ctx.prof.hand_doom > 0;
+    let mut doom_exempt = [0u16; MAX_DIRECT_TARGETS];
+    let mut n_doom_ex = 0usize;
+    for ti in ctx.n_uns..ctx.m {
+        let bit_ti = 1u8 << ti;
+        let t = ctx.targets[ti];
+        let z_dmg = if HAS_ZC {
+            zc_deg1_dmg.map_or(0, |d| d[ti])
+        } else {
+            0
+        };
+        let need = t.need.saturating_sub(leaf.unit_dmg[ti].saturating_add(z_dmg));
+        if need > 0 {
+            if (chipped_dmg_any & bit_ti) == 0 && ctx.rem_max_dmg[idx][ti] == 0 {
+                return;
+            }
+            if has_doom
+                && t.doom_star_ok
+                && (can_bounce_spell || (bounced_any & bit_ti) != 0)
+            {
+                doom_exempt[n_doom_ex] = need;
+                n_doom_ex += 1;
+            }
+            total_deficit += u32::from(need);
+        }
+    }
+    if n_doom_ex == 1 {
+        total_deficit = total_deficit.saturating_sub(u32::from(doom_exempt[0]));
+    } else if n_doom_ex > 1 {
+        doom_exempt[..n_doom_ex].sort_unstable_by(|a, b| b.cmp(a));
+        let take = n_doom_ex.min(usize::from(ctx.prof.hand_doom));
+        for &ex in &doom_exempt[..take] {
+            total_deficit = total_deficit.saturating_sub(u32::from(ex));
+        }
+    }
+    if total_deficit > ctx.rem_total_dmg[idx] + ctx.max_global_spell_dmg {
+        return;
+    }
+
+    // Leaf: run Exact Multi-Target Spell Allocator (Mode A & Mode B, `k_rep == 0` & `k_rep == 1`).
+    if idx == ctx.nc {
+        evaluate_leaf_spells_unified(ctx, leaf);
+        return;
+    }
+
+    let a = ctx.coupled[idx];
+    if a.is_flurry {
+        for si in 0..usize::from(a.nsig) {
+            dfs_flurry_split_sig::<HAS_B3, HAS_ZC>(ctx, idx, a, a.sigs[si], 0, a.rem_cap, leaf);
+            if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
+                return;
+            }
+        }
+    } else if a.is_uns && a.rem_cap > 1 {
+        for si in 0..usize::from(a.nsig) {
+            dfs_multi_uns_split_sig::<HAS_B3, HAS_ZC>(ctx, idx, a, a.sigs[si], 0, a.rem_cap, leaf);
+            if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
+                return;
+            }
+        }
+    } else {
+        // Non-flurry single attacker: choose one target `ti` in `a.union_mask` (0 hex branching!).
+        let mut any_kill_branch = false;
+        let mut tried_any = false;
+        let a_static_mask = if HAS_ZC {
+            ctx.static_hit_mask[a.fi as usize]
+        } else {
+            0
+        };
+        let mut um = a.union_mask;
+        while um != 0 {
+            let ti = um.trailing_zeros() as usize;
+            um &= um - 1;
+            let bit_ti = 1u8 << ti;
+            let t = ctx.targets[ti];
+            let is_bounce_or_uns_chip = (t.fate == TARGET_UNSUMMON
+                && (!t.sc_uns_via_dmg || (a.is_uns && !t.persistent)))
+                || (t.fate == TARGET_KILL && t.doom_star_ok && a.is_uns);
+            if is_bounce_or_uns_chip {
+                let static_hit = HAS_ZC && (a_static_mask & bit_ti) != 0;
+                let skip_uns = if static_hit {
+                    ((leaf.static_bounced_mask & bit_ti) != 0)
+                        || (!a.is_uns && (leaf.static_chipped_mask & bit_ti) != 0)
+                } else {
+                    ((leaf.bounced_mask & bit_ti) != 0)
+                        || (!a.is_uns && (leaf.chipped_mask & bit_ti) != 0)
+                };
+                if skip_uns {
+                    continue;
+                }
+                tried_any = true;
+                let saved_bounced = leaf.bounced_mask;
+                let saved_chipped = leaf.chipped_mask;
+                let saved_static_b = leaf.static_bounced_mask;
+                let saved_static_c = leaf.static_chipped_mask;
+                let saved_dmg = leaf.unit_dmg[ti];
+                let saved_n = leaf.n_strikes;
+                if a.is_uns {
+                    leaf.bounced_mask |= bit_ti;
+                    if static_hit {
+                        leaf.static_bounced_mask |= bit_ti;
+                        leaf.static_chipped_mask |= bit_ti;
+                    }
+                    if leaf.push_strike(StrikeEntry {
+                        fi: a.fi,
+                        ti: ti as u8,
+                        amount: 1,
+                        is_flurry_split: false,
+                        is_uns_attack: true,
+                        crit_bonus: 0,
+                    }) {
+                        dfs_unified::<HAS_B3, HAS_ZC>(ctx, idx + 1, leaf);
+                    } else {
+                        ctx.capped = true;
+                    }
+                } else {
+                    leaf.chipped_mask |= bit_ti;
+                    if static_hit {
+                        leaf.static_chipped_mask |= bit_ti;
+                    }
+                    leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(u16::from(a.dmg));
+                    if leaf.push_strike(StrikeEntry {
+                        fi: a.fi,
+                        ti: ti as u8,
+                        amount: a.dmg,
+                        is_flurry_split: false,
+                        is_uns_attack: false,
+                        crit_bonus: 0,
+                    }) {
+                        dfs_unified::<HAS_B3, HAS_ZC>(ctx, idx + 1, leaf);
+                    } else {
+                        ctx.capped = true;
+                    }
+                }
+                leaf.bounced_mask = saved_bounced;
+                leaf.chipped_mask = saved_chipped;
+                if HAS_ZC {
+                    leaf.static_bounced_mask = saved_static_b;
+                    leaf.static_chipped_mask = saved_static_c;
+                }
+                leaf.unit_dmg[ti] = saved_dmg;
+                leaf.n_strikes = saved_n;
+                if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
+                    return;
+                }
+            } else {
+                any_kill_branch = true;
+                tried_any = true;
+                let saved_chipped = leaf.chipped_mask;
+                let saved_static_b = leaf.static_bounced_mask;
+                let saved_static_c = leaf.static_chipped_mask;
+                let saved_dmg = leaf.unit_dmg[ti];
+                let saved_top3 = leaf.crit_top3[ti];
+                let saved_n = leaf.n_strikes;
+                let amt = if a.is_uns { 1 } else { a.dmg };
+                leaf.chipped_mask |= bit_ti;
+                if HAS_ZC && (a_static_mask & bit_ti) != 0 {
+                    leaf.static_chipped_mask |= bit_ti;
+                    if a.is_uns {
+                        leaf.static_bounced_mask |= bit_ti;
+                    }
+                }
+                leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(u16::from(amt));
+                push_top3(&mut leaf.crit_top3[ti], u16::from(amt));
+                if leaf.push_strike(StrikeEntry {
+                    fi: a.fi,
+                    ti: ti as u8,
+                    amount: amt,
+                    is_flurry_split: false,
+                    is_uns_attack: a.is_uns,
+                    crit_bonus: u16::from(amt),
+                }) {
+                    dfs_unified::<HAS_B3, HAS_ZC>(ctx, idx + 1, leaf);
+                } else {
+                    ctx.capped = true;
+                }
+                leaf.chipped_mask = saved_chipped;
+                if HAS_ZC {
+                    leaf.static_bounced_mask = saved_static_b;
+                    leaf.static_chipped_mask = saved_static_c;
+                }
+                leaf.unit_dmg[ti] = saved_dmg;
+                leaf.crit_top3[ti] = saved_top3;
+                leaf.n_strikes = saved_n;
+                if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
+                    return;
+                }
+            }
+        }
+        if !any_kill_branch || !tried_any {
+            dfs_unified::<HAS_B3, HAS_ZC>(ctx, idx + 1, leaf);
+        }
+    }
+}
+
+fn dfs_flurry_split_sig<const HAS_B3: bool, const HAS_ZC: bool>(
+    ctx: &mut UnifiedSearchCtx<'_>,
+    idx: usize,
+    a: CoupledAttacker,
+    sig: u8,
+    ti: usize,
+    rem: u8,
+    leaf: &mut LeafState,
+) {
+    if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
+        return;
+    }
+    if ti == ctx.m || rem == 0 {
+        dfs_unified::<HAS_B3, HAS_ZC>(ctx, idx + 1, leaf);
+        return;
+    }
+    let bit_ti = 1u8 << ti;
+    if (sig & bit_ti) == 0 {
+        dfs_flurry_split_sig::<HAS_B3, HAS_ZC>(ctx, idx, a, sig, ti + 1, rem, leaf);
+        return;
+    }
+    let t = ctx.targets[ti];
+    let static_hit = HAS_ZC && (ctx.static_hit_mask[a.fi as usize] & bit_ti) != 0;
+    if t.fate == TARGET_UNSUMMON && !t.sc_uns_via_dmg {
+        let allow_chip = if static_hit {
+            (leaf.static_chipped_mask & bit_ti) == 0
+        } else {
+            ((leaf.bounced_mask | leaf.chipped_mask) & bit_ti) == 0
+        };
+        if allow_chip && t.def > 1 {
+            let saved_chipped = leaf.chipped_mask;
+            let saved_static_c = leaf.static_chipped_mask;
+            let saved_dmg = leaf.unit_dmg[ti];
+            let saved_n = leaf.n_strikes;
+            leaf.chipped_mask |= bit_ti;
+            if static_hit {
+                leaf.static_chipped_mask |= bit_ti;
+            }
+            leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(1);
+            if leaf.push_strike(StrikeEntry {
+                fi: a.fi,
+                ti: ti as u8,
+                amount: 1,
+                is_flurry_split: true,
+                is_uns_attack: false,
+                crit_bonus: 0,
+            }) {
+                dfs_flurry_split_sig::<HAS_B3, HAS_ZC>(ctx, idx, a, sig, ti + 1, rem - 1, leaf);
+            } else {
+                ctx.capped = true;
+            }
+            leaf.chipped_mask = saved_chipped;
+            if HAS_ZC {
+                leaf.static_chipped_mask = saved_static_c;
+            }
+            leaf.unit_dmg[ti] = saved_dmg;
+            leaf.n_strikes = saved_n;
+            if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
+                return;
+            }
+        }
+        dfs_flurry_split_sig::<HAS_B3, HAS_ZC>(ctx, idx, a, sig, ti + 1, rem, leaf);
+    } else {
+        let still_need = if HAS_ZC {
+            t.need
+        } else {
+            t.need.saturating_sub(leaf.unit_dmg[ti])
+        };
+        let max_x = rem.min(still_need.min(u16::from(u8::MAX)) as u8);
+        for x in (0..=max_x).rev() {
+            if x == 0 {
+                dfs_flurry_split_sig::<HAS_B3, HAS_ZC>(ctx, idx, a, sig, ti + 1, rem, leaf);
+            } else {
+                let saved_chipped = leaf.chipped_mask;
+                let saved_static_c = leaf.static_chipped_mask;
+                let saved_dmg = leaf.unit_dmg[ti];
+                let saved_top3 = leaf.crit_top3[ti];
+                let saved_n = leaf.n_strikes;
+                leaf.chipped_mask |= bit_ti;
+                if static_hit {
+                    leaf.static_chipped_mask |= bit_ti;
+                }
+                leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(u16::from(x));
+                push_top3(&mut leaf.crit_top3[ti], u16::from(x));
+                if leaf.push_strike(StrikeEntry {
+                    fi: a.fi,
+                    ti: ti as u8,
+                    amount: x,
+                    is_flurry_split: true,
+                    is_uns_attack: false,
+                    crit_bonus: u16::from(x),
+                }) {
+                    dfs_flurry_split_sig::<HAS_B3, HAS_ZC>(ctx, idx, a, sig, ti + 1, rem - x, leaf);
+                } else {
+                    ctx.capped = true;
+                }
+                leaf.chipped_mask = saved_chipped;
+                if HAS_ZC {
+                    leaf.static_chipped_mask = saved_static_c;
+                }
+                leaf.unit_dmg[ti] = saved_dmg;
+                leaf.crit_top3[ti] = saved_top3;
+                leaf.n_strikes = saved_n;
+            }
+            if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
+                return;
+            }
+        }
+    }
+}
+
+fn dfs_multi_uns_split_sig<const HAS_B3: bool, const HAS_ZC: bool>(
+    ctx: &mut UnifiedSearchCtx<'_>,
+    idx: usize,
+    a: CoupledAttacker,
+    sig: u8,
+    ti: usize,
+    rem: u8,
+    leaf: &mut LeafState,
+) {
+    if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
+        return;
+    }
+    if ti == ctx.m || rem == 0 {
+        dfs_unified::<HAS_B3, HAS_ZC>(ctx, idx + 1, leaf);
+        return;
+    }
+    let bit_ti = 1u8 << ti;
+    if (sig & bit_ti) == 0 {
+        dfs_multi_uns_split_sig::<HAS_B3, HAS_ZC>(ctx, idx, a, sig, ti + 1, rem, leaf);
+        return;
+    }
+    let t = ctx.targets[ti];
+    let static_hit = HAS_ZC && (ctx.static_hit_mask[a.fi as usize] & bit_ti) != 0;
+    if (t.fate == TARGET_UNSUMMON && !t.persistent) || (t.fate == TARGET_KILL && t.doom_star_ok) {
+        let allow_bounce = if static_hit {
+            (leaf.static_bounced_mask & bit_ti) == 0
+        } else {
+            (leaf.bounced_mask & bit_ti) == 0
+        };
+        if allow_bounce {
+            let saved_bounced = leaf.bounced_mask;
+            let saved_static_b = leaf.static_bounced_mask;
+            let saved_static_c = leaf.static_chipped_mask;
+            let saved_n = leaf.n_strikes;
+            leaf.bounced_mask |= bit_ti;
+            if static_hit {
+                leaf.static_bounced_mask |= bit_ti;
+                leaf.static_chipped_mask |= bit_ti;
+            }
+            if leaf.push_strike(StrikeEntry {
+                fi: a.fi,
+                ti: ti as u8,
+                amount: 1,
+                is_flurry_split: false,
+                is_uns_attack: true,
+                crit_bonus: 0,
+            }) {
+                dfs_multi_uns_split_sig::<HAS_B3, HAS_ZC>(ctx, idx, a, sig, ti + 1, rem - 1, leaf);
+            } else {
+                ctx.capped = true;
+            }
+            leaf.bounced_mask = saved_bounced;
+            if HAS_ZC {
+                leaf.static_bounced_mask = saved_static_b;
+                leaf.static_chipped_mask = saved_static_c;
+            }
+            leaf.n_strikes = saved_n;
+            if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
+                return;
+            }
+        }
+        dfs_multi_uns_split_sig::<HAS_B3, HAS_ZC>(ctx, idx, a, sig, ti + 1, rem, leaf);
+    } else {
+        let still_need = if HAS_ZC {
+            t.need
+        } else {
+            t.need.saturating_sub(leaf.unit_dmg[ti])
+        };
+        let max_x = rem.min(still_need.min(u16::from(u8::MAX)) as u8);
+        for x in (0..=max_x).rev() {
+            if x == 0 {
+                dfs_multi_uns_split_sig::<HAS_B3, HAS_ZC>(ctx, idx, a, sig, ti + 1, rem, leaf);
+            } else {
+                let saved_chipped = leaf.chipped_mask;
+                let saved_static_b = leaf.static_bounced_mask;
+                let saved_static_c = leaf.static_chipped_mask;
+                let saved_dmg = leaf.unit_dmg[ti];
+                let saved_top3 = leaf.crit_top3[ti];
+                let saved_n = leaf.n_strikes;
+                leaf.chipped_mask |= bit_ti;
+                if static_hit {
+                    leaf.static_bounced_mask |= bit_ti;
+                    leaf.static_chipped_mask |= bit_ti;
+                }
+                leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(u16::from(x));
+                let mut ok = true;
+                for _ in 0..x {
+                    push_top3(&mut leaf.crit_top3[ti], 1);
+                    if !leaf.push_strike(StrikeEntry {
+                        fi: a.fi,
+                        ti: ti as u8,
+                        amount: 1,
+                        is_flurry_split: false,
+                        is_uns_attack: true,
+                        crit_bonus: 1,
+                    }) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    dfs_multi_uns_split_sig::<HAS_B3, HAS_ZC>(
+                        ctx,
+                        idx,
+                        a,
+                        sig,
+                        ti + 1,
+                        rem - x,
+                        leaf,
+                    );
+                } else {
+                    ctx.capped = true;
+                }
+                leaf.chipped_mask = saved_chipped;
+                if HAS_ZC {
+                    leaf.static_bounced_mask = saved_static_b;
+                    leaf.static_chipped_mask = saved_static_c;
+                }
+                leaf.unit_dmg[ti] = saved_dmg;
+                leaf.crit_top3[ti] = saved_top3;
+                leaf.n_strikes = saved_n;
+            }
+            if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
+                return;
+            }
+        }
+    }
+}
+
+/// Unspecialized reference DFS (exact pre-W33 semantics with O(strikes) `attack_ring` scan)
+/// for bit-exact differential verification against `dfs_unified::<HAS_B3, HAS_ZC>`.
+#[cfg(test)]
+fn dfs_unified_legacy(ctx: &mut UnifiedSearchCtx<'_>, idx: usize, leaf: &mut LeafState) {
+    if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
+        return;
+    }
+    ctx.nodes += 1;
+    if ctx.nodes > NODE_CAP {
+        ctx.capped = true;
+        return;
+    }
     let can_bounce_spell = ctx.prof.can_cast_any
         && ctx.prof.phi_0 >= 1
         && (ctx.prof.hand_unsummon > 0 || ctx.prof.hand_wc > 0);
@@ -5554,16 +6272,15 @@ fn dfs_unified(ctx: &mut UnifiedSearchCtx<'_>, idx: usize, leaf: &mut LeafState)
         let b3_chip = b3_ref.is_some_and(|b3| b3.can_chip_uns[ti]);
         let z_bounced = zc_ref.is_some_and(|zc| zc.deg1.bounced[ti]);
         let z_chipped = zc_ref.is_some_and(|zc| zc.deg1.chipped[ti]);
+        let rem_uns = ((ctx.rem_can_uns_mask[idx] >> ti) & 1) != 0;
+        let rem_chip = ((ctx.rem_can_chip_mask[idx] >> ti) & 1) != 0;
         let can_bounce_ok = !t.persistent
-            && (leaf.bounced[ti]
+            && (leaf.is_bounced(ti)
                 || z_bounced
-                || ctx.rem_can_uns[idx][ti]
+                || rem_uns
                 || b3_bounce
                 || (can_bounce_spell
-                    && (leaf.chipped[ti]
-                        || z_chipped
-                        || ctx.rem_can_chip[idx][ti]
-                        || b3_chip)));
+                    && (leaf.is_chipped(ti) || z_chipped || rem_chip || b3_chip)));
         if !t.sc_uns_via_dmg {
             if !can_bounce_ok {
                 return;
@@ -5573,7 +6290,7 @@ fn dfs_unified(ctx: &mut UnifiedSearchCtx<'_>, idx: usize, leaf: &mut LeafState)
             let need = t.need.saturating_sub(leaf.unit_dmg[ti].saturating_add(z_dmg));
             let b3_dmg = b3_ref.is_some_and(|b3| b3.can_dmg[ti]);
             let can_dmg_ok = need == 0
-                || leaf.chipped[ti]
+                || leaf.is_chipped(ti)
                 || z_chipped
                 || ctx.rem_max_dmg[idx][ti] > 0
                 || b3_dmg;
@@ -5594,18 +6311,14 @@ fn dfs_unified(ctx: &mut UnifiedSearchCtx<'_>, idx: usize, leaf: &mut LeafState)
         let need = t.need.saturating_sub(leaf.unit_dmg[ti].saturating_add(z_dmg));
         if need > 0 {
             let b3_dmg = b3_ref.is_some_and(|b3| b3.can_dmg[ti]);
-            if !leaf.chipped[ti] && !z_chipped && ctx.rem_max_dmg[idx][ti] == 0 && !b3_dmg {
+            if !leaf.is_chipped(ti) && !z_chipped && ctx.rem_max_dmg[idx][ti] == 0 && !b3_dmg {
                 return;
             }
             if t.doom_star_ok {
                 let z_bounced = zc_ref.is_some_and(|zc| zc.deg1.bounced[ti]);
                 let b3_bounce = b3_ref.is_some_and(|b3| b3.can_bounce[ti]);
-                if leaf.bounced[ti]
-                    || z_bounced
-                    || ctx.rem_can_uns[idx][ti]
-                    || can_bounce_spell
-                    || b3_bounce
-                {
+                let rem_uns = ((ctx.rem_can_uns_mask[idx] >> ti) & 1) != 0;
+                if leaf.is_bounced(ti) || z_bounced || rem_uns || can_bounce_spell || b3_bounce {
                     doom_exempt[n_doom_ex] = need;
                     n_doom_ex += 1;
                 }
@@ -5623,30 +6336,26 @@ fn dfs_unified(ctx: &mut UnifiedSearchCtx<'_>, idx: usize, leaf: &mut LeafState)
     if total_deficit > ctx.rem_total_dmg[idx] + ctx.max_global_spell_dmg {
         return;
     }
-
-    // Leaf: run Exact Multi-Target Spell Allocator (Mode A & Mode B, `k_rep == 0` & `k_rep == 1`).
     if idx == ctx.nc {
         evaluate_leaf_spells_unified(ctx, leaf);
         return;
     }
-
     let a = ctx.coupled[idx];
     if a.is_flurry {
         for si in 0..usize::from(a.nsig) {
-            dfs_flurry_split_sig(ctx, idx, a, a.sigs[si], 0, a.rem_cap, leaf);
+            dfs_flurry_split_sig_legacy(ctx, idx, a, a.sigs[si], 0, a.rem_cap, leaf);
             if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
                 return;
             }
         }
     } else if a.is_uns && a.rem_cap > 1 {
         for si in 0..usize::from(a.nsig) {
-            dfs_multi_uns_split_sig(ctx, idx, a, a.sigs[si], 0, a.rem_cap, leaf);
+            dfs_multi_uns_split_sig_legacy(ctx, idx, a, a.sigs[si], 0, a.rem_cap, leaf);
             if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
                 return;
             }
         }
     } else {
-        // Non-flurry single attacker: choose one target `ti` in `a.union_mask` (0 hex branching!).
         let mut any_kill_branch = false;
         let mut tried_any = false;
         for ti in 0..ctx.m {
@@ -5683,21 +6392,21 @@ fn dfs_unified(ctx: &mut UnifiedSearchCtx<'_>, idx: usize, leaf: &mut LeafState)
                             });
                         has_static_b || (!a.is_uns && has_static_c)
                     } else {
-                        leaf.bounced[ti] || (!a.is_uns && leaf.chipped[ti])
+                        leaf.is_bounced(ti) || (!a.is_uns && leaf.is_chipped(ti))
                     }
                 } else {
-                    leaf.bounced[ti] || (!a.is_uns && leaf.chipped[ti])
+                    leaf.is_bounced(ti) || (!a.is_uns && leaf.is_chipped(ti))
                 };
                 if skip_uns {
                     continue;
                 }
                 tried_any = true;
-                let saved_bounced = leaf.bounced[ti];
-                let saved_chipped = leaf.chipped[ti];
+                let saved_bounced = leaf.bounced_mask;
+                let saved_chipped = leaf.chipped_mask;
                 let saved_dmg = leaf.unit_dmg[ti];
                 let saved_n = leaf.n_strikes;
                 if a.is_uns {
-                    leaf.bounced[ti] = true;
+                    leaf.set_bounced(ti);
                     if leaf.push_strike(StrikeEntry {
                         fi: a.fi,
                         ti: ti as u8,
@@ -5706,12 +6415,12 @@ fn dfs_unified(ctx: &mut UnifiedSearchCtx<'_>, idx: usize, leaf: &mut LeafState)
                         is_uns_attack: true,
                         crit_bonus: 0,
                     }) {
-                        dfs_unified(ctx, idx + 1, leaf);
+                        dfs_unified_legacy(ctx, idx + 1, leaf);
                     } else {
                         ctx.capped = true;
                     }
                 } else {
-                    leaf.chipped[ti] = true;
+                    leaf.set_chipped(ti);
                     leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(u16::from(a.dmg));
                     if leaf.push_strike(StrikeEntry {
                         fi: a.fi,
@@ -5721,13 +6430,13 @@ fn dfs_unified(ctx: &mut UnifiedSearchCtx<'_>, idx: usize, leaf: &mut LeafState)
                         is_uns_attack: false,
                         crit_bonus: 0,
                     }) {
-                        dfs_unified(ctx, idx + 1, leaf);
+                        dfs_unified_legacy(ctx, idx + 1, leaf);
                     } else {
                         ctx.capped = true;
                     }
                 }
-                leaf.bounced[ti] = saved_bounced;
-                leaf.chipped[ti] = saved_chipped;
+                leaf.bounced_mask = saved_bounced;
+                leaf.chipped_mask = saved_chipped;
                 leaf.unit_dmg[ti] = saved_dmg;
                 leaf.n_strikes = saved_n;
                 if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
@@ -5736,12 +6445,12 @@ fn dfs_unified(ctx: &mut UnifiedSearchCtx<'_>, idx: usize, leaf: &mut LeafState)
             } else {
                 any_kill_branch = true;
                 tried_any = true;
-                let saved_chipped = leaf.chipped[ti];
+                let saved_chipped = leaf.chipped_mask;
                 let saved_dmg = leaf.unit_dmg[ti];
                 let saved_top3 = leaf.crit_top3[ti];
                 let saved_n = leaf.n_strikes;
                 let amt = if a.is_uns { 1 } else { a.dmg };
-                leaf.chipped[ti] = true;
+                leaf.set_chipped(ti);
                 leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(u16::from(amt));
                 push_top3(&mut leaf.crit_top3[ti], u16::from(amt));
                 if leaf.push_strike(StrikeEntry {
@@ -5752,11 +6461,11 @@ fn dfs_unified(ctx: &mut UnifiedSearchCtx<'_>, idx: usize, leaf: &mut LeafState)
                     is_uns_attack: a.is_uns,
                     crit_bonus: u16::from(amt),
                 }) {
-                    dfs_unified(ctx, idx + 1, leaf);
+                    dfs_unified_legacy(ctx, idx + 1, leaf);
                 } else {
                     ctx.capped = true;
                 }
-                leaf.chipped[ti] = saved_chipped;
+                leaf.chipped_mask = saved_chipped;
                 leaf.unit_dmg[ti] = saved_dmg;
                 leaf.crit_top3[ti] = saved_top3;
                 leaf.n_strikes = saved_n;
@@ -5766,12 +6475,13 @@ fn dfs_unified(ctx: &mut UnifiedSearchCtx<'_>, idx: usize, leaf: &mut LeafState)
             }
         }
         if !any_kill_branch || !tried_any {
-            dfs_unified(ctx, idx + 1, leaf);
+            dfs_unified_legacy(ctx, idx + 1, leaf);
         }
     }
 }
 
-fn dfs_flurry_split_sig(
+#[cfg(test)]
+fn dfs_flurry_split_sig_legacy(
     ctx: &mut UnifiedSearchCtx<'_>,
     idx: usize,
     a: CoupledAttacker,
@@ -5784,11 +6494,11 @@ fn dfs_flurry_split_sig(
         return;
     }
     if ti == ctx.m || rem == 0 {
-        dfs_unified(ctx, idx + 1, leaf);
+        dfs_unified_legacy(ctx, idx + 1, leaf);
         return;
     }
     if ((sig >> ti) & 1) == 0 {
-        dfs_flurry_split_sig(ctx, idx, a, sig, ti + 1, rem, leaf);
+        dfs_flurry_split_sig_legacy(ctx, idx, a, sig, ti + 1, rem, leaf);
         return;
     }
     let t = ctx.targets[ti];
@@ -5807,16 +6517,16 @@ fn dfs_flurry_split_sig(
                                 != 0
                     })
             } else {
-                !leaf.bounced[ti] && !leaf.chipped[ti]
+                !leaf.is_bounced(ti) && !leaf.is_chipped(ti)
             }
         } else {
-            !leaf.bounced[ti] && !leaf.chipped[ti]
+            !leaf.is_bounced(ti) && !leaf.is_chipped(ti)
         };
         if allow_chip && t.def > 1 {
-            let saved_chipped = leaf.chipped[ti];
+            let saved_chipped = leaf.chipped_mask;
             let saved_dmg = leaf.unit_dmg[ti];
             let saved_n = leaf.n_strikes;
-            leaf.chipped[ti] = true;
+            leaf.set_chipped(ti);
             leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(1);
             if leaf.push_strike(StrikeEntry {
                 fi: a.fi,
@@ -5826,18 +6536,18 @@ fn dfs_flurry_split_sig(
                 is_uns_attack: false,
                 crit_bonus: 0,
             }) {
-                dfs_flurry_split_sig(ctx, idx, a, sig, ti + 1, rem - 1, leaf);
+                dfs_flurry_split_sig_legacy(ctx, idx, a, sig, ti + 1, rem - 1, leaf);
             } else {
                 ctx.capped = true;
             }
-            leaf.chipped[ti] = saved_chipped;
+            leaf.chipped_mask = saved_chipped;
             leaf.unit_dmg[ti] = saved_dmg;
             leaf.n_strikes = saved_n;
             if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
                 return;
             }
         }
-        dfs_flurry_split_sig(ctx, idx, a, sig, ti + 1, rem, leaf);
+        dfs_flurry_split_sig_legacy(ctx, idx, a, sig, ti + 1, rem, leaf);
     } else {
         let still_need = if ctx.zone_charge.is_some() {
             t.need
@@ -5847,13 +6557,13 @@ fn dfs_flurry_split_sig(
         let max_x = rem.min(still_need.min(u16::from(u8::MAX)) as u8);
         for x in (0..=max_x).rev() {
             if x == 0 {
-                dfs_flurry_split_sig(ctx, idx, a, sig, ti + 1, rem, leaf);
+                dfs_flurry_split_sig_legacy(ctx, idx, a, sig, ti + 1, rem, leaf);
             } else {
-                let saved_chipped = leaf.chipped[ti];
+                let saved_chipped = leaf.chipped_mask;
                 let saved_dmg = leaf.unit_dmg[ti];
                 let saved_top3 = leaf.crit_top3[ti];
                 let saved_n = leaf.n_strikes;
-                leaf.chipped[ti] = true;
+                leaf.set_chipped(ti);
                 leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(u16::from(x));
                 push_top3(&mut leaf.crit_top3[ti], u16::from(x));
                 if leaf.push_strike(StrikeEntry {
@@ -5864,11 +6574,11 @@ fn dfs_flurry_split_sig(
                     is_uns_attack: false,
                     crit_bonus: u16::from(x),
                 }) {
-                    dfs_flurry_split_sig(ctx, idx, a, sig, ti + 1, rem - x, leaf);
+                    dfs_flurry_split_sig_legacy(ctx, idx, a, sig, ti + 1, rem - x, leaf);
                 } else {
                     ctx.capped = true;
                 }
-                leaf.chipped[ti] = saved_chipped;
+                leaf.chipped_mask = saved_chipped;
                 leaf.unit_dmg[ti] = saved_dmg;
                 leaf.crit_top3[ti] = saved_top3;
                 leaf.n_strikes = saved_n;
@@ -5880,7 +6590,8 @@ fn dfs_flurry_split_sig(
     }
 }
 
-fn dfs_multi_uns_split_sig(
+#[cfg(test)]
+fn dfs_multi_uns_split_sig_legacy(
     ctx: &mut UnifiedSearchCtx<'_>,
     idx: usize,
     a: CoupledAttacker,
@@ -5893,11 +6604,11 @@ fn dfs_multi_uns_split_sig(
         return;
     }
     if ti == ctx.m || rem == 0 {
-        dfs_unified(ctx, idx + 1, leaf);
+        dfs_unified_legacy(ctx, idx + 1, leaf);
         return;
     }
     if ((sig >> ti) & 1) == 0 {
-        dfs_multi_uns_split_sig(ctx, idx, a, sig, ti + 1, rem, leaf);
+        dfs_multi_uns_split_sig_legacy(ctx, idx, a, sig, ti + 1, rem, leaf);
         return;
     }
     let t = ctx.targets[ti];
@@ -5916,15 +6627,15 @@ fn dfs_multi_uns_split_sig(
                             != 0
                 })
             } else {
-                !leaf.bounced[ti]
+                !leaf.is_bounced(ti)
             }
         } else {
-            !leaf.bounced[ti]
+            !leaf.is_bounced(ti)
         };
         if allow_bounce {
-            let saved_bounced = leaf.bounced[ti];
+            let saved_bounced = leaf.bounced_mask;
             let saved_n = leaf.n_strikes;
-            leaf.bounced[ti] = true;
+            leaf.set_bounced(ti);
             if leaf.push_strike(StrikeEntry {
                 fi: a.fi,
                 ti: ti as u8,
@@ -5933,17 +6644,17 @@ fn dfs_multi_uns_split_sig(
                 is_uns_attack: true,
                 crit_bonus: 0,
             }) {
-                dfs_multi_uns_split_sig(ctx, idx, a, sig, ti + 1, rem - 1, leaf);
+                dfs_multi_uns_split_sig_legacy(ctx, idx, a, sig, ti + 1, rem - 1, leaf);
             } else {
                 ctx.capped = true;
             }
-            leaf.bounced[ti] = saved_bounced;
+            leaf.bounced_mask = saved_bounced;
             leaf.n_strikes = saved_n;
             if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
                 return;
             }
         }
-        dfs_multi_uns_split_sig(ctx, idx, a, sig, ti + 1, rem, leaf);
+        dfs_multi_uns_split_sig_legacy(ctx, idx, a, sig, ti + 1, rem, leaf);
     } else {
         let still_need = if ctx.zone_charge.is_some() {
             t.need
@@ -5953,13 +6664,13 @@ fn dfs_multi_uns_split_sig(
         let max_x = rem.min(still_need.min(u16::from(u8::MAX)) as u8);
         for x in (0..=max_x).rev() {
             if x == 0 {
-                dfs_multi_uns_split_sig(ctx, idx, a, sig, ti + 1, rem, leaf);
+                dfs_multi_uns_split_sig_legacy(ctx, idx, a, sig, ti + 1, rem, leaf);
             } else {
-                let saved_chipped = leaf.chipped[ti];
+                let saved_chipped = leaf.chipped_mask;
                 let saved_dmg = leaf.unit_dmg[ti];
                 let saved_top3 = leaf.crit_top3[ti];
                 let saved_n = leaf.n_strikes;
-                leaf.chipped[ti] = true;
+                leaf.set_chipped(ti);
                 leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(u16::from(x));
                 let mut ok = true;
                 for _ in 0..x {
@@ -5977,11 +6688,11 @@ fn dfs_multi_uns_split_sig(
                     }
                 }
                 if ok {
-                    dfs_multi_uns_split_sig(ctx, idx, a, sig, ti + 1, rem - x, leaf);
+                    dfs_multi_uns_split_sig_legacy(ctx, idx, a, sig, ti + 1, rem - x, leaf);
                 } else {
                     ctx.capped = true;
                 }
-                leaf.chipped[ti] = saved_chipped;
+                leaf.chipped_mask = saved_chipped;
                 leaf.unit_dmg[ti] = saved_dmg;
                 leaf.crit_top3[ti] = saved_top3;
                 leaf.n_strikes = saved_n;
@@ -6046,7 +6757,7 @@ fn build_leaf_static_snap(
         fi_targets_mask[fi] |= 1u8 << ti;
         let tc = ctx.targets[ti].cell;
         let fr = &ctx.q.friends[fi];
-        let static_ok = (ctx.atk_hexes[fi] & (attack_ring(tc, fr.range) & !bit(tc))) != 0;
+        let static_ok = ((ctx.static_hit_mask[fi] >> ti) & 1) != 0;
         if !static_ok {
             if n_disp_strikes < MAX_STRIKES {
                 disp_strikes[n_disp_strikes] = st;
@@ -6272,8 +6983,8 @@ fn build_leaf_static_snap(
         }
 
         let full_dmg = leaf.unit_dmg[ti].saturating_add(zcfg.deg1.dmg[ti]);
-        let full_bounced = leaf.bounced[ti] || zcfg.deg1.bounced[ti];
-        let full_chipped = leaf.chipped[ti] || zcfg.deg1.chipped[ti];
+        let full_bounced = leaf.is_bounced(ti) || zcfg.deg1.bounced[ti];
+        let full_chipped = leaf.is_chipped(ti) || zcfg.deg1.chipped[ti];
         let mut full_top3 = leaf.crit_top3[ti];
         for &v in &zcfg.deg1.crit_top3[ti] {
             if v > 0 {
@@ -6850,11 +7561,11 @@ fn allocate_spells_exact(
 
     // Phase 1: `TARGET_UNSUMMON` targets (`0..n_uns`), exact dominance (`Unsummon` < `WildCard`).
     for ti in 0..n_uns {
-        if leaf.bounced[ti] {
+        if leaf.is_bounced(ti) {
             continue;
         }
         let t = &targets[ti];
-        if !leaf.chipped[ti] || t.init_dmg + leaf.unit_dmg[ti] >= t.def {
+        if !leaf.is_chipped(ti) || t.init_dmg + leaf.unit_dmg[ti] >= t.def {
             return None;
         }
         let w = i32::from(t.ward);
@@ -6923,7 +7634,7 @@ fn allocate_spells_exact(
         }
         let [b0, b1, b2] = leaf.crit_top3[ti];
         let avail_cr = u8::from(b0 > 0) + u8::from(b1 > 0) + u8::from(b2 > 0);
-        if !leaf.chipped[ti] && avail_cr == 0 {
+        if !leaf.is_chipped(ti) && avail_cr == 0 {
             return false;
         }
         let w = i32::from(t.ward);
@@ -6968,7 +7679,7 @@ fn allocate_spells_exact(
                 }
                 continue;
             }
-            if !leaf.chipped[ti] {
+            if !leaf.is_chipped(ti) {
                 continue;
             }
             let max_d = rem_d.min(after_cr.div_ceil(3) as u8);
@@ -7110,7 +7821,7 @@ fn allocate_spells_zone_no_b3(
                 || (has_disp
                     && disp_origin_ok
                     && ((zc.snap.has_1cast_split[j] && zc.snap.bounced_1cast[j])
-                        || leaf.bounced[j]
+                        || leaf.is_bounced(j)
                         || zc.cfg.deg1.bounced[j]));
             min_phi_t[j] = if any_bounced { 0 } else { c0 };
         } else {
@@ -7321,7 +8032,7 @@ fn allocate_spells_zone_no_b3(
                     } else {
                         (false, 0)
                     };
-                    (ctx.leaf.bounced[ti] || zc.cfg.deg1.bounced[ti], c, d)
+                    (ctx.leaf.is_bounced(ti) || zc.cfg.deg1.bounced[ti], c, d)
                 } else {
                     (zc.snap.bounced[ti], zc.snap.chipped[ti], zc.snap.unit_dmg[ti])
                 };
@@ -7420,7 +8131,7 @@ fn allocate_spells_zone_no_b3(
                 }
                 (
                     ctx.leaf.unit_dmg[ti].saturating_add(zc.cfg.deg1.dmg[ti]),
-                    ctx.leaf.chipped[ti] || zc.cfg.deg1.chipped[ti],
+                    ctx.leaf.is_chipped(ti) || zc.cfg.deg1.chipped[ti],
                     merged_top3,
                 )
             } else {
@@ -7645,10 +8356,10 @@ fn allocate_spells_relaxed_with_b3_impl<const PRUNE: bool>(
                             || (zc.snap.has_disp_benefit[j]
                                 && (t.init_dmg > 0 || zc.snap.chipped[j])
                                 && ((zc.snap.has_1cast_split[j] && zc.snap.bounced_1cast[j])
-                                    || leaf.bounced[j]
+                                    || leaf.is_bounced(j)
                                     || zc.cfg.deg1.bounced[j]))
                     } else {
-                        leaf.bounced[j]
+                        leaf.is_bounced(j)
                     };
                 let any_free_dmg = t.sc_uns_via_dmg
                     && if let Some(zc) = zone_charge {
@@ -7974,7 +8685,7 @@ fn allocate_spells_relaxed_with_b3_impl<const PRUNE: bool>(
                                 (false, 0)
                             };
                             (
-                                leaf.bounced[ti] || zc.cfg.deg1.bounced[ti],
+                                leaf.is_bounced(ti) || zc.cfg.deg1.bounced[ti],
                                 c,
                                 d,
                                 b3.non_necro_ok[ti],
@@ -7994,8 +8705,8 @@ fn allocate_spells_relaxed_with_b3_impl<const PRUNE: bool>(
                             )
                         } else {
                             (
-                                leaf.bounced[ti],
-                                leaf.chipped[ti],
+                                leaf.is_bounced(ti),
+                                leaf.is_chipped(ti),
                                 leaf.unit_dmg[ti],
                                 b3.non_necro_ok[ti],
                                 b3.necro_um_ok[ti],
@@ -8301,13 +9012,13 @@ fn allocate_spells_relaxed_with_b3_impl<const PRUNE: bool>(
                 }
                 (
                     leaf.unit_dmg[ti].saturating_add(zc.cfg.deg1.dmg[ti]),
-                    leaf.chipped[ti] || zc.cfg.deg1.chipped[ti],
+                    leaf.is_chipped(ti) || zc.cfg.deg1.chipped[ti],
                     merged_top3,
                     b3.non_necro_ok[ti],
                     b3.necro_um_ok[ti],
                     b3.max_nn_b3[ti],
                     b3.max_um[ti],
-                    leaf.bounced[ti] || zc.cfg.deg1.bounced[ti],
+                    leaf.is_bounced(ti) || zc.cfg.deg1.bounced[ti],
                 )
             } else if let Some(zc) = zone_charge {
                 (
@@ -8323,13 +9034,13 @@ fn allocate_spells_relaxed_with_b3_impl<const PRUNE: bool>(
             } else {
                 (
                     leaf.unit_dmg[ti],
-                    leaf.chipped[ti],
+                    leaf.is_chipped(ti),
                     leaf.crit_top3[ti],
                     b3.non_necro_ok[ti],
                     b3.necro_um_ok[ti],
                     b3.max_nn_b3[ti],
                     b3.max_um[ti],
-                    leaf.bounced[ti],
+                    leaf.is_bounced(ti),
                 )
             };
 
@@ -12636,14 +13347,17 @@ mod tests {
         clearable_terrain_bits_local, compute_friend_atk_hexes, direct_spell_dp_enabled,
         disp_may_help_parsed, disp_zone_decline_stats, max_disp_hexes_for_ward,
         solve_unified_exact, spec_matches_fixes, spell_combat_complete,
-        spell_combat_complete_with_disp, target_info_from_enemy, tl_direct_dp_memo_stats,
-        try_solve_direct, try_solve_direct_inner, try_solve_direct_inner_opts,
-        try_solve_direct_static_only, try_solve_direct_with_disp, try_stage2_disp_witness,
-        try_stage2_disp_witness_legacy, verify_zone_core_unsat, B3RelaxInfo, CombatSpellProfile,
-        DirectInnerOutcome, DirectResult, LeafState, LeafStaticSnap, ParsedQuery, TargetInfo,
-        UnifiedOutcome, ZoneDeg1Extra, ZoneDispChargeCfg, ZoneLeafCharge, MAX_DIRECT_TARGETS,
-        MAX_UNITS, TL_DIRECT_DP_MEMO_STATIC_BYPASS_HITS, TL_DISP_ZONE_MIDTURN_OTHER,
-        TL_DISP_ZONE_REFUTED, TL_DISP_ZONE_STATIC_BYPASS,
+        spell_combat_complete_with_disp, spell_combat_complete_with_disp_and_sat,
+        target_info_from_enemy, tl_direct_dp_memo_stats, try_solve_direct,
+        try_solve_direct_inner, try_solve_direct_inner_opts, try_solve_direct_static_only,
+        try_solve_direct_with_disp, try_stage2_disp_witness, try_stage2_disp_witness_legacy,
+        verify_zone_core_unsat, B3RelaxInfo, CombatSpellProfile, DirectInnerOutcome, DirectResult,
+        LeafState, LeafStaticSnap, ParsedQuery, TargetInfo, UnifiedOutcome, ZoneDeg1Extra,
+        ZoneDispChargeCfg, ZoneLeafCharge, MAX_DIRECT_TARGETS, MAX_UNITS,
+        TEST_DISABLE_DIRECT_DP_MEMO, TEST_LEGACY_DFS_UNIFIED, TL_DIRECT_DP_MEMO_SAT_HITS,
+        TL_DIRECT_DP_MEMO_STATIC_BYPASS_HITS, TL_DIRECT_SPELL_DP_ESCALATE,
+        TL_DISP_ZONE_MIDTURN_OTHER, TL_DISP_ZONE_REFUTED, TL_DISP_ZONE_STATIC_BYPASS,
+        TL_LAST_DFS_NODES,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
     use crate::game::{
@@ -15473,7 +16187,9 @@ mod tests {
                         dfs_unsat_total += 1;
                     }
                 }
-                DirectInnerOutcome::EscalateToSat => {
+                DirectInnerOutcome::EscalateToSat
+                | DirectInnerOutcome::SatWitness(..)
+                | DirectInnerOutcome::SatRefuted(_) => {
                     esc_sat += 1;
                     if matches!(sat_res, SatResult::Refuted(_)) {
                         let depth = full_combat_dfs_depth(&s);
@@ -17539,7 +18255,9 @@ mod tests {
                     }
                     ref_static_bypass_cnt += 1;
                 }
-                DirectInnerOutcome::EscalateToSat => {
+                DirectInnerOutcome::EscalateToSat
+                | DirectInnerOutcome::SatWitness(..)
+                | DirectInnerOutcome::SatRefuted(_) => {
                     esc_cnt += 1;
                 }
             }
@@ -18314,7 +19032,9 @@ mod tests {
                     );
                     ref_static_cnt += 1;
                 }
-                DirectInnerOutcome::EscalateToSat => {
+                DirectInnerOutcome::EscalateToSat
+                | DirectInnerOutcome::SatWitness(..)
+                | DirectInnerOutcome::SatRefuted(_) => {
                     esc_cnt += 1;
                 }
             }
@@ -18922,7 +19642,9 @@ mod tests {
                     );
                     ref_static_cnt += 1;
                 }
-                DirectInnerOutcome::EscalateToSat => {
+                DirectInnerOutcome::EscalateToSat
+                | DirectInnerOutcome::SatWitness(..)
+                | DirectInnerOutcome::SatRefuted(_) => {
                     esc_cnt += 1;
                 }
             }
@@ -20185,7 +20907,9 @@ mod tests {
                         "q={qi}: RefutedStaticZeroDisp disagreed with TurnSat!"
                     );
                 }
-                DirectInnerOutcome::EscalateToSat => {
+                DirectInnerOutcome::EscalateToSat
+                | DirectInnerOutcome::SatWitness(..)
+                | DirectInnerOutcome::SatRefuted(_) => {
                     n_esc += 1;
                 }
             }
@@ -20918,8 +21642,12 @@ mod tests {
                     sc_uns_via_dmg,
                 };
                 leaf.unit_dmg[j] = rng.gen_range(0..=4u16);
-                leaf.bounced[j] = j < n_uns && !persistent && rng.gen_bool(0.25);
-                leaf.chipped[j] = init_dmg > 0 || leaf.unit_dmg[j] > 0 || rng.gen_bool(0.3);
+                if j < n_uns && !persistent && rng.gen_bool(0.25) {
+                    leaf.set_bounced(j);
+                }
+                if init_dmg > 0 || leaf.unit_dmg[j] > 0 || rng.gen_bool(0.3) {
+                    leaf.set_chipped(j);
+                }
                 let c0 = rng.gen_range(0..=4u16);
                 let c1 = rng.gen_range(0..=c0);
                 let c2 = rng.gen_range(0..=c1);
@@ -21039,7 +21767,7 @@ mod tests {
 
                 snap.unit_dmg[j] = leaf.unit_dmg[j].saturating_sub(rng.gen_range(0..=2));
                 snap.chipped[j] = targets[j].init_dmg > 0 || snap.unit_dmg[j] > 0;
-                snap.bounced[j] = leaf.bounced[j] && rng.gen_bool(0.5);
+                snap.bounced[j] = leaf.is_bounced(j) && rng.gen_bool(0.5);
                 snap.crit_top3[j] = [snap.unit_dmg[j].min(leaf.crit_top3[j][0]), 0, 0];
                 snap.has_disp_benefit[j] = use_zone && rng.gen_bool(0.55);
                 snap.needs_2plus_disps[j] = snap.has_disp_benefit[j] && rng.gen_bool(0.25);
@@ -21053,7 +21781,7 @@ mod tests {
                 } else {
                     u16::MAX
                 };
-                uns_min[j] = if leaf.chipped[j] || deg1.chipped[j] {
+                uns_min[j] = if leaf.is_chipped(j) || deg1.chipped[j] {
                     rng.gen_range(1..=2)
                 } else {
                     u16::MAX
@@ -21216,7 +21944,9 @@ mod tests {
                 DirectInnerOutcome::Witness(..) => 0,
                 DirectInnerOutcome::RefutedFull(_) => 1,
                 DirectInnerOutcome::RefutedStaticZeroDisp(_) => 2,
-                DirectInnerOutcome::EscalateToSat => 3,
+                DirectInnerOutcome::EscalateToSat
+                | DirectInnerOutcome::SatWitness(..)
+                | DirectInnerOutcome::SatRefuted(_) => 3,
             }
         };
 
@@ -21416,7 +22146,9 @@ mod tests {
                         );
                     }
                 }
-                DirectInnerOutcome::EscalateToSat => {
+                DirectInnerOutcome::EscalateToSat
+                | DirectInnerOutcome::SatWitness(..)
+                | DirectInnerOutcome::SatRefuted(_) => {
                     n_esc += 1;
                 }
             }
@@ -21926,6 +22658,345 @@ mod tests {
             ns_cached as f64 / 1e6,
             ns_disp_legacy as f64 / 1e6,
             ns_disp_fast as f64 / 1e6,
+        );
+        clear_direct_dp_memo();
+        clear_dp_base_cache();
+    }
+
+    /// Wave 33 Track 2 `>= 5,500`-query differential & speedup benchmark:
+    /// 1. Proves `dfs_unified::<HAS_B3, HAS_ZC>` (+ bitmasks + `static_*_mask`) is 100% bit-exact
+    ///    against `dfs_unified_legacy` across all 4 `(HAS_B3, HAS_ZC)` combinations (0 outcome diffs,
+    ///    0 DFS node-count diffs) and measures wall speedup.
+    /// 2. Proves `DIRECT_DP_MEMO` caching of resolved `spell_sat_complete` outcomes (`SatWitness` /
+    ///    `SatRefuted`) is 100% lossless (`0` false refutes, `0` memo on/off diffs on the full
+    ///    `(SatResult, disp_exhausted, used_sat)` triple), never promotes SAT refutations to
+    ///    `disp_exhausted = true` or `used_sat = false`, keeps `try_solve_direct` returning
+    ///    `EscalateToSat`, respects Trap C `in_terrain_solve()` isolation, and delivers big speedup
+    ///    on repeated escalating queries.
+    #[test]
+    fn wave33_t2_dfs_spec_and_sat_memo_diff_5500() {
+        clear_direct_dp_memo();
+        clear_dp_base_cache();
+        let roster = test_w6_roster();
+        let mut rng = ChaCha8Rng::seed_from_u64(0x3333_D25A_5500);
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let arena = [
+            idx(2, 2), idx(3, 2), idx(4, 2), idx(5, 2),
+            idx(2, 3), idx(3, 3), idx(4, 3), idx(5, 3),
+            idx(2, 4), idx(3, 4), idx(4, 4), idx(5, 4),
+            idx(2, 5), idx(3, 5), idx(4, 5), idx(5, 5),
+        ];
+        let spell_pool = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::CriticalHit,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::IntoTheVoid,
+            SpellId::UnholyMight,
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::ForceBack,
+            SpellId::WildCard,
+            SpellId::Trap,
+            SpellId::ImpendingDoom,
+            SpellId::Repeat,
+            SpellId::Normalize,
+        ];
+
+        // ── Part 1: 5,600-query bit-exact differential: `dfs_unified::<HAS_B3, HAS_ZC>` vs legacy ──
+        let mut cases: Vec<(MinionsState, Vec<Fix>)> = Vec::with_capacity(5_600);
+        for bi in 0..700usize {
+            let mut hand = Vec::new();
+            let mode = bi % 4; // Force rich coverage of all 4 (HAS_B3, HAS_ZC) quadrants!
+            if (mode & 1) != 0 {
+                hand.push((SpellId::Cleave, rng.gen_range(1..=2)));
+                if rng.gen_bool(0.5) {
+                    hand.push((SpellId::Sunder, 1));
+                }
+            }
+            if (mode & 2) != 0 {
+                hand.push((SpellId::Stumble, rng.gen_range(1..=2)));
+                if rng.gen_bool(0.4) {
+                    hand.push((SpellId::DoubleStumble, 1));
+                }
+            }
+            let n_extra = rng.gen_range(1..=4);
+            for _ in 0..n_extra {
+                let sp = spell_pool[rng.gen_range(0..spell_pool.len())];
+                hand.push((sp, 1));
+            }
+            let mana = rng.gen_range(0..=5i8);
+            let mut s = make_base(roster, &hand, mana);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            if bi % 7 == 0 {
+                if let Some(sp) = s.spells.as_deref_mut() {
+                    sp.terrains[TerrainKind::Flood.index()] = arena[rng.gen_range(0..arena.len())];
+                    sp.refresh_has_any_dur();
+                }
+            }
+            let mut used = bit(n0) | bit(n1);
+            let mut f_cells = Vec::new();
+            let mut e_cells = Vec::new();
+            let nf = rng.gen_range(2..=5usize);
+            let ne = rng.gen_range(2..=4usize);
+            for _ in 0..nf {
+                for _ in 0..16 {
+                    let c = arena[rng.gen_range(0..arena.len())];
+                    if !has(used, c) && s.terrain_at(c).is_none() {
+                        used |= bit(c);
+                        let u = Unit::slot(rng.gen_range(0..10u8));
+                        s.cells[c as usize] = encode_cell(0, u);
+                        f_cells.push(c);
+                        break;
+                    }
+                }
+            }
+            for _ in 0..ne {
+                for _ in 0..16 {
+                    let c = arena[rng.gen_range(0..arena.len())];
+                    if !has(used, c) && s.terrain_at(c).is_none() {
+                        used |= bit(c);
+                        let u = Unit::slot(rng.gen_range(0..10u8));
+                        s.cells[c as usize] = encode_cell(1, u);
+                        let def = s.stats_for(1, u).defense;
+                        if def > 1 && rng.gen_bool(0.45) {
+                            s.set_damage_on(c, rng.gen_range(1..def));
+                        }
+                        e_cells.push(c);
+                        break;
+                    }
+                }
+            }
+            for _ in 0..8 {
+                let mut fixes = vec![Fix::Fate {
+                    cell: n1,
+                    t: TARGET_STAY,
+                }];
+                for &ec in &e_cells {
+                    let roll = rng.gen_range(0..10u8);
+                    let t = if roll < 4 {
+                        TARGET_KILL
+                    } else if roll < 6 {
+                        TARGET_UNSUMMON
+                    } else if roll < 8 {
+                        TARGET_STAY
+                    } else {
+                        continue;
+                    };
+                    fixes.push(Fix::Fate { cell: ec, t });
+                }
+                if rng.gen_bool(0.6) {
+                    fixes.push(Fix::Move { cell: n0, k: 0 });
+                }
+                for &fc in &f_cells {
+                    if rng.gen_bool(0.35) {
+                        fixes.push(Fix::Move { cell: fc, k: 0 });
+                    }
+                }
+                cases.push((s.clone(), fixes));
+            }
+        }
+        assert!(cases.len() >= 5_500);
+
+        let tag_of = |o: &DirectInnerOutcome| -> u8 {
+            match o {
+                DirectInnerOutcome::Witness(..) => 1,
+                DirectInnerOutcome::RefutedFull(_) => 2,
+                DirectInnerOutcome::RefutedStaticZeroDisp(_) => 3,
+                DirectInnerOutcome::SatWitness(..) => 4,
+                DirectInnerOutcome::SatRefuted(_) => 5,
+                DirectInnerOutcome::EscalateToSat => 6,
+            }
+        };
+
+        let mut legacy_tags = Vec::with_capacity(cases.len());
+        let mut legacy_nodes = Vec::with_capacity(cases.len());
+        TEST_DISABLE_DIRECT_DP_MEMO.with(|c| c.set(true));
+        TEST_LEGACY_DFS_UNIFIED.with(|c| c.set(true));
+        let t_leg = Instant::now();
+        for (s, fixes) in &cases {
+            TL_LAST_DFS_NODES.with(|c| c.set(0));
+            let o = try_solve_direct_inner(s, fixes);
+            legacy_tags.push(tag_of(&o));
+            legacy_nodes.push(TL_LAST_DFS_NODES.with(Cell::get));
+        }
+        let leg_ms = t_leg.elapsed().as_secs_f64() * 1e3;
+
+        TEST_LEGACY_DFS_UNIFIED.with(|c| c.set(false));
+        let t_spec = Instant::now();
+        let mut esc_indices = Vec::new();
+        for (qi, (s, fixes)) in cases.iter().enumerate() {
+            TL_LAST_DFS_NODES.with(|c| c.set(0));
+            let o = try_solve_direct_inner(s, fixes);
+            let got_tag = tag_of(&o);
+            let got_nodes = TL_LAST_DFS_NODES.with(Cell::get);
+            assert_eq!(
+                got_tag, legacy_tags[qi],
+                "query {qi}: dfs_unified::<HAS_B3, HAS_ZC> outcome tag diverged from legacy!"
+            );
+            assert_eq!(
+                got_nodes, legacy_nodes[qi],
+                "query {qi}: dfs_unified::<HAS_B3, HAS_ZC> node count diverged from legacy!"
+            );
+            if matches!(o, DirectInnerOutcome::EscalateToSat) {
+                esc_indices.push(qi);
+            }
+        }
+        let spec_ms = t_spec.elapsed().as_secs_f64() * 1e3;
+        TEST_DISABLE_DIRECT_DP_MEMO.with(|c| c.set(false));
+
+        // ── Part 2: `spell_sat_complete` memo caching parity + speedup on escalating queries ──
+        assert!(
+            !esc_indices.is_empty(),
+            "expected escalating queries to test SAT memo caching"
+        );
+        let sample_esc: Vec<usize> = esc_indices.into_iter().take(120).collect();
+
+        // Ground truth with memo disabled.
+        let mut ref_triples: Vec<(u8, bool, bool)> = Vec::with_capacity(sample_esc.len());
+        TEST_DISABLE_DIRECT_DP_MEMO.with(|c| c.set(true));
+        let t_sat_off = Instant::now();
+        for &qi in &sample_esc {
+            let (s, fixes) = &cases[qi];
+            let (sr, dex, usat) = spell_combat_complete_with_disp_and_sat(s, fixes);
+            let st = match &sr {
+                SatResult::Witness(w, ord) => {
+                    assert!(sat_verify(s, w, ord).is_ok());
+                    1
+                }
+                SatResult::Refuted(_) => 2,
+                SatResult::Unknown => 3,
+            };
+            ref_triples.push((st, dex, usat));
+        }
+        // Run a second repeat pass with memo OFF to time uncached repeated escalations.
+        for &qi in &sample_esc {
+            let (s, fixes) = &cases[qi];
+            let _ = spell_combat_complete_with_disp_and_sat(s, fixes);
+        }
+        let sat_off_ms = t_sat_off.elapsed().as_secs_f64() * 1e3;
+        TEST_DISABLE_DIRECT_DP_MEMO.with(|c| c.set(false));
+
+        // Warm memo ON: first pass stores, immediate repeat (reversed fixes + PIMC determinization)
+        // MUST hit in O(1) with 0 fresh CaDiCaL escalations; then a full batch repeat pass times
+        // warm SAT memo hits!
+        clear_direct_dp_memo();
+        let mut sat_wit_cached = 0usize;
+        let mut sat_ref_cached = 0usize;
+        let mut immediate_sat_hits = 0u64;
+        for (idx_e, &qi) in sample_esc.iter().enumerate() {
+            let (s, fixes) = &cases[qi];
+            let (sr, dex, usat) = spell_combat_complete_with_disp_and_sat(s, fixes);
+            let st = match &sr {
+                SatResult::Witness(w, ord) => {
+                    assert!(sat_verify(s, w, ord).is_ok());
+                    sat_wit_cached += 1;
+                    1
+                }
+                SatResult::Refuted(_) => {
+                    sat_ref_cached += 1;
+                    2
+                }
+                SatResult::Unknown => 3,
+            };
+            assert_eq!(
+                (st, dex, usat),
+                ref_triples[idx_e],
+                "cold memo-ON pass diverged on escalating query {qi}"
+            );
+            assert!(
+                !dex && usat,
+                "escalating SAT outcome must stay (disp_exhausted=false, used_sat=true)"
+            );
+            // `try_solve_direct` must STILL return `EscalateToSat` even after SAT memo store!
+            assert!(
+                matches!(try_solve_direct(s, fixes), DirectResult::EscalateToSat),
+                "try_solve_direct must return EscalateToSat on cached SAT outcome"
+            );
+            // Immediate repeat with reversed fixes + determinized PIMC world must hit with 0 escalations!
+            if st != 3 {
+                let fixes_rev: Vec<Fix> = fixes.iter().copied().rev().collect();
+                let s_det = s.determinize_for_mover(0x3333_0000 + qi as u64);
+                let e0 = TL_DIRECT_SPELL_DP_ESCALATE.with(Cell::get);
+                let h0 = TL_DIRECT_DP_MEMO_SAT_HITS.with(Cell::get);
+                let (sr_imm, dex_imm, usat_imm) =
+                    spell_combat_complete_with_disp_and_sat(&s_det, &fixes_rev);
+                let st_imm = match &sr_imm {
+                    SatResult::Witness(w, ord) => {
+                        assert!(sat_verify(&s_det, w, ord).is_ok());
+                        1
+                    }
+                    SatResult::Refuted(_) => 2,
+                    SatResult::Unknown => 3,
+                };
+                assert_eq!((st_imm, dex_imm, usat_imm), ref_triples[idx_e]);
+                assert_eq!(
+                    TL_DIRECT_SPELL_DP_ESCALATE.with(Cell::get),
+                    e0,
+                    "immediate repeat after SAT memo store must incur 0 CaDiCaL escalations!"
+                );
+                let dh = TL_DIRECT_DP_MEMO_SAT_HITS.with(Cell::get) - h0;
+                assert_eq!(dh, 1, "immediate repeat must hit DIRECT_DP_MEMO_SAT_HITS");
+                immediate_sat_hits += dh;
+            }
+        }
+        let sat_hits_before = TL_DIRECT_DP_MEMO_SAT_HITS.with(Cell::get);
+        let t_sat_hit = Instant::now();
+        for (idx_e, &qi) in sample_esc.iter().enumerate() {
+            let (s, fixes) = &cases[qi];
+            let fixes_rev: Vec<Fix> = fixes.iter().copied().rev().collect();
+            let s_det = s.determinize_for_mover(0x3333_0000 + qi as u64);
+            let (sr, dex, usat) = spell_combat_complete_with_disp_and_sat(&s_det, &fixes_rev);
+            let st = match &sr {
+                SatResult::Witness(w, ord) => {
+                    assert!(sat_verify(&s_det, w, ord).is_ok());
+                    1
+                }
+                SatResult::Refuted(_) => 2,
+                SatResult::Unknown => 3,
+            };
+            assert_eq!(
+                (st, dex, usat),
+                ref_triples[idx_e],
+                "warm SAT memo hit diverged on query {qi}!"
+            );
+            // Also verify `spell_combat_complete` (allow_disp_witness=false) parity!
+            let sr2 = spell_combat_complete(&s_det, &fixes_rev);
+            let st2 = match &sr2 {
+                SatResult::Witness(w, ord) => {
+                    assert!(sat_verify(&s_det, w, ord).is_ok());
+                    1
+                }
+                SatResult::Refuted(_) => 2,
+                SatResult::Unknown => 3,
+            };
+            assert_eq!(
+                st2, ref_triples[idx_e].0,
+                "spell_combat_complete diverged on query {qi}"
+            );
+        }
+        let sat_hit_ms = t_sat_hit.elapsed().as_secs_f64() * 1e3;
+        let sat_hits_delta = TL_DIRECT_DP_MEMO_SAT_HITS.with(Cell::get) - sat_hits_before;
+        assert_eq!(
+            immediate_sat_hits as usize,
+            sat_wit_cached + sat_ref_cached,
+            "every resolved SAT outcome must hit immediately on reversed fixes + PIMC world"
+        );
+        assert!(
+            sat_hits_delta * 10 >= (sample_esc.len() as u64) * 9,
+            "batch warm SAT memo pass must achieve >= 90% hit rate (got {sat_hits_delta}/{})",
+            sample_esc.len()
+        );
+
+        eprintln!(
+            "[wave33_t2_diff_5500] dfs_queries={} 0 diffs (0 node diffs) | legacy={leg_ms:.2}ms vs specialized={spec_ms:.2}ms ({:.2}x) | sat_esc_sample={} (wit={sat_wit_cached}, ref={sat_ref_cached}, imm_hits={immediate_sat_hits}, batch_hits={sat_hits_delta}) | memo_off_2x={sat_off_ms:.2}ms vs warm_hit={sat_hit_ms:.2}ms",
+            cases.len(),
+            leg_ms / spec_ms.max(0.001),
+            sample_esc.len(),
         );
         clear_direct_dp_memo();
         clear_dp_base_cache();
