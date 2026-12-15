@@ -4427,17 +4427,12 @@ fn solve_unified_exact(
                     continue;
                 }
                 let is_multi_caster = fr.rem_cap >= 2 || (fr.already_attacked && fr.rem_cap >= 1);
-                let sole_card_exhausted = fr.already_attacked
-                    && (!fr.can_attack || fr.rem_cap == 0)
-                    && ((fr.necro && tot_um == 1) || (!fr.necro && tot_nn == 1));
                 // Lazily populate `e_arm_ring[0..q.ne]` ONLY if at least one target needs arming.
                 let mut e_arm_ready = false;
                 for ti in 0..m {
                     let tc = targets[ti].cell;
                     let armed_c1c = if fr.already_attacked && fr.last_attack_target != tc {
                         c1c
-                    } else if sole_card_exhausted {
-                        0
                     } else {
                         if !e_arm_ready {
                             for ei1 in 0..q.ne {

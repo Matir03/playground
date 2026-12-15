@@ -564,6 +564,7 @@ struct ParetoMemoKey {
     fix_hi: u64,
     fixes_len: u16,
     spells_enabled: bool,
+    in_terrain: bool,
 }
 
 #[derive(Clone)]
@@ -652,6 +653,7 @@ fn build_pareto_memo_key(base: &MinionsState, fixes: &[Fix]) -> Option<ParetoMem
         fix_hi: fmix(a ^ b.rotate_left(17)),
         fixes_len: uniq_len as u16,
         spells_enabled: base.spells_enabled,
+        in_terrain: in_terrain_solve(),
     })
 }
 
@@ -661,7 +663,8 @@ fn pareto_memo_slot(key: ParetoMemoKey) -> usize {
         ^ key.obs_hi.rotate_left(17)
         ^ key.fix_lo
         ^ key.fix_hi.rotate_left(29)
-        ^ u64::from(key.spells_enabled)) as usize)
+        ^ u64::from(key.spells_enabled)
+        ^ (u64::from(key.in_terrain) << 1)) as usize)
         & PARETO_MEMO_MASK
 }
 
@@ -19397,8 +19400,9 @@ mod wave30_t1_pareto_tests {
     use crate::game::{encode_cell, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NUM_CELLS};
     use crate::spells::{CombatSpellPlan, SpellId, FULL_46_SPELL_MASK};
+    use crate::terrain_solve::TerrainSolveGuard;
     use crate::turn::{TurnSpec, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON};
-    use crate::units::{RosterRef, Unit, UnitDef, UnitTable, CAT_SORCERER};
+    use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable, CAT_SORCERER};
 
     fn make_base(roster: RosterRef, hand: &[(SpellId, u8)], mana: i8) -> MinionsState {
         let mask = roster.all_buyable_mask();
@@ -19593,6 +19597,7 @@ mod wave30_t1_pareto_tests {
         let mut total_queries = 0usize;
         let mut step0b_disp_queries = 0usize;
         let mut step0d_1spell_fast_exits = 0usize;
+        let mut terrain_blockade_queries = 0usize;
         let mut memo_dup_queries = 0usize;
         let mut nonempty = 0usize;
         let mut multi_plan = 0usize;
@@ -19602,10 +19607,18 @@ mod wave30_t1_pareto_tests {
         let (mh_start, _) = pareto_memo_stats();
         let dp_start = sat_cache_stats();
 
-        // 3,600 unique boards + 1,400 realistic duplicate queries (28% dup rate matching production!) = 5,000 queries.
+        // 3,600 unique boards (incl. >= 600 terrain/blockade boards across Step 0b/0c/0d!)
+        // + 1,400 realistic duplicate queries (28% dup rate) = 5,000 queries.
         const UNIQUE_BOARDS: usize = 3_600;
+        let terrain_kinds = [
+            TerrainKind::Flood,
+            TerrainKind::Firestorm,
+            TerrainKind::Earthquake,
+            TerrainKind::Whirlwind,
+        ];
         for bi in 0..UNIQUE_BOARDS {
             let regime = bi % 5;
+            let add_terrain_or_blockade = bi % 5 == 0 || bi % 6 == 0; // ~1,200 boards across all regimes!
             let mut hand: Vec<(SpellId, u8)> = Vec::new();
             match regime {
                 0 => {
@@ -19655,6 +19668,9 @@ mod wave30_t1_pareto_tests {
                     }
                 }
             }
+            if add_terrain_or_blockade && rng.gen_bool(0.5) {
+                hand.push((SpellId::Normalize, 1));
+            }
             let mana = rng.gen_range(0..=3i8);
             let mut s = make_base(roster, &hand, mana);
             s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
@@ -19695,6 +19711,26 @@ mod wave30_t1_pareto_tests {
                     }
                 }
             }
+            if add_terrain_or_blockade {
+                let mut placed = false;
+                for &c in &arena {
+                    if !has(used, c) {
+                        let sp = s.spells.as_deref_mut().unwrap();
+                        if bi % 3 == 0 {
+                            sp.blockades[1] |= bit(c);
+                        } else {
+                            let tk = terrain_kinds[rng.gen_range(0..terrain_kinds.len())];
+                            sp.terrains[tk as usize] = c;
+                        }
+                        sp.refresh_has_any_dur();
+                        placed = true;
+                        break;
+                    }
+                }
+                if placed {
+                    terrain_blockade_queries += 1;
+                }
+            }
 
             let mut fixes = vec![
                 Fix::Fate { cell: n1, t: TARGET_STAY },
@@ -19723,6 +19759,11 @@ mod wave30_t1_pareto_tests {
             }
 
             let is_1sp = single_affordable_combat_spell_hand(&s);
+            let _tg_opt = if add_terrain_or_blockade && bi % 4 == 0 {
+                Some(TerrainSolveGuard::enter())
+            } else {
+                None
+            };
             let b0 = sat_solver_builds();
             let t0 = Instant::now();
             let got = enumerate_combat_pareto(&s, &fixes);
@@ -19793,12 +19834,16 @@ mod wave30_t1_pareto_tests {
         let speedup = ns_fresh_ref as f64 / (ns_fast.max(1) as f64);
 
         eprintln!(
-            "[wave30_t1_pareto_diff_5000] queries={total_queries} (unique={UNIQUE_BOARDS}, dups={memo_dup_queries}, nonempty={nonempty}, multi={multi_plan}) | step0b_disp={step0b_disp_queries} step0d_1spell_fast={step0d_1spell_fast_exits} dp_wit={dp_wit} dp_ref={dp_ref} memo_hits={memo_hits} memo_stores={ms_end} | 0 sig mismatches | wall: fast={:.1}ms vs fresh_CaDiCaL={:.1}ms ({speedup:.2}x)",
+            "[wave30_t1_pareto_diff_5000] queries={total_queries} (unique={UNIQUE_BOARDS}, terrain_or_blockade={terrain_blockade_queries}, dups={memo_dup_queries}, nonempty={nonempty}, multi={multi_plan}) | step0b_disp={step0b_disp_queries} step0d_1spell_fast={step0d_1spell_fast_exits} dp_wit={dp_wit} dp_ref={dp_ref} memo_hits={memo_hits} memo_stores={ms_end} | 0 sig mismatches | wall: fast={:.1}ms vs fresh_CaDiCaL={:.1}ms ({speedup:.2}x)",
             ns_fast as f64 / 1e6,
             ns_fresh_ref as f64 / 1e6,
         );
 
         assert!(total_queries >= 5_000, "must run >= 5,000 queries, got {total_queries}");
+        assert!(
+            terrain_blockade_queries >= 500,
+            "must run >= 500 terrain/blockade Pareto queries, got {terrain_blockade_queries}"
+        );
         assert!(memo_hits >= 1_000, "expected >= 1,000 PARETO_MEMO hits, got {memo_hits}");
         assert!(
             step0d_1spell_fast_exits >= 50,
