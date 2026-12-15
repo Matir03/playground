@@ -6432,8 +6432,9 @@ mod w456_combat_turn_tests {
         TARGET_UNSUMMON,
     };
     use crate::bitboard::bit;
+    use crate::direct_spell_dp::MAX_UNITS;
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
-    use crate::map::{idx, NO_CELL, NUM_CELLS};
+    use crate::map::{dist, idx, NO_CELL, NUM_CELLS};
     use crate::sat::{clear_sat_lru_caches, has_cached_pure_sat, sat_solver_builds};
     use crate::spells::{
         DurCast, EnemyDisp, SpellId, TerrainOp, FULL_46_SPELL_MASK, TERRAIN_OP_SPELL,
@@ -7062,33 +7063,22 @@ mod w456_combat_turn_tests {
         let mut s = base_turn(roster, &[(SpellId::Fester, 2)], 2);
         s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
         s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
-        // Place 33 friends so `ParsedQuery::exceeded_unit_cap` forces `try_solve_direct`
+        // Place `MAX_UNITS + 1` friends so `ParsedQuery::exceeded_unit_cap` forces `try_solve_direct`
         // to return `EscalateToSat`, testing the cold-SAT gate directly!
         let f_atk = idx(3, 3);
         let e_tgt = idx(3, 4);
         s.cells[f_atk as usize] = encode_cell(0, u_grunt);
         s.cells[e_tgt as usize] = encode_cell(1, u_grunt); // def 3: 2x Fester (2) + atk 1 = 3 kills!
-        // Add 31 stationary friends at far hexes so `nf = 33 > MAX_UNITS (32)` -> direct DP escalates!
+        // Add `MAX_UNITS - 1` stationary friends away from `e_tgt` so `nf = MAX_UNITS + 1` -> direct DP escalates!
+        let need_extra = MAX_UNITS - 1;
         let mut extra = 0usize;
-        for r in 0..5u8 {
-            for q in 5..10u8 {
-                let c = idx(q, r);
-                if s.cells[c as usize] == 0 && extra < 31 {
-                    s.cells[c as usize] = encode_cell(0, u_grunt);
-                    extra += 1;
-                }
+        for c in 0..NUM_CELLS as u8 {
+            if s.cells[c as usize] == 0 && dist(c, e_tgt) >= 2 && extra < need_extra {
+                s.cells[c as usize] = encode_cell(0, u_grunt);
+                extra += 1;
             }
         }
-        for r in 5..8u8 {
-            for q in 5..10u8 {
-                let c = idx(q, r);
-                if s.cells[c as usize] == 0 && extra < 31 {
-                    s.cells[c as usize] = encode_cell(0, u_grunt);
-                    extra += 1;
-                }
-            }
-        }
-        assert_eq!(extra, 31);
+        assert_eq!(extra, need_extra);
         let mut spec = TurnSpec::empty();
         for c in 0..NUM_CELLS {
             if let Some((0, _)) = s.piece_at(c as u8) {

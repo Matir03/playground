@@ -54,7 +54,7 @@ use crate::turn::{
 use crate::units::{Attack, UnitStats};
 
 /// Stack capacity for friends / enemies on `board10` (`NUM_CELLS = 100`).
-pub const MAX_UNITS: usize = 32;
+pub const MAX_UNITS: usize = 64;
 /// Maximum simultaneous fixed combat targets (`KILL`/`UNSUMMON`) in exact Stage 2/3 DP.
 pub const MAX_DIRECT_TARGETS: usize = 8;
 /// Maximum coupled-attacker branch-and-bound nodes before escalating to `TurnSat`.
@@ -62,7 +62,7 @@ pub const NODE_CAP: usize = 2048;
 /// Maximum distinct maximal target signatures tracked per multi-attack open friend.
 const MAX_SIGS: usize = 8;
 /// Maximum concrete strikes recorded per leaf plan.
-const MAX_STRIKES: usize = 64;
+const MAX_STRIKES: usize = 128;
 /// Maximum Stage-2 displacement witness attempts per query.
 const DISP_WITNESS_BUDGET: usize = 20;
 
@@ -79,7 +79,7 @@ pub static DIRECT_DP_MEMO_STORES: AtomicU64 = AtomicU64::new(0);
 
 const DIRECT_DP_MEMO_SIZE: usize = 4096;
 const DIRECT_DP_MEMO_MASK: usize = DIRECT_DP_MEMO_SIZE - 1;
-const DIRECT_DP_MEMO_MAX_FIXES: usize = 64;
+const DIRECT_DP_MEMO_MAX_FIXES: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DirectDpMemoKey {
@@ -2153,8 +2153,8 @@ fn spell_hall_mode_ok(
     let mut any_non_necro_b3 = false;
     let mut any_non_necro_b3_pers = false;
     let mut any_necro_um_pers = false;
-    let mut union_atk_mask: u32 = 0;
-    let mut pers_atk_mask: u32 = 0;
+    let mut union_atk_mask: u64 = 0;
+    let mut pers_atk_mask: u64 = 0;
 
     let mut mand_star_cnt = 0usize;
     let mut mand_star_phi = 0i32;
@@ -2179,14 +2179,14 @@ fn spell_hall_mode_ok(
         let mut base_strikes = 0u32;
         let mut e_non_necro_b3 = false;
         let mut e_necro_um = false;
-        let mut e_atk_mask = 0u32;
+        let mut e_atk_mask = 0u64;
 
         for fi in 0..q.nf {
             let fr = &q.friends[fi];
             let ring = attack_ring(e.cell, fr.range) & !bit(e.cell);
             if (atk_hexes[fi] & ring) != 0 {
                 any_reaches = true;
-                e_atk_mask |= 1u32 << fi;
+                e_atk_mask |= 1u64 << fi;
                 base_strikes += u32::from(fr.rem_cap);
                 match fr.attack {
                     Attack::Damage(d) if d > 0 => any_dmg_reaches = true,
@@ -2421,9 +2421,22 @@ fn spell_hall_mode_ok(
     let mut crit_bonuses = [0u16; 64];
     let mut n_crit = 0usize;
     let mut push_c = |g: u16| {
-        if g > 0 && n_crit < crit_bonuses.len() {
+        if g == 0 {
+            return;
+        }
+        if n_crit < crit_bonuses.len() {
             crit_bonuses[n_crit] = g;
             n_crit += 1;
+        } else {
+            let mut min_i = 0usize;
+            for i in 1..crit_bonuses.len() {
+                if crit_bonuses[i] < crit_bonuses[min_i] {
+                    min_i = i;
+                }
+            }
+            if g > crit_bonuses[min_i] {
+                crit_bonuses[min_i] = g;
+            }
         }
     };
     let mut fm = union_atk_mask;
@@ -2444,7 +2457,7 @@ fn spell_hall_mode_ok(
                 push_c(g);
             }
             Attack::Unsummon(_) => {
-                if (pers_atk_mask & (1u32 << fi)) != 0 {
+                if (pers_atk_mask & (1u64 << fi)) != 0 {
                     let cap = fr.rem_cap;
                     d_unit = d_unit.saturating_add(u16::from(cap));
                     for _ in 0..cap {
@@ -3257,7 +3270,6 @@ fn try_zero_target_witness(
         }
     }
     let empty_targets = [TargetInfo::default(); MAX_DIRECT_TARGETS];
-    let empty_strikes = [StrikeEntry::default(); MAX_STRIKES];
     let empty_spells = [TargetSpellPlan::default(); MAX_DIRECT_TARGETS];
     let (spec, acts) = realize_and_verify(
         base,
@@ -3267,7 +3279,7 @@ fn try_zero_target_witness(
         &e_fate,
         &empty_targets,
         0,
-        &empty_strikes[..0],
+        &[],
         &empty_spells,
         false,
         None,
@@ -3776,7 +3788,7 @@ struct ZoneDeg1Extra {
     crit_top3: [[u16; 3]; MAX_DIRECT_TARGETS],
     hits_1cast: [bool; MAX_DIRECT_TARGETS],
     /// Bitmask of friendly indices `fi < MAX_UNITS` folded into `zone_deg1` for target `ti`.
-    fi_mask: [u32; MAX_DIRECT_TARGETS],
+    fi_mask: [u64; MAX_DIRECT_TARGETS],
 }
 
 /// Mandatory displacement `Phi` charge configuration for `DispRelaxMode::Zone` (`#324` #3b, `#327`).
@@ -4455,7 +4467,7 @@ fn solve_unified_exact(
             let is_zone_disp_only = zone_wards_opt.is_some()
                 && (ah & (attack_ring(t.cell, fr.range) & !bit(t.cell))) == 0;
             if is_zone_disp_only {
-                zone_deg1.fi_mask[ti] |= 1u32 << fi;
+                zone_deg1.fi_mask[ti] |= 1u64 << fi;
                 if !zone_deg1.hits_1cast[ti]
                     && (ah & zone_attack_ring(target_zone_1cast_bb[ti] & !bit(t.cell), fr.range))
                         != 0
@@ -5907,7 +5919,7 @@ fn plan_exceeds_hand(plan: &[TargetSpellPlan], prof: &CombatSpellProfile, sp: Sp
 }
 
 /// Assign concrete non-colliding destinations `(f_dest, f_exile)` for all friends (fixed + open)
-/// via stack-allocated Kuhn's augmenting-path bipartite matching on `<= 32` friends!
+/// via stack-allocated Kuhn's augmenting-path bipartite matching on `<= MAX_UNITS` friends!
 fn assign_concrete_dests(
     ctx: &UnifiedSearchCtx<'_>,
     strikes: &[StrikeEntry],
@@ -18607,5 +18619,636 @@ mod tests {
             "expected >= 55% average core-size reduction! before={avg_before:.2}, after={avg_after:.2}"
         );
         assert!(n_memo_probe_hits >= 30, "expected DIRECT_DP_MEMO hits on repeated probes");
+    }
+
+    /// Wave 29 Track A (`MAX_UNITS = 64`):
+    /// - Deterministic boundary & 64-bit mask guardrails (`nf == 64`, `ne == 64`, `fi == 63` MSB
+    ///   in `spell_hall_mode_ok` + `crit_bonuses` top-64 + `ZoneDeg1Extra.fi_mask`, `nf == 65` cap
+    ///   escalation, and `DIRECT_DP_MEMO` hit on > 64 fixes).
+    /// - 2,000 randomized late-game `10×10` swarm boards (`33..=64` friends + exact `nf == 64`
+    ///   and `ne == 64` slices) with spells, disp, B3, terrains, and W5 triggers compared against
+    ///   `TurnSat::new_with_spells` + `legal::decide` (`0` false refutes, `exceeded_unit_cap == 0`,
+    ///   every direct witness verified by `sat::verify`, plus speedup vs CaDiCaL on 35–55 unit swarms).
+    #[test]
+    fn w29_max_units_64_swarm_differential_2000() {
+        if NUM_CELLS < 100 {
+            return;
+        }
+        assert_eq!(MAX_UNITS, 64);
+        clear_direct_dp_memo();
+        let roster = test_w6_roster();
+
+        // ── 1. Deterministic `nf == 64` + `fi == 63` MSB in `spell_hall_mode_ok` & `crit_bonuses` ──
+        {
+            // Place 63 Sorcerers (Attack::Unsummon(2) -> 126 `push_c(1)` calls!) at cells `0..63`,
+            // friend `fi == 63` (Flurry4, dmg=4 -> `push_c(4)`) at cell 90, enemy PersTank at cell 91,
+            // enemy Necromancer at cell 99.
+            let mut s = make_base(roster, &[(SpellId::CriticalHit, 1)], 3);
+            s.cells[0] = encode_cell(0, Unit::NECROMANCER);
+            for c in 1..63usize {
+                s.cells[c] = encode_cell(0, Unit::slot(5)); // Sorcerer (`**`, persistent)
+            }
+            let f63 = 90u8;
+            let e_pers = 91u8; // adjacent to 90 on 10x10 hex grid (col 0,row 9 <-> col 1,row 9)
+            let n1 = 99u8;
+            s.cells[f63 as usize] = encode_cell(0, Unit::slot(3)); // Flurry4 (atk 4 flurry)
+            s.cells[e_pers as usize] = encode_cell(1, Unit::slot(4)); // PersTank (def 4, persistent)
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            // Make PersTank require 8 damage? Wait: PersTank has def 4, so let's verify Witness on def 4
+            // with `fi == 63` as the ONLY attacker in range (cells 0..63 are far from row 9)!
+            let mut fixes = Vec::with_capacity(66);
+            for c in 0..63u8 {
+                fixes.push(Fix::Move { cell: c, k: 0 });
+            }
+            fixes.push(Fix::Move { cell: f63, k: 0 });
+            fixes.push(Fix::Fate {
+                cell: e_pers,
+                t: TARGET_KILL,
+            });
+            fixes.push(Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            });
+            let pq = ParsedQuery::parse(&s, &fixes).expect("nf == 64 parse must succeed");
+            assert_eq!(pq.nf, 64);
+            assert_eq!(pq.ne, 2);
+            assert!(!pq.exceeded_unit_cap);
+            assert_eq!(pq.friend_idx[f63 as usize], 63);
+            match try_solve_direct(&s, &fixes) {
+                DirectResult::Witness(spec, acts) => {
+                    assert!(sat_verify(&s, &spec, &acts).is_ok());
+                    assert!(spec_matches_fixes(&spec, &fixes));
+                }
+                _ => panic!("expected direct Witness using fi == 63 Flurry4 on nf == 64 board"),
+            }
+
+            // Now also test `crit_bonuses` top-64 retention when ALL 63 Sorcerers + `fi == 63` Flurry4
+            // can attack `e_pers` (with Flurry4 as the ONLY source of crit +4) AND `e_pers` is a
+            // WardTank (def 5) with 1 Grunt at `fi == 63` vs unreachable need -> Refuted with TurnSat agreement.
+            let mut s_ref = s.clone();
+            s_ref.cells[f63 as usize] = encode_cell(0, Unit::slot(0)); // Grunt atk 1
+            s_ref.cells[e_pers as usize] = encode_cell(1, Unit::slot(2)); // Tank def 5
+            s_ref.spells.as_deref_mut().unwrap().cold_mut().hands[0][SpellId::CriticalHit.index()] =
+                0;
+            match try_solve_direct(&s_ref, &fixes) {
+                DirectResult::Refuted(core) => {
+                    let mut sat = TurnSat::new_with_spells(&s_ref);
+                    assert!(
+                        !matches!(sat.complete(&core), SatResult::Witness(..)),
+                        "nf == 64 Refuted disagreed with TurnSat!"
+                    );
+                }
+                _ => panic!("expected direct Refuted on nf == 64 impossible kill"),
+            }
+        }
+
+        // ── 2. Deterministic `fi == 63` MSB in `ZoneDeg1Extra.fi_mask[ti] |= 1u64 << fi` ──
+        {
+            // Place 63 far friends at cells `0..63`, `fi == 63` (Brute atk 2, fixed stay) at `(6, 9)` = 96,
+            // target Tank (def 5, damaged 3 -> need 2) at `(8, 9)` = 98 (distance 2 from 96 -> disp-only!),
+            // enemy Necro at `(9, 8)` = 89, Stumble in hand -> target CAN be stumbled to `(7, 9)` = 97
+            // and killed by `fi == 63`! Must NOT falsely refute!
+            let mut s = make_base(roster, &[(SpellId::Stumble, 1)], 2);
+            s.cells[0] = encode_cell(0, Unit::NECROMANCER);
+            for c in 1..63usize {
+                s.cells[c] = encode_cell(0, Unit::slot(0));
+            }
+            let f63 = idx(6, 9);
+            let e_tgt = idx(8, 9);
+            let n1 = idx(9, 8);
+            s.cells[f63 as usize] = encode_cell(0, Unit::slot(1)); // Brute atk 2
+            s.cells[e_tgt as usize] = encode_cell(1, Unit::slot(2)); // Tank def 5
+            s.set_damage_on(e_tgt, 3); // need 2 (killable ONLY via Stumble into `fi == 63`'s ring!)
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            let mut fixes = Vec::with_capacity(66);
+            for c in 0..63u8 {
+                fixes.push(Fix::Move { cell: c, k: 0 });
+            }
+            fixes.push(Fix::Move { cell: f63, k: 0 });
+            fixes.push(Fix::Fate {
+                cell: e_tgt,
+                t: TARGET_KILL,
+            });
+            fixes.push(Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            });
+            let pq = ParsedQuery::parse(&s, &fixes).expect("fi == 63 zone parse must succeed");
+            assert_eq!(pq.nf, 64);
+            assert_eq!(pq.friend_idx[f63 as usize], 63);
+            match try_solve_direct(&s, &fixes) {
+                DirectResult::Witness(spec, acts) => {
+                    assert!(sat_verify(&s, &spec, &acts).is_ok());
+                    assert!(spec_matches_fixes(&spec, &fixes));
+                }
+                DirectResult::Refuted(core) => {
+                    panic!("FALSE REFUTE on fi == 63 disp-only ZoneDeg1Extra witness! core={core:?}");
+                }
+                DirectResult::EscalateToSat => {}
+            }
+
+            // Now set damage on `e_tgt` to 1 (need 4 > Brute atk 2) -> UNSAT even with `fi == 63` in zone!
+            let mut s_unsat = s.clone();
+            s_unsat.set_damage_on(e_tgt, 1);
+            match try_solve_direct(&s_unsat, &fixes) {
+                DirectResult::Refuted(core) => {
+                    let mut sat = TurnSat::new_with_spells(&s_unsat);
+                    assert!(!matches!(sat.complete(&core), SatResult::Witness(..)));
+                    assert!(!matches!(
+                        legal_decide_fixes(&s_unsat, &core),
+                        LegalVerdict::Accept(..)
+                    ));
+                }
+                other => panic!(
+                    "expected direct Refuted on fi == 63 disp-only UNSAT, got {:?}",
+                    matches!(other, DirectResult::Witness(..))
+                ),
+            }
+        }
+
+        // ── 3. Deterministic `ne == 64` exact boundary + `nf == 65` cap escalation + >64-fix memo ──
+        {
+            let mut s = make_base(roster, &[(SpellId::Fester, 1)], 2);
+            s.cells[0] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[1] = encode_cell(0, Unit::slot(3)); // Flurry4 at (1,0)
+            // 64 enemies at cells `36..100` (with enemy target at cell 10 = (0,1), adjacent to (1,0)!)
+            s.cells[10] = encode_cell(1, Unit::slot(0)); // Grunt def 3
+            for c in 37..99usize {
+                s.cells[c] = encode_cell(1, Unit::slot(0));
+            }
+            s.cells[99] = encode_cell(1, Unit::NECROMANCER);
+            let mut fixes = Vec::with_capacity(66);
+            fixes.push(Fix::Move { cell: 0, k: 0 });
+            fixes.push(Fix::Move { cell: 1, k: 0 });
+            fixes.push(Fix::Fate {
+                cell: 10,
+                t: TARGET_KILL,
+            });
+            for c in 37..100u8 {
+                fixes.push(Fix::Fate {
+                    cell: c,
+                    t: TARGET_STAY,
+                });
+            }
+            let pq = ParsedQuery::parse(&s, &fixes).expect("ne == 64 parse must succeed");
+            assert_eq!(pq.ne, 64);
+            assert!(!pq.exceeded_unit_cap);
+            let (hits_before, _) = tl_direct_dp_memo_stats();
+            match try_solve_direct(&s, &fixes) {
+                DirectResult::Witness(spec, acts) => {
+                    assert!(sat_verify(&s, &spec, &acts).is_ok());
+                    assert!(spec_matches_fixes(&spec, &fixes));
+                }
+                _ => panic!("expected direct Witness on ne == 64 board"),
+            }
+            // Repeat with reversed 66 fixes (> old 64 cap) -> must hit `DIRECT_DP_MEMO`!
+            let rev_fixes: Vec<Fix> = fixes.iter().copied().rev().collect();
+            assert!(matches!(
+                try_solve_direct(&s, &rev_fixes),
+                DirectResult::Witness(..)
+            ));
+            let (hits_after, _) = tl_direct_dp_memo_stats();
+            assert!(
+                hits_after > hits_before,
+                "expected DIRECT_DP_MEMO hit on 66-fix (>64) swarm query!"
+            );
+
+            // `nf == 65` must set `exceeded_unit_cap == true` and cleanly escalate without panicking.
+            let mut s65 = make_base(roster, &[(SpellId::Fester, 1)], 2);
+            s65.cells[0] = encode_cell(0, Unit::NECROMANCER);
+            for c in 1..65usize {
+                s65.cells[c] = encode_cell(0, Unit::slot(0));
+            }
+            s65.cells[98] = encode_cell(1, Unit::slot(0));
+            s65.cells[99] = encode_cell(1, Unit::NECROMANCER);
+            let fixes65 = [
+                Fix::Fate {
+                    cell: 98,
+                    t: TARGET_KILL,
+                },
+                Fix::Fate {
+                    cell: 99,
+                    t: TARGET_STAY,
+                },
+            ];
+            let pq65 = ParsedQuery::parse(&s65, &fixes65).expect("nf == 65 parse must succeed");
+            assert!(pq65.exceeded_unit_cap);
+            assert!(matches!(
+                try_solve_direct(&s65, &fixes65),
+                DirectResult::EscalateToSat
+            ));
+        }
+
+        // ── 4. 2,000-Board Late-Game `10×10` Swarm Differential & Speedup Suite ──
+        let mut rng = ChaCha8Rng::seed_from_u64(0x2964_5A1F_0064);
+        let combat_spells = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::WildCard,
+            SpellId::Trap,
+            SpellId::CriticalHit,
+            SpellId::ManaWell,
+            SpellId::Repeat,
+            SpellId::ImpendingDoom,
+        ];
+        let b3_spells = [
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::IntoTheVoid,
+            SpellId::UnholyMight,
+        ];
+        let disp_spells = [
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::ForceBack,
+            SpellId::WildCard,
+            SpellId::Trap,
+        ];
+        let w5_banners = [
+            SpellId::Taunt,
+            SpellId::Sticky,
+            SpellId::Absorb,
+            SpellId::Undying,
+            SpellId::SoulCatcher,
+            SpellId::Shield,
+        ];
+        let unit_pool = [
+            Unit::slot(0), // Grunt
+            Unit::slot(1), // Brute
+            Unit::slot(2), // Tank
+            Unit::slot(3), // Flurry4
+            Unit::slot(4), // PersTank
+            Unit::slot(5), // Sorcerer
+            Unit::slot(6), // Runner
+            Unit::slot(7), // LumberingHeavy
+            Unit::slot(8), // Archer
+            Unit::slot(9), // WardTank
+        ];
+
+        // Combat frontline cells in the middle of the 10x10 board, plus backline swarm cells.
+        let mut front_cells = Vec::new();
+        let mut back_cells = Vec::new();
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        for y in 0..10u8 {
+            for x in 0..10u8 {
+                let c = idx(x, y);
+                if c == n0 || c == n1 {
+                    continue;
+                }
+                if (3..=6).contains(&x) && (3..=6).contains(&y) {
+                    front_cells.push(c);
+                } else {
+                    back_cells.push(c);
+                }
+            }
+        }
+
+        const TOTAL_BOARDS: usize = 2000;
+        let mut n_wit = 0usize;
+        let mut n_ref = 0usize;
+        let mut n_esc = 0usize;
+        let mut n_exceeded_cap = 0usize;
+        let mut n_nf64 = 0usize;
+        let mut n_ne64 = 0usize;
+        let mut n_ref_sat_checked = 0usize;
+        let mut n_ref_legal_checked = 0usize;
+
+        // Cold speedup benchmark on `35..=55` unit swarms (`try_solve_direct` vs `TurnSat::new_with_spells`).
+        const BENCH_LIMIT: usize = 120;
+        let mut bench_cnt = 0usize;
+        let mut bench_direct_ns: u128 = 0;
+        let mut bench_sat_ns: u128 = 0;
+
+        for bi in 0..TOTAL_BOARDS {
+            let (want_nf, want_ne) = if bi < 1500 {
+                let nf = rng.gen_range(33..=60usize);
+                let max_ne = (92 - nf).min(36);
+                let ne = rng.gen_range(8..=max_ne.max(8));
+                (nf, ne)
+            } else if bi < 1750 {
+                let ne = rng.gen_range(4..=24usize);
+                (64usize, ne)
+            } else {
+                let nf = rng.gen_range(6..=30usize);
+                (nf, 64usize)
+            };
+
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            let mut add_card = |sp: SpellId| {
+                if let Some(entry) = hand.iter_mut().find(|(id, _)| *id == sp) {
+                    if entry.1 < 2 {
+                        entry.1 += 1;
+                    }
+                } else {
+                    hand.push((sp, 1));
+                }
+            };
+            let n_comb = rng.gen_range(1..=3);
+            for _ in 0..n_comb {
+                add_card(combat_spells[rng.gen_range(0..combat_spells.len())]);
+            }
+            if rng.gen_bool(0.45) {
+                add_card(disp_spells[rng.gen_range(0..disp_spells.len())]);
+            }
+            if rng.gen_bool(0.35) {
+                add_card(b3_spells[rng.gen_range(0..b3_spells.len())]);
+            }
+            let with_terrain = rng.gen_bool(0.20);
+            if with_terrain {
+                add_card(SpellId::Normalize);
+            }
+            let mana = rng.gen_range(-1..=4) as i8;
+            let mut s = make_base(roster, &hand, mana);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            let mut used = bit(n0) | bit(n1);
+
+            // Shuffle frontline and backline pools for deterministic varied placement.
+            let mut front = front_cells.clone();
+            let mut back = back_cells.clone();
+            for i in (1..front.len()).rev() {
+                let j = rng.gen_range(0..=i);
+                front.swap(i, j);
+            }
+            for i in (1..back.len()).rev() {
+                let j = rng.gen_range(0..=i);
+                back.swap(i, j);
+            }
+            let mut fi_front = 0usize;
+            let mut bi_back = 0usize;
+
+            let mut f_front = Vec::new();
+            let mut f_back = Vec::new();
+            let mut e_front = Vec::new();
+            let mut e_back = Vec::new();
+
+            // Place 3..=6 active frontline friends and 2..=5 active frontline enemies.
+            let nf_front_want = rng.gen_range(3..=6usize).min(want_nf - 1);
+            let ne_front_want = rng.gen_range(2..=5usize).min(want_ne - 1);
+
+            for _ in 0..nf_front_want {
+                while fi_front < front.len() && has(used, front[fi_front]) {
+                    fi_front += 1;
+                }
+                if fi_front < front.len() {
+                    let c = front[fi_front];
+                    fi_front += 1;
+                    used |= bit(c);
+                    let u = unit_pool[rng.gen_range(0..unit_pool.len())];
+                    s.cells[c as usize] = encode_cell(0, u);
+                    f_front.push(c);
+                }
+            }
+            for _ in 0..ne_front_want {
+                while fi_front < front.len() && has(used, front[fi_front]) {
+                    fi_front += 1;
+                }
+                if fi_front < front.len() {
+                    let c = front[fi_front];
+                    fi_front += 1;
+                    used |= bit(c);
+                    let u = unit_pool[rng.gen_range(0..unit_pool.len())];
+                    s.cells[c as usize] = encode_cell(1, u);
+                    let def = s.stats_for(1, u).defense;
+                    if def > 1 && rng.gen_bool(0.50) {
+                        s.set_damage_on(c, rng.gen_range(1..def));
+                    }
+                    if rng.gen_bool(0.25) {
+                        let b = w5_banners[rng.gen_range(0..w5_banners.len())];
+                        let base_st = s.stats_for(1, u);
+                        if let Some(sp) = s.spells.as_deref_mut() {
+                            sp.unit_durs[c as usize].apply_spell(&base_st, b);
+                            sp.has_any_dur = true;
+                        }
+                    }
+                    e_front.push(c);
+                }
+            }
+
+            // Fill remaining swarm friends & enemies from backline + leftover frontline cells.
+            let mut pool = Vec::with_capacity(back.len() + front.len());
+            pool.extend_from_slice(&back[bi_back..]);
+            pool.extend_from_slice(&front[fi_front..]);
+            bi_back = pool.len();
+            let mut pi = 0usize;
+
+            let rem_f = (want_nf - 1).saturating_sub(f_front.len());
+            for _ in 0..rem_f {
+                while pi < bi_back && has(used, pool[pi]) {
+                    pi += 1;
+                }
+                if pi < bi_back {
+                    let c = pool[pi];
+                    pi += 1;
+                    used |= bit(c);
+                    let u = unit_pool[rng.gen_range(0..unit_pool.len())];
+                    s.cells[c as usize] = encode_cell(0, u);
+                    f_back.push(c);
+                }
+            }
+            let rem_e = (want_ne - 1).saturating_sub(e_front.len());
+            for _ in 0..rem_e {
+                while pi < bi_back && has(used, pool[pi]) {
+                    pi += 1;
+                }
+                if pi < bi_back {
+                    let c = pool[pi];
+                    pi += 1;
+                    used |= bit(c);
+                    let u = unit_pool[rng.gen_range(0..4)];
+                    s.cells[c as usize] = encode_cell(1, u);
+                    e_back.push(c);
+                }
+            }
+
+            // Optional clearable terrain on an empty frontline or pool hex.
+            if with_terrain && pi < bi_back {
+                let tc = pool[pi];
+                if !has(used, tc) {
+                    let tk = if rng.gen_bool(0.5) {
+                        TerrainKind::Flood
+                    } else {
+                        TerrainKind::Firestorm
+                    };
+                    if let Some(sp) = s.spells.as_deref_mut() {
+                        sp.terrains[tk as usize] = tc;
+                        sp.refresh_has_any_dur();
+                    }
+                }
+            }
+
+            // Build realistic partial (~50%) or complete (~50%) query fixes.
+            let is_complete = rng.gen_bool(0.50);
+            let mut fixes = Vec::with_capacity(want_nf + want_ne);
+            fixes.push(Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            });
+            let n_targets = rng.gen_range(1..=e_front.len().min(3).max(1));
+            for (ei, &ec) in e_front.iter().enumerate() {
+                if ei < n_targets {
+                    let t = if rng.gen_bool(0.25) && s.can_enemy_have_unsummon_fate(ec) {
+                        TARGET_UNSUMMON
+                    } else {
+                        TARGET_KILL
+                    };
+                    fixes.push(Fix::Fate { cell: ec, t });
+                } else if is_complete || rng.gen_bool(0.65) {
+                    fixes.push(Fix::Fate {
+                        cell: ec,
+                        t: TARGET_STAY,
+                    });
+                }
+            }
+            for &ec in &e_back {
+                if is_complete || rng.gen_bool(0.75) {
+                    fixes.push(Fix::Fate {
+                        cell: ec,
+                        t: TARGET_STAY,
+                    });
+                }
+            }
+            if is_complete || rng.gen_bool(0.70) {
+                fixes.push(Fix::Move { cell: n0, k: 0 });
+            }
+            for &fc in &f_front {
+                if is_complete || rng.gen_bool(0.60) {
+                    let k = if rng.gen_bool(0.05) && s.can_exile_piece(fc) {
+                        MOVE_EXILE
+                    } else {
+                        0
+                    };
+                    fixes.push(Fix::Move { cell: fc, k });
+                }
+            }
+            for &fc in &f_back {
+                if is_complete || rng.gen_bool(0.75) {
+                    fixes.push(Fix::Move { cell: fc, k: 0 });
+                }
+            }
+
+            // Verify `ParsedQuery::parse` accepts `<= 64` units with `exceeded_unit_cap == false`!
+            let pq = ParsedQuery::parse(&s, &fixes).expect("generated board must parse cleanly");
+            if pq.exceeded_unit_cap {
+                n_exceeded_cap += 1;
+            }
+            if pq.nf == 64 {
+                n_nf64 += 1;
+            }
+            if pq.ne == 64 {
+                n_ne64 += 1;
+            }
+
+            let clearable_masks = if s.has_any_terrain_or_blockade() {
+                TerrainClearInfo::compute(&s).clearable_masks
+            } else {
+                1
+            };
+            let s_rel_opt = if clearable_masks > 1 {
+                Some(clear_mask_state(
+                    &s,
+                    clearable_terrain_bits_local(clearable_masks),
+                ))
+            } else {
+                None
+            };
+            let s_eval = s_rel_opt.as_ref().unwrap_or(&s);
+
+            let t0 = Instant::now();
+            let res = try_solve_direct(&s, &fixes);
+            let direct_dt = t0.elapsed().as_nanos();
+
+            let is_bench_slice = bench_cnt < BENCH_LIMIT
+                && (35..=55).contains(&pq.nf)
+                && !matches!(res, DirectResult::EscalateToSat);
+            if is_bench_slice {
+                let ts0 = Instant::now();
+                let mut sat_b = TurnSat::new_with_spells(&s);
+                let _ = sat_b.complete(&fixes);
+                let sat_dt = ts0.elapsed().as_nanos();
+                bench_cnt += 1;
+                bench_direct_ns += direct_dt;
+                bench_sat_ns += sat_dt;
+            }
+
+            match res {
+                DirectResult::Witness(spec, acts) => {
+                    n_wit += 1;
+                    assert!(
+                        sat_verify(&s, &spec, &acts).is_ok(),
+                        "board {bi} (nf={}, ne={}): Witness failed sat_verify!",
+                        pq.nf,
+                        pq.ne
+                    );
+                    assert!(
+                        spec_matches_fixes(&spec, &fixes),
+                        "board {bi} (nf={}, ne={}): Witness failed spec_matches_fixes!",
+                        pq.nf,
+                        pq.ne
+                    );
+                }
+                DirectResult::Refuted(core) => {
+                    n_ref += 1;
+                    let mut sat = TurnSat::new_with_spells(s_eval);
+                    let sat_res = sat.complete(&core);
+                    n_ref_sat_checked += 1;
+                    assert!(
+                        !matches!(sat_res, SatResult::Witness(..)),
+                        "board {bi} (nf={}, ne={}): FALSE REFUTE vs TurnSat on core! core={core:?} hand={hand:?} mana={mana}",
+                        pq.nf,
+                        pq.ne
+                    );
+                    let leg_res = legal_decide_fixes(s_eval, &core);
+                    n_ref_legal_checked += 1;
+                    if let LegalVerdict::Accept(plan) = leg_res {
+                        panic!(
+                            "board {bi} (nf={}, ne={}): FALSE REFUTE vs legal::decide on core! core={core:?} hand={hand:?} mana={mana} plan={:?}",
+                            pq.nf,
+                            pq.ne,
+                            plan.actions
+                        );
+                    }
+                }
+                DirectResult::EscalateToSat => {
+                    n_esc += 1;
+                }
+            }
+        }
+
+        let resolved = n_wit + n_ref;
+        let resolved_pct = 100.0 * resolved as f64 / TOTAL_BOARDS as f64;
+        let esc_pct = 100.0 * n_esc as f64 / TOTAL_BOARDS as f64;
+        let avg_direct_us = if bench_cnt > 0 {
+            (bench_direct_ns as f64 / bench_cnt as f64) / 1000.0
+        } else {
+            0.0
+        };
+        let avg_sat_us = if bench_cnt > 0 {
+            (bench_sat_ns as f64 / bench_cnt as f64) / 1000.0
+        } else {
+            0.0
+        };
+        let speedup = if avg_direct_us > 0.0 {
+            avg_sat_us / avg_direct_us
+        } else {
+            0.0
+        };
+
+        eprintln!(
+            "[w29_max_units_64_swarm_diff_2000] boards={TOTAL_BOARDS} (nf==64: {n_nf64}, ne==64: {n_ne64}) | exceeded_unit_cap={n_exceeded_cap} | direct={resolved}/{TOTAL_BOARDS} ({resolved_pct:.1}%: wit={n_wit}, ref={n_ref}) escalate={n_esc} ({esc_pct:.1}%) | checked_ref(TurnSat={n_ref_sat_checked}, legal={n_ref_legal_checked}) 0 false refutes | bench(35..=55, n={bench_cnt}): direct={avg_direct_us:.1}us vs CaDiCaL={avg_sat_us:.1}us ({speedup:.1}x speedup)"
+        );
+
+        assert_eq!(
+            n_exceeded_cap, 0,
+            "exceeded_unit_cap must be 0 for all <= 64 unit swarm boards!"
+        );
+        assert!(n_nf64 >= 200, "expected >= 200 boards at exact nf == 64 boundary, got {n_nf64}");
+        assert!(n_ne64 >= 200, "expected >= 200 boards at exact ne == 64 boundary, got {n_ne64}");
+        assert!(
+            resolved_pct >= 65.0,
+            "expected >= 65% direct resolution on 33..=64 unit swarms, got {resolved_pct:.1}%"
+        );
     }
 }
