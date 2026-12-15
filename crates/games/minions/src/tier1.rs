@@ -88,7 +88,7 @@ pub enum SpecialTurn {
 
 /// Runtime interior-lattice drop policy under `spells_enabled && !t2_feedback`
 /// (`T1_DROP_INTERIOR`): `0` = off (`compact_cold` only), `1` = Rule A exact only
-/// (exhausted `widen_done`; default), `2` = Rule A + Rule B (cold low-visit `n <= 8`).
+/// (exhausted `widen_done`; default), `2` = Rule A + Rule B (cold low-visit interior nodes).
 fn t1_drop_interior_mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
@@ -99,18 +99,55 @@ fn t1_drop_interior_mode() -> u8 {
     })
 }
 
+/// Revisit-safe Rule-B cooldown policy for `T1_DROP_INTERIOR=2` (`T1_DROP_INTERIOR_SAFE`):
+/// `1` (or unset, default) = Rule B only drops cold one-shot interior lattices (`n <= 4`,
+/// idle `>= 32 + 2*n`; once dropped & revisited/rebuilt, requires extended grace idle
+/// `>= 128 + 16*n`), preventing `n = 5..8` contenders from thrashing back to `age 0`.
+/// `0` = legacy Wave-32 Rule B (`n <= 8`, idle `>= 32 + 2*n`).
+fn t1_drop_interior_safe() -> bool {
+    static SAFE: OnceLock<bool> = OnceLock::new();
+    *SAFE.get_or_init(|| {
+        env_var("T1_DROP_INTERIOR_SAFE")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .is_none_or(|v| v != 0)
+    })
+}
+
+const DEFAULT_K4_PROG_OPEN_START: u32 = 6;
+const DEFAULT_K4_PROG_OPEN_STEP: u32 = 4;
+
 /// Progressive `K=4` Ply-1 world opening start threshold (`T1_K4_PROG_OPEN`):
 /// `0` = off (open all `K` worlds eagerly from visit 2),
-/// `1` (or unset, default) = `4` (keep `w_0` active for `c.n < 4`, then open `w_1` at `c.n >= 4`,
-/// `w_2` at `c.n >= 6`, `w_3` at `c.n >= 8`, ...),
-/// `>= 2` = custom opening threshold `start` (`w_k` opens at `c.n >= start + 2*(k - 1)`).
+/// `1` (or unset, default) = `6` (keep `w_0` active for `c.n < 6`, then open `w_1` at `c.n >= 6`,
+/// `w_2` at `c.n >= 10`, `w_3` at `c.n >= 14`, ... with default `T1_K4_PROG_STEP=4`),
+/// `>= 2` = custom opening threshold `start` (`w_k` opens at `c.n >= start + step*(k - 1)`).
+/// Set `T1_K4_PROG_OPEN=4 T1_K4_PROG_STEP=2` to restore Wave-32 `4/6/8`.
 fn t1_k4_prog_open_start() -> u32 {
     static START: OnceLock<u32> = OnceLock::new();
     *START.get_or_init(|| {
         env_var("T1_K4_PROG_OPEN")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
-            .map_or(4, |v| if v == 1 { 4 } else { v })
+            .map_or(DEFAULT_K4_PROG_OPEN_START, |v| {
+                if v == 1 {
+                    DEFAULT_K4_PROG_OPEN_START
+                } else {
+                    v
+                }
+            })
+    })
+}
+
+/// Progressive `K=4` Ply-1 world opening visit stride (`T1_K4_PROG_STEP`):
+/// unset (default) = `4` (`6/10/14` with default `start=6`), `2` restores Wave-32 stride (`4/6/8`).
+fn t1_k4_prog_open_step() -> u32 {
+    static STEP: OnceLock<u32> = OnceLock::new();
+    *STEP.get_or_init(|| {
+        env_var("T1_K4_PROG_STEP")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map_or(DEFAULT_K4_PROG_OPEN_STEP, |v| v.max(1))
     })
 }
 
@@ -1301,6 +1338,9 @@ pub struct T1Node {
     last_visit: u32,
     /// True after [`Lattice::compact_cold`] has freed this interior node's rebuildable caches.
     compacted: bool,
+    /// True after [`Tier1::drop_interior_lattice`] has dropped this interior node's lattice at
+    /// least once (used by revisit-safe Rule B to give rebuilt lattices a longer grace window).
+    lat_dropped: bool,
     /// How this child was discovered (`ORIGIN_LATTICE`, `ORIGIN_REUSE`, `ORIGIN_MUTANT`,
     /// `ORIGIN_BURST`, `ORIGIN_FRONTIER`, `ORIGIN_RESET_LETHAL`, `ORIGIN_RESIGN`).
     pub(crate) origin: u8,
@@ -2174,6 +2214,12 @@ pub struct Tier1 {
     /// Test-only override for `T1_K4_PROG_OPEN` (`None` = env default, `Some(0)` = off, `Some(s)` = start threshold `s`).
     #[cfg(test)]
     k4_prog_open_start: Option<u32>,
+    /// Test-only override for `T1_K4_PROG_STEP` (`None` = env default, `Some(step)` = custom stride).
+    #[cfg(test)]
+    k4_prog_open_step: Option<u32>,
+    /// Test-only override for `T1_DROP_INTERIOR_SAFE` (`None` = env default).
+    #[cfg(test)]
+    drop_interior_safe: Option<bool>,
     /// Test-only counter of Ply-1 (`parent.is_chance`) `ensure_node_lattice` allocations.
     #[cfg(test)]
     ply1_lattices_built: u64,
@@ -2871,6 +2917,7 @@ impl Tier1 {
             cache: None,
             last_visit: 0,
             compacted: false,
+            lat_dropped: false,
             origin: ORIGIN_LATTICE,
             burst_promoted: 0,
             same_side: false,
@@ -2932,6 +2979,10 @@ impl Tier1 {
             legacy_own_first_w1: false,
             #[cfg(test)]
             k4_prog_open_start: None,
+            #[cfg(test)]
+            k4_prog_open_step: None,
+            #[cfg(test)]
+            drop_interior_safe: None,
             #[cfg(test)]
             ply1_lattices_built: 0,
         }
@@ -3209,6 +3260,7 @@ impl Tier1 {
         r.pending = 0;
         r.widening = 0;
         r.compacted = false;
+        r.lat_dropped = false;
         if let Some(l) = r.lattice.as_mut() {
             l.post_cache_cap = 4096;
         }
@@ -3326,7 +3378,7 @@ impl Tier1 {
             order.extend(self.nodes[order[i] as usize].children.iter().copied());
             i += 1;
         }
-        let mut v = std::collections::HashMap::with_capacity(order.len());
+        let mut v = HashMap::with_capacity(order.len());
         for &y in order.iter().rev() {
             let nd = &self.nodes[y as usize];
             let own = nd.log.first().map_or(nd.q(), |e| f64::from(e.1));
@@ -3402,8 +3454,7 @@ impl Tier1 {
             return;
         }
         let budget = self.params.widen_budget;
-        let mut groups: std::collections::HashMap<u32, Vec<&mut Visit>> =
-            std::collections::HashMap::new();
+        let mut groups: HashMap<u32, Vec<&mut Visit>> = HashMap::new();
         for v in vis.iter_mut() {
             if v.pre.is_some() || v.work > budget {
                 continue;
@@ -3423,7 +3474,7 @@ impl Tier1 {
             })
             .collect();
         // biggest groups first, dealt round robin
-        jobs.sort_by_key(|j| std::cmp::Reverse(j.2.len()));
+        jobs.sort_by_key(|j| Reverse(j.2.len()));
         let mut chunks: Vec<Vec<(u32, Box<Lattice>, Vec<&mut Visit>)>> =
             (0..w.min(jobs.len())).map(|_| Vec::new()).collect();
         let nc = chunks.len();
@@ -3433,16 +3484,15 @@ impl Tier1 {
         let c2 = self.params.c2;
         let p0 = self.params.clone();
         let back: Vec<(u32, Box<Lattice>)> = lat_pool(w).install(|| {
-            use rayon::prelude::*;
             let hs: Vec<Vec<(u32, Box<Lattice>)>> = chunks
                 .into_par_iter()
                 .map(|mut chunk| {
                     let p = &p0;
                     {
-                        crate::steps::set_no_handoff_tl(p.no_handoff);
-                        crate::steps::set_dp_tl(p.dp);
-                        crate::lattice::set_spawn_inherit_tl(p.spawn_inherit);
-                        crate::lattice::set_nnue_walk_tl(p.nnue_walk);
+                        set_no_handoff_tl(p.no_handoff);
+                        set_dp_tl(p.dp);
+                        set_spawn_inherit_tl(p.spawn_inherit);
+                        set_nnue_walk_tl(p.nnue_walk);
                         set_t1_nnue_tl(p.t1_nnue);
                         for (_, l, vs) in chunk.iter_mut() {
                             for v in vs.iter_mut() {
@@ -5992,6 +6042,17 @@ impl Tier1 {
         }
         self.nodes[t as usize].cache = None;
         self.nodes[t as usize].compacted = false;
+        self.nodes[t as usize].lat_dropped = true;
+    }
+
+    /// Active revisit-safe Rule-B cooldown toggle (`T1_DROP_INTERIOR_SAFE`, default `true`).
+    #[inline]
+    fn drop_interior_safe_enabled(&self) -> bool {
+        #[cfg(test)]
+        if let Some(safe) = self.drop_interior_safe {
+            return safe;
+        }
+        t1_drop_interior_safe()
     }
 
     /// Drop or compact cold/exhausted interior lattices (`t != 0`) that have zero in-flight
@@ -6001,8 +6062,11 @@ impl Tier1 {
     /// `latgen` energy groups are never emitted) with `!t2_feedback` and no active
     /// `deep_core_pools[t]`:
     /// - **Rule A (exhausted):** if `nd.widen_done`, drop `nd.lattice = None` immediately.
-    /// - **Rule B (cold low-visit):** if `nd.n <= 8` and idle `>= 32 + 2 * nd.n`, drop
-    ///   `nd.lattice = None` (`ensure_node_lattice` reconstructs & re-seeds `taken_pos` on revisit).
+    /// - **Rule B (cold low-visit):** when `T1_DROP_INTERIOR_SAFE=1` (default), drops only cold
+    ///   one-shot interior lattices (`nd.n <= 4`, idle `>= 32 + 2 * nd.n`; once dropped &
+    ///   revisited/rebuilt, requires extended grace idle `>= 128 + 16 * nd.n`) instead of
+    ///   thrashing `n = 5..8` contenders back to `age 0`. When `T1_DROP_INTERIOR_SAFE=0`,
+    ///   restores legacy Wave-32 Rule B (`nd.n <= 8`, idle `>= 32 + 2 * nd.n`).
     ///
     /// Remaining interior lattices (including non-spell games) fall back to `compact_cold()`
     /// after `min(256, 64 + 4 * nd.n)` idle visits (exempting top-K root children when
@@ -6018,6 +6082,8 @@ impl Tier1 {
         let is_spells = self.nodes[0].state.base.spells_enabled;
         let can_drop_exhausted = is_spells && !self.params.t2_feedback && drop_mode >= 1;
         let can_drop_cold = can_drop_exhausted && drop_mode >= 2;
+        let drop_cold_safe = self.drop_interior_safe_enabled();
+        let drop_cold_max_n = if drop_cold_safe { 4u32 } else { 8u32 };
         let protect_k = if is_spells {
             0
         } else {
@@ -6047,7 +6113,7 @@ impl Tier1 {
             if !protected.is_empty() && protected.binary_search(&t).is_ok() {
                 continue;
             }
-            let (widening, inflight, widen_done, n, last_visit, compacted) = {
+            let (widening, inflight, widen_done, n, last_visit, compacted, lat_dropped) = {
                 let nd = &self.nodes[idx];
                 (
                     nd.widening,
@@ -6056,6 +6122,7 @@ impl Tier1 {
                     nd.n,
                     nd.last_visit,
                     nd.compacted,
+                    nd.lat_dropped,
                 )
             };
             if widening != 0 || inflight != 0 {
@@ -6067,8 +6134,12 @@ impl Tier1 {
                     self.stats.interior_lat_dropped_exhausted += 1;
                     continue;
                 }
-                if can_drop_cold && n <= 8 {
-                    let drop_cooldown = 32u32.saturating_add(n.saturating_mul(2));
+                if can_drop_cold && n <= drop_cold_max_n {
+                    let drop_cooldown = if drop_cold_safe && lat_dropped {
+                        128u32.saturating_add(n.saturating_mul(16))
+                    } else {
+                        32u32.saturating_add(n.saturating_mul(2))
+                    };
                     if now.saturating_sub(last_visit) >= drop_cooldown {
                         self.drop_interior_lattice(t);
                         self.stats.interior_lat_dropped_cold += 1;
@@ -6098,16 +6169,26 @@ impl Tier1 {
         t1_k4_prog_open_start()
     }
 
+    /// Active progressive-opening visit stride for root chance nodes (`>= 1`).
+    #[inline]
+    fn k4_prog_open_step_size(&self) -> u32 {
+        #[cfg(test)]
+        if let Some(step) = self.k4_prog_open_step {
+            return step.max(1);
+        }
+        t1_k4_prog_open_step()
+    }
+
     /// Select the world child to visit under chance node `nd` using progressive `K=4` world
-    /// opening (`T1_K4_PROG_OPEN`):
+    /// opening (`T1_K4_PROG_OPEN` / `T1_K4_PROG_STEP`):
     /// - When disabled (`start == 0`) or `k_len <= 1`, uses stratified min-`n` round-robin across
     ///   all `K` worlds.
-    /// - When enabled (default `start == 4`), keeps `w_0` active for `nd.n < start`, progressively
-    ///   unlocks `w_1` at `start`, `w_2` at `start + 2`, `w_3` at `start + 4` (routing newly
-    ///   unlocked `n == 1` worlds immediately and keeping intermediate odd visits on `w_0` so
-    ///   sibling worlds stay on cheap visit-1 shared injection without premature lattice allocs),
-    ///   and switches to full balanced min-`n` round-robin across all `K` worlds once all `K`
-    ///   worlds are unlocked (`nd.n >= start + 2 * (k_len - 2)`).
+    /// - When enabled (default `start == 6`, `step == 4`), keeps `w_0` active for `nd.n < start`,
+    ///   progressively unlocks `w_1` at `start` (`6`), `w_2` at `start + step` (`10`), `w_3` at
+    ///   `start + 2*step` (`14`), routing newly unlocked `n == 1` worlds immediately and keeping
+    ///   intermediate visits on `w_0` so sibling worlds stay on cheap visit-1 shared injection
+    ///   without premature lattice allocs, and switches to full balanced min-`n` round-robin
+    ///   across all `K` worlds once all `K` worlds are unlocked (`nd.n >= start + step*(k_len - 2)`).
     #[inline]
     fn chance_select_world(&self, nd: &T1Node) -> u32 {
         let k_len = nd.children.len();
@@ -6126,10 +6207,11 @@ impl Tier1 {
             }
             return best_wk;
         }
+        let step = self.k4_prog_open_step_size();
         let mut open = if nd.n < start {
             1usize
         } else {
-            (2 + ((nd.n - start) / 2) as usize).min(k_len)
+            (2 + ((nd.n - start) / step) as usize).min(k_len)
         };
         if open < k_len
             && (0..open).all(|i| self.nodes[nd.children[i] as usize].terminal.is_some())
@@ -8670,6 +8752,7 @@ impl Tier1 {
                 cache: None,
                 last_visit: self.visits_done,
                 compacted: false,
+                lat_dropped: false,
                 origin: ORIGIN_SHARED,
                 burst_promoted: 0,
                 same_side,
@@ -8770,10 +8853,11 @@ impl Tier1 {
             self.ply1_lattices_built += 1;
         }
         if t > 0
-            && self.nodes[t as usize]
-                .children
-                .iter()
-                .any(|&c| self.nodes[c as usize].snap_logp().is_some())
+            && (self.nodes[t as usize].lat_dropped
+                || self.nodes[t as usize]
+                    .children
+                    .iter()
+                    .any(|&c| self.nodes[c as usize].snap_logp().is_some()))
         {
             self.stats.interior_lat_rebuilt += 1;
         }
@@ -9038,6 +9122,7 @@ impl Tier1 {
                     cache: None,
                     last_visit: self.visits_done,
                     compacted: false,
+                    lat_dropped: false,
                     origin: ORIGIN_LATTICE,
                     burst_promoted: 0,
                     same_side: w_same,
@@ -9116,6 +9201,7 @@ impl Tier1 {
             cache: None,
             last_visit: self.visits_done,
             compacted: false,
+            lat_dropped: false,
             origin: ORIGIN_LATTICE,
             burst_promoted: 0,
             same_side,
@@ -9359,6 +9445,7 @@ impl Tier1 {
             cache: None,
             last_visit: self.visits_done,
             compacted: false,
+            lat_dropped: false,
             origin,
             burst_promoted: 0,
             same_side,
@@ -9576,6 +9663,7 @@ impl Tier1 {
                             cache: None,
                             last_visit: self.visits_done,
                             compacted: false,
+                            lat_dropped: false,
                             origin: ORIGIN_RESIGN,
                             burst_promoted: 0,
                             same_side: false,
@@ -14587,6 +14675,7 @@ mod tests {
                 cache: None,
                 last_visit: 0,
                 compacted: false,
+                lat_dropped: false,
                 origin: ORIGIN_LATTICE,
                 burst_promoted: 0,
                 same_side: false,
@@ -16730,6 +16819,7 @@ mod tests {
                     cache: None,
                     last_visit: n,
                     compacted: false,
+                    lat_dropped: false,
                     origin: ORIGIN_LATTICE,
                     burst_promoted: 0,
                     same_side: false,
@@ -17213,6 +17303,7 @@ mod tests {
                     cache: None,
                     last_visit: n,
                     compacted: false,
+                    lat_dropped: false,
                     origin: ORIGIN_LATTICE,
                     burst_promoted: 0,
                     same_side: false,
@@ -17735,6 +17826,7 @@ mod tests {
                     cache: None,
                     last_visit: n,
                     compacted: false,
+                    lat_dropped: false,
                     origin: ORIGIN_LATTICE,
                     burst_promoted: 0,
                     same_side: false,
@@ -20186,12 +20278,12 @@ mod spell_chance_node_tests {
                 cn.q_for_parent(),
                 exact_mean
             );
-            // Progressive K=4 world opening keeps low-visit nodes bounded (w_0 warms up first
-            // up to n_0=5 while w_1..w_3 unlock at c.n=4,6,8) and deep PV nodes (`cn.n >= 17`)
-            // stratified within <= 1 visit across all K worlds.
+            // Progressive K=4 world opening (`6/10/14`) keeps low-visit nodes bounded (w_0 warms up
+            // first up to n_0=11 while w_1..w_3 unlock at c.n=6,10,14) and deep PV nodes
+            // (`cn.n >= 41`) stratified within <= 1 visit across all K worlds.
             let min_wn = cn.children.iter().map(|&wk| t1.nodes[wk as usize].n).min().unwrap();
             let max_wn = cn.children.iter().map(|&wk| t1.nodes[wk as usize].n).max().unwrap();
-            let max_spread = if cn.n >= 17 { 1 } else { 4 };
+            let max_spread = if cn.n >= 41 { 1 } else { 10 };
             assert!(
                 max_wn - min_wn <= max_spread,
                 "chance node world visits (c.n={}) must stay stratified within {max_spread}: min={min_wn} max={max_wn}",
@@ -21094,11 +21186,11 @@ mod cross_world_share_tests {
             let mut t1 = Tier1::new(StepState::begin(&base.with_spell_cold(&worlds[0]), 55), params);
             t1.set_root_spell_worlds(worlds.clone());
 
-            // 1a. Serial warmup (32 visits so top root children cross `c.n >= 4` under progressive
-            //     `K=4` opening with `pw_c = 1.5` and equal `ConstEval` children): exercises
+            // 1a. Serial warmup (64 visits so top root children cross `c.n >= 6` under progressive
+            //     `K=4` opening `6/10/14` with `pw_c = 1.5` and equal `ConstEval` children): exercises
             //     deferred depth-1 lattices (`w_1..w_3` inject `ORIGIN_SHARED` while
             //     `lattice.is_none()`) and `priors(wk)` + `ensure_en_cache` on a deferred lattice!
-            t1.run(&ConstEval, 32)
+            t1.run(&ConstEval, 64)
                 .unwrap_or_else(|e| panic!("{label}: serial warmup failed: {e}"));
             let mut saw_deferred_priors = 0usize;
             for &cid in &t1.nodes[0].children {
@@ -21390,15 +21482,15 @@ mod cross_world_share_tests {
         assert_eq!(t1.nodes[w0 as usize].children.len(), 1);
         assert!(t1.chance_pools.get(&c).is_some_and(|p| !p.entries.is_empty()));
 
-        // Visit 3 (`c.n == 3`): under progressive `K=4` opening (`start = 4`), `w_0` warms up
-        // a 2nd turn while `w_1` remains untouched & lazy (`lattice == None`, `is_lazy_turn()`).
-        t1.run(&WorldDistinctEval, 1).unwrap();
-        assert_eq!(t1.nodes[w0 as usize].children.len(), 2);
+        // Visits 3..5 (`c.n == 3..5`): under progressive `K=4` opening (`start = 6`), `w_0` warms up
+        // while `w_1` remains untouched & lazy (`lattice == None`, `is_lazy_turn()`).
+        t1.run(&WorldDistinctEval, 3).unwrap();
+        assert!(t1.nodes[w0 as usize].children.len() >= 2);
         assert!(t1.nodes[w1 as usize].children.is_empty());
         assert!(t1.nodes[w1 as usize].lattice.is_none());
         assert!(t1.nodes[w1 as usize].state.is_lazy_turn());
 
-        // Visit 4 (`c.n == 4`) unlocks `w_1`:
+        // Visit 6 (`c.n == 6`) unlocks `w_1`:
         // - If `w_0` published a compatible 0-spell turn, `w_1` injects ORIGIN_SHARED WITHOUT
         //   allocating `w_1`'s lattice or turn lists, and evaluates `w_1`'s OWN head value (0.81 != 0.27)!
         // - If all of `w_0`'s turns required Shield (absent from `w_1`), `w_1` cleanly falls back to its own lattice!
@@ -21727,7 +21819,7 @@ mod cross_world_share_tests {
             params,
         );
         t1.set_root_spell_worlds(worlds);
-        t1.run(&ConstEval, 16).unwrap();
+        t1.run(&ConstEval, 4).unwrap();
 
         let cid = t1.nodes[0].children[0];
         assert!(t1.nodes[cid as usize].is_chance);
@@ -21739,7 +21831,7 @@ mod cross_world_share_tests {
                 let wn = &t1.nodes[wk as usize];
                 wn.lattice.is_some()
                     && !wn.widen_done
-                    && wn.n <= 8
+                    && wn.n <= 4
                     && !wn.children.is_empty()
             })
             .expect("depth-1 world child with live lattice and >= 1 child");
@@ -21820,6 +21912,122 @@ mod cross_world_share_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rule_b_revisit_safe_protects_contenders_and_rebuilt_lattices_with_legacy_toggle() {
+        let base = make_wave22_sweep_spell_state(0x3304_0001);
+        let worlds = base.sample_spell_worlds(4, 0x3304_0002);
+        let mut params = T1Params::default();
+        params.spells_det_k = 4;
+        params.cross_world_share = true;
+        params.backup_p = 16.0;
+        params.pw_c = 2.0;
+        params.pw_alpha = 0.5;
+        params.pw_c_deep = 3.0;
+        params.pw_alpha_deep = 0.5;
+        params.t2_take = true;
+        params.ply_dedup = true;
+        params.value_prior_tau = 100.0;
+
+        let mut t1 = Tier1::new(
+            StepState::begin(&base.with_spell_cold(&worlds[0]), 0x3304_0003),
+            params,
+        );
+        t1.set_root_spell_worlds(worlds);
+        t1.drop_interior_safe = Some(true);
+        t1.run(&ConstEval, 48).unwrap();
+
+        let live: Vec<u32> = (1..t1.nodes.len() as u32)
+            .filter(|&i| {
+                let nd = &t1.nodes[i as usize];
+                nd.lattice.is_some() && !nd.children.is_empty() && nd.terminal.is_none()
+            })
+            .collect();
+        assert!(
+            live.len() >= 3,
+            "expected >= 3 live interior lattices, got {}",
+            live.len()
+        );
+        let t_oneshot = live[0];
+        let t_contender = live[1];
+        let t_contender8 = live[2];
+
+        let base_now = 1000u32;
+        for nd in t1.nodes.iter_mut() {
+            nd.last_visit = base_now;
+            nd.widen_done = false;
+            nd.widening = 0;
+            nd.inflight = 0;
+            nd.compacted = false;
+            nd.lat_dropped = false;
+        }
+        // One-shot cold node (`n == 4`, `!lat_dropped`): drops at idle = 40 (`32 + 2*4`).
+        t1.nodes[t_oneshot as usize].n = 4;
+        t1.nodes[t_oneshot as usize].last_visit = base_now - 40;
+        // Contender nodes (`n == 6` and `n == 8`): protected from Rule B under safe mode!
+        t1.nodes[t_contender as usize].n = 6;
+        t1.nodes[t_contender as usize].last_visit = base_now - 500;
+        t1.nodes[t_contender8 as usize].n = 8;
+        t1.nodes[t_contender8 as usize].last_visit = base_now - 500;
+
+        t1.sweep_cold_interior_lattices_mode(base_now, 2);
+        assert!(
+            t1.nodes[t_oneshot as usize].lattice.is_none(),
+            "safe Rule B must still drop cold n <= 4 one-shot lattice"
+        );
+        assert!(t1.nodes[t_oneshot as usize].lat_dropped);
+        assert!(
+            t1.nodes[t_contender as usize].lattice.is_some(),
+            "safe Rule B must NOT thrash n == 6 contender lattice back to age 0"
+        );
+        assert!(
+            t1.nodes[t_contender as usize].compacted,
+            "safe Rule B keeps n == 6 contender warm via compact_cold fallback"
+        );
+        assert!(
+            t1.nodes[t_contender8 as usize].lattice.is_some(),
+            "safe Rule B must NOT thrash n == 8 contender lattice back to age 0"
+        );
+
+        // Recreate/revisit `t_oneshot` (`lat_dropped == true`, `n == 4`):
+        // must NOT re-drop at short cooldown (40) or 191; only drops at extended grace 192 (`128 + 16*4`)!
+        t1.ensure_node_lattice(t_oneshot).unwrap();
+        assert!(t1.nodes[t_oneshot as usize].lattice.is_some());
+        assert!(t1.nodes[t_oneshot as usize].lat_dropped);
+        t1.nodes[t_oneshot as usize].n = 4;
+        t1.nodes[t_oneshot as usize].last_visit = base_now;
+        t1.sweep_cold_interior_lattices_mode(base_now + 40, 2);
+        assert!(
+            t1.nodes[t_oneshot as usize].lattice.is_some(),
+            "revisited lattice must NOT re-drop at short idle=40"
+        );
+        t1.sweep_cold_interior_lattices_mode(base_now + 191, 2);
+        assert!(
+            t1.nodes[t_oneshot as usize].lattice.is_some(),
+            "revisited lattice must stay live before extended grace 128 + 16*4 = 192"
+        );
+        t1.sweep_cold_interior_lattices_mode(base_now + 192, 2);
+        assert!(
+            t1.nodes[t_oneshot as usize].lattice.is_none(),
+            "revisited lattice drops once idle reaches extended grace 192"
+        );
+
+        // Legacy Wave-32 toggle (`T1_DROP_INTERIOR_SAFE=0`): restores `n <= 8` & `32 + 2*n` cooldown!
+        t1.drop_interior_safe = Some(false);
+        t1.ensure_node_lattice(t_oneshot).unwrap();
+        t1.nodes[t_oneshot as usize].n = 4;
+        t1.nodes[t_oneshot as usize].last_visit = base_now;
+        t1.nodes[t_contender8 as usize].last_visit = base_now;
+        t1.sweep_cold_interior_lattices_mode(base_now + 48, 2);
+        assert!(
+            t1.nodes[t_oneshot as usize].lattice.is_none(),
+            "legacy toggle must drop rebuilt n=4 at idle=48 >= 40"
+        );
+        assert!(
+            t1.nodes[t_contender8 as usize].lattice.is_none(),
+            "legacy toggle must drop n=8 at idle=48 >= 48"
+        );
     }
 
     #[test]
@@ -22779,12 +22987,13 @@ mod cross_world_share_tests {
             t_leg.set_root_spell_worlds(worlds.clone());
             t_leg.run(&MaterialEval, visits).unwrap();
 
-            // Wave-32 T5 progressive `K=4` + lazy shared-turn injection.
+            // Wave-33 T4 progressive `K=4` (`6/10/14`) + lazy shared-turn injection.
             let mut t_new = Tier1::new(
                 StepState::begin(&base.with_spell_cold(&worlds[0]), salt),
                 make_params(),
             );
-            t_new.k4_prog_open_start = Some(4);
+            t_new.k4_prog_open_start = Some(6);
+            t_new.k4_prog_open_step = Some(4);
             t_new.set_root_spell_worlds(worlds.clone());
             t_new.run(&MaterialEval, visits).unwrap();
 
@@ -22903,8 +23112,8 @@ mod cross_world_share_tests {
             "expected Ply-1 ensure_node_lattice reduction even under spell-biased MaterialEval: {leg_ply1_lats} -> {new_ply1_lats}"
         );
         assert!(
-            new_shared_inj >= 25,
-            "expected >= 25 ORIGIN_SHARED injections across 54 K=4 searches, got {new_shared_inj}"
+            new_shared_inj >= 10,
+            "expected >= 10 ORIGIN_SHARED injections across 54 K=4 searches under 6/10/14 schedule, got {new_shared_inj}"
         );
         assert_eq!(
             new_shared_rej, 0,
@@ -22965,7 +23174,8 @@ mod cross_world_share_tests {
                 StepState::begin(&base.with_spell_cold(&worlds[0]), salt),
                 make_wide_params(),
             );
-            t_new.k4_prog_open_start = Some(4);
+            t_new.k4_prog_open_start = Some(6);
+            t_new.k4_prog_open_step = Some(4);
             t_new.set_root_spell_worlds(worlds);
             t_new.run(&ConstEval, 96).unwrap();
 
@@ -23202,7 +23412,8 @@ mod cross_world_share_tests {
                 StepState::begin(&base.with_spell_cold(&skew_worlds[0]), 0x3205_0099),
                 params,
             );
-            t_par.k4_prog_open_start = Some(4);
+            t_par.k4_prog_open_start = Some(6);
+            t_par.k4_prog_open_step = Some(4);
             t_par.set_root_spell_worlds(skew_worlds.clone());
             t_par.run_inflight(&WorldSkewEval, 28, inflight).unwrap();
 
@@ -23258,12 +23469,14 @@ mod cross_world_share_tests {
     #[test]
     fn k4_progressive_opening_lazy_non_pv_and_full_pv_convergence() {
         // Verify:
-        // 1. Non-PV chance nodes (`c.n < 4`) keep `w_1..w_3` at `n == 1`, `lattice == None`,
-        //    and `state.is_lazy_turn() == true`.
-        // 2. Focused PV chance node progressively opens `w_0` (`c.n < 4`), `w_1` (`c.n >= 4`),
-        //    `w_2` (`c.n >= 6`), `w_3` (`c.n >= 8`), and ALL 4 worlds open their own full spell
-        //    lattices by `c.n >= 10` with zero hidden-info leakage & exact `1/K` `Q_chance`.
-        // 3. Disabling via `k4_prog_open_start = Some(0)` restores eager round-robin opening.
+        // 1. Default `6/10/14` schedule (`start=6, step=4`): non-PV chance nodes (`c.n < 6`) keep
+        //    `w_1..w_3` at `n == 1`, `lattice == None`, and `state.is_lazy_turn() == true`.
+        // 2. Focused PV chance node progressively opens `w_0` (`c.n < 6`), `w_1` (`c.n >= 6`),
+        //    `w_2` (`c.n >= 10`), `w_3` (`c.n >= 14`), and ALL 4 worlds open their own full spell
+        //    lattices by `c.n >= 17` and balance within 1 visit with zero hidden-info leakage &
+        //    exact `1/K` `Q_chance`.
+        // 3. Wave-32 override (`start=4, step=2`) restores `4/6/8` schedule bit-for-bit.
+        // 4. Disabling via `k4_prog_open_start = Some(0)` restores eager round-robin opening.
         let mut base = make_wave22_sweep_spell_state(0x3205_0010);
         base.turn = 4;
         base.money = [4, 4];
@@ -23287,7 +23500,7 @@ mod cross_world_share_tests {
             worlds.push(Arc::new(c));
         }
 
-        // 1) Wide search: verify EVERY chance node with `c.n < 4` leaves `w_1..w_3` untouched & lazy.
+        // 1) Wide search: verify EVERY chance node with `c.n < 6` leaves `w_1..w_3` untouched & lazy.
         let mut wide_p = T1Params::default();
         wide_p.spells_det_k = 4;
         wide_p.cross_world_share = true;
@@ -23302,7 +23515,8 @@ mod cross_world_share_tests {
             StepState::begin(&base.with_spell_cold(&worlds[0]), 0x3205_0012),
             wide_p,
         );
-        t_wide.k4_prog_open_start = Some(4);
+        t_wide.k4_prog_open_start = Some(6);
+        t_wide.k4_prog_open_step = Some(4);
         t_wide.set_root_spell_worlds(worlds.clone());
         t_wide.run(&ConstEval, 48).unwrap();
 
@@ -23313,7 +23527,7 @@ mod cross_world_share_tests {
                 continue;
             }
             assert_eq!(cn.children.len(), 4);
-            if cn.n < 4 {
+            if cn.n < 6 {
                 checked_non_pv += 1;
                 for &wk in &cn.children[1..] {
                     let wn = &t_wide.nodes[wk as usize];
@@ -23335,13 +23549,13 @@ mod cross_world_share_tests {
         }
         assert!(
             checked_non_pv >= 3,
-            "expected >= 3 non-PV chance nodes with c.n < 4 in wide search, got {checked_non_pv}"
+            "expected >= 3 non-PV chance nodes with c.n < 6 in wide search, got {checked_non_pv}"
         );
 
-        // 2) Single-child PV schedule step-by-step verification:
-        //    c.n=3 -> [3,1,1,1], c.n=4 -> [3,2,1,1], c.n=5 -> [4,2,1,1],
-        //    c.n=6 -> [4,2,2,1], c.n=7 -> [5,2,2,1], c.n=8 -> [5,2,2,2],
-        //    c.n=11 -> [5,3,3,3] (all 4 own spell lattices open!), c.n=17 -> [5,5,5,5]!
+        // 2) Single-child PV schedule step-by-step verification for default `6/10/14` (`start=6, step=4`):
+        //    c.n=5 -> [5,1,1,1], c.n=6 -> [5,2,1,1], c.n=9 -> [8,2,1,1],
+        //    c.n=10 -> [8,2,2,1], c.n=13 -> [11,2,2,1], c.n=14 -> [11,2,2,2],
+        //    c.n=17 -> [11,3,3,3] (all 4 own spell lattices open!), c.n=41 -> [11,11,11,11]!
         let mut pv_p = T1Params::default();
         pv_p.spells_det_k = 4;
         pv_p.cross_world_share = true;
@@ -23356,14 +23570,15 @@ mod cross_world_share_tests {
             StepState::begin(&base.with_spell_cold(&worlds[0]), 0x3205_0013),
             pv_p.clone(),
         );
-        t_pv.k4_prog_open_start = Some(4);
+        t_pv.k4_prog_open_start = Some(6);
+        t_pv.k4_prog_open_step = Some(4);
         t_pv.set_root_spell_worlds(worlds.clone());
 
-        // Visit 1 creates c (c.n=1); visits 2..3 keep only w_0 active (`c.n=3`).
-        t_pv.run(&ConstEval, 3).unwrap();
+        // Visit 1 creates c (c.n=1); visits 2..5 keep only w_0 active (`c.n=5`).
+        t_pv.run(&ConstEval, 5).unwrap();
         let cid = t_pv.nodes[0].children[0];
         let wids = t_pv.nodes[cid as usize].children.clone();
-        assert_eq!(t_pv.nodes[cid as usize].n, 3);
+        assert_eq!(t_pv.nodes[cid as usize].n, 5);
         let ns = |t: &Tier1| -> [u32; 4] {
             [
                 t.nodes[wids[0] as usize].n,
@@ -23372,41 +23587,50 @@ mod cross_world_share_tests {
                 t.nodes[wids[3] as usize].n,
             ]
         };
-        assert_eq!(ns(&t_pv), [3, 1, 1, 1]);
+        assert_eq!(ns(&t_pv), [5, 1, 1, 1]);
         for &wk in &wids[1..] {
             assert!(t_pv.nodes[wk as usize].lattice.is_none());
             assert!(t_pv.nodes[wk as usize].state.is_lazy_turn());
         }
 
-        // +2 visits -> c.n=5: w_1 unlocked at c.n=4, odd visit c.n=5 stays on w_0, w_2..w_3 lazy!
-        t_pv.run(&ConstEval, 2).unwrap();
-        assert_eq!(t_pv.nodes[cid as usize].n, 5);
-        assert_eq!(ns(&t_pv), [4, 2, 1, 1]);
+        // +1 visit -> c.n=6: w_1 unlocked; +3 visits -> c.n=9: intermediate visits stay on w_0, w_2..w_3 lazy!
+        t_pv.run(&ConstEval, 1).unwrap();
+        assert_eq!(t_pv.nodes[cid as usize].n, 6);
+        assert_eq!(ns(&t_pv), [5, 2, 1, 1]);
+        t_pv.run(&ConstEval, 3).unwrap();
+        assert_eq!(t_pv.nodes[cid as usize].n, 9);
+        assert_eq!(ns(&t_pv), [8, 2, 1, 1]);
         for &wk in &wids[2..] {
             assert!(t_pv.nodes[wk as usize].lattice.is_none());
             assert!(t_pv.nodes[wk as usize].state.is_lazy_turn());
         }
 
-        // +2 visits -> c.n=7: w_2 unlocked at c.n=6, odd visit c.n=7 stays on w_0, w_3 still lazy!
-        t_pv.run(&ConstEval, 2).unwrap();
-        assert_eq!(t_pv.nodes[cid as usize].n, 7);
-        assert_eq!(ns(&t_pv), [5, 2, 2, 1]);
+        // +1 visit -> c.n=10: w_2 unlocked; +3 visits -> c.n=13: w_3 still lazy!
+        t_pv.run(&ConstEval, 1).unwrap();
+        assert_eq!(t_pv.nodes[cid as usize].n, 10);
+        assert_eq!(ns(&t_pv), [8, 2, 2, 1]);
+        t_pv.run(&ConstEval, 3).unwrap();
+        assert_eq!(t_pv.nodes[cid as usize].n, 13);
+        assert_eq!(ns(&t_pv), [11, 2, 2, 1]);
         assert!(t_pv.nodes[wids[3] as usize].lattice.is_none());
         assert!(t_pv.nodes[wids[3] as usize].state.is_lazy_turn());
 
-        // +4 visits -> c.n=11 (PV move >= 8): ALL 4 worlds open their own full spell lattices!
-        t_pv.run(&ConstEval, 4).unwrap();
-        assert_eq!(t_pv.nodes[cid as usize].n, 11);
-        assert_eq!(ns(&t_pv), [5, 3, 3, 3]);
-        // +6 visits -> c.n=17: all 4 worlds fully balanced within <= 1 visit!
-        t_pv.run(&ConstEval, 6).unwrap();
+        // +1 visit -> c.n=14: w_3 unlocked! +3 visits -> c.n=17: ALL 4 worlds open own spell lattices!
+        t_pv.run(&ConstEval, 1).unwrap();
+        assert_eq!(t_pv.nodes[cid as usize].n, 14);
+        assert_eq!(ns(&t_pv), [11, 2, 2, 2]);
+        t_pv.run(&ConstEval, 3).unwrap();
         assert_eq!(t_pv.nodes[cid as usize].n, 17);
+        assert_eq!(ns(&t_pv), [11, 3, 3, 3]);
+        // +24 visits -> c.n=41: all 4 worlds fully balanced within <= 1 visit!
+        t_pv.run(&ConstEval, 24).unwrap();
+        assert_eq!(t_pv.nodes[cid as usize].n, 41);
         let pv_ns = ns(&t_pv);
         let min_n = *pv_ns.iter().min().unwrap();
         let max_n = *pv_ns.iter().max().unwrap();
         assert!(
-            min_n >= 5 && max_n - min_n <= 1,
-            "PV move c.n=17 must balance all 4 worlds within 1: {pv_ns:?}"
+            min_n >= 11 && max_n - min_n <= 1,
+            "PV move c.n=41 must balance all 4 worlds within 1: {pv_ns:?}"
         );
         let expected_mean: f64 = wids
             .iter()
@@ -23443,7 +23667,34 @@ mod cross_world_share_tests {
             }
         }
 
-        // 3) Toggle OFF (`k4_prog_open_start = Some(0)`): by `c.n == 5`, all 4 worlds are visited `[2,2,2,2]`.
+        // 3) Wave-32 override (`T1_K4_PROG_OPEN=4`, `T1_K4_PROG_STEP=2`): restores `4/6/8` schedule!
+        let mut t_w32 = Tier1::new(
+            StepState::begin(&base.with_spell_cold(&worlds[0]), 0x3205_0013),
+            pv_p.clone(),
+        );
+        t_w32.k4_prog_open_start = Some(4);
+        t_w32.k4_prog_open_step = Some(2);
+        t_w32.set_root_spell_worlds(worlds.clone());
+        t_w32.run(&ConstEval, 3).unwrap();
+        let cid_w32 = t_w32.nodes[0].children[0];
+        let wids_w32 = t_w32.nodes[cid_w32 as usize].children.clone();
+        let ns_w32 = |t: &Tier1| -> [u32; 4] {
+            [
+                t.nodes[wids_w32[0] as usize].n,
+                t.nodes[wids_w32[1] as usize].n,
+                t.nodes[wids_w32[2] as usize].n,
+                t.nodes[wids_w32[3] as usize].n,
+            ]
+        };
+        assert_eq!(ns_w32(&t_w32), [3, 1, 1, 1]);
+        t_w32.run(&ConstEval, 2).unwrap();
+        assert_eq!(ns_w32(&t_w32), [4, 2, 1, 1]);
+        t_w32.run(&ConstEval, 2).unwrap();
+        assert_eq!(ns_w32(&t_w32), [5, 2, 2, 1]);
+        t_w32.run(&ConstEval, 1).unwrap();
+        assert_eq!(ns_w32(&t_w32), [5, 2, 2, 2]);
+
+        // 4) Toggle OFF (`k4_prog_open_start = Some(0)`): by `c.n == 5`, all 4 worlds are visited `[2,2,2,2]`.
         let mut t_off = Tier1::new(
             StepState::begin(&base.with_spell_cold(&worlds[0]), 0x3205_0013),
             pv_p,

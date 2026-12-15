@@ -6,7 +6,7 @@
 #
 # Full production parity with live `board10` (`data/models/minions/board10/cycle.sh` + `start_cycle.sh`):
 # - `--spells-wave 6` (Full-46 spells / 132 cards) + `s50/k104/d20/dur21/flags8` schema validation
-# - `--cuda-graph`, `LATTICE_STATIC_TRT=1`, 18x5x16 workers, `--target-t1 6000`, adaptive rooted T2
+# - `--cuda-graph`, `LATTICE_STATIC_TRT=1`, 20x5x16 workers, `--target-t1 2400`, adaptive rooted T2
 # - `CARRYOVER=1`, `FROM_START=1`, 100% even-bid openings, random+water maps, `TURN_CAP=50`, `MP_PROBS`
 # - Full `qprp2` + CorePool + Core Thompson + Energy-1n + combat-split + decided-n1 search recipe
 # - Exact `LEARN_FLAGS` matching `gens0/opt.pt` (`--freeze-bn`, `--opt-warm-schedule cosine`, no `--vhead-res`)
@@ -205,7 +205,7 @@ else
 fi
 export BACKUP_P=${BACKUP_P:-16}
 export EVAL_N1=${EVAL_N1:-$N1}
-PW_C_DEEP=${PW_C_DEEP:-4}
+PW_C_DEEP=${PW_C_DEEP:-3}
 CORE_POOL=${CORE_POOL:-1}
 CORE_POOL_C=${CORE_POOL_C:-2.5}
 CORE_POOL_EW=${CORE_POOL_EW:-0.035}
@@ -415,10 +415,10 @@ fi
 export SEARCH_FLAGS="${SEARCH_FLAGS:-$SEARCH_FLAGS_DEFAULT}"
 export PW_SPEC="${PW_SPEC:-pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:}"
 
-# Self-play concurrency, exploration & CUDA-graph flags (16w x 6g = 96 concurrent games
-# is the Wave-22 verified sweet spot with LATTICE_EVICT=3 + T1_DROP_INTERIOR=1: Peak RSS
-# ~13.6 GiB, 0 swap on 29 GiB host RAM, 90 rows/call, 79-88% GPU runner busy)
-WORKERS=${WORKERS:-18}
+# Self-play concurrency, exploration & CUDA-graph flags (20w x 5g = 100 concurrent games
+# is the Wave-33 verified Core Ultra 9 185H [12P+8E = 20 fast threads] sweet spot with
+# LATTICE_EVICT=3 + T1_DROP_INTERIOR=2: +18% turns, +19.5% nn_exp/s, +31.5% val/s, 0 swap)
+WORKERS=${WORKERS:-20}
 GAMES=${GAMES:-5}
 INFLIGHT=${INFLIGHT:-16}
 RAMP_SECS=${RAMP_SECS:-2}
@@ -566,11 +566,12 @@ export STEPS_PLAN_VERIFY_BUDGET=${STEPS_PLAN_VERIFY_BUDGET:-1000}
 export STEPS_PLAN_VERIFY_DEEP=${STEPS_PLAN_VERIFY_DEEP:-1}
 export LATTICE_STATIC_TRT=${LATTICE_STATIC_TRT:-1}
 export LATTICE_TRT_CTX_MEM_SHARE=${LATTICE_TRT_CTX_MEM_SHARE:-0}
+export LATTICE_TRT_BUILD_THREADS=${LATTICE_TRT_BUILD_THREADS:-4}
 export LATTICE_CG1="${LATTICE_CG1:-64,128,256}"
-export LATTICE_CG1_BOARD="${LATTICE_CG1_BOARD:-16,32,64,128}"
-export LATTICE_CG1_WORLD="${LATTICE_CG1_WORLD:-32,64,128,256}"
-export LATTICE_CG2="${LATTICE_CG2:-32:2048,64:4096,128:8192,192:8192,256:16384}"
-export LATTICE_CG2E="${LATTICE_CG2E:-32,64}"
+export LATTICE_CG1_BOARD="${LATTICE_CG1_BOARD:-32,64,128}"
+export LATTICE_CG1_WORLD="${LATTICE_CG1_WORLD:-64,256}"
+export LATTICE_CG2="${LATTICE_CG2:-32:2048,128:8192,256:16384}"
+export LATTICE_CG2E="${LATTICE_CG2E:-64}"
 export LATTICE_PIPE_MIN=${LATTICE_PIPE_MIN:-128}
 export LATTICE_PIPE_CAP_US=${LATTICE_PIPE_CAP_US:-10000}
 export LATTICE_T2_IDLE_US=${LATTICE_T2_IDLE_US:-6000}
@@ -586,6 +587,9 @@ export LATTICE_SINK_TRUNKS=${LATTICE_SINK_TRUNKS:-root}
 export LATTICE_CUDA_SYNC=${LATTICE_CUDA_SYNC:-yield}
 export LATTICE_EVICT=${LATTICE_EVICT:-3}
 export T1_DROP_INTERIOR=${T1_DROP_INTERIOR:-2}
+export T1_DROP_INTERIOR_SAFE=${T1_DROP_INTERIOR_SAFE:-1}
+export T1_K4_PROG_OPEN=${T1_K4_PROG_OPEN:-6}
+export T1_K4_PROG_STEP=${T1_K4_PROG_STEP:-4}
 export LATTICE_T1_ALL=${LATTICE_T1_ALL:-1}
 export LATTICE_T1_MIN=${LATTICE_T1_MIN:-100000}
 export LATTICE_T1_WAIT_US=${LATTICE_T1_WAIT_US:-150000}

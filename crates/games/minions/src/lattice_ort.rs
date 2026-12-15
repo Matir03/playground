@@ -338,6 +338,20 @@ impl TrtModelRole {
             _ => TrtModelRole::T2,
         }
     }
+
+    /// Relative compile cost for Step-1 serial ORT `"trt.plugins"` bootstrap (smaller = lighter).
+    /// Bootstrapping the lightest active role (`T1World`, ~3s) registers global plugins before
+    /// fanning out heavier roles (`T1Board`, `T2`, `T1`) across parallel build threads.
+    #[inline]
+    const fn bootstrap_rank(self) -> u8 {
+        match self {
+            TrtModelRole::T1World => 0,
+            TrtModelRole::T2Energy => 1,
+            TrtModelRole::T2 => 2,
+            TrtModelRole::T1Board => 3,
+            TrtModelRole::T1 => 4,
+        }
+    }
 }
 
 const FNV1A64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -9586,20 +9600,53 @@ pub fn t2_cache_snapshot() -> [u64; 4] {
 /// Max parallel threads for deserializing cached TensorRT bucket sessions
 /// (`LATTICE_TRT_LOAD_THREADS`, default `4`, bounded to keep peak host/GPU RAM safe on 0-swap hosts).
 fn trt_load_threads() -> usize {
-    env::var("LATTICE_TRT_LOAD_THREADS")
+    env_var("LATTICE_TRT_LOAD_THREADS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4)
         .max(1)
 }
 
-/// Parallel cold static TRT engine build threads (`LATTICE_TRT_BUILD_THREADS`, default `2`; `1` = serial).
-fn trt_build_threads() -> usize {
+/// Optional `LATTICE_TRT_BUILD_THREADS` override (`None` when unset or invalid).
+fn trt_build_threads_env() -> Option<usize> {
     env_var("LATTICE_TRT_BUILD_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(2)
-        .max(1)
+        .map(|n| n.max(1))
+}
+
+/// Resolve parallel cold static TRT engine build threads for `plans`:
+/// - When ALL active roles (`n_buckets > 0`) are `warm_ro` (zero timing-cache writes or GPU
+///   tactic profiling contention; `4 × 256 MiB = 1 GiB` fits easily in 8 GiB VRAM), defaults to
+///   `4` and honors `LATTICE_TRT_BUILD_THREADS` directly.
+/// - When ANY active role is cold (writing/profiling timing cache, or timing cache disabled),
+///   defaults to `2` and caps at `<= 2` to prevent GPU profiling contention and VRAM spikes.
+fn resolve_trt_build_threads(plans: &[StaticRolePlan], env_override: Option<usize>) -> usize {
+    let mut has_active = false;
+    let mut all_warm_ro = true;
+    for p in plans {
+        if p.n_buckets > 0 {
+            has_active = true;
+            if !p.warm {
+                all_warm_ro = false;
+                break;
+            }
+        }
+    }
+    if !has_active {
+        return 1;
+    }
+    if all_warm_ro {
+        env_override.unwrap_or(4).max(1)
+    } else {
+        env_override.unwrap_or(2).clamp(1, 2)
+    }
+}
+
+/// Parallel cold static TRT engine build threads (`LATTICE_TRT_BUILD_THREADS`: default `4` when
+/// all active roles are `warm_ro`, capped to `<= 2` when any active role is cold-writing timing cache).
+fn trt_build_threads(plans: &[StaticRolePlan]) -> usize {
+    resolve_trt_build_threads(plans, trt_build_threads_env())
 }
 
 const COLD_PARALLEL_MAX_WORKSPACE_BYTES: usize = 256 << 20;
@@ -9777,15 +9824,28 @@ enum ColdWorkItem {
     WarmBucket { role_idx: usize, bucket_idx: usize },
 }
 
+/// Pick the lightest active role (`n_buckets > 0`, minimal [`TrtModelRole::bootstrap_rank`],
+/// ties broken by `plans` index) to run Step-1 serial plugin bootstrap before parallel fan-out.
+fn select_bootstrap_role_idx(plans: &[StaticRolePlan]) -> Option<usize> {
+    plans
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.n_buckets > 0)
+        .min_by_key(|&(idx, p)| (p.role.bootstrap_rank(), idx))
+        .map(|(idx, _)| idx)
+}
+
 /// Build static TensorRT bucket sessions across roles without ever clobbering timing caches:
-/// - Always builds the first active bucket serially on the calling thread so ORT registers
-///   its global `"trt.plugins"` domain once before any worker thread runs.
+/// - Always builds bucket 0 of the lightest active role (e.g. `t1world`, ~3s) serially on the
+///   calling thread so ORT registers its global `"trt.plugins"` domain once before any worker
+///   thread runs, minimizing serial startup stall.
 /// - Cold roles (`!plan.warm`) build ALL their buckets serially into a per-role private
 ///   staging directory (optionally seeded from a compatible sibling/legacy cache) and
 ///   atomically commit to `plan.role_tc` only after every bucket succeeds. Distinct cold
 ///   roles may still run in parallel across `max_threads` with zero timing-cache collision.
-/// - Warm roles (`plan.warm`) fan out individual buckets across `max_threads` using private
-///   per-worker read-only copies of `plan.role_tc` and never overwrite `plan.role_tc`.
+/// - Warm roles (`plan.warm`) fan out individual buckets across `max_threads` (in `plans`
+///   heavy-first LPT order) using private per-worker read-only copies of `plan.role_tc` and
+///   never overwrite `plan.role_tc`.
 fn build_cold_static_by_role<T, F>(
     plans: &[StaticRolePlan],
     mk: &F,
@@ -9795,7 +9855,7 @@ where
     T: Send,
     F: Fn(TrtModelRole, usize, Option<&Path>, Option<usize>) -> Result<T> + Sync,
 {
-    let Some(first_active) = plans.iter().position(|p| p.n_buckets > 0) else {
+    let Some(boot_idx) = select_bootstrap_role_idx(plans) else {
         let empty_out = (0..plans.len()).map(|_| Vec::new()).collect();
         let reports = plans
             .iter()
@@ -9840,9 +9900,9 @@ where
     let committed: Vec<AtomicBool> = plans.iter().map(|_| AtomicBool::new(false)).collect();
     let role_elapsed_ms: Vec<AtomicU64> = plans.iter().map(|_| AtomicU64::new(0)).collect();
 
-    // Step 1: Bootstrap bucket 0 of `first_active` serially on the calling thread.
+    // Step 1: Bootstrap bucket 0 of the lightest active role (`boot_idx`) serially on the calling thread.
     {
-        let p0 = &plans[first_active];
+        let p0 = &plans[boot_idx];
         let t0 = Instant::now();
         let s0 = if p0.warm {
             if let Some(ref tc) = p0.role_tc {
@@ -9858,29 +9918,30 @@ where
                 mk(p0.role, 0, None, None)?
             }
         } else {
-            let td = stage_dirs[first_active].as_ref().map(|g| g.0.as_path());
+            let td = stage_dirs[boot_idx].as_ref().map(|g| g.0.as_path());
             let sess = mk(p0.role, 0, td, None)?;
             if p0.n_buckets == 1 && p0.all_buckets_need_build {
-                if let (Some(ref stage), Some(ref tc)) = (&stage_dirs[first_active], &p0.role_tc) {
+                if let (Some(ref stage), Some(ref tc)) = (&stage_dirs[boot_idx], &p0.role_tc) {
                     if commit_timing_files_atomic(&stage.0, tc) {
-                        committed[first_active].store(true, Release);
+                        committed[boot_idx].store(true, Release);
                     }
                 }
             }
             sess
         };
-        outputs[first_active].lock().unwrap()[0] = Some(s0);
-        role_elapsed_ms[first_active].fetch_add(t0.elapsed().as_millis() as u64, Relaxed);
+        outputs[boot_idx].lock().unwrap()[0] = Some(s0);
+        role_elapsed_ms[boot_idx].fetch_add(t0.elapsed().as_millis() as u64, Relaxed);
     }
 
     // Step 2: Queue cold roles first (serial per role, parallel across distinct roles),
-    // followed by warm per-bucket work items (read-only copies, never writing back).
+    // followed by warm per-bucket work items in `plans` heavy-first order (read-only copies,
+    // never writing back).
     let mut work: Vec<ColdWorkItem> = Vec::new();
     for (r_idx, p) in plans.iter().enumerate() {
         if p.n_buckets == 0 || p.warm {
             continue;
         }
-        let start_bucket = if r_idx == first_active { 1 } else { 0 };
+        let start_bucket = if r_idx == boot_idx { 1 } else { 0 };
         if start_bucket < p.n_buckets {
             work.push(ColdWorkItem::ColdRole {
                 role_idx: r_idx,
@@ -9892,7 +9953,7 @@ where
         if p.n_buckets == 0 || !p.warm {
             continue;
         }
-        let start_bucket = if r_idx == first_active { 1 } else { 0 };
+        let start_bucket = if r_idx == boot_idx { 1 } else { 0 };
         for bucket_idx in start_bucket..p.n_buckets {
             work.push(ColdWorkItem::WarmBucket {
                 role_idx: r_idx,
@@ -10625,7 +10686,6 @@ impl Graphs {
                     .all(|&(b, t)| trt_cache_has_engine(&t2_cache_path(b, t)))
                 && b2e.iter().all(|&b| trt_cache_has_engine(&t2e_cache_path(b))));
         let (s1_list, s1_board_list, s1_world_list, s2_list, s2e_list) = if static_cold {
-            let build_threads = trt_build_threads();
             let legacy_ok = trt_opts_sig.is_default_fp16();
             let make_plan = |role: TrtModelRole,
                              onnx_name: &str,
@@ -10709,6 +10769,8 @@ impl Graphs {
                         .all(|&b| !trt_cache_has_engine(&t2e_cache_path(b))),
                 ),
             ];
+            let build_threads = trt_build_threads(&plans);
+            let boot_tag = select_bootstrap_role_idx(&plans).map_or("none", |i| plans[i].role.tag());
             let total_engines: usize = plans.iter().map(|p| p.n_buckets).sum();
             let status_desc: Vec<String> = plans
                 .iter()
@@ -10727,7 +10789,7 @@ impl Graphs {
                 })
                 .collect();
             eprintln!(
-                "trt_timing_cache: cold static build ({total_engines} engines, threads={build_threads}): {}",
+                "trt_timing_cache: cold static build ({total_engines} engines, threads={build_threads}, boot={boot_tag}): {}",
                 status_desc.join(" ")
             );
             let t_cold = Instant::now();
@@ -24619,6 +24681,269 @@ mod tests {
         assert!(find_cold_role_seed_dir(&target, &prefix, None).is_none());
 
         let _ = remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trt_cold_bootstrap_selects_lightest_t1world_before_t1board() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = temp_dir().join(format!("lattice_ort_boot_light_{}_{stamp}", process_id()));
+        let tc_board = root.join("t1board");
+        let tc_t2 = root.join("t2");
+        let tc_world = root.join("t1world");
+        let tc_t2e = root.join("t2e");
+        for d in [&tc_board, &tc_t2, &tc_world, &tc_t2e] {
+            create_dir_all(d).unwrap();
+            write_file(d.join("cache_sm89.timing"), b"WARM").unwrap();
+        }
+
+        // Production heavy-first `plans` order: `[T1(0), T1Board(3), T2(3), T1World(2), T2Energy(1)]`.
+        let plans = [
+            StaticRolePlan {
+                role: TrtModelRole::T1,
+                n_buckets: 0,
+                role_tc: None,
+                warm: false,
+                seed_dir: None,
+                all_buckets_need_build: false,
+            },
+            StaticRolePlan {
+                role: TrtModelRole::T1Board,
+                n_buckets: 3,
+                role_tc: Some(tc_board.clone()),
+                warm: true,
+                seed_dir: None,
+                all_buckets_need_build: true,
+            },
+            StaticRolePlan {
+                role: TrtModelRole::T2,
+                n_buckets: 3,
+                role_tc: Some(tc_t2.clone()),
+                warm: true,
+                seed_dir: None,
+                all_buckets_need_build: true,
+            },
+            StaticRolePlan {
+                role: TrtModelRole::T1World,
+                n_buckets: 2,
+                role_tc: Some(tc_world.clone()),
+                warm: true,
+                seed_dir: None,
+                all_buckets_need_build: true,
+            },
+            StaticRolePlan {
+                role: TrtModelRole::T2Energy,
+                n_buckets: 1,
+                role_tc: Some(tc_t2e.clone()),
+                warm: true,
+                seed_dir: None,
+                all_buckets_need_build: true,
+            },
+        ];
+        assert_eq!(select_bootstrap_role_idx(&plans), Some(3));
+
+        // Verify Step 1 runs `T1World` bucket 0 serially BEFORE any other bucket starts,
+        // and Step 2 fans out remaining 8 buckets across `threads=4` in `plans` order.
+        let calls: Mutex<Vec<(TrtModelRole, usize, Option<usize>)>> = Mutex::new(Vec::new());
+        let boot_done = AtomicBool::new(false);
+        let (sessions, reports) = build_cold_static_by_role(
+            &plans,
+            &|role, idx, _td, ws_cap| {
+                if role == TrtModelRole::T1World && idx == 0 {
+                    assert!(ws_cap.is_none(), "Step-1 bootstrap runs serially without ws_cap");
+                    calls.lock().unwrap().push((role, idx, ws_cap));
+                    boot_done.store(true, Release);
+                } else {
+                    assert!(
+                        boot_done.load(Acquire),
+                        "Step-2 build ({role:?}, {idx}) must not start before Step-1 t1world[0] finishes"
+                    );
+                    assert_eq!(ws_cap, Some(COLD_PARALLEL_MAX_WORKSPACE_BYTES));
+                    calls.lock().unwrap().push((role, idx, ws_cap));
+                }
+                Ok((role, idx))
+            },
+            4,
+        )
+        .unwrap();
+
+        let recorded = calls.into_inner().unwrap();
+        assert_eq!(recorded.len(), 9);
+        assert_eq!(
+            recorded[0],
+            (TrtModelRole::T1World, 0, None),
+            "lightest-first Step-1 bootstrap must select t1world[0] before t1board"
+        );
+        // Output vectors stay aligned with `plans` order (`[T1, T1Board, T2, T1World, T2Energy]`).
+        assert!(sessions[0].is_empty());
+        assert_eq!(
+            sessions[1],
+            vec![
+                (TrtModelRole::T1Board, 0),
+                (TrtModelRole::T1Board, 1),
+                (TrtModelRole::T1Board, 2),
+            ]
+        );
+        assert_eq!(
+            sessions[2],
+            vec![
+                (TrtModelRole::T2, 0),
+                (TrtModelRole::T2, 1),
+                (TrtModelRole::T2, 2),
+            ]
+        );
+        assert_eq!(
+            sessions[3],
+            vec![(TrtModelRole::T1World, 0), (TrtModelRole::T1World, 1)]
+        );
+        assert_eq!(sessions[4], vec![(TrtModelRole::T2Energy, 0)]);
+        assert_eq!(reports.len(), 5);
+
+        // Fallback priority when lighter roles are absent: T1World -> T2Energy -> T2 -> T1Board -> T1.
+        let mut fallback = plans;
+        fallback[3].n_buckets = 0; // no T1World
+        assert_eq!(select_bootstrap_role_idx(&fallback), Some(4)); // T2Energy
+        fallback[4].n_buckets = 0; // no T2Energy
+        assert_eq!(select_bootstrap_role_idx(&fallback), Some(2)); // T2
+        fallback[2].n_buckets = 0; // no T2
+        assert_eq!(select_bootstrap_role_idx(&fallback), Some(1)); // T1Board
+        fallback[1].n_buckets = 0;
+        fallback[0].n_buckets = 2; // only monolithic T1
+        assert_eq!(select_bootstrap_role_idx(&fallback), Some(0)); // T1
+        fallback[0].n_buckets = 0;
+        assert_eq!(select_bootstrap_role_idx(&fallback), None);
+
+        // Single-bucket cold T1World commits its timing file right in Step 1.
+        let tc_cold_w = root.join("cold_single_world");
+        let cold_single = [
+            StaticRolePlan {
+                role: TrtModelRole::T1Board,
+                n_buckets: 2,
+                role_tc: Some(tc_board.clone()),
+                warm: true,
+                seed_dir: None,
+                all_buckets_need_build: true,
+            },
+            StaticRolePlan {
+                role: TrtModelRole::T1World,
+                n_buckets: 1,
+                role_tc: Some(tc_cold_w.clone()),
+                warm: false,
+                seed_dir: None,
+                all_buckets_need_build: true,
+            },
+        ];
+        assert_eq!(select_bootstrap_role_idx(&cold_single), Some(1));
+        let (cs, cr) = build_cold_static_by_role(
+            &cold_single,
+            &|role, idx, td, _ws| {
+                if role == TrtModelRole::T1World {
+                    let d = td.expect("cold world stage dir");
+                    write_file(d.join("cache_sm89.timing"), b"COLD_WORLD_B0")?;
+                }
+                Ok((role, idx))
+            },
+            2,
+        )
+        .unwrap();
+        assert_eq!(cs[1], vec![(TrtModelRole::T1World, 0)]);
+        assert!(cr[1].committed);
+        assert_eq!(
+            read_to_string(tc_cold_w.join("cache_sm89.timing")).unwrap(),
+            "COLD_WORLD_B0"
+        );
+
+        let _ = remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trt_build_threads_respects_warm_ro_vs_cold_safety() {
+        let mk_plan = |role: TrtModelRole, n_buckets: usize, warm: bool| StaticRolePlan {
+            role,
+            n_buckets,
+            role_tc: (n_buckets > 0).then(|| PathBuf::from("/tmp/tc")),
+            warm,
+            seed_dir: None,
+            all_buckets_need_build: true,
+        };
+
+        // 1. All active roles are `warm_ro` (inactive `T1 { n_buckets: 0, warm: false }` ignored!):
+        //    default = 4, explicit env override honored (1, 2, 3, 4).
+        let all_warm = [
+            mk_plan(TrtModelRole::T1, 0, false),
+            mk_plan(TrtModelRole::T1Board, 3, true),
+            mk_plan(TrtModelRole::T2, 3, true),
+            mk_plan(TrtModelRole::T1World, 2, true),
+            mk_plan(TrtModelRole::T2Energy, 1, true),
+        ];
+        assert_eq!(resolve_trt_build_threads(&all_warm, None), 4);
+        assert_eq!(resolve_trt_build_threads(&all_warm, Some(4)), 4);
+        assert_eq!(resolve_trt_build_threads(&all_warm, Some(3)), 3);
+        assert_eq!(resolve_trt_build_threads(&all_warm, Some(2)), 2);
+        assert_eq!(resolve_trt_build_threads(&all_warm, Some(1)), 1);
+
+        // 2. Any active role cold-writing timing cache (even just 1 of 4 active roles):
+        //    default = 2, and `LATTICE_TRT_BUILD_THREADS=4` is capped to 2 for timing-cache safety!
+        let mixed_cold = [
+            mk_plan(TrtModelRole::T1, 0, false),
+            mk_plan(TrtModelRole::T1Board, 3, true),
+            mk_plan(TrtModelRole::T2, 3, false),
+            mk_plan(TrtModelRole::T1World, 2, true),
+            mk_plan(TrtModelRole::T2Energy, 1, true),
+        ];
+        assert_eq!(resolve_trt_build_threads(&mixed_cold, None), 2);
+        assert_eq!(resolve_trt_build_threads(&mixed_cold, Some(4)), 2);
+        assert_eq!(resolve_trt_build_threads(&mixed_cold, Some(3)), 2);
+        assert_eq!(resolve_trt_build_threads(&mixed_cold, Some(2)), 2);
+        assert_eq!(resolve_trt_build_threads(&mixed_cold, Some(1)), 1);
+
+        // 3. All active roles cold (or timing cache disabled -> `warm == false`): capped at 2.
+        let all_cold = [
+            mk_plan(TrtModelRole::T1Board, 3, false),
+            mk_plan(TrtModelRole::T2, 3, false),
+            mk_plan(TrtModelRole::T1World, 2, false),
+            mk_plan(TrtModelRole::T2Energy, 1, false),
+        ];
+        assert_eq!(resolve_trt_build_threads(&all_cold, None), 2);
+        assert_eq!(resolve_trt_build_threads(&all_cold, Some(4)), 2);
+        assert_eq!(resolve_trt_build_threads(&all_cold, Some(1)), 1);
+
+        // 4. Zero active roles -> 1.
+        let empty = [mk_plan(TrtModelRole::T1, 0, false)];
+        assert_eq!(resolve_trt_build_threads(&empty, Some(4)), 1);
+    }
+
+    #[test]
+    fn trt_trimmed_production_buckets_preserve_max_limits_no_overflow() {
+        let b1_board = parse_bucket_list("32,64,128", true);
+        let b1_world = parse_bucket_list("64,256", true);
+        let b2 = parse_t2_bucket_list("32:2048,128:8192,256:16384", DEFAULT_CG_KIDS_ARB, true);
+        let b2e = parse_bucket_list("64", true);
+        assert_eq!(b1_board, vec![32, 64, 128]);
+        assert_eq!(b1_world, vec![64, 256]);
+        assert_eq!(b2, vec![(32, 2048), (128, 8192), (256, 16384)]);
+        assert_eq!(b2e, vec![64]);
+        // Max limits are 100% preserved across all 4 roles (15 -> 9 engines, 0 new overflow).
+        assert_eq!(b1_board.len() + b1_world.len() + b2.len() + b2e.len(), 9);
+        assert_eq!(b1_board.last().copied(), Some(128));
+        assert_eq!(b1_world.last().copied(), Some(256));
+        assert_eq!(b2.last().copied(), Some((256, 16384)));
+        assert_eq!(b2e.last().copied(), Some(64));
+
+        // Dropping 64:4096 and 192:8192 routes cleanly to 128:8192 and 256:16384 (zero plain fallback).
+        let pick = |rows: usize, kids: usize| -> Option<(usize, usize)> {
+            b2.iter()
+                .copied()
+                .filter(|&(br, bk)| br >= rows && bk >= kids)
+                .min_by_key(|&(br, bk)| t2_bucket_cost(br, bk))
+        };
+        assert_eq!(pick(32, 2048), Some((32, 2048)));
+        assert_eq!(pick(64, 4096), Some((128, 8192)));
+        assert_eq!(pick(128, 8192), Some((128, 8192)));
+        assert_eq!(pick(192, 8192), Some((256, 16384)));
+        assert_eq!(pick(192, 10000), Some((256, 16384)));
+        assert_eq!(pick(256, 16384), Some((256, 16384)));
     }
 
     #[test]
