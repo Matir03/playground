@@ -88,9 +88,10 @@ use crate::sat::{
     SatResult,
 };
 use crate::spells::{
-    DurCast, EnemyDisp, PhiEval, SpellId, SpellTurnSpec, TerrainOp, MAX_DUR_CASTS, NUM_SPELLS,
-    SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1, SPELL_TURN_SPEC_BYTES_W2, TERRAIN_OP_NATIVE,
-    TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
+    DurCast, EnemyDisp, PhiEval, SpellId, SpellTurnSpec, TerrainOp, MAX_CS_TERRAIN_OPS,
+    MAX_DUR_CASTS, NUM_SPELLS, SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1,
+    SPELL_TURN_SPEC_BYTES_W2, TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
+    TERRAIN_OP_TERRAFORM,
 };
 use crate::steps::{combat_core_masks, turn_actions};
 use crate::terrain_solve::{
@@ -3158,7 +3159,11 @@ const MAX_PCB_CSPELL_FALLBACK_SOLVES: usize = 16;
 /// 2. Unless a mid-turn win or board reset occurred:
 ///    - All declared enemy kills/unsummons in `fc.targets` are removed and all staying enemies remain.
 ///    - Every friendly unit with `fc.moves[c] == NO_MOVE` (non-combat PCB unit) stays on `c`
-///      completely untouched (identical piece, unchanged `MOVED | ATTACKED` bits).
+///      (identical piece, unchanged `MOVED` bit; and unchanged `ATTACKED` bit whenever no
+///      combat-phase Cat-2a displacement spell was cast). When a combat-phase displacement
+///      (`disp_tier3_search`) pulled an enemy next to a stationary `NO_MOVE` unit and let it
+///      attack in place, downstream [`finish_pcb_from_combat_state`] still replay-verifies
+///      exact `PcbCtx` / `Retreat` / `PcbRealization` compatibility on `s_fin`.
 ///    - Every friendly unit with declared move `fc.moves[c] == k < N_OFFSETS` arrives at
 ///      `MOVE_DEST[c][k]` with its exact unit type, and surviving friendly count matches exiles.
 ///    - Every terrain kind touched by `cs_ops` ends on its final declared cell (or cleared).
@@ -3215,7 +3220,7 @@ fn verify_pcb_combat_fallback(
             if s_fin.piece_at(c) != base.piece_at(c) {
                 return false;
             }
-            let mask = MOVED | ATTACKED;
+            let mask = if has_disp { MOVED } else { MOVED | ATTACKED };
             if (s_fin.pstate[c as usize] & mask) != (base.pstate[c as usize] & mask) {
                 return false;
             }
@@ -3290,21 +3295,137 @@ fn try_apply_reloc_subset(
     None
 }
 
-/// Strictly failure-only fallback called EXCLUSIVELY from [`realize_pcb_turn`] when
-/// [`realize_combat_with_cspell`] returns `Err(_)` (leaving `steps.rs` search calls to
+/// Finish a single candidate post-combat state `(s_after, cand_acts)` inside
+/// [`try_pcb_combat_cspell_fallback_candidates`]: handles mid-turn win/reset, applies `post_ops`
+/// (with an optional post-combat `ManaWell` hoist when `allow_post_hoist_well` is set and a
+/// trailing terrain spell / `Normalize` needs the extra mana), gates through
+/// [`verify_pcb_combat_fallback`], and passes the verified `(s_fin, acts)` to `accept`.
+#[allow(clippy::too_many_arguments)]
+fn try_post_combat_ops_and_accept<T, F>(
+    base: &MinionsState,
+    fc: &TurnSpec,
+    spec: &TurnSpec,
+    cs_ops: &[TerrainOp],
+    post_ops: &[TerrainOp],
+    allow_post_hoist_well: bool,
+    s_after: MinionsState,
+    mut cand_acts: Vec<MinionsMove>,
+    start_post_reset: bool,
+    start_scores: [u8; 2],
+    accept: &mut F,
+) -> Option<T>
+where
+    F: FnMut(MinionsState, Vec<MinionsMove>) -> Result<T, &'static str>,
+{
+    let ended = s_after.winner != 0
+        || (!start_post_reset && s_after.post_reset_same_turn)
+        || s_after.scores != start_scores;
+    if ended {
+        if verify_pcb_combat_fallback(
+            base,
+            &s_after,
+            fc,
+            cs_ops,
+            &cand_acts,
+            start_post_reset,
+            start_scores,
+        ) {
+            if let Ok(res) = accept(s_after, cand_acts) {
+                return Some(res);
+            }
+        }
+        return None;
+    }
+
+    // 1. Apply `post_ops` directly on `s_after`.
+    if let Some((s_fin, post_acts)) = try_apply_reloc_subset(&s_after, post_ops) {
+        if allow_post_hoist_well {
+            let mut full_acts = cand_acts.clone();
+            full_acts.extend(post_acts);
+            if verify_pcb_combat_fallback(
+                base,
+                &s_fin,
+                fc,
+                cs_ops,
+                &full_acts,
+                start_post_reset,
+                start_scores,
+            ) {
+                if let Ok(res) = accept(s_fin, full_acts) {
+                    return Some(res);
+                }
+            }
+        } else {
+            cand_acts.extend(post_acts);
+            if verify_pcb_combat_fallback(
+                base,
+                &s_fin,
+                fc,
+                cs_ops,
+                &cand_acts,
+                start_post_reset,
+                start_scores,
+            ) {
+                if let Ok(res) = accept(s_fin, cand_acts) {
+                    return Some(res);
+                }
+            }
+            return None;
+        }
+    }
+
+    // 2. If `hoist_well` is active and combat ran on unmodified `base` without casting `ManaWell`,
+    //    try hoisting `ManaWell` right before `post_ops` so terrain spells / `Normalize` can pay.
+    if allow_post_hoist_well {
+        let mut s_mw = s_after;
+        let before_len = cand_acts.len();
+        maybe_hoist_mana_well(&mut s_mw, &spec.spells, None, &mut cand_acts);
+        if cand_acts.len() > before_len {
+            if let Some((s_fin, post_acts)) = try_apply_reloc_subset(&s_mw, post_ops) {
+                cand_acts.extend(post_acts);
+                if verify_pcb_combat_fallback(
+                    base,
+                    &s_fin,
+                    fc,
+                    cs_ops,
+                    &cand_acts,
+                    start_post_reset,
+                    start_scores,
+                ) {
+                    if let Ok(res) = accept(s_fin, cand_acts) {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Strictly failure-only candidate iterator called EXCLUSIVELY from [`realize_pcb_turn`] (and
+/// [`realize_pcb_combat_cspell_fallback`]) when [`realize_combat_with_cspell`] OR
+/// [`finish_pcb_from_combat_state`] returns `Err(_)` (leaving `steps.rs` search calls to
 /// `realize_combat_with_cspell` 100% untouched):
-/// 1. Queries `combat_decide_with_terrain` on the `NO_MOVE -> 0` pinned combat spec (reproducing
-///    `steps.rs:2921`'s exact verified `sched.actions` + `sched.end_state` in 1 call, plus any
-///    trailing post-combat `Stage::CombatSpells` terrain ops).
-/// 2. Bounded (`<= MAX_PCB_CSPELL_FALLBACK_SOLVES = 16` solves, strictly keeping `pcb_mode == 1`
-///    pins — NEVER moving any `NO_MOVE` PCB unit!) post-combat (`combat -> relocs`) and
-///    `relocs.len() <= 3` `(pre_ops, post_ops)` split fallback.
+/// 1. Stage 2a: combat-first on unmodified `base` (matching `finish_combat_for_pcb` on the
+///    `NO_MOVE -> 0` pinned spec, then applying ALL `cs_ops` including `Normalize` on `s_after`;
+///    plus combat-first on `s0` when `hoist_well` or `t=0` `Normalize` is needed).
+/// 2. Stage 1 (1 call): `combat_decide_with_terrain` on `fc_pinned` + remaining post-combat
+///    `Stage::CombatSpells` terrain ops (`rem_post_ops`).
+/// 3. Stage 2b (bounded `<= MAX_PCB_CSPELL_FALLBACK_SOLVES = 16` solves, strictly keeping
+///    `pcb_mode == 1` pins — NEVER moving any `NO_MOVE` PCB unit!): `(pre_ops, post_ops)` splits
+///    for `relocs.len() <= MAX_CS_TERRAIN_OPS` (4).
 ///
-/// Every candidate is strictly gated by [`verify_pcb_combat_fallback`].
-fn realize_pcb_combat_cspell_fallback(
+/// Every candidate is strictly gated by [`verify_pcb_combat_fallback`] before being handed to
+/// `accept`, returning the first `Ok(res)`.
+fn try_pcb_combat_cspell_fallback_candidates<T, F>(
     base: &MinionsState,
     spec: &TurnSpec,
-) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
+    mut accept: F,
+) -> Result<T, &'static str>
+where
+    F: FnMut(MinionsState, Vec<MinionsMove>) -> Result<T, &'static str>,
+{
     let cs_ops = spec.spells.cs_terrain_ops_slice();
     let hoist_well = base.spells_enabled
         && spec.spells.use_mana_well != 0
@@ -3317,7 +3438,7 @@ fn realize_pcb_combat_cspell_fallback(
     let start_scores = base.scores;
 
     // Build exact combat-core spec `fc` (identical to `realize_combat_with_cspell`) and
-    // `fc_pinned` (`NO_MOVE -> 0` on all non-combat friends, matching `steps.rs:3817`).
+    // `fc_pinned` (`NO_MOVE -> 0` on all non-combat friends, matching `finish_combat_for_pcb`).
     let mut fc = *spec;
     fc.spawns = [0; NUM_CELLS];
     fc.spells = SpellTurnSpec::EMPTY;
@@ -3354,77 +3475,9 @@ fn realize_pcb_combat_cspell_fallback(
         }
     }
 
-    // Stage 1 (1 call): Reconstruct `steps.rs:2921`'s exact verified `TerrainRelocSchedule`
-    // (`sched.actions` + `sched.end_state`) via `combat_decide_with_terrain`, then append any
-    // remaining post-combat `Stage::CombatSpells` terrain ops not yet present on `sched.end_state`.
-    if base.spells_enabled && base.has_any_terrain_or_blockade() {
-        let ctx = TerrainClearCtx::new(base);
-        let root0 = ctx.root_for_mask(0);
-        let fated: Vec<u8> = cells(side_bb(base, 1)).collect();
-        let moved: Vec<u8> = cells(side_bb(base, 0)).collect();
-        let q = legal_query_from(&root0, &fc_pinned, &fated, &moved);
-        let sched_opt: Option<(MinionsState, Vec<MinionsMove>)> =
-            match combat_decide_with_terrain(&ctx, &q) {
-                TerrainCombatVerdict::Accept {
-                    schedule: Some(sched),
-                    ..
-                } => Some((sched.end_state, sched.actions)),
-                TerrainCombatVerdict::Accept {
-                    schedule: None,
-                    plan,
-                    ..
-                } => Some((plan.end, plan.actions)),
-                _ => None,
-            };
-        if let Some((s_sched, mut sched_acts)) = sched_opt {
-            let ended = s_sched.winner != 0
-                || (!start_post_reset && s_sched.post_reset_same_turn)
-                || s_sched.scores != start_scores;
-            if ended {
-                if verify_pcb_combat_fallback(
-                    base,
-                    &s_sched,
-                    &fc,
-                    cs_ops,
-                    &sched_acts,
-                    start_post_reset,
-                    start_scores,
-                ) {
-                    return Ok((s_sched, sched_acts));
-                }
-            } else {
-                let rem_post_ops: Vec<TerrainOp> = cs_ops
-                    .iter()
-                    .copied()
-                    .filter(|op| match op.op {
-                        TERRAIN_OP_NORMALIZE => s_sched.terrain_at(op.dst).is_some(),
-                        _ => op
-                            .terrain_kind()
-                            .is_some_and(|tk| s_sched.terrain_at(op.dst) != Some(tk)),
-                    })
-                    .collect();
-                if let Some((s_fin, extra_acts)) = try_apply_reloc_subset(&s_sched, &rem_post_ops) {
-                    sched_acts.extend(extra_acts);
-                    if verify_pcb_combat_fallback(
-                        base,
-                        &s_fin,
-                        &fc,
-                        cs_ops,
-                        &sched_acts,
-                        start_post_reset,
-                        start_scores,
-                    ) {
-                        return Ok((s_fin, sched_acts));
-                    }
-                }
-            }
-        }
-    }
-
-    // Stage 2 (bounded <= MAX_PCB_CSPELL_FALLBACK_SOLVES, strictly keeping `pcb_mode == 1` pins):
-    // handles post-combat `Stage::CombatSpells` relocations (`combat -> relocs`) and mixed
-    // `(pre_ops, post_ops)` splits for `relocs.len() <= 3`.
-    let _terrain_guard = TerrainSolveGuard::enter();
+    // Prepare `s0` (optional `t=0` `ManaWell` + `Normalize` prefix) and non-`Normalize` `relocs`
+    // for `s0`-based Stage 2a and Stage 2b splits (never failing early if a `Normalize` is only
+    // legal post-combat!).
     let mut s0 = base.clone();
     let mut acts0: Vec<MinionsMove> = Vec::with_capacity(cs_ops.len() + 1);
     let mut hoisted_out = SpellTurnSpec::EMPTY;
@@ -3432,20 +3485,22 @@ fn realize_pcb_combat_cspell_fallback(
         maybe_hoist_mana_well(&mut s0, &spec.spells, Some(&mut hoisted_out), &mut acts0);
     }
     let mut relocs: Vec<TerrainOp> = Vec::with_capacity(cs_ops.len());
+    let mut s0_ok = true;
     for &op in cs_ops {
         if op.op == TERRAIN_OP_NORMALIZE {
-            let mv = terrain_op_to_move(op)?;
-            if !Minions::is_legal(&s0, &mv) {
-                return Err("illegal combat Normalize");
+            if let Ok(mv) = terrain_op_to_move(op) {
+                if Minions::is_legal(&s0, &mv) {
+                    s0.apply_in_place(&mv);
+                    acts0.push(mv);
+                } else {
+                    s0_ok = false;
+                }
+            } else {
+                s0_ok = false;
             }
-            s0.apply_in_place(&mv);
-            acts0.push(mv);
         } else {
             relocs.push(op);
         }
-    }
-    if relocs.is_empty() {
-        return Err("combat terrain relocation schedule failed");
     }
 
     let mut fc_s2 = fc;
@@ -3469,47 +3524,163 @@ fn realize_pcb_combat_cspell_fallback(
 
     let mut solves_used = 0usize;
 
-    // Stage 2a (1 solve): Combat FIRST (with exact `pcb_mode == 1` pins), then apply `relocs`.
-    if solves_used < MAX_PCB_CSPELL_FALLBACK_SOLVES {
-        solves_used += 1;
-        if let Ok((s_after, combat_acts)) = attack_part_combat_only(&s0, &fc_s2) {
-            let mut base_acts = acts0.clone();
-            base_acts.extend(combat_acts);
-            let ended = s_after.winner != 0
-                || (!start_post_reset && s_after.post_reset_same_turn)
-                || s_after.scores != start_scores;
-            if ended {
-                if verify_pcb_combat_fallback(
+    // Priority (i) — Stage 2a: Combat FIRST on unmodified `base` (matching `finish_combat_for_pcb`),
+    // then apply ALL `cs_ops` (including `Normalize`) on `s_after`.
+    {
+        let _terrain_guard = TerrainSolveGuard::enter();
+        let has_explicit_combat_cards =
+            spec.spells.combat_cards_total() > 0 || spec.spells.combat_dooms > 0;
+        let wants_cs = wants_combat_spells(&fc.spells);
+
+        if has_explicit_combat_cards && solves_used < MAX_PCB_CSPELL_FALLBACK_SOLVES {
+            solves_used += 1;
+            if let Ok((s_after, combat_acts)) = attack_part_combat_only(base, &fc) {
+                if let Some(res) = try_post_combat_ops_and_accept(
                     base,
-                    &s_after,
                     &fc,
+                    spec,
                     cs_ops,
-                    &base_acts,
+                    cs_ops,
+                    hoist_well,
+                    s_after,
+                    combat_acts,
                     start_post_reset,
                     start_scores,
+                    &mut accept,
                 ) {
-                    return Ok((s_after, base_acts));
+                    return Ok(res);
                 }
-            } else if let Some((s_fin, reloc_acts)) = try_apply_reloc_subset(&s_after, &relocs) {
-                base_acts.extend(reloc_acts);
-                if verify_pcb_combat_fallback(
+            }
+        }
+
+        if solves_used < MAX_PCB_CSPELL_FALLBACK_SOLVES {
+            solves_used += 1;
+            if let Ok((s_after, combat_acts)) =
+                attack_part_combat_only_no_spell_sat(base, &fc_pinned)
+            {
+                if let Some(res) = try_post_combat_ops_and_accept(
                     base,
-                    &s_fin,
                     &fc,
+                    spec,
                     cs_ops,
-                    &base_acts,
+                    cs_ops,
+                    hoist_well,
+                    s_after,
+                    combat_acts,
                     start_post_reset,
                     start_scores,
+                    &mut accept,
                 ) {
-                    return Ok((s_fin, base_acts));
+                    return Ok(res);
+                }
+            }
+        }
+
+        if !has_explicit_combat_cards && wants_cs && solves_used < MAX_PCB_CSPELL_FALLBACK_SOLVES {
+            solves_used += 1;
+            if let Ok((s_after, combat_acts)) = attack_part_combat_only(base, &fc) {
+                if let Some(res) = try_post_combat_ops_and_accept(
+                    base,
+                    &fc,
+                    spec,
+                    cs_ops,
+                    cs_ops,
+                    hoist_well,
+                    s_after,
+                    combat_acts,
+                    start_post_reset,
+                    start_scores,
+                    &mut accept,
+                ) {
+                    return Ok(res);
+                }
+            }
+        }
+
+        if s0_ok
+            && (hoist_well || relocs.len() < cs_ops.len())
+            && solves_used < MAX_PCB_CSPELL_FALLBACK_SOLVES
+        {
+            solves_used += 1;
+            if let Ok((s_after, combat_acts)) = attack_part_combat_only(&s0, &fc_s2) {
+                let mut cand_acts = acts0.clone();
+                cand_acts.extend(combat_acts);
+                if let Some(res) = try_post_combat_ops_and_accept(
+                    base,
+                    &fc,
+                    spec,
+                    cs_ops,
+                    &relocs,
+                    false,
+                    s_after,
+                    cand_acts,
+                    start_post_reset,
+                    start_scores,
+                    &mut accept,
+                ) {
+                    return Ok(res);
                 }
             }
         }
     }
 
-    // Stage 2b (at most 6 solves for `relocs.len() in 2..=3`): `(pre_ops, post_ops)` subset splits
-    // keeping exact `pcb_mode == 1` pins.
-    if relocs.len() >= 2 && relocs.len() <= 3 {
+    // Priority (ii) — Stage 1 (1 call): Reconstruct `steps.rs:2921`'s exact verified
+    // `TerrainRelocSchedule` (`sched.actions` + `sched.end_state`) via `combat_decide_with_terrain`,
+    // then append any remaining post-combat `Stage::CombatSpells` terrain ops not yet present on
+    // `sched.end_state`.
+    if base.spells_enabled && base.has_any_terrain_or_blockade() {
+        let ctx = TerrainClearCtx::new(base);
+        let root0 = ctx.root_for_mask(0);
+        let fated: Vec<u8> = cells(side_bb(base, 1)).collect();
+        let moved: Vec<u8> = cells(side_bb(base, 0)).collect();
+        let q = legal_query_from(&root0, &fc_pinned, &fated, &moved);
+        let sched_opt: Option<(MinionsState, Vec<MinionsMove>)> =
+            match combat_decide_with_terrain(&ctx, &q) {
+                TerrainCombatVerdict::Accept {
+                    schedule: Some(sched),
+                    ..
+                } => Some((sched.end_state, sched.actions)),
+                TerrainCombatVerdict::Accept {
+                    schedule: None,
+                    plan,
+                    ..
+                } => Some((plan.end, plan.actions)),
+                _ => None,
+            };
+        if let Some((s_sched, sched_acts)) = sched_opt {
+            let rem_post_ops: Vec<TerrainOp> = cs_ops
+                .iter()
+                .copied()
+                .filter(|op| match op.op {
+                    TERRAIN_OP_NORMALIZE => s_sched.terrain_at(op.dst).is_some(),
+                    _ => op
+                        .terrain_kind()
+                        .is_some_and(|tk| s_sched.terrain_at(op.dst) != Some(tk)),
+                })
+                .collect();
+            if let Some(res) = try_post_combat_ops_and_accept(
+                base,
+                &fc,
+                spec,
+                cs_ops,
+                &rem_post_ops,
+                hoist_well,
+                s_sched,
+                sched_acts,
+                start_post_reset,
+                start_scores,
+                &mut accept,
+            ) {
+                return Ok(res);
+            }
+        }
+    }
+
+    // Priority (iii) — Stage 2b (bounded `<= MAX_PCB_CSPELL_FALLBACK_SOLVES = 16` solves):
+    // `(pre_ops, post_ops)` subset splits for `relocs.len() in 2..=MAX_CS_TERRAIN_OPS`, keeping
+    // exact `pcb_mode == 1` pins.
+    if s0_ok && relocs.len() >= 2 && relocs.len() <= MAX_CS_TERRAIN_OPS {
+        let _terrain_guard = TerrainSolveGuard::enter();
         for pre_mask in 1usize..((1usize << relocs.len()) - 1) {
             if solves_used >= MAX_PCB_CSPELL_FALLBACK_SOLVES {
                 break;
@@ -3529,36 +3700,20 @@ fn realize_pcb_combat_cspell_fallback(
                     let mut cand_acts = acts0.clone();
                     cand_acts.extend_from_slice(&pre_acts);
                     cand_acts.extend(combat_acts);
-                    let ended = s_mid.winner != 0
-                        || (!start_post_reset && s_mid.post_reset_same_turn)
-                        || s_mid.scores != start_scores;
-                    if ended {
-                        if verify_pcb_combat_fallback(
-                            base,
-                            &s_mid,
-                            &fc,
-                            cs_ops,
-                            &cand_acts,
-                            start_post_reset,
-                            start_scores,
-                        ) {
-                            return Ok((s_mid, cand_acts));
-                        }
-                    } else if let Some((s_fin, post_acts)) =
-                        try_apply_reloc_subset(&s_mid, &post_ops)
-                    {
-                        cand_acts.extend(post_acts);
-                        if verify_pcb_combat_fallback(
-                            base,
-                            &s_fin,
-                            &fc,
-                            cs_ops,
-                            &cand_acts,
-                            start_post_reset,
-                            start_scores,
-                        ) {
-                            return Ok((s_fin, cand_acts));
-                        }
+                    if let Some(res) = try_post_combat_ops_and_accept(
+                        base,
+                        &fc,
+                        spec,
+                        cs_ops,
+                        &post_ops,
+                        false,
+                        s_mid,
+                        cand_acts,
+                        start_post_reset,
+                        start_scores,
+                        &mut accept,
+                    ) {
+                        return Ok(res);
                     }
                 }
             }
@@ -3568,33 +3723,29 @@ fn realize_pcb_combat_cspell_fallback(
     Err("combat terrain relocation schedule failed")
 }
 
-/// Realize a complete Wave-2/3 `pcb_mode == 1` [`TurnSpec`] from `base` (`M2` + `M3` single source
-/// of truth): runs [`realize_combat_with_cspell`] (hoisted `ManaWell` + pre-PCB `cs_terrain_ops`
-/// interleaved with combat), guards mid-turn Necro kill / board reset, compiles the post-combat
-/// board via [`pcb_realize_to_moves`], applies `EndDurations` in unified `#1621 M3` topological
-/// order + `CardSettlement` via [`apply_end_durations_and_settlement`], and closes with `EndPhase`.
-pub fn realize_pcb_turn(
+/// Single-candidate wrapper around [`try_pcb_combat_cspell_fallback_candidates`] returning the
+/// first [`verify_pcb_combat_fallback`]-verified `(s_cs, acts)` pair.
+#[cfg_attr(not(test), allow(dead_code))]
+fn realize_pcb_combat_cspell_fallback(
     base: &MinionsState,
     spec: &TurnSpec,
+) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
+    try_pcb_combat_cspell_fallback_candidates(base, spec, |s_cs, acts| Ok((s_cs, acts)))
+}
+
+/// Complete a `pcb_mode == 1` [`TurnSpec`] from a post-combat `(s_cs, acts)` state: guards
+/// mid-turn Necro kill / board reset, applies Wave-6 `CombatSpells` displacements + Hook (f2)
+/// `WingClip`, compiles the post-combat board via [`pcb_realize_to_moves`] against the declared
+/// `PcbRealization` (strictly validating `ATTACKED` / `Retreat` / `pstate` compatibility),
+/// splices Hook (b) `ImpendingDoom` chips, applies `EndDurations` + `CardSettlement`, and closes
+/// with `EndPhase`.
+fn finish_pcb_from_combat_state(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    committed_combat_dests: Bb,
+    mut s_cs: MinionsState,
+    mut acts: Vec<MinionsMove>,
 ) -> Result<Vec<MinionsMove>, &'static str> {
-    if spec.necro_pick != NO_NECRO_PICK {
-        let mv = MinionsMove::PickNecro(spec.necro_pick);
-        if Minions::is_legal(base, &mv) {
-            return Ok(vec![mv]);
-        }
-        return Err("illegal necro pick");
-    }
-    if base.side == 1 {
-        let acts_rot = realize_pcb_turn(&base.rotated(), &spec.rotated())?;
-        return Ok(acts_rot.iter().map(MinionsMove::rotated).collect());
-    }
-
-    let (_, committed_combat_dests) = combat_mask_with_cspell_relocators(base, spec);
-    let (mut s_cs, mut acts) = match realize_combat_with_cspell(base, spec) {
-        Ok(res) => res,
-        Err(_) => realize_pcb_combat_cspell_fallback(base, spec)?,
-    };
-
     let board_reset =
         (!base.post_reset_same_turn && s_cs.post_reset_same_turn) || s_cs.scores != base.scores;
     if s_cs.winner != 0 || board_reset {
@@ -3678,7 +3829,8 @@ pub fn realize_pcb_turn(
             doom_chipped = true;
             let mut doom_only = *spec;
             doom_only.spells.n_disps = 0;
-            let _ = realize_phase_attack_disps_and_doom_chips(&mut s_cs, &doom_only, 0, None, &mut acts);
+            let _ =
+                realize_phase_attack_disps_and_doom_chips(&mut s_cs, &doom_only, 0, None, &mut acts);
         }
         if !Minions::is_legal(&s_cs, &mv) {
             return Err("illegal pcb move");
@@ -3689,7 +3841,8 @@ pub fn realize_pcb_turn(
     if !doom_chipped && s_cs.phase == PHASE_ATTACK && s_cs.winner == 0 && s_cs.side == 0 {
         let mut doom_only = *spec;
         doom_only.spells.n_disps = 0;
-        let _ = realize_phase_attack_disps_and_doom_chips(&mut s_cs, &doom_only, 0, None, &mut acts);
+        let _ =
+            realize_phase_attack_disps_and_doom_chips(&mut s_cs, &doom_only, 0, None, &mut acts);
     }
 
     if s_cs.winner == 0 && s_cs.side == 0 {
@@ -3705,6 +3858,108 @@ pub fn realize_pcb_turn(
         }
     }
     Ok(acts)
+}
+
+/// Realize a complete Wave-2/3 `pcb_mode == 1` [`TurnSpec`] from `base` (`M2` + `M3` single source
+/// of truth): runs [`realize_combat_with_cspell`] -> [`finish_pcb_from_combat_state`] on the fast
+/// path, with strictly failure-only recovery via [`try_pcb_combat_cspell_fallback_candidates`] (or
+/// `attack_part_combat_only_no_spell_sat` when `cs_ops.is_empty()`).
+pub fn realize_pcb_turn(
+    base: &MinionsState,
+    spec: &TurnSpec,
+) -> Result<Vec<MinionsMove>, &'static str> {
+    if spec.necro_pick != NO_NECRO_PICK {
+        let mv = MinionsMove::PickNecro(spec.necro_pick);
+        if Minions::is_legal(base, &mv) {
+            return Ok(vec![mv]);
+        }
+        return Err("illegal necro pick");
+    }
+    if base.side == 1 {
+        let acts_rot = realize_pcb_turn(&base.rotated(), &spec.rotated())?;
+        return Ok(acts_rot.iter().map(MinionsMove::rotated).collect());
+    }
+
+    let (combat_mask, committed_combat_dests) = combat_mask_with_cspell_relocators(base, spec);
+
+    // Fast path (100% unchanged): `realize_combat_with_cspell` -> `finish_pcb_from_combat_state`.
+    let primary_err = match realize_combat_with_cspell(base, spec) {
+        Ok((s_cs, acts)) => {
+            match finish_pcb_from_combat_state(base, spec, committed_combat_dests, s_cs, acts) {
+                Ok(full_acts) => return Ok(full_acts),
+                Err(e) => e,
+            }
+        }
+        Err(e) => e,
+    };
+
+    // Failure-only recovery when EITHER `realize_combat_with_cspell` OR
+    // `finish_pcb_from_combat_state` failed (leaving `realize_combat_with_cspell` 100% unchanged!).
+    let cs_ops = spec.spells.cs_terrain_ops_slice();
+    let hoist_well = base.spells_enabled
+        && spec.spells.use_mana_well != 0
+        && !base.side_has_inf_mana(0);
+    if !cs_ops.is_empty() || hoist_well {
+        if let Ok(full_acts) =
+            try_pcb_combat_cspell_fallback_candidates(base, spec, |s_cs, acts| {
+                let out =
+                    finish_pcb_from_combat_state(base, spec, committed_combat_dests, s_cs, acts)?;
+                if !verify_actions_legal(base, &out) {
+                    return Err("pcb recovery trace failed is_legal");
+                }
+                Ok(out)
+            })
+        {
+            return Ok(full_acts);
+        }
+    }
+
+    // When `cs_ops.is_empty()` and `finish_pcb_from_combat_state` failed (e.g. witness drift
+    // between `allow_spell_sat` / `realize_combat_with_spells_sat` and `finish_combat_for_pcb`),
+    // retry combat via `attack_part_combat_only_no_spell_sat` on the `NO_MOVE -> 0` pinned
+    // `fc_spec` -> `finish_pcb_from_combat_state`.
+    if cs_ops.is_empty() {
+        let mut fc_verify = *spec;
+        fc_verify.spawns = [0; NUM_CELLS];
+        fc_verify.spells = SpellTurnSpec::EMPTY;
+        fc_verify.spells.pcb_mode = spec.spells.pcb_mode;
+        if spec.spells.pcb_mode == 1 {
+            for c in 0..NUM_CELLS {
+                if !has(combat_mask, c as u8) {
+                    fc_verify.moves[c] = NO_MOVE;
+                }
+            }
+        }
+        let mut fc_pinned = fc_verify;
+        for f in cells(side_bb(base, 0)) {
+            if fc_pinned.moves[f as usize] == NO_MOVE {
+                fc_pinned.moves[f as usize] = 0;
+            }
+        }
+        let start_post_reset = base.post_reset_same_turn;
+        let start_scores = base.scores;
+        if let Ok((s_cs, acts)) = attack_part_combat_only_no_spell_sat(base, &fc_pinned) {
+            if verify_pcb_combat_fallback(
+                base,
+                &s_cs,
+                &fc_verify,
+                &[],
+                &acts,
+                start_post_reset,
+                start_scores,
+            ) {
+                if let Ok(out) =
+                    finish_pcb_from_combat_state(base, spec, committed_combat_dests, s_cs, acts)
+                {
+                    if verify_actions_legal(base, &out) {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+    }
+
+    Err(primary_err)
 }
 
 /// [`realize`] for a position whose mover is side 0.
@@ -6922,24 +7177,24 @@ mod w456_combat_turn_tests {
 
     use super::{
         attack_part_combat_only, attack_pass, chip_enemy_preferring,
-        combat_mask_with_cspell_relocators, offset_index, realize, realize_combat_with_cspell,
-        realize_pcb_combat_cspell_fallback, realize_pcb_turn, wants_combat_spells, Fidelity,
-        TurnSpec, NO_MOVE, TARGET_KILL, TARGET_UNSUMMON,
+        combat_mask_with_cspell_relocators, finish_pcb_from_combat_state, offset_index, realize,
+        realize_combat_with_cspell, realize_pcb_combat_cspell_fallback, realize_pcb_turn,
+        wants_combat_spells, Fidelity, TurnSpec, NO_MOVE, TARGET_KILL, TARGET_UNSUMMON,
     };
-    use crate::bitboard::{bit, cells};
+    use crate::bitboard::{bit, cells, has};
     use crate::direct_spell_dp::MAX_UNITS;
     use crate::game::{
         encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, MOVED, PHASE_ATTACK,
     };
     use crate::map::{dist, idx, NO_CELL, NUM_CELLS};
-    use crate::pcb::PcbCtx;
+    use crate::pcb::{PcbCtx, CAT3_RETREAT};
     use crate::sat::{clear_sat_lru_caches, has_cached_pure_sat, sat_solver_builds};
     use crate::spells::{
-        DurCast, EnemyDisp, SpellId, TerrainOp, FULL_46_SPELL_MASK, TERRAIN_OP_NATIVE,
-        TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
+        DurCast, EnemyDisp, SpellId, TerrainOp, FULL_46_SPELL_MASK, MAX_CS_TERRAIN_OPS,
+        TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
     };
-    use crate::steps::combat_core_masks;
-    use crate::terrain_solve::terrain_op_to_move;
+    use crate::steps::{combat_core_masks, StepState};
+    use crate::terrain_solve::{terrain_op_to_move, verify_actions_legal};
     use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable, NUM_TERRAINS};
     use playground_core::Game;
 
@@ -8374,5 +8629,449 @@ mod w456_combat_turn_tests {
         assert!(checked_1a >= 10 && checked_1b >= 10);
         assert_eq!(mask_diffs, 0);
         assert_eq!(aborts, 0);
+    }
+
+    const H2H1_L38_HEX: &str = concat!(
+        "00000202020202020000000202020200020202000200020200020202020202000202020202000300",
+        "0000020202020301001b0203001c030300001c1c1c031c27001c1c1c1c1c1c1c1c1c001c1c1c1c1c",
+        "1c001c1c1c1c1c1c1c00002b1c1c1c001c1c001c0000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "090008000000000000000000000013000a001800120021000f0000002e0000040000002000121000",
+        "04020040080010020000000287080100011102000402860400000034000000010000000000000000",
+        "00000100000000000000000000000000000000000000000000000000000000000006a00000061001",
+        "00040501010302420400000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00010702010400400001010201040350100000000000000000030302010502442000020101030260",
+        "04000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000a0101000079",
+        "f00200000a01010000790002018002080201ffffffffff3f0000a007223e723eaa80000000001717",
+        "1d120400010000010100030001010101000001020001020000000200010301000100000200000001",
+        "01010001010000010000020000000000010000000000000000000000000000000000000000000000",
+        "00000000000000000100000000000100000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000402060102010101060200000101010001000000",
+        "04000101000201000001000100000000010001000000000000000000000000000001000001010000",
+        "01010000010000020101000000030000010002000001000000010101010200000100010100000000",
+        "00000000000000010000000104000000000000040100000100000201010100000000000002010000",
+        "ff40252f0000"
+    );
+
+    const H2H2_L15_HEX: &str = concat!(
+        "0000000000000000000000020000000000020000000000000000020000000000000202000006001c",
+        "00000202201b1d0000000000000501061d1c000002000000001c1c1c000000000000001c00000000",
+        "00000000000000001c00000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "0a000700000000010000000000000600fbff0a0005000e00060000000c00bb000000000008020082",
+        "10801004000401000000004942005210821084a00420240900000034000000010000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000000003e0000003e0000",
+        "000502010104024c00030102010402400001010301030140000104010103004c4400000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000a0101000079",
+        "080200000a0101000079f002004080080201ffffffffff3f0000f81b776bb5a6ed90000000000606",
+        "02030901090101020202080102020201020201010101070200010202010901010102020202020202",
+        "01020202000202010000000000000000010100000000000000000000000000010000000000000000",
+        "00000000000000000000000000000100000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000001000001000000010000000000000000010001",
+        "02000100000001010000000000000000000000000000000000000000000000000000000000000001",
+        "00000000000001000100000000000101010000000000000000000000000000000000000000000000",
+        "00000000000000000100010000000000000000000000000000000000000001000000020000010127",
+        "010100000000000000153b404d0000"
+    );
+
+    const H2H2_L32_HEX: &str = concat!(
+        "00020000000000003100000000000000001b001c0000020000310000000002020200310000000000",
+        "000202310000000000000002000000000000000000020200003131311c00000002191900311c0000",
+        "000000190100311c001c0000000019001c0000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "0a00070000000000000000000000080001000d0002000d0001000000100011010000000201084002",
+        "0000200400080201000000180000001871c008200000800000000034000000010000000000000000",
+        "00000000000000000000000100000000000000000000000000000000000000000002042003028044",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000010401020503408200000000000000",
+        "00000000000000000000000000000000000000000000000000030102010503444000000000000000",
+        "00000000000000000001020301060344000000000000000000000000000000000001010202030242",
+        "000503010103014000000000000000000002060101030140100002010204026004000f020100007b",
+        "000200000a01010000790802002040080201ffffffffff3f0000e7b7cac49843c5b5000000000808",
+        "1f140802060101020102090201020200010202010201070101010202020602020101010202010202",
+        "02010201010101010000010100000000010001000000000000000000000000000000000000000000",
+        "00000000000000000000000000000100000000000000000000000001000000000000000000000000",
+        "00000000000000000001000000000000000000000100020001000100000000000001000000010000",
+        "01000001000000010000010000000000000000000000000000000000000000000000000000000000",
+        "01000000000000010100000000010000000001000000000000010000000101000000010000000000",
+        "00000000000000000000000101000000000000020000000000000000000000000001010000010000",
+        "4aff18ff0000"
+    );
+
+    const H2H2_L48_HEX: &str = concat!(
+        "00000000000000000000000000000200000000000000000202000000000000000102002e00000000",
+        "00001400313100000000001400001b2e001c1c0002000000001c1c0000000214081c1c1c00000000",
+        "000008001c0000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "06000600000000000000000000000200fdff0300fbff0000f9ff00000c009c000000000041080002",
+        "10800404000108000000004080010ac4800121000008000000000034000000010000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000b2064a01b2064a",
+        "01000000000000000000000000000000000204010205034000000303010501600000000000000000",
+        "00010c01010502580000000000000000000404010104024802040603010805400400000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00020103010503400000000000000000000401010103024010000000000000000000000000000000",
+        "00050a010208054002000000000000000001010201040350000000000000000000000a0101000079",
+        "080200030f010100007d0102004010080201ffffffffff3f0000cd01b93a554a4d47000000000606",
+        "1b1f0801080202020202050102020001010201020202090102020202020802020201020201010201",
+        "02010201010102020100010000000000020100000000000000000000000000000000000000000000",
+        "00000000000000000000000000000101010000000000000000000000000000000000000000000000",
+        "00000000000000000001000000000000000000000000000000000000010000000000010001000000",
+        "01000000000000000000000000000000000000010000000000000000000000000000010000000200",
+        "00000000000000000000000000010000000000000100000000000001000000000000000000000000",
+        "01000000000100000000000000010000000000000000000000000000000100000000010100000000",
+        "1affffff0000"
+    );
+
+    fn replay_step_path(base: &MinionsState, path: &[(u8, u8)]) -> TurnSpec {
+        let mut st = StepState::begin(base, 0);
+        let start_ply = st.base.state.ply;
+        for &(a, b) in path {
+            assert!(!st.is_invalid(), "replay_step_path hit invalid state");
+            if st.stage.is_joint_stage() {
+                st = st.spell_child(a, b);
+            } else {
+                assert_eq!(b, 0xFF);
+                st = st.child(a);
+            }
+        }
+        assert!(
+            !st.is_invalid() && (st.is_terminal() || st.base.state.ply != start_ply),
+            "replay_step_path did not complete turn"
+        );
+        *st.done()
+    }
+
+    /// Wave-35 Track 2 Bug 1 regression (`#1402` / `#1407` / Opus `#1409` guardrail):
+    /// 1. Real `h2h_2 L32` (`@84` Mounted Necro) and `h2h_2 L15` (`@26` Zombie) `error_state_hex`:
+    ///    `disp_tier3_search` pulls an enemy next to a stationary `NO_MOVE` unit and sets
+    ///    `ATTACKED` (keeping `MOVED == 0`), followed by a post-combat `Stage::CombatSpells`
+    ///    terrain relocation. `realize_combat_with_cspell` returns `Err`, Stage 2a succeeds and
+    ///    passes `verify_pcb_combat_fallback`, and `realize_pcb_turn` succeeds with 0 aborts and
+    ///    passes end-to-end `verify_actions_legal`.
+    /// 2. Opus `#1409`/`#1410` `ATTACKED` / `Retreat` / walk compatibility guardrail: verifies
+    ///    `finish_pcb_from_combat_state` strictly rejects a `PcbRealization` that conflicts with
+    ///    `s_cs`'s `ATTACKED` bit (both walking an `ATTACKED` `NO_MOVE` unit without Cat-3 AND
+    ///    demanding `Retreat` on an un-`ATTACKED` unit).
+    /// 3. Stage 2b split cap raised to `MAX_CS_TERRAIN_OPS = 4`: 1 pre-combat + 3 post-combat
+    ///    relocations succeed end-to-end.
+    #[test]
+    fn w35_t2_bug1_disp_no_move_attacked_regression() {
+        let s_l32 = decode_hex_state(H2H2_L32_HEX);
+        let s_l15 = decode_hex_state(H2H2_L15_HEX);
+        assert_eq!(s_l32.side, 0);
+        assert_eq!(s_l15.side, 0);
+        assert!(s_l32
+            .piece_at(84)
+            .is_some_and(|(sd, u)| sd == 0 && s_l32.stats_for(sd, u).necromancer));
+        assert_eq!(s_l15.piece_at(26), Some((0, Unit::ZOMBIE)));
+
+        const L32_BUG1_PATH: &[(u8, u8)] = &[
+            (0, 255), (0, 255), (1, 255), (2, 255), (0, 255), (0, 255), (0, 255), (0, 255),
+            (0, 255), (0, 255), (2, 255), (0, 255), (0, 255), (0, 255), (0, 255), (0, 255),
+            (13, 255), (24, 255), (37, 255), (37, 255), (19, 255), (2, 65), (21, 62), (25, 23),
+            (21, 81), (24, 42), (1, 21), (1, 73), (24, 92), (24, 75), (1, 32), (1, 51), (1, 50),
+            (1, 11), (1, 22), (1, 12), (1, 30), (1, 71), (24, 64), (24, 63), (3, 31),
+        ];
+        const L15_BUG1_PATH: &[(u8, u8)] = &[
+            (0, 255), (1, 255), (0, 255), (0, 255), (2, 255), (1, 255), (1, 255), (0, 255),
+            (0, 255), (0, 255), (0, 255), (12, 255), (27, 255), (19, 255), (37, 255), (25, 255),
+            (37, 255), (4, 37), (1, 51), (5, 62), (5, 27), (1, 20), (1, 54), (1, 15), (4, 61),
+            (1, 42), (1, 26), (1, 16), (4, 65), (1, 24), (5, 47), (26, 48), (3, 2),
+        ];
+
+        // 1a. Real `h2h_2 L32` `@84` Mounted Necro: disp sets ATTACKED on stationary NO_MOVE @84.
+        let spec_l32 = replay_step_path(&s_l32, L32_BUG1_PATH);
+        assert!(!spec_l32.spells.cs_terrain_ops_slice().is_empty());
+        assert!(
+            realize_combat_with_cspell(&s_l32, &spec_l32).is_err(),
+            "L32 Bug 1 precondition: realize_combat_with_cspell must stay unchanged and return Err"
+        );
+        let (cm_l32, _) = combat_mask_with_cspell_relocators(&s_l32, &spec_l32);
+        let (cap_s_cs, cap_acts) = realize_pcb_combat_cspell_fallback(&s_l32, &spec_l32)
+            .expect("L32 Bug 1: Stage 2a fallback must succeed");
+        assert!(cap_acts.iter().any(|mv| {
+            matches!(mv, MinionsMove::CastSpell2 { spell, .. } if spell.is_cat2a_disp())
+        }));
+        assert!(!has(cm_l32, 84), "L32 @84 Necro must be NO_MOVE");
+        assert_eq!(cap_s_cs.piece_at(84), s_l32.piece_at(84));
+        assert_eq!(cap_s_cs.pstate[84] & MOVED, 0, "NO_MOVE @84 must NEVER move");
+        assert_ne!(
+            cap_s_cs.pstate[84] & ATTACKED,
+            0,
+            "L32 Bug 1 precondition: disp_tier3 sets ATTACKED on stationary NO_MOVE @84 Necro"
+        );
+        let full_l32 = realize_pcb_turn(&s_l32, &spec_l32)
+            .expect("L32 Bug 1: realize_pcb_turn must succeed with 0 aborts");
+        assert!(verify_actions_legal(&s_l32, &full_l32));
+        let _ = assert_legal_seq(&s_l32, &full_l32);
+
+        // 1b. Real `h2h_2 L15` `@26` Zombie: disp sets ATTACKED on stationary NO_MOVE @26.
+        let spec_l15 = replay_step_path(&s_l15, L15_BUG1_PATH);
+        assert!(!spec_l15.spells.cs_terrain_ops_slice().is_empty());
+        assert!(
+            realize_combat_with_cspell(&s_l15, &spec_l15).is_err(),
+            "L15 Bug 1 precondition: realize_combat_with_cspell must stay unchanged and return Err"
+        );
+        let (cm_l15, _) = combat_mask_with_cspell_relocators(&s_l15, &spec_l15);
+        let (s_cs_l15, acts_l15) = realize_pcb_combat_cspell_fallback(&s_l15, &spec_l15)
+            .expect("L15 Bug 1: Stage 2a fallback must succeed");
+        assert!(acts_l15.iter().any(|mv| {
+            matches!(mv, MinionsMove::CastSpell2 { spell, .. } if spell.is_cat2a_disp())
+        }));
+        assert!(!has(cm_l15, 26), "L15 @26 Zombie must be NO_MOVE");
+        assert_eq!(s_cs_l15.piece_at(26), s_l15.piece_at(26));
+        assert_eq!(s_cs_l15.pstate[26] & MOVED, 0, "NO_MOVE @26 must NEVER move");
+        assert_ne!(
+            s_cs_l15.pstate[26] & ATTACKED,
+            0,
+            "L15 Bug 1 precondition: disp_tier3 sets ATTACKED on stationary NO_MOVE @26 Zombie"
+        );
+        let full_l15 = realize_pcb_turn(&s_l15, &spec_l15)
+            .expect("L15 Bug 1: realize_pcb_turn must succeed with 0 aborts");
+        assert!(verify_actions_legal(&s_l15, &full_l15));
+        let _ = assert_legal_seq(&s_l15, &full_l15);
+
+        // Opus #1409/#1410 guardrail: verify `finish_pcb_from_combat_state` strictly rejects a PCB
+        // plan incompatible with `s_cs`'s `ATTACKED` bit (both walking an `ATTACKED` `NO_MOVE`
+        // Necro without Cat-3 AND demanding `Retreat` on an un-`ATTACKED` unit).
+        let cap_spec = spec_l32;
+        let (_, cap_ccd) = combat_mask_with_cspell_relocators(&s_l32, &cap_spec);
+        if let Some(adj_empty) = (0..NUM_CELLS as u8).find(|&c| {
+            dist(84, c) == 1
+                && cap_s_cs.is_empty_plain(c)
+                && cap_spec.spawns[c as usize] == 0
+        }) {
+            let mut bad_walk_spec = cap_spec;
+            bad_walk_spec.moves[84] = offset_index(84, adj_empty).unwrap();
+            bad_walk_spec.spells.pcb_cards = [0; 7];
+            assert!(
+                finish_pcb_from_combat_state(
+                    &s_l32,
+                    &bad_walk_spec,
+                    cap_ccd,
+                    cap_s_cs.clone(),
+                    cap_acts.clone(),
+                )
+                .is_err(),
+                "Opus guardrail: ATTACKED NO_MOVE Necro @84 must NOT walk in PCB without Cat-3"
+            );
+        }
+        {
+            let roster = w456_roster();
+            let u_grunt = Unit::slot(0);
+            let mut s_ret = base_turn(roster, &[(SpellId::Retreat, 1)], 4);
+            s_ret.water = 0;
+            s_ret.graveyards = 0;
+            let n0 = idx(0, 0);
+            let n1 = idx(9, 9);
+            let c_from = idx(2, 3);
+            let c_to = idx(2, 4);
+            s_ret.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s_ret.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s_ret.cells[c_from as usize] = encode_cell(0, u_grunt);
+            let mut spec_ret = TurnSpec::empty();
+            spec_ret.spells.pcb_mode = 1;
+            spec_ret.moves[n0 as usize] = 0;
+            spec_ret.spawns[c_to as usize] = u_grunt.0;
+            spec_ret.spells.pcb_cards[CAT3_RETREAT] = 1;
+            // Without ATTACKED, Retreat is illegal -> `finish_pcb_from_combat_state` must reject!
+            assert!(
+                finish_pcb_from_combat_state(&s_ret, &spec_ret, 0, s_ret.clone(), Vec::new())
+                    .is_err(),
+                "Opus guardrail: Retreat PcbRealization must fail when unit is NOT ATTACKED"
+            );
+            // With ATTACKED set on c_from, Retreat is legal and matches target PcbRealization!
+            let mut s_ret_atk = s_ret.clone();
+            s_ret_atk.pstate[c_from as usize] |= ATTACKED;
+            let ret_acts = finish_pcb_from_combat_state(
+                &s_ret_atk,
+                &spec_ret,
+                0,
+                s_ret_atk.clone(),
+                Vec::new(),
+            )
+            .expect("Opus guardrail: Retreat PcbRealization must succeed when unit IS ATTACKED");
+            assert!(verify_actions_legal(&s_ret_atk, &ret_acts));
+            assert!(ret_acts.iter().any(|mv| matches!(
+                mv,
+                MinionsMove::CastSpell2 {
+                    spell: SpellId::Retreat,
+                    ..
+                }
+            )));
+        }
+
+        // Stage 2b split cap = `MAX_CS_TERRAIN_OPS` (4): 1 pre-combat `Whirlwind` + 3 post-combat
+        // terrain spells (`Firestorm`, `Flood`, `Earthquake`) after `Fester` kills enemy on `c_fs`.
+        {
+            let roster = w456_roster();
+            let u_grunt = Unit::slot(0);
+            let u_flier = Unit::slot(1);
+            let mut s4 = base_turn(
+                roster,
+                &[
+                    (SpellId::Whirlwind, 1),
+                    (SpellId::Firestorm, 1),
+                    (SpellId::Flood, 1),
+                    (SpellId::Earthquake, 1),
+                    (SpellId::Fester, 1),
+                ],
+                12,
+            );
+            s4.water = 0;
+            s4.graveyards = 0;
+            let n0 = idx(0, 0);
+            let n1 = idx(9, 9);
+            let c_anc1 = idx(0, 2);
+            let c_ww_old = idx(3, 3);
+            let c_ww_new = idx(0, 3);
+            let c_flier_from = idx(2, 3);
+            let c_flier_to = idx(4, 3);
+            let c_e1 = idx(5, 3);
+            let c_anc2 = idx(1, 5);
+            let c_fs_dst = idx(1, 6);
+            let c_fl_dst = idx(2, 5);
+            let c_eq_dst = idx(0, 5);
+            s4.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s4.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s4.cells[c_anc1 as usize] = encode_cell(0, u_grunt);
+            s4.cells[c_flier_from as usize] = encode_cell(0, u_flier);
+            s4.cells[c_anc2 as usize] = encode_cell(0, u_grunt);
+            s4.cells[c_e1 as usize] = encode_cell(1, u_grunt);
+            s4.set_damage_on(c_e1, 2);
+            s4.cells[c_fs_dst as usize] = encode_cell(1, u_grunt);
+            s4.set_damage_on(c_fs_dst, 2);
+            s4.pstate[c_anc2 as usize] |= ATTACKED | MOVED;
+            if let Some(sp) = s4.spells.as_deref_mut() {
+                sp.terrains[TerrainKind::Whirlwind.index()] = c_ww_old;
+                sp.refresh_has_any_dur();
+            }
+            let mut spec4 = TurnSpec::empty();
+            spec4.spells.pcb_mode = 1;
+            spec4.spells.combat_cards[SpellId::Fester.index()] = 1;
+            spec4.targets[c_e1 as usize] = TARGET_KILL;
+            spec4.targets[c_fs_dst as usize] = TARGET_KILL;
+            spec4.moves[n0 as usize] = 0;
+            spec4.moves[c_flier_from as usize] = offset_index(c_flier_from, c_flier_to).unwrap();
+            spec4.moves[c_anc1 as usize] = 0;
+            spec4.moves[c_anc2 as usize] = 0;
+            spec4.spawns[c_anc1 as usize] = u_grunt.0;
+            spec4.spawns[c_flier_to as usize] = u_flier.0;
+            spec4.spawns[c_anc2 as usize] = u_grunt.0;
+            assert!(spec4.spells.push_cs_terrain_op(TerrainOp::new(
+                TerrainKind::Whirlwind,
+                TERRAIN_OP_SPELL,
+                c_ww_new,
+                c_anc1,
+            )));
+            assert!(spec4.spells.push_cs_terrain_op(TerrainOp::new(
+                TerrainKind::Firestorm,
+                TERRAIN_OP_SPELL,
+                c_fs_dst,
+                c_anc2,
+            )));
+            assert!(spec4.spells.push_cs_terrain_op(TerrainOp::new(
+                TerrainKind::Flood,
+                TERRAIN_OP_SPELL,
+                c_fl_dst,
+                c_anc2,
+            )));
+            assert!(spec4.spells.push_cs_terrain_op(TerrainOp::new(
+                TerrainKind::Earthquake,
+                TERRAIN_OP_SPELL,
+                c_eq_dst,
+                c_anc2,
+            )));
+            assert_eq!(spec4.spells.cs_terrain_ops_slice().len(), MAX_CS_TERRAIN_OPS);
+            assert!(realize_combat_with_cspell(&s4, &spec4).is_err());
+            let acts4 = realize_pcb_turn(&s4, &spec4)
+                .expect("Stage 2b with 4 relocations must succeed");
+            assert!(verify_actions_legal(&s4, &acts4));
+            let end4 = assert_legal_seq(&s4, &acts4);
+            assert_eq!(end4.terrain_at(c_ww_new), Some(TerrainKind::Whirlwind));
+            assert_eq!(end4.terrain_at(c_fs_dst), Some(TerrainKind::Firestorm));
+            assert_eq!(end4.terrain_at(c_fl_dst), Some(TerrainKind::Flood));
+            assert_eq!(end4.terrain_at(c_eq_dst), Some(TerrainKind::Earthquake));
+        }
+
+        eprintln!(
+            "[w35_t2_bug1] L32 @84 + L15 @26 + Opus Retreat/walk guard + 4-reloc Stage 2b PASS"
+        );
+    }
+
+    /// Wave-35 Track 2 Bug 4 regression (`#1402` / `#1407`):
+    /// Real `h2h_2 L48`, `h2h_1 L38`, and `h2h_2 L15` `error_state_hex`: when
+    /// `realize_combat_with_cspell` succeeds with a divergent `disp_tier3` witness (so
+    /// `finish_pcb_from_combat_state` fails on that witness), `realize_pcb_turn` recovers via
+    /// Stage 2a combat-first on unmodified `base` and passes end-to-end `verify_actions_legal`
+    /// with 0 aborts.
+    #[test]
+    fn w35_t2_bug4_divergent_disp_combat_first_recovery_regression() {
+        const L48_BUG4_PATH: &[(u8, u8)] = &[
+            (0, 255), (0, 255), (0, 255), (0, 255), (0, 255), (1, 255), (1, 255), (0, 255),
+            (0, 255), (1, 255), (0, 255), (0, 255), (0, 255), (37, 255), (19, 255), (13, 255),
+            (37, 255), (2, 53), (17, 71), (1, 14), (32, 32), (7, 73), (1, 43), (1, 60), (1, 80),
+            (19, 51), (1, 4), (1, 24), (24, 42), (3, 31),
+        ];
+        const L38_BUG4_PATH: &[(u8, u8)] = &[
+            (0, 255), (0, 255), (0, 255), (0, 255), (1, 255), (0, 255), (0, 255), (0, 255),
+            (0, 255), (1, 255), (0, 255), (1, 255), (0, 255), (0, 255), (0, 255), (0, 255),
+            (0, 255), (0, 255), (0, 255), (0, 255), (0, 255), (0, 255), (2, 255), (0, 255),
+            (0, 255), (0, 255), (0, 255), (0, 255), (0, 255), (0, 255), (0, 255), (0, 255),
+            (0, 255), (0, 255), (0, 255), (0, 255), (12, 255), (24, 255), (37, 255), (0, 255),
+            (37, 255), (37, 255), (4, 66), (15, 27), (15, 46), (1, 21), (1, 30), (2, 11), (1, 26),
+            (2, 28), (1, 50), (1, 2), (1, 5), (1, 22), (1, 29), (1, 45), (1, 12), (1, 55), (2, 36),
+            (1, 34), (1, 23), (1, 37), (1, 33), (1, 17), (2, 51), (1, 18), (1, 35), (1, 20),
+            (1, 43), (1, 6), (1, 25), (1, 3), (1, 44), (0, 0), (14, 44), (3, 29),
+        ];
+
+        const L15_BUG4_PATH: &[(u8, u8)] = &[
+            (0, 255), (0, 255), (0, 255), (0, 255), (1, 255), (0, 255), (0, 255), (0, 255),
+            (0, 255), (1, 255), (0, 255), (37, 255), (1, 255), (18, 255), (24, 255), (12, 255),
+            (37, 255), (4, 18), (4, 43), (5, 55), (3, 31), (1, 61), (5, 12), (1, 42), (5, 64),
+            (1, 7), (1, 2), (4, 23), (0, 0), (0, 0), (3, 3),
+        ];
+
+        for (name, hex, path) in [
+            ("h2h_2_L48", H2H2_L48_HEX, L48_BUG4_PATH),
+            ("h2h_1_L38", H2H1_L38_HEX, L38_BUG4_PATH),
+            ("h2h_2_L15", H2H2_L15_HEX, L15_BUG4_PATH),
+        ] {
+            let s = decode_hex_state(hex);
+            assert_eq!(s.side, 0, "{name} expected side 0");
+            let spec = replay_step_path(&s, path);
+            let (_, ccd) = combat_mask_with_cspell_relocators(&s, &spec);
+            let (s_div, acts_div) = realize_combat_with_cspell(&s, &spec)
+                .unwrap_or_else(|e| panic!("{name} precondition: realize_combat_with_cspell err: {e}"));
+            assert!(
+                finish_pcb_from_combat_state(&s, &spec, ccd, s_div, acts_div).is_err(),
+                "{name} precondition: divergent realize_combat_with_cspell witness must fail finish_pcb_from_combat_state"
+            );
+            let acts = realize_pcb_turn(&s, &spec)
+                .unwrap_or_else(|e| panic!("{name} Bug 4 recovery failed: {e}"));
+            assert!(verify_actions_legal(&s, &acts), "{name} Bug 4 replay illegal");
+            let end_s = assert_legal_seq(&s, &acts);
+            for &op in spec.spells.cs_terrain_ops_slice() {
+                if let Some(tk) = op.terrain_kind() {
+                    if op.op == TERRAIN_OP_NORMALIZE {
+                        assert_ne!(
+                            end_s.terrain_at(op.dst),
+                            Some(tk),
+                            "{name}: Normalize op must clear terrain"
+                        );
+                    }
+                }
+            }
+        }
+        eprintln!("[w35_t2_bug4] h2h_2_L48 + h2h_1_L38 + h2h_2_L15 Stage 2a combat-first recovery PASS");
     }
 }
