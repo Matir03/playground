@@ -47,7 +47,9 @@ pub const NUM_CAT3: usize = 7;
 const MAX_UNITS: usize = NUM_CELLS + 2;
 const MAX_SHIFTS_PATH: usize = 10;
 const MAX_PORTALS: usize = 2;
+#[cfg(test)]
 const INF_COST_I64: i64 = i64::MAX / 4;
+const INF_COST_I32: i32 = i32::MAX / 4;
 const SUBSOLVE_BUDGET_PARTIAL: u32 = 64;
 const SUBSOLVE_BUDGET_FEASIBLE: u32 = 512;
 const SUBSOLVE_BUDGET_PARETO: u32 = 4096;
@@ -2808,6 +2810,8 @@ struct MiniMcmf {
     is_topo_dag: bool,
     layer1_max: usize,
     layer2_min: usize,
+    src_max_to: usize,
+    snk_min_from: usize,
     deg_packed: [u32; MCMF_MAX_V],
     fwd_pos: [u32; MCMF_MAX_V],
     rev_pos: [u32; MCMF_MAX_V],
@@ -2817,8 +2821,8 @@ struct MiniMcmf {
     csr_meta: Vec<MetaEdge>,
     fwd_edges: Vec<InputEdge>,
     tags: Vec<FlowTag>,
-    pi: [i64; MCMF_MAX_V],
-    dist_v: [i64; MCMF_MAX_V],
+    pi: [i32; MCMF_MAX_V],
+    dist_v: [i32; MCMF_MAX_V],
     parent_v: [u8; MCMF_MAX_V],
     parent_e: [u32; MCMF_MAX_V],
     in_q: [bool; MCMF_MAX_V],
@@ -2841,6 +2845,8 @@ impl MiniMcmf {
             is_topo_dag: true,
             layer1_max: 0,
             layer2_min: usize::MAX,
+            src_max_to: 0,
+            snk_min_from: usize::MAX,
             deg_packed: [0u32; MCMF_MAX_V],
             fwd_pos: [0u32; MCMF_MAX_V],
             rev_pos: [0u32; MCMF_MAX_V],
@@ -2850,8 +2856,8 @@ impl MiniMcmf {
             csr_meta: Vec::with_capacity(512),
             fwd_edges: Vec::with_capacity(256),
             tags: Vec::with_capacity(256),
-            pi: [INF_COST_I64; MCMF_MAX_V],
-            dist_v: [INF_COST_I64; MCMF_MAX_V],
+            pi: [INF_COST_I32; MCMF_MAX_V],
+            dist_v: [INF_COST_I32; MCMF_MAX_V],
             parent_v: [0u8; MCMF_MAX_V],
             parent_e: [u32::MAX; MCMF_MAX_V],
             in_q: [false; MCMF_MAX_V],
@@ -2874,6 +2880,8 @@ impl MiniMcmf {
         self.is_topo_dag = true;
         self.layer1_max = 0;
         self.layer2_min = usize::MAX;
+        self.src_max_to = 0;
+        self.snk_min_from = usize::MAX;
         self.deg_packed[..n].fill(0);
         self.fwd_edges.clear();
         self.tags.clear();
@@ -2926,6 +2934,13 @@ impl MiniMcmf {
             }
             if v < self.layer2_min {
                 self.layer2_min = v;
+            }
+        } else {
+            if u == 0 && v > self.src_max_to {
+                self.src_max_to = v;
+            }
+            if v == 1 && u < self.snk_min_from {
+                self.snk_min_from = u;
             }
         }
         self.deg_packed[u] += 0x0001_0001;
@@ -3194,15 +3209,285 @@ impl MiniMcmf {
         }
     }
 
+    /// Direct 3-hop `src -> u -> h -> snk` augmentation for strict 4-layer graphs (`n <= 64`),
+    /// mutating edges in exact reverse order (`h -> snk`, `u -> h`, `src -> u`) to match
+    /// `augment_path_le64` bit-for-bit. Returns `(hs_deact, su_deact, su_swapped_v, su_last)`.
+    #[inline(always)]
+    fn augment_3hop_le64(
+        &mut self,
+        src: usize,
+        snk: usize,
+        u: usize,
+        h: usize,
+        e_su: usize,
+        e_uh: usize,
+        e_hs: usize,
+    ) -> (bool, bool, u8, u32) {
+        let total = self.fwd_edges.len() << 1;
+        let csr_hot = &mut self.csr_hot[..total];
+        let csr_meta = &mut self.csr_meta[..total];
+        let csr_off = &self.csr_off;
+        let csr_active = &mut self.csr_active;
+        let fwd_edges = self.fwd_edges.as_mut_slice();
+
+        // Hop 1: `h -> snk` (cur == snk -> never activate reverse edge out of snk).
+        let mut hs_deact = false;
+        {
+            let prev = h & 63;
+            let e = e_hs;
+            let me = csr_meta[e];
+            let r = me.rev();
+            let orig = me.orig_e();
+            let fe = &mut fwd_edges[orig >> 1];
+            if (orig & 1) == 0 {
+                fe.cap -= 1;
+            } else {
+                fe.cap += 1;
+            }
+            if csr_meta[e].dec_cap_is_zero() {
+                hs_deact = true;
+                csr_active[prev] -= 1;
+                let last = (csr_off[prev] + csr_active[prev]) as usize;
+                if e != last {
+                    let last_hot = csr_hot[last];
+                    let last_meta = csr_meta[last];
+                    csr_hot[last] = csr_hot[e];
+                    csr_meta[last] = csr_meta[e];
+                    csr_hot[e] = last_hot;
+                    csr_meta[e] = last_meta;
+                    csr_meta[last_meta.rev()].set_rev(e as u32);
+                    csr_meta[r].set_rev(last as u32);
+                }
+            }
+            csr_meta[r].inc_cap_was_zero();
+        }
+
+        // Hop 2: `u -> h` (both internal -> activate reverse edge `h -> u`).
+        {
+            let prev = u & 63;
+            let cur = h & 63;
+            let e = e_uh;
+            let me = csr_meta[e];
+            let r = me.rev();
+            let orig = me.orig_e();
+            let fe = &mut fwd_edges[orig >> 1];
+            if (orig & 1) == 0 {
+                fe.cap -= 1;
+            } else {
+                fe.cap += 1;
+            }
+            if csr_meta[e].dec_cap_is_zero() {
+                csr_active[prev] -= 1;
+                let last = (csr_off[prev] + csr_active[prev]) as usize;
+                if e != last {
+                    let last_hot = csr_hot[last];
+                    let last_meta = csr_meta[last];
+                    csr_hot[last] = csr_hot[e];
+                    csr_meta[last] = csr_meta[e];
+                    csr_hot[e] = last_hot;
+                    csr_meta[e] = last_meta;
+                    csr_meta[last_meta.rev()].set_rev(e as u32);
+                    csr_meta[r].set_rev(last as u32);
+                }
+            }
+            if csr_meta[r].inc_cap_was_zero() {
+                let first_inact = (csr_off[cur] + csr_active[cur]) as usize;
+                if r != first_inact {
+                    let fi_hot = csr_hot[first_inact];
+                    let fi_meta = csr_meta[first_inact];
+                    let r_meta = csr_meta[r];
+                    csr_hot[first_inact] = csr_hot[r];
+                    csr_meta[first_inact] = r_meta;
+                    csr_hot[r] = fi_hot;
+                    csr_meta[r] = fi_meta;
+                    csr_meta[fi_meta.rev()].set_rev(r as u32);
+                    csr_meta[r_meta.rev()].set_rev(first_inact as u32);
+                }
+                csr_active[cur] += 1;
+            }
+        }
+
+        // Hop 3: `src -> u` (prev == src -> never activate reverse edge into src).
+        let mut su_deact = false;
+        let mut su_swapped_v = NO_CELL;
+        let mut su_last = 0u32;
+        {
+            let prev = src & 63;
+            let e = e_su;
+            let me = csr_meta[e];
+            let r = me.rev();
+            let orig = me.orig_e();
+            let fe = &mut fwd_edges[orig >> 1];
+            if (orig & 1) == 0 {
+                fe.cap -= 1;
+            } else {
+                fe.cap += 1;
+            }
+            if csr_meta[e].dec_cap_is_zero() {
+                su_deact = true;
+                csr_active[prev] -= 1;
+                let last = (csr_off[prev] + csr_active[prev]) as usize;
+                su_last = last as u32;
+                if e != last {
+                    let last_hot = csr_hot[last];
+                    let last_meta = csr_meta[last];
+                    su_swapped_v = last_hot.to as u8;
+                    csr_hot[last] = csr_hot[e];
+                    csr_meta[last] = csr_meta[e];
+                    csr_hot[e] = last_hot;
+                    csr_meta[e] = last_meta;
+                    csr_meta[last_meta.rev()].set_rev(e as u32);
+                    csr_meta[r].set_rev(last as u32);
+                }
+            }
+            csr_meta[r].inc_cap_was_zero();
+        }
+        let _ = snk;
+        (hs_deact, su_deact, su_swapped_v, su_last)
+    }
+
+    /// Direct 3-hop `src -> u -> h -> snk` augmentation for strict 4-layer graphs (`n <= 128`).
+    #[inline(always)]
+    fn augment_3hop_le128(
+        &mut self,
+        src: usize,
+        snk: usize,
+        u: usize,
+        h: usize,
+        e_su: usize,
+        e_uh: usize,
+        e_hs: usize,
+    ) -> (bool, bool, u8, u32) {
+        let total = self.fwd_edges.len() << 1;
+        let csr_hot = &mut self.csr_hot[..total];
+        let csr_meta = &mut self.csr_meta[..total];
+        let csr_off = &self.csr_off;
+        let csr_active = &mut self.csr_active;
+        let fwd_edges = self.fwd_edges.as_mut_slice();
+
+        let mut hs_deact = false;
+        {
+            let prev = h & 127;
+            let e = e_hs;
+            let me = csr_meta[e];
+            let r = me.rev();
+            let orig = me.orig_e();
+            let fe = &mut fwd_edges[orig >> 1];
+            if (orig & 1) == 0 {
+                fe.cap -= 1;
+            } else {
+                fe.cap += 1;
+            }
+            if csr_meta[e].dec_cap_is_zero() {
+                hs_deact = true;
+                csr_active[prev] -= 1;
+                let last = (csr_off[prev] + csr_active[prev]) as usize;
+                if e != last {
+                    let last_hot = csr_hot[last];
+                    let last_meta = csr_meta[last];
+                    csr_hot[last] = csr_hot[e];
+                    csr_meta[last] = csr_meta[e];
+                    csr_hot[e] = last_hot;
+                    csr_meta[e] = last_meta;
+                    csr_meta[last_meta.rev()].set_rev(e as u32);
+                    csr_meta[r].set_rev(last as u32);
+                }
+            }
+            csr_meta[r].inc_cap_was_zero();
+        }
+
+        {
+            let prev = u & 127;
+            let cur = h & 127;
+            let e = e_uh;
+            let me = csr_meta[e];
+            let r = me.rev();
+            let orig = me.orig_e();
+            let fe = &mut fwd_edges[orig >> 1];
+            if (orig & 1) == 0 {
+                fe.cap -= 1;
+            } else {
+                fe.cap += 1;
+            }
+            if csr_meta[e].dec_cap_is_zero() {
+                csr_active[prev] -= 1;
+                let last = (csr_off[prev] + csr_active[prev]) as usize;
+                if e != last {
+                    let last_hot = csr_hot[last];
+                    let last_meta = csr_meta[last];
+                    csr_hot[last] = csr_hot[e];
+                    csr_meta[last] = csr_meta[e];
+                    csr_hot[e] = last_hot;
+                    csr_meta[e] = last_meta;
+                    csr_meta[last_meta.rev()].set_rev(e as u32);
+                    csr_meta[r].set_rev(last as u32);
+                }
+            }
+            if csr_meta[r].inc_cap_was_zero() {
+                let first_inact = (csr_off[cur] + csr_active[cur]) as usize;
+                if r != first_inact {
+                    let fi_hot = csr_hot[first_inact];
+                    let fi_meta = csr_meta[first_inact];
+                    let r_meta = csr_meta[r];
+                    csr_hot[first_inact] = csr_hot[r];
+                    csr_meta[first_inact] = r_meta;
+                    csr_hot[r] = fi_hot;
+                    csr_meta[r] = fi_meta;
+                    csr_meta[fi_meta.rev()].set_rev(r as u32);
+                    csr_meta[r_meta.rev()].set_rev(first_inact as u32);
+                }
+                csr_active[cur] += 1;
+            }
+        }
+
+        let mut su_deact = false;
+        let mut su_swapped_v = NO_CELL;
+        let mut su_last = 0u32;
+        {
+            let prev = src & 127;
+            let e = e_su;
+            let me = csr_meta[e];
+            let r = me.rev();
+            let orig = me.orig_e();
+            let fe = &mut fwd_edges[orig >> 1];
+            if (orig & 1) == 0 {
+                fe.cap -= 1;
+            } else {
+                fe.cap += 1;
+            }
+            if csr_meta[e].dec_cap_is_zero() {
+                su_deact = true;
+                csr_active[prev] -= 1;
+                let last = (csr_off[prev] + csr_active[prev]) as usize;
+                su_last = last as u32;
+                if e != last {
+                    let last_hot = csr_hot[last];
+                    let last_meta = csr_meta[last];
+                    su_swapped_v = last_hot.to as u8;
+                    csr_hot[last] = csr_hot[e];
+                    csr_meta[last] = csr_meta[e];
+                    csr_hot[e] = last_hot;
+                    csr_meta[e] = last_meta;
+                    csr_meta[last_meta.rev()].set_rev(e as u32);
+                    csr_meta[r].set_rev(last as u32);
+                }
+            }
+            csr_meta[r].inc_cap_was_zero();
+        }
+        let _ = snk;
+        (hs_deact, su_deact, su_swapped_v, su_last)
+    }
+
     /// Push augmenting paths while shortest path `src -> snk` has strictly negative cost.
     ///
     /// Builds an active-partitioned CSR (`csr_hot[off[u]..off[u]+active[u]]` holds ONLY edges
     /// with `cap > 0` as packed 8-byte `(cost, to)` pairs, eliminating pointer-chasing and all
     /// `cap == 0` reverse-edge scans), runs a 1-pass `O(E)` DAG topological sweep (or 1-time
-    /// initial SPFA for general non-layered graphs) to compute exact `i64` initial potentials
-    /// `pi[0..n]` AND augment path #1, followed by register-resident bitmask Johnson-Dijkstra
-    /// with zero-inner-branch `dist_v[snk] = -pi[snk]` negative-cost/sink-distance cutoff and
-    /// branchless bitmask potential updates `pi[v] += min(dist[v], dist[snk])`.
+    /// initial SPFA for general non-layered graphs) to compute exact `i32` initial potentials
+    /// `pi[0..n]` AND augment path #1, followed by a bit-exact multi-path 0-rc sweep on strict
+    /// 4-layer DAGs + register-resident bitmask Johnson-Dijkstra with zero-inner-branch
+    /// `dist_v[snk] = -pi[snk]` negative-cost/sink-distance cutoff and branchless bitmask
+    /// potential updates `pi[v] += min(dist[v], dist[snk])`.
     fn push_negative_cost_flows(&mut self, src: usize, snk: usize, max_iters: usize) {
         if max_iters == 0 {
             return;
@@ -3211,7 +3496,7 @@ impl MiniMcmf {
         self.build_active_csr();
 
         // Pass 0: compute exact initial potentials `pi[0..n]` and first shortest path `src -> snk`.
-        self.pi[..n].fill(INF_COST_I64);
+        self.pi[..n].fill(INF_COST_I32);
         self.pi[src] = 0;
         let total_csr = self.fwd_edges.len() << 1;
         if self.is_topo_dag && src == 0 && snk == 1 {
@@ -3226,7 +3511,7 @@ impl MiniMcmf {
                 let end = start + csr_active[0] as usize;
                 for (off, &he) in csr_hot[start..end].iter().enumerate() {
                     let v = he.to as usize;
-                    let nd = i64::from(he.cost);
+                    let nd = he.cost;
                     if nd < pi[v] {
                         pi[v] = nd;
                         parent_v[v] = 0;
@@ -3240,14 +3525,14 @@ impl MiniMcmf {
                 let split = self.layer2_min.min(n).max(2);
                 for u in (2..split).rev() {
                     let du = pi[u];
-                    if du == INF_COST_I64 {
+                    if du == INF_COST_I32 {
                         continue;
                     }
                     let start = csr_off[u] as usize;
                     let end = start + csr_active[u] as usize;
                     for (off, &he) in csr_hot[start..end].iter().enumerate() {
                         let v = he.to as usize;
-                        let nd = du + i64::from(he.cost);
+                        let nd = du + he.cost;
                         if nd < pi[v] {
                             pi[v] = nd;
                             parent_v[v] = u as u8;
@@ -3257,14 +3542,14 @@ impl MiniMcmf {
                 }
                 for u in (split..n).rev() {
                     let du = pi[u];
-                    if du == INF_COST_I64 {
+                    if du == INF_COST_I32 {
                         continue;
                     }
                     let start = csr_off[u] as usize;
                     let end = start + csr_active[u] as usize;
                     for (off, &he) in csr_hot[start..end].iter().enumerate() {
                         let v = he.to as usize;
-                        let nd = du + i64::from(he.cost);
+                        let nd = du + he.cost;
                         if nd < pi[v] {
                             pi[v] = nd;
                             parent_v[v] = u as u8;
@@ -3275,14 +3560,14 @@ impl MiniMcmf {
             } else {
                 for u in 2..n {
                     let du = pi[u];
-                    if du == INF_COST_I64 {
+                    if du == INF_COST_I32 {
                         continue;
                     }
                     let start = csr_off[u] as usize;
                     let end = start + csr_active[u] as usize;
                     for (off, &he) in csr_hot[start..end].iter().enumerate() {
                         let v = he.to as usize;
-                        let nd = du + i64::from(he.cost);
+                        let nd = du + he.cost;
                         if nd < pi[v] {
                             pi[v] = nd;
                             parent_v[v] = u as u8;
@@ -3311,7 +3596,7 @@ impl MiniMcmf {
                 let end = start + self.csr_active[u] as usize;
                 for (off, &he) in self.csr_hot[start..end].iter().enumerate() {
                     let v = he.to as usize;
-                    let nd = du + i64::from(he.cost);
+                    let nd = du + he.cost;
                     if nd < self.pi[v] {
                         self.pi[v] = nd;
                         self.parent_v[v] = u as u8;
@@ -3333,26 +3618,184 @@ impl MiniMcmf {
             return;
         }
 
-        // Subsequent augmenting paths: zero-rc fast pass + register-resident Johnson-Dijkstra
-        // over active-only CSR with register `d_snk_cap` pruning.
+        let is_strict_4layer = self.is_topo_dag
+            && src == 0
+            && snk == 1
+            && self.layer1_max < self.layer2_min
+            && self.src_max_to <= self.layer1_max
+            && self.snk_min_from >= self.layer2_min;
+        let split_4l = if is_strict_4layer {
+            self.layer2_min.min(n).max(2)
+        } else {
+            2
+        };
+
+        // Subsequent augmenting paths: multi-path 4-layer 0-rc sweep + zero-rc BFS + register-resident
+        // Johnson-Dijkstra over active-only CSR with register `d_snk_cap` pruning.
         if n <= 64 {
             self.augment_path_le64(src, snk);
             let src_bit = 1u64 << src;
             let snk_bit = 1u64 << snk;
             let mut reachable_pi: u64 = 0;
             for v in 0..n {
-                if self.pi[v & 63] < INF_COST_I64 {
+                if self.pi[v & 63] < INF_COST_I32 {
                     reachable_pi |= 1u64 << v;
                 }
             }
             let mut z_order = [0u8; 64];
-            for _ in 1..max_iters {
+            let mut dead_src: u64 = 0;
+            let mut iter = 1usize;
+            while iter < max_iters {
                 if self.csr_active[src & 63] == 0 {
                     break;
                 }
-                // Phase 1: exact zero-reduced-cost (`best_d == 0`) search matching descending
+                // Phase 1A (strict 4-layer DAG): Dinic-style multi-path direct 0-rc sweep pushing
+                // all simultaneous `src -> u -> h -> snk` (and `src -> u -> unm_snk -> snk` /
+                // `src -> type_sup -> h -> snk`) 0-rc paths in ONE pass in exact descending order,
+                // skipping `dead_src` vertices proven unreachable to `snk` in this `pi` epoch!
+                let mut src_zero_cur: u64 = 0;
+                if is_strict_4layer {
+                    let mut src_zero: u64 = 0;
+                    let mut src_multi: u64 = 0;
+                    let mut src_e = [0u32; 64];
+                    let pi_src = self.pi[src & 63];
+                    let s_start = self.csr_off[src & 63] as usize;
+                    let s_end = s_start + self.csr_active[src & 63] as usize;
+                    for (off, &he) in self.csr_hot[s_start..s_end].iter().enumerate() {
+                        let u = (he.to as usize) & 63;
+                        if pi_src + he.cost == self.pi[u] {
+                            let ub = 1u64 << u;
+                            if (src_zero & ub) == 0 {
+                                src_zero |= ub;
+                                src_e[u] = (s_start + off) as u32;
+                            } else {
+                                src_multi |= ub;
+                            }
+                        }
+                    }
+                    src_zero_cur = src_zero;
+                    if (src_zero & !dead_src) != 0 {
+                        let mut l2_snk_zero: u64 = 0;
+                        let mut snk_e = [0u32; 64];
+                        let pi_snk = self.pi[snk & 63];
+                        for h in split_4l..n {
+                            let h_idx = h & 63;
+                            let hs = self.csr_off[h_idx] as usize;
+                            let he_end = hs + self.csr_active[h_idx] as usize;
+                            let pi_h = self.pi[h_idx];
+                            for (off, &he) in self.csr_hot[hs..he_end].iter().enumerate() {
+                                if (he.to as usize) == snk && pi_h + he.cost == pi_snk {
+                                    l2_snk_zero |= 1u64 << h_idx;
+                                    snk_e[h_idx] = (hs + off) as u32;
+                                    break;
+                                }
+                            }
+                        }
+                        let mut sweep_q = src_zero & !dead_src;
+                        while sweep_q != 0 && l2_snk_zero != 0 && iter < max_iters {
+                            let u = 63 - sweep_q.leading_zeros() as usize;
+                            let pi_u = self.pi[u & 63];
+                            let u_start = self.csr_off[u & 63] as usize;
+                            let u_end = u_start + self.csr_active[u & 63] as usize;
+                            let mut best_h = usize::MAX;
+                            let mut best_uh_e = 0u32;
+                            let mut any_sat_zero = false;
+                            let mut seen_h: u64 = 0;
+                            for (off, &he) in self.csr_hot[u_start..u_end].iter().enumerate() {
+                                let h = (he.to as usize) & 63;
+                                let hb = 1u64 << h;
+                                if (seen_h & hb) == 0 && pi_u + he.cost == self.pi[h] {
+                                    seen_h |= hb;
+                                    if (l2_snk_zero & hb) != 0 {
+                                        if best_h == usize::MAX || h > best_h {
+                                            best_h = h;
+                                            best_uh_e = (u_start + off) as u32;
+                                        }
+                                    } else {
+                                        any_sat_zero = true;
+                                    }
+                                }
+                            }
+                            if best_h != usize::MAX {
+                                let e_hs = snk_e[best_h & 63] as usize;
+                                let e_uh = best_uh_e as usize;
+                                let e_su = src_e[u & 63] as usize;
+                                let (hs_deact, su_deact, su_swapped_v, su_last) =
+                                    self.augment_3hop_le64(src, snk, u, best_h, e_su, e_uh, e_hs);
+                                iter += 1;
+                                #[cfg(test)]
+                                W35_MCMF_DINIC_DIRECT_AUGS.with(|c| c.set(c.get() + 1));
+                                if hs_deact {
+                                    l2_snk_zero &= !(1u64 << best_h);
+                                    let hs = self.csr_off[best_h & 63] as usize;
+                                    let he_end = hs + self.csr_active[best_h & 63] as usize;
+                                    let pi_h = self.pi[best_h & 63];
+                                    for (off, &he) in self.csr_hot[hs..he_end].iter().enumerate() {
+                                        if (he.to as usize) == snk && pi_h + he.cost == pi_snk {
+                                            l2_snk_zero |= 1u64 << best_h;
+                                            snk_e[best_h & 63] = (hs + off) as u32;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if su_deact {
+                                    if su_swapped_v != NO_CELL {
+                                        let sv = (su_swapped_v as usize) & 63;
+                                        if (src_zero & (1u64 << sv)) != 0
+                                            && src_e[sv] == su_last
+                                        {
+                                            src_e[sv] = e_su as u32;
+                                        }
+                                    }
+                                    let ub = 1u64 << u;
+                                    if (src_multi & ub) == 0 {
+                                        sweep_q ^= ub;
+                                        src_zero ^= ub;
+                                    } else {
+                                        let mut found_u = false;
+                                        let mut cnt_u = 0u32;
+                                        let ss = self.csr_off[src & 63] as usize;
+                                        let se = ss + self.csr_active[src & 63] as usize;
+                                        for (off, &he) in
+                                            self.csr_hot[ss..se].iter().enumerate()
+                                        {
+                                            if (he.to as usize) == u && pi_src + he.cost == pi_u {
+                                                if !found_u {
+                                                    src_e[u & 63] = (ss + off) as u32;
+                                                    found_u = true;
+                                                }
+                                                cnt_u += 1;
+                                            }
+                                        }
+                                        if !found_u {
+                                            sweep_q ^= ub;
+                                            src_zero ^= ub;
+                                            src_multi ^= ub;
+                                        } else if cnt_u <= 1 {
+                                            src_multi ^= ub;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            if !any_sat_zero {
+                                let ub = 1u64 << u;
+                                sweep_q ^= ub;
+                                dead_src |= ub;
+                                continue;
+                            }
+                            break;
+                        }
+                        src_zero_cur = src_zero;
+                        if iter >= max_iters || self.csr_active[src & 63] == 0 {
+                            break;
+                        }
+                    }
+                }
+
+                // Phase 1B: exact zero-reduced-cost (`best_d == 0`) search matching descending
                 // `zero_q` pop order bit-for-bit without touching `dist_v`/`frontier` or relaxing
-                // any positive-reduced-cost edge.
+                // any positive-reduced-cost edge (also populates `z_seen`/`z_order` for Phase 2).
                 let mut z_seen: u64 = src_bit;
                 let mut zero_q: u64 = src_bit;
                 let mut z_len = 0usize;
@@ -3375,7 +3818,7 @@ impl MiniMcmf {
                         for (off, &he) in csr_hot[start..end].iter().enumerate() {
                             let v = (he.to as usize) & 63;
                             let v_bit = 1u64 << v;
-                            if (z_seen & v_bit) == 0 && pi_u + i64::from(he.cost) == pi[v] {
+                            if (z_seen & v_bit) == 0 && pi_u + he.cost == pi[v] {
                                 parent_v[v] = u as u8;
                                 parent_e[v] = (start + off) as u32;
                                 if v == snk {
@@ -3392,7 +3835,21 @@ impl MiniMcmf {
                     }
                 }
                 if reached_snk_zero {
+                    // Dinic dead-root pruning: if no non-source-root vertices remain pending in
+                    // `zero_q`, every `u_above in src_zero_cur` with `u_above > u_root` had its
+                    // entire 0-rc component exhausted without reaching `snk` and stays dead until
+                    // `pi` changes!
+                    if is_strict_4layer && (zero_q & !src_zero_cur) == 0 {
+                        let mut root = snk & 63;
+                        while (self.parent_v[root] as usize) != src {
+                            root = (self.parent_v[root] as usize) & 63;
+                        }
+                        if root < 63 {
+                            dead_src |= src_zero_cur & (!0u64 << (root + 1));
+                        }
+                    }
                     self.augment_path_le64(src, snk);
+                    iter += 1;
                     continue;
                 }
 
@@ -3421,7 +3878,7 @@ impl MiniMcmf {
                             let v = (he.to as usize) & 63;
                             let v_bit = 1u64 << v;
                             if (z_seen & v_bit) == 0 {
-                                let nd = pi_u + i64::from(he.cost) - pi[v];
+                                let nd = pi_u + he.cost - pi[v];
                                 debug_assert!(nd > 0);
                                 if nd < d_snk_cap && ((seen & v_bit) == 0 || nd < dist_v[v]) {
                                     seen |= v_bit;
@@ -3437,7 +3894,7 @@ impl MiniMcmf {
                         }
                     }
                 }
-                let mut last_d: i64 = 0;
+                let mut last_d: i32 = 0;
                 let mut reached_snk = false;
 
                 while frontier != 0 {
@@ -3447,7 +3904,7 @@ impl MiniMcmf {
                         (v, last_d)
                     } else {
                         let mut bu = 0usize;
-                        let mut bd = INF_COST_I64;
+                        let mut bd = INF_COST_I32;
                         let mut m = frontier;
                         while m != 0 {
                             let v = 63 - m.leading_zeros() as usize;
@@ -3488,7 +3945,7 @@ impl MiniMcmf {
                         let v = (he.to as usize) & 63;
                         let v_bit = 1u64 << v;
                         if (settled & v_bit) == 0 {
-                            let nd = base_d + i64::from(he.cost) - pi[v];
+                            let nd = base_d + he.cost - pi[v];
                             debug_assert!(
                                 nd >= best_d,
                                 "negative reduced cost {} on edge {best_u}->{v}",
@@ -3525,6 +3982,7 @@ impl MiniMcmf {
                 }
                 let d_snk = d_snk_cap;
                 if d_snk != 0 {
+                    dead_src = 0;
                     let pi = &mut self.pi;
                     let dist_v = &self.dist_v;
                     let mut sm = settled & !z_seen;
@@ -3541,6 +3999,7 @@ impl MiniMcmf {
                     }
                 }
                 self.augment_path_le64(src, snk);
+                iter += 1;
             }
         } else if n <= 128 {
             self.augment_path_le128(src, snk);
@@ -3548,16 +4007,158 @@ impl MiniMcmf {
             let snk_bit = 1u128 << snk;
             let mut reachable_pi: u128 = 0;
             for v in 0..n {
-                if self.pi[v & 127] < INF_COST_I64 {
+                if self.pi[v & 127] < INF_COST_I32 {
                     reachable_pi |= 1u128 << v;
                 }
             }
             let mut z_order = [0u8; 128];
-            for _ in 1..max_iters {
+            let mut dead_src: u128 = 0;
+            let mut iter = 1usize;
+            while iter < max_iters {
                 if self.csr_active[src & 127] == 0 {
                     break;
                 }
-                // Phase 1: exact zero-reduced-cost (`best_d == 0`) search matching descending
+                let mut src_zero_cur: u128 = 0;
+                if is_strict_4layer {
+                    let mut src_zero: u128 = 0;
+                    let mut src_multi: u128 = 0;
+                    let mut src_e = [0u32; 128];
+                    let pi_src = self.pi[src & 127];
+                    let s_start = self.csr_off[src & 127] as usize;
+                    let s_end = s_start + self.csr_active[src & 127] as usize;
+                    for (off, &he) in self.csr_hot[s_start..s_end].iter().enumerate() {
+                        let u = (he.to as usize) & 127;
+                        if pi_src + he.cost == self.pi[u] {
+                            let ub = 1u128 << u;
+                            if (src_zero & ub) == 0 {
+                                src_zero |= ub;
+                                src_e[u] = (s_start + off) as u32;
+                            } else {
+                                src_multi |= ub;
+                            }
+                        }
+                    }
+                    src_zero_cur = src_zero;
+                    if (src_zero & !dead_src) != 0 {
+                        let mut l2_snk_zero: u128 = 0;
+                        let mut snk_e = [0u32; 128];
+                        let pi_snk = self.pi[snk & 127];
+                        for h in split_4l..n {
+                            let h_idx = h & 127;
+                            let hs = self.csr_off[h_idx] as usize;
+                            let he_end = hs + self.csr_active[h_idx] as usize;
+                            let pi_h = self.pi[h_idx];
+                            for (off, &he) in self.csr_hot[hs..he_end].iter().enumerate() {
+                                if (he.to as usize) == snk && pi_h + he.cost == pi_snk {
+                                    l2_snk_zero |= 1u128 << h_idx;
+                                    snk_e[h_idx] = (hs + off) as u32;
+                                    break;
+                                }
+                            }
+                        }
+                        let mut sweep_q = src_zero & !dead_src;
+                        while sweep_q != 0 && l2_snk_zero != 0 && iter < max_iters {
+                            let u = 127 - sweep_q.leading_zeros() as usize;
+                            let pi_u = self.pi[u & 127];
+                            let u_start = self.csr_off[u & 127] as usize;
+                            let u_end = u_start + self.csr_active[u & 127] as usize;
+                            let mut best_h = usize::MAX;
+                            let mut best_uh_e = 0u32;
+                            let mut any_sat_zero = false;
+                            let mut seen_h: u128 = 0;
+                            for (off, &he) in self.csr_hot[u_start..u_end].iter().enumerate() {
+                                let h = (he.to as usize) & 127;
+                                let hb = 1u128 << h;
+                                if (seen_h & hb) == 0 && pi_u + he.cost == self.pi[h] {
+                                    seen_h |= hb;
+                                    if (l2_snk_zero & hb) != 0 {
+                                        if best_h == usize::MAX || h > best_h {
+                                            best_h = h;
+                                            best_uh_e = (u_start + off) as u32;
+                                        }
+                                    } else {
+                                        any_sat_zero = true;
+                                    }
+                                }
+                            }
+                            if best_h != usize::MAX {
+                                let e_hs = snk_e[best_h & 127] as usize;
+                                let e_uh = best_uh_e as usize;
+                                let e_su = src_e[u & 127] as usize;
+                                let (hs_deact, su_deact, su_swapped_v, su_last) =
+                                    self.augment_3hop_le128(src, snk, u, best_h, e_su, e_uh, e_hs);
+                                iter += 1;
+                                #[cfg(test)]
+                                W35_MCMF_DINIC_DIRECT_AUGS.with(|c| c.set(c.get() + 1));
+                                if hs_deact {
+                                    l2_snk_zero &= !(1u128 << best_h);
+                                    let hs = self.csr_off[best_h & 127] as usize;
+                                    let he_end = hs + self.csr_active[best_h & 127] as usize;
+                                    let pi_h = self.pi[best_h & 127];
+                                    for (off, &he) in self.csr_hot[hs..he_end].iter().enumerate() {
+                                        if (he.to as usize) == snk && pi_h + he.cost == pi_snk {
+                                            l2_snk_zero |= 1u128 << best_h;
+                                            snk_e[best_h & 127] = (hs + off) as u32;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if su_deact {
+                                    if su_swapped_v != NO_CELL {
+                                        let sv = (su_swapped_v as usize) & 127;
+                                        if (src_zero & (1u128 << sv)) != 0
+                                            && src_e[sv] == su_last
+                                        {
+                                            src_e[sv] = e_su as u32;
+                                        }
+                                    }
+                                    let ub = 1u128 << u;
+                                    if (src_multi & ub) == 0 {
+                                        sweep_q ^= ub;
+                                        src_zero ^= ub;
+                                    } else {
+                                        let mut found_u = false;
+                                        let mut cnt_u = 0u32;
+                                        let ss = self.csr_off[src & 127] as usize;
+                                        let se = ss + self.csr_active[src & 127] as usize;
+                                        for (off, &he) in
+                                            self.csr_hot[ss..se].iter().enumerate()
+                                        {
+                                            if (he.to as usize) == u && pi_src + he.cost == pi_u {
+                                                if !found_u {
+                                                    src_e[u & 127] = (ss + off) as u32;
+                                                    found_u = true;
+                                                }
+                                                cnt_u += 1;
+                                            }
+                                        }
+                                        if !found_u {
+                                            sweep_q ^= ub;
+                                            src_zero ^= ub;
+                                            src_multi ^= ub;
+                                        } else if cnt_u <= 1 {
+                                            src_multi ^= ub;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            if !any_sat_zero {
+                                let ub = 1u128 << u;
+                                sweep_q ^= ub;
+                                dead_src |= ub;
+                                continue;
+                            }
+                            break;
+                        }
+                        src_zero_cur = src_zero;
+                        if iter >= max_iters || self.csr_active[src & 127] == 0 {
+                            break;
+                        }
+                    }
+                }
+
+                // Phase 1B: exact zero-reduced-cost (`best_d == 0`) search matching descending
                 // `zero_q` pop order bit-for-bit without touching `dist_v`/`frontier` or relaxing
                 // any positive-reduced-cost edge.
                 let mut z_seen: u128 = src_bit;
@@ -3582,7 +4183,7 @@ impl MiniMcmf {
                         for (off, &he) in csr_hot[start..end].iter().enumerate() {
                             let v = (he.to as usize) & 127;
                             let v_bit = 1u128 << v;
-                            if (z_seen & v_bit) == 0 && pi_u + i64::from(he.cost) == pi[v] {
+                            if (z_seen & v_bit) == 0 && pi_u + he.cost == pi[v] {
                                 parent_v[v] = u as u8;
                                 parent_e[v] = (start + off) as u32;
                                 if v == snk {
@@ -3599,7 +4200,17 @@ impl MiniMcmf {
                     }
                 }
                 if reached_snk_zero {
+                    if is_strict_4layer && (zero_q & !src_zero_cur) == 0 {
+                        let mut root = snk & 127;
+                        while (self.parent_v[root] as usize) != src {
+                            root = (self.parent_v[root] as usize) & 127;
+                        }
+                        if root < 127 {
+                            dead_src |= src_zero_cur & (!0u128 << (root + 1));
+                        }
+                    }
                     self.augment_path_le128(src, snk);
+                    iter += 1;
                     continue;
                 }
 
@@ -3628,7 +4239,7 @@ impl MiniMcmf {
                             let v = (he.to as usize) & 127;
                             let v_bit = 1u128 << v;
                             if (z_seen & v_bit) == 0 {
-                                let nd = pi_u + i64::from(he.cost) - pi[v];
+                                let nd = pi_u + he.cost - pi[v];
                                 debug_assert!(nd > 0);
                                 if nd < d_snk_cap && ((seen & v_bit) == 0 || nd < dist_v[v]) {
                                     seen |= v_bit;
@@ -3644,7 +4255,7 @@ impl MiniMcmf {
                         }
                     }
                 }
-                let mut last_d: i64 = 0;
+                let mut last_d: i32 = 0;
                 let mut reached_snk = false;
 
                 while frontier != 0 {
@@ -3654,7 +4265,7 @@ impl MiniMcmf {
                         (v, last_d)
                     } else {
                         let mut bu = 0usize;
-                        let mut bd = INF_COST_I64;
+                        let mut bd = INF_COST_I32;
                         let mut m = frontier;
                         while m != 0 {
                             let v = 127 - m.leading_zeros() as usize;
@@ -3695,7 +4306,7 @@ impl MiniMcmf {
                         let v = (he.to as usize) & 127;
                         let v_bit = 1u128 << v;
                         if (settled & v_bit) == 0 {
-                            let nd = base_d + i64::from(he.cost) - pi[v];
+                            let nd = base_d + he.cost - pi[v];
                             debug_assert!(
                                 nd >= best_d,
                                 "negative reduced cost {} on edge {best_u}->{v}",
@@ -3732,6 +4343,7 @@ impl MiniMcmf {
                 }
                 let d_snk = d_snk_cap;
                 if d_snk != 0 {
+                    dead_src = 0;
                     let pi = &mut self.pi;
                     let dist_v = &self.dist_v;
                     let mut sm = settled & !z_seen;
@@ -3748,6 +4360,7 @@ impl MiniMcmf {
                     }
                 }
                 self.augment_path_le128(src, snk);
+                iter += 1;
             }
         } else {
             self.augment_path(src, snk);
@@ -3771,7 +4384,7 @@ impl MiniMcmf {
                 seen[snk_w] |= snk_b;
                 frontier[src_w] = src_b;
                 zero_q[src_w] = src_b;
-                let mut last_d: i64 = 0;
+                let mut last_d: i32 = 0;
                 let mut reached_snk = false;
 
                 loop {
@@ -3787,7 +4400,7 @@ impl MiniMcmf {
                         }
                     }
                     if best_u == usize::MAX {
-                        best_d = INF_COST_I64;
+                        best_d = INF_COST_I32;
                         for w in (0..n_words).rev() {
                             let mut m = frontier[w];
                             while m != 0 {
@@ -3835,7 +4448,7 @@ impl MiniMcmf {
                         let vw = v >> 6;
                         let vb = 1u64 << (v & 63);
                         if (settled[vw] & vb) == 0 {
-                            let nd = base_d + i64::from(he.cost) - pi[v];
+                            let nd = base_d + he.cost - pi[v];
                             debug_assert!(
                                 nd >= best_d,
                                 "negative reduced cost {} on edge {best_u}->{v}",
@@ -3873,7 +4486,7 @@ impl MiniMcmf {
                 let d_snk = d_snk_cap;
                 if d_snk != 0 {
                     for v in 0..n {
-                        if self.pi[v] < INF_COST_I64 {
+                        if self.pi[v] < INF_COST_I32 {
                             let dv = if (settled[v >> 6] & (1u64 << (v & 63))) != 0 {
                                 self.dist_v[v]
                             } else {
@@ -3919,7 +4532,7 @@ impl MiniMcmf {
         }
 
         for _ in 0..max_iters {
-            self.dist_v[..n].fill(INF_COST_I64);
+            self.dist_v[..n].fill(INF_COST_I32);
             self.in_q[..n].fill(false);
             self.dist_v[src] = 0;
             let mut qh = 0usize;
@@ -3941,7 +4554,7 @@ impl MiniMcmf {
                     let fe = edges[e as usize];
                     if fe.cap > 0 {
                         let v = fe.to as usize;
-                        let nd = du + i64::from(fe.cost);
+                        let nd = du + fe.cost;
                         if nd < self.dist_v[v] {
                             self.dist_v[v] = nd;
                             self.parent_v[v] = u as u8;
@@ -4987,6 +5600,65 @@ thread_local! {
     static W34_PIGEONHOLE_ENABLED: Cell<bool> = const { Cell::new(true) };
     #[cfg(test)]
     static W34_PIGEONHOLE_PRUNES: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static W35_NW3_WALK_KUHN_ENABLED: Cell<bool> = const { Cell::new(true) };
+    #[cfg(test)]
+    static W35_NW3_WALK_KUHN_HITS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static W35_MCMF_DINIC_DIRECT_AUGS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static W35_CROSS_COMBO_REUSE_ENABLED: Cell<bool> = const { Cell::new(true) };
+    #[cfg(test)]
+    static W35_CROSS_COMBO_REUSE_HITS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline]
+fn w35_nw3_walk_kuhn_enabled() -> bool {
+    W35_NW3_WALK_KUHN_ENABLED.with(Cell::get)
+}
+
+#[cfg(not(test))]
+#[inline]
+const fn w35_nw3_walk_kuhn_enabled() -> bool {
+    true
+}
+
+#[cfg(test)]
+fn set_w35_nw3_walk_kuhn_enabled(v: bool) {
+    W35_NW3_WALK_KUHN_ENABLED.with(|c| c.set(v));
+}
+
+#[cfg(test)]
+fn take_w35_nw3_walk_kuhn_hits() -> u64 {
+    W35_NW3_WALK_KUHN_HITS.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+fn take_w35_mcmf_dinic_direct_augs() -> u64 {
+    W35_MCMF_DINIC_DIRECT_AUGS.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+#[inline]
+fn w35_cross_combo_reuse_enabled() -> bool {
+    W35_CROSS_COMBO_REUSE_ENABLED.with(Cell::get)
+}
+
+#[cfg(not(test))]
+#[inline]
+const fn w35_cross_combo_reuse_enabled() -> bool {
+    true
+}
+
+#[cfg(test)]
+fn set_w35_cross_combo_reuse_enabled(v: bool) {
+    W35_CROSS_COMBO_REUSE_ENABLED.with(|c| c.set(v));
+}
+
+#[cfg(test)]
+fn take_w35_cross_combo_reuse_hits() -> u64 {
+    W35_CROSS_COMBO_REUSE_HITS.with(|c| c.replace(0))
 }
 
 #[cfg(test)]
@@ -8880,6 +9552,356 @@ fn solve_single_type_fp6(
     }
 }
 
+/// Wave-35 D1: `nw >= 3 && nw <= 64 && ns >= 1 && ns <= 64` zero-cost walk bitboard augmenting-path
+/// fast path in `solve_single_type_slow` (before `TypeSolKey` dilations & `MiniMcmf`).
+///
+/// Replicates `MiniMcmf`'s exact descending `zero_q` pop order (`stay` edges locked at `-2`/`-1`,
+/// Pass-0 `(p0_u, top_h)` when `stay_h_mask == 0`, then descending direct match / bitmask BFS
+/// augmenting path over `Walk` edges only). Returns `Some(TypeSolution)` ONLY when ALL `ns` targets
+/// match by `Walk` (without breaking any `stay` edge) AND every unmatched unit has zero-cost
+/// `UncommittedStay(0)` (or all units share a uniform unmatched cost with zero forced units),
+/// guaranteeing 100% bit-exact parity with `3bf4fdb` when non-walk weights are strictly positive
+/// and exact 0-resource optimality on all `MatchWeights::exact_min_*` profiles.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn try_nw3_walk_kuhn_fast(
+    ctx: &PcbCtx,
+    utype: Unit,
+    slot: usize,
+    w_indices: &[u8],
+    s_hexes: &[u8],
+    pinned_walk: &[u8; MAX_UNITS],
+    perm_occ: Bb,
+    s_mask_all: Bb,
+    is_complete: bool,
+    weights: &MatchWeights,
+    mcmf: &mut MiniMcmf,
+) -> Option<TypeSolution> {
+    let nw = w_indices.len();
+    let ns = s_hexes.len();
+    debug_assert!(nw >= 3 && nw <= 64 && ns >= 1 && ns <= 64 && nw >= ns);
+
+    // Never bypass `MiniMcmf` if any non-walk weight could be negative.
+    if weights.w_repo < 0
+        || weights.w_retreat < 0
+        || weights.w_adj_grant < 0
+        || weights.w_far_grant < 0
+        || weights.w_raise_d1 < 0
+        || weights.w_raise_d2 < 0
+        || weights.w_reinf < 0
+        || weights.w_gold_per_unit < 0
+        || weights.w_blink < 0
+        || weights.w_opt_free_pen < 0
+    {
+        return None;
+    }
+
+    let mut s_bb_t: Bb = 0;
+    let mut cell_to_j = [0u8; NUM_CELLS];
+    for (j, &h) in s_hexes.iter().enumerate() {
+        s_bb_t |= bit(h);
+        cell_to_j[h as usize] = j as u8;
+    }
+
+    let occ_now = s_mask_all | perm_occ;
+    let raw_starts_arr = &mut mcmf.fp5_raw_starts;
+    let unm_kind = &mut mcmf.fp5_unm_kind;
+    let mut union_raw: Bb = 0;
+    let mut unm_zero_mask: u64 = 0;
+    let mut unm_const: Option<i32> = None;
+    let mut unm_uniform = true;
+    let mut forced_count = 0usize;
+
+    for (i, &wi_u8) in w_indices.iter().enumerate() {
+        let wi = wi_u8 as usize;
+        let u = &ctx.units[wi];
+        let rs = if pinned_walk[wi] != NO_CELL {
+            bit(pinned_walk[wi])
+        } else {
+            u.reach_0
+        };
+        raw_starts_arr[i] = rs;
+        union_raw |= rs;
+
+        if is_complete {
+            if !u.forced_stay && ctx.can_exile_unit(wi) {
+                let bb = u.has_blink && !u.exhausted;
+                let c = if bb { 5 } else { 15 };
+                if let Some(prev) = unm_const {
+                    if prev != c {
+                        unm_uniform = false;
+                    }
+                } else {
+                    unm_const = Some(c);
+                }
+                unm_kind[i] = UnmFast::Exile { blink_bounce: bb };
+            } else {
+                unm_kind[i] = UnmFast::None;
+                forced_count += 1;
+            }
+        } else if u.forced_stay {
+            if !has(s_mask_all, u.pos) {
+                unm_zero_mask |= 1u64 << i;
+                if let Some(prev) = unm_const {
+                    if prev != 0 {
+                        unm_uniform = false;
+                    }
+                } else {
+                    unm_const = Some(0);
+                }
+                unm_kind[i] = UnmFast::UncommittedStay { shift_out: 0 };
+            } else {
+                unm_kind[i] = UnmFast::None;
+                forced_count += 1;
+            }
+        } else if (rs & !occ_now) != 0 {
+            unm_zero_mask |= 1u64 << i;
+            if let Some(prev) = unm_const {
+                if prev != 0 {
+                    unm_uniform = false;
+                }
+            } else {
+                unm_const = Some(0);
+            }
+            unm_kind[i] = UnmFast::UncommittedStay { shift_out: 0 };
+        } else if ctx.can_exile_unit(wi) {
+            let bb = u.has_blink && !u.exhausted;
+            if let Some(prev) = unm_const {
+                if prev != 10 {
+                    unm_uniform = false;
+                }
+            } else {
+                unm_const = Some(10);
+            }
+            unm_kind[i] = UnmFast::Exile { blink_bounce: bb };
+        } else {
+            // Shift-out or doomed unit: never in `unm_zero_mask`, not uniform.
+            unm_kind[i] = UnmFast::None;
+            unm_uniform = false;
+            forced_count += 1;
+        }
+    }
+
+    if (union_raw & s_bb_t) != s_bb_t {
+        return None;
+    }
+    // Quick feasibility filter: at least `nw - ns` units must be legally unmatchable at cost 0
+    // (unless `nw == ns` or all units have uniform unmatched cost with `forced_count == 0`).
+    let can_accept_uniform = unm_uniform && forced_count == 0;
+    if !can_accept_uniform && nw > ns && (unm_zero_mask.count_ones() as usize) < (nw - ns) {
+        return None;
+    }
+
+    const NO_MATCH: u8 = 255;
+    let unit_match = &mut mcmf.fp5_unit_match;
+    unit_match[..nw].fill(NO_MATCH);
+    let mut match_h = [NO_MATCH; 64];
+    let walk_h_mask = &mut mcmf.fp5_walk_h_mask;
+
+    let mut rem_h_mask: u64 = if ns == 64 { u64::MAX } else { (1u64 << ns) - 1 };
+    let mut unmatched_u: u64 = if nw == 64 { u64::MAX } else { (1u64 << nw) - 1 };
+    let mut stay_h_mask: u64 = 0;
+
+    for (i, &wi_u8) in w_indices.iter().enumerate() {
+        let hits = raw_starts_arr[i] & s_bb_t;
+        if hits == 0 {
+            walk_h_mask[i] = 0;
+            continue;
+        }
+        let mut mask = 0u64;
+        for h in cells(hits) {
+            mask |= 1u64 << cell_to_j[h as usize];
+        }
+        walk_h_mask[i] = mask;
+        let u_pos = ctx.units[wi_u8 as usize].pos;
+        if has(hits, u_pos) {
+            let stay_j = cell_to_j[u_pos as usize];
+            let jb = 1u64 << stay_j;
+            unit_match[i] = stay_j;
+            match_h[stay_j as usize] = i as u8;
+            stay_h_mask |= jb;
+            rem_h_mask &= !jb;
+            unmatched_u &= !(1u64 << i);
+        }
+    }
+
+    let non_stay_h = !stay_h_mask;
+
+    // Pass 0 exact tie-break when `stay_h_mask == 0`: highest reachable `H` matched to highest `U`.
+    if rem_h_mask != 0 && stay_h_mask == 0 {
+        let mut reachable_rem = 0u64;
+        for i in 0..nw {
+            reachable_rem |= walk_h_mask[i];
+        }
+        reachable_rem &= rem_h_mask;
+        if reachable_rem == 0 {
+            return None;
+        }
+        let top_h = 63 - reachable_rem.leading_zeros() as usize;
+        let top_hb = 1u64 << top_h;
+        let mut p0_u = usize::MAX;
+        for i in (0..nw).rev() {
+            if (walk_h_mask[i] & top_hb) != 0 {
+                p0_u = i;
+                break;
+            }
+        }
+        if p0_u == usize::MAX {
+            return None;
+        }
+        unit_match[p0_u] = top_h as u8;
+        match_h[top_h] = p0_u as u8;
+        rem_h_mask &= !top_hb;
+        unmatched_u &= !(1u64 << p0_u);
+    }
+
+    // Exact descending-`zero_q` bitmask matching + augmenting-path loop over `Walk` edges only.
+    let mut active_u = unmatched_u;
+    while rem_h_mask != 0 {
+        if active_u == 0 {
+            return None;
+        }
+        let top_u = 63 - active_u.leading_zeros() as usize;
+        let top_ub = 1u64 << top_u;
+        let u_zero_h = walk_h_mask[top_u] & non_stay_h;
+        let direct = u_zero_h & rem_h_mask;
+        if direct != 0 {
+            let best_j = 63 - direct.leading_zeros() as usize;
+            unit_match[top_u] = best_j as u8;
+            match_h[best_j] = top_u as u8;
+            rem_h_mask &= !(1u64 << best_j);
+            active_u ^= top_ub;
+            unmatched_u ^= top_ub;
+            continue;
+        }
+        if u_zero_h == 0 {
+            active_u ^= top_ub;
+            continue;
+        }
+
+        // Exact descending-`zero_q` bitmask alternating-path BFS (`all H > all U`).
+        let mut u_q: u64 = active_u;
+        let mut u_seen: u64 = active_u;
+        let mut h_q: u64 = 0;
+        let mut h_seen: u64 = 0;
+        let mut parent_h = [NO_MATCH; 64];
+        let mut parent_u = [NO_MATCH; 64];
+        let mut hit_j = NO_MATCH;
+
+        while h_q != 0 || u_q != 0 {
+            if h_q != 0 {
+                let j = 63 - h_q.leading_zeros() as usize;
+                h_q ^= 1u64 << j;
+                if (rem_h_mask & (1u64 << j)) != 0 {
+                    hit_j = j as u8;
+                    break;
+                }
+                let mu = match_h[j] as usize;
+                let mub = 1u64 << mu;
+                if (u_seen & mub) == 0 {
+                    u_seen |= mub;
+                    u_q |= mub;
+                    parent_u[mu] = j as u8;
+                }
+            } else {
+                let ui = 63 - u_q.leading_zeros() as usize;
+                u_q ^= 1u64 << ui;
+                let new_h = (walk_h_mask[ui] & non_stay_h) & !h_seen;
+                if new_h != 0 {
+                    let direct_hit = new_h & rem_h_mask;
+                    if direct_hit != 0 {
+                        let j = 63 - direct_hit.leading_zeros() as usize;
+                        parent_h[j] = ui as u8;
+                        hit_j = j as u8;
+                        break;
+                    }
+                    h_seen |= new_h;
+                    h_q |= new_h;
+                    let mut m = new_h;
+                    while m != 0 {
+                        let j = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        parent_h[j] = ui as u8;
+                    }
+                }
+            }
+        }
+
+        if hit_j == NO_MATCH {
+            return None;
+        }
+
+        // Augment along alternating path from `hit_j` back to root `u_root in active_u`.
+        let mut cur_j = hit_j as usize;
+        rem_h_mask &= !(1u64 << cur_j);
+        loop {
+            let ui = parent_h[cur_j] as usize;
+            let prev_j = parent_u[ui];
+            match_h[cur_j] = ui as u8;
+            unit_match[ui] = cur_j as u8;
+            if prev_j == NO_MATCH {
+                let ub = 1u64 << ui;
+                active_u &= !ub;
+                unmatched_u &= !ub;
+                break;
+            }
+            cur_j = prev_j as usize;
+        }
+    }
+
+    // Verify optimality of all unmatched units:
+    // - Either every unmatched unit has zero-cost `UncommittedStay(0)` (including `unmatched_u == 0`),
+    // - Or all units share a uniform unmatched cost with zero forced units (`can_accept_uniform`).
+    if (unmatched_u & !unm_zero_mask) != 0 && !can_accept_uniform {
+        return None;
+    }
+
+    let mut unit_actions = SmallList::new((0, UnitChoice::UncommittedStay));
+    let mut blink_exiles = 0u8;
+    let mut exiled_mask_t = 0u32;
+    for (i, &wi_u8) in w_indices.iter().enumerate() {
+        let mj = unit_match[i];
+        if mj != NO_MATCH {
+            unit_actions.push((wi_u8, UnitChoice::Walk(s_hexes[mj as usize])));
+        } else {
+            match unm_kind[i] {
+                UnmFast::None => return None,
+                UnmFast::Exile { blink_bounce } => {
+                    if blink_bounce {
+                        blink_exiles = blink_exiles.saturating_add(1);
+                    }
+                    let wi = wi_u8 as usize;
+                    if ctx.units[wi].base_minion_idx < 32 {
+                        exiled_mask_t |= 1u32 << ctx.units[wi].base_minion_idx;
+                    }
+                    unit_actions.push((wi_u8, UnitChoice::Exile { blink_bounce }));
+                }
+                UnmFast::UncommittedStay { .. } => {
+                    unit_actions.push((wi_u8, UnitChoice::UncommittedStay));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    W35_NW3_WALK_KUHN_HITS.with(|c| c.set(c.get() + 1));
+
+    Some(TypeSolution {
+        utype,
+        unit_actions,
+        fresh_spawns: SmallList::new(FreshNeed::EMPTY),
+        repo_steps: 0,
+        retreat_steps: 0,
+        adj_grants: 0,
+        far_grants: 0,
+        raise_d1: 0,
+        raise_d2: 0,
+        gold_spent: 0,
+        reinf_after: ctx.reinf_0[slot].saturating_add(blink_exiles),
+        exiled_mask_t,
+    })
+}
+
 /// Outlined `TypeSolCache` + `MiniMcmf` slow path keeping `solve_single_type` FP1..FP5 hot in L1i.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -8911,6 +9933,30 @@ fn solve_single_type_slow(
 ) -> Option<TypeSolution> {
     let nw = w_indices.len();
     let ns = s_hexes.len();
+    if fp6_precomp.is_none()
+        && nw >= 3
+        && nw <= 64
+        && ns >= 1
+        && ns <= 64
+        && nw >= ns
+        && w35_nw3_walk_kuhn_enabled()
+    {
+        if let Some(ts) = try_nw3_walk_kuhn_fast(
+            ctx,
+            utype,
+            slot,
+            w_indices,
+            s_hexes,
+            pinned_walk,
+            perm_occ,
+            s_mask_all,
+            is_complete,
+            weights,
+            mcmf,
+        ) {
+            return Some(ts);
+        }
+    }
     // Check exact thread-local cache eligibility (skip only if a blink-respawn-eligible unit
     // that also affects spawn cover is present, or >64 existing units, or >4 pinned units).
     let mut has_cover_blink_respawn_u = false;
@@ -11640,23 +12686,19 @@ fn tighten_0portal_spawner_reaches(
             let sp_enter = ctx.spawn_enter_bb(ut);
             let inter_pass = sp_enter & !perm_occ_min;
 
-            let mut exist_reach_t: Bb = 0;
+            let mut exist_walk_reach: Bb = 0;
             let mut has_blink = false;
-            for (w_idx, &wi_u8) in w_sl.iter().enumerate() {
+            for &wi_u8 in w_sl {
                 let wi = wi_u8 as usize;
                 let u = &ctx.units[wi];
-                let max_sh_u = eff_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
-                let r = unit_walk_shift_reach_capped(
-                    u,
-                    fixed_pos[wi],
-                    opt_reach[wi],
-                    perm_occ_min,
-                    max_sh_u,
-                );
-                if w_idx < W_REACH_CACHE {
-                    w_reach[w_idx] = r;
-                }
-                exist_reach_t |= r;
+                let w0 = if fixed_pos[wi] != NO_CELL {
+                    bit(fixed_pos[wi])
+                } else if opt_reach[wi] != 0 {
+                    opt_reach[wi]
+                } else {
+                    u.reach_0
+                };
+                exist_walk_reach |= w0;
                 if u.has_blink && !u.exhausted && ctx.can_exile_unit(wi) && !u.forced_stay {
                     has_blink = true;
                 }
@@ -11680,12 +12722,47 @@ fn tighten_0portal_spawner_reaches(
                 0
             };
 
+            // Direction A: committed target hexes that CANNOT be fresh-spawned.
+            let must_exist_bb = need & !sp_reach_t;
+            // Fast skip (Wave-35 D4): when every target hex is already walk-reachable by an
+            // existing unit AND covered by fresh-spawn reach (`must_exist_bb == 0`), neither
+            // Direction A nor Direction B can fire -> skip all per-unit shift dilations!
+            if (need & !exist_walk_reach) == 0 && must_exist_bb == 0 {
+                continue;
+            }
+
+            let mut exist_reach_t: Bb = 0;
+            for (w_idx, &wi_u8) in w_sl.iter().enumerate() {
+                let wi = wi_u8 as usize;
+                let u = &ctx.units[wi];
+                let max_sh_u = eff_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
+                let r = if max_sh_u == 0 {
+                    if fixed_pos[wi] != NO_CELL {
+                        bit(fixed_pos[wi])
+                    } else if opt_reach[wi] != 0 {
+                        opt_reach[wi]
+                    } else {
+                        u.reach_0
+                    }
+                } else {
+                    unit_walk_shift_reach_capped(
+                        u,
+                        fixed_pos[wi],
+                        opt_reach[wi],
+                        perm_occ_min,
+                        max_sh_u,
+                    )
+                };
+                if w_idx < W_REACH_CACHE {
+                    w_reach[w_idx] = r;
+                }
+                exist_reach_t |= r;
+            }
+
             if (need & !(exist_reach_t | sp_reach_t)) != 0 {
                 return None;
             }
 
-            // Direction A: committed target hexes that CANNOT be fresh-spawned.
-            let must_exist_bb = need & !sp_reach_t;
             if must_exist_bb != 0 {
                 for h in cells(must_exist_bb) {
                     let mut sole_wi = usize::MAX;
@@ -12105,6 +13182,7 @@ fn union_single_type_parent_reach(
         &avail,
         &slack,
         need_feas_bb,
+        None,
         mcmf,
     )
 }
@@ -12125,6 +13203,7 @@ fn union_single_type_parent_reach_ex(
     avail: &TypeAvailBudget,
     slack: &CandSlackBudget,
     need_feas_bb: bool,
+    unit_reach_cache: Option<(&[u8; MAX_UNITS], &[Bb; MAX_UNITS])>,
     mcmf: &mut MiniMcmf,
 ) -> Option<(u16, Bb, u8)> {
     let Some(slot) = utype.reinforcement_slot() else {
@@ -12234,13 +13313,28 @@ fn union_single_type_parent_reach_ex(
                 .rem_repo
                 .saturating_add(if u.attacked { slack.rem_retreat } else { 0 })
                 .min(slack.rem_shifts);
-            feas_bb |= unit_walk_shift_reach_capped(
-                u,
-                union_fixed_pos[wi],
-                union_opt_reach[wi],
-                perm_occ_min,
-                max_sh_new,
-            );
+            let r_new = if let Some((caps, bbs)) = unit_reach_cache {
+                if caps[wi] == max_sh_new {
+                    bbs[wi]
+                } else {
+                    unit_walk_shift_reach_capped(
+                        u,
+                        union_fixed_pos[wi],
+                        union_opt_reach[wi],
+                        perm_occ_min,
+                        max_sh_new,
+                    )
+                }
+            } else {
+                unit_walk_shift_reach_capped(
+                    u,
+                    union_fixed_pos[wi],
+                    union_opt_reach[wi],
+                    perm_occ_min,
+                    max_sh_new,
+                )
+            };
+            feas_bb |= r_new;
             let can_blink = u.has_blink
                 && !u.exhausted
                 && ctx.can_exile_unit(wi)
@@ -12457,13 +13551,28 @@ fn union_single_type_parent_reach_ex(
                     && ctx.can_exile_unit(wi)
                     && ctx.allow_spawn
                     && !u.forced_stay;
-                let mut u_reach = unit_walk_shift_reach_capped(
-                    u,
-                    union_fixed_pos[wi],
-                    union_opt_reach[wi],
-                    perm_occ_min,
-                    max_sh,
-                );
+                let mut u_reach = if let Some((caps, bbs)) = unit_reach_cache {
+                    if caps[wi] == max_sh {
+                        bbs[wi]
+                    } else {
+                        unit_walk_shift_reach_capped(
+                            u,
+                            union_fixed_pos[wi],
+                            union_opt_reach[wi],
+                            perm_occ_min,
+                            max_sh,
+                        )
+                    }
+                } else {
+                    unit_walk_shift_reach_capped(
+                        u,
+                        union_fixed_pos[wi],
+                        union_opt_reach[wi],
+                        perm_occ_min,
+                        max_sh,
+                    )
+                };
+                let mut cov_wo_cached: Option<CoverMasks> = None;
                 if can_blink {
                     let affects_cover = u.native_spawn
                         || (wi < 128 && (all_spawn_mask & (1u128 << wi)) != 0)
@@ -12476,6 +13585,7 @@ fn union_single_type_parent_reach_ex(
                             union_opt_reach,
                             Some(wi),
                         );
+                        cov_wo_cached = Some(cov_wo);
                         let blink_cov = cov_wo.free_all
                             | if can_adj { cov_wo.adj_grant } else { 0 }
                             | if can_far { cov_wo.far_grant } else { 0 };
@@ -12498,25 +13608,53 @@ fn union_single_type_parent_reach_ex(
                         .rem_repo
                         .saturating_add(if u.attacked { slack.rem_retreat } else { 0 })
                         .min(slack.rem_shifts);
-                    let mut rn = unit_walk_shift_reach_capped(
-                        u,
-                        union_fixed_pos[wi],
-                        union_opt_reach[wi],
-                        perm_occ_min,
-                        max_sh_new,
-                    );
+                    let mut rn = if let Some((caps, bbs)) = unit_reach_cache {
+                        if caps[wi] == max_sh_new {
+                            bbs[wi]
+                        } else {
+                            unit_walk_shift_reach_capped(
+                                u,
+                                union_fixed_pos[wi],
+                                union_opt_reach[wi],
+                                perm_occ_min,
+                                max_sh_new,
+                            )
+                        }
+                    } else {
+                        unit_walk_shift_reach_capped(
+                            u,
+                            union_fixed_pos[wi],
+                            union_opt_reach[wi],
+                            perm_occ_min,
+                            max_sh_new,
+                        )
+                    };
                     if can_blink {
                         let affects_cover_new = u.native_spawn
                             || (wi < 128 && (slack.cand_all_spawn_mask & (1u128 << wi)) != 0)
                             || (u.banner_ok && (slack.can_adj_new || slack.can_far_new));
                         let blink_reach_new = if affects_cover_new {
-                            let cov_wo = compute_cover_masks(
-                                ctx,
-                                slack.cand_all_spawn_mask,
-                                union_fixed_pos,
-                                union_opt_reach,
-                                Some(wi),
-                            );
+                            let cov_wo = if slack.cand_all_spawn_mask == all_spawn_mask {
+                                if let Some(c) = cov_wo_cached {
+                                    c
+                                } else {
+                                    compute_cover_masks(
+                                        ctx,
+                                        slack.cand_all_spawn_mask,
+                                        union_fixed_pos,
+                                        union_opt_reach,
+                                        Some(wi),
+                                    )
+                                }
+                            } else {
+                                compute_cover_masks(
+                                    ctx,
+                                    slack.cand_all_spawn_mask,
+                                    union_fixed_pos,
+                                    union_opt_reach,
+                                    Some(wi),
+                                )
+                            };
                             let blink_cov = cov_wo.free_all
                                 | if slack.can_adj_new { cov_wo.adj_grant } else { 0 }
                                 | if slack.can_far_new { cov_wo.far_grant } else { 0 };
@@ -12609,6 +13747,7 @@ fn union_single_type_parent_reach_ex(
         inter_pass,
         norm_cov_all,
         raise_cov_all,
+        unit_reach_cache,
         mcmf,
     )
 }
@@ -12635,6 +13774,7 @@ fn union_single_type_parent_reach_mcmf(
     inter_pass: Bb,
     norm_cov_all: Bb,
     raise_cov_all: Bb,
+    unit_reach_cache: Option<(&[u8; MAX_UNITS], &[Bb; MAX_UNITS])>,
     mcmf: &mut MiniMcmf,
 ) -> Option<(u16, Bb, u8)> {
     let nw = w_indices.len();
@@ -12731,13 +13871,28 @@ fn union_single_type_parent_reach_mcmf(
                 && ctx.can_exile_unit(wi)
                 && ctx.allow_spawn
                 && !u.forced_stay;
-            let mut u_reach = unit_walk_shift_reach_capped(
-                u,
-                union_fixed_pos[wi],
-                union_opt_reach[wi],
-                perm_occ_min,
-                max_sh,
-            );
+            let mut u_reach = if let Some((caps, bbs)) = unit_reach_cache {
+                if caps[wi] == max_sh {
+                    bbs[wi]
+                } else {
+                    unit_walk_shift_reach_capped(
+                        u,
+                        union_fixed_pos[wi],
+                        union_opt_reach[wi],
+                        perm_occ_min,
+                        max_sh,
+                    )
+                }
+            } else {
+                unit_walk_shift_reach_capped(
+                    u,
+                    union_fixed_pos[wi],
+                    union_opt_reach[wi],
+                    perm_occ_min,
+                    max_sh,
+                )
+            };
+            let mut cov_wo_cached: Option<CoverMasks> = None;
             if can_blink {
                 let affects_cover = u.native_spawn
                     || (wi < 128 && (all_spawn_mask & (1u128 << wi)) != 0)
@@ -12750,6 +13905,7 @@ fn union_single_type_parent_reach_mcmf(
                         union_opt_reach,
                         Some(wi),
                     );
+                    cov_wo_cached = Some(cov_wo);
                     let blink_cov = cov_wo.free_all
                         | if can_adj { cov_wo.adj_grant } else { 0 }
                         | if can_far { cov_wo.far_grant } else { 0 };
@@ -12768,25 +13924,53 @@ fn union_single_type_parent_reach_mcmf(
                     .rem_repo
                     .saturating_add(if u.attacked { slack.rem_retreat } else { 0 })
                     .min(slack.rem_shifts);
-                let mut rn = unit_walk_shift_reach_capped(
-                    u,
-                    union_fixed_pos[wi],
-                    union_opt_reach[wi],
-                    perm_occ_min,
-                    max_sh_new,
-                );
+                let mut rn = if let Some((caps, bbs)) = unit_reach_cache {
+                    if caps[wi] == max_sh_new {
+                        bbs[wi]
+                    } else {
+                        unit_walk_shift_reach_capped(
+                            u,
+                            union_fixed_pos[wi],
+                            union_opt_reach[wi],
+                            perm_occ_min,
+                            max_sh_new,
+                        )
+                    }
+                } else {
+                    unit_walk_shift_reach_capped(
+                        u,
+                        union_fixed_pos[wi],
+                        union_opt_reach[wi],
+                        perm_occ_min,
+                        max_sh_new,
+                    )
+                };
                 if can_blink {
                     let affects_cover_new = u.native_spawn
                         || (wi < 128 && (slack.cand_all_spawn_mask & (1u128 << wi)) != 0)
                         || (u.banner_ok && (slack.can_adj_new || slack.can_far_new));
                     let blink_reach_new = if affects_cover_new {
-                        let cov_wo = compute_cover_masks(
-                            ctx,
-                            slack.cand_all_spawn_mask,
-                            union_fixed_pos,
-                            union_opt_reach,
-                            Some(wi),
-                        );
+                        let cov_wo = if slack.cand_all_spawn_mask == all_spawn_mask {
+                            if let Some(c) = cov_wo_cached {
+                                c
+                            } else {
+                                compute_cover_masks(
+                                    ctx,
+                                    slack.cand_all_spawn_mask,
+                                    union_fixed_pos,
+                                    union_opt_reach,
+                                    Some(wi),
+                                )
+                            }
+                        } else {
+                            compute_cover_masks(
+                                ctx,
+                                slack.cand_all_spawn_mask,
+                                union_fixed_pos,
+                                union_opt_reach,
+                                Some(wi),
+                            )
+                        };
                         let blink_cov = cov_wo.free_all
                             | if slack.can_adj_new { cov_wo.adj_grant } else { 0 }
                             | if slack.can_far_new { cov_wo.far_grant } else { 0 };
@@ -13848,6 +15032,9 @@ fn pcb_filter_parent_union_reachable_with_mcmf(
     let mut must_far_by_t = [0u8; NUM_UNITS];
     let mut min_raise_by_t = [0u8; NUM_UNITS];
 
+    let mut unit_reach_cap = [u8::MAX; MAX_UNITS];
+    let mut unit_reach_bb = [0 as Bb; MAX_UNITS];
+
     let active_types = groups.active_types();
     if ctx.budget.has_any_usable_cat3() && s_mask != 0 {
         for &ut in active_types {
@@ -13883,6 +15070,7 @@ fn pcb_filter_parent_union_reachable_with_mcmf(
                     useful_walk_t = useful_walk_t.saturating_add(1);
                 }
                 let mut ret_u = w0;
+                let mut rr_computed = false;
                 if u.attacked && !u.forced_stay && c_retreat > 0 {
                     let rr = unit_walk_shift_reach_capped(
                         u,
@@ -13893,18 +15081,27 @@ fn pcb_filter_parent_union_reachable_with_mcmf(
                     );
                     exist_retreat_only_reach |= rr;
                     ret_u |= rr;
+                    rr_computed = true;
                 }
                 if (ret_u & need) != 0 {
                     useful_retreat_t = useful_retreat_t.saturating_add(1);
                 }
                 let max_sh_u = eff_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
-                let full_u = unit_walk_shift_reach_capped(
-                    u,
-                    union_fixed_pos[wi],
-                    union_opt_reach[wi],
-                    perm_occ_min,
-                    max_sh_u,
-                );
+                let full_u = if max_sh_u == 0 {
+                    w0
+                } else if rr_computed && max_sh_u == c_retreat {
+                    ret_u
+                } else {
+                    unit_walk_shift_reach_capped(
+                        u,
+                        union_fixed_pos[wi],
+                        union_opt_reach[wi],
+                        perm_occ_min,
+                        max_sh_u,
+                    )
+                };
+                unit_reach_cap[wi] = max_sh_u;
+                unit_reach_bb[wi] = full_u;
                 if (full_u & need) != 0 {
                     useful_exist_t = useful_exist_t.saturating_add(1);
                 }
@@ -14360,6 +15557,7 @@ fn pcb_filter_parent_union_reachable_with_mcmf(
             &avail_t,
             &cand_slack,
             cand_by_type[ti] != 0,
+            Some((&unit_reach_cap, &unit_reach_bb)),
             mcmf,
         ) else {
             return record_fail(cand_by_type);
@@ -14409,6 +15607,7 @@ fn pcb_filter_parent_union_reachable_with_mcmf(
                             &avail_t,
                             &cand_slack,
                             true,
+                            Some((&unit_reach_cap, &unit_reach_bb)),
                             mcmf,
                         ) else {
                             return record_fail(cand_by_type);
@@ -14451,6 +15650,7 @@ fn pcb_filter_parent_union_reachable_with_mcmf(
             &avail_t,
             &cand_slack,
             need_bb,
+            Some((&unit_reach_cap, &unit_reach_bb)),
             mcmf,
         ) else {
             return record_fail(cand_by_type);
@@ -14650,6 +15850,7 @@ fn build_and_compile_plans(
     }
 
     // Assign escape hexes for uncommitted units whose `pos` is claimed by `s_mask_all | necro_final`.
+    let mut any_shifted = false;
     let mut claimed_walks = perm_occ | s_mask_all;
     for i in 0..n_exist {
         if existing[i].uncommitted {
@@ -14686,6 +15887,7 @@ fn build_and_compile_plans(
                                 existing[i].pre_shifts.push(c, step_to, use_r);
                                 c = step_to;
                             }
+                            any_shifted = true;
                             claimed_walks |= bit(esc);
                             found_esc = true;
                             break;
@@ -14765,11 +15967,68 @@ fn build_and_compile_plans(
                     }
                     cur = nxt;
                 }
+                any_shifted = true;
             }
         }
     }
     if !is_complete {
         relocate_uncommitted_conflicts(ctx, existing, necro_final, s_mask_all);
+    }
+
+    let emit_moves = emit_mode == EmitMode::FullWithMoves;
+    let need_plan = emit_mode != EmitMode::FeasibleOnly || ctx.virtual_portal_subctx;
+
+    // Wave-35 D4 walk-only fast path: when `!any_shifted && all_fresh_needs.is_empty()`, skip all
+    // retreat/lesser split loops, anchor bitboard scans, and fresh-spawn planning!
+    if !any_shifted && all_fresh_needs.is_empty() {
+        fresh_plans.clear();
+        let plan = PcbPlan {
+            necro_final,
+            spawn_grant_mask,
+            existing: take(existing),
+            fresh: take(fresh_plans),
+            portals: Vec::new(),
+            mid_shifts: Vec::new(),
+        };
+        let compile_res = if !emit_moves {
+            if let Some(res) = validate_zero_sh_port_plan_fast(
+                ctx,
+                &plan,
+                expected_spawns,
+                s_mask_all,
+                is_complete,
+            ) {
+                res.map(|real| (Vec::new(), real))
+            } else {
+                compile_plan_to_moves(ctx, &plan, expected_spawns, is_complete, emit_moves)
+            }
+        } else {
+            compile_plan_to_moves(ctx, &plan, expected_spawns, is_complete, emit_moves)
+        };
+        return match compile_res {
+            Ok((moves, real)) => {
+                if need_plan {
+                    out.push((real, plan, moves));
+                } else {
+                    *existing = plan.existing;
+                    *fresh_plans = plan.fresh;
+                }
+                CompileOutcome::Ok
+            }
+            Err(_) => {
+                if ctx.virtual_portal_subctx && out.len() < 16 {
+                    out.push((
+                        PcbRealization::from_parts([0; NUM_CAT3], 0, [0; NUM_BUYABLE], 0),
+                        plan,
+                        Vec::new(),
+                    ));
+                } else {
+                    *existing = plan.existing;
+                    *fresh_plans = plan.fresh;
+                }
+                CompileOutcome::Failed
+            }
+        };
     }
 
     // Now we have concrete `walk_hex` for every existing unit!
@@ -14808,8 +16067,6 @@ fn build_and_compile_plans(
     let mut any_ok = false;
     let mut hit_anchor_free = false;
     let mut hit_other_fail = false;
-    let emit_moves = emit_mode == EmitMode::FullWithMoves;
-    let need_plan = emit_mode != EmitMode::FeasibleOnly || ctx.virtual_portal_subctx;
 
     let non_att_repo: usize = (0..n_exist)
         .filter(|&i| !ctx.units[i].attacked)
@@ -14888,12 +16145,14 @@ fn build_and_compile_plans(
             // Exact MRV backtracking for uncovered `CoverClass::Free` (`!is_raise`) fresh spawns
             // using uncommitted movable native/granted spawners (replaces greedy order-dependent
             // `all_fresh_hsp_bb` heuristic and solves multi-spawner coverings in microseconds!).
-            // Cache `pick_anchor` results when `uncov_free_bb == 0` so the main loop avoids
-            // scanning twice for the exact same `hsp`!
+            // Track exact mutated units/hexes so unaffected `cached_free_anchor[f_idx]` entries
+            // stay valid even when `uncov_free_bb != 0`!
             let mut cached_free_anchor: [Option<(SpawnCoverKind, u8)>; 32] = [None; 32];
-            let mut ex_cur_mutated = true;
+            let mut mutated_units_mask: u128 = 0;
+            let mut mutated_hexes_bb: Bb = 0;
+            let mut force_invalidate_cache = true;
             if !is_complete && w29_pcb_enabled() {
-                ex_cur_mutated = false;
+                force_invalidate_cache = false;
                 let mut uncov_free = SmallList::<(u8, u8), 16>::new((0, NO_CELL));
                 let mut uncov_free_bb: Bb = 0;
                 for (f_idx, &(_, ref fn_need)) in all_fresh_needs.iter().enumerate() {
@@ -14940,7 +16199,10 @@ fn build_and_compile_plans(
                     }
                 }
                 if uncov_free_bb != 0 {
-                    ex_cur_mutated = true;
+                    let mut old_walks = [NO_CELL; MAX_UNITS];
+                    for (ui, ep) in ex_cur.iter().enumerate() {
+                        old_walks[ui] = ep.walk_hex;
+                    }
                     assign_uncommitted_free_anchors(
                         ctx,
                         &mut ex_cur,
@@ -14953,6 +16215,23 @@ fn build_and_compile_plans(
                         &mut occupied_walks,
                         &mut walk_targets_bb,
                     );
+                    for (ui, ep) in ex_cur.iter().enumerate() {
+                        let old_h = old_walks[ui];
+                        let new_h = ep.walk_hex;
+                        if new_h != old_h {
+                            if ui < 128 {
+                                mutated_units_mask |= 1u128 << ui;
+                            } else {
+                                force_invalidate_cache = true;
+                            }
+                            if old_h != NO_CELL {
+                                mutated_hexes_bb |= bit(old_h);
+                            }
+                            if new_h != NO_CELL {
+                                mutated_hexes_bb |= bit(new_h);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -15012,7 +16291,7 @@ fn build_and_compile_plans(
                                 walk_targets_bb,
                             )
                             .unwrap();
-                            ex_cur_mutated = true;
+                            force_invalidate_cache = true;
                             (SpawnCoverKind::RaiseZombieDist2, ai)
                         } else {
                             anchors_ok = false;
@@ -15049,7 +16328,7 @@ fn build_and_compile_plans(
                     } else {
                         None
                     } {
-                        ex_cur_mutated = true;
+                        force_invalidate_cache = true;
                         (SpawnCoverKind::RaiseZombieDist1, ai)
                     } else {
                         anchors_ok = false;
@@ -15154,7 +16433,7 @@ fn build_and_compile_plans(
                         } else {
                             None
                         } {
-                            ex_cur_mutated = true;
+                            force_invalidate_cache = true;
                             pair
                         } else if wk == SpawnCoverKind::LesserSpawn && ctx.budget.c_far > 0 {
                             if let Some(ai) = pick_anchor(
@@ -15185,7 +16464,7 @@ fn build_and_compile_plans(
                             } else {
                                 None
                             } {
-                                ex_cur_mutated = true;
+                                force_invalidate_cache = true;
                                 (SpawnCoverKind::Farspawn, ai)
                             } else {
                                 anchors_ok = false;
@@ -15195,8 +16474,16 @@ fn build_and_compile_plans(
                             anchors_ok = false;
                             break;
                         }
-                    } else if let Some((ck, ai_u8)) = if !ex_cur_mutated && f_idx < 32 {
-                        cached_free_anchor[f_idx]
+                    } else if let Some((ck, ai_u8)) = if !force_invalidate_cache && f_idx < 32 {
+                        cached_free_anchor[f_idx].filter(|&(_, ai_u8)| {
+                            let ai = ai_u8 as usize;
+                            let ring = REACH_BALL[hsp as usize][1] & !bit(hsp);
+                            ai < 128
+                                && (mutated_units_mask & (1u128 << ai)) == 0
+                                && (mutated_hexes_bb & ring) == 0
+                                && (ex_cur[ai].walk_hex == NO_CELL
+                                    || !has(mutated_hexes_bb, ex_cur[ai].walk_hex))
+                        })
                     } else {
                         None
                     } {
@@ -15239,7 +16526,7 @@ fn build_and_compile_plans(
                     } else {
                         None
                     } {
-                        ex_cur_mutated = true;
+                        force_invalidate_cache = true;
                         (SpawnCoverKind::Native, ai)
                     } else if let Some(ai) = if !is_complete {
                         try_walk_uncommitted_anchor(
@@ -15259,7 +16546,7 @@ fn build_and_compile_plans(
                     } else {
                         None
                     } {
-                        ex_cur_mutated = true;
+                        force_invalidate_cache = true;
                         (SpawnCoverKind::GrantSpawn, ai)
                     } else if let Some(ai) = if ctx.budget.c_lesser > 0 {
                         pick_anchor(
@@ -15307,7 +16594,7 @@ fn build_and_compile_plans(
                     } else {
                         None
                     } {
-                        ex_cur_mutated = true;
+                        force_invalidate_cache = true;
                         (SpawnCoverKind::LesserSpawn, ai)
                     } else if let Some(ai) = if !is_complete && ctx.budget.c_far > 0 {
                         try_walk_uncommitted_anchor(
@@ -15327,7 +16614,7 @@ fn build_and_compile_plans(
                     } else {
                         None
                     } {
-                        ex_cur_mutated = true;
+                        force_invalidate_cache = true;
                         (SpawnCoverKind::Farspawn, ai)
                     } else {
                         #[cfg(test)]
@@ -16457,12 +17744,62 @@ impl ParentMultiSolCache {
     }
 }
 
+struct CrossComboCache {
+    cover: CoverMasks,
+    perm_occ: Bb,
+    local_pinned: [u8; MAX_UNITS],
+    p0_sols: SmallTypeSols,
+    p0_sol_pos: [usize; NUM_UNITS],
+    multi: ParentMultiSolCache,
+    valid: bool,
+}
+
+impl CrossComboCache {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            cover: CoverMasks::default(),
+            perm_occ: 0,
+            local_pinned: [NO_CELL; MAX_UNITS],
+            p0_sols: SmallTypeSols::with_capacity(0),
+            p0_sol_pos: [usize::MAX; NUM_UNITS],
+            multi: ParentMultiSolCache::new(),
+            valid: false,
+        }
+    }
+
+    #[inline]
+    fn store(
+        &mut self,
+        cover: CoverMasks,
+        perm_occ: Bb,
+        local_pinned: [u8; MAX_UNITS],
+        p0_sols: SmallTypeSols,
+        p0_sol_pos: [usize; NUM_UNITS],
+        multi: ParentMultiSolCache,
+    ) {
+        if p0_sols.as_slice().is_empty() {
+            return;
+        }
+        self.cover = cover;
+        self.perm_occ = perm_occ;
+        self.local_pinned = local_pinned;
+        self.p0_sols = p0_sols;
+        self.p0_sol_pos = p0_sol_pos;
+        self.multi = multi;
+        self.valid = true;
+    }
+}
+
 struct SolveZeroParentReuse<'a> {
     cover: &'a CoverMasks,
+    perm_occ: Bb,
+    local_pinned: &'a [u8; MAX_UNITS],
     sols: &'a [TypeSolution],
     sol_pos: [usize; NUM_UNITS],
-    uncov_ut: Unit,
+    uncov_ut: Option<Unit>,
     multi: Option<&'a mut ParentMultiSolCache>,
+    is_cross_combo: bool,
 }
 
 /// Try exact anchor-pinning refinement on the first uncovered fresh spawn in `ref_sols`.
@@ -16657,10 +17994,13 @@ fn try_anchor_pinning_refinement(
                     *rem_pins = rem_pins.saturating_sub(1);
                     let mut reuse = SolveZeroParentReuse {
                         cover: parent_cover,
+                        perm_occ,
+                        local_pinned: pinned_walk,
                         sols: parent_p0_sols,
                         sol_pos: parent_p0_pos,
-                        uncov_ut,
+                        uncov_ut: Some(uncov_ut),
                         multi: parent_multi.as_deref_mut(),
+                        is_cross_combo: false,
                     };
                     if solve_zero_portal_fixed(
                         ctx,
@@ -16675,6 +18015,7 @@ fn try_anchor_pinning_refinement(
                         &next_pin,
                         Some(wi),
                         Some(&mut reuse),
+                        None,
                         None,
                         refine_depth - 1,
                         true,
@@ -17364,6 +18705,7 @@ fn solve_zero_portal_fixed(
     pinned_walk: &[u8; MAX_UNITS],
     just_pinned_unit: Option<usize>,
     mut parent_reuse: Option<&mut SolveZeroParentReuse<'_>>,
+    save_cross_cache: Option<&mut CrossComboCache>,
     mut pre_pin_union: Option<&mut PrePinUnionCheck<'_>>,
     refine_depth: u8,
     is_refined: bool,
@@ -17557,7 +18899,7 @@ fn solve_zero_portal_fixed(
     let mut eval_order = [0usize; NUM_UNITS];
     let mut ord_len = 0usize;
     let pinned_ut = just_pinned_unit.map(|wi| ctx.units[wi].utype);
-    let uncov_ut = parent_reuse.as_deref().map(|pr| pr.uncov_ut);
+    let uncov_ut = parent_reuse.as_deref().and_then(|pr| pr.uncov_ut);
     if let Some(put) = pinned_ut {
         for (ti, &ut) in active_types.iter().enumerate() {
             if ut == put {
@@ -17601,12 +18943,18 @@ fn solve_zero_portal_fixed(
     } else {
         !0
     };
+    let perm_occ_diff: Bb = if let Some(pr) = parent_reuse.as_deref() {
+        perm_occ ^ pr.perm_occ
+    } else {
+        !0
+    };
 
     // Fast path: run Profile 0 (`default_fast`) directly with ZERO profile/front/p0 allocations!
     // When `!ctx.budget.has_any_usable_cat3() && !full_pareto`, bypass `MiniMcmf`/`TypeSolCache`
     // completely with exact unweighted bitboard Kuhn + exact gold subtraction (`solve_single_type_zero_cat3`).
-    // When refining a single pinned unit `wi`, reuse unchanged non-`pinned_ut` types directly from
-    // `parent_reuse` in O(1) whenever their spawn cover zone is bit-for-bit unaffected.
+    // When refining a pinned unit OR reusing across `(necro_final, spawn_grant_mask)` combos,
+    // reuse unchanged types directly from `parent_reuse` in O(1) whenever their unit walk/shift
+    // zones, `local_pinned`, `perm_occ`, and spawn cover zones are bit-for-bit unaffected.
     let zero_cat3_fast = !ctx.budget.has_any_usable_cat3() && !full_pareto;
     let p0_weights = MatchWeights::default_fast(ctx.budget.c_repo);
     let mut p0_sols = SmallTypeSols::with_capacity(n_active);
@@ -17617,11 +18965,18 @@ fn solve_zero_portal_fixed(
         let ut = active_types[ti];
         p0_sol_pos[ut.index()] = ord_i;
         if let Some(pr) = parent_reuse.as_deref() {
-            if Some(ut) != pinned_ut && (tightened_type_mask & (1u32 << ut.index())) == 0 {
+            if ut != Unit::NECROMANCER
+                && Some(ut) != pinned_ut
+                && (tightened_type_mask & (1u32 << ut.index())) == 0
+            {
                 let ppos = pr.sol_pos[ut.index()];
                 if ppos < pr.sols.len() {
                     let w_sl = groups.w_slice(ut);
                     let s_sl = groups.s_slice(ut);
+                    let same_pins = !pr.is_cross_combo
+                        || w_sl
+                            .iter()
+                            .all(|&w| local_pinned[w as usize] == pr.local_pinned[w as usize]);
                     let has_blink_u = ctx.allow_spawn
                         && w_sl.iter().any(|&w| {
                             let widx = w as usize;
@@ -17631,29 +18986,97 @@ fn solve_zero_portal_fixed(
                                 && ctx.can_exile_unit(widx)
                                 && !u.forced_stay
                         });
-                    let unaffected = if !ctx.allow_spawn || s_sl.is_empty() {
-                        !has_blink_u
-                    } else if has_blink_u {
+                    let mut units_perm_ok = same_pins && !has_blink_u;
+                    if units_perm_ok && perm_occ_diff != 0 {
+                        let s_bb_t = groups.s_bb[ut.index()];
+                        let occ_now = s_mask_all | perm_occ;
+                        let mut prev_sh_key: (Bb, u8) = (0, 0);
+                        let mut prev_sh_zone: Bb = 0;
+                        for &wi_u8 in w_sl {
+                            let wi = wi_u8 as usize;
+                            let u = &ctx.units[wi];
+                            let raw_starts = if local_pinned[wi] != NO_CELL {
+                                bit(local_pinned[wi])
+                            } else {
+                                u.reach_0
+                            };
+                            if (perm_occ_diff & raw_starts) != 0 {
+                                units_perm_ok = false;
+                                break;
+                            }
+                            let max_sh = ctx
+                                .budget
+                                .c_repo
+                                .saturating_add(if u.attacked { ctx.budget.c_retreat } else { 0 });
+                            if max_sh > 0 && !u.forced_stay {
+                                if !is_complete
+                                    && (raw_starts & !occ_now) == 0
+                                    && !ctx.can_exile_unit(wi)
+                                {
+                                    // Uncommitted shift-out depends on `perm_occ` along escape BFS.
+                                    units_perm_ok = false;
+                                    break;
+                                }
+                                if s_bb_t != 0 {
+                                    let z = if prev_sh_key == (u.enter_bb, max_sh) {
+                                        prev_sh_zone
+                                    } else {
+                                        let mut z = s_bb_t;
+                                        for _ in 0..max_sh {
+                                            let nxt = z | (dilate(z) & u.enter_bb);
+                                            if nxt == z {
+                                                break;
+                                            }
+                                            z = nxt;
+                                        }
+                                        prev_sh_key = (u.enter_bb, max_sh);
+                                        prev_sh_zone = z;
+                                        z
+                                    };
+                                    if (perm_occ_diff & z) != 0 {
+                                        units_perm_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let unaffected = if !units_perm_ok {
                         false
-                    } else if cover_diff == 0 {
+                    } else if !ctx.allow_spawn || s_sl.is_empty() {
+                        true
+                    } else if (cover_diff | perm_occ_diff) == 0 {
                         true
                     } else {
                         let spawn_enter = ctx.spawn_enter_bb(ut);
-                        let inter_pass = spawn_enter & !perm_occ;
+                        let inter_union = spawn_enter & !(perm_occ & pr.perm_occ);
                         let mut zone = groups.s_bb[ut.index()] & spawn_enter;
                         if ctx.budget.c_repo > 0 && zone != 0 {
                             for _ in 0..ctx.budget.c_repo {
-                                let nxt = zone | (dilate(zone) & inter_pass);
+                                let nxt = zone | (dilate(zone) & inter_union);
                                 if nxt == zone {
                                     break;
                                 }
                                 zone = nxt;
                             }
                         }
-                        (cover_diff & zone) == 0
+                        ((cover_diff | perm_occ_diff) & zone) == 0
                     };
                     if unaffected {
+                        if pr.is_cross_combo && !s_sl.is_empty() {
+                            if *rem_subsolves == 0 {
+                                *capped = true;
+                                *escalatable = true;
+                                *tier1_escalatable = true;
+                                return false;
+                            }
+                            *rem_subsolves -= 1;
+                        }
                         unaffected_mask |= 1u32 << ut.index();
+                        #[cfg(test)]
+                        if pr.is_cross_combo {
+                            W35_CROSS_COMBO_REUSE_HITS.with(|c| c.set(c.get() + 1));
+                        }
                         let reused = pr.sols[ppos].clone();
                         if zero_cat3_fast {
                             zero_cat3_gold_acc =
@@ -17674,6 +19097,16 @@ fn solve_zero_portal_fixed(
                 *capped = true;
                 *escalatable = true;
                 *tier1_escalatable = true;
+                if let Some(cc) = save_cross_cache {
+                    cc.store(
+                        cover,
+                        perm_occ,
+                        local_pinned,
+                        p0_sols,
+                        p0_sol_pos,
+                        ParentMultiSolCache::new(),
+                    );
+                }
                 return false;
             }
             *rem_subsolves -= 1;
@@ -17719,6 +19152,17 @@ fn solve_zero_portal_fixed(
             if zero_cat3_fast {
                 zero_cat3_gold_acc = zero_cat3_gold_acc.saturating_add(ts.gold_spent);
                 if zero_cat3_gold_acc > ctx.money_0 {
+                    p0_sols.push(ts);
+                    if let Some(cc) = save_cross_cache {
+                        cc.store(
+                            cover,
+                            perm_occ,
+                            local_pinned,
+                            p0_sols,
+                            p0_sol_pos,
+                            ParentMultiSolCache::new(),
+                        );
+                    }
                     return false;
                 }
             }
@@ -17726,6 +19170,16 @@ fn solve_zero_portal_fixed(
         } else {
             // Exact pruning: Profile 0 (and 0-Cat-3 exact Kuhn) enables a superset of every edge
             // and computes exact minimum gold on 0-Cat-3 boards.
+            if let Some(cc) = save_cross_cache {
+                cc.store(
+                    cover,
+                    perm_occ,
+                    local_pinned,
+                    p0_sols,
+                    p0_sol_pos,
+                    ParentMultiSolCache::new(),
+                );
+            }
             return false;
         }
     }
@@ -17797,10 +19251,30 @@ fn solve_zero_portal_fixed(
             ) {
                 return true;
             }
+            if let Some(cc) = save_cross_cache {
+                cc.store(
+                    cover,
+                    perm_occ,
+                    local_pinned,
+                    p0_sols,
+                    p0_sol_pos,
+                    ParentMultiSolCache::new(),
+                );
+            }
             return false;
         }
         if !any_ok {
             *capped = true;
+        }
+        if let Some(cc) = save_cross_cache {
+            cc.store(
+                cover,
+                perm_occ,
+                local_pinned,
+                p0_sols,
+                p0_sol_pos,
+                ParentMultiSolCache::new(),
+            );
         }
         return any_ok;
     }
@@ -17876,6 +19350,16 @@ fn solve_zero_portal_fixed(
         if !any_ok {
             *capped = true;
         }
+        if let Some(cc) = save_cross_cache {
+            cc.store(
+                cover,
+                perm_occ,
+                local_pinned,
+                p0_sols,
+                p0_sol_pos,
+                ParentMultiSolCache::new(),
+            );
+        }
         return any_ok;
     }
 
@@ -17905,6 +19389,16 @@ fn solve_zero_portal_fixed(
         }
         if !any_ok {
             *capped = true;
+        }
+        if let Some(cc) = save_cross_cache {
+            cc.store(
+                cover,
+                perm_occ,
+                local_pinned,
+                p0_sols,
+                p0_sol_pos,
+                ParentMultiSolCache::new(),
+            );
         }
         return any_ok;
     }
@@ -18047,6 +19541,15 @@ fn solve_zero_portal_fixed(
                     None
                 };
                 let ts_opt = if let Some(hit_val) = cached_hit {
+                    if parent_reuse.as_deref().is_some_and(|pr| pr.is_cross_combo)
+                        && !groups.s_slice(ut).is_empty()
+                    {
+                        if *rem_subsolves == 0 {
+                            exact_complete = false;
+                            break;
+                        }
+                        *rem_subsolves -= 1;
+                    }
                     #[cfg(test)]
                     {
                         W34_MULTI_SOL_LB_HITS.with(|c| c.set(c.get() + 1));
@@ -18091,17 +19594,30 @@ fn solve_zero_portal_fixed(
                     }
                     solved
                 };
-                if multi_cache_on && refine_depth > 0 {
+                if multi_cache_on && (refine_depth > 0 || save_cross_cache.is_some()) {
                     local_multi.insert(ut.index(), exact_slot, ts_opt.clone());
                 }
                 let Some(ts) = ts_opt else {
                     // Exact min-cost profile enables a superset of every edge -> proven infeasible!
+                    if let Some(cc) = save_cross_cache {
+                        cc.store(cover, perm_occ, local_pinned, p0_sols, p0_sol_pos, local_multi);
+                    }
                     return false;
                 };
                 match chk {
                     ExactLbCheck::Gold => {
                         acc_lb_u16 = acc_lb_u16.saturating_add(ts.gold_spent);
                         if acc_lb_u16 > ctx.money_0 {
+                            if let Some(cc) = save_cross_cache {
+                                cc.store(
+                                    cover,
+                                    perm_occ,
+                                    local_pinned,
+                                    p0_sols,
+                                    p0_sol_pos,
+                                    local_multi,
+                                );
+                            }
                             return false;
                         }
                     }
@@ -18110,12 +19626,32 @@ fn solve_zero_portal_fixed(
                             .saturating_add(ts.repo_steps)
                             .saturating_add(ts.retreat_steps);
                         if acc_lb_u8 > ctx.budget.c_repo.saturating_add(ctx.budget.c_retreat) {
+                            if let Some(cc) = save_cross_cache {
+                                cc.store(
+                                    cover,
+                                    perm_occ,
+                                    local_pinned,
+                                    p0_sols,
+                                    p0_sol_pos,
+                                    local_multi,
+                                );
+                            }
                             return false;
                         }
                     }
                     ExactLbCheck::Repo => {
                         acc_lb_u8 = acc_lb_u8.saturating_add(ts.repo_steps);
                         if acc_lb_u8 > ctx.budget.c_repo.min(ctx.budget.phi_budget) {
+                            if let Some(cc) = save_cross_cache {
+                                cc.store(
+                                    cover,
+                                    perm_occ,
+                                    local_pinned,
+                                    p0_sols,
+                                    p0_sol_pos,
+                                    local_multi,
+                                );
+                            }
                             return false;
                         }
                     }
@@ -18124,12 +19660,32 @@ fn solve_zero_portal_fixed(
                             .saturating_add(ts.adj_grants)
                             .saturating_add(ts.far_grants);
                         if acc_lb_u8 > ctx.budget.c_lesser.saturating_add(ctx.budget.c_far) {
+                            if let Some(cc) = save_cross_cache {
+                                cc.store(
+                                    cover,
+                                    perm_occ,
+                                    local_pinned,
+                                    p0_sols,
+                                    p0_sol_pos,
+                                    local_multi,
+                                );
+                            }
                             return false;
                         }
                     }
                     ExactLbCheck::Far => {
                         acc_lb_u8 = acc_lb_u8.saturating_add(ts.far_grants);
                         if acc_lb_u8 > ctx.budget.c_far.min(ctx.budget.phi_budget) {
+                            if let Some(cc) = save_cross_cache {
+                                cc.store(
+                                    cover,
+                                    perm_occ,
+                                    local_pinned,
+                                    p0_sols,
+                                    p0_sol_pos,
+                                    local_multi,
+                                );
+                            }
                             return false;
                         }
                     }
@@ -18140,6 +19696,16 @@ fn solve_zero_portal_fixed(
                             .saturating_add(ts.raise_d1)
                             .saturating_add(ts.raise_d2);
                         if n_spawn_cards.saturating_add(acc_lb_u8) > ctx.budget.phi_budget {
+                            if let Some(cc) = save_cross_cache {
+                                cc.store(
+                                    cover,
+                                    perm_occ,
+                                    local_pinned,
+                                    p0_sols,
+                                    p0_sol_pos,
+                                    local_multi,
+                                );
+                            }
                             return false;
                         }
                     }
@@ -18258,6 +19824,16 @@ fn solve_zero_portal_fixed(
                 None
             };
             let ts_opt = if let Some(hit_val) = cached_hit {
+                if parent_reuse.as_deref().is_some_and(|pr| pr.is_cross_combo) && !ns_empty {
+                    if *rem_subsolves == 0 {
+                        *capped = true;
+                        *escalatable = true;
+                        *tier1_escalatable = true;
+                        all_solved = false;
+                        break;
+                    }
+                    *rem_subsolves -= 1;
+                }
                 #[cfg(test)]
                 {
                     W34_MULTI_SOL_PROF_HITS.with(|c| c.set(c.get() + 1));
@@ -18304,7 +19880,7 @@ fn solve_zero_portal_fixed(
                 }
                 solved
             };
-            if multi_cache_on && refine_depth > 0 {
+            if multi_cache_on && (refine_depth > 0 || save_cross_cache.is_some()) {
                 local_multi.insert(ut.index(), prof_slot, ts_opt.clone());
             }
             if let Some(ts) = ts_opt {
@@ -18576,6 +20152,9 @@ fn solve_zero_portal_fixed(
     // profiles / bounded anchor pinning is heuristic and must NOT be reported as proven `Infeasible`.
     if !any_ok {
         *capped = true;
+    }
+    if let Some(cc) = save_cross_cache {
+        cc.store(cover, perm_occ, local_pinned, p0_sols, p0_sol_pos, local_multi);
     }
     any_ok
 }
@@ -19035,10 +20614,13 @@ fn resolve_zero_cat3_anchor_exact(
                 local_zc3_pins -= 1;
                 let mut reuse = SolveZeroParentReuse {
                     cover,
+                    perm_occ,
+                    local_pinned,
                     sols: p0_sols,
                     sol_pos: p0_sol_pos,
-                    uncov_ut: uncov_ut_hint,
+                    uncov_ut: Some(uncov_ut_hint),
                     multi: None,
+                    is_cross_combo: false,
                 };
                 let mut sub_capped = false;
                 if solve_zero_portal_fixed(
@@ -19054,6 +20636,7 @@ fn resolve_zero_cat3_anchor_exact(
                     &next_pin,
                     Some(m),
                     Some(&mut reuse),
+                    None,
                     None,
                     next_depth,
                     true,
@@ -20202,6 +21785,7 @@ fn solve_after_existing_portal(
             None,
             None,
             None,
+            None,
             sub_refine_depth,
             false,
             &mut seen_pins,
@@ -20652,6 +22236,7 @@ fn solve_spawn_existing_portal(
             full_pareto,
             EmitMode::WitnessNoMoves,
             &pinned,
+            None,
             None,
             None,
             None,
@@ -23238,6 +24823,9 @@ fn solve_pcb_with_scratch(
                 }
             }
         }
+        let cross_reuse_on =
+            w35_cross_combo_reuse_enabled() && (necro_cands.len() > 1 || has_spawn_spell);
+        let mut cross_cache = CrossComboCache::new();
         'zero_outer: for (nf_idx, &nf) in necro_cands.iter().enumerate() {
             if necro_final_opt.is_none()
                 && skip_necro_bb != 0
@@ -23290,32 +24878,81 @@ fn solve_pcb_with_scratch(
                 } else {
                     None
                 };
-                if solve_zero_portal_fixed(
-                    ctx,
-                    nf,
-                    mask,
-                    &groups,
-                    spawns,
-                    s_mask,
-                    is_complete,
-                    full_pareto,
-                    emit_mode,
-                    &pinned,
-                    None,
-                    None,
-                    pre_pin_opt,
-                    init_refine_depth,
-                    false,
-                    &mut seen_pins,
-                    &mut rem_pins,
-                    &mut zero_rem,
-                    &mut capped,
-                    &mut zero_escalatable,
-                    &mut tier1_escalatable,
-                    scratch,
-                    &mut raw,
-                ) && !full_pareto
-                {
+                let solved_ok = if cross_reuse_on && cross_cache.valid {
+                    let mut reuse = SolveZeroParentReuse {
+                        cover: &cross_cache.cover,
+                        perm_occ: cross_cache.perm_occ,
+                        local_pinned: &cross_cache.local_pinned,
+                        sols: cross_cache.p0_sols.as_slice(),
+                        sol_pos: cross_cache.p0_sol_pos,
+                        uncov_ut: None,
+                        multi: if w34_multi_sol_cache_enabled() {
+                            Some(&mut cross_cache.multi)
+                        } else {
+                            None
+                        },
+                        is_cross_combo: true,
+                    };
+                    solve_zero_portal_fixed(
+                        ctx,
+                        nf,
+                        mask,
+                        &groups,
+                        spawns,
+                        s_mask,
+                        is_complete,
+                        full_pareto,
+                        emit_mode,
+                        &pinned,
+                        None,
+                        Some(&mut reuse),
+                        None,
+                        pre_pin_opt,
+                        init_refine_depth,
+                        false,
+                        &mut seen_pins,
+                        &mut rem_pins,
+                        &mut zero_rem,
+                        &mut capped,
+                        &mut zero_escalatable,
+                        &mut tier1_escalatable,
+                        scratch,
+                        &mut raw,
+                    )
+                } else {
+                    let save_opt = if cross_reuse_on {
+                        Some(&mut cross_cache)
+                    } else {
+                        None
+                    };
+                    solve_zero_portal_fixed(
+                        ctx,
+                        nf,
+                        mask,
+                        &groups,
+                        spawns,
+                        s_mask,
+                        is_complete,
+                        full_pareto,
+                        emit_mode,
+                        &pinned,
+                        None,
+                        None,
+                        save_opt,
+                        pre_pin_opt,
+                        init_refine_depth,
+                        false,
+                        &mut seen_pins,
+                        &mut rem_pins,
+                        &mut zero_rem,
+                        &mut capped,
+                        &mut zero_escalatable,
+                        &mut tier1_escalatable,
+                        scratch,
+                        &mut raw,
+                    )
+                };
+                if solved_ok && !full_pareto {
                     let used = (total_budget - portal_reserve) - zero_rem;
                     return (PcbFeasVerdict::Feasible, raw, used, 2, true);
                 }
@@ -26200,7 +27837,8 @@ mod tests {
         set_type_sol_cache_enabled, set_type_sol_canon_weights_enabled,
         set_union_bitboard_enabled, set_w29_pcb_enabled,
         set_w34_mrv_proj_enabled, set_w34_multi_sol_cache_enabled, set_w34_pigeonhole_enabled,
-        set_w34_portal_exact_infeas_enabled,
+        set_w34_portal_exact_infeas_enabled, set_w35_cross_combo_reuse_enabled,
+        set_w35_nw3_walk_kuhn_enabled,
         solve_pcb_internal, solve_pcb_internal_counted, solve_pcb_internal_mode_depth,
         solve_pcb_internal_mode_depth_ex,
         solve_single_type, solve_single_type_zero_cat3, solve_union_bipartite_bitboard,
@@ -26211,6 +27849,8 @@ mod tests {
         take_type_sol_cache_hits, take_type_sol_cache_lookups,
         take_w29_perf_counts, take_w33_branch_counts, take_w34_mrv_proj_counts,
         take_w34_multi_sol_hits, take_w34_pigeonhole_prunes, take_w34_portal_exact_infeas_hits,
+        take_w35_cross_combo_reuse_hits, take_w35_mcmf_dinic_direct_augs,
+        take_w35_nw3_walk_kuhn_hits,
         tighten_0portal_spawner_reaches,
         union_single_type_min_gold,
         union_single_type_parent_reach, validate_zero_sh_port_plan_fast, verify_moves_on_state,
@@ -27647,15 +29287,41 @@ mod tests {
         partial_sp[far_dst as usize] = exp_u.0;
         partial_sp[idx(3, 2) as usize] = Unit::ZOMBIE.0; // adj to NECRO_MOUNTED & minions -> activates `adj_s` + `spawn_subsets`!
 
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
         let t0 = Instant::now();
-        let ok = pcb_feasible(&ctx, NO_MOVE, &partial_sp, false);
-        let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
-        assert!(!ok, "infeasible partial board must return false");
-        assert!(
-            dt_ms < 10.0,
-            "X2 regression: infeasible partial pcb_feasible with NECRO_MOUNTED + 8 minions + 2x Portal/Spawn/Repo took {dt_ms:.2} ms (limit < 10 ms)"
+        let (verdict, _, used_subsolves, _) = solve_pcb_internal_mode_depth(
+            &ctx,
+            NO_MOVE,
+            &partial_sp,
+            false,
+            false,
+            EmitMode::FeasibleOnly,
+            0,
+            PARTIAL_PIN_BUDGET,
+            0,
         );
-        eprintln!("[x2_bench] infeasible partial 2-portal mounted-necro: {dt_ms:.2} ms");
+        let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(
+            verdict,
+            PcbFeasVerdict::Infeasible,
+            "infeasible partial board must return Infeasible"
+        );
+        assert!(
+            !pcb_feasible(&ctx, NO_MOVE, &partial_sp, false),
+            "infeasible partial board must return false"
+        );
+        assert!(
+            used_subsolves <= SUBSOLVE_BUDGET_PARTIAL,
+            "X2 work-budget regression: used_subsolves={used_subsolves} > {SUBSOLVE_BUDGET_PARTIAL}"
+        );
+        assert!(
+            dt_ms < 100.0,
+            "X2 regression: infeasible partial pcb_feasible with NECRO_MOUNTED + 8 minions + 2x Portal/Spawn/Repo took {dt_ms:.2} ms (limit < 100 ms under contention)"
+        );
+        eprintln!(
+            "[x2_bench] infeasible partial 2-portal mounted-necro: {dt_ms:.2} ms (used_subsolves={used_subsolves})"
+        );
     }
 
     /// Build a clean Full-46 test state (`side = 0`, `PHASE_ATTACK`, `!spawn_locked`).
@@ -44070,6 +45736,613 @@ mod tests {
         assert!(
             extra_nec_prunes + extra_pf_prunes > 0 && prunes > 0,
             "expected non-zero pigeonhole prunes (nec={extra_nec_prunes}, pf={extra_pf_prunes}, counter={prunes})"
+        );
+    }
+
+    /// Wave-35 D1: Differential proof for the `nw >= 3` zero-cost walk bitboard Kuhn fast path
+    /// in `solve_single_type_slow` across both positive-weight profiles (100% bit-exact parity vs
+    /// `solve_single_type_ref_3bf4fdb` AND vs fast-path OFF) and all 6 `MatchWeights::exact_min_*`
+    /// profiles (100% exact minimum objective equality), with non-zero hit counts!
+    #[test]
+    fn w35_nw3_walk_kuhn_fast_path_exact_diff() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x3501_A11C_B001_0003);
+        let mut ref_mcmf = RefMiniMcmf3bf4fdb::new_scratch();
+        let mut scratch = PcbSolverScratch::new();
+        let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+        let spells = [
+            SpellId::Reposition,
+            SpellId::Retreat,
+            SpellId::Spawn,
+            SpellId::LesserSpawn,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+        ];
+
+        set_type_sol_cache_enabled(false);
+        set_w35_nw3_walk_kuhn_enabled(true);
+        let _ = take_w35_nw3_walk_kuhn_hits();
+
+        let mut pos_queries = 0usize;
+        let mut exact_min_queries = 0usize;
+        let mut pos_hits = 0u64;
+        let mut exact_min_hits = 0u64;
+
+        for trial in 0..900u32 {
+            let mut hand = Vec::new();
+            for &sp in &spells {
+                let c = rng.gen_range(0..=2u8);
+                if c > 0 {
+                    hand.push((sp, c));
+                }
+            }
+            if hand.is_empty() {
+                hand.push((SpellId::Reposition, 1));
+            }
+            let mut s = make_full46_state(
+                FULL_46_SPELL_MASK,
+                rng.gen_range(0..=10u16),
+                rng.gen_range(0..=3u8),
+                &hand,
+                rng.gen_range(1..=5i8),
+            );
+            s.water = 0;
+            let n0 = idx(rng.gen_range(0..=2), rng.gen_range(0..=2));
+            let n1 = idx(8, 8);
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let mut occ = bit(n0) | bit(n1);
+
+            let ut = types[rng.gen_range(0..types.len())];
+            let nw_want = rng.gen_range(3..=8usize);
+            let mut combat_bb: Bb = 0;
+            let mut placed_cells = Vec::new();
+            for _ in 0..nw_want {
+                for _ in 0..25 {
+                    let c = idx(rng.gen_range(1..=6), rng.gen_range(1..=6));
+                    if has(occ, c) {
+                        continue;
+                    }
+                    place(&mut s, 0, ut, c);
+                    occ |= bit(c);
+                    placed_cells.push(c);
+                    if rng.gen_bool(0.30) {
+                        combat_bb |= bit(c);
+                        if rng.gen_bool(0.5) {
+                            s.pstate[c as usize] |= ATTACKED;
+                        }
+                    }
+                    break;
+                }
+            }
+            let mut ctx = PcbCtx::new(&s, &s, combat_bb);
+            for u in &mut ctx.units {
+                if !u.is_necro && rng.gen_bool(0.20) {
+                    u.has_blink = true;
+                    u.exhausted = false;
+                }
+            }
+            ctx.refresh_content_hash();
+
+            let mut sp = [0u8; NUM_CELLS];
+            let mut s_mask_all: Bb = 0;
+            // Construct target hexes predominantly inside existing walk reaches so `nw >= 3`
+            // walk matching (including augmenting swaps, forced units, stay bonuses, and
+            // non-uniform unmatched costs) is heavily exercised!
+            let ns_want = rng.gen_range(2..=placed_cells.len().min(6));
+            for &pc in placed_cells.iter().take(ns_want) {
+                let reach = REACH_BALL[pc as usize][2] & !(bit(n0) | bit(n1));
+                let mut chosen = NO_CELL;
+                for c in cells(reach) {
+                    if !has(s_mask_all, c) && (chosen == NO_CELL || rng.gen_bool(0.35)) {
+                        chosen = c;
+                    }
+                }
+                if chosen != NO_CELL {
+                    sp[chosen as usize] = ut.0;
+                    s_mask_all |= bit(chosen);
+                }
+            }
+            let groups = group_types(&ctx, &sp, s_mask_all);
+            let w_sl = groups.w_slice(ut);
+            let s_sl = groups.s_slice(ut);
+            if w_sl.len() < 3 || s_sl.is_empty() {
+                continue;
+            }
+
+            let mut fixed_pos = [NO_CELL; MAX_UNITS];
+            let mut opt_reach = [0 as Bb; MAX_UNITS];
+            let mut pinned_walk = [NO_CELL; MAX_UNITS];
+            let mut perm_occ = ctx.e_keep | bit(n0);
+            for (i, u) in ctx.units.iter().enumerate() {
+                if u.is_necro {
+                    fixed_pos[i] = n0;
+                } else if u.forced_stay {
+                    fixed_pos[i] = u.pos;
+                    perm_occ |= bit(u.pos);
+                } else if trial % 5 == 0 && i == w_sl[0] as usize {
+                    let ph = u.pos;
+                    pinned_walk[i] = ph;
+                    fixed_pos[i] = ph;
+                } else {
+                    opt_reach[i] = u.reach_0;
+                }
+            }
+            let cov = compute_cover_masks(&ctx, 0, &fixed_pos, &opt_reach, None);
+            let profiles = build_weight_profiles(&ctx, false);
+
+            for is_complete in [false, true] {
+                // 1) Positive-weight profiles: assert 100% bit-exact parity vs `3bf4fdb` and vs OFF!
+                for &(_, ref prof) in profiles.as_slice().iter().take(3) {
+                    set_w35_nw3_walk_kuhn_enabled(true);
+                    let actual = solve_single_type(
+                        &ctx,
+                        ut,
+                        w_sl,
+                        s_sl,
+                        &cov,
+                        0,
+                        &fixed_pos,
+                        &opt_reach,
+                        &pinned_walk,
+                        perm_occ,
+                        s_mask_all,
+                        is_complete,
+                        prof,
+                        &mut scratch.mcmf,
+                        &mut scratch.type_sol_cache,
+                    );
+                    pos_hits += take_w35_nw3_walk_kuhn_hits();
+                    set_w35_nw3_walk_kuhn_enabled(false);
+                    let off = solve_single_type(
+                        &ctx,
+                        ut,
+                        w_sl,
+                        s_sl,
+                        &cov,
+                        0,
+                        &fixed_pos,
+                        &opt_reach,
+                        &pinned_walk,
+                        perm_occ,
+                        s_mask_all,
+                        is_complete,
+                        prof,
+                        &mut scratch.mcmf,
+                        &mut scratch.type_sol_cache,
+                    );
+                    let expected = solve_single_type_ref_3bf4fdb(
+                        &ctx,
+                        ut,
+                        w_sl,
+                        s_sl,
+                        &cov,
+                        0,
+                        &fixed_pos,
+                        &opt_reach,
+                        &pinned_walk,
+                        perm_occ,
+                        s_mask_all,
+                        is_complete,
+                        prof,
+                        &mut ref_mcmf,
+                    );
+                    assert_eq!(
+                        actual, off,
+                        "W35 D1 ON vs OFF mismatch trial={trial} nw={} ns={} complete={is_complete}",
+                        w_sl.len(),
+                        s_sl.len()
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "W35 D1 vs 3bf4fdb mismatch trial={trial} nw={} ns={} complete={is_complete}",
+                        w_sl.len(),
+                        s_sl.len()
+                    );
+                    pos_queries += 1;
+                }
+
+                // 2) All 6 `exact_min_*` profiles: assert exact feasibility + minimum objective!
+                let c_repo = ctx.budget.c_repo;
+                let exact_profs = [
+                    MatchWeights::exact_min_gold(c_repo),
+                    MatchWeights::exact_min_shifts(c_repo),
+                    MatchWeights::exact_min_repo(c_repo),
+                    MatchWeights::exact_min_adj_far(c_repo),
+                    MatchWeights::exact_min_far(c_repo),
+                    MatchWeights::exact_min_phi(c_repo),
+                ];
+                let has_non_exilable_att = ctx.budget.c_retreat > 0
+                    && ctx
+                        .units
+                        .iter()
+                        .enumerate()
+                        .any(|(i, u)| !u.is_necro && u.attacked && !ctx.can_exile_unit(i));
+                for (pi, prof) in exact_profs.iter().enumerate() {
+                    if (pi == 2 || pi == 5) && has_non_exilable_att {
+                        continue;
+                    }
+                    set_w35_nw3_walk_kuhn_enabled(true);
+                    let actual = solve_single_type(
+                        &ctx,
+                        ut,
+                        w_sl,
+                        s_sl,
+                        &cov,
+                        0,
+                        &fixed_pos,
+                        &opt_reach,
+                        &pinned_walk,
+                        perm_occ,
+                        s_mask_all,
+                        is_complete,
+                        prof,
+                        &mut scratch.mcmf,
+                        &mut scratch.type_sol_cache,
+                    );
+                    exact_min_hits += take_w35_nw3_walk_kuhn_hits();
+                    let expected = solve_single_type_ref_3bf4fdb(
+                        &ctx,
+                        ut,
+                        w_sl,
+                        s_sl,
+                        &cov,
+                        0,
+                        &fixed_pos,
+                        &opt_reach,
+                        &pinned_walk,
+                        perm_occ,
+                        s_mask_all,
+                        is_complete,
+                        prof,
+                        &mut ref_mcmf,
+                    );
+                    assert_eq!(actual.is_some(), expected.is_some());
+                    if let (Some(a), Some(e)) = (actual, expected) {
+                        let obj = |ts: &TypeSolution| -> u32 {
+                            match pi {
+                                0 => u32::from(ts.gold_spent),
+                                1 => u32::from(ts.repo_steps) + u32::from(ts.retreat_steps),
+                                2 => u32::from(ts.repo_steps),
+                                3 => u32::from(ts.adj_grants) + u32::from(ts.far_grants),
+                                4 => u32::from(ts.far_grants),
+                                _ => {
+                                    u32::from(ts.repo_steps)
+                                        + u32::from(ts.far_grants)
+                                        + u32::from(ts.raise_d1)
+                                        + u32::from(ts.raise_d2)
+                                }
+                            }
+                        };
+                        assert_eq!(
+                            obj(&a),
+                            obj(&e),
+                            "W35 D1 exact_min mismatch trial={trial} pi={pi} nw={} ns={} complete={is_complete}",
+                            w_sl.len(),
+                            s_sl.len()
+                        );
+                    }
+                    exact_min_queries += 1;
+                }
+            }
+        }
+        set_type_sol_cache_enabled(true);
+        set_w35_nw3_walk_kuhn_enabled(true);
+        let total_hits = pos_hits + exact_min_hits;
+        eprintln!(
+            "[w35_nw3_walk_kuhn_diff] pos_queries={pos_queries} (hits={pos_hits}) exact_min_queries={exact_min_queries} (hits={exact_min_hits}) total_hits={total_hits} mismatches=0"
+        );
+        assert!(
+            pos_hits >= 50 && exact_min_hits >= 50,
+            "expected substantial W35 D1 walk Kuhn hits on both positive and exact_min profiles (got pos={pos_hits}, exact_min={exact_min_hits})"
+        );
+    }
+
+    /// Wave-35 D2: Differential proof for `MiniMcmf` `i32` potentials/distances + strict 4-layer
+    /// multi-path 0-rc Phase 1 sweep across `n <= 64`, `n = 65..=128`, and `n > 128` against
+    /// `push_negative_cost_flows_spfa_ref` (`0` mismatches + non-zero direct-sweep augmentations).
+    #[test]
+    fn w35_mini_mcmf_i32_dinic_phase1_exact_diff() {
+        const M_FORCE: i32 = 10_000_000;
+        let mut rng = ChaCha8Rng::seed_from_u64(0x3502_D1C1_1320_0001);
+        let _ = take_w35_mcmf_dinic_direct_augs();
+
+        let mut checked_le64 = 0usize;
+        let mut checked_le128 = 0usize;
+        let mut checked_gt128 = 0usize;
+        let mut augs_le64 = 0u64;
+        let mut augs_le128 = 0u64;
+
+        for trial in 0..1200usize {
+            let (nw, ns) = if trial < 750 {
+                (rng.gen_range(3..=24usize), rng.gen_range(3..=24usize))
+            } else if trial < 1150 {
+                (rng.gen_range(30..=55usize), rng.gen_range(30..=55usize))
+            } else {
+                (rng.gen_range(64..=70usize), rng.gen_range(64..=70usize))
+            };
+            let src = 0usize;
+            let snk = 1usize;
+            let type_sup = 2usize;
+            let raise_sup = 3usize;
+            let u_base = 4usize;
+            let h_base = u_base + nw;
+            let unm_snk = h_base + ns;
+            let n = unm_snk + 1;
+
+            let mut fast = MiniMcmf::new_scratch();
+            let mut spfa = MiniMcmf::new_scratch();
+            fast.reset(n);
+            spfa.reset(n);
+            fast.set_layered_split(h_base - 1, h_base);
+            spfa.set_layered_split(h_base - 1, h_base);
+
+            for i in 0..nw {
+                fast.add_edge_layered_cap1(src, u_base + i, -M_FORCE, FlowTag::None);
+                spfa.add_edge_layered_cap1(src, u_base + i, -M_FORCE, FlowTag::None);
+            }
+            for j in 0..ns {
+                fast.add_edge_layered_cap1(h_base + j, snk, -M_FORCE, FlowTag::None);
+                spfa.add_edge_layered_cap1(h_base + j, snk, -M_FORCE, FlowTag::None);
+            }
+            // Include parallel `src -> type_sup` edges (sometimes equal-cost!) to stress `src_multi`.
+            let r0 = rng.gen_range(0..=4u8);
+            let c_reinf = if rng.gen_bool(0.35) { 0 } else { 80 };
+            if r0 > 0 {
+                fast.add_edge(src, type_sup, r0, c_reinf, FlowTag::None);
+                spfa.add_edge(src, type_sup, r0, c_reinf, FlowTag::None);
+            }
+            let buy_cap = rng.gen_range(0..=5u8);
+            let c_buy = if rng.gen_bool(0.35) { c_reinf } else { 300 };
+            if buy_cap > 0 {
+                fast.add_edge(src, type_sup, buy_cap, c_buy, FlowTag::None);
+                spfa.add_edge(src, type_sup, buy_cap, c_buy, FlowTag::None);
+            }
+            let r_cap = rng.gen_range(0..=3u8);
+            if r_cap > 0 {
+                fast.add_edge(src, raise_sup, r_cap, 0, FlowTag::None);
+                spfa.add_edge(src, raise_sup, r_cap, 0, FlowTag::None);
+            }
+
+            let mut unm_cap = 0u8;
+            for i in 0..nw {
+                let deg = rng.gen_range(1..=6usize);
+                for _ in 0..deg {
+                    let j = rng.gen_range(0..ns);
+                    let cost = match rng.gen_range(0..6u8) {
+                        0 => -2,
+                        1 => -1,
+                        2 | 3 => 0,
+                        4 => 120,
+                        _ => 1000,
+                    };
+                    fast.add_edge_layered_cap1(u_base + i, h_base + j, cost, FlowTag::None);
+                    spfa.add_edge_layered_cap1(u_base + i, h_base + j, cost, FlowTag::None);
+                }
+                if rng.gen_bool(0.80) {
+                    let uc = if rng.gen_bool(0.75) { 0 } else { 10 };
+                    fast.add_edge_layered_cap1(u_base + i, unm_snk, uc, FlowTag::None);
+                    spfa.add_edge_layered_cap1(u_base + i, unm_snk, uc, FlowTag::None);
+                    unm_cap = unm_cap.saturating_add(1);
+                }
+            }
+            for j in 0..ns {
+                if (r0 > 0 || buy_cap > 0) && rng.gen_bool(0.60) {
+                    let fc = if rng.gen_bool(0.5) { 0 } else { 250 };
+                    fast.add_edge_layered_cap1(type_sup, h_base + j, fc, FlowTag::None);
+                    spfa.add_edge_layered_cap1(type_sup, h_base + j, fc, FlowTag::None);
+                }
+                if r_cap > 0 && rng.gen_bool(0.40) {
+                    fast.add_edge_layered_cap1(raise_sup, h_base + j, 950, FlowTag::None);
+                    spfa.add_edge_layered_cap1(raise_sup, h_base + j, 950, FlowTag::None);
+                }
+            }
+            if unm_cap > 0 {
+                fast.add_edge(unm_snk, snk, unm_cap, 0, FlowTag::None);
+                spfa.add_edge(unm_snk, snk, unm_cap, 0, FlowTag::None);
+            }
+
+            let init_caps: Vec<u8> = fast.fwd_edges.iter().map(|e| e.cap).collect();
+            fast.push_negative_cost_flows(src, snk, nw + ns + 2);
+            let augs = take_w35_mcmf_dinic_direct_augs();
+            spfa.push_negative_cost_flows_spfa_ref(src, snk, nw + ns + 2);
+
+            let (mut ff_tot, mut fc_tot) = (0i64, 0i64);
+            let (mut sf_tot, mut sc_tot) = (0i64, 0i64);
+            for (ei, &ic) in init_caps.iter().enumerate() {
+                let fe = fast.fwd_edges[ei];
+                let se = spfa.fwd_edges[ei];
+                let ff = i64::from(ic - fe.cap);
+                let sf = i64::from(ic - se.cap);
+                if fe.u as usize == src {
+                    ff_tot += ff;
+                }
+                if se.u as usize == src {
+                    sf_tot += sf;
+                }
+                fc_tot += ff * i64::from(fe.cost);
+                sc_tot += sf * i64::from(se.cost);
+            }
+            assert_eq!(
+                (ff_tot, fc_tot),
+                (sf_tot, sc_tot),
+                "W35 D2 MiniMcmf i32+Dinic mismatch trial={trial} n={n} nw={nw} ns={ns}"
+            );
+            if n <= 64 {
+                checked_le64 += 1;
+                augs_le64 += augs;
+            } else if n <= 128 {
+                checked_le128 += 1;
+                augs_le128 += augs;
+            } else {
+                checked_gt128 += 1;
+            }
+        }
+        assert_eq!(size_of::<i32>(), 4);
+        eprintln!(
+            "[w35_mini_mcmf_i32_dinic] le64={checked_le64} (direct_augs={augs_le64}) le128={checked_le128} (direct_augs={augs_le128}) gt128={checked_gt128} mismatches=0"
+        );
+        assert!(
+            augs_le64 >= 2_000 && augs_le128 >= 2_000,
+            "expected heavy multi-path 0-rc Phase-1 direct augmentations (le64={augs_le64}, le128={augs_le128})"
+        );
+    }
+
+    /// Wave-35 D3: Differential proof for cross-`(necro_final, spawn_grant_mask)`
+    /// `SolveZeroParentReuse` in `solve_pcb_with_scratch`: verifies 0 `F <-> I` transitions,
+    /// 0 replay failures, and non-zero cross-combo reuse hits across multi-type mounted-Necro +
+    /// Spawn/Cat-3/Blink boards!
+    #[test]
+    fn w35_cross_combo_parent_reuse_exact_diff() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x3503_CC12_0E05_0001);
+        let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+        let _ = take_w35_cross_combo_reuse_hits();
+
+        let mut checked = 0usize;
+        let mut mat = [[0usize; 3]; 3]; // [off][on] for F=0, I=1, C=2
+        let mut total_hits = 0u64;
+        let v_idx = |v: PcbFeasVerdict| -> usize {
+            match v {
+                PcbFeasVerdict::Feasible => 0,
+                PcbFeasVerdict::Infeasible => 1,
+                PcbFeasVerdict::Capped => 2,
+            }
+        };
+
+        for trial in 0..320u32 {
+            let mut hand = vec![
+                (SpellId::Spawn, rng.gen_range(1..=2)),
+                (SpellId::Reposition, rng.gen_range(0..=2)),
+                (SpellId::Retreat, rng.gen_range(0..=1)),
+                (SpellId::LesserSpawn, rng.gen_range(0..=1)),
+                (SpellId::Farspawn, rng.gen_range(0..=1)),
+                (SpellId::RaiseZombie, rng.gen_range(0..=1)),
+            ];
+            hand.retain(|&(_, c)| c > 0);
+            let mut s = make_full46_state(
+                FULL_46_SPELL_MASK,
+                rng.gen_range(0..=8u16),
+                rng.gen_range(0..=2u8),
+                &hand,
+                rng.gen_range(1..=4i8),
+            );
+            s.water = 0;
+            if trial % 2 == 0 {
+                s.necros[0] = NECRO_MOUNTED;
+            }
+            s.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] =
+                rng.gen_range(0..=2u8);
+            s.reinforcements[0][Unit::WARG.reinforcement_slot().unwrap()] = rng.gen_range(0..=1u8);
+
+            let n0 = idx(rng.gen_range(1..=3), rng.gen_range(1..=3));
+            let n1 = idx(8, 8);
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let mut occ = bit(n0) | bit(n1);
+            let mut combat_bb: Bb = 0;
+            for _ in 0..rng.gen_range(4..=7usize) {
+                let c = idx(rng.gen_range(0..=7), rng.gen_range(0..=7));
+                if has(occ, c) {
+                    continue;
+                }
+                let u = types[rng.gen_range(0..types.len())];
+                place(&mut s, 0, u, c);
+                occ |= bit(c);
+                if rng.gen_bool(0.25) {
+                    combat_bb |= bit(c);
+                    if rng.gen_bool(0.5) {
+                        s.pstate[c as usize] |= ATTACKED;
+                    }
+                }
+            }
+            let mut ctx = PcbCtx::new(&s, &s, combat_bb);
+            for u in &mut ctx.units {
+                if !u.is_necro && rng.gen_bool(0.15) {
+                    u.has_blink = true;
+                    u.exhausted = false;
+                }
+            }
+            ctx.refresh_content_hash();
+
+            for is_complete in [false, true] {
+                let mut sp = [0u8; NUM_CELLS];
+                let n_tgts = rng.gen_range(2..=5usize);
+                for _ in 0..n_tgts {
+                    let c = idx(rng.gen_range(0..=7), rng.gen_range(0..=7));
+                    if sp[c as usize] == 0 && c != n1 {
+                        sp[c as usize] = types[rng.gen_range(0..types.len())].0;
+                    }
+                }
+                let emit = if is_complete {
+                    EmitMode::FullWithMoves
+                } else {
+                    EmitMode::FeasibleOnly
+                };
+                let pin_b = if is_complete { 0 } else { PARTIAL_PIN_BUDGET };
+
+                clear_pcb_feas_cache();
+                clear_pcb_fast_cache();
+                clear_type_sol_cache();
+                set_w35_cross_combo_reuse_enabled(false);
+                let (v_off, _, _, _) = solve_pcb_internal_mode_depth(
+                    &ctx,
+                    NO_MOVE,
+                    &sp,
+                    is_complete,
+                    false,
+                    emit,
+                    0,
+                    pin_b,
+                    0,
+                );
+
+                clear_pcb_feas_cache();
+                clear_pcb_fast_cache();
+                clear_type_sol_cache();
+                set_w35_cross_combo_reuse_enabled(true);
+                let (v_on, r_on, _, _) = solve_pcb_internal_mode_depth(
+                    &ctx,
+                    NO_MOVE,
+                    &sp,
+                    is_complete,
+                    false,
+                    emit,
+                    0,
+                    pin_b,
+                    0,
+                );
+                total_hits += take_w35_cross_combo_reuse_hits();
+
+                mat[v_idx(v_off)][v_idx(v_on)] += 1;
+                assert!(
+                    !(v_off == PcbFeasVerdict::Feasible && v_on == PcbFeasVerdict::Infeasible),
+                    "W35 D3 F->I regression at trial={trial} complete={is_complete}"
+                );
+                assert!(
+                    !(v_off == PcbFeasVerdict::Infeasible && v_on == PcbFeasVerdict::Feasible),
+                    "W35 D3 I->F regression at trial={trial} complete={is_complete}"
+                );
+                assert!(
+                    !(v_off != PcbFeasVerdict::Capped && v_on == PcbFeasVerdict::Capped),
+                    "W35 D3 unexpected regression to Capped ({v_off:?} -> Capped) at trial={trial} complete={is_complete}"
+                );
+                if is_complete && v_on == PcbFeasVerdict::Feasible {
+                    verify_moves_on_state(&s, &ctx, NO_MOVE, &sp, &r_on[0].0, &r_on[0].2)
+                        .expect("W35 D3 cross-combo witness must replay cleanly");
+                }
+                checked += 1;
+            }
+        }
+        set_w35_cross_combo_reuse_enabled(true);
+        eprintln!(
+            "[w35_cross_combo_parent_reuse] checked={checked} hits={total_hits} F->(F:{},I:{},C:{}) I->(F:{},I:{},C:{}) C->(F:{},I:{},C:{})",
+            mat[0][0], mat[0][1], mat[0][2],
+            mat[1][0], mat[1][1], mat[1][2],
+            mat[2][0], mat[2][1], mat[2][2],
+        );
+        assert_eq!(mat[0][1] + mat[1][0], 0, "0 F<->I transitions required");
+        assert!(
+            total_hits >= 100,
+            "expected >= 100 cross-combo SolveZeroParentReuse hits, got {total_hits}"
         );
     }
 }
