@@ -1327,6 +1327,7 @@ fn replay_direct_order(
 thread_local! {
     static TERRAIN_FORCE_LEGACY_DISP_ORDER: Cell<bool> = const { Cell::new(false) };
     static TERRAIN_FORCE_LEGACY_RELAXED_SKIP: Cell<bool> = const { Cell::new(false) };
+    static TL_SZD_EARLY_UNDECIDED_HITS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[inline]
@@ -3278,6 +3279,8 @@ fn try_cleared_masks(
                     // `Normalize` is held), static 0-disp is UNSAT and `decide_disp_tier3_only`
                     // found no displacement witness -> return `Undecided` immediately (`<= 1`
                     // relaxed probe, never looping 15 nonzero masks!).
+                    #[cfg(test)]
+                    TL_SZD_EARLY_UNDECIDED_HITS.with(|c| c.set(c.get() + 1));
                     return TerrainCombatVerdict::Undecided(Reason::NoPlan(
                         "static zero-disp refuted on relaxed terrain",
                     ));
@@ -4017,7 +4020,7 @@ mod tests {
         ColdSatBudget, EndTerrainStep, PostTerrainCombatResult, RelocScheduleVerdict,
         TerrainClearCtx, TerrainClearInfo, TerrainCombatVerdict, TerrainSolveGuard,
         MAX_TERRAIN_COLD_SAT_BUILDS, TERRAIN_FORCE_LEGACY_DISP_ORDER,
-        TERRAIN_FORCE_LEGACY_RELAXED_SKIP, TEST_COLD_SAT_CAP,
+        TERRAIN_FORCE_LEGACY_RELAXED_SKIP, TEST_COLD_SAT_CAP, TL_SZD_EARLY_UNDECIDED_HITS,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
     use crate::direct_spell_dp::{
@@ -7762,5 +7765,215 @@ mod tests {
             0,
             "without Sticky/WingClip, speed>=2 enemy is allowed on Earthquake"
         );
+    }
+
+    /// Opus `#1285` completeness differential for the `RelaxedProbe::StaticZeroDispRefuted`
+    /// early-`Undecided` collapse: collects `>= 250` actual hits of `TL_SZD_EARLY_UNDECIDED_HITS`
+    /// across randomized multi-terrain (`n_terr = 2..4`, `NECRO_TERRAIN` + Cat-2a disp spells)
+    /// partial & complete queries and compares every hit against the legacy 15-mask loop
+    /// (`TERRAIN_FORCE_LEGACY_RELAXED_SKIP = true`), verifying `0` legacy `Accept`s!
+    #[test]
+    fn w32_t1_szd_early_undecided_differential_200_plus() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x5732_715A_0001_2026);
+        let disp_spells = [
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::ForceBack,
+            SpellId::Trap,
+            SpellId::WildCard,
+        ];
+        let combat_spells = [SpellId::Fester, SpellId::Dismember, SpellId::Unsummon];
+        let units = [
+            Unit::ZOMBIE,
+            Unit::SKELETON,
+            Unit::SERPENT,
+            Unit::WARG,
+            Unit::GHOST,
+        ];
+        let terrain_kinds = [
+            TerrainKind::Flood,
+            TerrainKind::Earthquake,
+            TerrainKind::Firestorm,
+            TerrainKind::Whirlwind,
+        ];
+
+        let mut szd_hits = 0usize;
+        let mut szd_partial_hits = 0usize;
+        let mut szd_complete_hits = 0usize;
+        let mut szd_legacy_accepts = 0usize;
+        let mut szd_legacy_rejects = 0usize;
+        let mut szd_legacy_undecided = 0usize;
+        let mut total_queries = 0usize;
+        let mut accept_to_non_accept = 0usize;
+        let mut reject_to_accept = 0usize;
+        let mut boards = 0usize;
+        let mut old_ns = 0u128;
+        let mut new_ns = 0u128;
+
+        while szd_hits < 250 && boards < 8_000 {
+            boards += 1;
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            // Always give 2-3 Cat-2a disp spells (so `RefutedStaticZeroDisp` triggers frequently!).
+            hand.push((disp_spells[rng.gen_range(0..disp_spells.len())], 2));
+            if rng.gen_bool(0.75) {
+                hand.push((disp_spells[rng.gen_range(0..disp_spells.len())], 1));
+            }
+            if rng.gen_bool(0.45) {
+                hand.push((combat_spells[rng.gen_range(0..combat_spells.len())], 1));
+            }
+            if rng.gen_bool(0.30) {
+                hand.push((SpellId::Normalize, 1));
+            }
+            let mana = rng.gen_range(2..=6);
+            let mut s = make_w3_state(FULL_46_SPELL_MASK, &hand, mana, 0);
+            s.necros[0] = NECRO_TERRAIN;
+
+            let mut used: Bb = 0;
+            let mut pick_cell = |rng: &mut ChaCha8Rng, lo: u8, hi: u8| -> u8 {
+                loop {
+                    let c = idx(rng.gen_range(lo..=hi), rng.gen_range(lo..=hi));
+                    if !has(used, c) {
+                        used |= bit(c);
+                        return c;
+                    }
+                }
+            };
+            let n0 = pick_cell(&mut rng, 1, 7);
+            let n1 = pick_cell(&mut rng, 1, 7);
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+
+            let nf = rng.gen_range(2..=5);
+            let ne = rng.gen_range(2..=5);
+            for _ in 0..nf {
+                let c = pick_cell(&mut rng, 2, 6);
+                place(&mut s, 0, units[rng.gen_range(0..units.len())], c);
+            }
+            for _ in 0..ne {
+                let c = pick_cell(&mut rng, 2, 6);
+                let u = if rng.gen_bool(0.55) {
+                    Unit::GHOST
+                } else {
+                    units[rng.gen_range(0..units.len())]
+                };
+                place(&mut s, 1, u, c);
+                if rng.gen_bool(0.45) && s.stats_for(1, u).defense > 1 {
+                    s.set_damage_on(c, 1);
+                }
+            }
+            let n_terr = rng.gen_range(2..=4);
+            for &tk in &terrain_kinds[..n_terr] {
+                let c = pick_cell(&mut rng, 2, 6);
+                set_terrain(&mut s, tk, c);
+            }
+            let rel = relevant_combat_terrain_mask(&s);
+            if rel.count_ones() < 2 {
+                continue;
+            }
+            let ctx = TerrainClearCtx::new(&s);
+            let root0 = ctx.root_for_mask(0);
+
+            for q_idx in 0..4usize {
+                let is_complete = q_idx % 2 == 1;
+                let mut q = Query {
+                    fate: vec![Fate::Open; root0.enemies.len()],
+                    dest: vec![DestCommit::Open; root0.friends.len()],
+                };
+                for (ei, e) in root0.enemies.iter().enumerate() {
+                    if s.stats_for(1, e.unit).necromancer {
+                        q.fate[ei] = Fate::Stay;
+                    } else if is_complete {
+                        let r = rng.gen_range(0..10u8);
+                        q.fate[ei] = if r < 5 {
+                            Fate::Stay
+                        } else if r < 9 {
+                            Fate::Kill
+                        } else {
+                            Fate::Unsummon
+                        };
+                    } else {
+                        let r = rng.gen_range(0..10u8);
+                        q.fate[ei] = if r < 3 {
+                            Fate::Open
+                        } else if r < 6 {
+                            Fate::Stay
+                        } else {
+                            Fate::Kill
+                        };
+                    }
+                }
+                for (fi, f) in root0.friends.iter().enumerate() {
+                    if is_complete {
+                        let d = &root0.reach[fi][rng.gen_range(0..root0.reach[fi].len())];
+                        q.dest[fi] = DestCommit::At(d.cell);
+                    } else if rng.gen_bool(0.55) {
+                        let d = &root0.reach[fi][rng.gen_range(0..root0.reach[fi].len())];
+                        q.dest[fi] = DestCommit::At(d.cell);
+                    } else if f.cell == n0 {
+                        q.dest[fi] = DestCommit::At(n0);
+                    }
+                }
+
+                // Test `combat_decide_with_terrain_cleared_only` (directly exercises `try_cleared_masks`).
+                let before_hits = TL_SZD_EARLY_UNDECIDED_HITS.with(Cell::get);
+                let t_new = Instant::now();
+                TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(|c| c.set(false));
+                let v_new = combat_decide_with_terrain_cleared_only(&ctx, &q);
+                new_ns += t_new.elapsed().as_nanos();
+                let after_hits = TL_SZD_EARLY_UNDECIDED_HITS.with(Cell::get);
+                let hit_szd = after_hits > before_hits;
+
+                let t_old = Instant::now();
+                TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(|c| c.set(true));
+                let v_old = combat_decide_with_terrain_cleared_only(&ctx, &q);
+                TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(|c| c.set(false));
+                old_ns += t_old.elapsed().as_nanos();
+
+                total_queries += 1;
+                if matches!(v_old, TerrainCombatVerdict::Accept { .. })
+                    && !matches!(v_new, TerrainCombatVerdict::Accept { .. })
+                {
+                    accept_to_non_accept += 1;
+                }
+                if matches!(v_old, TerrainCombatVerdict::Reject(_))
+                    && matches!(v_new, TerrainCombatVerdict::Accept { .. })
+                {
+                    reject_to_accept += 1;
+                }
+                if hit_szd {
+                    szd_hits += 1;
+                    if is_complete {
+                        szd_complete_hits += 1;
+                    } else {
+                        szd_partial_hits += 1;
+                    }
+                    match v_old {
+                        TerrainCombatVerdict::Accept { .. } => szd_legacy_accepts += 1,
+                        TerrainCombatVerdict::Reject(_) => szd_legacy_rejects += 1,
+                        TerrainCombatVerdict::Undecided(_) => szd_legacy_undecided += 1,
+                    }
+                }
+            }
+        }
+        let speedup = (old_ns as f64) / (new_ns.max(1) as f64);
+        eprintln!(
+            "[w32_t1_szd_early_undecided_diff] boards={boards} total_queries={total_queries} | \
+             szd_hits={szd_hits} (partial={szd_partial_hits}, complete={szd_complete_hits}) | \
+             on_szd_hit legacy=(Accept={szd_legacy_accepts}, Reject={szd_legacy_rejects}, Undecided={szd_legacy_undecided}) | \
+             all: A->nonA={accept_to_non_accept} R->A={reject_to_accept} | \
+             old={:.1}ms new={:.1}ms speedup={speedup:.2}x",
+            old_ns as f64 / 1e6,
+            new_ns as f64 / 1e6,
+        );
+        assert!(
+            szd_hits >= 200,
+            "must exercise >= 200 StaticZeroDispRefuted early-Undecided hits, got {szd_hits}"
+        );
+        assert_eq!(
+            szd_legacy_accepts, 0,
+            "StaticZeroDispRefuted early-Undecided must have 0 legacy Accept regressions"
+        );
+        assert_eq!(accept_to_non_accept, 0, "overall Accept->non-Accept must be 0");
+        assert_eq!(reject_to_accept, 0, "overall Reject->Accept must be 0");
     }
 }
