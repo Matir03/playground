@@ -96,7 +96,8 @@ use crate::terrain_solve::{
     TerrainSolveGuard,
 };
 use crate::units::{
-    Attack, TerrainKind, Unit, ADV_NECRO_FULL_NAMES, BUYABLE, N_ADV_NECROS, N_ADV_NECROS_FULL,
+    Attack, TerrainKind, Unit, UnitStats, ADV_NECRO_FULL_NAMES, BUYABLE, N_ADV_NECROS,
+    N_ADV_NECROS_FULL,
 };
 use playground_core::{Game, Outcome};
 
@@ -880,7 +881,7 @@ impl TurnSpec {
                 }
                 MinionsMove::Buy(_) | MinionsMove::EndPhase | MinionsMove::Resign => {}
             }
-            cur = Minions::apply(&cur, &mv);
+            cur.apply_in_place(&mv);
         }
         // `#1620 M6.3`: classify each `ImpendingDoom` cast as EOT `durs` iff the target
         // survived to EOT; otherwise record in `combat_dooms` + `combat_doom_ward_mana`.
@@ -1416,7 +1417,7 @@ pub fn realize(state: &MinionsState, spec: &TurnSpec) -> Realized {
         if let Ok(actions) = realize_pcb_turn(state, spec) {
             let mut next = state.clone();
             for mv in &actions {
-                next = Minions::apply(&next, mv);
+                next.apply_in_place(mv);
             }
             return Realized {
                 actions,
@@ -1472,7 +1473,7 @@ fn maybe_hoist_mana_well(
     }
     if Minions::is_legal(s, &mw_mv) {
         let was_armed = s.spells.as_deref().is_some_and(|sp| sp.repeat_spell);
-        *s = Minions::apply(s, &mw_mv);
+        s.apply_in_place(&mw_mv);
         actions.push(mw_mv);
         if let Some(out) = out_spells {
             out.use_mana_well = 1;
@@ -1567,7 +1568,7 @@ fn chip_enemy_preferring(
     if let Some(chips) = Minions::choose_doom_chips(s, &[target]) {
         for cmv in chips {
             if Minions::is_legal(s, &cmv) {
-                *s = Minions::apply(s, &cmv);
+                s.apply_in_place(&cmv);
                 actions.push(cmv);
             }
         }
@@ -1630,7 +1631,7 @@ fn realize_phase_attack_disps_and_doom_chips(
                             target: h1,
                         };
                         if Minions::is_legal(s, &wc_mv) {
-                            *s = Minions::apply(s, &wc_mv);
+                            s.apply_in_place(&wc_mv);
                             actions.push(wc_mv);
                             emitted_durs[dur_idx] = true;
                             if let Some(out) = out_spells.as_deref_mut() {
@@ -1700,9 +1701,11 @@ fn realize_phase_attack_disps_and_doom_chips(
                                 target: NO_CELL,
                             };
                             if Minions::is_legal(s, &rmv) {
-                                let probe = Minions::apply(s, &rmv);
+                                let mut probe = s.clone();
+                                probe.apply_in_place(&rmv);
                                 if Minions::is_legal(&probe, &mv) {
-                                    *s = Minions::apply(&probe, &mv);
+                                    probe.apply_in_place(&mv);
+                                    *s = probe;
                                     actions.push(rmv);
                                     actions.push(mv);
                                     rem_bounced[bslot] = 0;
@@ -1718,7 +1721,7 @@ fn realize_phase_attack_disps_and_doom_chips(
                         }
                     }
                     if Minions::is_legal(s, &mv) {
-                        *s = Minions::apply(s, &mv);
+                        s.apply_in_place(&mv);
                         actions.push(mv);
                         if already_armed {
                             if let Some(bslot) = bounce_slot {
@@ -1763,7 +1766,7 @@ fn realize_phase_attack_disps_and_doom_chips(
         if let Some(chips) = Minions::choose_doom_chips(s, &doom_targets) {
             for cmv in chips {
                 if Minions::is_legal(s, &cmv) {
-                    *s = Minions::apply(s, &cmv);
+                    s.apply_in_place(&cmv);
                     actions.push(cmv);
                 }
             }
@@ -1906,7 +1909,7 @@ fn replay_sat_order(
         if !Minions::is_legal(&s, &mv) {
             return None;
         }
-        s = Minions::apply(&s, &mv);
+        s.apply_in_place(&mv);
         acts.push(mv);
     }
     Some((s, acts))
@@ -2291,7 +2294,7 @@ fn attack_part_combat_only_inner(
         if !Minions::is_legal(&s, &mv) {
             return Err("illegal combat move");
         }
-        s = Minions::apply(&s, &mv);
+        s.apply_in_place(&mv);
         kept.push(mv);
         let reset = (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
         if s.winner != 0 || reset {
@@ -2587,7 +2590,7 @@ pub(crate) fn combat_fixpoint_step(
                                 from: cur,
                                 to: best_e,
                             };
-                            *s = Minions::apply(s, &atk);
+                            s.apply_in_place(&atk);
                             actions.push(atk);
                             struck = true;
                             if round_ended(s) {
@@ -2658,7 +2661,7 @@ pub(crate) fn combat_fixpoint_step(
                                         from: m,
                                         to: next_e,
                                     };
-                                    *s = Minions::apply(s, &atk);
+                                    s.apply_in_place(&atk);
                                     actions.push(atk);
                                     if round_ended(s) {
                                         break;
@@ -2769,7 +2772,7 @@ pub(crate) fn combat_fixpoint_step(
         // ── C: when nothing else moves, the declared cycles.
         if !progress && tr.pending != 0 {
             for mv in declared_cycles(s, &tr.want, me) {
-                *s = Minions::apply(s, &mv);
+                s.apply_in_place(&mv);
                 actions.push(mv);
                 for (o, _) in mv.relocations() {
                     tr.out.moves[o as usize] = spec.moves[o as usize];
@@ -2906,7 +2909,7 @@ pub fn realize_combat_with_cspell(
             if !Minions::is_legal(&s0, &mv) {
                 return Err("illegal combat Normalize");
             }
-            s0 = Minions::apply(&s0, &mv);
+            s0.apply_in_place(&mv);
             acts0.push(mv);
         } else {
             relocs.push(op);
@@ -2980,7 +2983,7 @@ pub fn realize_combat_with_cspell(
                 all_ok = false;
                 break;
             }
-            s_batch = Minions::apply(&s_batch, &mv);
+            s_batch.apply_in_place(&mv);
             batch_acts.push(mv);
         }
         if all_ok {
@@ -3032,7 +3035,7 @@ pub fn realize_combat_with_cspell(
                     perm_ok = false;
                     break;
                 }
-                cur = Minions::apply(&cur, &mv);
+                cur.apply_in_place(&mv);
                 cur_acts.push(mv);
             }
             if !perm_ok {
@@ -3219,7 +3222,7 @@ pub fn realize_pcb_turn(
         if !Minions::is_legal(&s_cs, &mv) {
             return Err("illegal pcb move");
         }
-        s_cs = Minions::apply(&s_cs, &mv);
+        s_cs.apply_in_place(&mv);
         acts.push(mv);
     }
     if !doom_chipped && s_cs.phase == PHASE_ATTACK && s_cs.winner == 0 && s_cs.side == 0 {
@@ -3308,7 +3311,7 @@ fn realize_canonical_into(
     if spec.necro_pick != NO_NECRO_PICK {
         let mv = MinionsMove::PickNecro(spec.necro_pick);
         if Minions::is_legal(&s, &mv) {
-            s = Minions::apply(&s, &mv);
+            s.apply_in_place(&mv);
             actions.push(mv);
             out.necro_pick = spec.necro_pick;
             return (s, out, fid);
@@ -3456,7 +3459,7 @@ fn realize_canonical_into(
                 realize_spells(&mut s, &eot_spells, &mut out.spells, actions);
             }
             actions.push(MinionsMove::EndPhase);
-            s = Minions::apply(&s, &MinionsMove::EndPhase);
+            s.apply_in_place(&MinionsMove::EndPhase);
         }
     }
 
@@ -3489,11 +3492,11 @@ fn realize_canonical_into(
                     continue;
                 }
                 let buy = MinionsMove::Buy(unit);
-                s = Minions::apply(&s, &buy);
+                s.apply_in_place(&buy);
                 actions.push(buy);
             }
             let sp = MinionsMove::Spawn { unit, at };
-            s = Minions::apply(&s, &sp);
+            s.apply_in_place(&sp);
             actions.push(sp);
             out.spawns[at as usize] = code;
             fid.done_spawns += 1;
@@ -3502,7 +3505,7 @@ fn realize_canonical_into(
             realize_spells(&mut s, &eot_spells, &mut out.spells, actions);
         }
         actions.push(MinionsMove::EndPhase);
-        s = Minions::apply(&s, &MinionsMove::EndPhase);
+        s.apply_in_place(&MinionsMove::EndPhase);
     }
 
     (s, out, fid)
@@ -3661,7 +3664,7 @@ fn attack_pass(
                 if !Minions::is_legal(s, &mv) {
                     break;
                 }
-                *s = Minions::apply(s, &mv);
+                s.apply_in_place(&mv);
                 actions.push(mv);
                 fired = true;
             }
@@ -3688,110 +3691,120 @@ fn attack_pass(
     }
     let atk_cells = &atk_buf[..na];
 
-    let attackers: Vec<Attacker> = atk_cells
-        .iter()
-        .map(|&c| {
+    #[derive(Default)]
+    struct AttackPassScratch {
+        attackers: Vec<Attacker>,
+        atk_stats: Vec<UnitStats>,
+        targets: Vec<Target>,
+        reach_pool: Vec<Vec<(usize, u32)>>,
+    }
+    thread_local! {
+        static ATTACK_PASS_SCRATCH: RefCell<AttackPassScratch> =
+            RefCell::new(AttackPassScratch::default());
+    }
+
+    let plan: Vec<Option<Vec<usize>>> = ATTACK_PASS_SCRATCH.with(|cell| {
+        let mut sc_guard = cell.borrow_mut();
+        let sc = &mut *sc_guard;
+        sc.attackers.clear();
+        sc.atk_stats.clear();
+        for mut t in sc.targets.drain(..) {
+            t.reach.clear();
+            sc.reach_pool.push(t.reach);
+        }
+        for &c in atk_cells {
             let (_, u) = s.piece_at(c).expect("attacker alive");
-            Attacker {
+            sc.attackers.push(Attacker {
                 cell: c,
                 attacks: s.remaining_attack_capacity(c, u),
-            }
-        })
-        .collect();
-    let targets: Vec<Target> = target_cells
-        .iter()
-        .map(|&e| {
+            });
+            sc.atk_stats.push(s.effective_stats_at(c));
+        }
+        for &e in target_cells {
             let want_t = spec.targets[e as usize];
             let has_sc = s.unit_dur_at(e).soul_catcher_count() > 0;
-            let (need, mut reach): (u32, Vec<(usize, u32)>) =
-                if want_t == TARGET_UNSUMMON && !has_sc && !s.effective_stats_at(e).persistent {
-                    let r = atk_cells
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, &a)| {
-                            let st = s.effective_stats_at(a);
-                            (matches!(st.attack, Attack::Unsummon(_))
-                                && dist(a, e) <= u32::from(st.range)
-                                && s.taunt_allows(a, e))
-                            .then_some((i, 1u32))
-                        })
-                        .collect();
-                    (1, r)
-                } else {
-                    let need_hp = u32::from(
-                        s.effective_stats_at(e)
-                            .defense
-                            .saturating_sub(s.damage_on(e)),
-                    );
-                    let r = atk_cells
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, &a)| {
-                            let st = s.effective_stats_at(a);
-                            if dist(a, e) > u32::from(st.range) || !s.taunt_allows(a, e) {
-                                return None;
+            let e_stats = s.effective_stats_at(e);
+            let mut reach = sc.reach_pool.pop().unwrap_or_default();
+            reach.clear();
+            let need = if want_t == TARGET_UNSUMMON && !has_sc && !e_stats.persistent {
+                for (i, &a) in atk_cells.iter().enumerate() {
+                    let st = &sc.atk_stats[i];
+                    if matches!(st.attack, Attack::Unsummon(_))
+                        && dist(a, e) <= u32::from(st.range)
+                        && s.taunt_allows(a, e)
+                    {
+                        reach.push((i, 1u32));
+                    }
+                }
+                1
+            } else {
+                let need_hp = u32::from(e_stats.defense.saturating_sub(s.damage_on(e)));
+                for (i, &a) in atk_cells.iter().enumerate() {
+                    let st = &sc.atk_stats[i];
+                    if dist(a, e) > u32::from(st.range) || !s.taunt_allows(a, e) {
+                        continue;
+                    }
+                    let d = match st.attack {
+                        Attack::Damage(0) => 0u32,
+                        Attack::Damage(_) if st.flurry => 1u32,
+                        Attack::Unsummon(k) if k > 1 => {
+                            if want_t == TARGET_UNSUMMON && !e_stats.persistent {
+                                need_hp
+                            } else {
+                                u32::from(e_stats.persistent)
                             }
-                            let d = match st.attack {
-                                Attack::Damage(0) => 0u32,
-                                Attack::Damage(_) if st.flurry => 1u32,
-                                Attack::Unsummon(k) if k > 1 => {
-                                    if want_t == TARGET_UNSUMMON
-                                        && !s.effective_stats_at(e).persistent
-                                    {
-                                        need_hp
-                                    } else {
-                                        u32::from(s.effective_stats_at(e).persistent)
-                                    }
-                                }
-                                Attack::Unsummon(_)
-                                    if want_t == TARGET_UNSUMMON
-                                        && !s.effective_stats_at(e).persistent =>
-                                {
-                                    need_hp
-                                }
-                                _ => u32::from(kill_damage_against_cells(s, a, e)),
-                            };
-                            (d > 0).then_some((i, d))
-                        })
-                        .collect();
-                    (need_hp, r)
-                };
+                        }
+                        Attack::Unsummon(_)
+                            if want_t == TARGET_UNSUMMON && !e_stats.persistent =>
+                        {
+                            need_hp
+                        }
+                        _ => u32::from(kill_damage_against_cells(s, a, e)),
+                    };
+                    if d > 0 {
+                        reach.push((i, d));
+                    }
+                }
+                need_hp
+            };
             // Preference order, honoured by the greedy tier: units with no
             // pending move first, since spending their attack costs nothing.
-            reach.sort_by_key(|&(i, d)| (want[atk_cells[i] as usize] != NO_CELL, Reverse(d), i));
-            Target {
+            reach.sort_unstable_by_key(|&(i, d)| (want[atk_cells[i] as usize] != NO_CELL, Reverse(d), i));
+            sc.targets.push(Target {
                 cell: e,
                 need,
                 reach,
-            }
-        })
-        .collect();
+            });
+        }
 
-    let mut plan = assign_greedy(&targets, &attackers);
-    if plan.iter().any(|p| p.is_none()) {
-        // Cheap certificate first. Most unrealized declarations are wildly
-        // impossible — a kill declared with nothing in range — and the
-        // deficiency bound settles those in O(targets x reach) without paying
-        // for a search. Counting them separately keeps `solver_calls` an honest
-        // measure of how often the expensive path actually runs.
-        if assign_hall_violated(&targets, &attackers) {
-            fid.certified_infeasible += 1;
-        } else {
-            fid.solver_calls += 1;
-            match assign_solve(&targets, &attackers, SOLVER_BUDGET) {
-                Assignment::Found(full) => {
-                    plan = full.into_iter().map(Some).collect();
-                    fid.solver_rescued += 1;
+        let mut plan = assign_greedy(&sc.targets, &sc.attackers);
+        if plan.iter().any(|p| p.is_none()) {
+            // Cheap certificate first. Most unrealized declarations are wildly
+            // impossible — a kill declared with nothing in range — and the
+            // deficiency bound settles those in O(targets x reach) without paying
+            // for a search. Counting them separately keeps `solver_calls` an honest
+            // measure of how often the expensive path actually runs.
+            if assign_hall_violated(&sc.targets, &sc.attackers) {
+                fid.certified_infeasible += 1;
+            } else {
+                fid.solver_calls += 1;
+                match assign_solve(&sc.targets, &sc.attackers, SOLVER_BUDGET) {
+                    Assignment::Found(full) => {
+                        plan = full.into_iter().map(Some).collect();
+                        fid.solver_rescued += 1;
+                    }
+                    // Proven impossible: greedy's partial result stands, and
+                    // dropping the rest is correct rather than a fallback.
+                    Assignment::Infeasible => fid.certified_infeasible += 1,
+                    Assignment::Unknown => fid.unresolved += 1,
                 }
-                // Proven impossible: greedy's partial result stands, and
-                // dropping the rest is correct rather than a fallback.
-                Assignment::Infeasible => fid.certified_infeasible += 1,
-                Assignment::Unknown => fid.unresolved += 1,
             }
         }
-    }
+        plan
+    });
 
     let opp = 1 - me;
+    let mut grouped = [(0usize, 0u8); NUM_CELLS];
     for (ti, slot) in plan.iter().enumerate() {
         let Some(chosen) = slot else { continue };
         let e = target_cells[ti];
@@ -3801,21 +3814,23 @@ fn attack_pass(
             && out.spells.combat_dooms < spec.spells.combat_dooms
             && s.unit_dur_at(e).soul_catcher_count() == 1
             && s.unit_dur_at(e).doom_count() == 0;
-        // Aggregate per-attacker hit counts, emitting discrete attackers before flurry
+        // Aggregate per-attacker hit counts on stack, emitting discrete attackers before flurry
         // attackers (or non-lethal chippers before lethal finishers when `needs_mid_doom`).
-        let mut grouped: Vec<(usize, u8)> = Vec::new();
+        let mut ng = 0usize;
         for &ai in chosen {
-            if let Some(entry) = grouped.iter_mut().find(|(x, _)| *x == ai) {
+            if let Some(entry) = grouped[..ng].iter_mut().find(|(x, _)| *x == ai) {
                 entry.1 += 1;
             } else {
-                grouped.push((ai, 1));
+                grouped[ng] = (ai, 1);
+                ng += 1;
             }
         }
         let rem_hp_init = s
             .effective_stats_at(e)
             .defense
             .saturating_sub(s.damage_on(e));
-        grouped.sort_by_key(|&(ai, _)| {
+        // Stable zero-alloc insertion sort on tiny `grouped[..ng]` preserving exact tie order.
+        let group_key = |ai: usize| -> (bool, bool) {
             let from = atk_cells[ai];
             let st = s.effective_stats_at(from);
             let is_flurry = st.flurry && matches!(st.attack, Attack::Damage(_));
@@ -3830,8 +3845,18 @@ fn attack_pass(
             } else {
                 (false, is_flurry)
             }
-        });
-        for (ai, count) in grouped {
+        };
+        for i in 1..ng {
+            let item = grouped[i];
+            let k = group_key(item.0);
+            let mut j = i;
+            while j > 0 && group_key(grouped[j - 1].0) > k {
+                grouped[j] = grouped[j - 1];
+                j -= 1;
+            }
+            grouped[j] = item;
+        }
+        for &(ai, count) in &grouped[..ng] {
             if s.piece_at(e).is_none() {
                 break;
             }
@@ -3861,7 +3886,7 @@ fn attack_pass(
                             dmg: 1,
                         };
                         if Minions::is_legal(s, &chip_mv) {
-                            *s = Minions::apply(s, &chip_mv);
+                            s.apply_in_place(&chip_mv);
                             actions.push(chip_mv);
                             rem_count -= 1;
                             fired = true;
@@ -3895,7 +3920,7 @@ fn attack_pass(
                         dmg: f,
                     }
                 };
-                *s = Minions::apply(s, &mv);
+                s.apply_in_place(&mv);
                 actions.push(mv);
                 fired = true;
                 if s.winner != 0
@@ -3912,7 +3937,7 @@ fn attack_pass(
                         break;
                     }
                     let mv = MinionsMove::Attack { from, to: e };
-                    *s = Minions::apply(s, &mv);
+                    s.apply_in_place(&mv);
                     actions.push(mv);
                     fired = true;
                     if s.winner != 0
@@ -3983,7 +4008,7 @@ fn try_cast_combat_doom(
                     target: NO_CELL,
                 };
                 if Minions::is_legal(s, &mw) {
-                    *s = Minions::apply(s, &mw);
+                    s.apply_in_place(&mw);
                     actions.push(mw);
                     out.spells.use_mana_well = 1;
                 }
@@ -3992,7 +4017,7 @@ fn try_cast_combat_doom(
     }
     if Minions::is_legal(s, &doom_mv) {
         let ward = s.effective_stats_at(e).ward;
-        *s = Minions::apply(s, &doom_mv);
+        s.apply_in_place(&doom_mv);
         actions.push(doom_mv);
         out.spells.combat_dooms = out.spells.combat_dooms.saturating_add(1);
         out.spells.combat_doom_ward_mana =

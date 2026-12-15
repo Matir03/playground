@@ -18,7 +18,8 @@ use crate::direct_spell_dp::{
 };
 use crate::game::{Minions, MinionsMove, MinionsState, EXHAUSTED};
 use crate::legal::{
-    check as legal_check, decide, disp_tier2_may_help, DestCommit, Fate, Plan, Query, Reason, Root,
+    check as legal_check, check_disp_t3_only, check_no_disp_t3, decide, decide_disp_tier3_only,
+    decide_without_disp_tier3, disp_tier2_may_help, DestCommit, Fate, Plan, Query, Reason, Root,
     Verdict,
 };
 use crate::map::{dist, rot, NEIGHBORS, NO_CELL, NUM_CELLS};
@@ -1240,7 +1241,7 @@ fn replay_direct_order(
         if !Minions::is_legal(&cur, &mv) {
             return None;
         }
-        cur = Minions::apply(&cur, &mv);
+        cur.apply_in_place(&mv);
         acts.push(mv);
     }
     let won = cur.winner != 0
@@ -1649,71 +1650,91 @@ fn solve_post_terrain_combat(
     // 3. Zero-CaDiCaL pure-Rust `legal::check` pre-filter (sound relaxation whenever no
     //    mid-turn enemy damage/crit/B3/force_backed or unencoded mid-turn state is present;
     //    replay-verified on Accept, and handles `fpt_spell_lift` + `disp_tier3_search`).
-    let ran_legal_disp_check = !midturn_unencoded && no_midturn_enemy_state(s_fin);
-    if ran_legal_disp_check {
-        let fated: Vec<u8> = cells(s_fin.side_bb(1)).collect();
-        let moved: Vec<u8> = cells(s_fin.side_bb(0)).collect();
-        match legal_check(s_fin, rem_spec, &fated, &moved) {
-            Some(Ok((_, mut acts))) => {
-                if matches!(acts.last(), Some(MinionsMove::EndPhase)) && !s_fin.spawn_locked {
-                    acts.pop();
-                }
-                let mut cur = s_fin.clone();
-                let mut all_ok = true;
-                for mv in &acts {
-                    if !Minions::is_legal(&cur, mv) {
-                        all_ok = false;
-                        break;
-                    }
-                    cur = Minions::apply(&cur, mv);
-                }
-                if all_ok {
-                    let won_or_reset = cur.winner != 0
-                        || (!s_fin.post_reset_same_turn && cur.post_reset_same_turn)
-                        || cur.scores != s_fin.scores;
-                    if won_or_reset {
-                        return PostTerrainCombatResult::Ok(cur, acts);
-                    }
-                    let mut expected_survivors = 0u32;
-                    let mut dests_ok = true;
-                    for f in cells(s_fin.side_bb(0)) {
-                        let Some((_, u)) = s_fin.piece_at(f) else {
-                            continue;
-                        };
-                        let k = rem_spec.moves[f as usize];
-                        if k == MOVE_EXILE {
-                            continue;
-                        }
-                        expected_survivors += 1;
-                        let dst = if k == NO_MOVE || k == 0 {
-                            f
-                        } else {
-                            match move_dest_opt(f as usize, k) {
-                                Some(d) => d as u8,
-                                None => {
-                                    dests_ok = false;
-                                    break;
-                                }
-                            }
-                        };
-                        if cur.piece_at(dst) != Some((0, u)) {
-                            dests_ok = false;
-                            break;
-                        }
-                    }
-                    let enemies_ok = cells(s_fin.side_bb(1)).all(|e| {
-                        if rem_spec.targets[e as usize] == TARGET_STAY {
-                            cur.piece_at(e).is_some()
-                        } else {
-                            cur.piece_at(e).is_none()
-                        }
-                    });
-                    if dests_ok
-                        && enemies_ok
-                        && cur.side_bb(0).count_ones() == expected_survivors
-                    {
-                        return PostTerrainCombatResult::Ok(cur, acts);
-                    }
+    //    On complete queries with displacement spells + `direct_spell_dp`, defer `disp_tier3_search`
+    //    until AFTER Step 4 (`complete_combat_single_sat_canon`) and run it as fallback on
+    //    `RefutedStaticZeroDisp`/`Unresolved` (preserving 100% of verdicts).
+    let verify_legal_acts = |mut acts: Vec<MinionsMove>| -> Option<(MinionsState, Vec<MinionsMove>)> {
+        if matches!(acts.last(), Some(MinionsMove::EndPhase)) && !s_fin.spawn_locked {
+            acts.pop();
+        }
+        let mut cur = s_fin.clone();
+        for mv in &acts {
+            if !Minions::is_legal(&cur, mv) {
+                return None;
+            }
+            cur.apply_in_place(mv);
+        }
+        let won_or_reset = cur.winner != 0
+            || (!s_fin.post_reset_same_turn && cur.post_reset_same_turn)
+            || cur.scores != s_fin.scores;
+        if won_or_reset {
+            return Some((cur, acts));
+        }
+        let mut expected_survivors = 0u32;
+        for f in cells(s_fin.side_bb(0)) {
+            let Some((_, u)) = s_fin.piece_at(f) else {
+                continue;
+            };
+            let k = rem_spec.moves[f as usize];
+            if k == MOVE_EXILE {
+                continue;
+            }
+            expected_survivors += 1;
+            let dst = if k == NO_MOVE || k == 0 {
+                f
+            } else {
+                move_dest_opt(f as usize, k)? as u8
+            };
+            if cur.piece_at(dst) != Some((0, u)) {
+                return None;
+            }
+        }
+        let enemies_ok = cells(s_fin.side_bb(1)).all(|e| {
+            if rem_spec.targets[e as usize] == TARGET_STAY {
+                cur.piece_at(e).is_some()
+            } else {
+                cur.piece_at(e).is_none()
+            }
+        });
+        if enemies_ok && cur.side_bb(0).count_ones() == expected_survivors {
+            Some((cur, acts))
+        } else {
+            None
+        }
+    };
+
+    let can_run_legal_check = !midturn_unencoded && no_midturn_enemy_state(s_fin);
+    let defer_disp_t3 = can_run_legal_check
+        && budget.cap == u64::MAX
+        && s_fin.spells_enabled
+        && has_disp_spells(s_fin)
+        && direct_spell_dp_enabled()
+        && !enemy_necro_kill
+        && budget.allow_sat_for(s_fin);
+    let mut fated_buf = [0u8; NUM_CELLS];
+    let mut nf_cnt = 0usize;
+    let mut moved_buf = [0u8; NUM_CELLS];
+    let mut nm_cnt = 0usize;
+    if can_run_legal_check {
+        for c in cells(s_fin.side_bb(1)) {
+            fated_buf[nf_cnt] = c;
+            nf_cnt += 1;
+        }
+        for c in cells(s_fin.side_bb(0)) {
+            moved_buf[nm_cnt] = c;
+            nm_cnt += 1;
+        }
+        let fated = &fated_buf[..nf_cnt];
+        let moved = &moved_buf[..nm_cnt];
+        let lc_res = if defer_disp_t3 {
+            check_no_disp_t3(s_fin, rem_spec, fated, moved)
+        } else {
+            legal_check(s_fin, rem_spec, fated, moved)
+        };
+        match lc_res {
+            Some(Ok((_, acts))) => {
+                if let Some((cur, verified_acts)) = verify_legal_acts(acts) {
+                    return PostTerrainCombatResult::Ok(cur, verified_acts);
                 }
             }
             Some(Err(_)) => {
@@ -1723,6 +1744,7 @@ fn solve_post_terrain_combat(
             None => {}
         }
     }
+    let mut ran_legal_disp_check = can_run_legal_check && !defer_disp_t3;
 
     // 4. Cold-SAT-gated single-entry `spell_combat_complete_with_disp` (Wave 10 Fix 2A+2B):
     //    runs `direct_spell_dp` AT MOST ONCE on complete queries, returns immediately with 0 C++
@@ -1750,15 +1772,41 @@ fn solve_post_terrain_combat(
                 return PostTerrainCombatResult::Failed;
             }
             CompleteSingleSatOutcome::RefutedStaticZeroDisp => {
+                if defer_disp_t3 {
+                    if let Some((_, acts)) = check_disp_t3_only(
+                        s_fin,
+                        rem_spec,
+                        &fated_buf[..nf_cnt],
+                        &moved_buf[..nm_cnt],
+                    ) {
+                        if let Some((cur, verified_acts)) = verify_legal_acts(acts) {
+                            return PostTerrainCombatResult::Ok(cur, verified_acts);
+                        }
+                    }
+                    ran_legal_disp_check = true;
+                }
                 // Static 0-disp UNSAT only proves full infeasibility when no displacement spells
-                // exist or step 3 (`legal_check` / `disp_tier3_search`) already ran (`#416`).
+                // exist or `disp_tier3_search` already ran (`#416`).
                 if !has_disp_spells(s_fin) || ran_legal_disp_check {
                     failed_leaves.insert(leaf_key);
                     return PostTerrainCombatResult::Failed;
                 }
                 return PostTerrainCombatResult::BudgetCapped;
             }
-            CompleteSingleSatOutcome::Unresolved => {}
+            CompleteSingleSatOutcome::Unresolved => {
+                if defer_disp_t3 {
+                    if let Some((_, acts)) = check_disp_t3_only(
+                        s_fin,
+                        rem_spec,
+                        &fated_buf[..nf_cnt],
+                        &moved_buf[..nm_cnt],
+                    ) {
+                        if let Some((cur, verified_acts)) = verify_legal_acts(acts) {
+                            return PostTerrainCombatResult::Ok(cur, verified_acts);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2211,7 +2259,7 @@ fn has_valid_reloc_schedule_in(
                 if !Minions::is_legal(&s0, &mv) {
                     continue;
                 }
-                s0 = Minions::apply(&s0, &mv);
+                s0.apply_in_place(&mv);
                 acts0.push(mv);
             }
 
@@ -2228,7 +2276,7 @@ fn has_valid_reloc_schedule_in(
                         norm_ok = false;
                         break;
                     }
-                    s0 = Minions::apply(&s0, &mv);
+                    s0.apply_in_place(&mv);
                     acts0.push(mv);
                     ops0.push(TerrainOp::new(k, TERRAIN_OP_NORMALIZE, h_old, NO_CELL));
                     alt0.push(None);
@@ -2506,7 +2554,7 @@ fn search_reloc_perm(
             if let Some((from, to, mv)) =
                 find_open_relocator_assist(&s_step, kind, open_reloc_mask, avoid)
             {
-                s_step = Minions::apply(&s_step, &mv);
+                s_step.apply_in_place(&mv);
                 acts_step.push(mv);
                 patched_open &= !bit(from);
                 if let Some(k) = offset_index(from, to) {
@@ -2618,7 +2666,7 @@ pub fn verify_actions_legal(base: &MinionsState, actions: &[MinionsMove]) -> boo
         if !Minions::is_legal(&s, mv) {
             return false;
         }
-        s = Minions::apply(&s, mv);
+        s.apply_in_place(mv);
     }
     true
 }
@@ -2963,7 +3011,12 @@ fn static_decide_on_mask(
     let s_m = &root.base;
     let midturn_unencoded = has_unencoded_midturn_state(s_m);
     if !s_m.has_any_terrain_or_blockade() {
-        let v = match decide(&root, q) {
+        let defer_disp = mask != 0 && root.has_disp_spells && direct_spell_dp_enabled();
+        let v = match if defer_disp {
+            decide_without_disp_tier3(&root, q)
+        } else {
+            decide(&root, q)
+        } {
             Verdict::Reject(r) if midturn_unencoded => Verdict::Undecided(r),
             other => other,
         };
@@ -2980,8 +3033,20 @@ fn static_decide_on_mask(
             StaticTerrainPlanResult::RefutedExact => {
                 Verdict::Reject(Reason::NoPlan("refuted by direct spell DP"))
             }
-            StaticTerrainPlanResult::Unknown => Verdict::Undecided(r),
+            StaticTerrainPlanResult::Unknown => {
+                if defer_disp && disp_may_help {
+                    if let Some(plan) = decide_disp_tier3_only(&root, q) {
+                        return Verdict::Accept(Box::new(plan));
+                    }
+                }
+                Verdict::Undecided(r)
+            }
             StaticTerrainPlanResult::GreedyFailed => {
+                if defer_disp && disp_may_help {
+                    if let Some(plan) = decide_disp_tier3_only(&root, q) {
+                        return Verdict::Accept(Box::new(plan));
+                    }
+                }
                 if !has_open && !disp_may_help && !midturn_unencoded {
                     Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
                 } else {
@@ -2999,9 +3064,13 @@ fn static_decide_on_mask(
     }
 
     let has_open = query_has_open(q);
-
     let disp_may_help = root.has_disp_spells && disp_tier2_may_help(&root, q);
-    let base_verdict = match decide(&root, q) {
+    let defer_disp = root.has_disp_spells && direct_spell_dp_enabled();
+    let base_verdict = match if defer_disp {
+        decide_without_disp_tier3(&root, q)
+    } else {
+        decide(&root, q)
+    } {
         Verdict::Reject(r) if midturn_unencoded => Verdict::Undecided(r),
         other => other,
     };
@@ -3016,9 +3085,23 @@ fn static_decide_on_mask(
                         Verdict::Reject(Reason::NoPlan("refuted by direct spell DP"))
                     }
                     StaticTerrainPlanResult::Unknown => {
+                        if defer_disp && disp_may_help {
+                            if let Some(dplan) = decide_disp_tier3_only(&root, q) {
+                                if verify_actions_legal(s_m, &dplan.actions) {
+                                    return Verdict::Accept(Box::new(dplan));
+                                }
+                            }
+                        }
                         Verdict::Undecided(Reason::NoPlan("terrain cold SAT budget exhausted"))
                     }
                     StaticTerrainPlanResult::GreedyFailed => {
+                        if defer_disp && disp_may_help {
+                            if let Some(dplan) = decide_disp_tier3_only(&root, q) {
+                                if verify_actions_legal(s_m, &dplan.actions) {
+                                    return Verdict::Accept(Box::new(dplan));
+                                }
+                            }
+                        }
                         if has_open || disp_may_help || midturn_unencoded {
                             Verdict::Undecided(Reason::NoPlan("blocked by terrain or blockade"))
                         } else {
@@ -3034,8 +3117,24 @@ fn static_decide_on_mask(
             StaticTerrainPlanResult::RefutedExact => {
                 Verdict::Reject(Reason::NoPlan("refuted by direct spell DP"))
             }
-            StaticTerrainPlanResult::Unknown => Verdict::Undecided(r),
+            StaticTerrainPlanResult::Unknown => {
+                if defer_disp && disp_may_help {
+                    if let Some(dplan) = decide_disp_tier3_only(&root, q) {
+                        if verify_actions_legal(s_m, &dplan.actions) {
+                            return Verdict::Accept(Box::new(dplan));
+                        }
+                    }
+                }
+                Verdict::Undecided(r)
+            }
             StaticTerrainPlanResult::GreedyFailed => {
+                if defer_disp && disp_may_help {
+                    if let Some(dplan) = decide_disp_tier3_only(&root, q) {
+                        if verify_actions_legal(s_m, &dplan.actions) {
+                            return Verdict::Accept(Box::new(dplan));
+                        }
+                    }
+                }
                 if !has_open && !disp_may_help && !midturn_unencoded {
                     Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
                 } else {
@@ -3279,7 +3378,7 @@ pub fn apply_end_durations_and_settlement(
             target: NO_CELL,
         };
         if Minions::is_legal(s, &mv) {
-            *s = Minions::apply(s, &mv);
+            s.apply_in_place(&mv);
             if let Some(ref mut a) = actions {
                 a.push(mv);
             }
@@ -3300,7 +3399,7 @@ pub fn apply_end_durations_and_settlement(
                     Err(_) => continue,
                 };
                 if Minions::is_legal(s, &mv) {
-                    *s = Minions::apply(s, &mv);
+                    s.apply_in_place(&mv);
                     if let Some(ref mut a) = actions {
                         a.push(mv);
                     }
@@ -3319,7 +3418,7 @@ pub fn apply_end_durations_and_settlement(
                             target: h,
                         };
                         if Minions::is_legal(s, &mv) {
-                            *s = Minions::apply(s, &mv);
+                            s.apply_in_place(&mv);
                             if let Some(ref mut a) = actions {
                                 a.push(mv);
                             }
@@ -3335,7 +3434,7 @@ pub fn apply_end_durations_and_settlement(
                             Err(_) => continue,
                         };
                         if Minions::is_legal(s, &mv) {
-                            *s = Minions::apply(s, &mv);
+                            s.apply_in_place(&mv);
                             if let Some(ref mut a) = actions {
                                 a.push(mv);
                             }
@@ -3358,7 +3457,7 @@ pub fn apply_end_durations_and_settlement(
                 }
                 if let Ok(mv) = terrain_op_to_move(op) {
                     if Minions::is_legal(s, &mv) {
-                        *s = Minions::apply(s, &mv);
+                        s.apply_in_place(&mv);
                         if let Some(ref mut a) = actions {
                             a.push(mv);
                         }
@@ -3377,7 +3476,7 @@ pub fn apply_end_durations_and_settlement(
                     target: dc.target,
                 };
                 if Minions::is_legal(s, &mv) {
-                    *s = Minions::apply(s, &mv);
+                    s.apply_in_place(&mv);
                     if let Some(ref mut a) = actions {
                         a.push(mv);
                     }
@@ -3392,7 +3491,7 @@ pub fn apply_end_durations_and_settlement(
                 }
                 if let Ok(mv) = terrain_op_to_move(op) {
                     if Minions::is_legal(s, &mv) {
-                        *s = Minions::apply(s, &mv);
+                        s.apply_in_place(&mv);
                         if let Some(ref mut a) = actions {
                             a.push(mv);
                         }
@@ -3419,7 +3518,7 @@ pub fn apply_end_durations_and_settlement(
             target: dc.target,
         };
         if Minions::is_legal(s, &mv) {
-            *s = Minions::apply(s, &mv);
+            s.apply_in_place(&mv);
             if let Some(ref mut a) = actions {
                 a.push(mv);
             }
@@ -3436,7 +3535,7 @@ pub fn apply_end_durations_and_settlement(
         };
         let mv = MinionsMove::DiscardSpell { spell };
         if Minions::is_legal(s, &mv) {
-            *s = Minions::apply(s, &mv);
+            s.apply_in_place(&mv);
             if let Some(ref mut a) = actions {
                 a.push(mv);
             }
@@ -3458,7 +3557,7 @@ pub fn apply_end_durations_and_settlement(
             let idx = if spec.pick_offer == 2 { 1u8 } else { 0u8 };
             let mv = MinionsMove::PickSpell { idx };
             if Minions::is_legal(s, &mv) {
-                *s = Minions::apply(s, &mv);
+                s.apply_in_place(&mv);
                 if let Some(ref mut acts) = actions {
                     acts.push(mv);
                 }

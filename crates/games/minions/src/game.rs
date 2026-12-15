@@ -494,7 +494,7 @@ fn with_damage(p: u8, d: u8) -> u8 {
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct MinionsState {
     /// Occupancy, one byte per cell. See the packing note above.
     pub cells: [u8; NUM_CELLS],
@@ -552,6 +552,335 @@ pub struct MinionsState {
     pub spells_enabled: bool,
     /// Boxed hot/cold spell state (`None` when `!spells_enabled`).
     pub spells: Option<Box<SpellState>>,
+}
+
+impl Clone for MinionsState {
+    fn clone(&self) -> Self {
+        Self {
+            cells: self.cells,
+            pstate: self.pstate,
+            money: self.money,
+            reinforcements: self.reinforcements,
+            side: self.side,
+            phase: self.phase,
+            turn: self.turn,
+            nw_hist: self.nw_hist,
+            ply: self.ply,
+            winner: self.winner,
+            graveyards: self.graveyards,
+            water: self.water,
+            turn_cap: self.turn_cap,
+            scores: self.scores,
+            points_to_win: self.points_to_win,
+            spawn_locked: self.spawn_locked,
+            post_reset_same_turn: self.post_reset_same_turn,
+            avail: self.avail,
+            roster: self.roster,
+            necros: self.necros,
+            adv_necro_sel: self.adv_necro_sel,
+            necros_used: self.necros_used,
+            necro_pick_pending: self.necro_pick_pending,
+            spells_enabled: self.spells_enabled,
+            spells: self.spells.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        let MinionsState {
+            cells,
+            pstate,
+            money,
+            reinforcements,
+            side,
+            phase,
+            turn,
+            nw_hist,
+            ply,
+            winner,
+            graveyards,
+            water,
+            turn_cap,
+            scores,
+            points_to_win,
+            spawn_locked,
+            post_reset_same_turn,
+            avail,
+            roster,
+            necros,
+            adv_necro_sel,
+            necros_used,
+            necro_pick_pending,
+            spells_enabled,
+            spells,
+        } = source;
+        self.cells = *cells;
+        self.pstate = *pstate;
+        self.money = *money;
+        self.reinforcements = *reinforcements;
+        self.side = *side;
+        self.phase = *phase;
+        self.turn = *turn;
+        self.nw_hist = *nw_hist;
+        self.ply = *ply;
+        self.winner = *winner;
+        self.graveyards = *graveyards;
+        self.water = *water;
+        self.turn_cap = *turn_cap;
+        self.scores = *scores;
+        self.points_to_win = *points_to_win;
+        self.spawn_locked = *spawn_locked;
+        self.post_reset_same_turn = *post_reset_same_turn;
+        self.avail = *avail;
+        self.roster = *roster;
+        self.necros = *necros;
+        self.adv_necro_sel = *adv_necro_sel;
+        self.necros_used = *necros_used;
+        self.necro_pick_pending = *necro_pick_pending;
+        self.spells_enabled = *spells_enabled;
+        match (&mut self.spells, spells) {
+            (Some(dst_box), Some(src_box)) => {
+                let dst_sp = dst_box.as_mut();
+                let SpellState {
+                    unit_durs,
+                    dmg_hi,
+                    mana,
+                    inf_mana,
+                    mana_drains,
+                    has_any_dur,
+                    turn_spawn_grant,
+                    spawn_grants,
+                    n_spawn_grants,
+                    next_grant_order,
+                    terrains,
+                    blockades,
+                    terrain_necro_just_picked,
+                    repeat_spell,
+                    crit_stacks,
+                    last_attack_target,
+                    force_backed,
+                    cold,
+                } = src_box.as_ref();
+                dst_sp.unit_durs = *unit_durs;
+                dst_sp.dmg_hi = *dmg_hi;
+                dst_sp.mana = *mana;
+                dst_sp.inf_mana = *inf_mana;
+                dst_sp.mana_drains = *mana_drains;
+                dst_sp.has_any_dur = *has_any_dur;
+                dst_sp.turn_spawn_grant = *turn_spawn_grant;
+                dst_sp.spawn_grants = *spawn_grants;
+                dst_sp.n_spawn_grants = *n_spawn_grants;
+                dst_sp.next_grant_order = *next_grant_order;
+                dst_sp.terrains = *terrains;
+                dst_sp.blockades = *blockades;
+                dst_sp.terrain_necro_just_picked = *terrain_necro_just_picked;
+                dst_sp.repeat_spell = *repeat_spell;
+                dst_sp.crit_stacks = *crit_stacks;
+                dst_sp.last_attack_target = *last_attack_target;
+                dst_sp.force_backed = *force_backed;
+                if !Arc::ptr_eq(&dst_sp.cold, cold) {
+                    if let Some(dst_cold) = Arc::get_mut(&mut dst_sp.cold) {
+                        *dst_cold = (**cold).clone();
+                    } else {
+                        dst_sp.cold = Arc::clone(cold);
+                    }
+                }
+            }
+            (dst, src) => *dst = src.clone(),
+        }
+    }
+}
+
+impl MinionsState {
+    /// Apply `mv` directly to `self` in place without cloning `MinionsState` or `Box<SpellState>`.
+    /// Bit-exact with [`Minions::apply`] by construction (`Minions::apply` delegates here).
+    pub fn apply_in_place(&mut self, mv: &MinionsMove) {
+        match *mv {
+            MinionsMove::Cycle { .. } => {
+                let cyc = mv.cycle_cells();
+                let n = cyc.len();
+                debug_assert!(n <= MAX_CYCLE);
+                let mut units = [(0u8, 0u8); MAX_CYCLE];
+                for i in 0..n {
+                    let c = cyc[i] as usize;
+                    units[i] = (self.cells[c], self.pstate[c]);
+                }
+                let has_spells = self.spells.is_some();
+                let mut spell_snap = [(UnitDur::EMPTY, 0u16, 0u8, 0u8); MAX_CYCLE];
+                if let Some(sp) = self.spells.as_deref() {
+                    for i in 0..n {
+                        let ci = cyc[i] as usize;
+                        spell_snap[i] = (
+                            sp.unit_durs[ci],
+                            sp.dmg_hi[ci],
+                            sp.crit_stacks[ci],
+                            sp.last_attack_target[ci],
+                        );
+                    }
+                }
+                for i in 0..n {
+                    let to = cyc[(i + 1) % n] as usize;
+                    self.cells[to] = units[i].0;
+                    self.pstate[to] = units[i].1 | MOVED;
+                }
+                if has_spells {
+                    if let Some(sp) = self.spells.as_deref_mut() {
+                        let old_tsg = sp.turn_spawn_grant;
+                        for i in 0..n {
+                            let from_c = cyc[i];
+                            let to_c = cyc[(i + 1) % n];
+                            let to = to_c as usize;
+                            sp.unit_durs[to] = spell_snap[i].0;
+                            sp.dmg_hi[to] = spell_snap[i].1;
+                            sp.crit_stacks[to] = spell_snap[i].2;
+                            sp.last_attack_target[to] = spell_snap[i].3;
+                            if (old_tsg & bit(from_c)) != 0 {
+                                sp.turn_spawn_grant |= bit(to_c);
+                            } else {
+                                sp.turn_spawn_grant &= !bit(to_c);
+                            }
+                        }
+                        let ng = (sp.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+                        for g in &mut sp.spawn_grants[..ng] {
+                            for i in 0..n {
+                                if g.cell == cyc[i] {
+                                    g.cell = cyc[(i + 1) % n];
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            MinionsMove::Move { from, to } => {
+                self.move_cell_in_place(from, to);
+            }
+            MinionsMove::Attack { from, to } => Minions::resolve_attack(self, from, to, None),
+            MinionsMove::AttackSplit { from, to, dmg } => {
+                Minions::resolve_attack(self, from, to, Some(dmg));
+            }
+            MinionsMove::Buy(unit) => {
+                let side = self.side as usize;
+                self.money[side] -= self.buyable_stats(unit).cost;
+                self.reinforcements[side][unit.reinforcement_slot().unwrap()] += 1;
+            }
+            MinionsMove::Spawn { unit, at } => {
+                let side_u8 = self.side;
+                let side = side_u8 as usize;
+                // Consume newest (`max order`) single-use spawn grant iff no ready adjacent
+                // friendly unit has native or `SpellId::Spawn`-granted `spawn` (`game.py:7291-7315`).
+                if self.spells_enabled {
+                    let adj = dilate(bit(at)) & self.side_bb(side_u8);
+                    let covered_by_spawner = cells(adj).any(|u| {
+                        (self.pstate[u as usize] & EXHAUSTED == 0)
+                            && self.effective_stats_at(u).spawn
+                    });
+                    if !covered_by_spawner {
+                        let best_idx = self.spells.as_deref().and_then(|sp| {
+                            let mut best: Option<(usize, u8)> = None;
+                            for (idx, g) in sp.spawn_grants_slice().iter().enumerate() {
+                                let gc = g.cell as usize;
+                                if gc < NUM_CELLS
+                                    && self.cells[gc] != 0
+                                    && cell_side(self.cells[gc]) == side_u8
+                                    && (self.pstate[gc] & EXHAUSTED == 0)
+                                {
+                                    let d = dist(g.cell, at);
+                                    if d >= 1
+                                        && d <= u32::from(g.reach)
+                                        && best.is_none_or(|(_, bo)| g.order > bo)
+                                    {
+                                        best = Some((idx, g.order));
+                                    }
+                                }
+                            }
+                            best.map(|(idx, _)| idx)
+                        });
+                        if let Some(idx) = best_idx {
+                            if let Some(sp) = self.spells.as_deref_mut() {
+                                sp.remove_spawn_grant_at(idx);
+                            }
+                        }
+                    }
+                }
+                self.reinforcements[side][unit.reinforcement_slot().unwrap()] -= 1;
+                self.cells[at as usize] = encode_cell(side_u8, unit);
+                // Spawned units are exhausted for the rest of the turn.
+                self.pstate[at as usize] = EXHAUSTED;
+                self.clear_cell_spell_state(at);
+            }
+            MinionsMove::EndPhase => {
+                // Spawn-locked opening turns have no spawn phase.
+                if self.phase == PHASE_ATTACK && !self.spawn_locked {
+                    self.phase = PHASE_SPAWN;
+                } else {
+                    Minions::end_turn(self);
+                }
+            }
+            MinionsMove::Resign => Minions::resign_board(self),
+            MinionsMove::Exile { at } => {
+                self.exile_cell_in_place(at);
+            }
+            MinionsMove::PickNecro(slot) => {
+                let s = self.side as usize;
+                let mask = self.adv_necro_mask();
+                debug_assert!(self.necro_pick_pending[s]);
+                debug_assert!((slot as usize) < self.adv_necro_count());
+                self.necros_used[s] &= mask;
+                if self.necros_used[s] == mask {
+                    self.necros_used[s] = 0;
+                }
+                debug_assert!((self.necros_used[s] & (1u8 << slot)) == 0);
+                let spec = ADV_NECROS_FULL[slot as usize];
+                self.necros[s] = spec;
+                self.necros_used[s] |= 1u8 << slot;
+                self.necro_pick_pending[s] = false;
+                if spec.extra_zombies > 0 {
+                    self.reinforcements[s][0] =
+                        self.reinforcements[s][0].saturating_add(spec.extra_zombies);
+                }
+                if spec == NECRO_TERRAIN {
+                    if let Some(sp) = self.spells.as_deref_mut() {
+                        sp.terrain_necro_just_picked[s] = true;
+                    }
+                }
+            }
+            MinionsMove::CastSpell { spell, target } => {
+                Minions::apply_cast_spell(self, spell, target);
+            }
+            MinionsMove::CastSpell2 {
+                spell,
+                target,
+                target2,
+            } => {
+                Minions::apply_cast_spell2(self, spell, target, target2);
+            }
+            MinionsMove::SpawnTerrain {
+                unit: _,
+                terrain,
+                dst,
+            } => {
+                let kind = TerrainKind::from_u8(terrain).expect("valid TerrainKind");
+                if let Some(sp) = self.spells.as_deref_mut() {
+                    sp.terrains[kind.index()] = dst;
+                }
+            }
+            MinionsMove::CastSpell3 {
+                spell,
+                target,
+                target2,
+                arg,
+            } => {
+                Minions::apply_cast_spell3(self, spell, target, target2, arg);
+            }
+            MinionsMove::DiscardSpell { spell } => {
+                Minions::apply_discard_spell(self, spell);
+            }
+            MinionsMove::PickSpell { idx } => {
+                Minions::apply_pick_spell(self, idx);
+            }
+        }
+        self.ply += 1;
+    }
 }
 
 #[inline(never)]
@@ -4783,7 +5112,8 @@ impl Minions {
         doom_targets: &[u8],
     ) -> Option<Vec<MinionsMove>> {
         let me = state.side;
-        let mut need: Vec<u8> = Vec::with_capacity(doom_targets.len());
+        let mut need_buf = [0u8; NUM_CELLS];
+        let mut n_need = 0usize;
         for &c in doom_targets {
             if (c as usize) >= NUM_CELLS {
                 return None;
@@ -4792,12 +5122,13 @@ impl Minions {
             if sd == me || state.stats_for(sd, u).necromancer {
                 return None;
             }
-            if state.damage_on(c) == 0 && !need.contains(&c) {
-                need.push(c);
+            if state.damage_on(c) == 0 && !need_buf[..n_need].contains(&c) {
+                need_buf[n_need] = c;
+                n_need += 1;
             }
         }
-        need.sort_unstable();
-        if need.is_empty() {
+        need_buf[..n_need].sort_unstable();
+        if n_need == 0 {
             return Some(Vec::new());
         }
 
@@ -4831,9 +5162,10 @@ impl Minions {
                 .map_or(0, |sp| sp.crit_stacks[target as usize]);
             let crit_mult = if rem_crit > 0 { 2u16 } else { 1u16 };
 
-            // Collect candidate legal strikes sorted deterministically weakest/cheapest first:
+            // Collect candidate legal strikes on stack sorted deterministically weakest/cheapest first:
             // `(priority, from, explicit_dmg)`
-            let mut cands: Vec<(u16, u8, Option<u8>)> = Vec::new();
+            let mut cands = [(0u16, 0u8, None); NUM_CELLS];
+            let mut n_cands = 0usize;
             for from in cells(sim.side_bb(sim.side)) {
                 let Some((_, att_u)) = sim.piece_at(from) else {
                     continue;
@@ -4854,13 +5186,16 @@ impl Minions {
                     match att_st.attack {
                         Attack::Damage(0) => {}
                         Attack::Damage(_) if att_st.flurry => {
-                            cands.push((0, from, Some(1)));
+                            cands[n_cands] = (0, from, Some(1));
+                            n_cands += 1;
                         }
                         Attack::Damage(d) => {
-                            cands.push((u16::from(d), from, None));
+                            cands[n_cands] = (u16::from(d), from, None);
+                            n_cands += 1;
                         }
                         Attack::Unsummon(_) => {
-                            cands.push((300, from, None));
+                            cands[n_cands] = (300, from, None);
+                            n_cands += 1;
                         }
                     }
                 } else {
@@ -4869,28 +5204,41 @@ impl Minions {
                         Attack::Damage(0) => {}
                         Attack::Damage(_) if att_st.flurry => {
                             if crit_mult < rem_hp {
-                                cands.push((0, from, Some(1)));
+                                cands[n_cands] = (0, from, Some(1));
+                                n_cands += 1;
                             }
                         }
                         Attack::Damage(d) => {
                             let deal = u16::from(d).saturating_mul(crit_mult);
                             if deal >= 1 && deal < rem_hp {
-                                cands.push((deal, from, None));
+                                cands[n_cands] = (deal, from, None);
+                                n_cands += 1;
                             }
                         }
                         Attack::Unsummon(_) => {
                             if def_stats.persistent && crit_mult < rem_hp {
-                                cands.push((200 + crit_mult, from, None));
+                                cands[n_cands] = (200 + crit_mult, from, None);
+                                n_cands += 1;
                             }
                         }
                     }
                 }
             }
-            cands.sort_unstable();
+            if n_cands == 0 {
+                return false;
+            }
+            cands[..n_cands].sort_unstable();
 
-            for (_, from, explicit_dmg) in cands {
-                let mut next = sim.clone();
-                Minions::resolve_attack(&mut next, from, target, explicit_dmg);
+            let mut next_scratch: Option<MinionsState> = None;
+            for &(_, from, explicit_dmg) in &cands[..n_cands] {
+                let next = match &mut next_scratch {
+                    Some(st) => {
+                        st.clone_from(sim);
+                        st
+                    }
+                    None => next_scratch.insert(sim.clone()),
+                };
+                Minions::resolve_attack(next, from, target, explicit_dmg);
                 // Guard: target must remain on the board as the enemy minion.
                 if next.piece_at(target).is_none_or(|(s, _)| s == next.side) {
                     continue;
@@ -4904,7 +5252,7 @@ impl Minions {
                     None => MinionsMove::Attack { from, to: target },
                 };
                 out.push(mv);
-                if dfs(&next, need, out, budget) {
+                if dfs(next, need, out, budget) {
                     return true;
                 }
                 out.pop();
@@ -4914,7 +5262,7 @@ impl Minions {
 
         let mut out = Vec::new();
         let mut budget = 256usize;
-        if dfs(state, &need, &mut out, &mut budget) {
+        if dfs(state, &need_buf[..n_need], &mut out, &mut budget) {
             Some(out)
         } else {
             None
@@ -5627,189 +5975,7 @@ impl Game for Minions {
 
     fn apply(state: &Self::State, mv: &Self::Move) -> Self::State {
         let mut next = state.clone();
-        match *mv {
-            MinionsMove::Cycle { .. } => {
-                let cyc = mv.cycle_cells();
-                let n = cyc.len();
-                let units: Vec<(u8, u8)> = cyc
-                    .iter()
-                    .map(|&c| (next.cells[c as usize], next.pstate[c as usize]))
-                    .collect();
-                let spell_snap: Option<Vec<(UnitDur, u16, u8, u8)>> =
-                    next.spells.as_deref().map(|sp| {
-                        cyc.iter()
-                            .map(|&c| {
-                                let ci = c as usize;
-                                (
-                                    sp.unit_durs[ci],
-                                    sp.dmg_hi[ci],
-                                    sp.crit_stacks[ci],
-                                    sp.last_attack_target[ci],
-                                )
-                            })
-                            .collect()
-                    });
-                for i in 0..n {
-                    let to = cyc[(i + 1) % n] as usize;
-                    next.cells[to] = units[i].0;
-                    next.pstate[to] = units[i].1 | MOVED;
-                }
-                if let (Some(sp), Some(snap)) = (next.spells.as_deref_mut(), spell_snap) {
-                    let old_tsg = sp.turn_spawn_grant;
-                    for i in 0..n {
-                        let from_c = cyc[i];
-                        let to_c = cyc[(i + 1) % n];
-                        let to = to_c as usize;
-                        sp.unit_durs[to] = snap[i].0;
-                        sp.dmg_hi[to] = snap[i].1;
-                        sp.crit_stacks[to] = snap[i].2;
-                        sp.last_attack_target[to] = snap[i].3;
-                        if (old_tsg & bit(from_c)) != 0 {
-                            sp.turn_spawn_grant |= bit(to_c);
-                        } else {
-                            sp.turn_spawn_grant &= !bit(to_c);
-                        }
-                    }
-                    let ng = (sp.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
-                    for g in &mut sp.spawn_grants[..ng] {
-                        for i in 0..n {
-                            if g.cell == cyc[i] {
-                                g.cell = cyc[(i + 1) % n];
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            MinionsMove::Move { from, to } => {
-                next.move_cell_in_place(from, to);
-            }
-            MinionsMove::Attack { from, to } => Self::resolve_attack(&mut next, from, to, None),
-            MinionsMove::AttackSplit { from, to, dmg } => {
-                Self::resolve_attack(&mut next, from, to, Some(dmg))
-            }
-            MinionsMove::Buy(unit) => {
-                let side = next.side as usize;
-                next.money[side] -= next.buyable_stats(unit).cost;
-                next.reinforcements[side][unit.reinforcement_slot().unwrap()] += 1;
-            }
-            MinionsMove::Spawn { unit, at } => {
-                let side_u8 = next.side;
-                let side = side_u8 as usize;
-                // Consume newest (`max order`) single-use spawn grant iff no ready adjacent
-                // friendly unit has native or `SpellId::Spawn`-granted `spawn` (`game.py:7291-7315`).
-                if next.spells_enabled {
-                    let adj = dilate(bit(at)) & next.side_bb(side_u8);
-                    let covered_by_spawner = cells(adj).any(|u| {
-                        (next.pstate[u as usize] & EXHAUSTED == 0)
-                            && next.effective_stats_at(u).spawn
-                    });
-                    if !covered_by_spawner {
-                        let best_idx = next.spells.as_deref().and_then(|sp| {
-                            let mut best: Option<(usize, u8)> = None;
-                            for (idx, g) in sp.spawn_grants_slice().iter().enumerate() {
-                                let gc = g.cell as usize;
-                                if gc < NUM_CELLS
-                                    && next.cells[gc] != 0
-                                    && cell_side(next.cells[gc]) == side_u8
-                                    && (next.pstate[gc] & EXHAUSTED == 0)
-                                {
-                                    let d = dist(g.cell, at);
-                                    if d >= 1
-                                        && d <= u32::from(g.reach)
-                                        && best.is_none_or(|(_, bo)| g.order > bo)
-                                    {
-                                        best = Some((idx, g.order));
-                                    }
-                                }
-                            }
-                            best.map(|(idx, _)| idx)
-                        });
-                        if let Some(idx) = best_idx {
-                            if let Some(sp) = next.spells.as_deref_mut() {
-                                sp.remove_spawn_grant_at(idx);
-                            }
-                        }
-                    }
-                }
-                next.reinforcements[side][unit.reinforcement_slot().unwrap()] -= 1;
-                next.cells[at as usize] = encode_cell(side_u8, unit);
-                // Spawned units are exhausted for the rest of the turn.
-                next.pstate[at as usize] = EXHAUSTED;
-                next.clear_cell_spell_state(at);
-            }
-            MinionsMove::EndPhase => {
-                // Spawn-locked opening turns have no spawn phase.
-                if next.phase == PHASE_ATTACK && !next.spawn_locked {
-                    next.phase = PHASE_SPAWN;
-                } else {
-                    Self::end_turn(&mut next);
-                }
-            }
-            MinionsMove::Resign => Self::resign_board(&mut next),
-            MinionsMove::Exile { at } => {
-                next.exile_cell_in_place(at);
-            }
-            MinionsMove::PickNecro(slot) => {
-                let s = next.side as usize;
-                let mask = next.adv_necro_mask();
-                debug_assert!(next.necro_pick_pending[s]);
-                debug_assert!((slot as usize) < next.adv_necro_count());
-                next.necros_used[s] &= mask;
-                if next.necros_used[s] == mask {
-                    next.necros_used[s] = 0;
-                }
-                debug_assert!((next.necros_used[s] & (1u8 << slot)) == 0);
-                let spec = ADV_NECROS_FULL[slot as usize];
-                next.necros[s] = spec;
-                next.necros_used[s] |= 1u8 << slot;
-                next.necro_pick_pending[s] = false;
-                if spec.extra_zombies > 0 {
-                    next.reinforcements[s][0] =
-                        next.reinforcements[s][0].saturating_add(spec.extra_zombies);
-                }
-                if spec == NECRO_TERRAIN {
-                    if let Some(sp) = next.spells.as_deref_mut() {
-                        sp.terrain_necro_just_picked[s] = true;
-                    }
-                }
-            }
-            MinionsMove::CastSpell { spell, target } => {
-                Self::apply_cast_spell(&mut next, spell, target);
-            }
-            MinionsMove::CastSpell2 {
-                spell,
-                target,
-                target2,
-            } => {
-                Self::apply_cast_spell2(&mut next, spell, target, target2);
-            }
-            MinionsMove::SpawnTerrain {
-                unit: _,
-                terrain,
-                dst,
-            } => {
-                let kind = TerrainKind::from_u8(terrain).expect("valid TerrainKind");
-                if let Some(sp) = next.spells.as_deref_mut() {
-                    sp.terrains[kind.index()] = dst;
-                }
-            }
-            MinionsMove::CastSpell3 {
-                spell,
-                target,
-                target2,
-                arg,
-            } => {
-                Self::apply_cast_spell3(&mut next, spell, target, target2, arg);
-            }
-            MinionsMove::DiscardSpell { spell } => {
-                Self::apply_discard_spell(&mut next, spell);
-            }
-            MinionsMove::PickSpell { idx } => {
-                Self::apply_pick_spell(&mut next, idx);
-            }
-        }
-        next.ply += 1;
+        next.apply_in_place(mv);
         next
     }
 
@@ -12999,6 +13165,277 @@ mod spell_wave1_tests {
             "[w26_stats_12k] cells_checked={cells_checked} empty_checked={empty_cap_checked} mismatches=0 | \
              effective_stats_at={eff_ns:.2} ns, unsticky_stats_at={uns_ns:.2} ns, \
              rem_cap(fresh)={cap0_ns:.2} ns, rem_cap(attacked)={cap_atk_ns:.2} ns"
+        );
+    }
+
+    /// Wave 30 Track 3 differential test + microbench:
+    /// proves `MinionsState::apply_in_place` and `MinionsState::clone_from` are 100% bit-exact
+    /// with `Minions::apply` across `>= 10,000` moves/turns covering classic play, cycles,
+    /// exiles, PickNecro, Resign, and ALL 46 spells, while preserving `Arc<SpellColdState>` CoW!
+    #[test]
+    fn w30_apply_in_place_bit_exact_and_cow_10k() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x30_73_a991_e10c);
+        let mut total_moves = 0usize;
+        let mut spell_seen = [false; NUM_SPELLS];
+        let mut scratch = MinionsState::default();
+
+        let check_move = |s: &MinionsState,
+                          mv: &MinionsMove,
+                          scratch: &mut MinionsState,
+                          total_moves: &mut usize| {
+            let base_bytes = Minions::encode_state(s);
+            let expected = Minions::apply(s, mv);
+            let expected_bytes = Minions::encode_state(&expected);
+
+            // 1. Fresh clone -> apply_in_place (tests shared Arc<SpellColdState> CoW).
+            let mut got = s.clone();
+            got.apply_in_place(mv);
+            assert_eq!(got, expected, "apply_in_place state mismatch on {mv:?}");
+            assert_eq!(
+                Minions::encode_state(&got),
+                expected_bytes,
+                "apply_in_place wire mismatch on {mv:?}"
+            );
+            // Source state `s` (and its shared `Arc<SpellColdState>`) must remain 100% untouched!
+            assert_eq!(
+                Minions::encode_state(s),
+                base_bytes,
+                "apply_in_place mutated shared source state on {mv:?}"
+            );
+
+            // 2. Reused scratch via `clone_from` -> `apply_in_place` (tests Box/Arc reuse).
+            scratch.clone_from(s);
+            assert_eq!(
+                Minions::encode_state(scratch),
+                base_bytes,
+                "clone_from mismatch before {mv:?}"
+            );
+            scratch.apply_in_place(mv);
+            assert_eq!(
+                *scratch, expected,
+                "clone_from + apply_in_place mismatch on {mv:?}"
+            );
+            assert_eq!(
+                Minions::encode_state(scratch),
+                expected_bytes,
+                "clone_from + apply_in_place wire mismatch on {mv:?}"
+            );
+            assert_eq!(
+                Minions::encode_state(s),
+                base_bytes,
+                "clone_from + apply_in_place mutated source state on {mv:?}"
+            );
+            *total_moves += 1;
+            expected
+        };
+
+        // Part A: Explicit coverage of ALL 46 spells + DiscardSpell + PickSpell + SpawnTerrain + Cycle.
+        {
+            let grunt = UnitDef::new(2, 1, 2, 4, 2, 1, false, false, false, false);
+            let archer = UnitDef::new(2, 1, 2, 3, 1, 2, false, false, false, false);
+            let flyer = UnitDef::new(3, 1, 2, 3, 2, 1, false, true, false, false);
+            let mut raw = [grunt; MAX_ROSTER_SLOTS];
+            raw[1] = archer;
+            raw[2] = flyer;
+            let roster = UnitTable::intern(&raw);
+            let avail = roster.all_buyable_mask();
+
+            for spell_idx in 0..NUM_SPELLS {
+                let sp_id = SpellId::from_u8(spell_idx as u8).expect("valid SpellId");
+                let mut s = MinionsState::with_bid(0)
+                    .with_roster(roster, [avail, avail])
+                    .with_spells_empty_hands(FULL_46_SPELL_MASK, true, 1000 + spell_idx as u64);
+                s.cells = [0; NUM_CELLS];
+                s.pstate = [0; NUM_CELLS];
+                s.side = 0;
+                s.phase = PHASE_ATTACK;
+                s.turn = 3;
+                s.spawn_locked = false;
+                s.money = [10, 10];
+                s.reinforcements[0][0] = 2;
+                s.reinforcements[0][1] = 2;
+                let n0 = idx(2, 2);
+                let f1 = idx(3, 2);
+                let f2 = idx(3, 3);
+                let e1 = idx(2, 3);
+                let e2 = idx(4, 3);
+                let n1 = idx(7, 7);
+                s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+                s.cells[f1 as usize] = encode_cell(0, Unit::slot(0));
+                s.cells[f2 as usize] = encode_cell(0, Unit::slot(1));
+                s.cells[e1 as usize] = encode_cell(1, Unit::slot(0));
+                s.cells[e2 as usize] = encode_cell(1, Unit::slot(2));
+                s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+                // Mark n0 and f2 as attacked so UnholyMight / Retreat / Cat 1c are legal;
+                // damage e1/e2 so B1/Cat2a/Doom spells are legal.
+                s.pstate[n0 as usize] |= ATTACKED;
+                s.pstate[f2 as usize] |= ATTACKED;
+                s.set_damage_on(e1, 1);
+                s.set_damage_on(e2, 1);
+                if let Some(sp) = s.spells.as_deref_mut() {
+                    sp.mana = 8;
+                    sp.terrains[TerrainKind::Firestorm.index()] = idx(5, 5);
+                    sp.terrains[TerrainKind::Flood.index()] = idx(6, 5);
+                    let cold = sp.cold_mut();
+                    cold.hands[0][spell_idx] = 2;
+                    cold.hands[0][SpellId::Repeat.index()] =
+                        cold.hands[0][SpellId::Repeat.index()].max(1);
+                    cold.offered = Some((SpellId::Shield, SpellId::Weaken));
+                }
+
+                // Test legal moves containing this spell in attack phase and spawn phase.
+                for phase_step in 0..2 {
+                    let mut st = s.clone();
+                    if phase_step == 1 {
+                        st.phase = PHASE_SPAWN;
+                    }
+                    for mv in Minions::legal_moves(&st) {
+                        let matches_sp = match mv {
+                            MinionsMove::CastSpell { spell, .. }
+                            | MinionsMove::CastSpell2 { spell, .. }
+                            | MinionsMove::CastSpell3 { spell, .. } => spell == sp_id,
+                            _ => false,
+                        };
+                        if matches_sp {
+                            spell_seen[spell_idx] = true;
+                            let _ = check_move(&st, &mv, &mut scratch, &mut total_moves);
+                            // Also test with Repeat pre-armed!
+                            let mut st_rep = st.clone();
+                            if let Some(sp) = st_rep.spells.as_deref_mut() {
+                                sp.repeat_spell = true;
+                            }
+                            if Minions::is_legal(&st_rep, &mv) {
+                                let _ = check_move(&st_rep, &mv, &mut scratch, &mut total_moves);
+                            }
+                            break;
+                        }
+                    }
+                    if spell_seen[spell_idx] {
+                        break;
+                    }
+                }
+                // Test DiscardSpell on non-cantrips, PickSpell in spawn phase, and Cycle with spells!
+                if !sp_id.is_cantrip() {
+                    let dmv = MinionsMove::DiscardSpell { spell: sp_id };
+                    if Minions::is_legal(&s, &dmv) {
+                        let _ = check_move(&s, &dmv, &mut scratch, &mut total_moves);
+                    }
+                }
+                let mut s_sp = s.clone();
+                s_sp.phase = PHASE_SPAWN;
+                for pick in [0u8, 1u8] {
+                    let pmv = MinionsMove::PickSpell { idx: pick };
+                    if Minions::is_legal(&s_sp, &pmv) {
+                        let _ = check_move(&s_sp, &pmv, &mut scratch, &mut total_moves);
+                    }
+                }
+                // Test 2-unit Cycle with unit_durs + spawn_grants + turn_spawn_grant!
+                let mut s_cyc = s.clone();
+                s_cyc.pstate[f2 as usize] = 0;
+                if let Some(sp) = s_cyc.spells.as_deref_mut() {
+                    sp.turn_spawn_grant |= bit(f1);
+                    let _ = sp.push_spawn_grant(f1, 1);
+                    sp.unit_durs[f1 as usize].apply_spell(&grunt.to_unit_stats(), SpellId::Shield);
+                    sp.has_any_dur = true;
+                }
+                let cmv = MinionsMove::cycle(&[f1, f2]);
+                if Minions::is_legal(&s_cyc, &cmv) {
+                    let _ = check_move(&s_cyc, &cmv, &mut scratch, &mut total_moves);
+                }
+            }
+            for (i, &seen) in spell_seen.iter().enumerate() {
+                let sp_id = SpellId::from_u8(i as u8).unwrap();
+                assert!(seen, "spell {sp_id:?} (idx {i}) was not exercised");
+            }
+        }
+
+        // Part B: >= 10,000 random legal moves across classic + Full-46 spell games (incl. multi-turn,
+        // EndPhase, Buy, Spawn, Move, Attack, AttackSplit, Exile, CastSpell*, DiscardSpell, PickSpell).
+        let mut game_idx = 0u64;
+        while total_moves < 10_500 {
+            game_idx += 1;
+            let spells_on = (game_idx % 5) != 0;
+            let mut s = if spells_on {
+                MinionsState::with_bid(0).with_spells(
+                    FULL_46_SPELL_MASK,
+                    (game_idx & 1) == 0,
+                    0x5EED_0000 + game_idx,
+                )
+            } else {
+                Minions::initial_state()
+            };
+            // Seed extra hands & mana on half the spell games so combat/disp/terrain spells fire heavily.
+            if spells_on && (game_idx % 2) == 0 {
+                if let Some(sp) = s.spells.as_deref_mut() {
+                    sp.mana = rng.gen_range(0..=5);
+                    let c = sp.cold_mut();
+                    for _ in 0..4 {
+                        let k = rng.gen_range(0..NUM_SPELLS);
+                        c.hands[0][k] = c.hands[0][k].saturating_add(1);
+                        let k2 = rng.gen_range(0..NUM_SPELLS);
+                        c.hands[1][k2] = c.hands[1][k2].saturating_add(1);
+                    }
+                }
+            }
+            for _step in 0..160 {
+                if s.winner != 0 || total_moves >= 10_500 {
+                    break;
+                }
+                let mvs = Minions::legal_moves(&s);
+                if mvs.is_empty() {
+                    break;
+                }
+                let mv = mvs[rng.gen_range(0..mvs.len())];
+                s = check_move(&s, &mv, &mut scratch, &mut total_moves);
+            }
+        }
+        assert!(total_moves >= 10_000);
+
+        // Microbench: 10-move replay loop on a spell-enabled state (`Minions::apply` vs `apply_in_place`).
+        let bench_base = MinionsState::with_bid(0).with_spells(FULL_46_SPELL_MASK, true, 42);
+        let mut bench_seq: Vec<MinionsMove> = Vec::new();
+        {
+            let mut st = bench_base.clone();
+            for _ in 0..10 {
+                let mvs = Minions::legal_moves(&st);
+                let mv = mvs
+                    .iter()
+                    .copied()
+                    .find(|m| !matches!(m, MinionsMove::EndPhase | MinionsMove::Resign))
+                    .unwrap_or(MinionsMove::EndPhase);
+                st.apply_in_place(&mv);
+                bench_seq.push(mv);
+            }
+        }
+        let reps = 2_000usize;
+        let t_old = Instant::now();
+        let mut acc = 0u64;
+        for _ in 0..reps {
+            let mut s = bench_base.clone();
+            for mv in &bench_seq {
+                s = Minions::apply(&s, mv);
+            }
+            acc = acc.wrapping_add(u64::from(black_box(s.ply)));
+        }
+        let old_ns = t_old.elapsed().as_nanos() as f64;
+
+        let t_new = Instant::now();
+        let mut s_reuse = bench_base.clone();
+        for _ in 0..reps {
+            s_reuse.clone_from(&bench_base);
+            for mv in &bench_seq {
+                s_reuse.apply_in_place(mv);
+            }
+            acc = acc.wrapping_add(u64::from(black_box(s_reuse.ply)));
+        }
+        let new_ns = t_new.elapsed().as_nanos() as f64;
+        black_box(acc);
+        eprintln!(
+            "[w30_apply_in_place_10k] moves_checked={total_moves} all_46_spells=ok | \
+             10-move replay: apply={:.0}ns vs apply_in_place={:.0}ns ({:.2}x speedup)",
+            old_ns / reps as f64,
+            new_ns / reps as f64,
+            old_ns / new_ns.max(1.0)
         );
     }
 }
