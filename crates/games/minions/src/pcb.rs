@@ -204,7 +204,8 @@ impl PcbCtx {
         let allow_spawn = !s_cs.spawn_locked;
 
         // Collect `base`'s friendly minions in ascending cell order for `pcb_exiled_mask`.
-        let mut base_minions: Vec<(u8, Unit, u8)> = Vec::with_capacity(MAX_UNITS);
+        let mut base_minions: Vec<(u8, Unit, u8)> =
+            Vec::with_capacity(base.side_bb(me).count_ones() as usize);
         let mut base_necro = NO_CELL;
         for c in cells(base.side_bb(me)) {
             if let Some((_, u)) = base.piece_at(c) {
@@ -259,7 +260,7 @@ impl PcbCtx {
         }
 
         // Collect existing friendly units on `s_cs`.
-        let mut units: Vec<PcbUnit> = Vec::with_capacity(MAX_UNITS);
+        let mut units: Vec<PcbUnit> = Vec::with_capacity(s_cs.side_bb(me).count_ones() as usize);
         let mut necro_idx = None;
         let mut necro_pos = NO_CELL;
         let mut necro_in_combat = false;
@@ -2759,8 +2760,7 @@ struct MiniMcmf {
     is_topo_dag: bool,
     layer1_max: usize,
     layer2_min: usize,
-    deg: [u32; MCMF_MAX_V],
-    fwd_deg: [u32; MCMF_MAX_V],
+    deg_packed: [u32; MCMF_MAX_V],
     fwd_pos: [u32; MCMF_MAX_V],
     rev_pos: [u32; MCMF_MAX_V],
     csr_off: [u32; MCMF_MAX_V + 1],
@@ -2793,8 +2793,7 @@ impl MiniMcmf {
             is_topo_dag: true,
             layer1_max: 0,
             layer2_min: usize::MAX,
-            deg: [0u32; MCMF_MAX_V],
-            fwd_deg: [0u32; MCMF_MAX_V],
+            deg_packed: [0u32; MCMF_MAX_V],
             fwd_pos: [0u32; MCMF_MAX_V],
             rev_pos: [0u32; MCMF_MAX_V],
             csr_off: [0u32; MCMF_MAX_V + 1],
@@ -2827,8 +2826,7 @@ impl MiniMcmf {
         self.is_topo_dag = true;
         self.layer1_max = 0;
         self.layer2_min = usize::MAX;
-        self.deg[..n].fill(0);
-        self.fwd_deg[..n].fill(0);
+        self.deg_packed[..n].fill(0);
         self.fwd_edges.clear();
         self.tags.clear();
     }
@@ -2854,9 +2852,8 @@ impl MiniMcmf {
     /// `v >= 2`, `u <= layer1_max < layer2_min <= v`). Caller must call `set_layered_split`.
     #[inline(always)]
     fn add_edge_layered_cap1(&mut self, u: usize, v: usize, cost: i32, tag: FlowTag) {
-        self.deg[u] += 1;
-        self.deg[v] += 1;
-        self.fwd_deg[u] += 1;
+        self.deg_packed[u] += 0x0001_0001;
+        self.deg_packed[v] += 0x0001_0000;
         self.fwd_edges.push(InputEdge {
             cost,
             u: u as u8,
@@ -2883,9 +2880,8 @@ impl MiniMcmf {
                 self.layer2_min = v;
             }
         }
-        self.deg[u] += 1;
-        self.deg[v] += 1;
-        self.fwd_deg[u] += 1;
+        self.deg_packed[u] += 0x0001_0001;
+        self.deg_packed[v] += 0x0001_0000;
         self.fwd_edges.push(InputEdge {
             cost,
             u: u as u8,
@@ -2909,18 +2905,27 @@ impl MiniMcmf {
         let n_fwd = self.fwd_edges.len();
         let total = n_fwd << 1;
         let mut off = 0u32;
-        for u in 0..n {
-            let fdeg = self.fwd_deg[u];
-            let next_off = off + self.deg[u];
-            self.csr_off[u] = off;
-            self.csr_active[u] = fdeg;
-            // Fill each node's forward and reverse slices from the back so iteration matches
-            // LIFO prepended-adjacency order bit-for-bit (preserving tie-breaking parity!).
-            self.fwd_pos[u] = off + fdeg;
-            self.rev_pos[u] = next_off;
-            off = next_off;
+        {
+            let deg_packed = &self.deg_packed[..n];
+            let csr_off = &mut self.csr_off[..=n];
+            let csr_active = &mut self.csr_active[..n];
+            let fwd_pos = &mut self.fwd_pos[..n];
+            let rev_pos = &mut self.rev_pos[..n];
+            for u in 0..n {
+                let dp = deg_packed[u];
+                let fdeg = dp & 0xFFFF;
+                let tdeg = dp >> 16;
+                let next_off = off + tdeg;
+                csr_off[u] = off;
+                csr_active[u] = fdeg;
+                // Fill each node's forward and reverse slices from the back so iteration matches
+                // LIFO prepended-adjacency order bit-for-bit (preserving tie-breaking parity!).
+                fwd_pos[u] = off + fdeg;
+                rev_pos[u] = next_off;
+                off = next_off;
+            }
+            csr_off[n] = off;
         }
-        self.csr_off[n] = off;
 
         if self.csr_hot.len() < total {
             self.csr_hot.resize(total, HotEdge::default());
@@ -2954,51 +2959,126 @@ impl MiniMcmf {
     }
 
     #[inline(always)]
-    fn swap_csr(&mut self, a: usize, b: usize) {
-        self.csr_hot.swap(a, b);
-        self.csr_meta.swap(a, b);
-        let ra = self.csr_meta[a].rev();
-        let rb = self.csr_meta[b].rev();
-        self.csr_meta[ra].set_rev(a as u32);
-        self.csr_meta[rb].set_rev(b as u32);
-    }
-
-    #[inline(always)]
     fn augment_path(&mut self, src: usize, snk: usize) {
+        let total = self.fwd_edges.len() << 1;
+        let csr_hot = &mut self.csr_hot[..total];
+        let csr_meta = &mut self.csr_meta[..total];
+        let csr_off = &self.csr_off;
+        let csr_active = &mut self.csr_active;
+        let fwd_edges = self.fwd_edges.as_mut_slice();
+        let parent_v = &self.parent_v;
+        let parent_e = &self.parent_e;
         let mut cur = snk;
         while cur != src {
-            let prev = self.parent_v[cur] as usize;
-            let e = self.parent_e[cur] as usize;
-            let me = self.csr_meta[e];
+            let prev = parent_v[cur] as usize;
+            let e = parent_e[cur] as usize;
+            let me = csr_meta[e];
             let r = me.rev();
             let orig = me.orig_e();
-            let fe = &mut self.fwd_edges[orig >> 1];
+            let fe = &mut fwd_edges[orig >> 1];
             if (orig & 1) == 0 {
                 fe.cap -= 1;
             } else {
                 fe.cap += 1;
             }
 
-            if self.csr_meta[e].dec_cap_is_zero() {
-                self.csr_active[prev] -= 1;
-                let last = (self.csr_off[prev] + self.csr_active[prev]) as usize;
+            if csr_meta[e].dec_cap_is_zero() {
+                csr_active[prev] -= 1;
+                let last = (csr_off[prev] + csr_active[prev]) as usize;
                 if e != last {
-                    self.swap_csr(e, last);
+                    let last_hot = csr_hot[last];
+                    let last_meta = csr_meta[last];
+                    csr_hot[last] = csr_hot[e];
+                    csr_meta[last] = csr_meta[e];
+                    csr_hot[e] = last_hot;
+                    csr_meta[e] = last_meta;
+                    csr_meta[last_meta.rev()].set_rev(e as u32);
+                    csr_meta[r].set_rev(last as u32);
                 }
             }
 
             // Never activate reverse edges into `src` (settled at step 0 of every Dijkstra)
             // or out of `snk` (never popped).
             if cur != snk && prev != src {
-                if self.csr_meta[r].inc_cap_was_zero() {
-                    let first_inact = (self.csr_off[cur] + self.csr_active[cur]) as usize;
+                if csr_meta[r].inc_cap_was_zero() {
+                    let first_inact = (csr_off[cur] + csr_active[cur]) as usize;
                     if r != first_inact {
-                        self.swap_csr(r, first_inact);
+                        let fi_hot = csr_hot[first_inact];
+                        let fi_meta = csr_meta[first_inact];
+                        let r_meta = csr_meta[r];
+                        csr_hot[first_inact] = csr_hot[r];
+                        csr_meta[first_inact] = r_meta;
+                        csr_hot[r] = fi_hot;
+                        csr_meta[r] = fi_meta;
+                        csr_meta[fi_meta.rev()].set_rev(r as u32);
+                        csr_meta[r_meta.rev()].set_rev(first_inact as u32);
                     }
-                    self.csr_active[cur] += 1;
+                    csr_active[cur] += 1;
                 }
             } else {
-                self.csr_meta[r].inc_cap_was_zero();
+                csr_meta[r].inc_cap_was_zero();
+            }
+            cur = prev;
+        }
+    }
+
+    #[inline(always)]
+    fn augment_path_le64(&mut self, src: usize, snk: usize) {
+        let total = self.fwd_edges.len() << 1;
+        let csr_hot = &mut self.csr_hot[..total];
+        let csr_meta = &mut self.csr_meta[..total];
+        let csr_off = &self.csr_off;
+        let csr_active = &mut self.csr_active;
+        let fwd_edges = self.fwd_edges.as_mut_slice();
+        let parent_v = &self.parent_v;
+        let parent_e = &self.parent_e;
+        let mut cur = snk & 63;
+        while cur != src {
+            let prev = (parent_v[cur] as usize) & 63;
+            let e = parent_e[cur] as usize;
+            let me = csr_meta[e];
+            let r = me.rev();
+            let orig = me.orig_e();
+            let fe = &mut fwd_edges[orig >> 1];
+            if (orig & 1) == 0 {
+                fe.cap -= 1;
+            } else {
+                fe.cap += 1;
+            }
+
+            if csr_meta[e].dec_cap_is_zero() {
+                csr_active[prev] -= 1;
+                let last = (csr_off[prev] + csr_active[prev]) as usize;
+                if e != last {
+                    let last_hot = csr_hot[last];
+                    let last_meta = csr_meta[last];
+                    csr_hot[last] = csr_hot[e];
+                    csr_meta[last] = csr_meta[e];
+                    csr_hot[e] = last_hot;
+                    csr_meta[e] = last_meta;
+                    csr_meta[last_meta.rev()].set_rev(e as u32);
+                    csr_meta[r].set_rev(last as u32);
+                }
+            }
+
+            if cur != snk && prev != src {
+                if csr_meta[r].inc_cap_was_zero() {
+                    let first_inact = (csr_off[cur] + csr_active[cur]) as usize;
+                    if r != first_inact {
+                        let fi_hot = csr_hot[first_inact];
+                        let fi_meta = csr_meta[first_inact];
+                        let r_meta = csr_meta[r];
+                        csr_hot[first_inact] = csr_hot[r];
+                        csr_meta[first_inact] = r_meta;
+                        csr_hot[r] = fi_hot;
+                        csr_meta[r] = fi_meta;
+                        csr_meta[fi_meta.rev()].set_rev(r as u32);
+                        csr_meta[r_meta.rev()].set_rev(first_inact as u32);
+                    }
+                    csr_active[cur] += 1;
+                }
+            } else {
+                csr_meta[r].inc_cap_was_zero();
             }
             cur = prev;
         }
@@ -3023,17 +3103,24 @@ impl MiniMcmf {
         // Pass 0: compute exact initial potentials `pi[0..n]` and first shortest path `src -> snk`.
         self.pi[..n].fill(INF_COST_I64);
         self.pi[src] = 0;
+        let total_csr = self.fwd_edges.len() << 1;
         if self.is_topo_dag && src == 0 && snk == 1 {
+            let pi = &mut self.pi;
+            let parent_v = &mut self.parent_v;
+            let parent_e = &mut self.parent_e;
+            let csr_off = &self.csr_off;
+            let csr_active = &self.csr_active;
+            let csr_hot = &self.csr_hot[..total_csr];
             {
-                let start = self.csr_off[0] as usize;
-                let end = start + self.csr_active[0] as usize;
-                for (off, &he) in self.csr_hot[start..end].iter().enumerate() {
+                let start = csr_off[0] as usize;
+                let end = start + csr_active[0] as usize;
+                for (off, &he) in csr_hot[start..end].iter().enumerate() {
                     let v = he.to as usize;
                     let nd = i64::from(he.cost);
-                    if nd < self.pi[v] {
-                        self.pi[v] = nd;
-                        self.parent_v[v] = 0;
-                        self.parent_e[v] = (start + off) as u32;
+                    if nd < pi[v] {
+                        pi[v] = nd;
+                        parent_v[v] = 0;
+                        parent_e[v] = (start + off) as u32;
                     }
                 }
             }
@@ -3042,54 +3129,54 @@ impl MiniMcmf {
                 // layer in reverse index order to match SPFA's prepended-adjacency tie-breaking.
                 let split = self.layer2_min.min(n).max(2);
                 for u in (2..split).rev() {
-                    let du = self.pi[u];
+                    let du = pi[u];
                     if du == INF_COST_I64 {
                         continue;
                     }
-                    let start = self.csr_off[u] as usize;
-                    let end = start + self.csr_active[u] as usize;
-                    for (off, &he) in self.csr_hot[start..end].iter().enumerate() {
+                    let start = csr_off[u] as usize;
+                    let end = start + csr_active[u] as usize;
+                    for (off, &he) in csr_hot[start..end].iter().enumerate() {
                         let v = he.to as usize;
                         let nd = du + i64::from(he.cost);
-                        if nd < self.pi[v] {
-                            self.pi[v] = nd;
-                            self.parent_v[v] = u as u8;
-                            self.parent_e[v] = (start + off) as u32;
+                        if nd < pi[v] {
+                            pi[v] = nd;
+                            parent_v[v] = u as u8;
+                            parent_e[v] = (start + off) as u32;
                         }
                     }
                 }
                 for u in (split..n).rev() {
-                    let du = self.pi[u];
+                    let du = pi[u];
                     if du == INF_COST_I64 {
                         continue;
                     }
-                    let start = self.csr_off[u] as usize;
-                    let end = start + self.csr_active[u] as usize;
-                    for (off, &he) in self.csr_hot[start..end].iter().enumerate() {
+                    let start = csr_off[u] as usize;
+                    let end = start + csr_active[u] as usize;
+                    for (off, &he) in csr_hot[start..end].iter().enumerate() {
                         let v = he.to as usize;
                         let nd = du + i64::from(he.cost);
-                        if nd < self.pi[v] {
-                            self.pi[v] = nd;
-                            self.parent_v[v] = u as u8;
-                            self.parent_e[v] = (start + off) as u32;
+                        if nd < pi[v] {
+                            pi[v] = nd;
+                            parent_v[v] = u as u8;
+                            parent_e[v] = (start + off) as u32;
                         }
                     }
                 }
             } else {
                 for u in 2..n {
-                    let du = self.pi[u];
+                    let du = pi[u];
                     if du == INF_COST_I64 {
                         continue;
                     }
-                    let start = self.csr_off[u] as usize;
-                    let end = start + self.csr_active[u] as usize;
-                    for (off, &he) in self.csr_hot[start..end].iter().enumerate() {
+                    let start = csr_off[u] as usize;
+                    let end = start + csr_active[u] as usize;
+                    for (off, &he) in csr_hot[start..end].iter().enumerate() {
                         let v = he.to as usize;
                         let nd = du + i64::from(he.cost);
-                        if nd < self.pi[v] {
-                            self.pi[v] = nd;
-                            self.parent_v[v] = u as u8;
-                            self.parent_e[v] = (start + off) as u32;
+                        if nd < pi[v] {
+                            pi[v] = nd;
+                            parent_v[v] = u as u8;
+                            parent_e[v] = (start + off) as u32;
                         }
                     }
                 }
@@ -3135,16 +3222,16 @@ impl MiniMcmf {
         if self.pi[snk] >= 0 {
             return;
         }
-        self.augment_path(src, snk);
 
         // Subsequent augmenting paths: zero-rc fast pass + register-resident Johnson-Dijkstra
         // over active-only CSR with register `d_snk_cap` pruning.
         if n <= 64 {
+            self.augment_path_le64(src, snk);
             let src_bit = 1u64 << src;
             let snk_bit = 1u64 << snk;
             let mut reachable_pi: u64 = 0;
             for v in 0..n {
-                if self.pi[v] < INF_COST_I64 {
+                if self.pi[v & 63] < INF_COST_I64 {
                     reachable_pi |= 1u64 << v;
                 }
             }
@@ -3164,13 +3251,13 @@ impl MiniMcmf {
                     let pi = &self.pi;
                     let csr_off = &self.csr_off;
                     let csr_active = &self.csr_active;
-                    let csr_hot = self.csr_hot.as_slice();
+                    let csr_hot = &self.csr_hot[..total_csr];
                     let parent_v = &mut self.parent_v;
                     let parent_e = &mut self.parent_e;
                     while zero_q != 0 {
                         let u = 63 - zero_q.leading_zeros() as usize;
                         zero_q ^= 1u64 << u;
-                        z_order[z_len] = u as u8;
+                        z_order[z_len & 63] = u as u8;
                         z_len += 1;
                         let pi_u = pi[u & 63];
                         let start = csr_off[u & 63] as usize;
@@ -3195,7 +3282,7 @@ impl MiniMcmf {
                     }
                 }
                 if reached_snk_zero {
-                    self.augment_path(src, snk);
+                    self.augment_path_le64(src, snk);
                     continue;
                 }
 
@@ -3328,22 +3415,25 @@ impl MiniMcmf {
                 }
                 let d_snk = d_snk_cap;
                 if d_snk != 0 {
+                    let pi = &mut self.pi;
+                    let dist_v = &self.dist_v;
                     let mut sm = settled & !z_seen;
                     while sm != 0 {
-                        let v = sm.trailing_zeros() as usize;
+                        let v = (sm.trailing_zeros() as usize) & 63;
                         sm &= sm - 1;
-                        self.pi[v] += self.dist_v[v];
+                        pi[v] += dist_v[v];
                     }
                     let mut um = reachable_pi & !settled;
                     while um != 0 {
-                        let v = um.trailing_zeros() as usize;
+                        let v = (um.trailing_zeros() as usize) & 63;
                         um &= um - 1;
-                        self.pi[v] += d_snk;
+                        pi[v] += d_snk;
                     }
                 }
-                self.augment_path(src, snk);
+                self.augment_path_le64(src, snk);
             }
         } else {
+            self.augment_path(src, snk);
             let n_words = (n + 63) >> 6;
             let src_w = src >> 6;
             let src_b = 1u64 << (src & 63);
@@ -3770,6 +3860,7 @@ fn compute_cover_masks(
     let mut free_opt_src: Bb = 0;
     let mut adj_src: Bb = 0;
     let mut raise_d1_src: Bb = 0;
+    let mut far_opt_src: Bb = 0;
     let mut far_d2_all: Bb = 0;
     let mut raise_d2_only: Bb = 0;
 
@@ -3814,19 +3905,7 @@ fn compute_cover_masks(
                     raise_d2_only |= b2 & !REACH_BALL[fp as usize][1];
                 }
             } else if !want_raise {
-                let u_d1 = dilate(reach);
-                let isolated = reach & !u_d1;
-                if isolated == 0 {
-                    far_d2_all |= u_d1 | dilate(u_d1);
-                } else {
-                    let mut d2 = (u_d1 | dilate(u_d1)) & !isolated;
-                    for c in cells(isolated) {
-                        if ((REACH_BALL[c as usize][2] & !bit(c)) & reach) != 0 {
-                            d2 |= bit(c);
-                        }
-                    }
-                    far_d2_all |= d2;
-                }
+                far_opt_src |= reach;
             } else {
                 for c in cells(reach) {
                     let b2 = REACH_BALL[c as usize][2] & !bit(c);
@@ -3834,6 +3913,21 @@ fn compute_cover_masks(
                     raise_d2_only |= b2 & !REACH_BALL[c as usize][1];
                 }
             }
+        }
+    }
+    if far_opt_src != 0 {
+        let u_d1 = dilate(far_opt_src);
+        let isolated = far_opt_src & !u_d1;
+        if isolated == 0 {
+            far_d2_all |= u_d1 | dilate(u_d1);
+        } else {
+            let mut d2 = (u_d1 | dilate(u_d1)) & !isolated;
+            for c in cells(isolated) {
+                if ((REACH_BALL[c as usize][2] & !bit(c)) & far_opt_src) != 0 {
+                    d2 |= bit(c);
+                }
+            }
+            far_d2_all |= d2;
         }
     }
     // Also include pre-portal ready anchor snapshots (Hook `(c)` before `Portal`).
@@ -4512,11 +4606,17 @@ thread_local! {
     #[cfg(test)]
     static SST_FP5_HITS: Cell<u64> = const { Cell::new(0) };
     #[cfg(test)]
+    static SST_FP5B_HITS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
     static SST_FP6_ENABLED: Cell<bool> = const { Cell::new(true) };
     #[cfg(test)]
     static SST_FP6A_HITS: Cell<u64> = const { Cell::new(0) };
     #[cfg(test)]
     static SST_FP6B_HITS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static SST_FP6_PRECOMP_HITS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static TYPE_SOL_KEY_SHIFT_SPAWN_NO_REPO_HITS: Cell<u64> = const { Cell::new(0) };
     #[cfg(test)]
     static SST_MCMF_CALLS: Cell<u64> = const { Cell::new(0) };
     #[cfg(test)]
@@ -4527,6 +4627,25 @@ thread_local! {
     static W29_ANCHOR_FREE_FAILS: Cell<u64> = const { Cell::new(0) };
     #[cfg(test)]
     static W29_PORTAL_SOLVE_CALLS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static UNION_BITBOARD_ENABLED: Cell<bool> = const { Cell::new(true) };
+}
+
+#[cfg(test)]
+#[inline]
+fn union_bitboard_enabled() -> bool {
+    UNION_BITBOARD_ENABLED.with(Cell::get)
+}
+
+#[cfg(not(test))]
+#[inline]
+const fn union_bitboard_enabled() -> bool {
+    true
+}
+
+#[cfg(test)]
+fn set_union_bitboard_enabled(enabled: bool) {
+    UNION_BITBOARD_ENABLED.with(|c| c.set(enabled));
 }
 
 #[cfg(test)]
@@ -4618,6 +4737,15 @@ fn take_sst_fp6_hits() -> (u64, u64) {
     (
         SST_FP6A_HITS.with(|c| c.replace(0)),
         SST_FP6B_HITS.with(|c| c.replace(0)),
+    )
+}
+
+#[cfg(test)]
+fn take_w33_branch_counts() -> (u64, u64, u64) {
+    (
+        SST_FP5B_HITS.with(|c| c.replace(0)),
+        SST_FP6_PRECOMP_HITS.with(|c| c.replace(0)),
+        TYPE_SOL_KEY_SHIFT_SPAWN_NO_REPO_HITS.with(|c| c.replace(0)),
     )
 }
 
@@ -4959,7 +5087,6 @@ fn eval_unit_unm_and_edges_fast(
     mc: &mut [i32; 64],
     mtag: &mut [MatchFast; 64],
 ) -> (UnmFast, i32, usize) {
-    let ns = s_hexes.len();
     let wi = wi_u8 as usize;
     let u = &ctx.units[wi];
     let raw_starts = if pinned_walk[wi] != NO_CELL {
@@ -4981,7 +5108,6 @@ fn eval_unit_unm_and_edges_fast(
     let mut sh_reached: Bb = 0;
     let mut max_sh_hit = 0u8;
     if rem_sh != 0 && max_sh > 0 && !u.forced_stay {
-        shift_steps_buf[..ns].fill(0);
         let mut front = shift_starts;
         for step in 1..=max_sh {
             let nxt = dilate(front) & u.enter_bb;
@@ -5006,16 +5132,15 @@ fn eval_unit_unm_and_edges_fast(
     }
 
     let pos_dil = dilate(bit(u.pos));
+    let mut pos_ring_reached: Bb = 0;
     if max_sh_hit >= 2 {
-        pos_step_buf[..ns].fill(0);
         let mut need_pos: Bb = 0;
         for (j, &h) in s_hexes.iter().enumerate() {
-            if shift_steps_buf[j] >= 2 {
+            if has(sh_reached, h) && shift_steps_buf[j] >= 2 {
                 need_pos |= bit(h);
             }
         }
         if need_pos != 0 {
-            let mut pos_ring_reached: Bb = 0;
             let mut pfront = bit(u.pos);
             for step in 1..=max_sh_hit {
                 let nxt = dilate(pfront) & u.enter_bb;
@@ -5047,7 +5172,7 @@ fn eval_unit_unm_and_edges_fast(
         if has(raw_starts, h) {
             best_c = if h == u.pos { stay_cost } else { 0 };
             mtag[j] = MatchFast::Walk;
-        } else if sh_reached != 0 {
+        } else if has(sh_reached, h) {
             let steps = shift_steps_buf[j];
             if steps >= 1 {
                 let max_ret = if u.attacked { steps.min(c_retreat) } else { 0 };
@@ -5056,7 +5181,7 @@ fn eval_unit_unm_and_edges_fast(
                     let needs_walk = if steps == 1 {
                         !has(pos_dil, h)
                     } else {
-                        pos_step_buf[j] != steps
+                        !(has(pos_ring_reached, h) && pos_step_buf[j] == steps)
                     };
                     best_c = i32::from(max_ret) * weights.w_retreat
                         + i32::from(min_repo) * weights.w_repo
@@ -5360,6 +5485,16 @@ fn build_type_sol_nw12(
 /// Solve per-type matching for unit type `utype` using `MiniMcmf` under weight profile `w`,
 /// with fast direct zero-MCMF paths for `ns == 0`, `nw == 0`, `ns == 1`, and `ns == 2`,
 /// parallel-edge deduplication, single-pass per-unit shift BFS, and exact thread-local memoization.
+struct Fp6Precomp<'a> {
+    s_bb_t: Bb,
+    fn_opt: &'a [Option<(i32, u8, CoverClass, u8)>],
+    fr_opt: &'a [Option<(i32, u8, bool, u8)>],
+    unm: [UnmFast; 2],
+    unm_c: [i32; 2],
+    mc: [&'a [i32]; 2],
+    mtag: [&'a [MatchFast]; 2],
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_single_type(
     ctx: &PcbCtx,
@@ -6147,11 +6282,462 @@ fn solve_single_type(
         });
     }
 
-    // Fast Path 4: `ns == 2 && nw <= 16` (exact closed-form 2-target solver — bypasses
-    // `MiniMcmf`, `add_edge`, and `TypeSolKey` hashing whenever optimal assignment is uniquely
-    // determined, `forced_count == 2`, infeasible, or `all_unm_zero` direct greedy matches
-    // Pass-0/Pass-1 bit-for-bit; falls through to `MiniMcmf` only on rare multi-way ties!).
+    // Fast Path 4 (`ns == 2 && nw <= 16`): outlined to keep `solve_single_type` hot in L1i.
     if ns == 2 && nw <= 16 {
+        return solve_single_type_fp4(
+            ctx,
+            utype,
+            slot,
+            w_indices,
+            s_hexes,
+            cover,
+            spawn_grant_mask,
+            fixed_pos,
+            opt_reach,
+            pinned_walk,
+            perm_occ,
+            s_mask_all,
+            spawn_enter,
+            inter_pass,
+            c_repo,
+            c_retreat,
+            can_adj,
+            can_far,
+            can_raise,
+            is_complete,
+            weights,
+            mcmf,
+            type_sol_cache,
+        );
+    }
+
+    // Fast Path 5 / 5B: `ns >= 3 && nw <= 64 && ns <= 64` exact direct-walk (+ `free_fixed`
+    // fresh-spawn when `nw >= 3` and no shift/blink/raise edges exist) solver bypassing
+    // `TypeSolKey`, `TypeSolCache`, and `MiniMcmf` with bit-for-bit tie-breaking parity to `3bf4fdb`!
+    if ns >= 3
+        && (nw >= ns || (nw >= 3 && !can_raise && ctx.allow_spawn && c_repo == 0))
+        && nw <= 64
+        && ns <= 64
+        && weights.w_reinf > 2
+        && weights.w_repo > 2
+        && weights.w_retreat > 2
+        && weights.w_blink > 2
+        && weights.w_raise_d1 > 2
+        && weights.w_raise_d2 > 2
+        && (!ctx.can_buy[slot] || ctx.unit_cost[slot] > 0)
+    {
+        let mut s_bb_t: Bb = 0;
+        for &h in s_hexes {
+            s_bb_t |= bit(h);
+        }
+        let occ_now = s_mask_all | perm_occ;
+        let mut union_raw: Bb = 0;
+        let raw_starts_arr = &mut mcmf.fp5_raw_starts;
+        let unm_kind = &mut mcmf.fp5_unm_kind;
+        let mut unm_const: Option<i32> = None;
+        let mut unm_uniform = true;
+        let mut forced_count = 0usize;
+        let mut any_shift_or_blink = false;
+
+        for (i, &wi_u8) in w_indices.iter().enumerate() {
+            let wi = wi_u8 as usize;
+            let u = &ctx.units[wi];
+            let rs = if pinned_walk[wi] != NO_CELL {
+                bit(pinned_walk[wi])
+            } else {
+                u.reach_0
+            };
+            raw_starts_arr[i] = rs;
+            union_raw |= rs;
+            if (c_repo > 0 || (u.attacked && c_retreat > 0)) && !u.forced_stay {
+                if ((s_bb_t & !rs) & u.enter_bb) != 0 {
+                    any_shift_or_blink = true;
+                }
+            }
+            if weights.allow_blink_respawn
+                && u.has_blink
+                && !u.exhausted
+                && ctx.can_exile_unit(wi)
+                && ctx.allow_spawn
+                && !u.forced_stay
+            {
+                any_shift_or_blink = true;
+            }
+            if is_complete {
+                if !u.forced_stay && ctx.can_exile_unit(wi) {
+                    let bb = u.has_blink && !u.exhausted;
+                    let c = if bb { 5 } else { 15 };
+                    if let Some(prev) = unm_const {
+                        if prev != c {
+                            unm_uniform = false;
+                            break;
+                        }
+                    } else {
+                        unm_const = Some(c);
+                    }
+                    unm_kind[i] = UnmFast::Exile { blink_bounce: bb };
+                } else {
+                    unm_kind[i] = UnmFast::None;
+                    forced_count += 1;
+                }
+            } else if u.forced_stay {
+                if !has(s_mask_all, u.pos) {
+                    if let Some(prev) = unm_const {
+                        if prev != 0 {
+                            unm_uniform = false;
+                            break;
+                        }
+                    } else {
+                        unm_const = Some(0);
+                    }
+                    unm_kind[i] = UnmFast::UncommittedStay { shift_out: 0 };
+                } else {
+                    unm_kind[i] = UnmFast::None;
+                    forced_count += 1;
+                }
+            } else if (rs & !occ_now) != 0 {
+                if let Some(prev) = unm_const {
+                    if prev != 0 {
+                        unm_uniform = false;
+                        break;
+                    }
+                } else {
+                    unm_const = Some(0);
+                }
+                unm_kind[i] = UnmFast::UncommittedStay { shift_out: 0 };
+            } else if ctx.can_exile_unit(wi) {
+                let bb = u.has_blink && !u.exhausted;
+                if let Some(prev) = unm_const {
+                    if prev != 10 {
+                        unm_uniform = false;
+                        break;
+                    }
+                } else {
+                    unm_const = Some(10);
+                }
+                unm_kind[i] = UnmFast::Exile { blink_bounce: bb };
+            } else {
+                unm_uniform = false;
+                break;
+            }
+        }
+
+        let pure_walk_ok = nw >= ns
+            && (union_raw & s_bb_t) == s_bb_t
+            && (forced_count == 0 || (forced_count == nw && nw == ns));
+        let ff_fresh_ok = !pure_walk_ok
+            && nw >= 3
+            && !can_raise
+            && ctx.allow_spawn
+            && !any_shift_or_blink
+            && forced_count == 0
+            && (!ctx.can_buy[slot] || i32::from(ctx.unit_cost[slot]) * weights.w_gold_per_unit > 2);
+
+        if unm_uniform && (pure_walk_ok || ff_fresh_ok) {
+            const NO_MATCH: u8 = 255;
+            let unit_match = &mut mcmf.fp5_unit_match;
+            unit_match[..nw].fill(NO_MATCH);
+            let walk_h_mask = &mut mcmf.fp5_walk_h_mask;
+            let mut rem_h_mask: u64 = if ns == 64 { u64::MAX } else { (1u64 << ns) - 1 };
+            let mut stay_h_mask: u64 = 0;
+            let mut stay_h_bb: Bb = 0;
+
+            for (i, &wi_u8) in w_indices.iter().enumerate() {
+                let rs = raw_starts_arr[i];
+                if (rs & s_bb_t) == 0 {
+                    walk_h_mask[i] = 0;
+                    continue;
+                }
+                let u_pos = ctx.units[wi_u8 as usize].pos;
+                let mut mask = 0u64;
+                let mut stay_j = NO_MATCH;
+                for (j, &h) in s_hexes.iter().enumerate() {
+                    if has(rs, h) {
+                        mask |= 1u64 << j;
+                        if h == u_pos {
+                            stay_j = j as u8;
+                        }
+                    }
+                }
+                walk_h_mask[i] = mask;
+                if stay_j != NO_MATCH {
+                    unit_match[i] = stay_j;
+                    let jb = 1u64 << stay_j;
+                    stay_h_mask |= jb;
+                    stay_h_bb |= bit(u_pos);
+                    rem_h_mask &= !jb;
+                }
+            }
+
+            let ff_all_non_stay =
+                pure_walk_ok || ((s_bb_t & !stay_h_bb) & !(cover.free_fixed & spawn_enter)) == 0;
+            let mut fp5_ok = ff_all_non_stay;
+            let mut matched_0_h_mask: u64 = 0;
+            if fp5_ok && rem_h_mask != 0 && stay_h_mask == 0 {
+                // Replicate Pass-0's exact first augmentation (highest `H` reached by highest `U`).
+                let mut reachable_rem = 0u64;
+                for i in 0..nw {
+                    reachable_rem |= walk_h_mask[i];
+                }
+                reachable_rem &= rem_h_mask;
+                if reachable_rem != 0 {
+                    let top_h = 63 - reachable_rem.leading_zeros() as usize;
+                    let top_hb = 1u64 << top_h;
+                    let mut p0_u = usize::MAX;
+                    for i in (0..nw).rev() {
+                        if (walk_h_mask[i] & top_hb) != 0 {
+                            p0_u = i;
+                            break;
+                        }
+                    }
+                    if p0_u != usize::MAX {
+                        unit_match[p0_u] = top_h as u8;
+                        rem_h_mask &= !top_hb;
+                        matched_0_h_mask |= top_hb;
+                    } else {
+                        fp5_ok = false;
+                    }
+                } else if pure_walk_ok {
+                    fp5_ok = false;
+                }
+            }
+
+            if fp5_ok && rem_h_mask != 0 {
+                for i in (0..nw).rev() {
+                    if unit_match[i] != NO_MATCH {
+                        continue;
+                    }
+                    let u_zero_h = walk_h_mask[i] & !stay_h_mask;
+                    let avail = u_zero_h & rem_h_mask;
+                    if avail == 0 {
+                        if (u_zero_h & matched_0_h_mask) == 0 {
+                            continue;
+                        }
+                        fp5_ok = false;
+                        break;
+                    }
+                    let best_j = 63 - avail.leading_zeros() as usize;
+                    let above_mask = if best_j < 63 { !0u64 << (best_j + 1) } else { 0 };
+                    if (rem_h_mask & above_mask) == 0
+                        || (u_zero_h & matched_0_h_mask & above_mask) == 0
+                    {
+                        unit_match[i] = best_j as u8;
+                        let jb = 1u64 << best_j;
+                        rem_h_mask &= !jb;
+                        matched_0_h_mask |= jb;
+                        if rem_h_mask == 0 {
+                            break;
+                        }
+                    } else {
+                        fp5_ok = false;
+                        break;
+                    }
+                }
+            }
+
+            // If `rem_h_mask != 0`, every unmatched unit must have `walk_h_mask[i] == 0`
+            // (so no augmenting path can break a `stay` edge to save a fresh spawn!).
+            let rem_cnt = rem_h_mask.count_ones() as usize;
+            if fp5_ok && rem_cnt > 0 {
+                if !ff_fresh_ok {
+                    fp5_ok = false;
+                } else {
+                    for i in 0..nw {
+                        if unit_match[i] == NO_MATCH && walk_h_mask[i] != 0 {
+                            fp5_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if fp5_ok {
+                let mut unit_actions = SmallList::new((0, UnitChoice::UncommittedStay));
+                let mut fresh_spawns = SmallList::new(FreshNeed::EMPTY);
+                let mut blink_exiles = 0u8;
+                let mut exiled_mask_t = 0u32;
+                for (i, &wi_u8) in w_indices.iter().enumerate() {
+                    let mj = unit_match[i];
+                    if mj != NO_MATCH {
+                        unit_actions.push((wi_u8, UnitChoice::Walk(s_hexes[mj as usize])));
+                    } else {
+                        match unm_kind[i] {
+                            UnmFast::None => return None,
+                            UnmFast::Exile { blink_bounce } => {
+                                if blink_bounce {
+                                    blink_exiles = blink_exiles.saturating_add(1);
+                                }
+                                let wi = wi_u8 as usize;
+                                if ctx.units[wi].base_minion_idx < 32 {
+                                    exiled_mask_t |= 1u32 << ctx.units[wi].base_minion_idx;
+                                }
+                                unit_actions.push((wi_u8, UnitChoice::Exile { blink_bounce }));
+                            }
+                            UnmFast::UncommittedStay { .. } => {
+                                unit_actions.push((wi_u8, UnitChoice::UncommittedStay));
+                            }
+                        }
+                    }
+                }
+                let norm_spawns = rem_cnt as u8;
+                let mut gold_spent = 0u16;
+                let total_r = ctx.reinf_0[slot].saturating_add(blink_exiles);
+                let use_r = norm_spawns.min(total_r);
+                let buy_cnt = norm_spawns - use_r;
+                if norm_spawns > 0 {
+                    // Check `MiniMcmf` supply capacity (`r0 + max_buy`, NOT adding `blink_exiles`
+                    // into `SRC -> TypeSupply`, matching `solve_single_type_slow`!).
+                    let r0 = ctx.reinf_0[slot];
+                    let cost = ctx.unit_cost[slot];
+                    let max_buy = if ctx.can_buy[slot] {
+                        if cost == 0 {
+                            ns as u8
+                        } else {
+                            (ctx.money_0 / cost).min(ns as u16) as u8
+                        }
+                    } else {
+                        0
+                    };
+                    if usize::from(r0) + usize::from(max_buy) < rem_cnt {
+                        return None;
+                    }
+                    if buy_cnt > 0 && !ctx.can_buy[slot] {
+                        return None;
+                    }
+                    gold_spent = u16::from(buy_cnt) * cost;
+                    if gold_spent > ctx.money_0 {
+                        return None;
+                    }
+                    for (j, &h) in s_hexes.iter().enumerate() {
+                        if (rem_h_mask & (1u64 << j)) != 0 {
+                            fresh_spawns.push(FreshNeed {
+                                dest: h,
+                                spawn_hex: h,
+                                cover: CoverClass::Free,
+                                is_raise: false,
+                                raise_dist2: false,
+                                repo_steps: 0,
+                                from_blink_unit: NO_CELL,
+                            });
+                        }
+                    }
+                }
+                #[cfg(test)]
+                {
+                    SST_FP5_HITS.with(|c| c.set(c.get() + 1));
+                    if rem_cnt > 0 {
+                        SST_FP5B_HITS.with(|c| c.set(c.get() + 1));
+                    }
+                }
+                return Some(TypeSolution {
+                    utype,
+                    unit_actions,
+                    fresh_spawns,
+                    repo_steps: 0,
+                    retreat_steps: 0,
+                    adj_grants: 0,
+                    far_grants: 0,
+                    raise_d1: 0,
+                    raise_d2: 0,
+                    gold_spent,
+                    reinf_after: total_r - use_r,
+                    exiled_mask_t,
+                });
+            }
+        }
+    }
+
+    // Fast Path 6A/6B (`ns >= 3 && ns <= 64 && nw <= 2`): outlined so FP1..FP5 stay hot in L1i.
+    #[cfg(test)]
+    let fp6_enabled = sst_fp6_enabled();
+    #[cfg(not(test))]
+    let fp6_enabled = true;
+    if fp6_enabled && ns >= 3 && ns <= 64 && (nw == 1 || (nw == 2 && !can_raise)) {
+        return solve_single_type_fp6(
+            ctx,
+            utype,
+            slot,
+            w_indices,
+            s_hexes,
+            cover,
+            spawn_grant_mask,
+            fixed_pos,
+            opt_reach,
+            pinned_walk,
+            perm_occ,
+            s_mask_all,
+            spawn_enter,
+            inter_pass,
+            c_repo,
+            c_retreat,
+            can_adj,
+            can_far,
+            can_raise,
+            is_complete,
+            weights,
+            mcmf,
+            type_sol_cache,
+        );
+    }
+
+    solve_single_type_slow(
+        ctx,
+        utype,
+        slot,
+        w_indices,
+        s_hexes,
+        cover,
+        spawn_grant_mask,
+        fixed_pos,
+        opt_reach,
+        pinned_walk,
+        perm_occ,
+        s_mask_all,
+        spawn_enter,
+        inter_pass,
+        c_repo,
+        c_retreat,
+        can_adj,
+        can_far,
+        can_raise,
+        is_complete,
+        weights,
+        mcmf,
+        type_sol_cache,
+        None,
+    )
+}
+
+/// Outlined Fast Path 4 (`ns == 2 && nw <= 16`) keeping `solve_single_type` resident in L1i.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn solve_single_type_fp4(
+    ctx: &PcbCtx,
+    utype: Unit,
+    slot: usize,
+    w_indices: &[u8],
+    s_hexes: &[u8],
+    cover: &CoverMasks,
+    spawn_grant_mask: u128,
+    fixed_pos: &[u8; MAX_UNITS],
+    opt_reach: &[Bb; MAX_UNITS],
+    pinned_walk: &[u8; MAX_UNITS],
+    perm_occ: Bb,
+    s_mask_all: Bb,
+    spawn_enter: Bb,
+    inter_pass: Bb,
+    c_repo: u8,
+    c_retreat: u8,
+    can_adj: bool,
+    can_far: bool,
+    can_raise: bool,
+    is_complete: bool,
+    weights: &MatchWeights,
+    mcmf: &mut MiniMcmf,
+    type_sol_cache: &mut TypeSolCache,
+) -> Option<TypeSolution> {
+    let nw = w_indices.len();
+    {
         let h0 = s_hexes[0];
         let h1 = s_hexes[1];
         let occ_now = s_mask_all | perm_occ;
@@ -7038,251 +7624,69 @@ fn solve_single_type(
             });
         }
     }
+    solve_single_type_slow(
+        ctx,
+        utype,
+        slot,
+        w_indices,
+        s_hexes,
+        cover,
+        spawn_grant_mask,
+        fixed_pos,
+        opt_reach,
+        pinned_walk,
+        perm_occ,
+        s_mask_all,
+        spawn_enter,
+        inter_pass,
+        c_repo,
+        c_retreat,
+        can_adj,
+        can_far,
+        can_raise,
+        is_complete,
+        weights,
+        mcmf,
+        type_sol_cache,
+        None,
+    )
+}
 
-    // Fast Path 5: `ns >= 3 && nw >= ns` exact direct-walk solver (bypasses `TypeSolKey`
-    // hashing, `TypeSolCache`, and `MiniMcmf` whenever all `ns` target hexes are matched by
-    // pure `Walk`s with bit-for-bit identical tie-breaking to `3bf4fdb`!).
-    if ns >= 3
-        && nw >= ns
-        && nw <= 64
-        && ns <= 64
-        && weights.w_reinf > 2
-        && weights.w_repo > 2
-        && weights.w_retreat > 2
-        && weights.w_blink > 2
-        && weights.w_raise_d1 > 2
-        && weights.w_raise_d2 > 2
-        && (!ctx.can_buy[slot] || ctx.unit_cost[slot] > 0)
+/// Outlined Fast Path 6A (`nw == 1 && ns >= 3 && ns <= 64`) & Fast Path 6B (`nw == 2 && ns >= 3
+/// && ns <= 64 && !can_raise`): exact O(ns) closed-form solvers bypassing `TypeSolKey` hashing,
+/// `TypeSolCache`, and `MiniMcmf::push_negative_cost_flows` with bit-for-bit parity to `3bf4fdb`,
+/// forwarding precomputed shift-BFS and fresh-spawn evaluations into `solve_single_type_slow` on
+/// rare multi-way ties so zero work is duplicated!
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn solve_single_type_fp6(
+    ctx: &PcbCtx,
+    utype: Unit,
+    slot: usize,
+    w_indices: &[u8],
+    s_hexes: &[u8],
+    cover: &CoverMasks,
+    spawn_grant_mask: u128,
+    fixed_pos: &[u8; MAX_UNITS],
+    opt_reach: &[Bb; MAX_UNITS],
+    pinned_walk: &[u8; MAX_UNITS],
+    perm_occ: Bb,
+    s_mask_all: Bb,
+    spawn_enter: Bb,
+    inter_pass: Bb,
+    c_repo: u8,
+    c_retreat: u8,
+    can_adj: bool,
+    can_far: bool,
+    can_raise: bool,
+    is_complete: bool,
+    weights: &MatchWeights,
+    mcmf: &mut MiniMcmf,
+    type_sol_cache: &mut TypeSolCache,
+) -> Option<TypeSolution> {
+    let nw = w_indices.len();
+    let ns = s_hexes.len();
     {
-        let mut s_bb_t: Bb = 0;
-        for &h in s_hexes {
-            s_bb_t |= bit(h);
-        }
-        let occ_now = s_mask_all | perm_occ;
-        let mut union_raw: Bb = 0;
-        let raw_starts_arr = &mut mcmf.fp5_raw_starts;
-        let unm_kind = &mut mcmf.fp5_unm_kind;
-        let mut unm_const: Option<i32> = None;
-        let mut unm_uniform = true;
-        let mut forced_count = 0usize;
-
-        for (i, &wi_u8) in w_indices.iter().enumerate() {
-            let wi = wi_u8 as usize;
-            let u = &ctx.units[wi];
-            let rs = if pinned_walk[wi] != NO_CELL {
-                bit(pinned_walk[wi])
-            } else {
-                u.reach_0
-            };
-            raw_starts_arr[i] = rs;
-            union_raw |= rs;
-            if is_complete {
-                if !u.forced_stay && ctx.can_exile_unit(wi) {
-                    let bb = u.has_blink && !u.exhausted;
-                    let c = if bb { 5 } else { 15 };
-                    if let Some(prev) = unm_const {
-                        if prev != c {
-                            unm_uniform = false;
-                            break;
-                        }
-                    } else {
-                        unm_const = Some(c);
-                    }
-                    unm_kind[i] = UnmFast::Exile { blink_bounce: bb };
-                } else {
-                    unm_kind[i] = UnmFast::None;
-                    forced_count += 1;
-                }
-            } else if u.forced_stay {
-                if !has(s_mask_all, u.pos) {
-                    if let Some(prev) = unm_const {
-                        if prev != 0 {
-                            unm_uniform = false;
-                            break;
-                        }
-                    } else {
-                        unm_const = Some(0);
-                    }
-                    unm_kind[i] = UnmFast::UncommittedStay { shift_out: 0 };
-                } else {
-                    unm_kind[i] = UnmFast::None;
-                    forced_count += 1;
-                }
-            } else if (rs & !occ_now) != 0 {
-                if let Some(prev) = unm_const {
-                    if prev != 0 {
-                        unm_uniform = false;
-                        break;
-                    }
-                } else {
-                    unm_const = Some(0);
-                }
-                unm_kind[i] = UnmFast::UncommittedStay { shift_out: 0 };
-            } else if ctx.can_exile_unit(wi) {
-                let bb = u.has_blink && !u.exhausted;
-                if let Some(prev) = unm_const {
-                    if prev != 10 {
-                        unm_uniform = false;
-                        break;
-                    }
-                } else {
-                    unm_const = Some(10);
-                }
-                unm_kind[i] = UnmFast::Exile { blink_bounce: bb };
-            } else {
-                unm_uniform = false;
-                break;
-            }
-        }
-
-        if unm_uniform
-            && (union_raw & s_bb_t) == s_bb_t
-            && (forced_count == 0 || (forced_count == nw && nw == ns))
-        {
-            const NO_MATCH: u8 = 255;
-            let unit_match = &mut mcmf.fp5_unit_match;
-            unit_match[..nw].fill(NO_MATCH);
-            let walk_h_mask = &mut mcmf.fp5_walk_h_mask;
-            let mut rem_h_mask: u64 = if ns == 64 { u64::MAX } else { (1u64 << ns) - 1 };
-            let mut stay_h_mask: u64 = 0;
-
-            for (i, &wi_u8) in w_indices.iter().enumerate() {
-                let rs = raw_starts_arr[i];
-                if (rs & s_bb_t) == 0 {
-                    walk_h_mask[i] = 0;
-                    continue;
-                }
-                let u_pos = ctx.units[wi_u8 as usize].pos;
-                let mut mask = 0u64;
-                let mut stay_j = NO_MATCH;
-                for (j, &h) in s_hexes.iter().enumerate() {
-                    if has(rs, h) {
-                        mask |= 1u64 << j;
-                        if h == u_pos {
-                            stay_j = j as u8;
-                        }
-                    }
-                }
-                walk_h_mask[i] = mask;
-                if stay_j != NO_MATCH {
-                    unit_match[i] = stay_j;
-                    let jb = 1u64 << stay_j;
-                    stay_h_mask |= jb;
-                    rem_h_mask &= !jb;
-                }
-            }
-
-            let mut fp5_ok = true;
-            let mut matched_0_h_mask: u64 = 0;
-            if rem_h_mask != 0 && stay_h_mask == 0 {
-                // Replicate Pass-0's exact first augmentation (highest `H` reached by highest `U`).
-                let top_h = 63 - rem_h_mask.leading_zeros() as usize;
-                let top_hb = 1u64 << top_h;
-                let mut p0_u = usize::MAX;
-                for i in (0..nw).rev() {
-                    if (walk_h_mask[i] & top_hb) != 0 {
-                        p0_u = i;
-                        break;
-                    }
-                }
-                if p0_u != usize::MAX {
-                    unit_match[p0_u] = top_h as u8;
-                    rem_h_mask &= !top_hb;
-                    matched_0_h_mask |= top_hb;
-                } else {
-                    fp5_ok = false;
-                }
-            }
-
-            if fp5_ok && rem_h_mask != 0 {
-                for i in (0..nw).rev() {
-                    if unit_match[i] != NO_MATCH {
-                        continue;
-                    }
-                    let u_zero_h = walk_h_mask[i] & !stay_h_mask;
-                    let avail = u_zero_h & rem_h_mask;
-                    if avail == 0 {
-                        if (u_zero_h & matched_0_h_mask) == 0 {
-                            continue;
-                        }
-                        fp5_ok = false;
-                        break;
-                    }
-                    let best_j = 63 - avail.leading_zeros() as usize;
-                    let above_mask = if best_j < 63 { !0u64 << (best_j + 1) } else { 0 };
-                    if (rem_h_mask & above_mask) == 0
-                        || (u_zero_h & matched_0_h_mask & above_mask) == 0
-                    {
-                        unit_match[i] = best_j as u8;
-                        let jb = 1u64 << best_j;
-                        rem_h_mask &= !jb;
-                        matched_0_h_mask |= jb;
-                        if rem_h_mask == 0 {
-                            break;
-                        }
-                    } else {
-                        fp5_ok = false;
-                        break;
-                    }
-                }
-            }
-
-            if fp5_ok && rem_h_mask == 0 {
-                #[cfg(test)]
-                SST_FP5_HITS.with(|c| c.set(c.get() + 1));
-                let mut unit_actions = SmallList::new((0, UnitChoice::UncommittedStay));
-                let mut blink_exiles = 0u8;
-                let mut exiled_mask_t = 0u32;
-                for (i, &wi_u8) in w_indices.iter().enumerate() {
-                    let mj = unit_match[i];
-                    if mj != NO_MATCH {
-                        unit_actions.push((wi_u8, UnitChoice::Walk(s_hexes[mj as usize])));
-                    } else {
-                        match unm_kind[i] {
-                            UnmFast::None => return None,
-                            UnmFast::Exile { blink_bounce } => {
-                                if blink_bounce {
-                                    blink_exiles = blink_exiles.saturating_add(1);
-                                }
-                                let wi = wi_u8 as usize;
-                                if ctx.units[wi].base_minion_idx < 32 {
-                                    exiled_mask_t |= 1u32 << ctx.units[wi].base_minion_idx;
-                                }
-                                unit_actions.push((wi_u8, UnitChoice::Exile { blink_bounce }));
-                            }
-                            UnmFast::UncommittedStay { .. } => {
-                                unit_actions.push((wi_u8, UnitChoice::UncommittedStay));
-                            }
-                        }
-                    }
-                }
-                return Some(TypeSolution {
-                    utype,
-                    unit_actions,
-                    fresh_spawns: SmallList::new(FreshNeed::EMPTY),
-                    repo_steps: 0,
-                    retreat_steps: 0,
-                    adj_grants: 0,
-                    far_grants: 0,
-                    raise_d1: 0,
-                    raise_d2: 0,
-                    gold_spent: 0,
-                    reinf_after: ctx.reinf_0[slot].saturating_add(blink_exiles),
-                    exiled_mask_t,
-                });
-            }
-        }
-    }
-
-    // Fast Path 6A (`nw == 1 && ns >= 3 && ns <= 64`) & Fast Path 6B (`nw == 2 && ns >= 3 &&
-    // ns <= 64 && !can_raise`): exact O(ns) closed-form solvers bypassing `TypeSolKey` hashing,
-    // `TypeSolCache`, and `MiniMcmf::push_negative_cost_flows` with bit-for-bit parity to
-    // `3bf4fdb` (falling through only on rare non-greedy multi-way ties!).
-    #[cfg(test)]
-    let fp6_enabled = sst_fp6_enabled();
-    #[cfg(not(test))]
-    let fp6_enabled = true;
-    if fp6_enabled && ns >= 3 && ns <= 64 && (nw == 1 || (nw == 2 && !can_raise)) {
         let mut s_bb_t: Bb = 0;
         for &h in s_hexes {
             s_bb_t |= bit(h);
@@ -7610,6 +8014,41 @@ fn solve_single_type(
                     );
                 }
             }
+            let pre = Fp6Precomp {
+                s_bb_t,
+                fn_opt: &fn_opt[..ns],
+                fr_opt: &fr_opt[..ns],
+                unm: [unm0, UnmFast::None],
+                unm_c: [unm_c0, 0],
+                mc: [&mc0[..ns], &[]],
+                mtag: [&mtag0[..ns], &[]],
+            };
+            return solve_single_type_slow(
+                ctx,
+                utype,
+                slot,
+                w_indices,
+                s_hexes,
+                cover,
+                spawn_grant_mask,
+                fixed_pos,
+                opt_reach,
+                pinned_walk,
+                perm_occ,
+                s_mask_all,
+                spawn_enter,
+                inter_pass,
+                c_repo,
+                c_retreat,
+                can_adj,
+                can_far,
+                can_raise,
+                is_complete,
+                weights,
+                mcmf,
+                type_sol_cache,
+                Some(&pre),
+            );
         } else {
             // Fast Path 6B: `nw == 2 && ns >= 3 && ns <= 64 && !can_raise`.
             if missing_fn >= 3 || sup_cap < ns - 2 {
@@ -7949,9 +8388,76 @@ fn solve_single_type(
                     0,
                 );
             }
+            let pre = Fp6Precomp {
+                s_bb_t,
+                fn_opt: &fn_opt[..ns],
+                fr_opt: &fr_opt[..ns],
+                unm: [unm0, unm1],
+                unm_c: [unm_c0, unm_c1],
+                mc: [&mc0[..ns], &mc1[..ns]],
+                mtag: [&mtag0[..ns], &mtag1[..ns]],
+            };
+            return solve_single_type_slow(
+                ctx,
+                utype,
+                slot,
+                w_indices,
+                s_hexes,
+                cover,
+                spawn_grant_mask,
+                fixed_pos,
+                opt_reach,
+                pinned_walk,
+                perm_occ,
+                s_mask_all,
+                spawn_enter,
+                inter_pass,
+                c_repo,
+                c_retreat,
+                can_adj,
+                can_far,
+                can_raise,
+                is_complete,
+                weights,
+                mcmf,
+                type_sol_cache,
+                Some(&pre),
+            );
         }
     }
+}
 
+/// Outlined `TypeSolCache` + `MiniMcmf` slow path keeping `solve_single_type` FP1..FP5 hot in L1i.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn solve_single_type_slow(
+    ctx: &PcbCtx,
+    utype: Unit,
+    slot: usize,
+    w_indices: &[u8],
+    s_hexes: &[u8],
+    cover: &CoverMasks,
+    spawn_grant_mask: u128,
+    fixed_pos: &[u8; MAX_UNITS],
+    opt_reach: &[Bb; MAX_UNITS],
+    pinned_walk: &[u8; MAX_UNITS],
+    perm_occ: Bb,
+    s_mask_all: Bb,
+    spawn_enter: Bb,
+    inter_pass: Bb,
+    c_repo: u8,
+    c_retreat: u8,
+    can_adj: bool,
+    can_far: bool,
+    can_raise: bool,
+    is_complete: bool,
+    weights: &MatchWeights,
+    mcmf: &mut MiniMcmf,
+    type_sol_cache: &mut TypeSolCache,
+    fp6_precomp: Option<&Fp6Precomp<'_>>,
+) -> Option<TypeSolution> {
+    let nw = w_indices.len();
+    let ns = s_hexes.len();
     // Check exact thread-local cache eligibility (skip only if a blink-respawn-eligible unit
     // that also affects spawn cover is present, or >32 existing units, or >4 pinned units).
     let mut has_cover_blink_respawn_u = false;
@@ -7999,10 +8505,15 @@ fn solve_single_type(
         if too_many_pins {
             None
         } else {
-            let mut s_bb_t: Bb = 0;
-            for &h in s_hexes {
-                s_bb_t |= bit(h);
-            }
+            let s_bb_t: Bb = if let Some(pre) = fp6_precomp {
+                pre.s_bb_t
+            } else {
+                let mut m: Bb = 0;
+                for &h in s_hexes {
+                    m |= bit(h);
+                }
+                m
+            };
             let mut unm_sig = 0u64;
             let mut needs_full_s_mask = false;
             let mut any_unit_can_shift = false;
@@ -8045,21 +8556,6 @@ fn solve_single_type(
                 }
             }
             let s_sp_enter = s_bb_t & spawn_enter;
-            let cover_zone: Bb = if ctx.allow_spawn {
-                let mut zone = s_sp_enter;
-                if c_repo > 0 && zone != 0 {
-                    for _ in 0..c_repo {
-                        let nxt = zone | (dilate(zone) & inter_pass);
-                        if nxt == zone {
-                            break;
-                        }
-                        zone = nxt;
-                    }
-                }
-                zone
-            } else {
-                0
-            };
 
             #[cfg(test)]
             let canon_w_enabled = type_sol_canon_weights_enabled();
@@ -8069,6 +8565,7 @@ fn solve_single_type(
             let (
                 canon_w,
                 eff_cover_zone,
+                spawn_needs_repo_pzone,
                 key_cov_free_fixed,
                 key_cov_free_all,
                 key_cov_adj,
@@ -8095,6 +8592,28 @@ fn solve_single_type(
                     can_raise && ctx.allow_spawn && ctx.budget.c_raise > 0 && s_sp_enter != 0;
 
                 let all_s_free_fixed = (s_sp_enter & !cover.free_fixed) == 0;
+                let norm_needs_no_repo = !has_norm_spawn_path || all_s_free_fixed;
+                let raise_direct_no_repo = !has_raise_sup_raw
+                    || ((s_sp_enter & !cover.raise_d1) == 0
+                        && (!can_far || (s_sp_enter & !cover.raise_d2) == 0));
+
+                // Defer multi-step `cover_zone` dilate when no fresh/raise spawn path can shift!
+                let cover_zone: Bb = if !has_norm_spawn_path && !has_raise_sup_raw {
+                    0
+                } else if c_repo == 0 || (norm_needs_no_repo && raise_direct_no_repo) {
+                    s_sp_enter
+                } else {
+                    let mut zone = s_sp_enter;
+                    for _ in 0..c_repo {
+                        let nxt = zone | (dilate(zone) & inter_pass);
+                        if nxt == zone {
+                            break;
+                        }
+                        zone = nxt;
+                    }
+                    zone
+                };
+
                 let cov_free_fixed_raw = if has_norm_spawn_path {
                     cover.free_fixed & cover_zone
                 } else {
@@ -8128,21 +8647,29 @@ fn solve_single_type(
                     0
                 };
 
-                let norm_needs_no_repo = !has_norm_spawn_path || all_s_free_fixed;
                 let raise_needs_no_repo = !has_raise_sup_raw
                     || ((cov_r1_raw == 0 || (s_sp_enter & !cover.raise_d1) == 0)
                         && (cov_r2_raw == 0 || (s_sp_enter & !cover.raise_d2) == 0));
 
                 let mut cw = *weights;
                 cw.max_repo_cap = c_repo;
-                let mut eff_cz = cover_zone;
-                if c_repo == 0 || (!any_unit_can_shift && norm_needs_no_repo && raise_needs_no_repo)
-                {
+                let spawn_no_repo = norm_needs_no_repo && raise_needs_no_repo;
+                #[cfg(test)]
+                if c_repo > 0 && any_unit_can_shift && spawn_no_repo {
+                    TYPE_SOL_KEY_SHIFT_SPAWN_NO_REPO_HITS.with(|c| c.set(c.get() + 1));
+                }
+                let eff_cz = if spawn_no_repo {
+                    if has_norm_spawn_path || has_raise_sup_raw {
+                        s_sp_enter
+                    } else {
+                        0
+                    }
+                } else {
+                    cover_zone
+                };
+                if c_repo == 0 || (!any_unit_can_shift && spawn_no_repo) {
                     cw.max_repo_cap = 0;
                     cw.w_repo = 0;
-                    if norm_needs_no_repo && raise_needs_no_repo {
-                        eff_cz = if ctx.allow_spawn { s_sp_enter } else { 0 };
-                    }
                 }
                 let k_ff = cov_free_fixed_raw & eff_cz;
                 let k_fa = cov_free_all_raw & eff_cz;
@@ -8192,11 +8719,37 @@ fn solve_single_type(
                 if !has_norm_spawn_path || (k_fa & !k_ff) == 0 {
                     cw.w_opt_free_pen = 0;
                 }
-                (cw, eff_cz, k_ff, k_fa, k_adj, k_far, k_r1, k_r2)
+                (
+                    cw,
+                    eff_cz,
+                    !spawn_no_repo,
+                    k_ff,
+                    k_fa,
+                    k_adj,
+                    k_far,
+                    k_r1,
+                    k_r2,
+                )
             } else {
+                let cover_zone: Bb = if ctx.allow_spawn {
+                    let mut zone = s_sp_enter;
+                    if c_repo > 0 && zone != 0 {
+                        for _ in 0..c_repo {
+                            let nxt = zone | (dilate(zone) & inter_pass);
+                            if nxt == zone {
+                                break;
+                            }
+                            zone = nxt;
+                        }
+                    }
+                    zone
+                } else {
+                    0
+                };
                 (
                     *weights,
                     cover_zone,
+                    ctx.allow_spawn,
                     cover.free_fixed & cover_zone,
                     cover.free_all & cover_zone,
                     if can_adj {
@@ -8236,22 +8789,20 @@ fn solve_single_type(
             } else {
                 let eff_c_repo = canon_w.max_repo_cap;
                 let eff_c_retreat = if canon_w.allow_retreat { c_retreat } else { 0 };
-                let mut pzone: Bb = if ctx.allow_spawn && eff_c_repo > 0 {
+                let mut pzone: Bb = if spawn_needs_repo_pzone && eff_c_repo > 0 && s_sp_enter != 0 {
                     let mut z = s_sp_enter;
-                    if z != 0 {
-                        for _ in 0..eff_c_repo {
-                            let nxt = z | (dilate(z) & spawn_enter);
-                            if nxt == z {
-                                break;
-                            }
-                            z = nxt;
+                    for _ in 0..eff_c_repo {
+                        let nxt = z | (dilate(z) & spawn_enter);
+                        if nxt == z {
+                            break;
                         }
+                        z = nxt;
                     }
                     z
                 } else {
                     0
                 };
-                if (perm_occ & !pzone) != 0 {
+                if (eff_c_repo | eff_c_retreat) != 0 && (perm_occ & !pzone) != 0 {
                     let mut prev_key: (Bb, u8) = (0, 0);
                     let mut prev_z: Bb = 0;
                     for &wi_u8 in w_indices {
@@ -8395,114 +8946,239 @@ fn solve_single_type(
         // and UnmatchedSink. Because `SRC -> U(i)` and `H(j) -> SNK` both have cap 1, emitting only the
         // minimum-cost parallel edge `(u_base + i, h_base + j)` is 100% flow- and cost-identical!
         // Uses ONE forward shift BFS per unit `i` across all `s_hexes` instead of per-(unit, target) BFS!
-        let mut s_bb_all_t: Bb = 0;
-        for &h in s_hexes {
-            s_bb_all_t |= bit(h);
-        }
         let mut non_forced_unmatched_cap = 0u8;
         let mut forced_units_cnt = 0usize;
 
-        for (i, &wi_u8) in w_indices.iter().enumerate() {
-            let wi = wi_u8 as usize;
-            let u = &ctx.units[wi];
-            let raw_starts = if pinned_walk[wi] != NO_CELL {
-                bit(pinned_walk[wi])
-            } else {
-                u.reach_0
-            };
-            let shift_starts = (raw_starts & !perm_occ) | (raw_starts & bit(u.pos));
-            let u_inter_pass = u.enter_bb & !perm_occ;
-            let max_sh = c_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
-            let can_blink_u = weights.allow_blink_respawn
-                && u.has_blink
-                && !u.exhausted
-                && ctx.can_exile_unit(wi)
-                && ctx.allow_spawn
-                && !u.forced_stay;
-
-            // Single-pass per-unit shift BFS covering ALL non-walked target hexes at once.
-            let rem_sh = (s_bb_all_t & !raw_starts) & u.enter_bb;
-            let mut sh_reached: Bb = 0;
-            let mut max_sh_hit = 0u8;
-            if rem_sh != 0 && max_sh > 0 && !u.forced_stay {
-                mcmf.shift_steps_buf[..ns].fill(0);
-                let mut front = shift_starts;
-                for step in 1..=max_sh {
-                    let nxt = dilate(front) & u.enter_bb;
-                    let new_hits = (nxt & rem_sh) & !sh_reached;
-                    if new_hits != 0 {
-                        sh_reached |= new_hits;
-                        max_sh_hit = step;
-                        for (j, &h) in s_hexes.iter().enumerate() {
-                            if has(new_hits, h) {
-                                mcmf.shift_steps_buf[j] = step;
-                            }
-                        }
-                        if sh_reached == rem_sh {
-                            break;
-                        }
-                    }
-                    front = nxt & u_inter_pass;
-                    if front == 0 {
-                        break;
-                    }
-                }
-            }
-
-            let pos_dil = dilate(bit(u.pos));
-            let mut pos_ring_reached: Bb = 0;
-            if max_sh_hit >= 2 {
-                mcmf.pos_step_buf[..ns].fill(0);
-                let mut need_pos: Bb = 0;
+        if let Some(pre) = fp6_precomp {
+            #[cfg(test)]
+            SST_FP6_PRECOMP_HITS.with(|c| c.set(c.get() + 1));
+            for (i, &wi_u8) in w_indices.iter().enumerate() {
+                let ui_node = u_base + i;
+                let edges_before_u = mcmf.fwd_edges.len();
+                let mc_i = pre.mc[i];
+                let mtag_i = pre.mtag[i];
                 for (j, &h) in s_hexes.iter().enumerate() {
-                    if mcmf.shift_steps_buf[j] >= 2 {
-                        need_pos |= bit(h);
-                    }
-                }
-                if need_pos != 0 {
-                    let mut pfront = bit(u.pos);
-                    for step in 1..=max_sh_hit {
-                        let nxt = dilate(pfront) & u.enter_bb;
-                        let new_hits = (nxt & need_pos) & !pos_ring_reached;
-                        if new_hits != 0 {
-                            pos_ring_reached |= new_hits;
-                            for (j, &h) in s_hexes.iter().enumerate() {
-                                if has(new_hits, h) {
-                                    mcmf.pos_step_buf[j] = step;
-                                }
-                            }
-                            if pos_ring_reached == need_pos {
-                                break;
-                            }
-                        }
-                        pfront = nxt & u_inter_pass;
-                        if pfront == 0 {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            let edges_before_u = mcmf.fwd_edges.len();
-            let stay_cost = if u.reach_0 == bit(u.pos) { -2 } else { -1 };
-            let ui_node = u_base + i;
-            if !can_blink_u {
-                let walk_hits = raw_starts & s_bb_all_t;
-                if walk_hits == s_bb_all_t {
-                    for (j, &h) in s_hexes.iter().enumerate() {
-                        let walk_cost = if h == u.pos { stay_cost } else { 0 };
-                        mcmf.add_edge_layered_cap1(
-                            ui_node,
-                            h_base + j,
-                            walk_cost,
-                            FlowTag::Walk {
+                    let c = mc_i[j];
+                    if c != i32::MAX {
+                        let tag = match mtag_i[j] {
+                            MatchFast::Walk => FlowTag::Walk {
                                 unit: wi_u8,
                                 dest: h,
                             },
-                        );
+                            MatchFast::Shift {
+                                steps,
+                                retreats,
+                                repos,
+                            } => FlowTag::Shift {
+                                unit: wi_u8,
+                                dest: h,
+                                steps,
+                                retreats,
+                                repos,
+                            },
+                            MatchFast::BlinkRespawn {
+                                spawn_hex,
+                                cover: cc,
+                                repo_steps: rk,
+                            } => FlowTag::BlinkRespawn {
+                                unit: wi_u8,
+                                dest: h,
+                                spawn_hex,
+                                cover: cc,
+                                repo_steps: rk,
+                            },
+                        };
+                        mcmf.add_edge_layered_cap1(ui_node, h_base + j, c, tag);
                     }
-                } else if sh_reached == 0 {
-                    if walk_hits != 0 {
+                }
+                match pre.unm[i] {
+                    UnmFast::None => {
+                        forced_units_cnt += 1;
+                        if mcmf.fwd_edges.len() == edges_before_u || forced_units_cnt > ns {
+                            break 'solve_mcmf None;
+                        }
+                    }
+                    UnmFast::Exile { blink_bounce } => {
+                        mcmf.add_edge_layered_cap1(
+                            ui_node,
+                            unm_snk,
+                            pre.unm_c[i],
+                            FlowTag::Exile {
+                                unit: wi_u8,
+                                blink_bounce,
+                            },
+                        );
+                        non_forced_unmatched_cap += 1;
+                    }
+                    UnmFast::UncommittedStay { shift_out } => {
+                        mcmf.add_edge_layered_cap1(
+                            ui_node,
+                            unm_snk,
+                            pre.unm_c[i],
+                            FlowTag::UncommittedStay {
+                                unit: wi_u8,
+                                shift_out,
+                            },
+                        );
+                        non_forced_unmatched_cap += 1;
+                    }
+                }
+            }
+
+            if has_type_sup || has_raise_sup {
+                for (j, &h) in s_hexes.iter().enumerate() {
+                    if has_type_sup {
+                        if let Some((c, hsp, cc, k)) = pre.fn_opt[j] {
+                            mcmf.add_edge_layered_cap1(
+                                type_sup,
+                                h_base + j,
+                                c,
+                                FlowTag::FreshSpawn {
+                                    dest: h,
+                                    spawn_hex: hsp,
+                                    cover: cc,
+                                    repo_steps: k,
+                                },
+                            );
+                        }
+                    }
+                    if has_raise_sup {
+                        if let Some((c, hsp, dist2, k)) = pre.fr_opt[j] {
+                            mcmf.add_edge_layered_cap1(
+                                raise_sup,
+                                h_base + j,
+                                c,
+                                FlowTag::RaiseZombie {
+                                    dest: h,
+                                    spawn_hex: hsp,
+                                    dist2,
+                                    repo_steps: k,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut s_bb_all_t: Bb = 0;
+            for &h in s_hexes {
+                s_bb_all_t |= bit(h);
+            }
+            for (i, &wi_u8) in w_indices.iter().enumerate() {
+                let wi = wi_u8 as usize;
+                let u = &ctx.units[wi];
+                let raw_starts = if pinned_walk[wi] != NO_CELL {
+                    bit(pinned_walk[wi])
+                } else {
+                    u.reach_0
+                };
+                let shift_starts = (raw_starts & !perm_occ) | (raw_starts & bit(u.pos));
+                let u_inter_pass = u.enter_bb & !perm_occ;
+                let max_sh = c_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
+                let can_blink_u = weights.allow_blink_respawn
+                    && u.has_blink
+                    && !u.exhausted
+                    && ctx.can_exile_unit(wi)
+                    && ctx.allow_spawn
+                    && !u.forced_stay;
+
+                // Single-pass per-unit shift BFS covering ALL non-walked target hexes at once.
+                let rem_sh = (s_bb_all_t & !raw_starts) & u.enter_bb;
+                let mut sh_reached: Bb = 0;
+                let mut max_sh_hit = 0u8;
+                if rem_sh != 0 && max_sh > 0 && !u.forced_stay {
+                    let mut front = shift_starts;
+                    for step in 1..=max_sh {
+                        let nxt = dilate(front) & u.enter_bb;
+                        let new_hits = (nxt & rem_sh) & !sh_reached;
+                        if new_hits != 0 {
+                            sh_reached |= new_hits;
+                            max_sh_hit = step;
+                            for (j, &h) in s_hexes.iter().enumerate() {
+                                if has(new_hits, h) {
+                                    mcmf.shift_steps_buf[j] = step;
+                                }
+                            }
+                            if sh_reached == rem_sh {
+                                break;
+                            }
+                        }
+                        front = nxt & u_inter_pass;
+                        if front == 0 {
+                            break;
+                        }
+                    }
+                }
+
+                let pos_dil = dilate(bit(u.pos));
+                let mut pos_ring_reached: Bb = 0;
+                if max_sh_hit >= 2 {
+                    let mut need_pos: Bb = 0;
+                    for (j, &h) in s_hexes.iter().enumerate() {
+                        if has(sh_reached, h) && mcmf.shift_steps_buf[j] >= 2 {
+                            need_pos |= bit(h);
+                        }
+                    }
+                    if need_pos != 0 {
+                        let mut pfront = bit(u.pos);
+                        for step in 1..=max_sh_hit {
+                            let nxt = dilate(pfront) & u.enter_bb;
+                            let new_hits = (nxt & need_pos) & !pos_ring_reached;
+                            if new_hits != 0 {
+                                pos_ring_reached |= new_hits;
+                                for (j, &h) in s_hexes.iter().enumerate() {
+                                    if has(new_hits, h) {
+                                        mcmf.pos_step_buf[j] = step;
+                                    }
+                                }
+                                if pos_ring_reached == need_pos {
+                                    break;
+                                }
+                            }
+                            pfront = nxt & u_inter_pass;
+                            if pfront == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let edges_before_u = mcmf.fwd_edges.len();
+                let stay_cost = if u.reach_0 == bit(u.pos) { -2 } else { -1 };
+                let ui_node = u_base + i;
+                if !can_blink_u {
+                    let walk_hits = raw_starts & s_bb_all_t;
+                    if walk_hits == s_bb_all_t {
+                        for (j, &h) in s_hexes.iter().enumerate() {
+                            let walk_cost = if h == u.pos { stay_cost } else { 0 };
+                            mcmf.add_edge_layered_cap1(
+                                ui_node,
+                                h_base + j,
+                                walk_cost,
+                                FlowTag::Walk {
+                                    unit: wi_u8,
+                                    dest: h,
+                                },
+                            );
+                        }
+                    } else if sh_reached == 0 {
+                        if walk_hits != 0 {
+                            for (j, &h) in s_hexes.iter().enumerate() {
+                                if has(walk_hits, h) {
+                                    let walk_cost = if h == u.pos { stay_cost } else { 0 };
+                                    mcmf.add_edge_layered_cap1(
+                                        ui_node,
+                                        h_base + j,
+                                        walk_cost,
+                                        FlowTag::Walk {
+                                            unit: wi_u8,
+                                            dest: h,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    } else {
                         for (j, &h) in s_hexes.iter().enumerate() {
                             if has(walk_hits, h) {
                                 let walk_cost = if h == u.pos { stay_cost } else { 0 };
@@ -8515,23 +9191,51 @@ fn solve_single_type(
                                         dest: h,
                                     },
                                 );
+                            } else if has(sh_reached, h) {
+                                let steps = mcmf.shift_steps_buf[j];
+                                if steps >= 1 {
+                                    let max_ret =
+                                        if u.attacked { steps.min(c_retreat) } else { 0 };
+                                    let min_repo = steps - max_ret;
+                                    if min_repo <= c_repo {
+                                        let needs_walk = if steps == 1 {
+                                            !has(pos_dil, h)
+                                        } else {
+                                            !(has(pos_ring_reached, h)
+                                                && mcmf.pos_step_buf[j] == steps)
+                                        };
+                                        let best_c = i32::from(max_ret) * weights.w_retreat
+                                            + i32::from(min_repo) * weights.w_repo
+                                            + i32::from(needs_walk);
+                                        mcmf.add_edge_layered_cap1(
+                                            ui_node,
+                                            h_base + j,
+                                            best_c,
+                                            FlowTag::Shift {
+                                                unit: wi_u8,
+                                                dest: h,
+                                                steps,
+                                                retreats: max_ret,
+                                                repos: min_repo,
+                                            },
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
                 } else {
+                    let mut any_blink_can_improve = false;
                     for (j, &h) in s_hexes.iter().enumerate() {
-                        if has(walk_hits, h) {
-                            let walk_cost = if h == u.pos { stay_cost } else { 0 };
-                            mcmf.add_edge_layered_cap1(
-                                ui_node,
-                                h_base + j,
-                                walk_cost,
-                                FlowTag::Walk {
-                                    unit: wi_u8,
-                                    dest: h,
-                                },
-                            );
-                        } else {
+                        let mut best_c = i32::MAX;
+                        let mut best_tag = FlowTag::None;
+                        if has(raw_starts, h) {
+                            best_c = if h == u.pos { stay_cost } else { 0 };
+                            best_tag = FlowTag::Walk {
+                                unit: wi_u8,
+                                dest: h,
+                            };
+                        } else if has(sh_reached, h) {
                             let steps = mcmf.shift_steps_buf[j];
                             if steps >= 1 {
                                 let max_ret = if u.attacked { steps.min(c_retreat) } else { 0 };
@@ -8540,272 +9244,238 @@ fn solve_single_type(
                                     let needs_walk = if steps == 1 {
                                         !has(pos_dil, h)
                                     } else {
-                                        mcmf.pos_step_buf[j] != steps
+                                        !(has(pos_ring_reached, h)
+                                            && mcmf.pos_step_buf[j] == steps)
                                     };
-                                    let best_c = i32::from(max_ret) * weights.w_retreat
+                                    best_c = i32::from(max_ret) * weights.w_retreat
                                         + i32::from(min_repo) * weights.w_repo
                                         + i32::from(needs_walk);
-                                    mcmf.add_edge_layered_cap1(
-                                        ui_node,
-                                        h_base + j,
-                                        best_c,
-                                        FlowTag::Shift {
-                                            unit: wi_u8,
-                                            dest: h,
-                                            steps,
-                                            retreats: max_ret,
-                                            repos: min_repo,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                let mut any_blink_can_improve = false;
-                for (j, &h) in s_hexes.iter().enumerate() {
-                    let mut best_c = i32::MAX;
-                    let mut best_tag = FlowTag::None;
-                    if has(raw_starts, h) {
-                        best_c = if h == u.pos { stay_cost } else { 0 };
-                        best_tag = FlowTag::Walk {
-                            unit: wi_u8,
-                            dest: h,
-                        };
-                    } else if sh_reached != 0 {
-                        let steps = mcmf.shift_steps_buf[j];
-                        if steps >= 1 {
-                            let max_ret = if u.attacked { steps.min(c_retreat) } else { 0 };
-                            let min_repo = steps - max_ret;
-                            if min_repo <= c_repo {
-                                let needs_walk = if steps == 1 {
-                                    !has(pos_dil, h)
-                                } else {
-                                    mcmf.pos_step_buf[j] != steps
-                                };
-                                best_c = i32::from(max_ret) * weights.w_retreat
-                                    + i32::from(min_repo) * weights.w_repo
-                                    + i32::from(needs_walk);
-                                best_tag = FlowTag::Shift {
-                                    unit: wi_u8,
-                                    dest: h,
-                                    steps,
-                                    retreats: max_ret,
-                                    repos: min_repo,
-                                };
-                            }
-                        }
-                    }
-                    mcmf.unit_edge_cost[j] = best_c;
-                    mcmf.unit_edge_tag[j] = best_tag;
-                    if best_c >= weights.w_blink {
-                        any_blink_can_improve = true;
-                    }
-                }
-                if any_blink_can_improve {
-                    let affects_cover = u.native_spawn
-                        || ((spawn_grant_mask & (1u128 << wi)) != 0)
-                        || (u.banner_ok && (can_adj || can_far));
-                    let cov_wo = if affects_cover {
-                        compute_cover_masks(ctx, spawn_grant_mask, fixed_pos, opt_reach, Some(wi))
-                    } else {
-                        *cover
-                    };
-                    for (j, &h) in s_hexes.iter().enumerate() {
-                        if mcmf.unit_edge_cost[j] >= weights.w_blink {
-                            if let Some((c, hsp, cc, k)) = best_fresh_norm_for_dest::<false>(
-                                h,
-                                &cov_wo,
-                                spawn_enter,
-                                inter_pass,
-                                c_repo,
-                                s_mask_all,
-                                can_adj,
-                                can_far,
-                                weights,
-                            ) {
-                                let bc = weights.w_blink + c;
-                                if bc <= mcmf.unit_edge_cost[j] {
-                                    mcmf.unit_edge_cost[j] = bc;
-                                    mcmf.unit_edge_tag[j] = FlowTag::BlinkRespawn {
+                                    best_tag = FlowTag::Shift {
                                         unit: wi_u8,
                                         dest: h,
-                                        spawn_hex: hsp,
-                                        cover: cc,
-                                        repo_steps: k,
+                                        steps,
+                                        retreats: max_ret,
+                                        repos: min_repo,
                                     };
                                 }
                             }
                         }
+                        mcmf.unit_edge_cost[j] = best_c;
+                        mcmf.unit_edge_tag[j] = best_tag;
+                        if best_c >= weights.w_blink {
+                            any_blink_can_improve = true;
+                        }
+                    }
+                    if any_blink_can_improve {
+                        let affects_cover = u.native_spawn
+                            || ((spawn_grant_mask & (1u128 << wi)) != 0)
+                            || (u.banner_ok && (can_adj || can_far));
+                        let cov_wo = if affects_cover {
+                            compute_cover_masks(
+                                ctx,
+                                spawn_grant_mask,
+                                fixed_pos,
+                                opt_reach,
+                                Some(wi),
+                            )
+                        } else {
+                            *cover
+                        };
+                        for (j, &h) in s_hexes.iter().enumerate() {
+                            if mcmf.unit_edge_cost[j] >= weights.w_blink {
+                                if let Some((c, hsp, cc, k)) = best_fresh_norm_for_dest::<false>(
+                                    h,
+                                    &cov_wo,
+                                    spawn_enter,
+                                    inter_pass,
+                                    c_repo,
+                                    s_mask_all,
+                                    can_adj,
+                                    can_far,
+                                    weights,
+                                ) {
+                                    let bc = weights.w_blink + c;
+                                    if bc <= mcmf.unit_edge_cost[j] {
+                                        mcmf.unit_edge_cost[j] = bc;
+                                        mcmf.unit_edge_tag[j] = FlowTag::BlinkRespawn {
+                                            unit: wi_u8,
+                                            dest: h,
+                                            spawn_hex: hsp,
+                                            cover: cc,
+                                            repo_steps: k,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for j in 0..ns {
+                        let c = mcmf.unit_edge_cost[j];
+                        if c != i32::MAX {
+                            let t = mcmf.unit_edge_tag[j];
+                            mcmf.add_edge_layered_cap1(ui_node, h_base + j, c, t);
+                        }
                     }
                 }
-                for j in 0..ns {
-                    let c = mcmf.unit_edge_cost[j];
-                    if c != i32::MAX {
-                        let t = mcmf.unit_edge_tag[j];
-                        mcmf.add_edge_layered_cap1(ui_node, h_base + j, c, t);
-                    }
-                }
-            }
 
-            // Unmatched edge `U(i) -> unm_snk`: exile (complete) or uncommitted stay / exile (partial).
-            let mut has_unm_edge = false;
-            if is_complete {
-                if !u.forced_stay && ctx.can_exile_unit(wi) {
-                    let bb = u.has_blink && !u.exhausted;
-                    let ex_cost = if bb { 5 } else { 15 };
-                    mcmf.add_edge_layered_cap1(
-                        ui_node,
-                        unm_snk,
-                        ex_cost,
-                        FlowTag::Exile {
-                            unit: wi_u8,
-                            blink_bounce: bb,
-                        },
-                    );
-                    non_forced_unmatched_cap += 1;
-                    has_unm_edge = true;
-                }
-            } else if u.forced_stay {
-                if !has(s_mask_all, u.pos) {
-                    mcmf.add_edge_layered_cap1(
-                        ui_node,
-                        unm_snk,
-                        0,
-                        FlowTag::UncommittedStay {
-                            unit: wi_u8,
-                            shift_out: 0,
-                        },
-                    );
-                    non_forced_unmatched_cap += 1;
-                    has_unm_edge = true;
-                }
-            } else {
-                let occ_now = s_mask_all | perm_occ;
-                if (raw_starts & !occ_now) != 0 {
-                    mcmf.add_edge_layered_cap1(
-                        ui_node,
-                        unm_snk,
-                        0,
-                        FlowTag::UncommittedStay {
-                            unit: wi_u8,
-                            shift_out: 0,
-                        },
-                    );
-                    non_forced_unmatched_cap += 1;
-                    has_unm_edge = true;
-                } else if ctx.can_exile_unit(wi) {
-                    let bb = u.has_blink && !u.exhausted;
-                    mcmf.add_edge_layered_cap1(
-                        ui_node,
-                        unm_snk,
-                        10,
-                        FlowTag::Exile {
-                            unit: wi_u8,
-                            blink_bounce: bb,
-                        },
-                    );
-                    non_forced_unmatched_cap += 1;
-                    has_unm_edge = true;
-                } else if max_sh > 0 {
-                    let mut front = shift_starts;
-                    let mut found_k = 0u8;
-                    for step in 1..=max_sh {
-                        let nxt = dilate(front) & u.enter_bb;
-                        if (nxt & !occ_now) != 0 {
-                            found_k = step;
-                            break;
-                        }
-                        front = nxt & u_inter_pass;
-                        if front == 0 {
-                            break;
-                        }
-                    }
-                    if found_k > 0 {
-                        let c = i32::from(found_k)
-                            * if u.attacked && c_retreat > 0 {
-                                weights.w_retreat
-                            } else {
-                                weights.w_repo
-                            };
+                // Unmatched edge `U(i) -> unm_snk`: exile (complete) or uncommitted stay / exile (partial).
+                let mut has_unm_edge = false;
+                if is_complete {
+                    if !u.forced_stay && ctx.can_exile_unit(wi) {
+                        let bb = u.has_blink && !u.exhausted;
+                        let ex_cost = if bb { 5 } else { 15 };
                         mcmf.add_edge_layered_cap1(
                             ui_node,
                             unm_snk,
-                            c,
-                            FlowTag::UncommittedStay {
+                            ex_cost,
+                            FlowTag::Exile {
                                 unit: wi_u8,
-                                shift_out: found_k,
+                                blink_bounce: bb,
                             },
                         );
                         non_forced_unmatched_cap += 1;
                         has_unm_edge = true;
                     }
-                }
-            }
-            if !has_unm_edge {
-                forced_units_cnt += 1;
-                if mcmf.fwd_edges.len() == edges_before_u || forced_units_cnt > ns {
-                    break 'solve_mcmf None;
-                }
-            }
-        }
-
-        // Fresh spawn edges: at most ONE cheapest `TypeSupply -> H(j)` and ONE cheapest
-        // `RaiseSupply -> H(j)` per target hex (since `H(j) -> SNK` has cap 1!). Skip dead
-        // edges + BFS when the corresponding supply node has zero incoming capacity from `SRC`.
-        if has_type_sup || has_raise_sup {
-            for (j, &h) in s_hexes.iter().enumerate() {
-                if !has(spawn_enter, h) {
-                    continue;
-                }
-                if has_type_sup {
-                    if let Some((c, hsp, cc, k)) = best_fresh_norm_for_dest::<true>(
-                        h,
-                        cover,
-                        spawn_enter,
-                        inter_pass,
-                        c_repo,
-                        s_mask_all,
-                        can_adj,
-                        can_far,
-                        weights,
-                    ) {
+                } else if u.forced_stay {
+                    if !has(s_mask_all, u.pos) {
                         mcmf.add_edge_layered_cap1(
-                            type_sup,
-                            h_base + j,
-                            c,
-                            FlowTag::FreshSpawn {
-                                dest: h,
-                                spawn_hex: hsp,
-                                cover: cc,
-                                repo_steps: k,
+                            ui_node,
+                            unm_snk,
+                            0,
+                            FlowTag::UncommittedStay {
+                                unit: wi_u8,
+                                shift_out: 0,
                             },
                         );
+                        non_forced_unmatched_cap += 1;
+                        has_unm_edge = true;
+                    }
+                } else {
+                    let occ_now = s_mask_all | perm_occ;
+                    if (raw_starts & !occ_now) != 0 {
+                        mcmf.add_edge_layered_cap1(
+                            ui_node,
+                            unm_snk,
+                            0,
+                            FlowTag::UncommittedStay {
+                                unit: wi_u8,
+                                shift_out: 0,
+                            },
+                        );
+                        non_forced_unmatched_cap += 1;
+                        has_unm_edge = true;
+                    } else if ctx.can_exile_unit(wi) {
+                        let bb = u.has_blink && !u.exhausted;
+                        mcmf.add_edge_layered_cap1(
+                            ui_node,
+                            unm_snk,
+                            10,
+                            FlowTag::Exile {
+                                unit: wi_u8,
+                                blink_bounce: bb,
+                            },
+                        );
+                        non_forced_unmatched_cap += 1;
+                        has_unm_edge = true;
+                    } else if max_sh > 0 {
+                        let mut front = shift_starts;
+                        let mut found_k = 0u8;
+                        for step in 1..=max_sh {
+                            let nxt = dilate(front) & u.enter_bb;
+                            if (nxt & !occ_now) != 0 {
+                                found_k = step;
+                                break;
+                            }
+                            front = nxt & u_inter_pass;
+                            if front == 0 {
+                                break;
+                            }
+                        }
+                        if found_k > 0 {
+                            let c = i32::from(found_k)
+                                * if u.attacked && c_retreat > 0 {
+                                    weights.w_retreat
+                                } else {
+                                    weights.w_repo
+                                };
+                            mcmf.add_edge_layered_cap1(
+                                ui_node,
+                                unm_snk,
+                                c,
+                                FlowTag::UncommittedStay {
+                                    unit: wi_u8,
+                                    shift_out: found_k,
+                                },
+                            );
+                            non_forced_unmatched_cap += 1;
+                            has_unm_edge = true;
+                        }
                     }
                 }
-                if has_raise_sup {
-                    if let Some((c, hsp, dist2, k)) = best_fresh_raise_for_dest::<true>(
-                        h,
-                        cover,
-                        spawn_enter,
-                        inter_pass,
-                        c_repo,
-                        s_mask_all,
-                        can_far,
-                        weights,
-                    ) {
-                        mcmf.add_edge_layered_cap1(
-                            raise_sup,
-                            h_base + j,
-                            c,
-                            FlowTag::RaiseZombie {
-                                dest: h,
-                                spawn_hex: hsp,
-                                dist2,
-                                repo_steps: k,
-                            },
-                        );
+                if !has_unm_edge {
+                    forced_units_cnt += 1;
+                    if mcmf.fwd_edges.len() == edges_before_u || forced_units_cnt > ns {
+                        break 'solve_mcmf None;
+                    }
+                }
+            }
+
+            // Fresh spawn edges: at most ONE cheapest `TypeSupply -> H(j)` and ONE cheapest
+            // `RaiseSupply -> H(j)` per target hex (since `H(j) -> SNK` has cap 1!). Skip dead
+            // edges + BFS when the corresponding supply node has zero incoming capacity from `SRC`.
+            if has_type_sup || has_raise_sup {
+                for (j, &h) in s_hexes.iter().enumerate() {
+                    if !has(spawn_enter, h) {
+                        continue;
+                    }
+                    if has_type_sup {
+                        if let Some((c, hsp, cc, k)) = best_fresh_norm_for_dest::<true>(
+                            h,
+                            cover,
+                            spawn_enter,
+                            inter_pass,
+                            c_repo,
+                            s_mask_all,
+                            can_adj,
+                            can_far,
+                            weights,
+                        ) {
+                            mcmf.add_edge_layered_cap1(
+                                type_sup,
+                                h_base + j,
+                                c,
+                                FlowTag::FreshSpawn {
+                                    dest: h,
+                                    spawn_hex: hsp,
+                                    cover: cc,
+                                    repo_steps: k,
+                                },
+                            );
+                        }
+                    }
+                    if has_raise_sup {
+                        if let Some((c, hsp, dist2, k)) = best_fresh_raise_for_dest::<true>(
+                            h,
+                            cover,
+                            spawn_enter,
+                            inter_pass,
+                            c_repo,
+                            s_mask_all,
+                            can_far,
+                            weights,
+                        ) {
+                            mcmf.add_edge_layered_cap1(
+                                raise_sup,
+                                h_base + j,
+                                c,
+                                FlowTag::RaiseZombie {
+                                    dest: h,
+                                    spawn_hex: hsp,
+                                    dist2,
+                                    repo_steps: k,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -9751,7 +10421,12 @@ fn union_single_type_min_gold_mcmf(
 ) -> Option<u16> {
     let nw = w_indices.len();
     let ns = s_hexes.len();
-    if nw <= 64 && ns <= 64 {
+    if union_bitboard_enabled() && nw <= 64 && ns <= 64 {
+        let mut s_bb_t: Bb = 0;
+        for &h in s_hexes {
+            s_bb_t |= bit(h);
+        }
+        let all_s_mask: u64 = if ns == 64 { u64::MAX } else { (1u64 << ns) - 1 };
         let norm_reach_bb = if ctx.allow_spawn {
             forward_spawn_reach(norm_cov_all, spawn_enter, inter_pass, c_repo)
         } else {
@@ -9833,12 +10508,20 @@ fn union_single_type_min_gold_mcmf(
                 };
                 u_reach |= blink_reach;
             }
-            let mut adj = 0u64;
-            for (j, &h) in s_hexes.iter().enumerate() {
-                if has(u_reach, h) {
-                    adj |= 1u64 << j;
+            let hits = u_reach & s_bb_t;
+            let adj = if hits == 0 {
+                0u64
+            } else if hits == s_bb_t {
+                all_s_mask
+            } else {
+                let mut m = 0u64;
+                for (j, &h) in s_hexes.iter().enumerate() {
+                    if has(hits, h) {
+                        m |= 1u64 << j;
+                    }
                 }
-            }
+                m
+            };
             u_adj[i] = adj;
             let can_unmatched = if is_complete {
                 !u.forced_stay && ctx.can_exile_unit(wi)
@@ -10102,10 +10785,10 @@ fn zero_portal_union_cover_possible(
         perm_occ_min |= union_necro_bb;
     }
 
-    if w29_pcb_enabled() {
+    let mut union_cover = if w29_pcb_enabled() {
         let mut tightened_dummy = 0u32;
         let mut forced_dummy = 0u128;
-        if !tighten_0portal_spawner_reaches(
+        let Some((cov, _)) = tighten_0portal_spawner_reaches(
             ctx,
             s_mask_all,
             groups,
@@ -10115,13 +10798,13 @@ fn zero_portal_union_cover_possible(
             perm_occ_min,
             &mut tightened_dummy,
             &mut forced_dummy,
-        ) {
+        ) else {
             return false;
-        }
-    }
-
-    let mut union_cover =
-        compute_cover_masks(ctx, all_spawn_mask, &union_fixed_pos, &union_opt_reach, None);
+        };
+        cov
+    } else {
+        compute_cover_masks(ctx, all_spawn_mask, &union_fixed_pos, &union_opt_reach, None)
+    };
     union_cover.free_fixed = 0;
 
     // Evaluate types with target hexes (`ns > 0`) first for fastest fail-fast pruning,
@@ -10365,7 +11048,11 @@ fn can_native_spawners_cover(spawners: &[usize], doms: &[Bb; MAX_UNITS], h_need:
 /// - Direction C (`!has_any_usable_cat3()`): exact multi-spawner `H_need` covering check across
 ///   all unfixed movable ready native spawners `M`.
 ///
-/// Returns `false` ONLY when mathematically proven that NO 0-portal realization exists.
+/// Returns `None` ONLY when mathematically proven that NO 0-portal realization exists.
+/// Otherwise returns `Some((final_cover, final_pass_changed))` where `final_cover` equals
+/// `compute_cover_masks(ctx, spawn_grant_mask, fixed_pos, opt_reach, None)` on the final
+/// tightened reaches (eliminating redundant caller recomputation!) and `final_pass_changed` is
+/// `true` iff pass 1 tightened reaches after its per-type cover check.
 #[allow(clippy::too_many_arguments)]
 fn tighten_0portal_spawner_reaches(
     ctx: &PcbCtx,
@@ -10377,9 +11064,12 @@ fn tighten_0portal_spawner_reaches(
     perm_occ_min: Bb,
     tightened_type_mask: &mut u32,
     forced_alive_mask: &mut u128,
-) -> bool {
+) -> Option<(CoverMasks, bool)> {
     if s_mask == 0 {
-        return true;
+        return Some((
+            compute_cover_masks(ctx, spawn_grant_mask, fixed_pos, opt_reach, None),
+            false,
+        ));
     }
     let eff_repo = ctx.budget.c_repo.min(ctx.budget.phi_budget);
     let c_retreat = ctx.budget.c_retreat;
@@ -10391,7 +11081,10 @@ fn tighten_0portal_spawner_reaches(
     let active_types = groups.active_types();
     let zero_cat3 = !ctx.budget.has_any_usable_cat3();
 
-    for _pass in 0..2 {
+    const W_REACH_CACHE: usize = 32;
+    let mut w_reach = [0 as Bb; W_REACH_CACHE];
+
+    for pass in 0..2 {
         let mut changed = false;
         let cov = compute_cover_masks(ctx, spawn_grant_mask, fixed_pos, opt_reach, None);
         let full_norm_cov = cov.free_all
@@ -10418,17 +11111,21 @@ fn tighten_0portal_spawner_reaches(
 
             let mut exist_reach_t: Bb = 0;
             let mut has_blink = false;
-            for &wi_u8 in w_sl {
+            for (w_idx, &wi_u8) in w_sl.iter().enumerate() {
                 let wi = wi_u8 as usize;
                 let u = &ctx.units[wi];
                 let max_sh_u = eff_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
-                exist_reach_t |= unit_walk_shift_reach_capped(
+                let r = unit_walk_shift_reach_capped(
                     u,
                     fixed_pos[wi],
                     opt_reach[wi],
                     perm_occ_min,
                     max_sh_u,
                 );
+                if w_idx < W_REACH_CACHE {
+                    w_reach[w_idx] = r;
+                }
+                exist_reach_t |= r;
                 if u.has_blink && !u.exhausted && ctx.can_exile_unit(wi) && !u.forced_stay {
                     has_blink = true;
                 }
@@ -10453,7 +11150,7 @@ fn tighten_0portal_spawner_reaches(
             };
 
             if (need & !(exist_reach_t | sp_reach_t)) != 0 {
-                return false;
+                return None;
             }
 
             // Direction A: committed target hexes that CANNOT be fresh-spawned.
@@ -10461,21 +11158,27 @@ fn tighten_0portal_spawner_reaches(
             if must_exist_bb != 0 {
                 for h in cells(must_exist_bb) {
                     let mut sole_wi = usize::MAX;
+                    let mut sole_w_idx = usize::MAX;
                     let mut cnt = 0usize;
-                    for &wi_u8 in w_sl {
+                    for (w_idx, &wi_u8) in w_sl.iter().enumerate() {
                         let wi = wi_u8 as usize;
-                        let u = &ctx.units[wi];
-                        let max_sh_u =
-                            eff_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
-                        let r = unit_walk_shift_reach_capped(
-                            u,
-                            fixed_pos[wi],
-                            opt_reach[wi],
-                            perm_occ_min,
-                            max_sh_u,
-                        );
+                        let r = if w_idx < W_REACH_CACHE {
+                            w_reach[w_idx]
+                        } else {
+                            let u = &ctx.units[wi];
+                            let max_sh_u =
+                                eff_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
+                            unit_walk_shift_reach_capped(
+                                u,
+                                fixed_pos[wi],
+                                opt_reach[wi],
+                                perm_occ_min,
+                                max_sh_u,
+                            )
+                        };
                         if has(r, h) {
                             sole_wi = wi;
+                            sole_w_idx = w_idx;
                             cnt += 1;
                             if cnt >= 2 {
                                 break;
@@ -10483,7 +11186,7 @@ fn tighten_0portal_spawner_reaches(
                         }
                     }
                     if cnt == 0 {
-                        return false;
+                        return None;
                     }
                     if cnt == 1 {
                         let u = &ctx.units[sole_wi];
@@ -10504,12 +11207,21 @@ fn tighten_0portal_spawner_reaches(
                         };
                         let nxt_r = cur_r & pre_h;
                         if nxt_r == 0 {
-                            return false;
+                            return None;
                         }
                         if nxt_r != cur_r {
                             opt_reach[sole_wi] = nxt_r;
                             if nxt_r.count_ones() == 1 {
                                 fixed_pos[sole_wi] = nxt_r.trailing_zeros() as u8;
+                            }
+                            if sole_w_idx < W_REACH_CACHE {
+                                w_reach[sole_w_idx] = unit_walk_shift_reach_capped(
+                                    u,
+                                    fixed_pos[sole_wi],
+                                    opt_reach[sole_wi],
+                                    perm_occ_min,
+                                    max_sh_u,
+                                );
                             }
                             *tightened_type_mask |= 1u32 << u.utype.index();
                             changed = true;
@@ -10526,13 +11238,13 @@ fn tighten_0portal_spawner_reaches(
             if must_fresh_bb != 0 {
                 h_must_fresh_all |= must_fresh_bb;
                 if !ctx.allow_spawn || (!can_norm_t && !can_raise_t) {
-                    return false;
+                    return None;
                 }
                 for h in cells(must_fresh_bb) {
                     let spawn_hexes =
                         back_shift_reach(bit(h) & sp_enter, eff_repo, sp_enter) & non_enemy_blk;
                     if spawn_hexes == 0 {
-                        return false;
+                        return None;
                     }
                     // Skip if any pre-portal anchor already covers `spawn_hexes`.
                     let mut pre_portal_cov = false;
@@ -10624,7 +11336,7 @@ fn tighten_0portal_spawner_reaches(
                         }
                     }
                     if cnt == 0 {
-                        return false;
+                        return None;
                     }
                     if cnt == 1 && !sole_pre_walk_raise {
                         let u = &ctx.units[sole_i];
@@ -10637,7 +11349,7 @@ fn tighten_0portal_spawner_reaches(
                         };
                         let nxt_r = cur_r & sole_pre;
                         if nxt_r == 0 {
-                            return false;
+                            return None;
                         }
                         if nxt_r != cur_r {
                             opt_reach[sole_i] = nxt_r;
@@ -10697,15 +11409,21 @@ fn tighten_0portal_spawner_reaches(
             }
             let h_need = h_must_fresh_all & !(dilate(fixed_src) & non_enemy_blk);
             if h_need != 0 && !can_native_spawners_cover(&mov_sp[..n_mov], &doms, h_need) {
-                return false;
+                return None;
             }
         }
 
         if !changed {
-            break;
+            return Some((cov, false));
+        }
+        if pass == 1 {
+            return Some((
+                compute_cover_masks(ctx, spawn_grant_mask, fixed_pos, opt_reach, None),
+                true,
+            ));
         }
     }
-    true
+    unreachable!()
 }
 
 /// Per-type available 0-portal spell budget (after subtracting mandatory usage by OTHER types).
@@ -11376,7 +12094,12 @@ fn union_single_type_parent_reach_mcmf(
     let can_adj = avail.can_adj;
     let can_far = avail.can_far;
     let can_raise = avail.raise_cap > 0;
-    if nw <= 64 && ns <= 64 {
+    if union_bitboard_enabled() && nw <= 64 && ns <= 64 {
+        let mut s_bb_t: Bb = 0;
+        for &h in s_hexes {
+            s_bb_t |= bit(h);
+        }
+        let all_s_mask: u64 = if ns == 64 { u64::MAX } else { (1u64 << ns) - 1 };
         let max_need = (ns + 1).min(255) as u8;
         let norm_reach_bb = if ctx.allow_spawn {
             forward_spawn_reach(norm_cov_all, spawn_enter, inter_pass, c_repo)
@@ -11525,12 +12248,20 @@ fn union_single_type_parent_reach_mcmf(
                 }
                 rn
             };
-            let mut adj = 0u64;
-            for (j, &h) in s_hexes.iter().enumerate() {
-                if has(u_reach, h) {
-                    adj |= 1u64 << j;
+            let hits = u_reach & s_bb_t;
+            let adj = if hits == 0 {
+                0u64
+            } else if hits == s_bb_t {
+                all_s_mask
+            } else {
+                let mut m = 0u64;
+                for (j, &h) in s_hexes.iter().enumerate() {
+                    if has(hits, h) {
+                        m |= 1u64 << j;
+                    }
                 }
-            }
+                m
+            };
             u_adj[i] = adj;
             let can_unmatched = if u.forced_stay {
                 !has(s_mask_all, u.pos)
@@ -12134,16 +12865,28 @@ pub fn pcb_filter_parent_union_reachable(
     if let Some(pb) = portal_bounds {
         let mut cand_0 = *cand_by_type;
         let ok_0 = PCB_SOLVER_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            pcb_filter_parent_union_reachable_with_mcmf(
-                ctx,
-                necro_final_opt,
-                s_mask,
-                0,
-                spawns,
-                &mut cand_0,
-                &mut scratch.mcmf,
-            )
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                pcb_filter_parent_union_reachable_with_mcmf(
+                    ctx,
+                    necro_final_opt,
+                    s_mask,
+                    0,
+                    spawns,
+                    &mut cand_0,
+                    &mut scratch.mcmf,
+                )
+            } else {
+                let mut local_mcmf = MiniMcmf::new_scratch();
+                pcb_filter_parent_union_reachable_with_mcmf(
+                    ctx,
+                    necro_final_opt,
+                    s_mask,
+                    0,
+                    spawns,
+                    &mut cand_0,
+                    &mut local_mcmf,
+                )
+            }
         });
         let mut after_cands: u64 = 0;
         for ti in 1..NUM_UNITS {
@@ -12160,16 +12903,28 @@ pub fn pcb_filter_parent_union_reachable(
     }
 
     PCB_SOLVER_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        pcb_filter_parent_union_reachable_with_mcmf(
-            ctx,
-            necro_final_opt,
-            s_mask,
-            before_cands,
-            spawns,
-            cand_by_type,
-            &mut scratch.mcmf,
-        )
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            pcb_filter_parent_union_reachable_with_mcmf(
+                ctx,
+                necro_final_opt,
+                s_mask,
+                before_cands,
+                spawns,
+                cand_by_type,
+                &mut scratch.mcmf,
+            )
+        } else {
+            let mut local_mcmf = MiniMcmf::new_scratch();
+            pcb_filter_parent_union_reachable_with_mcmf(
+                ctx,
+                necro_final_opt,
+                s_mask,
+                before_cands,
+                spawns,
+                cand_by_type,
+                &mut local_mcmf,
+            )
+        }
     })
 }
 
@@ -12195,16 +12950,28 @@ pub fn pcb_filter_parent_union_reachable_0portal(
         return false;
     };
     PCB_SOLVER_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        pcb_filter_parent_union_reachable_with_mcmf(
-            ctx,
-            necro_final_opt,
-            s_mask,
-            before_cands,
-            spawns,
-            cand_by_type,
-            &mut scratch.mcmf,
-        )
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            pcb_filter_parent_union_reachable_with_mcmf(
+                ctx,
+                necro_final_opt,
+                s_mask,
+                before_cands,
+                spawns,
+                cand_by_type,
+                &mut scratch.mcmf,
+            )
+        } else {
+            let mut local_mcmf = MiniMcmf::new_scratch();
+            pcb_filter_parent_union_reachable_with_mcmf(
+                ctx,
+                necro_final_opt,
+                s_mask,
+                before_cands,
+                spawns,
+                cand_by_type,
+                &mut local_mcmf,
+            )
+        }
     })
 }
 
@@ -12331,10 +13098,10 @@ fn pcb_filter_parent_union_reachable_with_mcmf(
         }
     }
 
-    if w29_pcb_enabled() {
+    let mut union_cover = if w29_pcb_enabled() {
         let mut tightened_dummy = 0u32;
         let mut forced_dummy = 0u128;
-        if !tighten_0portal_spawner_reaches(
+        let Some((cov, _)) = tighten_0portal_spawner_reaches(
             ctx,
             s_mask,
             &groups,
@@ -12344,13 +13111,13 @@ fn pcb_filter_parent_union_reachable_with_mcmf(
             perm_occ_min,
             &mut tightened_dummy,
             &mut forced_dummy,
-        ) {
+        ) else {
             return record_fail(cand_by_type);
-        }
-    }
-
-    let mut union_cover =
-        compute_cover_masks(ctx, all_spawn_mask, &union_fixed_pos, &union_opt_reach, None);
+        };
+        cov
+    } else {
+        compute_cover_masks(ctx, all_spawn_mask, &union_fixed_pos, &union_opt_reach, None)
+    };
     union_cover.free_fixed = 0;
     let native_cover = if all_spawn_mask != 0 {
         let mut nc = compute_cover_masks(ctx, 0, &union_fixed_pos, &union_opt_reach, None);
@@ -15808,8 +16575,8 @@ fn solve_zero_portal_fixed(
 
     let mut tightened_type_mask = 0u32;
     let mut forced_alive_mask = 0u128;
-    if w29_pcb_enabled()
-        && !tighten_0portal_spawner_reaches(
+    let (cover, need_nw0_cover_check) = if w29_pcb_enabled() {
+        let Some((cov, final_changed)) = tighten_0portal_spawner_reaches(
             ctx,
             s_mask_all,
             groups,
@@ -15819,10 +16586,16 @@ fn solve_zero_portal_fixed(
             perm_occ,
             &mut tightened_type_mask,
             &mut forced_alive_mask,
+        ) else {
+            return false;
+        };
+        (cov, final_changed)
+    } else {
+        (
+            compute_cover_masks(ctx, spawn_grant_mask, &fixed_pos, &opt_reach, None),
+            true,
         )
-    {
-        return false;
-    }
+    };
 
     // Promote ONLY newly deduced forced-alive singleton `fixed_pos[i]` (proven by Direction A/B
     // to be required in Phase A — NEVER ordinary exilable `reach_0 == bit(pos)` units!) into
@@ -15858,58 +16631,57 @@ fn solve_zero_portal_fixed(
         }
     }
 
-    let cover = compute_cover_masks(ctx, spawn_grant_mask, &fixed_pos, &opt_reach, None);
-
     // O(1) sound fixed-cover rejection for pure-fresh-spawn active types (`nw == 0`, `ns > 0`):
-    // before spending `rem_subsolves` or running `MiniMcmf`, reject immediately if any target hex
-    // lies outside the exact fixed/optimistic cover mask expanded by `eff_repo`.
-    let eff_adj_c = ctx.budget.c_lesser > 0;
-    let eff_far_c = ctx.budget.c_far > 0 && ctx.budget.phi_budget > 0;
-    let eff_raise_c = ctx.budget.c_raise > 0 && ctx.budget.phi_budget > 0;
-    let eff_repo_c = if ctx.budget.phi_budget > 0 {
-        ctx.budget.c_repo
-    } else {
-        0
-    };
-    let norm_cov_all = cover.free_all
-        | if eff_adj_c { cover.adj_grant } else { 0 }
-        | if eff_far_c { cover.far_grant } else { 0 };
-    let raise_cov_all = if eff_raise_c {
-        cover.raise_d1 | if eff_far_c { cover.raise_d2 } else { 0 }
-    } else {
-        0
-    };
-    for &ut in active_types {
-        if !groups.w_slice(ut).is_empty() {
-            continue;
-        }
-        let sbb = groups.s_bb[ut.index()];
-        if sbb == 0 {
-            continue;
-        }
-        if !ctx.allow_spawn {
-            return false;
-        }
-        let sp_enter = ctx.spawn_enter_bb(ut);
-        let mut cov_t = norm_cov_all & sp_enter;
-        if ut == Unit::ZOMBIE {
-            cov_t |= raise_cov_all & sp_enter;
-        }
-        if (sbb & !cov_t) != 0 && eff_repo_c > 0 && cov_t != 0 {
-            let inter = sp_enter & !perm_occ;
-            for _ in 0..eff_repo_c {
-                let nxt = cov_t | (dilate(cov_t & inter) & sp_enter);
-                if nxt == cov_t {
-                    break;
-                }
-                cov_t = nxt;
-                if (sbb & !cov_t) == 0 {
-                    break;
+    // skipped whenever `tighten_0portal_spawner_reaches` already proved cover on the final `cover`!
+    if need_nw0_cover_check {
+        let eff_adj_c = ctx.budget.c_lesser > 0;
+        let eff_far_c = ctx.budget.c_far > 0 && ctx.budget.phi_budget > 0;
+        let eff_raise_c = ctx.budget.c_raise > 0 && ctx.budget.phi_budget > 0;
+        let eff_repo_c = if ctx.budget.phi_budget > 0 {
+            ctx.budget.c_repo
+        } else {
+            0
+        };
+        let norm_cov_all = cover.free_all
+            | if eff_adj_c { cover.adj_grant } else { 0 }
+            | if eff_far_c { cover.far_grant } else { 0 };
+        let raise_cov_all = if eff_raise_c {
+            cover.raise_d1 | if eff_far_c { cover.raise_d2 } else { 0 }
+        } else {
+            0
+        };
+        for &ut in active_types {
+            if !groups.w_slice(ut).is_empty() {
+                continue;
+            }
+            let sbb = groups.s_bb[ut.index()];
+            if sbb == 0 {
+                continue;
+            }
+            if !ctx.allow_spawn {
+                return false;
+            }
+            let sp_enter = ctx.spawn_enter_bb(ut);
+            let mut cov_t = norm_cov_all & sp_enter;
+            if ut == Unit::ZOMBIE {
+                cov_t |= raise_cov_all & sp_enter;
+            }
+            if (sbb & !cov_t) != 0 && eff_repo_c > 0 && cov_t != 0 {
+                let inter = sp_enter & !perm_occ;
+                for _ in 0..eff_repo_c {
+                    let nxt = cov_t | (dilate(cov_t & inter) & sp_enter);
+                    if nxt == cov_t {
+                        break;
+                    }
+                    cov_t = nxt;
+                    if (sbb & !cov_t) == 0 {
+                        break;
+                    }
                 }
             }
-        }
-        if (sbb & !cov_t) != 0 {
-            return false;
+            if (sbb & !cov_t) != 0 {
+                return false;
+            }
         }
     }
 
@@ -21607,7 +22379,7 @@ impl PcbFeasEntry {
     }
 }
 
-const PCB_FAST_CACHE_SIZE: usize = 4096;
+const PCB_FAST_CACHE_SIZE: usize = 16384;
 const PCB_FAST_CACHE_MASK: usize = PCB_FAST_CACHE_SIZE - 1;
 
 #[derive(Clone)]
@@ -21744,20 +22516,28 @@ pub(crate) fn set_pcb_feas_cache_enabled(enabled: bool) {
 #[cfg(test)]
 pub(crate) fn clear_pcb_feas_cache() {
     PCB_FEAS_CACHE.with(|cell| {
-        cell.borrow_mut().clear();
+        if let Ok(mut c) = cell.try_borrow_mut() {
+            c.clear();
+        }
     });
     PCB_PARETO_CACHE.with(|cell| {
-        cell.borrow_mut().clear();
+        if let Ok(mut c) = cell.try_borrow_mut() {
+            c.clear();
+        }
     });
     PORTAL_BOUNDS_CACHE.with(|cell| {
-        cell.borrow_mut().clear();
+        if let Ok(mut c) = cell.try_borrow_mut() {
+            c.clear();
+        }
     });
 }
 
 #[cfg(test)]
 pub(crate) fn clear_pcb_fast_cache() {
     PCB_FAST_CACHE.with(|cell| {
-        cell.borrow_mut().clear();
+        if let Ok(mut c) = cell.try_borrow_mut() {
+            c.clear();
+        }
     });
 }
 
@@ -23523,13 +24303,14 @@ pub fn pcb_realize_to_moves(
     spawns: &[u8; NUM_CELLS],
     target: &PcbRealization,
 ) -> Result<Vec<MinionsMove>, &'static str> {
-    if let Some(cached) = pcb_pareto_cache_lookup(ctx, necro_move, spawns) {
-        for (real, moves) in &cached {
+    let cached_opt = pcb_pareto_cache_lookup(ctx, necro_move, spawns);
+    if let Some(ref cached) = cached_opt {
+        for (real, moves) in cached {
             if real == target {
                 return Ok(moves.clone());
             }
         }
-        for (real, moves) in &cached {
+        for (real, moves) in cached {
             if real.counts == target.counts
                 && real.gold_spent == target.gold_spent
                 && real.reinf_after == target.reinf_after
@@ -23537,12 +24318,12 @@ pub fn pcb_realize_to_moves(
                 return Ok(moves.clone());
             }
         }
-        for (real, moves) in &cached {
+        for (real, moves) in cached {
             if real.counts == target.counts && real.gold_spent <= target.gold_spent {
                 return Ok(moves.clone());
             }
         }
-        for (real, moves) in &cached {
+        for (real, moves) in cached {
             if real.dominates(target) {
                 return Ok(moves.clone());
             }
@@ -23604,6 +24385,7 @@ pub fn pcb_realize_to_moves(
         || tc[CAT3_LESSER] < ctx.budget.c_lesser
         || tc[CAT3_FAR] < ctx.budget.c_far
         || tc[CAT3_RAISE] < ctx.budget.c_raise;
+    let mut sub_raw_opt: Option<Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>> = None;
     if can_clamp && strictly_tighter {
         let mut sub_ctx = ctx.clone();
         sub_ctx.ctx_id = next_ctx_id();
@@ -23663,6 +24445,52 @@ pub fn pcb_realize_to_moves(
                 && verify_moves_on_state(s_cs, ctx, necro_move, spawns, real, moves).is_ok()
             {
                 return Ok(moves.clone());
+            }
+        }
+        sub_raw_opt = Some(sub_raw);
+    }
+
+    // 6. Strictly failure-only replay-verified fallback (runs ONLY when Steps 1..5 all failed):
+    // handles non-Pareto `turn.rs` targets built with dummy unspent `ctx.reinf_0`, preferring
+    // exact `real.counts == target.counts` first (preserving post-PCB hand size) before strictly
+    // fewer spells (`counts[i] <= target.counts[i]`) with `mana_delta >= target.mana_delta` and
+    // `gold_spent <= target.gold_spent`. Every candidate is replay-verified on `s_cs`.
+    let matches_counts_mana_gold = |real: &PcbRealization| -> bool {
+        real.mana_delta >= target.mana_delta
+            && real.gold_spent <= target.gold_spent
+            && (0..NUM_CAT3).all(|i| real.counts[i] <= target.counts[i])
+    };
+    for exact_counts_only in [true, false] {
+        let pred = |real: &PcbRealization| -> bool {
+            if exact_counts_only {
+                real.counts == target.counts && matches_counts_mana_gold(real)
+            } else {
+                matches_counts_mana_gold(real)
+            }
+        };
+        if let Some(ref cached) = cached_opt {
+            for (real, moves) in cached {
+                if pred(real)
+                    && verify_moves_on_state(s_cs, ctx, necro_move, spawns, real, moves).is_ok()
+                {
+                    return Ok(moves.clone());
+                }
+            }
+        }
+        for (real, _, moves) in &raw {
+            if pred(real)
+                && verify_moves_on_state(s_cs, ctx, necro_move, spawns, real, moves).is_ok()
+            {
+                return Ok(moves.clone());
+            }
+        }
+        if let Some(ref sub_raw) = sub_raw_opt {
+            for (real, _, moves) in sub_raw {
+                if pred(real)
+                    && verify_moves_on_state(s_cs, ctx, necro_move, spawns, real, moves).is_ok()
+                {
+                    return Ok(moves.clone());
+                }
             }
         }
     }
@@ -23847,16 +24675,17 @@ mod tests {
         portal_necessary_possible, prune_pareto,
         insert_pcb_feas_cache_tier2_only_for_test,
         set_pcb_feas_cache_enabled, set_pcb_union_precheck_enabled, set_sst_fp6_enabled,
-        set_type_sol_cache_enabled, set_type_sol_canon_weights_enabled, set_w29_pcb_enabled,
+        set_type_sol_cache_enabled, set_type_sol_canon_weights_enabled,
+        set_union_bitboard_enabled, set_w29_pcb_enabled,
         solve_pcb_internal, solve_pcb_internal_counted, solve_pcb_internal_mode_depth,
         solve_pcb_internal_mode_depth_ex,
-        solve_single_type, solve_single_type_zero_cat3,
+        solve_single_type, solve_single_type_zero_cat3, solve_union_bipartite_bitboard,
         take_pcb_feas_cache_hits,
         take_pcb_last_portal_subsolves, take_pcb_parent_filter_stats, take_pcb_uncapped_reprobes,
         take_pcb_union_checked_0portal, take_pcb_union_pruned_0portal,
         take_pcb_witness_completion_solves, take_sst_fp6_hits, take_sst_path_counts,
         take_type_sol_cache_hits, take_type_sol_cache_lookups,
-        take_w29_perf_counts,
+        take_w29_perf_counts, take_w33_branch_counts, tighten_0portal_spawner_reaches,
         union_single_type_min_gold,
         union_single_type_parent_reach, validate_zero_sh_port_plan_fast, verify_moves_on_state,
         zero_portal_necessary_possible,
@@ -23865,7 +24694,7 @@ mod tests {
         PcbRealization, PcbSolverScratch, PcbWitnessSteps, SmallList, SmallPath, SpawnCoverKind,
         TypeSolCache, TypeSolKey, TypeSolution, UnitChoice, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL,
         CAT3_RAISE, CAT3_REPO,
-        CAT3_RETREAT, CAT3_SPAWN, LAZY_ESCALATE_PIN_BUDGET, MAX_UNITS, NUM_CAT3,
+        CAT3_RETREAT, CAT3_SPAWN, LAZY_ESCALATE_PIN_BUDGET, MAX_UNITS, MCMF_MAX_V, NUM_CAT3,
         PARTIAL_PIN_BUDGET, PARTIAL_PORTAL_LIMIT, PCB_FAST_CACHE_SIZE, PCB_FEAS_CACHE_SETS,
         SUBSOLVE_BUDGET_FEASIBLE, SUBSOLVE_BUDGET_PARTIAL, TYPE_SOL_CACHE_SETS,
     };
@@ -27546,7 +28375,7 @@ mod tests {
     #[test]
     fn pcb_wave9_cached_capped_short_circuit_and_partial_portal_limit() {
         assert_eq!(PCB_FEAS_CACHE_SETS * 2, 32768);
-        assert_eq!(PCB_FAST_CACHE_SIZE, 4096);
+        assert_eq!(PCB_FAST_CACHE_SIZE, 16384);
         assert_eq!(PARTIAL_PORTAL_LIMIT, 4);
         let feas_entry_bytes = size_of::<PcbFeasEntry>();
         let fast_entry_bytes = size_of::<Option<PcbFastCacheEntry>>();
@@ -32569,6 +33398,7 @@ mod tests {
         let mut blink_chosen_mcmf = 0usize;
         let mut blink_cover_affecting = 0usize;
 
+        let _ = take_w33_branch_counts();
         for trial in 0..2500u32 {
             let mut hand: Vec<(SpellId, u8)> = Vec::new();
             for &sid in &spells_pool {
@@ -32857,10 +33687,12 @@ mod tests {
             }
         }
 
+        let (fp5b_hits, fp6_precomp_hits, canon_shift_snr_hits) = take_w33_branch_counts();
         eprintln!(
             "[wave22_sst_diff_3bf4fdb] queries={total_queries} cover_checks={cover_checks} \
              (ns0={fp_ns0} nw0_ns1={fp_nw0_ns1} nw0_gt1={fp_nw0_gt1} ns1_nw={fp_ns1_nw} mcmf={general_mcmf}) \
              blink_chosen=(fp3={blink_chosen_fp3}, mcmf={blink_chosen_mcmf}, cover_affecting={blink_cover_affecting}) \
+             w33_branches=(fp5b:{fp5b_hits}, fp6_precomp:{fp6_precomp_hits}, canon_shift_snr:{canon_shift_snr_hits}) \
              mismatches=0"
         );
         assert!(
@@ -37507,6 +38339,7 @@ mod tests {
         let mut t_fast_ns = 0u128;
         let mut t_full_ns = 0u128;
 
+        let _ = take_w33_branch_counts();
         for trial in 0..2500u32 {
             let mut hand: Vec<(SpellId, u8)> = Vec::new();
             for &sid in &[
@@ -38644,14 +39477,17 @@ mod tests {
             }
             (take_type_sol_cache_hits(), take_type_sol_cache_lookups())
         };
+        let _ = take_w33_branch_counts();
         let (hits_old, lookups_old) = run_cache_pass(false, false);
+        let _ = take_w33_branch_counts();
         let (hits_new, lookups_new) = run_cache_pass(true, true);
+        let (_, _, canon_shift_snr_hits) = take_w33_branch_counts();
         set_type_sol_canon_weights_enabled(true);
         let pct_old = 100.0 * (hits_old as f64) / (lookups_old.max(1) as f64);
         let pct_new = 100.0 * (hits_new as f64) / (lookups_new.max(1) as f64);
         eprintln!(
             "[w31_sst_nw12_and_canon_cache] PartA: queries={total_a} (nw1={nw1_q}, nw2={nw2_q}) fp6_hits=(6A:{fp6a_hits}, 6B:{fp6b_hits}) mismatches=0 | new={:.2}ms w30_mcmf={:.2}ms ({speedup_vs_mcmf:.2}x) ref_3bf4fdb={:.2}ms ({speedup_a:.2}x)\n  \
-             PartB: TypeSolCache cross-profile hits: {hits_old}/{lookups_old} ({pct_old:.1}%) -> {hits_new}/{lookups_new} ({pct_new:.1}%) (+{:.1}pp, mismatches=0)",
+             PartB: TypeSolCache cross-profile hits: {hits_old}/{lookups_old} ({pct_old:.1}%) -> {hits_new}/{lookups_new} ({pct_new:.1}%) (+{:.1}pp, canon_shift_snr={canon_shift_snr_hits}, mismatches=0)",
             t_new_ns as f64 / 1e6,
             t_mcmf_ns as f64 / 1e6,
             t_ref_ns as f64 / 1e6,
@@ -39144,8 +39980,8 @@ mod tests {
     ///    at `nsp >= 3` (fixing the W31-T2 `MiniMcmf` + `lazy_pcb` regression).
     #[test]
     fn w32_t2_type_sol_cache_1bit_lru_and_nsp23_fast_accept() {
-        // 1. Compact struct size & PCB_FAST_CACHE trim.
-        assert_eq!(PCB_FAST_CACHE_SIZE, 4096);
+        // 1. Compact struct size & PCB_FAST_CACHE size.
+        assert_eq!(PCB_FAST_CACHE_SIZE, 16384);
         let ts_bytes = size_of::<TypeSolution>();
         let entry_bytes = size_of::<Option<(TypeSolKey, Option<TypeSolution>)>>();
         eprintln!(
@@ -39495,6 +40331,1028 @@ mod tests {
         assert!(
             pcb_checked >= 20 && pcb_nsp2_plus >= 5,
             "expected substantial PCB coverage (pcb_checked={pcb_checked}, pcb_nsp2+={pcb_nsp2_plus})"
+        );
+    }
+
+    /// Wave-33 Track 1 differential (`#1303` / `#1307`):
+    /// Proves `solve_union_bipartite_bitboard` + Buy-last + bitboard residual reachability is
+    /// **100% bit-exact** against `MiniMcmf::push_negative_cost_flows` across >= 25,000 queries:
+    /// - Part A: 15,000 randomized bipartite flow graphs (forced-unit / forced-hex conflicts,
+    ///   `max_buy == 0`, `free_reinf == 0`, `raise_cap == 0`, tight saturation) checking exact
+    ///   feasibility, exact `buy_used`, AND exact residual-reachable `(type_vis, raise_vis, unit_vis)`.
+    /// - Part B: 10,000+ real Minions board queries through BOTH `union_single_type_min_gold` AND
+    ///   `union_single_type_parent_reach` comparing bitboard Kuhn vs `MiniMcmf` (0 mismatches + speedup).
+    /// - Part C: explicit `nw > 64 || ns > 64` fallback tests exercising the `MiniMcmf` fallback path.
+    #[test]
+    fn w33_union_bitboard_kuhn_vs_mcmf_25k_exact_diff() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x33_71_B17B_0A4D_0001);
+        let mut mcmf = MiniMcmf::new_scratch();
+
+        // Part A: 15,000 synthetic bipartite graphs (including forced conflicts & max_buy=0).
+        let mut syn_feas = 0usize;
+        let mut syn_infeas = 0usize;
+        let mut syn_max_buy_zero = 0usize;
+        let mut syn_forced_conflicts = 0usize;
+        let mut bb_ns_acc: u128 = 0;
+        let mut mcmf_ns_acc: u128 = 0;
+
+        const M_FORCE: i32 = 10_000_000;
+        for q in 0..15_000usize {
+            let nw = if q % 20 == 0 {
+                0
+            } else {
+                rng.gen_range(1..=14usize)
+            };
+            let ns = if q % 25 == 0 {
+                0
+            } else {
+                rng.gen_range(1..=14usize)
+            };
+            let all_h: u64 = if ns == 64 { u64::MAX } else { (1u64 << ns) - 1 };
+            let mut u_adj = [0u64; 64];
+            let mut forced_mask = 0u64;
+            let force_conflict_mode = q % 7 == 0 && nw >= 2 && ns >= 2;
+            let conflict_h = if force_conflict_mode {
+                syn_forced_conflicts += 1;
+                1u64 << rng.gen_range(0..ns)
+            } else {
+                0
+            };
+            for i in 0..nw {
+                let mut adj = 0u64;
+                if force_conflict_mode && i < 2 {
+                    adj = conflict_h;
+                    if rng.gen_bool(0.35) && ns >= 2 {
+                        adj |= 1u64 << rng.gen_range(0..ns);
+                    }
+                    forced_mask |= 1u64 << i;
+                } else {
+                    for j in 0..ns {
+                        if rng.gen_bool(0.35) {
+                            adj |= 1u64 << j;
+                        }
+                    }
+                    if rng.gen_bool(0.28) {
+                        forced_mask |= 1u64 << i;
+                    }
+                }
+                u_adj[i] = adj & all_h;
+            }
+            let mut norm_adj = 0u64;
+            let mut raise_adj = 0u64;
+            for j in 0..ns {
+                if rng.gen_bool(0.45) {
+                    norm_adj |= 1u64 << j;
+                }
+                if rng.gen_bool(0.25) {
+                    raise_adj |= 1u64 << j;
+                }
+            }
+            let free_reinf = if rng.gen_bool(0.35) {
+                0
+            } else {
+                rng.gen_range(0..=(ns + 1).min(6) as u8)
+            };
+            let max_buy = if q % 4 == 0 {
+                syn_max_buy_zero += 1;
+                0
+            } else {
+                rng.gen_range(0..=(ns + 1).min(6) as u8)
+            };
+            let raise_cap = if rng.gen_bool(0.5) {
+                0
+            } else {
+                rng.gen_range(0..=(ns + 1).min(4) as u8)
+            };
+
+            let t0 = Instant::now();
+            let got_bb = solve_union_bipartite_bitboard(
+                nw,
+                ns,
+                &u_adj,
+                forced_mask,
+                norm_adj,
+                raise_adj,
+                free_reinf,
+                max_buy,
+                raise_cap,
+                true,
+            );
+            bb_ns_acc += t0.elapsed().as_nanos();
+
+            // Reference MiniMcmf + exact residual BFS in `G_f \ {snk}` seeded from `{src, unm_snk}`.
+            let t1 = Instant::now();
+            let src = 0usize;
+            let snk = 1usize;
+            let type_sup = 2usize;
+            let raise_sup = 3usize;
+            let u_base = 4usize;
+            let h_base = u_base + nw;
+            let unm_snk = h_base + ns;
+            let n_nodes = unm_snk + 1;
+            mcmf.reset(n_nodes);
+            for i in 0..nw {
+                mcmf.add_edge_untagged(src, u_base + i, 1, -M_FORCE);
+            }
+            for j in 0..ns {
+                mcmf.add_edge_untagged(h_base + j, snk, 1, -M_FORCE);
+            }
+            if free_reinf > 0 {
+                mcmf.add_edge_untagged(src, type_sup, free_reinf, 0);
+            }
+            let buy_edge_idx = if max_buy > 0 {
+                let ei = mcmf.fwd_edges.len();
+                mcmf.add_edge_untagged(src, type_sup, max_buy, 1);
+                Some(ei)
+            } else {
+                None
+            };
+            if raise_cap > 0 {
+                mcmf.add_edge_untagged(src, raise_sup, raise_cap, 0);
+            }
+            let mut non_forced_cap = 0u8;
+            for i in 0..nw {
+                let adj = u_adj[i];
+                for j in 0..ns {
+                    if (adj & (1u64 << j)) != 0 {
+                        mcmf.add_edge_untagged(u_base + i, h_base + j, 1, 0);
+                    }
+                }
+                if (forced_mask & (1u64 << i)) == 0 {
+                    mcmf.add_edge_untagged(u_base + i, unm_snk, 1, 0);
+                    non_forced_cap += 1;
+                }
+            }
+            for j in 0..ns {
+                if (norm_adj & (1u64 << j)) != 0 {
+                    mcmf.add_edge_untagged(type_sup, h_base + j, 1, 0);
+                }
+                if (raise_adj & (1u64 << j)) != 0 {
+                    mcmf.add_edge_untagged(raise_sup, h_base + j, 1, 0);
+                }
+            }
+            if non_forced_cap > 0 {
+                mcmf.add_edge_untagged(unm_snk, snk, non_forced_cap, 0);
+            }
+            mcmf.push_negative_cost_flows(src, snk, nw + ns + 2);
+
+            let mut sat = true;
+            for i in 0..nw {
+                if mcmf.fwd_edges[i].cap != 0 {
+                    sat = false;
+                    break;
+                }
+            }
+            if sat {
+                for j in 0..ns {
+                    if mcmf.fwd_edges[nw + j].cap != 0 {
+                        sat = false;
+                        break;
+                    }
+                }
+            }
+            let got_mcmf = if !sat {
+                None
+            } else {
+                let buy_used = buy_edge_idx.map_or(0u8, |ei| max_buy - mcmf.fwd_edges[ei].cap);
+                let mut vis = [false; MCMF_MAX_V];
+                let mut bfs_q = [0u8; MCMF_MAX_V];
+                let mut qh = 0usize;
+                let mut qt = 0usize;
+                vis[src] = true;
+                bfs_q[qt] = src as u8;
+                qt += 1;
+                vis[unm_snk] = true;
+                bfs_q[qt] = unm_snk as u8;
+                qt += 1;
+                while qh < qt {
+                    let u = bfs_q[qh] as usize;
+                    qh += 1;
+                    let start = mcmf.csr_off[u] as usize;
+                    let end = start + mcmf.csr_active[u] as usize;
+                    for &he in &mcmf.csr_hot[start..end] {
+                        let v = he.to as usize;
+                        if v != snk && !vis[v] {
+                            vis[v] = true;
+                            bfs_q[qt] = v as u8;
+                            qt += 1;
+                        }
+                    }
+                }
+                let mut unit_vis = 0u64;
+                for i in 0..nw {
+                    if vis[u_base + i] {
+                        unit_vis |= 1u64 << i;
+                    }
+                }
+                Some((buy_used, vis[type_sup], vis[raise_sup], unit_vis))
+            };
+            mcmf_ns_acc += t1.elapsed().as_nanos();
+
+            assert_eq!(
+                got_bb, got_mcmf,
+                "PartA mismatch at q={q}: nw={nw} ns={ns} forced={forced_mask:#x} free_reinf={free_reinf} max_buy={max_buy} raise_cap={raise_cap}"
+            );
+            if got_bb.is_some() {
+                syn_feas += 1;
+            } else {
+                syn_infeas += 1;
+            }
+        }
+
+        // Part B: 10,000+ real board queries through `union_single_type_min_gold` AND
+        // `union_single_type_parent_reach` comparing bitboard Kuhn vs MiniMcmf.
+        let types = [
+            Unit::ZOMBIE,
+            Unit::SKELETON,
+            Unit::WARG,
+            Unit::GHOST,
+            Unit::SERPENT,
+        ];
+        let spells_pool = [
+            SpellId::Reposition,
+            SpellId::Retreat,
+            SpellId::Spawn,
+            SpellId::LesserSpawn,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+        ];
+        let mut real_mg_queries = 0usize;
+        let mut real_pr_queries = 0usize;
+        let mut real_bb_ns: u128 = 0;
+        let mut real_mcmf_ns: u128 = 0;
+
+        for trial in 0..1800u32 {
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            for &sid in &spells_pool {
+                let cnt = rng.gen_range(0..=2u8);
+                if cnt > 0 {
+                    hand.push((sid, cnt));
+                }
+            }
+            let money = if trial % 4 == 0 {
+                0
+            } else {
+                rng.gen_range(0..=10u16)
+            };
+            let reinf_z = rng.gen_range(0..=2u8);
+            let mana = rng.gen_range(0..=4i8);
+            let mut s = make_full46_state(FULL_46_SPELL_MASK, money, reinf_z, &hand, mana);
+            s.water = 0;
+            s.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] =
+                rng.gen_range(0..=2u8);
+            s.reinforcements[0][Unit::WARG.reinforcement_slot().unwrap()] = rng.gen_range(0..=1u8);
+            let n0 = idx(rng.gen_range(1..=3), rng.gen_range(1..=3));
+            let n1 = idx(rng.gen_range(7..=8), rng.gen_range(7..=8));
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let mut used = bit(n0) | bit(n1);
+            let mut combat_bb: Bb = 0;
+            for _ in 0..rng.gen_range(3..=7usize) {
+                let c = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+                if has(used, c) {
+                    continue;
+                }
+                let u = types[rng.gen_range(0..types.len())];
+                place(&mut s, 0, u, c);
+                used |= bit(c);
+                if rng.gen_bool(0.3) {
+                    combat_bb |= bit(c);
+                    if rng.gen_bool(0.5) {
+                        s.pstate[c as usize] |= ATTACKED;
+                    }
+                }
+            }
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
+            let mut all_spawn_mask = 0u128;
+            if ctx.allow_spawn && ctx.budget.c_spawn > 0 && ctx.budget.phi_budget > 0 {
+                for (i, u) in ctx.units.iter().enumerate() {
+                    if !u.is_necro && !u.exhausted && !u.native_spawn && i < 128 {
+                        all_spawn_mask |= 1u128 << i;
+                    }
+                }
+            }
+            let mut fixed_pos = [NO_CELL; MAX_UNITS];
+            let mut opt_reach = [0 as Bb; MAX_UNITS];
+            let mut perm_occ = ctx.e_keep;
+            for (i, u) in ctx.units.iter().enumerate() {
+                if u.forced_stay {
+                    fixed_pos[i] = u.pos;
+                    opt_reach[i] = bit(u.pos);
+                    perm_occ |= bit(u.pos);
+                } else {
+                    opt_reach[i] = u.reach_0;
+                }
+            }
+            let mut cover =
+                compute_cover_masks(&ctx, all_spawn_mask, &fixed_pos, &opt_reach, None);
+            cover.free_fixed = 0;
+
+            for sample in 0..6usize {
+                let mut sp = [0u8; NUM_CELLS];
+                let mut s_mask: Bb = 0;
+                let n_sp = rng.gen_range(2..=6usize);
+                for _ in 0..n_sp {
+                    let h = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+                    if has(ctx.e_keep | s_mask, h) || h == n0 {
+                        continue;
+                    }
+                    let u = types[rng.gen_range(0..types.len())];
+                    sp[h as usize] = u.0;
+                    s_mask |= bit(h);
+                }
+                let groups = group_types(&ctx, &sp, s_mask);
+                let is_complete = (sample & 1) == 1;
+                for &ut in groups.active_types() {
+                    let w_sl = groups.w_slice(ut);
+                    let s_sl = groups.s_slice(ut);
+                    if w_sl.is_empty() || s_sl.len() < 2 {
+                        continue;
+                    }
+                    set_union_bitboard_enabled(true);
+                    let t0 = Instant::now();
+                    let mg_bb = union_single_type_min_gold(
+                        &ctx,
+                        ut,
+                        w_sl,
+                        s_sl,
+                        &cover,
+                        all_spawn_mask,
+                        &fixed_pos,
+                        &opt_reach,
+                        perm_occ,
+                        s_mask,
+                        is_complete,
+                        &mut mcmf,
+                    );
+                    let pr_bb = union_single_type_parent_reach(
+                        &ctx,
+                        ut,
+                        w_sl,
+                        s_sl,
+                        &cover,
+                        all_spawn_mask,
+                        &fixed_pos,
+                        &opt_reach,
+                        perm_occ,
+                        s_mask,
+                        ctx.money_0,
+                        true,
+                        &mut mcmf,
+                    );
+                    real_bb_ns += t0.elapsed().as_nanos();
+
+                    set_union_bitboard_enabled(false);
+                    let t1 = Instant::now();
+                    let mg_mc = union_single_type_min_gold(
+                        &ctx,
+                        ut,
+                        w_sl,
+                        s_sl,
+                        &cover,
+                        all_spawn_mask,
+                        &fixed_pos,
+                        &opt_reach,
+                        perm_occ,
+                        s_mask,
+                        is_complete,
+                        &mut mcmf,
+                    );
+                    let pr_mc = union_single_type_parent_reach(
+                        &ctx,
+                        ut,
+                        w_sl,
+                        s_sl,
+                        &cover,
+                        all_spawn_mask,
+                        &fixed_pos,
+                        &opt_reach,
+                        perm_occ,
+                        s_mask,
+                        ctx.money_0,
+                        true,
+                        &mut mcmf,
+                    );
+                    real_mcmf_ns += t1.elapsed().as_nanos();
+                    set_union_bitboard_enabled(true);
+
+                    assert_eq!(
+                        mg_bb, mg_mc,
+                        "min_gold mismatch on trial={trial} sample={sample} ut={ut:?}"
+                    );
+                    assert_eq!(
+                        pr_bb, pr_mc,
+                        "parent_reach mismatch on trial={trial} sample={sample} ut={ut:?}"
+                    );
+                    real_mg_queries += 1;
+                    real_pr_queries += 1;
+                }
+            }
+        }
+        set_union_bitboard_enabled(true);
+
+        // Part C: Explicit `nw > 64 || ns > 64` fallback path exercise (verifying MiniMcmf
+        // fallback handles > 64 without panicking and returns exact min_gold & feas_bb).
+        {
+            let mut s = make_full46_state(FULL_46_SPELL_MASK, 100, 10, &[], 0);
+            s.water = 0;
+            let n0 = idx(0, 0);
+            let n1 = idx(9, 9);
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let mut placed = 0usize;
+            for c in 0..NUM_CELLS as u8 {
+                if c == n0 || c == n1 {
+                    continue;
+                }
+                if placed < 66 {
+                    place(&mut s, 0, Unit::ZOMBIE, c);
+                    placed += 1;
+                }
+            }
+            let ctx = PcbCtx::new(&s, &s, 0);
+            let mut sp = [0u8; NUM_CELLS];
+            let mut s_mask: Bb = 0;
+            let mut ns_cnt = 0usize;
+            for c in 0..NUM_CELLS as u8 {
+                if c == n0 || c == n1 {
+                    continue;
+                }
+                if ns_cnt < 66 {
+                    sp[c as usize] = Unit::ZOMBIE.0;
+                    s_mask |= bit(c);
+                    ns_cnt += 1;
+                }
+            }
+            let groups = group_types(&ctx, &sp, s_mask);
+            let w_sl = groups.w_slice(Unit::ZOMBIE);
+            let s_sl = groups.s_slice(Unit::ZOMBIE);
+            assert!(w_sl.len() > 64 && s_sl.len() > 64);
+            let fixed_pos = [NO_CELL; MAX_UNITS];
+            let mut opt_reach = [0 as Bb; MAX_UNITS];
+            for (i, u) in ctx.units.iter().enumerate() {
+                opt_reach[i] = u.reach_0;
+            }
+            let mut cover = compute_cover_masks(&ctx, 0, &fixed_pos, &opt_reach, None);
+            cover.free_fixed = 0;
+            let mg = union_single_type_min_gold(
+                &ctx,
+                Unit::ZOMBIE,
+                w_sl,
+                s_sl,
+                &cover,
+                0,
+                &fixed_pos,
+                &opt_reach,
+                ctx.e_keep,
+                s_mask,
+                true,
+                &mut mcmf,
+            );
+            assert_eq!(mg, Some(0), ">64 fallback min_gold must succeed with 0 gold");
+            let pr = union_single_type_parent_reach(
+                &ctx,
+                Unit::ZOMBIE,
+                w_sl,
+                s_sl,
+                &cover,
+                0,
+                &fixed_pos,
+                &opt_reach,
+                ctx.e_keep,
+                s_mask,
+                ctx.money_0,
+                true,
+                &mut mcmf,
+            );
+            assert!(pr.is_some(), ">64 fallback parent_reach must succeed");
+        }
+
+        let total_queries = 15_000 + real_mg_queries + real_pr_queries;
+        assert!(
+            total_queries >= 20_000,
+            "expected >= 20,000 total differential queries, got {total_queries}"
+        );
+        eprintln!(
+            "[w33_union_kuhn_diff] total={total_queries} (syn=15000 feas={syn_feas} infeas={syn_infeas} max_buy0={syn_max_buy_zero} forced_conf={syn_forced_conflicts} | real_mg={real_mg_queries} real_pr={real_pr_queries} | >64_fallback=ok) mismatches=0 | syn: bb={:.2}ms vs mcmf={:.2}ms ({:.2}x) | real: bb={:.2}ms vs mcmf={:.2}ms ({:.2}x)",
+            bb_ns_acc as f64 / 1e6,
+            mcmf_ns_acc as f64 / 1e6,
+            mcmf_ns_acc as f64 / (bb_ns_acc.max(1) as f64),
+            real_bb_ns as f64 / 1e6,
+            real_mcmf_ns as f64 / 1e6,
+            real_mcmf_ns as f64 / (real_bb_ns.max(1) as f64),
+        );
+    }
+
+    /// Wave-33 Track 1: Verify `tighten_0portal_spawner_reaches` returns the exact final
+    /// `CoverMasks` bit-for-bit identical to a fresh `compute_cover_masks` call on 2,000+ boards.
+    #[test]
+    fn w33_tighten_0portal_cover_dedup_exact_parity() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x33_71_C0AE_5002);
+        let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+        let spells_pool = [
+            SpellId::Reposition,
+            SpellId::Retreat,
+            SpellId::Spawn,
+            SpellId::LesserSpawn,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+        ];
+        let mut checked = 0usize;
+        let mut changed_pass1 = 0usize;
+        let mut refuted = 0usize;
+
+        for trial in 0..400u32 {
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            for &sid in &spells_pool {
+                if rng.gen_bool(0.35) {
+                    hand.push((sid, rng.gen_range(1..=2u8)));
+                }
+            }
+            let mut s = make_full46_state(
+                FULL_46_SPELL_MASK,
+                rng.gen_range(0..=6u16),
+                rng.gen_range(0..=2u8),
+                &hand,
+                rng.gen_range(0..=4i8),
+            );
+            s.water = 0;
+            let n0 = idx(rng.gen_range(1..=3), rng.gen_range(1..=3));
+            let n1 = idx(rng.gen_range(7..=8), rng.gen_range(7..=8));
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let mut used = bit(n0) | bit(n1);
+            let mut combat_bb: Bb = 0;
+            for _ in 0..rng.gen_range(2..=6usize) {
+                let c = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+                if has(used, c) {
+                    continue;
+                }
+                place(&mut s, 0, types[rng.gen_range(0..types.len())], c);
+                used |= bit(c);
+                if rng.gen_bool(0.3) {
+                    combat_bb |= bit(c);
+                }
+            }
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
+            let mut all_spawn_mask = 0u128;
+            if ctx.allow_spawn && ctx.budget.c_spawn > 0 && ctx.budget.phi_budget > 0 {
+                for (i, u) in ctx.units.iter().enumerate() {
+                    if !u.is_necro && !u.exhausted && !u.native_spawn && i < 128 {
+                        all_spawn_mask |= 1u128 << i;
+                    }
+                }
+            }
+            for _ in 0..5usize {
+                let mut sp = [0u8; NUM_CELLS];
+                let mut s_mask: Bb = 0;
+                for _ in 0..rng.gen_range(1..=5usize) {
+                    let h = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+                    if has(ctx.e_keep | s_mask, h) || h == n0 {
+                        continue;
+                    }
+                    sp[h as usize] = types[rng.gen_range(0..types.len())].0;
+                    s_mask |= bit(h);
+                }
+                let groups = group_types(&ctx, &sp, s_mask);
+                let mut fixed_pos = [NO_CELL; MAX_UNITS];
+                let mut opt_reach = [0 as Bb; MAX_UNITS];
+                let mut perm_occ = ctx.e_keep;
+                for (i, u) in ctx.units.iter().enumerate() {
+                    if u.forced_stay {
+                        fixed_pos[i] = u.pos;
+                        opt_reach[i] = bit(u.pos);
+                        perm_occ |= bit(u.pos);
+                    } else {
+                        opt_reach[i] = u.reach_0;
+                    }
+                }
+                let mut tightened = 0u32;
+                let mut forced_alive = 0u128;
+                if let Some((cov_ret, final_changed)) = tighten_0portal_spawner_reaches(
+                    &ctx,
+                    s_mask,
+                    &groups,
+                    all_spawn_mask,
+                    &mut fixed_pos,
+                    &mut opt_reach,
+                    perm_occ,
+                    &mut tightened,
+                    &mut forced_alive,
+                ) {
+                    let cov_fresh = compute_cover_masks(
+                        &ctx,
+                        all_spawn_mask,
+                        &fixed_pos,
+                        &opt_reach,
+                        None,
+                    );
+                    assert_eq!(
+                        cov_ret, cov_fresh,
+                        "returned CoverMasks mismatch on trial={trial}"
+                    );
+                    if final_changed {
+                        changed_pass1 += 1;
+                    }
+                } else {
+                    refuted += 1;
+                }
+                checked += 1;
+            }
+        }
+        // Targeted 2-pass cascading boards: Pass 0 Direction B narrows Necro (`n0`) toward `s_h`
+        // (dist 2 along axis), causing `w_h` (dist 1 from `n0`, dist 2 from narrowed Necro) to
+        // lose fresh-spawn cover in Pass 1 and trigger Pass 1 Direction A narrowing of `w0`
+        // (`final_changed = true`).
+        for k in 0..160u32 {
+            let dr = (k % 4) as u8;
+            let dc = ((k / 4) % 4) as u8;
+            let n0 = idx(3 + dr, 3 + dc);
+            let s_h = idx(1 + dr, 3 + dc); // exact hex dist 2 from n0
+            let w_h = idx(4 + dr, 3 + dc); // exact hex dist 1 from n0, dist 2 from (2+dr, 3+dc)
+            let w0 = idx(5 + dr, 3 + dc);  // exact hex dist 1 from w_h
+            let n1 = idx(9, 9);
+            if n0 == n1 || s_h == n1 || w0 == n1 || w_h == n1 {
+                continue;
+            }
+            debug_assert_eq!(dist(n0, s_h), 2);
+            debug_assert_eq!(dist(n0, w_h), 1);
+            debug_assert_eq!(dist(w0, w_h), 1);
+            let mut s = make_full46_state(FULL_46_SPELL_MASK, 10, 2, &[], 0);
+            s.water = 0;
+            s.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] = 2;
+            s.reinforcements[0][Unit::WARG.reinforcement_slot().unwrap()] = 2;
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 0, Unit::WARG, w0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let ctx = PcbCtx::new(&s, &s, 0);
+            let mut sp = [0u8; NUM_CELLS];
+            sp[s_h as usize] = Unit::SKELETON.0;
+            sp[w_h as usize] = Unit::WARG.0;
+            let s_mask = bit(s_h) | bit(w_h);
+            let groups = group_types(&ctx, &sp, s_mask);
+            let mut fixed_pos = [NO_CELL; MAX_UNITS];
+            let mut opt_reach = [0 as Bb; MAX_UNITS];
+            for (i, u) in ctx.units.iter().enumerate() {
+                opt_reach[i] = u.reach_0;
+            }
+            let mut tightened = 0u32;
+            let mut forced_alive = 0u128;
+            if let Some((cov_ret, final_changed)) = tighten_0portal_spawner_reaches(
+                &ctx,
+                s_mask,
+                &groups,
+                0,
+                &mut fixed_pos,
+                &mut opt_reach,
+                ctx.e_keep,
+                &mut tightened,
+                &mut forced_alive,
+            ) {
+                let cov_fresh = compute_cover_masks(&ctx, 0, &fixed_pos, &opt_reach, None);
+                assert_eq!(cov_ret, cov_fresh, "cascading CoverMasks mismatch at k={k}");
+                if final_changed {
+                    changed_pass1 += 1;
+                }
+            } else {
+                refuted += 1;
+            }
+            checked += 1;
+        }
+
+        assert!(checked >= 2000);
+        assert!(
+            changed_pass1 >= 50,
+            "expected >= 50 pass-1 final_changed boards, got {changed_pass1}"
+        );
+        eprintln!(
+            "[w33_tighten_cover_parity] checked={checked} refuted={refuted} changed_pass1={changed_pass1} mismatches=0"
+        );
+    }
+
+    /// Wave-33 Track 1 branch-coverage differential (`#1318` / `#1319`):
+    /// Explicitly exercises and verifies 100% bit-exact parity vs `solve_single_type_ref_3bf4fdb`
+    /// on all 3 new `solve_single_type` branches:
+    /// 1. FP5B (`nw >= 3 && ns >= 3` mixed walk + `free_fixed` fresh spawns),
+    /// 2. `Fp6Precomp` zero-recompute slow-path handoff on FP6A/FP6B multi-way ties,
+    /// 3. `TypeSolKey` `c_repo > 0 && any_unit_can_shift && spawn_no_repo` canonicalization
+    ///    with `TypeSolCache` ON vs `3bf4fdb` (cache OFF).
+    #[test]
+    fn w33_sst_fp5b_fp6precomp_and_canon_shift_exact_diff() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x33_71_F5B6_C4A0);
+        let mut ref_mcmf = RefMiniMcmf3bf4fdb::new_scratch();
+        let mut scratch = PcbSolverScratch::new();
+        let _ = take_w33_branch_counts();
+
+        // Part 1: FP5B (`nw >= 3, ns >= 3..=6`, 0-Cat-3, `cover.free_fixed` covering non-stay targets).
+        let mut q_fp5b = 0usize;
+        for trial in 0..400u32 {
+            let mut s = make_full46_state(
+                FULL_46_SPELL_MASK,
+                rng.gen_range(0..=12u16),
+                rng.gen_range(0..=4u8),
+                &[],
+                0,
+            );
+            s.water = 0;
+            let n0 = idx(3, 3);
+            let n1 = idx(9, 9);
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let mut used = bit(n0) | bit(n1);
+            let nw = rng.gen_range(3..=5usize);
+            let mut z_cells = Vec::new();
+            for _ in 0..nw {
+                let c = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+                if has(used, c) {
+                    continue;
+                }
+                place(&mut s, 0, Unit::ZOMBIE, c);
+                used |= bit(c);
+                z_cells.push(c);
+            }
+            if z_cells.len() < 3 {
+                continue;
+            }
+            let ctx = PcbCtx::new(&s, &s, 0);
+            let mut fixed_pos = [NO_CELL; MAX_UNITS];
+            let mut opt_reach = [0 as Bb; MAX_UNITS];
+            let pinned = [NO_CELL; MAX_UNITS];
+            for (i, u) in ctx.units.iter().enumerate() {
+                if u.is_necro {
+                    fixed_pos[i] = n0;
+                } else {
+                    opt_reach[i] = u.reach_0;
+                }
+            }
+            let perm_occ = ctx.e_keep | bit(n0);
+            let cover = compute_cover_masks(&ctx, 0, &fixed_pos, &opt_reach, None);
+            let free_ring: Vec<u8> = cells(cover.free_fixed & ctx.spawn_enter_bb(Unit::ZOMBIE)).collect();
+            for sample in 0..4usize {
+                let mut sp = [0u8; NUM_CELLS];
+                let mut s_mask: Bb = 0;
+                // Place 1..=3 stay/walk hexes + 1..=3 free_fixed hexes (yielding ns > nw or mixed!).
+                for &zc in z_cells.iter().take(rng.gen_range(1..=z_cells.len())) {
+                    if rng.gen_bool(0.75) {
+                        sp[zc as usize] = Unit::ZOMBIE.0;
+                        s_mask |= bit(zc);
+                    }
+                }
+                for _ in 0..rng.gen_range(2..=4usize) {
+                    let h = free_ring[rng.gen_range(0..free_ring.len())];
+                    if !has(s_mask, h) {
+                        sp[h as usize] = Unit::ZOMBIE.0;
+                        s_mask |= bit(h);
+                    }
+                }
+                let groups = group_types(&ctx, &sp, s_mask);
+                let w_sl = groups.w_slice(Unit::ZOMBIE);
+                let s_sl = groups.s_slice(Unit::ZOMBIE);
+                if w_sl.len() < 3 || s_sl.len() < 3 {
+                    continue;
+                }
+                let is_complete = (sample & 1) == 1;
+                let w = MatchWeights::default_fast(0);
+                let actual = solve_single_type(
+                    &ctx,
+                    Unit::ZOMBIE,
+                    w_sl,
+                    s_sl,
+                    &cover,
+                    0,
+                    &fixed_pos,
+                    &opt_reach,
+                    &pinned,
+                    perm_occ,
+                    s_mask,
+                    is_complete,
+                    &w,
+                    &mut scratch.mcmf,
+                    &mut scratch.type_sol_cache,
+                );
+                let expected = solve_single_type_ref_3bf4fdb(
+                    &ctx,
+                    Unit::ZOMBIE,
+                    w_sl,
+                    s_sl,
+                    &cover,
+                    0,
+                    &fixed_pos,
+                    &opt_reach,
+                    &pinned,
+                    perm_occ,
+                    s_mask,
+                    is_complete,
+                    &w,
+                    &mut ref_mcmf,
+                );
+                assert_eq!(actual, expected, "FP5B mismatch at trial={trial} sample={sample}");
+                q_fp5b += 1;
+            }
+        }
+        let (fp5b_hits, _, _) = take_w33_branch_counts();
+
+        // Part 2 & 3: `Fp6Precomp` tie-fallbacks AND `c_repo > 0 && any_unit_can_shift && spawn_no_repo`
+        // with `TypeSolCache` ON vs `solve_single_type_ref_3bf4fdb` (cache OFF).
+        let mut q_part23 = 0usize;
+        scratch.type_sol_cache.clear();
+        for trial in 0..350u32 {
+            let mut s = make_full46_state(
+                FULL_46_SPELL_MASK,
+                rng.gen_range(0..=12u16),
+                rng.gen_range(1..=4u8),
+                &[
+                    (SpellId::Reposition, rng.gen_range(1..=2u8)),
+                    (SpellId::Retreat, rng.gen_range(0..=1u8)),
+                    (SpellId::LesserSpawn, rng.gen_range(0..=1u8)),
+                ],
+                rng.gen_range(1..=4i8),
+            );
+            s.water = 0;
+            let n0 = idx(3, 3);
+            let n1 = idx(9, 9);
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let mut used = bit(n0) | bit(n1);
+            // Place 1..=3 Zombies (so both FP6A/6B ties AND nw=3 slow-path TypeSolCache hit!).
+            let nw = 1 + (trial as usize % 3);
+            let mut z_cells = Vec::new();
+            for _ in 0..nw {
+                let c = idx(rng.gen_range(1..=6), rng.gen_range(1..=6));
+                if has(used, c) {
+                    continue;
+                }
+                place(&mut s, 0, Unit::ZOMBIE, c);
+                used |= bit(c);
+                z_cells.push(c);
+            }
+            if z_cells.is_empty() {
+                continue;
+            }
+            let ctx = PcbCtx::new(&s, &s, 0);
+            let mut fixed_pos = [NO_CELL; MAX_UNITS];
+            let mut opt_reach = [0 as Bb; MAX_UNITS];
+            let pinned = [NO_CELL; MAX_UNITS];
+            for (i, u) in ctx.units.iter().enumerate() {
+                if u.is_necro {
+                    fixed_pos[i] = n0;
+                } else {
+                    opt_reach[i] = u.reach_0;
+                }
+            }
+            let perm_occ = ctx.e_keep | bit(n0);
+            let cover = compute_cover_masks(&ctx, 0, &fixed_pos, &opt_reach, None);
+            let free_ring: Vec<u8> = cells(cover.free_fixed & ctx.spawn_enter_bb(Unit::ZOMBIE)).collect();
+            let profiles = build_weight_profiles(&ctx, false);
+
+            for sample in 0..3usize {
+                let mut sp = [0u8; NUM_CELLS];
+                let mut s_mask: Bb = 0;
+                // Choose 3..=4 hexes inside `cover.free_fixed` (so `spawn_no_repo == true`,
+                // `any_unit_can_shift == true` for units not directly walking to all 3, AND
+                // FP6 sees equal-cost free_fixed ties -> triggers `Fp6Precomp`!).
+                let target_n = rng.gen_range(3..=free_ring.len().min(5));
+                let mut picked = 0usize;
+                for &h in &free_ring {
+                    if picked >= target_n {
+                        break;
+                    }
+                    if rng.gen_bool(0.7) || (free_ring.len() - picked <= target_n - picked) {
+                        sp[h as usize] = Unit::ZOMBIE.0;
+                        s_mask |= bit(h);
+                        picked += 1;
+                    }
+                }
+                let groups = group_types(&ctx, &sp, s_mask);
+                let w_sl = groups.w_slice(Unit::ZOMBIE);
+                let s_sl = groups.s_slice(Unit::ZOMBIE);
+                if w_sl.is_empty() || s_sl.len() < 3 {
+                    continue;
+                }
+                let is_complete = (sample & 1) == 1;
+                for (_, prof) in profiles.as_slice() {
+                    let actual = solve_single_type(
+                        &ctx,
+                        Unit::ZOMBIE,
+                        w_sl,
+                        s_sl,
+                        &cover,
+                        0,
+                        &fixed_pos,
+                        &opt_reach,
+                        &pinned,
+                        perm_occ,
+                        s_mask,
+                        is_complete,
+                        prof,
+                        &mut scratch.mcmf,
+                        &mut scratch.type_sol_cache,
+                    );
+                    let expected = solve_single_type_ref_3bf4fdb(
+                        &ctx,
+                        Unit::ZOMBIE,
+                        w_sl,
+                        s_sl,
+                        &cover,
+                        0,
+                        &fixed_pos,
+                        &opt_reach,
+                        &pinned,
+                        perm_occ,
+                        s_mask,
+                        is_complete,
+                        prof,
+                        &mut ref_mcmf,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "Part2/3 mismatch at trial={trial} sample={sample} prof={prof:?}"
+                    );
+                    q_part23 += 1;
+                }
+            }
+        }
+        let (_, fp6_precomp_hits, canon_shift_snr_hits) = take_w33_branch_counts();
+        eprintln!(
+            "[w33_sst_branches_diff] q_fp5b={q_fp5b} q_part23={q_part23} | fp5b_hits={fp5b_hits} fp6_precomp_hits={fp6_precomp_hits} canon_shift_snr_hits={canon_shift_snr_hits} mismatches=0"
+        );
+        assert!(fp5b_hits >= 200, "expected >= 200 FP5B hits, got {fp5b_hits}");
+        assert!(
+            fp6_precomp_hits >= 100,
+            "expected >= 100 Fp6Precomp slow-path hits, got {fp6_precomp_hits}"
+        );
+        assert!(
+            canon_shift_snr_hits >= 200,
+            "expected >= 200 TypeSolKey (c_repo>0 && any_unit_can_shift && spawn_no_repo) hits, got {canon_shift_snr_hits}"
+        );
+    }
+
+    /// Wave-33 Track 1 (`pcb.rs:23669` / `#1307`):
+    /// Verifies the replay-verified fallback in `pcb_realize_to_moves` handles a non-Pareto
+    /// `turn.rs`-style target constructed with unspent `ctx.reinf_0` when a strictly-fewer-spell
+    /// realization with `mana_delta >= target.mana_delta` and `gold_spent <= target.gold_spent`
+    /// replays cleanly on `s_cs`, while STILL rejecting targets whose cantrip `mana_delta` or
+    /// spell counts would be violated.
+    #[test]
+    fn w33_realize_to_moves_unspent_reinf_fallback_and_replay_guard() {
+        let mut s = make_full46_state(
+            FULL_46_SPELL_MASK,
+            0,
+            2,
+            &[(SpellId::Reposition, 1), (SpellId::Retreat, 1)],
+            2,
+        );
+        s.water = 0;
+        let n0 = idx(2, 2);
+        let z_sp = idx(2, 3);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, idx(8, 8));
+
+        let ctx = PcbCtx::new(&s, &s, 0);
+        let nm = offset_index(n0, n0).unwrap();
+        let mut sp = [0u8; NUM_CELLS];
+        sp[z_sp as usize] = Unit::ZOMBIE.0;
+
+        // Board only needs a 0-spell Zombie spawn (spends 1 reinforcement, so `reinf_after[Z] = 1 < 2`).
+        let pareto = pcb_enumerate_pareto(&s, &ctx, nm, &sp);
+        assert!(!pareto.is_empty());
+        assert_eq!(pareto[0].counts, [0; NUM_CAT3]);
+        assert_eq!(
+            pareto[0].reinf_after[Unit::ZOMBIE.reinforcement_slot().unwrap()],
+            1
+        );
+
+        // 1. `turn.rs:3208`-style non-Pareto target: `counts = [1 Repo, 0..]` and unspent `ctx.reinf_0`.
+        //    `pareto[0].dominates(&target_repo)` is FALSE because `reinf_after[Z] = 1 < 2`, yet
+        //    `pareto[0]` uses strictly fewer spells, equal `mana_delta` (0 >= 0), and equal gold (0 <= 0).
+        let mut repo_counts = [0u8; NUM_CAT3];
+        repo_counts[CAT3_REPO] = 1;
+        let target_repo = PcbRealization::from_parts(repo_counts, 0, ctx.reinf_0, 0);
+        assert!(!pareto[0].dominates(&target_repo));
+        let moves = pcb_realize_to_moves(&s, &ctx, nm, &sp, &target_repo)
+            .expect("unspent-reinf strictly-fewer-spell fallback must succeed with replay");
+        assert!(
+            verify_moves_on_state(&s, &ctx, nm, &sp, &pareto[0], &moves).is_ok(),
+            "fallback moves must pass full replay verification"
+        );
+
+        // 2. Guard: a target declaring 1 Retreat (`mana_delta = +1`) MUST NOT be satisfied by a
+        //    0-Retreat realization (`mana_delta = 0 < +1`) that would lose the cantrip mana!
+        let mut ret_counts = [0u8; NUM_CAT3];
+        ret_counts[CAT3_RETREAT] = 1;
+        let target_ret = PcbRealization::from_parts(ret_counts, 0, ctx.reinf_0, 0);
+        assert!(
+            pcb_realize_to_moves(&s, &ctx, nm, &sp, &target_ret).is_err(),
+            "must never satisfy a +1 cantrip mana target with a 0-mana realization"
+        );
+
+        // 3. Guard: a target declaring 0 Reposition on a board that REQUIRES 1 Reposition MUST fail!
+        let mut sp_far = [0u8; NUM_CELLS];
+        sp_far[idx(2, 4) as usize] = Unit::ZOMBIE.0;
+        let target_zero = PcbRealization::from_parts([0; NUM_CAT3], 0, ctx.reinf_0, 0);
+        assert!(
+            pcb_realize_to_moves(&s, &ctx, nm, &sp_far, &target_zero).is_err(),
+            "must never satisfy a 0-Repo target when 1 Repo is required"
         );
     }
 }
