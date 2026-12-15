@@ -20492,9 +20492,19 @@ fn pcb_feasible_cached_lookup_raw(
     let key_tag = (key_hash >> 48) as u16;
     let set_idx = (key_hash as usize) & PCB_FEAS_CACHE_MASK;
     PCB_FEAS_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
+        let Ok(mut cache) = cell.try_borrow_mut() else {
+            return None;
+        };
         let set = cache.get_mut(set_idx)?;
         if set[0].matches(ch_lo, ch_hi, key_tag, necro_move, is_complete, spawns) {
+            let verdict = set[0].verdict();
+            if is_complete
+                && verdict != PcbFeasVerdict::Feasible
+                && set[0].verified_ctx_id != 0
+                && set[0].verified_ctx_id != ctx.ctx_id
+            {
+                return None;
+            }
             #[cfg(test)]
             PCB_FEAS_CACHE_HITS.with(|c| c.set(c.get() + 1));
             let v_lvl = set[0].verified_level();
@@ -20503,14 +20513,17 @@ fn pcb_feasible_cached_lookup_raw(
             } else {
                 v_lvl
             };
-            return Some((
-                set[0].verdict(),
-                lvl,
-                set[0].portal_done(),
-                set[0].tier1_feasible(),
-            ));
+            return Some((verdict, lvl, set[0].portal_done(), set[0].tier1_feasible()));
         }
         if set[1].matches(ch_lo, ch_hi, key_tag, necro_move, is_complete, spawns) {
+            let verdict = set[1].verdict();
+            if is_complete
+                && verdict != PcbFeasVerdict::Feasible
+                && set[1].verified_ctx_id != 0
+                && set[1].verified_ctx_id != ctx.ctx_id
+            {
+                return None;
+            }
             set.swap(0, 1);
             #[cfg(test)]
             PCB_FEAS_CACHE_HITS.with(|c| c.set(c.get() + 1));
@@ -20520,12 +20533,7 @@ fn pcb_feasible_cached_lookup_raw(
             } else {
                 v_lvl
             };
-            return Some((
-                set[0].verdict(),
-                lvl,
-                set[0].portal_done(),
-                set[0].tier1_feasible(),
-            ));
+            return Some((verdict, lvl, set[0].portal_done(), set[0].tier1_feasible()));
         }
         None
     })
@@ -20608,6 +20616,25 @@ fn pcb_feas_cache_insert_verified(
     );
 }
 
+#[inline]
+fn pcb_feas_cache_insert_complete_s_cs_demote(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+) {
+    pcb_feas_cache_insert_full_scoped(
+        ctx,
+        necro_move,
+        spawns,
+        true,
+        PcbFeasVerdict::Capped,
+        0,
+        false,
+        false,
+        true,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn pcb_feas_cache_insert_full(
@@ -20620,6 +20647,32 @@ fn pcb_feas_cache_insert_full(
     portal_done: bool,
     tier1_feasible: bool,
 ) {
+    pcb_feas_cache_insert_full_scoped(
+        ctx,
+        necro_move,
+        spawns,
+        is_complete,
+        verdict,
+        verified_level,
+        portal_done,
+        tier1_feasible,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn pcb_feas_cache_insert_full_scoped(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+    is_complete: bool,
+    verdict: PcbFeasVerdict,
+    verified_level: u8,
+    portal_done: bool,
+    tier1_feasible: bool,
+    scope_to_ctx_id: bool,
+) {
     #[cfg(test)]
     if !pcb_feas_cache_enabled() {
         return;
@@ -20627,7 +20680,7 @@ fn pcb_feas_cache_insert_full(
     let ch = ctx.content_hash;
     let ch_lo = ch as u64;
     let ch_hi = (ch >> 64) as u64;
-    let verified_ctx_id = if is_complete && verified_level >= 2 {
+    let verified_ctx_id = if is_complete && (verified_level >= 2 || scope_to_ctx_id) {
         ctx.ctx_id
     } else {
         0
@@ -20652,7 +20705,9 @@ fn pcb_feas_cache_insert_full(
         spawns: *spawns,
     };
     PCB_FEAS_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
+        let Ok(mut cache) = cell.try_borrow_mut() else {
+            return;
+        };
         if cache.is_empty() {
             cache.resize(PCB_FEAS_CACHE_SETS, [PcbFeasEntry::EMPTY; 2]);
         }
@@ -20678,19 +20733,19 @@ fn pcb_feas_cache_insert_full(
             }
             if cur_verdict == PcbFeasVerdict::Capped && verdict != PcbFeasVerdict::Capped {
                 let next_lvl = if verified_level >= cur_lvl {
-                    if verified_ctx_id != 0 {
-                        slot.verified_ctx_id = verified_ctx_id;
-                    }
                     verified_level
                 } else {
                     cur_lvl
                 };
+                if is_complete {
+                    slot.verified_ctx_id = verified_ctx_id;
+                }
                 slot.set_meta(next_lvl, new_p_done, tier1_feasible, verdict);
             } else if unverified_complete_demote {
-                slot.verified_ctx_id = 0;
+                slot.verified_ctx_id = verified_ctx_id;
                 slot.set_meta(0, new_p_done, false, PcbFeasVerdict::Capped);
             } else if verified_level >= cur_lvl {
-                if verified_ctx_id != 0 {
+                if is_complete {
                     slot.verified_ctx_id = verified_ctx_id;
                 }
                 let next_t1 = if verdict == PcbFeasVerdict::Feasible {
@@ -20741,7 +20796,9 @@ pub fn pcb_fast_cache_insert(
     let key_hash = hash_pcb_board_key_content(ch, necro_move, false, spawns);
     let idx = (key_hash as usize) & PCB_FAST_CACHE_MASK;
     PCB_FAST_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
+        let Ok(mut cache) = cell.try_borrow_mut() else {
+            return;
+        };
         if cache.is_empty() {
             cache.resize_with(PCB_FAST_CACHE_SIZE, || None);
         }
@@ -20784,7 +20841,9 @@ pub fn pcb_fast_cache_lookup(
     let key_hash = hash_pcb_board_key_content(ch, necro_move, false, spawns);
     let idx = (key_hash as usize) & PCB_FAST_CACHE_MASK;
     PCB_FAST_CACHE.with(|c| {
-        let cache = c.borrow();
+        let Ok(cache) = c.try_borrow() else {
+            return None;
+        };
         let Some(Some(entry)) = cache.get(idx) else {
             return None;
         };
@@ -20816,7 +20875,9 @@ pub fn pcb_fast_cache_accepts_spawn(
     let key_hash = hash_pcb_board_key_content(ch, necro_move, false, spawns);
     let idx = (key_hash as usize) & PCB_FAST_CACHE_MASK;
     PCB_FAST_CACHE.with(|c| {
-        let cache = c.borrow();
+        let Ok(cache) = c.try_borrow() else {
+            return false;
+        };
         let Some(Some(entry)) = cache.get(idx) else {
             return false;
         };
@@ -20843,7 +20904,9 @@ pub fn pcb_fast_cache_accepts_necro(
     let key_hash = hash_pcb_board_key_content(ch, necro_move, false, spawns);
     let idx = (key_hash as usize) & PCB_FAST_CACHE_MASK;
     PCB_FAST_CACHE.with(|c| {
-        let cache = c.borrow();
+        let Ok(cache) = c.try_borrow() else {
+            return false;
+        };
         let Some(Some(entry)) = cache.get(idx) else {
             return false;
         };
@@ -20869,7 +20932,9 @@ fn pcb_pareto_cache_lookup(
     let key_hash = hash_pcb_board_key(ctx.ctx_id, necro_move, true, spawns);
     let set_idx = (key_hash as usize) & PCB_PARETO_CACHE_MASK;
     PCB_PARETO_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
+        let Ok(mut cache) = cell.try_borrow_mut() else {
+            return None;
+        };
         let set = cache.get_mut(set_idx)?;
         if let Some(e) = &set[0] {
             if e.key_hash == key_hash
@@ -20916,7 +20981,9 @@ fn pcb_pareto_cache_insert(
         items,
     };
     PCB_PARETO_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
+        let Ok(mut cache) = cell.try_borrow_mut() else {
+            return;
+        };
         if cache.is_empty() {
             cache.resize_with(PCB_PARETO_CACHE_SETS, || [None, None]);
         }
@@ -22002,12 +22069,14 @@ pub fn pcb_feasible_complete_checked_with_witness(
             return (true, fast);
         }
     }
-    let neg_verdict = if sols.is_empty() {
-        verdict
+    if sols.is_empty() {
+        pcb_feas_cache_insert_verified(ctx, necro_move, spawns, true, verdict, 0);
     } else {
-        PcbFeasVerdict::Capped
-    };
-    pcb_feas_cache_insert_verified(ctx, necro_move, spawns, true, neg_verdict, 0);
+        // Every solver witness failed `verify_moves_on_state(s_cs, ...)`: scope the resulting
+        // `Capped` demotion to `ctx.ctx_id` so another context with equal `content_hash` but a
+        // different `s_cs` MUST re-solve and verify against its own `s_cs`.
+        pcb_feas_cache_insert_complete_s_cs_demote(ctx, necro_move, spawns);
+    }
     (false, None)
 }
 
@@ -36498,6 +36567,60 @@ mod tests {
             Some((PcbFeasVerdict::Feasible, 0)),
             "s_cs-verified level=2 must NOT alias to a different ctx_id"
         );
+
+        // Verify `s_cs`-derived complete `Capped` demotions (both direct `!sols.is_empty()` failure
+        // and `unverified_complete_demote`) are ALSO scoped to `ctx_id`, so an equal-content sibling
+        // context MUST re-solve and succeed against its own `s_cs` (and a failed `s_cs` never
+        // clobbers another `ctx_id`'s verified `Feasible` slot).
+        let mut s_bad = s.clone();
+        s_bad.side = 1; // Causes `verify_moves_on_state(&s_bad, ...)` to reject every solver witness.
+        clear_pcb_feas_cache();
+        assert!(
+            !pcb_feasible_complete_checked(&s_bad, &ctx_c0, nm_stay, &sp_done),
+            "bad s_cs must fail complete verification"
+        );
+        assert_eq!(
+            pcb_feasible_cached_lookup_full(&ctx_c0, nm_stay, &sp_done, true),
+            Some((PcbFeasVerdict::Capped, 0)),
+            "s_cs-scoped complete Capped must hit for the same ctx_id"
+        );
+        assert_eq!(
+            pcb_feasible_cached_lookup_full(&ctx_c1, nm_stay, &sp_done, true),
+            None,
+            "s_cs-scoped complete Capped must MISS for a different ctx_id with equal content_hash"
+        );
+        assert!(
+            pcb_feasible_complete_checked(&s, &ctx_c1, nm_stay, &sp_done),
+            "equal-content sibling ctx_c1 must re-solve and verify feasible on valid s_cs"
+        );
+        assert!(
+            !pcb_feasible_complete_checked(&s_bad, &ctx_c0, nm_stay, &sp_done),
+            "ctx_c0 must still re-verify against s_bad and return false"
+        );
+        assert_eq!(
+            pcb_feasible_cached_lookup_full(&ctx_c1, nm_stay, &sp_done, true),
+            Some((PcbFeasVerdict::Feasible, 2)),
+            "failed s_cs verification on ctx_c0 must NOT clobber ctx_c1's verified Feasible slot"
+        );
+
+        // Same isolation check through the `unverified_complete_demote` path (`Feasible(0) -> Capped(0)`).
+        clear_pcb_feas_cache();
+        assert!(pcb_feasible(&ctx_c0, nm_stay, &sp_done, true));
+        assert_eq!(
+            pcb_feasible_cached_lookup_full(&ctx_c0, nm_stay, &sp_done, true),
+            Some((PcbFeasVerdict::Feasible, 0))
+        );
+        assert!(!pcb_feasible_complete_checked(&s_bad, &ctx_c0, nm_stay, &sp_done));
+        assert_eq!(
+            pcb_feasible_cached_lookup_full(&ctx_c0, nm_stay, &sp_done, true),
+            Some((PcbFeasVerdict::Capped, 0))
+        );
+        assert_eq!(
+            pcb_feasible_cached_lookup_full(&ctx_c1, nm_stay, &sp_done, true),
+            None,
+            "unverified_complete_demote must scope Capped to ctx_c0.ctx_id"
+        );
+        assert!(pcb_feasible_complete_checked(&s, &ctx_c1, nm_stay, &sp_done));
 
         // Verify `pcb_valid_necro_bb` + `pcb_portal_parent_bounds` shares `PORTAL_BOUNDS_CACHE` cleanly.
         let sp_empty = [0u8; NUM_CELLS];
