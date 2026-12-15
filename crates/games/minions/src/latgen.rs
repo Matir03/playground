@@ -12235,11 +12235,16 @@ mod tests {
         }
 
         // End-to-end `generate` + `rooted_phase` with `--rooted-min 4 --rooted-n 0` (`tau=0` so MLTK `n` is raw returns).
+        // Keep `nodes_max` above `budget` (default `ROOTED_NODES_MAX = 16_384` undercuts `budget = 24_000`)
+        // and cap game depth (`turn_cap = 8`) so the 500ms coordinator poll never drifts into deep
+        // late-game boards that abandon mid-way through `min_per_kid = 4` (emitting partial `kn = 3`).
         let td_e2e = tempdir().unwrap();
         let mut cfg_e2e = cfg;
         cfg_e2e.out = td_e2e.path().to_path_buf();
+        cfg_e2e.turn_cap = 8;
         cfg_e2e.rooted.tau = 0.0;
-        cfg_e2e.rooted.budget = 24_000;
+        cfg_e2e.rooted.budget = 64_000;
+        cfg_e2e.rooted.nodes_max = 131_072;
         cfg_e2e.rooted_per_t1 = 2.0;
         generate(&cfg_e2e, Arc::new(V2HashEval(true))).unwrap();
 

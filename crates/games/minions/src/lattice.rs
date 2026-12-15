@@ -8404,13 +8404,94 @@ const SMALL_LAT_MIN_NODE_CAP: usize = 16;
 /// Boundary between [`SMALL_LAT_POOL`] (`< 512`) and [`LAT_POOL`] (`>= 512`).
 const SMALL_LAT_MAX_NODE_CAP: usize = 512;
 /// Maximum number of recycled small interior [`LatBufs`] cached per thread.
-const SMALL_LAT_POOL_SLOTS: usize = 16;
+const SMALL_LAT_POOL_SLOTS: usize = 24;
 /// Per-slot capacity caps for [`SMALL_LAT_POOL`] (keep small interior nodes lean).
 const SMALL_NODE_POOL_BYTES: usize = 160 << 10;
 const SMALL_ARENA_POOL_BYTES: usize = 64 << 10;
 const SMALL_LAT_VEC_BYTES: usize = 32 << 10;
-/// Hard per-thread RSS cap across all slots in [`SMALL_LAT_POOL`] (`1 MiB/thread`).
-const SMALL_LAT_POOL_MAX_BYTES: usize = 1 << 20;
+#[derive(Default)]
+struct PrepScratch {
+    parts: Vec<(usize, u8, OptList, Vec<TurnSpec>, u64, u64, u32)>,
+    edits: Vec<Edits>,
+    new_nogoods: Vec<Key>,
+    same_flags: Vec<bool>,
+    rbuf: Vec<u8>,
+    recycle_list: Vec<Vec<TurnSpec>>,
+}
+
+impl PrepScratch {
+    #[inline]
+    fn clear_and_cap(&mut self) {
+        self.parts.clear();
+        if self.parts.capacity() > 256 {
+            self.parts.shrink_to(64);
+        }
+        self.edits.clear();
+        if self.edits.capacity() > 256 {
+            self.edits.shrink_to(64);
+        }
+        self.new_nogoods.clear();
+        if self.new_nogoods.capacity() > 512 {
+            self.new_nogoods.shrink_to(128);
+        }
+        self.same_flags.clear();
+        if self.same_flags.capacity() > 2048 {
+            self.same_flags.shrink_to(256);
+        }
+        self.rbuf.clear();
+        if self.rbuf.capacity() > 2048 {
+            self.rbuf.shrink_to(256);
+        }
+        self.recycle_list.clear();
+        if self.recycle_list.capacity() > 256 {
+            self.recycle_list.shrink_to(64);
+        }
+    }
+}
+
+struct PrepScratchGuard {
+    scratch: Option<PrepScratch>,
+}
+
+impl PrepScratchGuard {
+    #[inline]
+    fn take() -> Self {
+        let mut s = PREP_SCRATCH
+            .try_with(|c| c.try_borrow_mut().ok().map(|mut g| take(&mut *g)))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        s.clear_and_cap();
+        Self { scratch: Some(s) }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut PrepScratch {
+        self.scratch.as_mut().expect("PrepScratchGuard active")
+    }
+}
+
+impl Drop for PrepScratchGuard {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.scratch.take() {
+            s.clear_and_cap();
+            let _ = PREP_SCRATCH.try_with(|c| {
+                if let Ok(mut g) = c.try_borrow_mut() {
+                    if g.parts.capacity() == 0 {
+                        *g = s;
+                    }
+                }
+            });
+        }
+    }
+}
+
+thread_local! {
+    static PREP_SCRATCH: RefCell<PrepScratch> = RefCell::new(PrepScratch::default());
+}
+
+/// Hard per-thread RSS cap across all slots in [`SMALL_LAT_POOL`] (`2 MiB/thread`).
+const SMALL_LAT_POOL_MAX_BYTES: usize = 2 << 20;
 
 /// [`SMALL_LAT_POOL`] telemetry: `[hits, recycles]`.
 pub static SMALL_LAT_POOL_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -10492,6 +10573,43 @@ impl Lattice {
         self.dead_stub
     }
 
+    /// Defensive spin-loop guard: if child `c` of `(p, k)` is genuinely dead (`dead_stub`, or
+    /// `Kind::Dead` when `drop_dead_node` is enabled) while `p.kids[k].dead` is still `false`,
+    /// mark kid `k` dead immediately via `drop_kid` + `kill_all` so `select` / `quick_commit` can
+    /// never infinitely re-pick `k` and hit the `1e6` spin cap.
+    #[inline]
+    fn ensure_dead_kid_dropped(
+        &mut self,
+        p: u32,
+        k: usize,
+        c: u32,
+        drop_dead_node: bool,
+    ) -> Result<()> {
+        let is_stub = self.dead_stub != NONE && c == self.dead_stub;
+        let is_dead = is_stub
+            || (drop_dead_node && c != NONE && self.nodes[c as usize].kind == Kind::Dead);
+        if !is_dead {
+            return Ok(());
+        }
+        let pn = &self.nodes[p as usize];
+        if pn.kind == Kind::Dead || k >= pn.kids.len() || pn.kids[k].dead {
+            return Ok(());
+        }
+        let is_no_ng = is_stub
+            || self.nodes[c as usize].no_nogood()
+            || self.nodes[c as usize].st.as_ref().is_some_and(|s| s.invalid);
+        let mut stack = Vec::new();
+        self.drop_kid(p, k, &mut stack);
+        if !stack.is_empty() {
+            if is_no_ng {
+                self.no_nogood = Some(p);
+            }
+            KSITE.with(|site| site.set(1));
+            self.kill_all(stack)?;
+        }
+        Ok(())
+    }
+
     /// Drop dead lazy/invalid kid `k` of `p` in place using the shared `dead_stub` sentinel
     /// without allocating a throwaway `LNode`, retaining a `PooledState`, or growing `parents`.
     fn drop_dead_lazy_kid(&mut self, p: u32, k: usize) -> Result<u32> {
@@ -10918,10 +11036,15 @@ impl Lattice {
                 if want_log {
                     cand_log_on(true);
                 }
-                let mut parts: Vec<(usize, u8, OptList, Vec<TurnSpec>, u64, u64, u32)> =
-                    Vec::with_capacity(st.undecided().len());
-                let mut edits: Vec<Edits> = Vec::new();
-                let mut new_nogoods: Vec<Key> = Vec::new();
+                let mut prep_guard = PrepScratchGuard::take();
+                let PrepScratch {
+                    parts,
+                    edits,
+                    new_nogoods,
+                    same_flags,
+                    rbuf,
+                    recycle_list,
+                } = prep_guard.get_mut();
                 let mut logs: Vec<(usize, Vec<(u8, u8, u32)>)> =
                     if diag { Vec::with_capacity(st.undecided().len()) } else { Vec::new() };
                 let mut sp = SparseOut::default();
@@ -11011,7 +11134,7 @@ impl Lattice {
                 let mut total = 0usize;
                 let mut kvars: KMask = 0;
                 let mut all_same_wit = edits.is_empty();
-                for p in &parts {
+                for p in parts.iter() {
                     let cnt = p.2.len();
                     if cnt > 0 {
                         total += cnt;
@@ -11022,7 +11145,9 @@ impl Lattice {
                     }
                 }
                 let want_same = pool_cap() > 0;
-                let mut same_flags: Vec<bool> = Vec::with_capacity(if want_same { total } else { 0 });
+                if want_same {
+                    same_flags.reserve(total);
+                }
                 let own = *st.witness();
                 let st_spec = st.spec;
                 let own_is_pending = witness_is_pending(&own);
@@ -11032,7 +11157,6 @@ impl Lattice {
                 let mut all_non_own_pending = !own_is_pending;
                 let mut sw: Option<TurnSpec> = None;
                 let mut rep: Option<(u8, TurnSpec, u16, u32)> = None;
-                let mut rbuf: Vec<u8> = Vec::new();
                 // Build flat per-part sorted order indices on stack (`<= 40` choices per variable).
                 let arena = &mut self.arena;
                 let kids_av = if total == 0 {
@@ -11080,7 +11204,7 @@ impl Lattice {
                         *perm_len = n_kept;
                     };
                     let mut kids_out = ArenaVec::with_capacity(arena, total);
-                    for p in &parts {
+                    for p in parts.iter() {
                         load_part(p, &mut perm, &mut perm_len, &mut w_off);
                         for c_pos in 0..perm_len {
                             let orig_i = perm[c_pos] as usize;
@@ -11247,14 +11371,14 @@ impl Lattice {
                 node.set_non_own_pending(use_fast_pend);
                 tally_add_signed(TALLY_LIVE + 2, total as i64 - old_kids.len() as i64);
                 tally_add_signed(TALLY_LIVE + 3, new_wit_ex as i64 - old_wit_ex as i64);
-                for g in new_nogoods {
+                for g in new_nogoods.drain(..) {
                     self.nogood_push_with_cap(g, ng_cap);
                 }
                 if want_same && !witness_is_pending(&own) {
                     let ok = self.witness_key(&own);
                     self.pool_add(ok);
                     let mut idx_flat = 0usize;
-                    for p in &parts {
+                    for p in parts.iter() {
                         let o = &p.2;
                         let same = p.4;
                         let ed = p.5;
@@ -11303,9 +11427,8 @@ impl Lattice {
                         }
                     }
                 }
-                let mut recycle_list: Vec<Vec<TurnSpec>> =
-                    parts.into_iter().map(|p| p.3).collect();
-                recycle_wits(&mut recycle_list);
+                recycle_list.extend(parts.drain(..).map(|p| p.3));
+                recycle_wits(recycle_list);
                 let alive = if old_kids.is_empty() {
                     total > 0
                 } else {
@@ -14612,13 +14735,13 @@ impl Lattice {
                 if self.nodes.capacity() >= SMALL_LAT_MAX_NODE_CAP {
                     4096
                 } else {
-                    1024
+                    2048
                 }
             } else {
-                512
+                1024
             };
             let grow_to = target_len.max(init_min).next_power_of_two();
-            self.scache_buf.reserve_exact(grow_to - off);
+            self.scache_buf.reserve(grow_to - off);
         }
         self.scache_buf.resize(target_len, (0.0, 0.0));
         SCACHE_MEM_STATS[1].fetch_add(1, Relaxed);
@@ -19062,8 +19185,9 @@ impl Lattice {
     /// a variable and its choice at once, and how the variable is picked
     /// may change later.
     pub fn select(&mut self, p: u32, c_puct: f32) -> Option<usize> {
+        let need_full = self.quick && !self.quick_visited_plain;
         let owned;
-        let st = match self.stats_cached_mode(p, false) {
+        let st = match self.stats_cached_mode(p, need_full) {
             Some(idx) => self.scache[idx].as_view(&self.scache_buf),
             None => {
                 owned = self.stats(p);
@@ -19093,8 +19217,9 @@ impl Lattice {
 
     /// Like [`Self::select`], restricted to the kid slice `lo..hi` (e.g., a single variable).
     fn select_range(&mut self, p: u32, lo: usize, hi: usize, c_puct: f32) -> Option<usize> {
+        let need_full = self.quick && !self.quick_visited_plain;
         let owned;
-        let st = match self.stats_cached_mode(p, false) {
+        let st = match self.stats_cached_mode(p, need_full) {
             Some(idx) => self.scache[idx].as_view(&self.scache_buf),
             None => {
                 owned = self.stats(p);
@@ -20026,6 +20151,12 @@ impl Lattice {
                 break;
             }
             let c = self.child(x, k)?;
+            self.ensure_dead_kid_dropped(
+                x,
+                k,
+                c,
+                !cur.yield_on_taken_burst && !cur.follow_exhausted,
+            )?;
             let step_lp = self.nodes[x as usize].kids[k].logp;
             cur.push_step(x, k as u16, step_lp);
             x = c;
@@ -20229,10 +20360,19 @@ impl Lattice {
                             BACKTRACK[3].fetch_add(1, Relaxed);
                         }
                     }
-                    let Some((p, _k, step_lp)) = cur.pop_step() else {
+                    let Some((p, k, step_lp)) = cur.pop_step() else {
                         self.move_vl(cur, NONE);
                         return Ok(Need::Dead);
                     };
+                    let drop_dead_node = (!cur.yield_on_taken_burst && !cur.follow_exhausted)
+                        || dead_in_call > NONFOLLOW_DEAD_BURST;
+                    if self.nodes[p as usize]
+                        .kids
+                        .get(k as usize)
+                        .is_some_and(|kid| kid.node == n && !kid.dead)
+                    {
+                        self.ensure_dead_kid_dropped(p, k as usize, n, drop_dead_node)?;
+                    }
                     if defer_level() > 0 {
                         // Deferred legality: the dead end's ancestors, bottom up, by the exact prefix check -- kill
                         // (and record as nogoods) the infeasible ones, stop at the first feasible / known-valid one.
@@ -20457,6 +20597,10 @@ impl Lattice {
                             {
                                 self.nodes[n as usize].kids[k].logp = 0.0;
                                 let c = self.child(n, k)?;
+                                let drop_dead_node = (!cur.yield_on_taken_burst
+                                    && !cur.follow_exhausted)
+                                    || dead_in_call > NONFOLLOW_DEAD_BURST;
+                                self.ensure_dead_kid_dropped(n, k, c, drop_dead_node)?;
                                 if self.dead_stub != NONE && c == self.dead_stub {
                                     if self.rooted_dead_lazy_cap > 0
                                         && self.stats.dead_lazy_probes >= self.rooted_dead_lazy_cap
@@ -20536,6 +20680,10 @@ impl Lattice {
                             }
                             Some(k) => {
                                 let c = self.child(n, k)?;
+                                let drop_dead_node = (!cur.yield_on_taken_burst
+                                    && !cur.follow_exhausted)
+                                    || dead_in_call > NONFOLLOW_DEAD_BURST;
+                                self.ensure_dead_kid_dropped(n, k, c, drop_dead_node)?;
                                 if self.dead_stub != NONE && c == self.dead_stub {
                                     if self.rooted_dead_lazy_cap > 0
                                         && self.stats.dead_lazy_probes >= self.rooted_dead_lazy_cap
@@ -20560,6 +20708,10 @@ impl Lattice {
                         }
                         Some((k, kid_fresh)) => {
                             let c = self.child(n, k)?;
+                            let drop_dead_node = (!cur.yield_on_taken_burst
+                                && !cur.follow_exhausted)
+                                || dead_in_call > NONFOLLOW_DEAD_BURST;
+                            self.ensure_dead_kid_dropped(n, k, c, drop_dead_node)?;
                             if self.dead_stub != NONE && c == self.dead_stub {
                                 if self.rooted_dead_lazy_cap > 0
                                     && self.stats.dead_lazy_probes >= self.rooted_dead_lazy_cap
@@ -20641,6 +20793,9 @@ impl Lattice {
                     }
                     Some(k) => {
                         let c = self.child(n, k)?;
+                        let drop_dead_node = (!cur.yield_on_taken_burst && !cur.follow_exhausted)
+                            || dead_in_call > NONFOLLOW_DEAD_BURST;
+                        self.ensure_dead_kid_dropped(n, k, c, drop_dead_node)?;
                         if self.dead_stub != NONE && c == self.dead_stub {
                             if self.rooted_dead_lazy_cap > 0
                                 && self.stats.dead_lazy_probes >= self.rooted_dead_lazy_cap
@@ -24836,9 +24991,12 @@ impl Lattice {
                         greedy_err = Some("wit_pcb_incompatible");
                         break;
                     }
-                    let Some(jumped) =
-                        st.jump_pcb_target_pooled(tpk.necro_move, &tpk.spawns, tpk.pcb_done != 0)
-                    else {
+                    let Some(jumped) = st.jump_pcb_target_pooled_with_witness(
+                        tpk.necro_move,
+                        &tpk.spawns,
+                        tpk.pcb_done != 0,
+                        Some(witness),
+                    ) else {
                         greedy_err = Some("wit_pcb_jump_fail");
                         break;
                     };
@@ -47098,8 +47256,8 @@ mod wave20_rooted_reach_tests {
         assert_eq!(NODE_POOL_BYTES, 2 << 20);
         assert_eq!(ARENA_POOL_BYTES, 2 << 20);
         assert_eq!(LAT_POOL_BYTES, 256 << 10);
-        assert_eq!(SMALL_LAT_POOL_SLOTS, 16);
-        assert_eq!(SMALL_LAT_POOL_MAX_BYTES, 1 << 20);
+        assert_eq!(SMALL_LAT_POOL_SLOTS, 24);
+        assert_eq!(SMALL_LAT_POOL_MAX_BYTES, 2 << 20);
         assert_eq!(ROOT_POST_CACHE_CAP, 256);
         assert_eq!(INTERIOR_POST_CACHE_CAP, 16);
         assert_eq!(SCACHE_CAP, 256);
@@ -53127,8 +53285,8 @@ mod wave32_t4_tests {
         assert_eq!(NODE_POOL_BYTES, 2 << 20);
         assert_eq!(ARENA_POOL_BYTES, 2 << 20);
         assert_eq!(LAT_POOL_BYTES, 256 << 10);
-        assert_eq!(SMALL_LAT_POOL_SLOTS, 16);
-        assert_eq!(SMALL_LAT_POOL_MAX_BYTES, 1 << 20);
+        assert_eq!(SMALL_LAT_POOL_SLOTS, 24);
+        assert_eq!(SMALL_LAT_POOL_MAX_BYTES, 2 << 20);
         assert_eq!(ROOT_POST_CACHE_CAP, 256);
         assert_eq!(INTERIOR_POST_CACHE_CAP, 16);
 
@@ -53517,5 +53675,139 @@ mod wave32_t4_tests {
             checked_pcb += 1;
         }
         assert!(checked_pcb > 0, "expected >= 1 expanded PCB node checked");
+    }
+}
+
+#[cfg(test)]
+mod wave33_t3_lattice_tests {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use crate::game::MinionsState;
+    use crate::lattice::{Cursor, ExpandOut, Kind, Lattice, Need, PrepScratchGuard, SCAN_WHY};
+    use crate::steps::{Stage, StepState};
+    use crate::turn::TARGET_STAY;
+
+    #[test]
+    fn w33_t3_dead_stub_and_dead_kid_no_1e6_spin_regression() {
+        let s = MinionsState::with_bid(3);
+        let mut st = StepState::begin(&s, 3305);
+        st.ensure_turn_lists();
+        // Advance past Fates into Stage::Moves where a variable has >= 3 choices so marking 2 dead
+        // leaves the variable (and root) alive.
+        while st.stage == Stage::Fates {
+            st = st.child(TARGET_STAY);
+        }
+        let mut lat = Lattice::new_unpooled(st).unwrap();
+        assert!(lat.prepare(0).unwrap());
+        let nk = lat.nodes[0].kids.len();
+        // Pick a variable `v` with >= 3 live kids.
+        let mut var_kids: Vec<usize> = Vec::new();
+        for k in 0..nk {
+            let v = lat.nodes[0].kids[k].var;
+            let ks: Vec<usize> = (0..nk)
+                .filter(|&j| lat.nodes[0].kids[j].var == v && !lat.nodes[0].kids[j].dead)
+                .collect();
+            if ks.len() >= 3 {
+                var_kids = ks;
+                break;
+            }
+        }
+        assert!(var_kids.len() >= 3, "expected a Moves variable with >= 3 kids");
+        let (k0, k1, k2) = (var_kids[0], var_kids[1], var_kids[2]);
+        let out = ExpandOut {
+            logits: vec![0.0f32; nk],
+            values: vec![0.5f32; nk],
+            value: 0.5,
+            energy: f32::NAN,
+            trunk: None,
+        };
+        lat.feed_expand(0, &out);
+
+        // Simulate the spin condition: `k0` points to `dead_stub` with `dead = false`,
+        // `k1` points to a genuine `Kind::Dead` node with `dead = false`, both with highest priors.
+        let stub = lat.dead_stub_id();
+        for k in 0..nk {
+            lat.nodes[0].kids[k].logp = -10.0;
+        }
+        lat.nodes[0].kids[k0].node = stub;
+        lat.nodes[0].kids[k0].dead = false;
+        lat.nodes[0].kids[k0].logp = 10.0;
+
+        let c1 = lat.child(0, k1).unwrap();
+        lat.nodes[c1 as usize].kind = Kind::Dead;
+        lat.nodes[0].kids[k1].dead = false;
+        lat.nodes[0].kids[k1].logp = 9.0;
+        lat.nodes[0].kids[k2].logp = 8.0;
+
+        // `advance` must mark both dead kids dead immediately and descend into live kid `k2`
+        // (never hitting the 1e6 spin!), while leaving live kid `k2` alive.
+        let mut cur = Cursor::at(0, 0.0);
+        let need = lat.advance(&mut cur, 1.5).expect("must not hit 1e6 spin");
+        assert!(!matches!(need, Need::Dead));
+        assert!(
+            lat.nodes[0].kids[k0].dead,
+            "dead_stub kid must be marked dead immediately on descent"
+        );
+        assert!(
+            lat.nodes[0].kids[k1].dead,
+            "Kind::Dead kid must be marked dead immediately on descent"
+        );
+        assert!(
+            !lat.nodes[0].kids[k2].dead,
+            "live kid k2 must NOT be marked dead"
+        );
+    }
+
+    #[test]
+    fn w33_t3_scache_quick_no_thrash_and_prep_scratch_reentrancy() {
+        // 1. Verify `PrepScratchGuard` handles nested / re-entrant borrows without panicking.
+        {
+            let mut g1 = PrepScratchGuard::take();
+            g1.get_mut().rbuf.push(42);
+            {
+                let mut g2 = PrepScratchGuard::take();
+                assert!(g2.get_mut().rbuf.is_empty());
+                g2.get_mut().rbuf.push(99);
+            }
+            assert_eq!(g1.get_mut().rbuf, &[42]);
+        }
+        {
+            let mut g3 = PrepScratchGuard::take();
+            assert!(g3.get_mut().rbuf.is_empty());
+        }
+
+        // 2. Verify `select()` and `select_quick()` on a `quick == true, quick_visited_plain == false`
+        //    lattice never thrash `1*nk <-> 3*nk` (`SCAN_WHY[2]` delta == 0 after initial fill).
+        let s = MinionsState::with_bid(3);
+        let start = StepState::begin(&s, 3306);
+        let mut lat = Lattice::new_unpooled(start).unwrap();
+        lat.quick = true;
+        lat.quick_visited_plain = false;
+        assert!(lat.prepare(0).unwrap());
+        let nk = lat.nodes[0].kids.len();
+        let out = ExpandOut {
+            logits: vec![0.0f32; nk],
+            values: vec![0.5f32; nk],
+            value: 0.5,
+            energy: f32::NAN,
+            trunk: None,
+        };
+        lat.feed_expand(0, &out);
+
+        // Initial populate via `select(0)` must already allocate `full_kids = true, has_qkids = true`.
+        assert!(lat.select(0, 1.5).is_some());
+        let sc = lat.scache_get(0).expect("root scache entry");
+        assert!(sc.full_kids && sc.has_qkids);
+
+        let why2_before = SCAN_WHY[2].load(Relaxed);
+        for _ in 0..16 {
+            assert!(lat.select(0, 1.5).is_some());
+            assert!(lat.select_quick(0, 1.5).is_some());
+        }
+        let why2_after = SCAN_WHY[2].load(Relaxed);
+        assert_eq!(
+            why2_after, why2_before,
+            "interleaving select() and select_quick() must cause 0 layout-thrash rescans (SCAN_WHY[2])"
+        );
     }
 }
