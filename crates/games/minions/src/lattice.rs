@@ -19367,8 +19367,8 @@ impl Lattice {
                 fated.pop();
             }
             moved.truncate(saved_moved_len);
-            let verdict = match verdict {
-                Exact::Found(w, p)
+            let (verdict, end_opt) = match verdict {
+                Exact::Found(w, _)
                     if will_finish
                         && self.use_pcb
                         && !cells(self.start.base.side_bb(0) & !finish_combat_mask)
@@ -19378,9 +19378,18 @@ impl Lattice {
                         false,
                         "will_finish PCB witness in follow moved a non-combat unit"
                     );
-                    Exact::Unknown
+                    (Exact::Unknown, None)
                 }
-                other => other,
+                Exact::Found(_, _) if will_finish && self.use_pcb && clearable_masks > 1 => {
+                    match self.start.verify_complete_combat_spec(&child_spec, true) {
+                        Some(mut vw) => {
+                            vw.spawns = child_spec.spawns;
+                            (Exact::Found(vw, Vec::new()), None)
+                        }
+                        None => (Exact::Unknown, None),
+                    }
+                }
+                other => (other, end_opt),
             };
             match verdict {
                 Exact::Found(w, _) => {
