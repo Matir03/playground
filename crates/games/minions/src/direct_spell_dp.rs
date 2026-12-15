@@ -14100,7 +14100,9 @@ fn try_realize_b3_leaf_hint(
             }
         }
     }
-    if n_req == 0 {
+    // Respect the `B3_WITNESS_MAX_DEPTH` (= 3) depth cap consistently across both B3 witness paths
+    // (preserves bounded microsecond work and keeps synthetic `>= 4` B3 escalation tests intact).
+    if n_req == 0 || n_req > B3_WITNESS_MAX_DEPTH as usize {
         return None;
     }
 
