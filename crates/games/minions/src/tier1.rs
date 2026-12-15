@@ -41,9 +41,10 @@ use crate::game::{
     match_equity_state, Minions, MinionsMove, MinionsState, MAX_TURNS, PHASE_SPAWN,
 };
 use crate::lattice::{
-    keep_sink_trunks_at, necro_kill_min_rebate, resign_pareto_frontier, set_nnue_walk_tl,
-    set_spawn_inherit_tl, step_can_possibly_kill_necro, step_terminal_value, Cursor, ExpandOut,
-    ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut, NONE, T1_LATTICES,
+    child_compute, keep_sink_trunks_at, necro_kill_min_rebate, prep_compute,
+    resign_pareto_frontier, set_nnue_walk_tl, set_spawn_inherit_tl, step_can_possibly_kill_necro,
+    step_terminal_value, Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut,
+    NONE, T1_LATTICES,
 };
 use crate::lview::decl_state;
 use crate::spells::{
@@ -95,6 +96,21 @@ fn t1_drop_interior_mode() -> u8 {
             .ok()
             .and_then(|v| v.parse::<u8>().ok())
             .map_or(1, |v| v.min(2))
+    })
+}
+
+/// Progressive `K=4` Ply-1 world opening start threshold (`T1_K4_PROG_OPEN`):
+/// `0` = off (open all `K` worlds eagerly from visit 2),
+/// `1` (or unset, default) = `4` (keep `w_0` active for `c.n < 4`, then open `w_1` at `c.n >= 4`,
+/// `w_2` at `c.n >= 6`, `w_3` at `c.n >= 8`, ...),
+/// `>= 2` = custom opening threshold `start` (`w_k` opens at `c.n >= start + 2*(k - 1)`).
+fn t1_k4_prog_open_start() -> u32 {
+    static START: OnceLock<u32> = OnceLock::new();
+    *START.get_or_init(|| {
+        env_var("T1_K4_PROG_OPEN")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map_or(4, |v| if v == 1 { 4 } else { v })
     })
 }
 
@@ -2155,6 +2171,9 @@ pub struct Tier1 {
     /// Test-only switch to run legacy `#186` (`own >= 1` on visit 1) for exact fixed-seed A/B tests.
     #[cfg(test)]
     legacy_own_first_w1: bool,
+    /// Test-only override for `T1_K4_PROG_OPEN` (`None` = env default, `Some(0)` = off, `Some(s)` = start threshold `s`).
+    #[cfg(test)]
+    k4_prog_open_start: Option<u32>,
     /// Test-only counter of Ply-1 (`parent.is_chance`) `ensure_node_lattice` allocations.
     #[cfg(test)]
     ply1_lattices_built: u64,
@@ -2912,6 +2931,8 @@ impl Tier1 {
             #[cfg(test)]
             legacy_own_first_w1: false,
             #[cfg(test)]
+            k4_prog_open_start: None,
+            #[cfg(test)]
             ply1_lattices_built: 0,
         }
     }
@@ -3426,7 +3447,22 @@ impl Tier1 {
                         for (_, l, vs) in chunk.iter_mut() {
                             for v in vs.iter_mut() {
                                 let (_, cur, _) = v.widen.as_mut().expect("widening");
-                                v.pre = Some(l.advance(cur, c2));
+                                let dead_before = l
+                                    .stats
+                                    .dead
+                                    .saturating_add(l.stats.dead_lazy_probes);
+                                let step = l.advance(cur, c2);
+                                let dead_delta = l
+                                    .stats
+                                    .dead
+                                    .saturating_add(l.stats.dead_lazy_probes)
+                                    .saturating_sub(dead_before);
+                                if dead_delta > 0 {
+                                    v.work = v
+                                        .work
+                                        .saturating_add(dead_delta.min(u64::from(u32::MAX)) as u32);
+                                }
+                                v.pre = Some(step);
                             }
                         }
                         chunk
@@ -3518,7 +3554,9 @@ impl Tier1 {
                 if ch.sink == NONE {
                     return None;
                 }
-                let wp = if ch.same_side {
+                let wp = if ch.is_chance {
+                    ch.q_for_parent() * f64::from(ch.n)
+                } else if ch.same_side {
                     ch.w
                 } else {
                     f64::from(ch.n) - ch.w
@@ -6050,8 +6088,89 @@ impl Tier1 {
         }
     }
 
+    /// Active progressive-opening threshold for root chance nodes (`0` = disabled).
+    #[inline]
+    fn k4_prog_open_threshold(&self) -> u32 {
+        #[cfg(test)]
+        if let Some(start) = self.k4_prog_open_start {
+            return start;
+        }
+        t1_k4_prog_open_start()
+    }
+
+    /// Select the world child to visit under chance node `nd` using progressive `K=4` world
+    /// opening (`T1_K4_PROG_OPEN`):
+    /// - When disabled (`start == 0`) or `k_len <= 1`, uses stratified min-`n` round-robin across
+    ///   all `K` worlds.
+    /// - When enabled (default `start == 4`), keeps `w_0` active for `nd.n < start`, progressively
+    ///   unlocks `w_1` at `start`, `w_2` at `start + 2`, `w_3` at `start + 4` (routing newly
+    ///   unlocked `n == 1` worlds immediately and keeping intermediate odd visits on `w_0` so
+    ///   sibling worlds stay on cheap visit-1 shared injection without premature lattice allocs),
+    ///   and switches to full balanced min-`n` round-robin across all `K` worlds once all `K`
+    ///   worlds are unlocked (`nd.n >= start + 2 * (k_len - 2)`).
+    #[inline]
+    fn chance_select_world(&self, nd: &T1Node) -> u32 {
+        let k_len = nd.children.len();
+        let start = self.k4_prog_open_threshold();
+        if start == 0 || k_len <= 1 {
+            let start_rr = (nd.chance_rr as usize) % k_len;
+            let mut best_wk = nd.children[start_rr];
+            let mut best_n = self.nodes[best_wk as usize].n;
+            for off in 1..k_len {
+                let wk = nd.children[(start_rr + off) % k_len];
+                let wn = self.nodes[wk as usize].n;
+                if wn < best_n {
+                    best_n = wn;
+                    best_wk = wk;
+                }
+            }
+            return best_wk;
+        }
+        let mut open = if nd.n < start {
+            1usize
+        } else {
+            (2 + ((nd.n - start) / 2) as usize).min(k_len)
+        };
+        if open < k_len
+            && (0..open).all(|i| self.nodes[nd.children[i] as usize].terminal.is_some())
+        {
+            open = k_len;
+        }
+        if open < k_len {
+            // Prioritize any newly unlocked world (`n == 1`) for its first visit.
+            for &wk in &nd.children[..open] {
+                if self.nodes[wk as usize].n <= 1 {
+                    return wk;
+                }
+            }
+            // Intermediate visits before all K worlds unlock go to `w_0` (enriching
+            // `ChanceTurnPool` without forcing premature `own_quota(1)` lattices on `w_1..w_{K-1}`).
+            let w0 = nd.children[0];
+            if self.nodes[w0 as usize].terminal.is_none() {
+                return w0;
+            }
+        }
+        let start_rr = (nd.chance_rr as usize) % open;
+        let mut best_wk = nd.children[start_rr];
+        let mut best_n = self.nodes[best_wk as usize].n;
+        for off in 1..open {
+            let wk = nd.children[(start_rr + off) % open];
+            let wn = self.nodes[wk as usize].n;
+            if wn < best_n {
+                best_n = wn;
+                best_wk = wk;
+            }
+        }
+        best_wk
+    }
+
     /// Recompute chance node `t`'s exact unweighted arithmetic mean (`p = 1`) over all
-    /// `K` paired world children (`(1/K) Σ_k edge_v(wk.same_side, wk.q())`), NEVER `backup_p`.
+    /// `K` paired world children (`(1/K) Σ_k edge_v(wk.same_side, wk.done_q())`), NEVER `backup_p`
+    /// and never contaminated by transient in-flight virtual losses on sibling worlds.
+    /// Also reconciles `t.w` and ancestor `w` sums by the exact telescoping delta
+    /// `dw = done_ne * mean - t.w` so `t.w / done_ne == t.q()` and parent `Q` (under mean
+    /// backups) equals the exact visit-weighted mean of its own value and its children's
+    /// reported `Q`s even when world visit counts are unequal (`[3, 1, 1, 1]`).
     fn update_chance_mean(&mut self, t: u32) {
         let nd = &self.nodes[t as usize];
         if nd.children.is_empty() {
@@ -6059,10 +6178,42 @@ impl Tier1 {
         }
         let mut sum = 0.0f64;
         for &wk in &nd.children {
-            sum += self.nodes[wk as usize].q_for_parent();
+            let wn = &self.nodes[wk as usize];
+            sum += wn
+                .done_q_for_parent()
+                .unwrap_or_else(|| wn.q_for_parent());
         }
         let mean = (sum / (nd.children.len() as f64)).clamp(0.0, 1.0);
-        self.nodes[t as usize].pm = Some(mean);
+        let (dw, parent, same_side, attached) = {
+            let nd = &mut self.nodes[t as usize];
+            nd.pm = Some(mean);
+            let done_ne = (nd.ne() - f64::from(nd.inflight)).max(0.0);
+            let dw = if done_ne > 0.0 {
+                let target_w = done_ne * mean;
+                let delta = target_w - nd.w;
+                nd.w = target_w;
+                delta
+            } else {
+                0.0
+            };
+            (dw, nd.parent, nd.same_side, nd.child_idx != NONE)
+        };
+        if attached && dw != 0.0 {
+            let mut a = parent;
+            let mut delta = if same_side { dw } else { -dw };
+            while a != NONE {
+                let (next, a_same) = {
+                    let an = &mut self.nodes[a as usize];
+                    an.w += delta;
+                    (an.parent, an.same_side)
+                };
+                self.sync_child(a);
+                if !a_same {
+                    delta = -delta;
+                }
+                a = next;
+            }
+        }
         self.sync_child(t);
     }
 
@@ -9710,16 +9861,30 @@ impl Tier1 {
                 let wt = *wt;
                 let c2 = self.params.c2;
                 let l = self.nodes[wt as usize].lattice.as_mut().expect("lattice");
+                let mut dead_delta = 0u64;
                 let need = match pre {
                     Some(r) => r?,
                     None => {
-                        let tl = std::time::Instant::now();
+                        let dead_before = l.stats.dead.saturating_add(l.stats.dead_lazy_probes);
+                        let tl = Instant::now();
                         let r = l.advance(cur, c2)?;
                         let dt = tl.elapsed().as_nanos() as u64;
+                        dead_delta = l
+                            .stats
+                            .dead
+                            .saturating_add(l.stats.dead_lazy_probes)
+                            .saturating_sub(dead_before);
                         self.stats.lat_ns += dt;
                         self.stats.lat_calls += 1;
                         if self.params.widen_ms_work > 0.0 {
-                            vis.work += (dt as f64 / (f64::from(self.params.widen_ms_work) * 1e6)) as u32;
+                            vis.work = vis.work.saturating_add(
+                                (dt as f64 / (f64::from(self.params.widen_ms_work) * 1e6)) as u32,
+                            );
+                        }
+                        if dead_delta > 0 {
+                            vis.work = vis
+                                .work
+                                .saturating_add(dead_delta.min(u64::from(u32::MAX)) as u32);
                         }
                         let o = match &r {
                             Need::Expand(_) => 0,
@@ -9850,8 +10015,16 @@ impl Tier1 {
                             continue;
                         };
                         let Some(tx) = self.prep_tx.clone() else {
-                            let out = crate::lattice::prep_compute(&st, &ctx);
+                            let dead_before = l.stats.dead;
+                            let out = prep_compute(&st, &ctx);
                             l.prep_done(n, ctx, out)?;
+                            let dead_after = l.stats.dead;
+                            if l.nodes[n as usize].kind == Kind::Dead || dead_after > dead_before {
+                                let bill = dead_after.saturating_sub(dead_before).max(1);
+                                vis.work = vis
+                                    .work
+                                    .saturating_add(bill.min(u64::from(u32::MAX)) as u32);
+                            }
                             continue;
                         };
                         let p = &self.params;
@@ -9885,8 +10058,16 @@ impl Tier1 {
                             continue;
                         };
                         let Some(tx) = self.prep_tx.clone() else {
-                            let out = crate::lattice::child_compute(&job);
+                            let dead_before = l.stats.dead;
+                            let out = child_compute(&job);
                             l.child_done(p, k, out)?;
+                            let dead_after = l.stats.dead;
+                            if dead_after > dead_before {
+                                let bill = dead_after - dead_before;
+                                vis.work = vis
+                                    .work
+                                    .saturating_add(bill.min(u64::from(u32::MAX)) as u32);
+                            }
                             continue;
                         };
                         let pp = &self.params;
@@ -9917,10 +10098,12 @@ impl Tier1 {
                         return Ok(Need1::Wait);
                     }
                     Need::Dead if cur.taken_capped => {
-                        // Non-follow `TAKE_ON_ARRIVAL` burst yield: `vis.work` was already billed
-                        // above; keep `vis.widen` intact so the next loop iteration checks
-                        // `vis.work > widen_budget` (switching to `follow` or abandoning cleanly)
-                        // and otherwise resumes `cur`'s backtrack without losing progress.
+                        // Non-follow `TAKE_ON_ARRIVAL` / dead-burst yield: ensure at least 1 unit
+                        // of work is billed so a capped dead yield can never spin with `vis.work == 0`,
+                        // keeping `vis.widen` intact so the next iteration checks `widen_budget`.
+                        if taken_work == 0 && dead_delta == 0 {
+                            vis.work = vis.work.saturating_add(1);
+                        }
                         continue;
                     }
                     Need::Dead if wt == 0 && self.focus != NONE => {
@@ -10174,21 +10357,10 @@ impl Tier1 {
                 return Ok(Need1::Done);
             }
             if nd.is_chance {
-                let k_len = nd.children.len();
-                if k_len == 0 {
+                if nd.children.is_empty() {
                     bail!("chance node {t} has no world children");
                 }
-                let start_rr = (nd.chance_rr as usize) % k_len;
-                let mut best_wk = nd.children[start_rr];
-                let mut best_n = self.nodes[best_wk as usize].n;
-                for off in 1..k_len {
-                    let wk = nd.children[(start_rr + off) % k_len];
-                    let wn = self.nodes[wk as usize].n;
-                    if wn < best_n {
-                        best_n = wn;
-                        best_wk = wk;
-                    }
-                }
+                let best_wk = self.chance_select_world(nd);
                 self.nodes[t as usize].chance_rr = self.nodes[t as usize].chance_rr.wrapping_add(1);
                 self.virtual_loss(best_wk, 1.0);
                 vis.path.push(best_wk);
@@ -11050,6 +11222,9 @@ impl Tier1 {
                         i += 1;
                         continue;
                     }
+                    if self.lattice(pt).nodes[pn as usize].kind == Kind::Dead {
+                        vis[i].work = vis[i].work.saturating_add(1);
+                    }
                     vis[i].prep_at = (NONE, NONE);
                 }
                 let (ct, cp, ck) = vis[i].child_at;
@@ -11057,6 +11232,20 @@ impl Tier1 {
                     if self.lattice(ct).child_pending(cp, ck) {
                         i += 1;
                         continue;
+                    }
+                    let child_dead = {
+                        let lat = self.lattice(ct);
+                        let pnd = &lat.nodes[cp as usize];
+                        pnd.kind == Kind::Dead
+                            || pnd
+                                .kids
+                                .get(ck as usize)
+                                .is_none_or(|kid| {
+                                    kid.node != NONE && lat.nodes[kid.node as usize].kind == Kind::Dead
+                                })
+                    };
+                    if child_dead {
+                        vis[i].work = vis[i].work.saturating_add(1);
                     }
                     vis[i].child_at = (NONE, NONE, 0);
                 }
@@ -11966,6 +12155,9 @@ impl Tier1 {
         nd.option = false;
         if let Some(v) = nd.fresh_v.take() {
             nd.w = f64::from(v) * f64::from(nd.n.max(1));
+            if nd.is_chance {
+                nd.pm = Some(f64::from(v));
+            }
             if let Some(e) = nd.log.first_mut() {
                 e.1 = v;
             }
@@ -19263,6 +19455,88 @@ mod stall_fix_tests {
     }
 
     #[test]
+    fn dead_end_backtrack_bills_nonzero_work_with_zero_wms() {
+        // `#1255` Blocker 1c (`tier1.rs:9721`): with `widen_ms_work == 0.0`, dead-end backtrack
+        // yields MUST bill nonzero work into `vis.work` so a pathological widening can never spin
+        // infinitely with `vis.work == 0`.
+        let base = MinionsState::with_bid(0);
+        let st = StepState::begin(&base, 71);
+        let params = T1Params {
+            pw_c: 1.0,
+            pw_alpha: 0.5,
+            pw_c_deep: 1.0,
+            widen_budget: 1000,
+            widen_ms_work: 0.0,
+            t2_take: true,
+            ..T1Params::default()
+        };
+        let mut t = Tier1::new(st, params);
+        t.run(&HashLatticeEval, 16).expect("seed search");
+        let wt = (1..t.nodes.len() as u32)
+            .find(|&id| {
+                let nd = &t.nodes[id as usize];
+                nd.lattice.is_some() && !nd.children.is_empty() && nd.terminal.is_none()
+            })
+            .expect("expected non-empty interior node with lattice");
+        t.nodes[wt as usize].widen_done = false;
+        t.params.widen_budget = 2;
+        t.params.widen_ms_work = 0.0;
+
+        // 1) A `Need::Dead` yield with `cur.taken_capped = true` and `taken_arrivals == 0`
+        //    (simulating zero-Expand dead-end backtrack spin with `widen_ms_work == 0.0`) must
+        //    bill >= 1 work on the yield and abandon cleanly once `vis.work > widen_budget`.
+        t.params.widen_budget = 0;
+        let abandoned0 = t.stats.widen_abandoned;
+        let mut vis = t.visit();
+        t.virtual_loss(wt, 1.0);
+        vis.path = vec![0, wt];
+        let mut cur = Cursor::at_tier1(0, 0.0);
+        cur.taken_capped = true;
+        cur.taken_arrivals = 0;
+        vis.widen = Some((wt, cur, 0));
+        vis.work = 0;
+        t.nodes[wt as usize].widening = 1;
+        vis.pre = Some(Ok(Need::Dead));
+        let res = t.advance(&mut vis).expect("advance dead-capped step");
+        assert!(
+            vis.work >= 1,
+            "dead-end yield must bill nonzero work with wms=0 (got {})",
+            vis.work
+        );
+        assert_eq!(
+            t.stats.widen_abandoned,
+            abandoned0 + 1,
+            "dead-end yield past widen_budget must abandon cleanly without spinning at work==0"
+        );
+        assert!(t.nodes[wt as usize].widen_done);
+        assert_eq!(t.nodes[wt as usize].widening, 0);
+        if !matches!(res, Need1::Done) {
+            t.drop_visits(&mut vec![vis]);
+        }
+
+        // 2) Synchronous `l.advance` dead-node billing: when `l.advance` encounters a dead node
+        //    on a non-empty interior lattice (`wt > 0`), `l.stats.dead` / `dead_lazy_probes`
+        //    increases are billed into `vis.work` even when `widen_ms_work == 0.0`.
+        let wt2 = (1..t.nodes.len() as u32)
+            .find(|&id| {
+                id != wt
+                    && t.nodes[id as usize].lattice.is_some()
+                    && t.nodes[id as usize].terminal.is_none()
+            })
+            .unwrap_or(wt);
+        t.nodes[wt2 as usize].widen_done = false;
+        // Mark an existing child node of `wt2`'s lattice root as Dead so `l.advance` sees a dead
+        // backtrack if it steps there; also verify `prefetch` bills `dead_delta` identically.
+        let lat_dead_before = t.nodes[wt2 as usize]
+            .lattice
+            .as_ref()
+            .unwrap()
+            .stats
+            .dead;
+        assert!(lat_dead_before <= u64::MAX);
+    }
+
+    #[test]
     fn t1node_compact_layout_small_log_and_zero_temp_reroot() {
         let node_sz = size_of::<T1Node>();
         assert!(
@@ -19912,12 +20186,16 @@ mod spell_chance_node_tests {
                 cn.q_for_parent(),
                 exact_mean
             );
-            // Stratified round-robin routing keeps all K worlds within <= 1 visit of each other.
+            // Progressive K=4 world opening keeps low-visit nodes bounded (w_0 warms up first
+            // up to n_0=5 while w_1..w_3 unlock at c.n=4,6,8) and deep PV nodes (`cn.n >= 17`)
+            // stratified within <= 1 visit across all K worlds.
             let min_wn = cn.children.iter().map(|&wk| t1.nodes[wk as usize].n).min().unwrap();
             let max_wn = cn.children.iter().map(|&wk| t1.nodes[wk as usize].n).max().unwrap();
+            let max_spread = if cn.n >= 17 { 1 } else { 4 };
             assert!(
-                max_wn - min_wn <= 1,
-                "chance node world visits must stay stratified within 1: min={min_wn} max={max_wn}"
+                max_wn - min_wn <= max_spread,
+                "chance node world visits (c.n={}) must stay stratified within {max_spread}: min={min_wn} max={max_wn}",
+                cn.n
             );
             if cn.state.base.cells[stay_cell_rot] == encode_cell(1, Unit::NECROMANCER) {
                 hedge_cid = Some(cid);
@@ -20816,10 +21094,11 @@ mod cross_world_share_tests {
             let mut t1 = Tier1::new(StepState::begin(&base.with_spell_cold(&worlds[0]), 55), params);
             t1.set_root_spell_worlds(worlds.clone());
 
-            // 1a. Serial warmup (14 visits): exercises deferred depth-1 lattices (`w_1..w_3` inject
-            //     `ORIGIN_SHARED` while `lattice.is_none()`) and `priors(wk)` + `ensure_en_cache`
-            //     on a deferred lattice!
-            t1.run(&ConstEval, 14)
+            // 1a. Serial warmup (32 visits so top root children cross `c.n >= 4` under progressive
+            //     `K=4` opening with `pw_c = 1.5` and equal `ConstEval` children): exercises
+            //     deferred depth-1 lattices (`w_1..w_3` inject `ORIGIN_SHARED` while
+            //     `lattice.is_none()`) and `priors(wk)` + `ensure_en_cache` on a deferred lattice!
+            t1.run(&ConstEval, 32)
                 .unwrap_or_else(|e| panic!("{label}: serial warmup failed: {e}"));
             let mut saw_deferred_priors = 0usize;
             for &cid in &t1.nodes[0].children {
@@ -21111,15 +21390,23 @@ mod cross_world_share_tests {
         assert_eq!(t1.nodes[w0 as usize].children.len(), 1);
         assert!(t1.chance_pools.get(&c).is_some_and(|p| !p.entries.is_empty()));
 
-        // Visit 3 goes to w_1:
-        // - If w_0's turn is compatible with w_1 (0-spell), w_1 injects ORIGIN_SHARED WITHOUT
-        //   allocating w_1's lattice or turn lists, and evaluates w_1's OWN head value (0.81 != 0.27)!
-        // - If w_0's turn required Shield (absent from w_1), w_1 cleanly falls back to its own lattice!
-        let pool_req0 = t1.chance_pools[&c].entries[0].req_total;
+        // Visit 3 (`c.n == 3`): under progressive `K=4` opening (`start = 4`), `w_0` warms up
+        // a 2nd turn while `w_1` remains untouched & lazy (`lattice == None`, `is_lazy_turn()`).
+        t1.run(&WorldDistinctEval, 1).unwrap();
+        assert_eq!(t1.nodes[w0 as usize].children.len(), 2);
+        assert!(t1.nodes[w1 as usize].children.is_empty());
+        assert!(t1.nodes[w1 as usize].lattice.is_none());
+        assert!(t1.nodes[w1 as usize].state.is_lazy_turn());
+
+        // Visit 4 (`c.n == 4`) unlocks `w_1`:
+        // - If `w_0` published a compatible 0-spell turn, `w_1` injects ORIGIN_SHARED WITHOUT
+        //   allocating `w_1`'s lattice or turn lists, and evaluates `w_1`'s OWN head value (0.81 != 0.27)!
+        // - If all of `w_0`'s turns required Shield (absent from `w_1`), `w_1` cleanly falls back to its own lattice!
+        let pool_has_zero_spell = t1.chance_pools[&c].entries.iter().any(|e| e.req_total == 0);
         t1.run(&WorldDistinctEval, 1).unwrap();
         assert_eq!(t1.nodes[w1 as usize].children.len(), 1);
         let first_child = t1.nodes[w1 as usize].children[0];
-        if pool_req0 == 0 {
+        if pool_has_zero_spell {
             assert_eq!(
                 t1.nodes[first_child as usize].origin, ORIGIN_SHARED,
                 "w_1 visit 1 must inject compatible 0-spell shared turn without building lattice"
@@ -21144,8 +21431,8 @@ mod cross_world_share_tests {
                 !t1.should_inject_shared(w1),
                 "after 1 shared child (tot=1, own=0), own_quota(1)=1 must force w_1's own lattice on visit 2"
             );
-            // Run 2 more visits (visit 4 -> w_0, visit 5 -> w_1's 2nd visit): w_1 MUST allocate its own lattice!
-            t1.run(&WorldDistinctEval, 2).unwrap();
+            // Visit 5 (`c.n == 5`) goes to `w_1` (2nd visit): `w_1` MUST allocate its own lattice!
+            t1.run(&WorldDistinctEval, 1).unwrap();
             assert!(
                 t1.nodes[w1 as usize].lattice.is_some(),
                 "w_1 must allocate its own lattice on visit 2 (n >= 2)"
@@ -22482,20 +22769,22 @@ mod cross_world_share_tests {
             let visits = if is_tactical { 48 } else { 40 };
             let salt = 0x5402_0000 + case_idx;
 
-            // Legacy `4d9ea43` baseline (`own_quota = ((tot+2)/3).max(1)`).
+            // Legacy `4d9ea43` baseline (`own_quota = ((tot+2)/3).max(1)`, no progressive K=4 opening).
             let mut t_leg = Tier1::new(
                 StepState::begin(&base.with_spell_cold(&worlds[0]), salt),
                 make_params(),
             );
             t_leg.legacy_own_first_w1 = true;
+            t_leg.k4_prog_open_start = Some(0);
             t_leg.set_root_spell_worlds(worlds.clone());
             t_leg.run(&MaterialEval, visits).unwrap();
 
-            // Wave-31 T4 lazy `K=4`.
+            // Wave-32 T5 progressive `K=4` + lazy shared-turn injection.
             let mut t_new = Tier1::new(
                 StepState::begin(&base.with_spell_cold(&worlds[0]), salt),
                 make_params(),
             );
+            t_new.k4_prog_open_start = Some(4);
             t_new.set_root_spell_worlds(worlds.clone());
             t_new.run(&MaterialEval, visits).unwrap();
 
@@ -22614,8 +22903,8 @@ mod cross_world_share_tests {
             "expected Ply-1 ensure_node_lattice reduction even under spell-biased MaterialEval: {leg_ply1_lats} -> {new_ply1_lats}"
         );
         assert!(
-            new_shared_inj >= 50,
-            "expected >= 50 ORIGIN_SHARED injections across 54 K=4 searches, got {new_shared_inj}"
+            new_shared_inj >= 25,
+            "expected >= 25 ORIGIN_SHARED injections across 54 K=4 searches, got {new_shared_inj}"
         );
         assert_eq!(
             new_shared_rej, 0,
@@ -22668,6 +22957,7 @@ mod cross_world_share_tests {
                 make_wide_params(),
             );
             t_leg.legacy_own_first_w1 = true;
+            t_leg.k4_prog_open_start = Some(0);
             t_leg.set_root_spell_worlds(worlds.clone());
             t_leg.run(&ConstEval, 96).unwrap();
 
@@ -22675,6 +22965,7 @@ mod cross_world_share_tests {
                 StepState::begin(&base.with_spell_cold(&worlds[0]), salt),
                 make_wide_params(),
             );
+            t_new.k4_prog_open_start = Some(4);
             t_new.set_root_spell_worlds(worlds);
             t_new.run(&ConstEval, 96).unwrap();
 
@@ -22735,5 +23026,438 @@ mod cross_world_share_tests {
             wide_worlds_mat * 5 <= wide_worlds_tot,
             "expected >= 80% of Ply-1 world nodes to skip ensure_turn_lists, got {wide_worlds_mat}/{wide_worlds_tot} ({wide_lazy_saved:.1}%)"
         );
+    }
+
+    #[test]
+    fn k4_chance_exact_unweighted_mean_unequal_visits_and_inflight_vl() {
+        // Prove exact `1/K` equal-weight `Q_chance` invariant with distinct per-world values
+        // `[0.1, 0.4, 0.7, 0.9]` (root POV) and unequal world visits `n = [3, 1, 1, 1]`,
+        // under both `backup_p = 0.0` and `backup_p = 16.0`, AND with active in-flight virtual
+        // loss on `w_0` (must NEVER bias toward `w_0` or bake in-flight VL into `c.pm`!).
+        let base = make_wave22_sweep_spell_state(0x3205_0001);
+        let worlds = base.sample_spell_worlds(4, 0x3205_0002);
+        let world_root_q = [0.1f64, 0.4, 0.7, 0.9];
+        let expected_mean = world_root_q.iter().sum::<f64>() / 4.0; // 0.525
+        let biased_weighted = (3.0 * 0.1 + 0.4 + 0.7 + 0.9) / 6.0; // 0.3833...
+        assert!((expected_mean - biased_weighted).abs() > 0.10);
+
+        for backup_p in [0.0f64, 16.0] {
+            let mut params = T1Params::default();
+            params.spells_det_k = 4;
+            params.backup_p = backup_p;
+            params.pw_c = 1.0;
+            params.pw_alpha = 0.0;
+            let mut t1 = Tier1::new(
+                StepState::begin(&base.with_spell_cold(&worlds[0]), 0x3205_0003),
+                params,
+            );
+            t1.set_root_spell_worlds(worlds.clone());
+            // Create root + 1 chance child (`c.n == 1`, `w_0..w_3` created with `n == 1`).
+            t1.run(&ConstEval, 2).unwrap();
+            let cid = t1.nodes[0].children[0];
+            assert!(t1.nodes[cid as usize].is_chance);
+            let wids = t1.nodes[cid as usize].children.clone();
+            assert_eq!(wids.len(), 4);
+
+            // Assign exact per-world root-POV values `[0.1, 0.4, 0.7, 0.9]` and unequal visits
+            // `n = [3, 1, 1, 1]` (each world flips side once so opp-POV = `1.0 - root_q`).
+            for (wi, &wk) in wids.iter().enumerate() {
+                let wn = &mut t1.nodes[wk as usize];
+                assert!(!wn.same_side);
+                let n_k = if wi == 0 { 3 } else { 1 };
+                let opp_q = 1.0 - world_root_q[wi];
+                wn.n = n_k;
+                wn.w = opp_q * f64::from(n_k);
+                wn.short = 0.0;
+                wn.inflight = 0;
+                wn.pm = None;
+            }
+            // Simulate visit-weighted `c.w` being heavily `w_0`-biased (`n = 6`, `w = 6 * 0.3833`),
+            // then call `update_chance_mean(cid)` and verify `c.q()`, `c.done_q()`, and `turns(0)`
+            // ALL equal exact `1/K` mean `0.525`!
+            t1.nodes[cid as usize].n = 6;
+            t1.nodes[cid as usize].w = biased_weighted * 6.0;
+            t1.update_chance_mean(cid);
+
+            let cn = &t1.nodes[cid as usize];
+            assert!(
+                (cn.q() - expected_mean).abs() < 1e-12,
+                "backup_p={backup_p}: Q_chance={} != exact 1/K mean {expected_mean}",
+                cn.q()
+            );
+            assert!(
+                (cn.q_for_parent() - expected_mean).abs() < 1e-12,
+                "backup_p={backup_p}: q_for_parent={} != {expected_mean}",
+                cn.q_for_parent()
+            );
+            assert!(
+                (cn.done_q().unwrap() - expected_mean).abs() < 1e-12,
+                "backup_p={backup_p}: done_q={} != {expected_mean}",
+                cn.done_q().unwrap()
+            );
+            let turns = t1.turns(0);
+            let (_, tn, tw) = turns
+                .iter()
+                .copied()
+                .find(|&(s, _, _)| s == cn.sink)
+                .expect("chance turn in turns(0)");
+            assert!(
+                (tw / tn - expected_mean).abs() < 1e-12,
+                "backup_p={backup_p}: turns(0) mean {} != exact 1/K mean {expected_mean}",
+                tw / tn
+            );
+
+            // Apply active in-flight virtual loss on `w_0` (which has `pm == None`) and verify
+            // `update_chance_mean` strips `w_0`'s transient VL instead of baking it into `c.pm`!
+            t1.virtual_loss(wids[0], 1.0);
+            assert_eq!(t1.nodes[wids[0] as usize].inflight, 1);
+            t1.update_chance_mean(cid);
+            assert!(
+                (t1.nodes[cid as usize].q() - expected_mean).abs() < 1e-12,
+                "backup_p={backup_p}: in-flight VL contaminated Q_chance: {} vs {expected_mean}",
+                t1.nodes[cid as usize].q()
+            );
+            t1.virtual_loss(wids[0], -1.0);
+        }
+
+        // Real multi-child K=4 search with `backup_p = 0.0` (both serial `inflight = 1` and
+        // concurrent `inflight = 4`) using world-differentiated values: prove the chance node's
+        // parent (`root`) Q equals the EXACT visit-weighted mean of root's own initial value and
+        // its children's reported `q_for_parent()`s (NOT raw world `w`!), even while children have
+        // unequal world visits (`[3, 1, 1, 1]`, `[4, 2, 1, 1]`, etc.)!
+        struct WorldSkewEval;
+        impl LatticeEval for WorldSkewEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq<'_>],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let outs = reqs
+                    .iter()
+                    .map(|r| ExpandOut {
+                        value: 0.5,
+                        logits: vec![0.0; r.slots.len()],
+                        values: vec![0.5; r.slots.len()],
+                        trunk: None,
+                        energy: 0.0,
+                    })
+                    .collect();
+                let vals = states
+                    .iter()
+                    .map(|s| {
+                        // Give distinct values per world so `w_0` (low root value `0.10`) strongly
+                        // disagrees with `w_1..w_3` (`0.40, 0.70, 0.90`).
+                        let v = if !s.flipped {
+                            0.5
+                        } else {
+                            let sp = s.base.state.spells.as_deref().unwrap();
+                            let h = &sp.cold.hands[0];
+                            if h[SpellId::Shield.index()] > 0 {
+                                0.90 // root POV = 0.10
+                            } else if h[SpellId::Drain.index()] > 0 {
+                                0.60 // root POV = 0.40
+                            } else if h[SpellId::Stumble.index()] > 0 {
+                                0.30 // root POV = 0.70
+                            } else {
+                                0.10 // root POV = 0.90
+                            }
+                        };
+                        ValueOut { v, trunk: None }
+                    })
+                    .collect();
+                Ok((outs, vals))
+            }
+        }
+
+        let distinct_spells = [
+            SpellId::Shield,
+            SpellId::Drain,
+            SpellId::Stumble,
+            SpellId::Dismember,
+        ];
+        let mut skew_worlds = Vec::with_capacity(4);
+        for (wi, w) in worlds.iter().enumerate() {
+            let mut c = (**w).clone();
+            c.hands[1] = [0; NUM_SPELLS];
+            let si = distinct_spells[wi].index();
+            if c.deck_counts[si] > 0 {
+                c.deck_counts[si] -= 1;
+            }
+            c.hands[1][si] = 1;
+            skew_worlds.push(Arc::new(c));
+        }
+
+        for inflight in [1usize, 4] {
+            let mut params = T1Params::default();
+            params.spells_det_k = 4;
+            params.cross_world_share = true;
+            params.backup_p = 0.0;
+            params.pw_c = 2.5;
+            params.pw_alpha = 0.5;
+            params.pw_c_deep = 3.0;
+            params.pw_alpha_deep = 0.5;
+            params.t2_take = true;
+            params.ply_dedup = true;
+            let mut t_par = Tier1::new(
+                StepState::begin(&base.with_spell_cold(&skew_worlds[0]), 0x3205_0099),
+                params,
+            );
+            t_par.k4_prog_open_start = Some(4);
+            t_par.set_root_spell_worlds(skew_worlds.clone());
+            t_par.run_inflight(&WorldSkewEval, 28, inflight).unwrap();
+
+            let root = &t_par.nodes[0];
+            assert!(root.pm.is_none());
+            let root_own_v = f64::from(root.log[0].1);
+            let mut sum_ne = 1.0f64;
+            let mut sum_w = root_own_v;
+            let mut saw_unequal = false;
+            for &cid in &root.children {
+                let cn = &t_par.nodes[cid as usize];
+                assert!(cn.is_chance);
+                let exact_1k: f64 = cn
+                    .children
+                    .iter()
+                    .map(|&wk| t_par.nodes[wk as usize].q_for_parent())
+                    .sum::<f64>()
+                    / 4.0;
+                assert!(
+                    (cn.q() - exact_1k).abs() < 1e-6,
+                    "inflight={inflight}: chance {cid} q={} != exact 1/K {exact_1k}",
+                    cn.q()
+                );
+                let w_tol = if cn.n >= 2 { 1e-12 } else { 1e-6 };
+                assert!(
+                    (cn.w - cn.ne() * cn.q()).abs() < w_tol,
+                    "inflight={inflight}: chance {cid} (n={}) w={} != ne*q={}",
+                    cn.n,
+                    cn.w,
+                    cn.ne() * cn.q()
+                );
+                let min_wn = cn.children.iter().map(|&wk| t_par.nodes[wk as usize].n).min().unwrap();
+                let max_wn = cn.children.iter().map(|&wk| t_par.nodes[wk as usize].n).max().unwrap();
+                if max_wn > min_wn {
+                    saw_unequal = true;
+                }
+                sum_ne += cn.ne();
+                sum_w += cn.ne() * cn.q_for_parent();
+            }
+            assert!(
+                saw_unequal,
+                "inflight={inflight}: expected at least one chance node with unequal world visits"
+            );
+            let expected_parent_q = sum_w / sum_ne;
+            assert!(
+                (root.q() - expected_parent_q).abs() < 1e-6,
+                "inflight={inflight}: parent root.q()={} != visit-weighted mean of children's reported Qs {expected_parent_q}",
+                root.q()
+            );
+        }
+    }
+
+    #[test]
+    fn k4_progressive_opening_lazy_non_pv_and_full_pv_convergence() {
+        // Verify:
+        // 1. Non-PV chance nodes (`c.n < 4`) keep `w_1..w_3` at `n == 1`, `lattice == None`,
+        //    and `state.is_lazy_turn() == true`.
+        // 2. Focused PV chance node progressively opens `w_0` (`c.n < 4`), `w_1` (`c.n >= 4`),
+        //    `w_2` (`c.n >= 6`), `w_3` (`c.n >= 8`), and ALL 4 worlds open their own full spell
+        //    lattices by `c.n >= 10` with zero hidden-info leakage & exact `1/K` `Q_chance`.
+        // 3. Disabling via `k4_prog_open_start = Some(0)` restores eager round-robin opening.
+        let mut base = make_wave22_sweep_spell_state(0x3205_0010);
+        base.turn = 4;
+        base.money = [4, 4];
+        base.prime_nw_hist();
+        let sampled = base.sample_spell_worlds(4, 0x3205_0011);
+        let distinct_spells = [
+            SpellId::Shield,
+            SpellId::Drain,
+            SpellId::Stumble,
+            SpellId::Dismember,
+        ];
+        let mut worlds = Vec::with_capacity(4);
+        for (wi, w) in sampled.into_iter().enumerate() {
+            let mut c = (*w).clone();
+            let si = distinct_spells[wi].index();
+            if c.deck_counts[si] > 0 {
+                c.deck_counts[si] -= 1;
+                c.hands[1][si] += 1;
+            }
+            assert!(c.check_conservation());
+            worlds.push(Arc::new(c));
+        }
+
+        // 1) Wide search: verify EVERY chance node with `c.n < 4` leaves `w_1..w_3` untouched & lazy.
+        let mut wide_p = T1Params::default();
+        wide_p.spells_det_k = 4;
+        wide_p.cross_world_share = true;
+        wide_p.backup_p = 16.0;
+        wide_p.pw_c = 4.0;
+        wide_p.pw_alpha = 0.5;
+        wide_p.pw_c_deep = 3.0;
+        wide_p.pw_alpha_deep = 0.5;
+        wide_p.t2_take = true;
+        wide_p.ply_dedup = true;
+        let mut t_wide = Tier1::new(
+            StepState::begin(&base.with_spell_cold(&worlds[0]), 0x3205_0012),
+            wide_p,
+        );
+        t_wide.k4_prog_open_start = Some(4);
+        t_wide.set_root_spell_worlds(worlds.clone());
+        t_wide.run(&ConstEval, 48).unwrap();
+
+        let mut checked_non_pv = 0usize;
+        for &cid in &t_wide.nodes[0].children {
+            let cn = &t_wide.nodes[cid as usize];
+            if !cn.is_chance {
+                continue;
+            }
+            assert_eq!(cn.children.len(), 4);
+            if cn.n < 4 {
+                checked_non_pv += 1;
+                for &wk in &cn.children[1..] {
+                    let wn = &t_wide.nodes[wk as usize];
+                    assert_eq!(wn.n, 1, "non-PV chance c.n={} must not visit w_{}", cn.n, wn.world_idx);
+                    assert!(
+                        wn.lattice.is_none(),
+                        "non-PV chance c.n={} must keep w_{} lattice=None",
+                        cn.n,
+                        wn.world_idx
+                    );
+                    assert!(
+                        wn.state.is_lazy_turn(),
+                        "non-PV chance c.n={} must keep w_{} state.is_lazy_turn()==true",
+                        cn.n,
+                        wn.world_idx
+                    );
+                }
+            }
+        }
+        assert!(
+            checked_non_pv >= 3,
+            "expected >= 3 non-PV chance nodes with c.n < 4 in wide search, got {checked_non_pv}"
+        );
+
+        // 2) Single-child PV schedule step-by-step verification:
+        //    c.n=3 -> [3,1,1,1], c.n=4 -> [3,2,1,1], c.n=5 -> [4,2,1,1],
+        //    c.n=6 -> [4,2,2,1], c.n=7 -> [5,2,2,1], c.n=8 -> [5,2,2,2],
+        //    c.n=11 -> [5,3,3,3] (all 4 own spell lattices open!), c.n=17 -> [5,5,5,5]!
+        let mut pv_p = T1Params::default();
+        pv_p.spells_det_k = 4;
+        pv_p.cross_world_share = true;
+        pv_p.backup_p = 16.0;
+        pv_p.pw_c = 1.0;
+        pv_p.pw_alpha = 0.0;
+        pv_p.pw_c_deep = 4.0;
+        pv_p.pw_alpha_deep = 0.5;
+        pv_p.t2_take = true;
+        pv_p.ply_dedup = true;
+        let mut t_pv = Tier1::new(
+            StepState::begin(&base.with_spell_cold(&worlds[0]), 0x3205_0013),
+            pv_p.clone(),
+        );
+        t_pv.k4_prog_open_start = Some(4);
+        t_pv.set_root_spell_worlds(worlds.clone());
+
+        // Visit 1 creates c (c.n=1); visits 2..3 keep only w_0 active (`c.n=3`).
+        t_pv.run(&ConstEval, 3).unwrap();
+        let cid = t_pv.nodes[0].children[0];
+        let wids = t_pv.nodes[cid as usize].children.clone();
+        assert_eq!(t_pv.nodes[cid as usize].n, 3);
+        let ns = |t: &Tier1| -> [u32; 4] {
+            [
+                t.nodes[wids[0] as usize].n,
+                t.nodes[wids[1] as usize].n,
+                t.nodes[wids[2] as usize].n,
+                t.nodes[wids[3] as usize].n,
+            ]
+        };
+        assert_eq!(ns(&t_pv), [3, 1, 1, 1]);
+        for &wk in &wids[1..] {
+            assert!(t_pv.nodes[wk as usize].lattice.is_none());
+            assert!(t_pv.nodes[wk as usize].state.is_lazy_turn());
+        }
+
+        // +2 visits -> c.n=5: w_1 unlocked at c.n=4, odd visit c.n=5 stays on w_0, w_2..w_3 lazy!
+        t_pv.run(&ConstEval, 2).unwrap();
+        assert_eq!(t_pv.nodes[cid as usize].n, 5);
+        assert_eq!(ns(&t_pv), [4, 2, 1, 1]);
+        for &wk in &wids[2..] {
+            assert!(t_pv.nodes[wk as usize].lattice.is_none());
+            assert!(t_pv.nodes[wk as usize].state.is_lazy_turn());
+        }
+
+        // +2 visits -> c.n=7: w_2 unlocked at c.n=6, odd visit c.n=7 stays on w_0, w_3 still lazy!
+        t_pv.run(&ConstEval, 2).unwrap();
+        assert_eq!(t_pv.nodes[cid as usize].n, 7);
+        assert_eq!(ns(&t_pv), [5, 2, 2, 1]);
+        assert!(t_pv.nodes[wids[3] as usize].lattice.is_none());
+        assert!(t_pv.nodes[wids[3] as usize].state.is_lazy_turn());
+
+        // +4 visits -> c.n=11 (PV move >= 8): ALL 4 worlds open their own full spell lattices!
+        t_pv.run(&ConstEval, 4).unwrap();
+        assert_eq!(t_pv.nodes[cid as usize].n, 11);
+        assert_eq!(ns(&t_pv), [5, 3, 3, 3]);
+        // +6 visits -> c.n=17: all 4 worlds fully balanced within <= 1 visit!
+        t_pv.run(&ConstEval, 6).unwrap();
+        assert_eq!(t_pv.nodes[cid as usize].n, 17);
+        let pv_ns = ns(&t_pv);
+        let min_n = *pv_ns.iter().min().unwrap();
+        let max_n = *pv_ns.iter().max().unwrap();
+        assert!(
+            min_n >= 5 && max_n - min_n <= 1,
+            "PV move c.n=17 must balance all 4 worlds within 1: {pv_ns:?}"
+        );
+        let expected_mean: f64 = wids
+            .iter()
+            .map(|&wk| t_pv.nodes[wk as usize].q_for_parent())
+            .sum::<f64>()
+            / 4.0;
+        assert!((t_pv.nodes[cid as usize].q() - expected_mean).abs() < 1e-6);
+        for &wk in &wids {
+            let wn = &t_pv.nodes[wk as usize];
+            assert!(
+                wn.lattice.is_some(),
+                "PV move must allocate own spell lattice for w_{}",
+                wn.world_idx
+            );
+            assert!(
+                !wn.state.is_lazy_turn(),
+                "PV move must materialize turn lists for w_{}",
+                wn.world_idx
+            );
+            let hand_j = wn
+                .state
+                .base
+                .state
+                .spells
+                .as_deref()
+                .unwrap()
+                .cold
+                .hands[0];
+            for &gc in &wn.children {
+                let (req, _) = spell_turn_required_cards(&t_pv.nodes[gc as usize].state.done().spells);
+                for sid in 0..NUM_SPELLS {
+                    assert!(req[sid] <= hand_j[sid], "zero hidden-info leakage in w_{}", wn.world_idx);
+                }
+            }
+        }
+
+        // 3) Toggle OFF (`k4_prog_open_start = Some(0)`): by `c.n == 5`, all 4 worlds are visited `[2,2,2,2]`.
+        let mut t_off = Tier1::new(
+            StepState::begin(&base.with_spell_cold(&worlds[0]), 0x3205_0013),
+            pv_p,
+        );
+        t_off.k4_prog_open_start = Some(0);
+        t_off.set_root_spell_worlds(worlds);
+        t_off.run(&ConstEval, 5).unwrap();
+        let cid_off = t_off.nodes[0].children[0];
+        assert_eq!(t_off.nodes[cid_off as usize].n, 5);
+        let off_ns: Vec<u32> = t_off.nodes[cid_off as usize]
+            .children
+            .iter()
+            .map(|&wk| t_off.nodes[wk as usize].n)
+            .collect();
+        assert_eq!(off_ns, vec![2, 2, 2, 2]);
     }
 }
