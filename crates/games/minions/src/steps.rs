@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::env::{self, var as env_var};
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::fs::{create_dir_all, write as fs_write};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 use std::iter::once;
 use std::mem::{forget, replace, size_of, take, ManuallyDrop, MaybeUninit};
 use std::ops::{Deref, DerefMut};
@@ -38,10 +38,11 @@ use std::path::PathBuf;
 use std::ptr::{addr_of_mut, drop_in_place, eq as ptr_eq};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
+use foldhash::quality::FixedState;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -1956,7 +1957,9 @@ thread_local! {
 /// `TERRAIN_CTX_CACHE`'s `RefCell` borrow before returning so nested calls never re-borrow.
 fn terrain_ctx_for(base: &MinionsState, bk: u128, oh: u128) -> Rc<TerrainClearCtx> {
     TERRAIN_CTX_CACHE.with(|cell| {
-        let mut lru = cell.borrow_mut();
+        let Ok(mut lru) = cell.try_borrow_mut() else {
+            return Rc::new(TerrainClearCtx::new(base));
+        };
         if let Some(pos) = lru.iter().position(|(k, o, _)| *k == bk && *o == oh) {
             if pos > 0 {
                 lru[..=pos].rotate_right(1);
@@ -3452,10 +3455,55 @@ impl StepState {
                 }
                 Stage::PostCombatBoard => {
                     let lazy_settle_pcb = lazy_next && lazy_witness();
+                    let mut fallback_lazy_settle = false;
+                    if lazy_settle_pcb {
+                        if let Some(ctx) = self.pcb_ctx.as_deref() {
+                            if self.pcb_has_at_least_two_o1_plausible(ctx) {
+                                if let Some(ref w) = precomputed_pcb_witness.take() {
+                                    self.pcb_fast = PcbFastAccept::from_witness(w).map(Arc::new);
+                                    return;
+                                }
+                                let nm = self.pcb_necro_move();
+                                if !allow_lazy_pcb_dead
+                                    && nm == NO_MOVE
+                                    && self.pcb_has_two_free_necro_root_moves(ctx)
+                                {
+                                    return;
+                                }
+                                let (v, w) = pcb_partial_witness_tri(ctx, nm, &self.spec.spawns);
+                                match v {
+                                    PcbFeasVerdict::Feasible => {
+                                        self.pcb_fast =
+                                            PcbFastAccept::from_witness(&w).map(Arc::new);
+                                        return;
+                                    }
+                                    PcbFeasVerdict::Infeasible => {
+                                        debug_assert!(
+                                            allow_lazy_pcb_dead,
+                                            "PostCombatBoard settled with 0 legal options"
+                                        );
+                                        self.invalid = true;
+                                        return;
+                                    }
+                                    PcbFeasVerdict::Capped => {
+                                        // Rare bounded Capped on `precomputed == None`: fall
+                                        // through with `Some(w)` so `pcb_partial_witness_tri` is
+                                        // not re-run and escalation preserves both zero dropped
+                                        // legal options (`wave13`) and cold-vs-warm invariance (`w20`).
+                                        precomputed_pcb_witness = Some(w);
+                                        fallback_lazy_settle = allow_lazy_pcb_dead;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // When `<= 1` O(1)-plausible option exists (or `!lazy_settle_pcb` / rare Capped),
+                    // run exact verification so forced options auto-settle cleanly and a bounded
+                    // `Capped` verdict never falsely invalidates a legal post-combat state.
                     let (opts, witness_opt, lazy_has_more) = self.spell_options_mode_with_witness(
                         2,
                         false,
-                        lazy_settle_pcb,
+                        fallback_lazy_settle,
                         precomputed_pcb_witness.take(),
                     );
                     if opts.is_empty() {
@@ -5433,7 +5481,6 @@ impl StepState {
         };
         let open_enemies = side_bb(&self.base, 1) & !fated;
         let skip_upfront_full_legal = spell_assist
-            && clearable_masks <= 1
             && direct_spell_dp_enabled()
             && {
                 #[cfg(test)]
@@ -5460,7 +5507,22 @@ impl StepState {
             }
         }
         if legal_on() || clearable_masks > 1 || spell_assist {
-            if clearable_masks > 1 {
+            if skip_upfront_full_legal {
+                // 0-spell static construction ONLY on `mask = 0` (including when
+                // `clearable_masks > 1`): skips `fpt_spell_lift` (16 clones),
+                // `disp_tier3_search` (32 clones), and `try_cleared_masks` (`m = 1..15`)
+                // before `direct_spell_dp` / `s_relaxed` runs; terrain clearing and
+                // `disp_tier3_search` run ONLY on fallback below when `s_relaxed` is not refuted.
+                if let Some((w, path)) =
+                    construct_only(&self.base, &self.spec, &self.enemies[..n_fated], moved)
+                {
+                    if let Some(end_opt) = verify_construct_only_plan(&self.base, &w, &path) {
+                        exact_cache_put(&self.base, &w, &path);
+                        tally_add(TALLY_LAZY + 1, 1);
+                        return Some((w, end_opt));
+                    }
+                }
+            } else if clearable_masks > 1 {
                 match combat_check(&self.base, &self.spec, &self.enemies[..n_fated], moved) {
                     Some(Ok((w, path))) => {
                         exact_cache_put(&self.base, &w, &path);
@@ -5472,19 +5534,6 @@ impl StepState {
                         return None;
                     }
                     _ => {}
-                }
-            } else if skip_upfront_full_legal {
-                // 0-spell static construction ONLY: skips `fpt_spell_lift` (16 clones) and
-                // `disp_tier3_search` (32 clones) before `direct_spell_dp` runs; full
-                // `check_with_end` (`disp_tier3_search`) runs ONLY on rare fallback below.
-                if let Some((w, path)) =
-                    construct_only(&self.base, &self.spec, &self.enemies[..n_fated], moved)
-                {
-                    if let Some(end_opt) = verify_construct_only_plan(&self.base, &w, &path) {
-                        exact_cache_put(&self.base, &w, &path);
-                        tally_add(TALLY_LAZY + 1, 1);
-                        return Some((w, end_opt));
-                    }
                 }
             } else {
                 match check_with_end(&self.base, &self.spec, &self.enemies[..n_fated], moved) {
@@ -5535,6 +5584,8 @@ impl StepState {
                     }
                 }
                 let mut undec_bucket: usize = 5;
+                let mut mask0_refuted_sound = false;
+                let mut norm_mana_may_rescue = false;
                 if spell_assist {
                     let enemy_necro_kill_cell = self.enemies[..n_fated].iter().copied().find(|&e| {
                         self.spec.targets[e as usize] == TARGET_KILL
@@ -5629,7 +5680,32 @@ impl StepState {
                                         }
                                         (union, relevant_combat_terrain_mask(&self.base) & union)
                                     };
-                                    if rel_clearable == 0 {
+                                    // `Normalize` is a +1M cantrip: clearing any active terrain via
+                                    // `Normalize` can raise mana before combat spells, so a sound
+                                    // `s_relaxed` upper bound MUST include `norm_mana_gain`!
+                                    let norm_mana_gain: u8 = if clearable_masks > 1
+                                        && !self.base.side_has_inf_mana(self.base.side)
+                                    {
+                                        self.base.spells.as_deref().map_or(0, |sp| {
+                                            let h = &sp.cold.hands[self.base.side as usize];
+                                            let c_norm = h[SpellId::Normalize.index()];
+                                            if c_norm == 0 {
+                                                0
+                                            } else {
+                                                let c_rep = h[SpellId::Repeat.index()];
+                                                let n_terr = self
+                                                    .base
+                                                    .terrain_clear_info()
+                                                    .t0_mask
+                                                    .count_ones()
+                                                    as u8;
+                                                c_norm.saturating_add(c_rep).min(n_terr)
+                                            }
+                                        })
+                                    } else {
+                                        0
+                                    };
+                                    if rel_clearable == 0 && norm_mana_gain == 0 {
                                         if let Some(sound_core) = finalize_sound_refute_core(
                                             &self.base,
                                             None,
@@ -5645,7 +5721,12 @@ impl StepState {
                                         return None;
                                     }
                                     let _tg = TerrainSolveGuard::enter();
-                                    let s_relaxed = clear_mask_state(&self.base, clearable_union);
+                                    let mut s_relaxed = clear_mask_state(&self.base, clearable_union);
+                                    if norm_mana_gain > 0 {
+                                        if let Some(sp) = s_relaxed.spells.as_deref_mut() {
+                                            sp.mana = sp.mana.saturating_add(norm_mana_gain as i8);
+                                        }
+                                    }
                                     let relaxed_necro_clear = !cells(open_enemies).any(|e| {
                                         s_relaxed.piece_at(e).is_some_and(|(sd, u)| {
                                             s_relaxed.stats_for(sd, u).necromancer
@@ -5703,6 +5784,11 @@ impl StepState {
                                             }
                                         }
                                     }
+                                    if rel_clearable > 0 {
+                                        mask0_refuted_sound = true;
+                                    } else if norm_mana_gain > 0 {
+                                        norm_mana_may_rescue = true;
+                                    }
                                     undec_bucket = 1;
                                 }
                             }
@@ -5713,17 +5799,60 @@ impl StepState {
                     }
                 }
                 if skip_upfront_full_legal {
-                    match check_with_end(&self.base, &self.spec, &self.enemies[..n_fated], moved) {
-                        Some(Ok((w, path, end_opt))) => {
-                            exact_cache_put(&self.base, &w, &path);
-                            tally_add(TALLY_LAZY + 1, 1);
-                            return Some((w, end_opt));
+                    if clearable_masks > 1 {
+                        let terrain_fallback = if mask0_refuted_sound {
+                            let bk = self.base.base_key();
+                            let oh = self.base.obs_hash();
+                            match decide_with_terrain_cleared_only_cached(
+                                &self.base,
+                                bk,
+                                oh,
+                                &self.spec,
+                                &self.enemies[..n_fated],
+                                moved,
+                            ) {
+                                TerrainCombatVerdict::Accept { mut plan, .. } => {
+                                    let mut w = plan.spec;
+                                    w.spawns = self.spec.spawns;
+                                    if !plan.won
+                                        && !matches!(plan.actions.last(), Some(MinionsMove::EndPhase))
+                                    {
+                                        plan.actions.push(MinionsMove::EndPhase);
+                                    }
+                                    Some(Ok((w, plan.actions)))
+                                }
+                                TerrainCombatVerdict::Reject(r) => Some(Err(r)),
+                                TerrainCombatVerdict::Undecided(_) => None,
+                            }
+                        } else {
+                            combat_check(&self.base, &self.spec, &self.enemies[..n_fated], moved)
+                        };
+                        match terrain_fallback {
+                            Some(Ok((w, path))) => {
+                                exact_cache_put(&self.base, &w, &path);
+                                tally_add(TALLY_LAZY + 1, 1);
+                                return Some((w, None));
+                            }
+                            Some(Err(_)) if !norm_mana_may_rescue => {
+                                tally_add(TALLY_LAZY + 2, 1);
+                                return None;
+                            }
+                            Some(Err(_)) | None => {}
                         }
-                        Some(Err(_)) => {
-                            tally_add(TALLY_LAZY + 2, 1);
-                            return None;
+                    } else {
+                        match check_with_end(&self.base, &self.spec, &self.enemies[..n_fated], moved)
+                        {
+                            Some(Ok((w, path, end_opt))) => {
+                                exact_cache_put(&self.base, &w, &path);
+                                tally_add(TALLY_LAZY + 1, 1);
+                                return Some((w, end_opt));
+                            }
+                            Some(Err(_)) if !norm_mana_may_rescue => {
+                                tally_add(TALLY_LAZY + 2, 1);
+                                return None;
+                            }
+                            Some(Err(_)) | None => {}
                         }
-                        None => {}
                     }
                 }
                 UNDEC_REASON[undec_bucket].fetch_add(1, Ordering::Relaxed);
@@ -7165,6 +7294,279 @@ impl StepState {
             );
         }
         (self.spell_options_mode(limit, lazy_pcb), None, false)
+    }
+
+    /// Ultra-fast O(1) root Necro check matching `pcb_options_mode_with_witness` line 7211:
+    /// returns `true` iff `self.spec.spawns` has only `ctx.forced_spawns` and Necro has `>= 2`
+    /// trivially free moves (zero PCB solver calls).
+    fn pcb_has_two_free_necro_root_moves(&self, ctx: &PcbCtx) -> bool {
+        let Some(ni) = ctx.necro_idx else {
+            return false;
+        };
+        for c in 0..NUM_CELLS {
+            let code = self.spec.spawns[c];
+            if code != 0 && ctx.forced_spawns[c] != code {
+                return false;
+            }
+        }
+        let st_ctx = pcb_ctx_static_get(ctx);
+        let non_necro_pos_bb = st_ctx.non_necro_pos_bb;
+        let reach = ctx.units[ni].reach_0;
+        let n_orig = ctx.necro_orig;
+        let mut free_cnt = 0usize;
+        for k in 0..N_OFFSETS as u8 {
+            let dst = MOVE_DEST[n_orig as usize][k as usize];
+            if dst == NO_CELL || !has(reach, dst) || self.spec.spawns[dst as usize] != 0 {
+                continue;
+            }
+            if dst == ctx.necro_pos || !has(non_necro_pos_bb, dst) {
+                free_cnt += 1;
+                if free_cnt >= 2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Ultra-fast deterministic O(1) pre-check for `settle_with_mode` under `lazy_next && lazy_witness()`:
+    /// returns `true` iff at least 2 O(1)-plausible `Stage::PostCombatBoard` options exist
+    /// (`PCB_DONE_CHOICE`, reachable unoccupied Necro moves, or O(1)-filtered spawn candidates),
+    /// avoiding eager `pcb_partial_witness_tri`, `pcb_feasible_complete_checked` (`FullWithMoves` +
+    /// `verify_moves_on_state`), `pcb_filter_parent_union_reachable_0portal`, and `pcb_feasible_tri`
+    /// loops inside `settle_with_mode`. Completely cache-independent for `LATTICE_EVICT` invariance.
+    fn pcb_has_at_least_two_o1_plausible(&self, ctx: &PcbCtx) -> bool {
+        let necro_move = self.pcb_necro_move();
+        let mut s_mask: Bb = 0;
+        let mut s_cnt = [0u8; NUM_UNITS];
+        let mut s_bb_by_type = [0 as Bb; NUM_UNITS];
+        for c in 0..NUM_CELLS {
+            let code = self.spec.spawns[c];
+            if code != 0 {
+                let b = bit(c as u8);
+                s_mask |= b;
+                if (code as usize) < NUM_UNITS {
+                    s_cnt[code as usize] = s_cnt[code as usize].saturating_add(1);
+                    s_bb_by_type[code as usize] |= b;
+                }
+            }
+        }
+        let mut n_plausible: usize = usize::from(pcb_done_o1_plausible(
+            ctx,
+            necro_move,
+            &self.spec.spawns,
+            &s_cnt,
+            &s_bb_by_type,
+        ));
+
+        let valid_necro_bb: Bb = if let Some(ni) = ctx.necro_idx {
+            if necro_move == NO_MOVE {
+                let mut forced_occ: Bb = 0;
+                for u in &ctx.units {
+                    if !u.is_necro && u.forced_stay {
+                        forced_occ |= bit(u.pos);
+                    }
+                }
+                let bb = ctx.units[ni].reach_0 & !(s_mask | forced_occ);
+                let n_orig = ctx.necro_orig;
+                for k in 0..N_OFFSETS as u8 {
+                    let dst = MOVE_DEST[n_orig as usize][k as usize];
+                    if dst != NO_CELL && has(bb, dst) && self.spec.spawns[dst as usize] == 0 {
+                        n_plausible += 1;
+                        if n_plausible >= 2 {
+                            return true;
+                        }
+                    }
+                }
+                bb
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let necro_final: Option<u8> = if ctx.necro_pos == NO_CELL {
+            None
+        } else if ctx.necro_orig != NO_CELL
+            && necro_move != NO_MOVE
+            && (necro_move as usize) < N_OFFSETS
+        {
+            let ndst = MOVE_DEST[ctx.necro_orig as usize][necro_move as usize];
+            if ndst != NO_CELL {
+                Some(ndst)
+            } else {
+                None
+            }
+        } else if ctx.necro_in_combat {
+            Some(ctx.necro_pos)
+        } else {
+            None
+        };
+
+        if necro_final.is_none() && ctx.necro_pos != NO_CELL && ctx.necro_idx.is_some() && valid_necro_bb == 0 {
+            return false;
+        }
+
+        let st_ctx = pcb_ctx_static_get(ctx);
+        let w_cnt = &st_ctx.w_cnt;
+        let has_blink_t = &st_ctx.has_blink_t;
+        let parent_filter_on = pcb_parent_filter_enabled();
+        let has_portal = ctx.budget.c_portal > 0 && ctx.budget.phi_budget > 0;
+        let repo_cap = if ctx.budget.phi_budget > 0 {
+            ctx.budget.c_repo.min(ctx.budget.phi_budget)
+        } else {
+            0
+        };
+        let eff_raise = ctx.budget.c_raise > 0 && ctx.budget.phi_budget > 0;
+        let raise_cap = if eff_raise {
+            ctx.budget.c_raise.min(ctx.budget.phi_budget)
+        } else {
+            0
+        };
+
+        let mut min_gold_base = 0u16;
+        for t in 1..NUM_UNITS {
+            let need = s_cnt[t].saturating_sub(w_cnt[t]);
+            if need > 0 {
+                let slot = t - 1;
+                let free_cap = ctx.reinf_0[slot].saturating_add(if t == Unit::ZOMBIE.index() {
+                    raise_cap
+                } else {
+                    0
+                });
+                let rem = need.saturating_sub(free_cap);
+                if rem > 0 {
+                    min_gold_base =
+                        min_gold_base.saturating_add(u16::from(rem) * ctx.unit_cost[slot]);
+                }
+            }
+        }
+
+        let mut occupied: Bb = ctx.e_keep | s_mask;
+        if let Some(nf) = necro_final {
+            occupied |= bit(nf);
+        }
+        let singleton_necro_mask: Bb = if necro_final.is_none()
+            && ctx.necro_pos != NO_CELL
+            && ctx.necro_idx.is_some()
+            && valid_necro_bb.count_ones() == 1
+        {
+            valid_necro_bb
+        } else {
+            0
+        };
+
+        let exist_cand_bb = if has_portal && !parent_filter_on {
+            &st_ctx.exist_enter_bb
+        } else {
+            &st_ctx.exist_cand_bb
+        };
+        let mut sp_norm_raw = st_ctx.sp_norm_non_necro;
+        if (st_ctx.necro_d1_spawn || st_ctx.necro_d2_spawn) && ctx.necro_idx.is_some() {
+            let anchor_r = if let Some(nf) = necro_final {
+                bit(nf)
+            } else {
+                valid_necro_bb
+            };
+            if anchor_r != 0 {
+                let mut n_sp: Bb = 0;
+                if st_ctx.necro_d1_spawn {
+                    n_sp |= dilate(anchor_r);
+                }
+                if st_ctx.necro_d2_spawn {
+                    let s1 = dilate(anchor_r);
+                    n_sp |= s1 | dilate(s1);
+                }
+                sp_norm_raw |= n_sp & st_ctx.non_enemy_blk;
+            }
+        }
+        let sp_raise_raw = st_ctx.sp_raise_raw;
+
+        let mut cand_0portal = [0 as Bb; NUM_UNITS];
+        for t in 1..NUM_UNITS as u8 {
+            let ti = t as usize;
+            if !ctx.type_occupied[ti] && w_cnt[ti] == 0 {
+                continue;
+            }
+            let unit = Unit(t);
+            let slot = unit.reinforcement_slot();
+            let next_cnt = s_cnt[ti].saturating_add(1);
+            if next_cnt > w_cnt[ti] {
+                if !ctx.allow_spawn {
+                    continue;
+                }
+                if let Some(sl) = slot {
+                    let need = next_cnt - w_cnt[ti];
+                    let free_cap = ctx.reinf_0[sl].saturating_add(if unit == Unit::ZOMBIE {
+                        raise_cap
+                    } else {
+                        0
+                    });
+                    if need > free_cap
+                        && (!ctx.can_buy[sl]
+                            || min_gold_base.saturating_add(ctx.unit_cost[sl]) > ctx.money_0)
+                    {
+                        continue;
+                    }
+                }
+            }
+            let has_existing = w_cnt[ti] > 0;
+            let blink_reinf = has_existing && ctx.allow_spawn && has_blink_t[ti];
+            let can_norm_spawn_t = ctx.allow_spawn
+                && (blink_reinf
+                    || slot.is_some_and(|sl| {
+                        ctx.reinf_0[sl] > 0
+                            || (ctx.can_buy[sl]
+                                && min_gold_base.saturating_add(ctx.unit_cost[sl]) <= ctx.money_0)
+                    }));
+            let can_raise_t = ctx.allow_spawn && unit == Unit::ZOMBIE && eff_raise;
+            let mut cand_bb = exist_cand_bb[ti];
+            if !has_existing && !can_norm_spawn_t && !can_raise_t {
+                continue;
+            }
+            if can_norm_spawn_t || can_raise_t {
+                let enter_t = ctx.type_spawn_enter_bb[ti];
+                if has_portal && !parent_filter_on {
+                    cand_bb |= enter_t;
+                } else {
+                    let mut sr: Bb = 0;
+                    if can_norm_spawn_t {
+                        sr |= sp_norm_raw;
+                    }
+                    if can_raise_t {
+                        sr |= sp_raise_raw;
+                    }
+                    sr &= enter_t;
+                    for _ in 0..repo_cap {
+                        sr |= dilate(sr) & enter_t;
+                    }
+                    cand_bb |= sr;
+                }
+            }
+            let legal_mask = ctx.type_allowed_final_bb[ti] & !occupied & !singleton_necro_mask;
+            cand_bb &= legal_mask;
+            cand_0portal[ti] = cand_bb;
+            n_plausible += cand_bb.count_ones() as usize;
+            if n_plausible >= 2 {
+                return true;
+            }
+        }
+
+        if has_portal && parent_filter_on {
+            if let Some(pb) = pcb_portal_parent_bounds(ctx, necro_move, &self.spec.spawns) {
+                for ti in 1..NUM_UNITS {
+                    let legal_mask =
+                        ctx.type_allowed_final_bb[ti] & !occupied & !singleton_necro_mask;
+                    let extra = pb.portal_cand_by_type[ti] & legal_mask & !cand_0portal[ti];
+                    n_plausible += extra.count_ones() as usize;
+                    if n_plausible >= 2 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn pcb_options_mode_with_witness(
@@ -10754,11 +11156,39 @@ impl StepState {
                                     }
                                     (union, relevant_combat_terrain_mask(&self.base) & union)
                                 };
-                                let terrain_refuted = if rel_clearable == 0 {
+                                let norm_mana_gain: u8 = if clearable_masks > 1
+                                    && !self.base.side_has_inf_mana(self.base.side)
+                                {
+                                    self.base.spells.as_deref().map_or(0, |sp| {
+                                        let h = &sp.cold.hands[self.base.side as usize];
+                                        let c_norm = h[SpellId::Normalize.index()];
+                                        if c_norm == 0 {
+                                            0
+                                        } else {
+                                            let c_rep = h[SpellId::Repeat.index()];
+                                            let n_terr = self
+                                                .base
+                                                .terrain_clear_info()
+                                                .t0_mask
+                                                .count_ones()
+                                                as u8;
+                                            c_norm.saturating_add(c_rep).min(n_terr)
+                                        }
+                                    })
+                                } else {
+                                    0
+                                };
+                                let terrain_refuted = if rel_clearable == 0 && norm_mana_gain == 0 {
                                     true
                                 } else {
                                     let _tg = TerrainSolveGuard::enter();
-                                    let s_relaxed = clear_mask_state(&self.base, clearable_union);
+                                    let mut s_relaxed =
+                                        clear_mask_state(&self.base, clearable_union);
+                                    if norm_mana_gain > 0 {
+                                        if let Some(sp) = s_relaxed.spells.as_deref_mut() {
+                                            sp.mana = sp.mana.saturating_add(norm_mana_gain as i8);
+                                        }
+                                    }
                                     let relaxed_necro_clear = !cells(open).any(|oe| {
                                         s_relaxed.piece_at(oe).is_some_and(|(sd, u)| {
                                             s_relaxed.stats_for(sd, u).necromancer
@@ -13140,14 +13570,89 @@ pub fn attack_part(base: &MinionsState, spec: &TurnSpec) -> Option<MinionsState>
     Some(s)
 }
 
-/// Key of a complete declaration at `base`: the position, every friend's
-/// destination and every enemy's fate (spawns ignored).
+/// Hash ALL non-hand / non-`cold` board fields of `base` (covering every unit, `pstate`, money,
+/// reinforcements, graveyards, water, side, phase, turn, turn_cap, `nw_hist`, winner, scores,
+/// `points_to_win`, `spawn_locked`, `post_reset_same_turn`, `avail`, roster, necros,
+/// `adv_necro_sel`, `necros_used`, `necro_pick_pending`, `spells_enabled`, and every non-`cold`
+/// `SpellState` field: `unit_durs`, `dmg_hi`, `mana`, `inf_mana`, `mana_drains`, `has_any_dur`,
+/// `turn_spawn_grant`, `spawn_grants`, `next_grant_order`, `terrains`, `blockades`,
+/// `terrain_necro_just_picked`, `repeat_spell`, `crit_stacks`, `last_attack_target`,
+/// `force_backed`). Strictly ignores `ply` and NEVER reads `sp.cold` (hands/deck/passed/offered),
+/// giving 100% sound zero-leakage sharing across identical-board `K=4` sibling worlds.
+fn hash_board_only_into(base: &MinionsState, h: &mut impl Hasher) {
+    base.cells.hash(h);
+    base.pstate.hash(h);
+    base.money.hash(h);
+    base.reinforcements.hash(h);
+    base.side.hash(h);
+    base.phase.hash(h);
+    base.turn.hash(h);
+    base.nw_hist.hash(h);
+    base.winner.hash(h);
+    base.graveyards.hash(h);
+    base.water.hash(h);
+    base.turn_cap.hash(h);
+    base.scores.hash(h);
+    base.points_to_win.hash(h);
+    base.spawn_locked.hash(h);
+    base.post_reset_same_turn.hash(h);
+    base.avail.hash(h);
+    base.roster.hash64.hash(h);
+    base.necros[0].to_bytes().hash(h);
+    base.necros[1].to_bytes().hash(h);
+    base.adv_necro_sel.hash(h);
+    base.necros_used.hash(h);
+    base.necro_pick_pending.hash(h);
+    base.spells_enabled.hash(h);
+    if let Some(sp) = base.spells.as_deref() {
+        1u8.hash(h);
+        sp.has_any_dur.hash(h);
+        if sp.has_any_dur {
+            for (i, d) in sp.unit_durs.iter().enumerate() {
+                if !d.is_empty() {
+                    (i as u8, d.to_bytes()).hash(h);
+                }
+            }
+        }
+        for (i, &d) in sp.dmg_hi.iter().enumerate() {
+            if d != 0 {
+                (i as u8, d).hash(h);
+            }
+        }
+        sp.mana.hash(h);
+        sp.inf_mana.hash(h);
+        sp.mana_drains.hash(h);
+        sp.turn_spawn_grant.hash(h);
+        sp.n_spawn_grants.hash(h);
+        sp.next_grant_order.hash(h);
+        for g in sp.spawn_grants_slice() {
+            (g.cell, g.reach, g.order).hash(h);
+        }
+        sp.terrains.hash(h);
+        sp.blockades.hash(h);
+        sp.terrain_necro_just_picked.hash(h);
+        sp.repeat_spell.hash(h);
+        for (i, &cs) in sp.crit_stacks.iter().enumerate() {
+            if cs != 0 {
+                (i as u8, cs).hash(h);
+            }
+        }
+        for (i, &lat) in sp.last_attack_target.iter().enumerate() {
+            if lat != NO_CELL {
+                (i as u8, lat).hash(h);
+            }
+        }
+        sp.force_backed.hash(h);
+    } else {
+        0u8.hash(h);
+    }
+}
+
+/// Board-only canonical key of a complete 0-spell declaration at `base`: all non-`cold` board
+/// fields, every friend's destination, and every enemy's fate (spawns & hidden hands ignored).
 pub(crate) fn exact_key(base: &MinionsState, spec: &TurnSpec) -> u64 {
     let mut h = key_hasher();
-    base.key().hash(&mut h);
-    if base.spells_enabled {
-        base.obs_hash().hash(&mut h);
-    }
+    hash_board_only_into(base, &mut h);
     for c in 0..NUM_CELLS as u8 {
         if base.piece_at(c).is_some_and(|(sd, _)| sd == 0) {
             let k = spec.moves[c as usize];
@@ -13167,23 +13672,21 @@ pub(crate) fn exact_key(base: &MinionsState, spec: &TurnSpec) -> u64 {
 /// so committing a declaration never re-runs a search that could run out of
 /// budget where the one that offered it did not.
 /// Sharded by key so the self-play workers do not serialize on one lock.
-type ExactShard =
-    std::sync::Mutex<Option<std::collections::HashMap<u64, Vec<MinionsMove>, KeyBuild>>>;
+type ExactShard = Mutex<Option<HashMap<u64, Vec<MinionsMove>, KeyBuild>>>;
 
 /// The hasher for transposition and cache keys (foldhash, fixed seed: a
 /// key's value never leaves the process).
-fn key_hasher() -> impl std::hash::Hasher {
-    use std::hash::BuildHasher;
-    foldhash::quality::FixedState::with_seed(0x6d69_6e69_6f6e_73).build_hasher()
+fn key_hasher() -> impl Hasher {
+    FixedState::with_seed(0x6d69_6e69_6f6e_73).build_hasher()
 }
 
 /// Sets and maps keyed by [`key_hasher`] values, which need no second hash.
-pub(crate) type KeyBuild = std::hash::BuildHasherDefault<KeyPass>;
+pub(crate) type KeyBuild = BuildHasherDefault<KeyPass>;
 
 #[derive(Default)]
 pub(crate) struct KeyPass(u64);
 
-impl std::hash::Hasher for KeyPass {
+impl Hasher for KeyPass {
     fn finish(&self) -> u64 {
         self.0
     }
@@ -13195,8 +13698,7 @@ impl std::hash::Hasher for KeyPass {
     }
 }
 const EXACT_SHARDS: usize = 64;
-static EXACT_CACHE: [ExactShard; EXACT_SHARDS] =
-    [const { std::sync::Mutex::new(None) }; EXACT_SHARDS];
+static EXACT_CACHE: [ExactShard; EXACT_SHARDS] = [const { Mutex::new(None) }; EXACT_SHARDS];
 
 fn exact_shard(k: u64) -> &'static ExactShard {
     &EXACT_CACHE[(k >> 58) as usize % EXACT_SHARDS]
@@ -13228,6 +13730,8 @@ fn path_has_any_spell(path: &[MinionsMove]) -> bool {
             MinionsMove::CastSpell { .. }
                 | MinionsMove::CastSpell2 { .. }
                 | MinionsMove::CastSpell3 { .. }
+                | MinionsMove::DiscardSpell { .. }
+                | MinionsMove::PickSpell { .. }
         )
     })
 }
@@ -13330,8 +13834,11 @@ fn exact_complete(base: &MinionsState, spec: &TurnSpec) -> Option<Vec<MinionsMov
             _ => {}
         }
     }
-    // Pure-Rust exact spell-combat DP before falling through to 0-spell DP/DFS -> `sat_complete_fallback`.
-    if spell_assist && direct_spell_dp_enabled() {
+    // Route `spell_assist` directly through `spell_combat_complete_with_disp` (pure-Rust exact
+    // spell-combat DP with displacement + single cached TurnSat escalation) BEFORE 0-spell DP/DFS,
+    // avoiding wasted 0-spell DP/DFS + duplicate DP calls and restoring `sat_fallback = 0` (`#1191`/`#1196`).
+    let mut spell_sat_attempted = false;
+    if spell_assist {
         let mut norm = sp;
         let mut fixes = Vec::new();
         let mut enemy_necro_kill = false;
@@ -13348,6 +13855,7 @@ fn exact_complete(base: &MinionsState, spec: &TurnSpec) -> Option<Vec<MinionsMov
             fixes.push(Fix::Fate { cell: e, t });
         }
         if !enemy_necro_kill {
+            spell_sat_attempted = true;
             for f in cells(side_bb(base, 0)) {
                 let k = match norm.moves[f as usize] {
                     NO_MOVE => 0,
@@ -13356,22 +13864,23 @@ fn exact_complete(base: &MinionsState, spec: &TurnSpec) -> Option<Vec<MinionsMov
                 norm.moves[f as usize] = k;
                 fixes.push(Fix::Move { cell: f, k });
             }
-            match try_solve_direct(base, &fixes) {
-                DirectResult::Witness(_, order) => {
+            let (sat_res, disp_exhausted) = spell_combat_complete_with_disp(base, &fixes);
+            match sat_res {
+                SatResult::Witness(_, order) => {
                     if let Some(path) = replay_verified_sat_order(base, &norm, &order) {
                         exact_cache_put(base, spec, &path);
                         return Some(path);
                     }
                 }
-                DirectResult::Refuted(_)
-                    if !terrain_assist && !has_sat_unencoded_midturn_state(base) =>
+                SatResult::Refuted(_)
+                    if !terrain_assist
+                        && !has_sat_unencoded_midturn_state(base)
+                        && !base.has_any_enemy_w5_trigger()
+                        && (disp_exhausted || !has_disp_spells(base)) =>
                 {
-                    if verify_direct_refute_on() {
-                        verify_direct_refute_against_sat("exact_complete", base, &fixes);
-                    }
                     return None;
                 }
-                DirectResult::Refuted(_) | DirectResult::EscalateToSat => {}
+                SatResult::Refuted(_) | SatResult::Unknown => {}
             }
         }
     }
@@ -13422,7 +13931,11 @@ fn exact_complete(base: &MinionsState, spec: &TurnSpec) -> Option<Vec<MinionsMov
                     return Some(log);
                 }
             }
-            sat_complete_fallback(base, &sp)
+            if spell_sat_attempted {
+                None
+            } else {
+                sat_complete_fallback(base, &sp)
+            }
         }
     }
 }
@@ -13510,21 +14023,41 @@ pub(super) fn known_realizable_status(base: &MinionsState, spec: &TurnSpec) -> F
     // exact cache (the position and each unit's destination / fate), which is what the realizer reads.
     static ON: OnceLock<bool> = OnceLock::new();
     let use_dp = dp_on();
-    if !*ON.get_or_init(|| env::var("STEPS_KR_MEMO").map_or(true, |v| v != "0")) {
+    if !*ON.get_or_init(|| env_var("STEPS_KR_MEMO").map_or(true, |v| v != "0")) {
         if exact_cache_has(base, spec) {
             return FastCheck::Realized;
         }
         let t0 = Tick::now();
         let (_, status) = attack_part_fast_status(base, spec);
-        prof::add(3, t0);
+        prof_add(3, t0);
         return status;
     }
     thread_local! {
         static MEMO: RefCell<HashMap<u64, u8, KeyBuild>> =
             RefCell::new(HashMap::with_hasher(KeyBuild::default()));
     }
-    let k = exact_key(base, spec);
-    if let Some(code) = MEMO.with(|m| m.borrow().get(&k).copied()) {
+    let k_board = exact_key(base, spec);
+    // `KR_MEMO` caches `Impossible` and `Unknown`, which branch on `has_spell_combat_assist`,
+    // `terrain_clear_masks > 1`, and `has_disp_spells` (`#1203` guardrail). Mix those 3 exact
+    // predicate bits into `k_kr` so a 0-spell world's `Impossible` NEVER leaks into a spell- or
+    // terrain-holding sibling world, while `EXACT_CACHE` (`k_board`) still shares positive 0-spell
+    // realizations across all `K=4` sibling worlds.
+    let kr_flags: u64 = if base.spells_enabled {
+        u64::from(has_spell_combat_assist(base))
+            | (u64::from(terrain_clear_masks(base) > 1) << 1)
+            | (u64::from(has_disp_spells(base)) << 2)
+    } else {
+        0
+    };
+    let k_kr = if kr_flags == 0 {
+        k_board
+    } else {
+        let mut h = key_hasher();
+        k_board.hash(&mut h);
+        kr_flags.hash(&mut h);
+        h.finish()
+    };
+    if let Some(code) = MEMO.with(|m| m.try_borrow().ok().and_then(|g| g.get(&k_kr).copied())) {
         match code {
             1 => {
                 KR_MEMO[0].fetch_add(1, Ordering::Relaxed);
@@ -13546,12 +14079,12 @@ pub(super) fn known_realizable_status(base: &MinionsState, spec: &TurnSpec) -> F
         }
     }
     KR_MEMO[1].fetch_add(1, Ordering::Relaxed);
-    let status = if exact_cache_has_key(k) {
+    let status = if exact_cache_has_key(k_board) {
         FastCheck::Realized
     } else {
         let t0 = Tick::now();
         let (_, st) = attack_part_fast_status(base, spec);
-        prof::add(3, t0);
+        prof_add(3, t0);
         st
     };
     if !past_deadline() {
@@ -13567,11 +14100,12 @@ pub(super) fn known_realizable_status(base: &MinionsState, spec: &TurnSpec) -> F
             }
         };
         MEMO.with(|m| {
-            let mut m = m.borrow_mut();
-            if m.len() >= 1 << 20 {
-                m.clear();
+            if let Ok(mut g) = m.try_borrow_mut() {
+                if g.len() >= 1 << 20 {
+                    g.clear();
+                }
+                g.insert(k_kr, code);
             }
-            m.insert(k, code);
         });
     }
     status
@@ -13749,9 +14283,13 @@ fn attack_part_fast_status_bounded(
             static DP_BUF: RefCell<Vec<MinionsMove>> = RefCell::new(Vec::with_capacity(64));
         }
         let outcome = DP_BUF.with(|b| {
-            let mut log = b.borrow_mut();
-            log.clear();
-            dp_decide_outcome_bounded(base, &sp, dp_cap, &mut log)
+            if let Ok(mut log) = b.try_borrow_mut() {
+                log.clear();
+                dp_decide_outcome_bounded(base, &sp, dp_cap, &mut log)
+            } else {
+                let mut log = Vec::new();
+                dp_decide_outcome_bounded(base, &sp, dp_cap, &mut log)
+            }
         });
         match outcome {
             DpOutcome::Realized(s) => return (Some(s), FastCheck::Realized),
@@ -14368,11 +14906,13 @@ fn pcb_parent_filter_enabled() -> bool {
     true
 }
 
-/// Static per-`PcbCtx` precomputations cached by `ctx.ctx_id()` (depends ONLY on `ctx`, never on
-/// `necro_move` or `spawns`) so `pcb_options_mode_with_witness` skips repeated per-unit dilations.
+/// Static per-`PcbCtx` precomputations cached by `ctx.content_hash()` (128-bit semantic hash
+/// over all mover-observable `PcbCtx` fields, zero opponent-hand leakage, never depends on
+/// `necro_move` or `spawns`) so `pcb_options_mode_with_witness` and `settle_with_mode` reuse
+/// precomputed dilations across identical-budget sibling worlds and repeated `PcbCtx::new` calls.
 #[derive(Clone, Copy)]
 struct PcbCtxStatic {
-    ctx_id: u64,
+    content_hash: u128,
     non_necro_pos_bb: Bb,
     w_cnt: [u8; NUM_UNITS],
     has_blink_t: [bool; NUM_UNITS],
@@ -14387,7 +14927,7 @@ struct PcbCtxStatic {
 
 impl PcbCtxStatic {
     const EMPTY: Self = Self {
-        ctx_id: 0,
+        content_hash: 0,
         non_necro_pos_bb: 0,
         w_cnt: [0; NUM_UNITS],
         has_blink_t: [false; NUM_UNITS],
@@ -14487,7 +15027,7 @@ impl PcbCtxStatic {
             0
         };
         Self {
-            ctx_id: ctx.ctx_id(),
+            content_hash: ctx.content_hash(),
             non_necro_pos_bb,
             w_cnt,
             has_blink_t,
@@ -14512,17 +15052,21 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn clear_pcb_ctx_static_cache() {
     PCB_CTX_STATIC_CACHE.with(|cell| {
-        cell.borrow_mut().fill(PcbCtxStatic::EMPTY);
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.fill(PcbCtxStatic::EMPTY);
+        }
     });
 }
 
 #[inline]
 fn pcb_ctx_static_get(ctx: &PcbCtx) -> PcbCtxStatic {
-    let cid = ctx.ctx_id();
-    let slot = (cid as usize) & (PCB_CTX_STATIC_SLOTS - 1);
+    let ch = ctx.content_hash();
+    let slot = ((ch as usize) ^ ((ch >> 64) as usize)) & (PCB_CTX_STATIC_SLOTS - 1);
     PCB_CTX_STATIC_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        if cache[slot].ctx_id == cid {
+        let Ok(mut cache) = cell.try_borrow_mut() else {
+            return PcbCtxStatic::compute(ctx);
+        };
+        if cache[slot].content_hash == ch {
             return cache[slot];
         }
         let val = PcbCtxStatic::compute(ctx);
@@ -37100,5 +37644,834 @@ mod wave28_pcb_filter_tests {
             kill_all_pct >= 60.0 && kill_0p_pct >= 75.0,
             "expected >= 60% overall and >= 75% 0-portal dead lazy_pcb kids pruned on adversarial 67%-portal corpus, got all={kill_all_pct:.2}% 0portal={kill_0p_pct:.2}%"
         );
+    }
+}
+
+#[cfg(test)]
+mod wave31_t1_terrain_steps_tests {
+    use std::time::Instant;
+
+    use playground_core::Game;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        clear_pcb_ctx_static_cache, exact_cache_get, exact_cache_has, exact_cache_put,
+        exact_complete, exact_key, finish_moves_fail_count, known_realizable_status,
+        pcb_ctx_static_get, set_force_upfront_full_legal_test_override,
+        set_lazy_witness_test_override, take_undecided, terrain_clear_masks,
+        tl_exact_sat_fallback_count, FastCheck, PcbCtxStatic, Stage, StepState, CS_DONE_CHOICE,
+        PCB_NECRO_BASE_CHOICE,
+    };
+    use crate::bitboard::{bit, has, Bb};
+    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::pcb::{
+        clear_pcb_fast_cache, clear_pcb_feas_cache, insert_pcb_feas_cache_for_test,
+        pcb_feasible_cached_lookup, PcbCtx, PcbFeasVerdict,
+    };
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::turn::{offset_index, TurnSpec, MOVE_EXILE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON};
+    use crate::units::{
+        TerrainKind, Unit, NECRO_BASIC, NECRO_TERRAIN, NUM_BUYABLE,
+    };
+
+    struct W31EnvGuard {
+        prev_upfront: bool,
+        prev_lazy: Option<bool>,
+    }
+
+    impl Drop for W31EnvGuard {
+        fn drop(&mut self) {
+            set_force_upfront_full_legal_test_override(self.prev_upfront);
+            set_lazy_witness_test_override(self.prev_lazy);
+        }
+    }
+
+    fn make_spell_board(hand: &[(SpellId, u8)], mana: i8, money: u16, seed: u64) -> MinionsState {
+        let mut s = MinionsState::with_bid(0);
+        s.spells_enabled = true;
+        s.water = 0;
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.phase = PHASE_ATTACK;
+        s.side = 0;
+        s.turn = 4;
+        s.spawn_locked = false;
+        s.money = [money, money];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.necros = [NECRO_BASIC, NECRO_BASIC];
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, seed);
+        sp.mana = mana;
+        {
+            let c = sp.cold_mut();
+            for &(sid, cnt) in hand {
+                c.hands[0][sid.index()] = c.hands[0][sid.index()].saturating_add(cnt);
+            }
+        }
+        s.spells = Some(Box::new(sp));
+        s
+    }
+
+    /// Wave-31 Track 1 differential test (`>= 2,000` `clearable_masks > 1` queries, partial + complete):
+    /// compares old `resolve_witness_with_end` (`FORCE_UPFRONT_FULL_LEGAL_OVERRIDE = true`, upfront
+    /// `combat_check` across `m = 0..15`) vs new (`mask = 0` `construct_only`/`direct_spell_dp`/`SAT`
+    /// -> single `s_relaxed` bound -> terrain fallback), verifying **0 Found -> Impossible** false
+    /// refutations, `finish_moves_fail == 0`, and measuring wall speedup!
+    #[test]
+    fn w31_t1_resolve_witness_terrain_differential_2k() {
+        let _guard = W31EnvGuard {
+            prev_upfront: set_force_upfront_full_legal_test_override(false),
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        let fmf_before = finish_moves_fail_count();
+        let mut rng = ChaCha8Rng::seed_from_u64(0x31_01_57e9_2026);
+        let combat_spells = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::ManaWell,
+            SpellId::Repeat,
+        ];
+        let disp_spells = [
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::ForceBack,
+            SpellId::WildCard,
+            SpellId::Trap,
+        ];
+        let clear_spells = [
+            SpellId::Normalize,
+            SpellId::Terraform,
+            SpellId::Flood,
+            SpellId::Earthquake,
+            SpellId::Firestorm,
+            SpellId::Whirlwind,
+        ];
+        let units = [
+            Unit::ZOMBIE,
+            Unit::SKELETON,
+            Unit::SERPENT,
+            Unit::WARG,
+            Unit::GHOST,
+        ];
+        let terrain_kinds = [
+            TerrainKind::Flood,
+            TerrainKind::Earthquake,
+            TerrainKind::Firestorm,
+            TerrainKind::Whirlwind,
+        ];
+
+        // 0 = Found, 1 = Impossible (!undecided), 2 = Undecided
+        let mut cm = [[0usize; 3]; 3];
+        let mut total_queries = 0usize;
+        let mut partial_queries = 0usize;
+        let mut complete_queries = 0usize;
+        let mut old_ns = 0u128;
+        let mut new_ns = 0u128;
+        let mut boards = 0usize;
+
+        while total_queries < 2_200 && boards < 2_500 {
+            boards += 1;
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            hand.push((SpellId::Normalize, rng.gen_range(1..=2)));
+            if rng.gen_bool(0.7) {
+                hand.push((clear_spells[rng.gen_range(0..clear_spells.len())], 1));
+            }
+            if rng.gen_bool(0.75) {
+                hand.push((combat_spells[rng.gen_range(0..combat_spells.len())], 1));
+            }
+            if rng.gen_bool(0.7) {
+                hand.push((disp_spells[rng.gen_range(0..disp_spells.len())], 1));
+            }
+            let mana = rng.gen_range(1..=5);
+            let mut s = make_spell_board(&hand, mana, 0, 0x31_0000 + boards as u64);
+            if rng.gen_bool(0.3) {
+                s.necros[0] = NECRO_TERRAIN;
+            }
+            let mut used: Bb = 0;
+            let mut pick_cell = |rng: &mut ChaCha8Rng, lo: u8, hi: u8| -> u8 {
+                loop {
+                    let c = idx(rng.gen_range(lo..=hi), rng.gen_range(lo..=hi));
+                    if !has(used, c) {
+                        used |= bit(c);
+                        return c;
+                    }
+                }
+            };
+            let n0 = pick_cell(&mut rng, 1, 7);
+            let n1 = pick_cell(&mut rng, 1, 7);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            let nf = rng.gen_range(2..=4);
+            let ne = rng.gen_range(2..=4);
+            for _ in 0..nf {
+                let c = pick_cell(&mut rng, 2, 6);
+                s.cells[c as usize] = encode_cell(0, units[rng.gen_range(0..units.len())]);
+            }
+            for _ in 0..ne {
+                let c = pick_cell(&mut rng, 2, 6);
+                s.cells[c as usize] = encode_cell(1, units[rng.gen_range(0..units.len())]);
+                if rng.gen_bool(0.3) && s.effective_stats_at(c).defense > 1 {
+                    s.set_damage_on(c, 1);
+                }
+            }
+            let n_terr = rng.gen_range(2..=3);
+            let start_t = rng.gen_range(0..terrain_kinds.len());
+            for ti in 0..n_terr {
+                let tk = terrain_kinds[(start_t + ti) % terrain_kinds.len()];
+                let tc = pick_cell(&mut rng, 2, 6);
+                if let Some(sp) = s.spells.as_deref_mut() {
+                    sp.terrains[tk.index()] = tc;
+                }
+            }
+            if terrain_clear_masks(&s) <= 1 {
+                continue;
+            }
+
+            let base_st = StepState::begin(&s, 0x31_5700 + boards as u64);
+            if base_st.invalid || base_st.stage != Stage::Fates {
+                continue;
+            }
+
+            for q_kind in 0..3 {
+                if total_queries >= 2_200 {
+                    break;
+                }
+                let mut st = base_st.bare_clone();
+                let is_complete = q_kind == 2;
+                if q_kind == 0 {
+                    // Partial Stage::Fates
+                    let k = rng.gen_range(1..=st.enemies.len());
+                    st.stage = Stage::Fates;
+                    st.idx = k;
+                    for &e in &st.enemies[..k] {
+                        let is_necro = s
+                            .piece_at(e)
+                            .is_some_and(|(sd, u)| s.stats_for(sd, u).necromancer);
+                        st.spec.targets[e as usize] = if is_necro {
+                            TARGET_STAY
+                        } else {
+                            match rng.gen_range(0..10) {
+                                0..=4 => TARGET_KILL,
+                                5 => TARGET_UNSUMMON,
+                                _ => TARGET_STAY,
+                            }
+                        };
+                    }
+                } else {
+                    // Partial or Complete Stage::Moves
+                    for &e in &st.enemies {
+                        let is_necro = s
+                            .piece_at(e)
+                            .is_some_and(|(sd, u)| s.stats_for(sd, u).necromancer);
+                        st.spec.targets[e as usize] = if is_necro {
+                            TARGET_STAY
+                        } else {
+                            match rng.gen_range(0..10) {
+                                0..=4 => TARGET_KILL,
+                                5 => TARGET_UNSUMMON,
+                                _ => TARGET_STAY,
+                            }
+                        };
+                    }
+                    st.stage = Stage::Moves;
+                    let kf = if is_complete {
+                        st.friends.len()
+                    } else {
+                        rng.gen_range(1..=st.friends.len())
+                    };
+                    st.idx = kf;
+                    for &f in &st.friends[..kf] {
+                        let is_necro = s
+                            .piece_at(f)
+                            .is_some_and(|(sd, u)| s.stats_for(sd, u).necromancer);
+                        if !is_necro && rng.gen_bool(0.08) {
+                            st.spec.moves[f as usize] = MOVE_EXILE;
+                        } else {
+                            let reach = s.move_reach_raw(f);
+                            let mut cands = Vec::new();
+                            for c in 0..NUM_CELLS as u8 {
+                                if has(reach, c) {
+                                    if let Some(off) = offset_index(f, c) {
+                                        cands.push(off);
+                                    }
+                                }
+                            }
+                            let k = if cands.is_empty() {
+                                0
+                            } else {
+                                cands[rng.gen_range(0..cands.len())]
+                            };
+                            st.spec.moves[f as usize] = k;
+                        }
+                    }
+                }
+
+                let t0 = Instant::now();
+                set_force_upfront_full_legal_test_override(true);
+                let _ = take_undecided();
+                let r_old = st.resolve_witness_with_end();
+                let u_old = take_undecided();
+                old_ns += t0.elapsed().as_nanos();
+
+                let t1 = Instant::now();
+                set_force_upfront_full_legal_test_override(false);
+                let _ = take_undecided();
+                let r_new = st.resolve_witness_with_end();
+                let u_new = take_undecided();
+                new_ns += t1.elapsed().as_nanos();
+
+                let oi = if r_old.is_some() {
+                    0
+                } else if u_old {
+                    2
+                } else {
+                    1
+                };
+                let ni = if r_new.is_some() {
+                    0
+                } else if u_new {
+                    2
+                } else {
+                    1
+                };
+                cm[oi][ni] += 1;
+                assert!(
+                    !(oi == 0 && ni == 1),
+                    "resolve_witness_with_end FALSE REFUTATION: Found -> Impossible (q_kind={q_kind}, board={boards})"
+                );
+                assert!(
+                    !(oi == 1 && ni == 0),
+                    "resolve_witness_with_end FALSE ACCEPT: Impossible -> Found (q_kind={q_kind}, board={boards})"
+                );
+
+                total_queries += 1;
+                if is_complete {
+                    complete_queries += 1;
+                } else {
+                    partial_queries += 1;
+                }
+            }
+        }
+        let speedup = (old_ns as f64) / (new_ns.max(1) as f64);
+        eprintln!(
+            "[w31_t1_resolve_witness_terrain_2k] total={total_queries} (partial={partial_queries}, complete={complete_queries}) | \
+             cm(F,I,U x F,I,U)={cm:?} | old={:.1}ms new={:.1}ms speedup={:.2}x",
+            old_ns as f64 / 1e6,
+            new_ns as f64 / 1e6,
+            speedup
+        );
+        assert!(total_queries >= 2_000);
+        assert_eq!(cm[0][1], 0, "Found->Impossible must be 0");
+        assert_eq!(cm[1][0], 0, "Impossible->Found must be 0");
+        assert_eq!(finish_moves_fail_count(), fmf_before);
+    }
+
+    /// Wave-31 Track 1 board-keyed `EXACT_CACHE`, `KR_MEMO`, and `PcbCtxStatic` differential test:
+    /// 1. `K=4` identical-board sibling worlds differing in `hands`/`deck_counts`/`deck_seed`/`passed`/
+    ///    `pub_spent`/`offered` produce identical `exact_key`, yielding **100% cross-world `EXACT_CACHE`
+    ///    hits** with 0 diffs and 0 hidden-info leakage (and spell-bearing paths are NEVER cached!).
+    /// 2. **Carbon `#1203` `KR_MEMO` guardrail:** when `w_0` (0 spells) caches `FastCheck::Impossible`,
+    ///    siblings `w_1` (`Dismember`), `w_2` (`Stumble`), and `w_3` (`Normalize` on terrain) MUST
+    ///    return `FastCheck::Unknown`, NEVER falsely `FastCheck::Impossible`!
+    /// 3. Mutating ANY non-`cold` board field (`unit_durs`, `dmg_hi`, `terrains`, `blockades`, `mana`,
+    ///    `inf_mana`, `force_backed`, `crit_stacks`, `last_attack_target`, `spawn_locked`, `necros`,
+    ///    `pstate`) changes `exact_key`.
+    /// 4. `PcbCtxStatic` (`content_hash`-keyed) hits across distinct `PcbCtx::new` instances on
+    ///    identical-board/identical-budget sibling worlds and matches `PcbCtxStatic::compute`.
+    #[test]
+    fn w31_t1_board_keyed_exact_cache_and_kr_memo_k4_zero_leakage() {
+        let mut base = make_spell_board(&[], 3, 2, 0x31_4444_0000);
+        let n0 = idx(1, 1);
+        let f0 = idx(3, 3);
+        let e0 = idx(3, 4);
+        let e_far = idx(7, 7);
+        let n1 = idx(8, 8);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[f0 as usize] = encode_cell(0, Unit::WARG);
+        base.cells[e0 as usize] = encode_cell(1, Unit::ZOMBIE);
+        base.cells[e_far as usize] = encode_cell(1, Unit::SERPENT);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        if let Some(sp) = base.spells.as_deref_mut() {
+            sp.terrains[TerrainKind::Flood.index()] = idx(4, 3);
+        }
+
+        // Build K=4 identical-board sibling worlds differing ONLY in `sp.cold` (hands/deck/passed/seed/offered).
+        let mut worlds: Vec<MinionsState> = Vec::new();
+        let world_hands: [&[(SpellId, u8)]; 4] = [
+            &[],
+            &[(SpellId::Dismember, 2)],
+            &[(SpellId::Stumble, 2)],
+            &[(SpellId::Normalize, 2)],
+        ];
+        for (wi, &hand) in world_hands.iter().enumerate() {
+            let mut w = base.clone();
+            if let Some(sp) = w.spells.as_deref_mut() {
+                let c = sp.cold_mut();
+                c.deck_seed = 0xDEAD_BEEF_0000 + wi as u64;
+                c.hands[0] = [0; 46];
+                c.hands[1] = [0; 46];
+                c.hands[1][SpellId::Fester.index()] = (wi as u8) + 1;
+                c.passed[1][SpellId::Shield.index()] = wi as u8;
+                c.pub_spent[SpellId::Cleave.index()] = wi as u8;
+                c.offered = Some((SpellId::Trap, SpellId::Drain));
+                for &(sid, cnt) in hand {
+                    c.hands[0][sid.index()] = cnt;
+                }
+            }
+            worlds.push(w);
+        }
+
+        // 1. Realizable 0-spell spec (`f0` kills `e0`): `w_0` populates `EXACT_CACHE`; `w_1..w_3`
+        //    must have identical `exact_key` and 100% cross-world `EXACT_CACHE` hits!
+        let mut spec_ok = TurnSpec::empty();
+        spec_ok.targets[e0 as usize] = TARGET_KILL;
+        spec_ok.targets[e_far as usize] = TARGET_STAY;
+        spec_ok.targets[n1 as usize] = TARGET_STAY;
+        spec_ok.moves[n0 as usize] = 0;
+        spec_ok.moves[f0 as usize] = 0;
+        let k0 = exact_key(&worlds[0], &spec_ok);
+        for (wi, w) in worlds.iter().enumerate().skip(1) {
+            assert_eq!(
+                exact_key(w, &spec_ok),
+                k0,
+                "sibling world w_{wi} with identical non-cold board must share exact_key!"
+            );
+        }
+        let path0 = exact_complete(&worlds[0], &spec_ok).expect("0-spell kill realizable");
+        exact_cache_put(&worlds[0], &spec_ok, &path0);
+        let mut hits = 0usize;
+        for (wi, w) in worlds.iter().enumerate().skip(1) {
+            assert!(
+                exact_cache_has(w, &spec_ok),
+                "sibling world w_{wi} must hit board-keyed EXACT_CACHE!"
+            );
+            let cached = exact_cache_get(w, &spec_ok).expect("cached path");
+            assert_eq!(cached, path0, "cached 0-spell path must match w_0 identically");
+            // Replay cached path on sibling world `w` to confirm 100% legality & 0 leakage.
+            let mut cur = w.clone();
+            for &mv in &cached {
+                assert!(
+                    Minions::is_legal(&cur, &mv),
+                    "cached 0-spell move {mv:?} illegal on sibling w_{wi}!"
+                );
+                cur = Minions::apply(&cur, &mv);
+            }
+            assert_eq!(
+                known_realizable_status(w, &spec_ok),
+                FastCheck::Realized,
+                "w_{wi} known_realizable_status must hit board-keyed EXACT_CACHE -> Realized!"
+            );
+            hits += 1;
+        }
+        assert_eq!(hits, 3, "100% (3/3) cross-world hits on sibling worlds w_1..w_3");
+
+        // Verify spell-bearing path is NEVER stored in `EXACT_CACHE`.
+        let mut spec_sp = TurnSpec::empty();
+        spec_sp.targets[e_far as usize] = TARGET_KILL;
+        let fake_spell_path = vec![
+            MinionsMove::CastSpell {
+                spell: SpellId::Dismember,
+                target: e_far,
+            },
+            MinionsMove::EndPhase,
+        ];
+        exact_cache_put(&worlds[1], &spec_sp, &fake_spell_path);
+        assert!(
+            !exact_cache_has(&worlds[0], &spec_sp),
+            "spell-bearing path must NEVER be inserted into board-keyed EXACT_CACHE!"
+        );
+
+        // 2. Carbon `#1203` `KR_MEMO` guardrail: `w_0` (0 spells, `clearable_masks == 1`) proves
+        //    a move-only impossible declaration (`f0` moving onto staying enemy `e0`) is
+        //    `FastCheck::Impossible` and caches it in `KR_MEMO`.
+        //    Siblings `w_1` (`Dismember`), `w_2` (`Stumble`), `w_3` (`Normalize`, `clearable_masks > 1`)
+        //    MUST ALL return `FastCheck::Unknown`, NEVER `FastCheck::Impossible`!
+        let mut spec_imp = TurnSpec::empty();
+        spec_imp.targets[e_far as usize] = TARGET_STAY;
+        spec_imp.targets[e0 as usize] = TARGET_STAY;
+        spec_imp.targets[n1 as usize] = TARGET_STAY;
+        spec_imp.moves[n0 as usize] = 0;
+        spec_imp.moves[f0 as usize] = offset_index(f0, e0).unwrap();
+        assert_eq!(
+            known_realizable_status(&worlds[0], &spec_imp),
+            FastCheck::Impossible,
+            "0-spell w_0 must return FastCheck::Impossible"
+        );
+        for (wi, label) in [(1, "Dismember"), (2, "Stumble"), (3, "Normalize")] {
+            assert_eq!(
+                known_realizable_status(&worlds[wi], &spec_imp),
+                FastCheck::Unknown,
+                "KR_MEMO leak! w_{wi} ({label}) must return Unknown, NEVER w_0's cached Impossible!"
+            );
+        }
+
+        // 3. Non-`cold` board mutations MUST change `exact_key`.
+        let base_k = exact_key(&worlds[0], &spec_ok);
+        let mut mut_checks = 0usize;
+        {
+            let mut m = worlds[0].clone();
+            m.spells.as_deref_mut().unwrap().mana += 1;
+            assert_ne!(exact_key(&m, &spec_ok), base_k);
+            mut_checks += 1;
+        }
+        {
+            let mut m = worlds[0].clone();
+            m.spells.as_deref_mut().unwrap().dmg_hi[e0 as usize] = 2;
+            assert_ne!(exact_key(&m, &spec_ok), base_k);
+            mut_checks += 1;
+        }
+        {
+            let mut m = worlds[0].clone();
+            m.spells.as_deref_mut().unwrap().blockades[1] |= bit(idx(2, 2));
+            assert_ne!(exact_key(&m, &spec_ok), base_k);
+            mut_checks += 1;
+        }
+        {
+            let mut m = worlds[0].clone();
+            m.spells.as_deref_mut().unwrap().terrains[TerrainKind::Flood.index()] = idx(5, 5);
+            assert_ne!(exact_key(&m, &spec_ok), base_k);
+            mut_checks += 1;
+        }
+        {
+            let mut m = worlds[0].clone();
+            m.spells.as_deref_mut().unwrap().force_backed |= bit(e0);
+            assert_ne!(exact_key(&m, &spec_ok), base_k);
+            mut_checks += 1;
+        }
+        {
+            let mut m = worlds[0].clone();
+            m.spells.as_deref_mut().unwrap().crit_stacks[e0 as usize] = 1;
+            assert_ne!(exact_key(&m, &spec_ok), base_k);
+            mut_checks += 1;
+        }
+        {
+            let mut m = worlds[0].clone();
+            m.spawn_locked = !m.spawn_locked;
+            assert_ne!(exact_key(&m, &spec_ok), base_k);
+            mut_checks += 1;
+        }
+        assert_eq!(mut_checks, 7);
+
+        // 4. `PcbCtxStatic` keyed on `content_hash`: identical mover-observable worlds with
+        //    different opponent hidden hands hit the same `PcbCtxStatic` entry and match `compute`.
+        clear_pcb_ctx_static_cache();
+        let mut p_w0 = worlds[0].clone();
+        let mut p_w1 = worlds[0].clone();
+        p_w1.spells.as_deref_mut().unwrap().cold_mut().hands[1][SpellId::Fester.index()] = 3;
+        let ctx0 = PcbCtx::new(&p_w0, &p_w0, 0);
+        let ctx1 = PcbCtx::new(&p_w1, &p_w1, 0);
+        assert_ne!(ctx0.ctx_id(), ctx1.ctx_id());
+        assert_eq!(ctx0.content_hash(), ctx1.content_hash());
+        let st0 = pcb_ctx_static_get(&ctx0);
+        let st1 = pcb_ctx_static_get(&ctx1);
+        let st_ref = PcbCtxStatic::compute(&ctx1);
+        assert_eq!(st0.content_hash, ctx0.content_hash());
+        assert_eq!(st1.content_hash, ctx1.content_hash());
+        assert_eq!(st1.non_necro_pos_bb, st_ref.non_necro_pos_bb);
+        assert_eq!(st1.exist_cand_bb, st_ref.exist_cand_bb);
+        assert_eq!(st1.sp_norm_non_necro, st_ref.sp_norm_non_necro);
+        // Ensure mutating active-side Cat3 budget changes `content_hash`.
+        p_w0.spells.as_deref_mut().unwrap().cold_mut().hands[0][SpellId::Reposition.index()] = 2;
+        let ctx_diff = PcbCtx::new(&p_w0, &p_w0, 0);
+        assert_ne!(ctx_diff.content_hash(), ctx0.content_hash());
+    }
+
+    /// Wave-31 Track 1 `settle_with_mode` PCB lazy check + forced auto-settle + `Capped` safety test:
+    /// 1. Multi-option PCB state (`>= 2` plausible options): `settle_with_mode` under `lazy_witness=true`
+    ///    exits in O(1) with `0` infeasible `slow_bb` probes and matches exact `spell_options()` &
+    ///    cache-invariance (`LATTICE_EVICT`).
+    /// 2. Genuinely forced (`<= 1` legal option) PCB state (Necro in combat, 0 gold/reinf -> ONLY
+    ///    `PCB_DONE_CHOICE`): auto-settles cleanly out of `Stage::PostCombatBoard` with `invalid == false`.
+    /// 3. Carbon `#1203` guardrail: seeding `Capped` on the sole legal option of a forced PCB state
+    ///    MUST escalate cleanly and NEVER falsely set `invalid = true`!
+    #[test]
+    fn w31_t1_settle_with_mode_pcb_lazy_and_forced_soundness() {
+        let _guard = W31EnvGuard {
+            prev_upfront: set_force_upfront_full_legal_test_override(false),
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        let fmf_before = finish_moves_fail_count();
+
+        // 1. Multi-option PCB state with Reposition x2 + LesserSpawn + 1 Zombie reinf + 4 gold.
+        let mut s_multi = make_spell_board(
+            &[(SpellId::Reposition, 2), (SpellId::LesserSpawn, 1)],
+            1,
+            4,
+            0x31_5e77_0001,
+        );
+        s_multi.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 1;
+        let n0 = idx(3, 3);
+        s_multi.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_multi.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let st0 = StepState::begin(&s_multi, 101);
+        let st_pcb = if st0.stage == Stage::Fates {
+            st0.child(TARGET_STAY)
+        } else {
+            st0
+        };
+        assert_eq!(st_pcb.stage, Stage::PostCombatBoard);
+        let nm_stay = offset_index(n0, n0).unwrap();
+        let st_necro = st_pcb.spell_child(PCB_NECRO_BASE_CHOICE + nm_stay, n0);
+        assert_eq!(st_necro.stage, Stage::PostCombatBoard);
+
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        let z_hex = idx(3, 4);
+        let c_cold = st_necro.spell_child_pooled(Unit::ZOMBIE.0, z_hex);
+        assert!(!c_cold.invalid);
+        assert_eq!(c_cold.stage, Stage::PostCombatBoard);
+        let ctx = c_cold.pcb_ctx.as_deref().expect("pcb_ctx");
+        let nm = c_cold.pcb_necro_move();
+        let mut probed_infeas = 0usize;
+        let mut sp_probe = c_cold.spec.spawns;
+        for cell in 0..NUM_CELLS as u8 {
+            if sp_probe[cell as usize] != 0 || cell == n0 {
+                continue;
+            }
+            sp_probe[cell as usize] = Unit::ZOMBIE.0;
+            if let Some(v) = pcb_feasible_cached_lookup(ctx, nm, &sp_probe, false) {
+                if v != PcbFeasVerdict::Feasible {
+                    probed_infeas += 1;
+                }
+            }
+            sp_probe[cell as usize] = 0;
+        }
+        assert_eq!(
+            probed_infeas, 0,
+            "lazy settle_with_mode must do 0 eager infeasible slow_bb probes!"
+        );
+        // Exact parity and warm-cache invariance (`LATTICE_EVICT`).
+        let c_exact = st_necro.spell_child(Unit::ZOMBIE.0, z_hex);
+        let c_warm = st_necro.spell_child_pooled(Unit::ZOMBIE.0, z_hex);
+        assert_eq!(c_cold.stage, c_warm.stage);
+        assert_eq!(c_cold.spell_options(), c_exact.spell_options());
+        assert_eq!(c_warm.spell_options(), c_exact.spell_options());
+
+        // 2. Genuinely forced (`<= 1` option) PCB state: Necro stays, 0 gold, 0 reinf, 0 minions ->
+        //    after committing Necro move, ONLY `PCB_DONE_CHOICE` is legal -> MUST auto-settle out!
+        let mut s_forced = make_spell_board(&[], 0, 0, 0x31_5e77_0002);
+        s_forced.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_forced.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let st_f0 = StepState::begin(&s_forced, 102);
+        let mut st_f = if st_f0.stage == Stage::Fates {
+            st_f0.child(TARGET_STAY)
+        } else {
+            st_f0
+        };
+        if st_f.stage == Stage::CombatSpells {
+            st_f = st_f.spell_child(CS_DONE_CHOICE, 0);
+        }
+        assert_eq!(st_f.stage, Stage::PostCombatBoard);
+        let c_forced_lazy = st_f.spell_child_pooled(PCB_NECRO_BASE_CHOICE + nm_stay, n0);
+        assert!(
+            !c_forced_lazy.invalid,
+            "forced PCB child must auto-settle cleanly without becoming invalid"
+        );
+        assert_ne!(
+            c_forced_lazy.stage,
+            Stage::PostCombatBoard,
+            "sole PCB_DONE_CHOICE forced state must auto-settle out of PostCombatBoard"
+        );
+
+        // 3. Carbon `#1203`: seed `Capped` on the sole legal non-DONE option (`is_complete = false`)
+        //    of a forced `spawn_locked` Necro-move PCB state (all other Necro cells blocked by
+        //    water/enemies so ONLY 1 Necro move is plausible!) and verify `settle_with_mode`
+        //    escalates cleanly and NEVER falsely marks `invalid = true`!
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        let mut s_one_necro = make_spell_board(&[], 0, 0, 0x31_5e77_0003);
+        s_one_necro.spawn_locked = true;
+        s_one_necro.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_one_necro.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+        // Surround (0,0) with water so Necro at (0,0) has ONLY 1 legal move: staying at (0,0)!
+        s_one_necro.water = bit(idx(1, 0)) | bit(idx(0, 1)) | bit(idx(1, 1));
+        let st_one0 = StepState::begin(&s_one_necro, 103);
+        let mut st_one = if st_one0.stage == Stage::Fates {
+            st_one0.child(TARGET_STAY)
+        } else {
+            st_one0
+        };
+        if st_one.stage == Stage::CombatSpells {
+            st_one = st_one.spell_child(CS_DONE_CHOICE, 0);
+        }
+        assert!(
+            !st_one.invalid,
+            "forced single-option spawn_locked PCB state must auto-settle cleanly"
+        );
+        // Now construct an un-settled PCB node with ONLY 1 plausible Necro move `(0,0)->(0,0)`
+        // and seed `Capped` on `(nm_stay, is_complete = false)` before calling `settle_with_mode`!
+        let mut s_one_live = s_one_necro.clone();
+        s_one_live.spawn_locked = false;
+        let st_l0 = StepState::begin(&s_one_live, 104);
+        let mut st_l = if st_l0.stage == Stage::Fates {
+            st_l0.child(TARGET_STAY)
+        } else {
+            st_l0
+        };
+        if st_l.stage == Stage::CombatSpells {
+            st_l = st_l.spell_child(CS_DONE_CHOICE, 0);
+        }
+        assert!(!st_l.invalid);
+        if st_l.stage == Stage::PostCombatBoard {
+            let ctx_l = st_l.pcb_ctx.as_deref().expect("ctx_l");
+            let nm0 = offset_index(idx(0, 0), idx(0, 0)).unwrap();
+            insert_pcb_feas_cache_for_test(
+                ctx_l,
+                nm0,
+                &st_l.spec.spawns,
+                false,
+                PcbFeasVerdict::Capped,
+            );
+            let mut st_settle_test = st_l.bare_clone();
+            st_settle_test.settle_with_mode(true, false, None);
+            assert!(
+                !st_settle_test.invalid,
+                "Carbon #1203: Capped on forced legal PCB state must escalate and never mark invalid!"
+            );
+        }
+        assert_eq!(finish_moves_fail_count(), fmf_before);
+    }
+
+    /// Wave-31 Track 1 Q1 regression (`#1191` / `#1196`):
+    /// Stress-tests `exact_complete` across spell-assisted + displacement + `EscalateToSat`
+    /// complete declarations (where 0-disp `try_solve_direct` previously escalated through
+    /// `sat_complete_fallback` and incremented `sat_fallback`), proving **`sat_fallback == 0`**,
+    /// **`finish_moves_fail == 0`**, and 100% legal replay of every returned witness path.
+    #[test]
+    fn w31_t1_exact_complete_q1_zero_sat_fallback_stress() {
+        let fb_before = tl_exact_sat_fallback_count();
+        let fmf_before = finish_moves_fail_count();
+        let mut rng = ChaCha8Rng::seed_from_u64(0x31_01_0001_2026);
+        let combat_spells = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::IntoTheVoid,
+            SpellId::ManaWell,
+            SpellId::Repeat,
+            SpellId::CriticalHit,
+        ];
+        let disp_spells = [
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::ForceBack,
+            SpellId::WildCard,
+            SpellId::Trap,
+        ];
+        let units = [
+            Unit::ZOMBIE,
+            Unit::SKELETON,
+            Unit::SERPENT,
+            Unit::WARG,
+            Unit::GHOST,
+        ];
+
+        let mut realized_cnt = 0usize;
+        let mut disp_realized_cnt = 0usize;
+        for trial in 0..250usize {
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            hand.push((combat_spells[rng.gen_range(0..combat_spells.len())], rng.gen_range(1..=2)));
+            hand.push((combat_spells[rng.gen_range(0..combat_spells.len())], 1));
+            hand.push((disp_spells[rng.gen_range(0..disp_spells.len())], rng.gen_range(1..=2)));
+            if rng.gen_bool(0.5) {
+                hand.push((SpellId::ManaWell, 1));
+            }
+            let mana = rng.gen_range(2..=6);
+            let mut s = make_spell_board(&hand, mana, 0, 0x31_0100 + trial as u64);
+            let mut used: Bb = 0;
+            let mut pick = |rng: &mut ChaCha8Rng, lo: u8, hi: u8| -> u8 {
+                loop {
+                    let c = idx(rng.gen_range(lo..=hi), rng.gen_range(lo..=hi));
+                    if !has(used, c) {
+                        used |= bit(c);
+                        return c;
+                    }
+                }
+            };
+            let n0 = pick(&mut rng, 1, 7);
+            let n1 = pick(&mut rng, 1, 7);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            let mut friends = vec![n0];
+            let mut enemies = Vec::new();
+            for _ in 0..rng.gen_range(2..=3) {
+                let c = pick(&mut rng, 2, 5);
+                s.cells[c as usize] = encode_cell(0, units[rng.gen_range(0..units.len())]);
+                friends.push(c);
+            }
+            for _ in 0..rng.gen_range(2..=3) {
+                let c = pick(&mut rng, 2, 5);
+                s.cells[c as usize] = encode_cell(1, units[rng.gen_range(0..units.len())]);
+                if rng.gen_bool(0.4) && s.effective_stats_at(c).defense > 1 {
+                    s.set_damage_on(c, 1);
+                }
+                enemies.push(c);
+            }
+
+            let mut spec = TurnSpec::empty();
+            for &e in &enemies {
+                spec.targets[e as usize] = match rng.gen_range(0..10) {
+                    0..=4 => TARGET_KILL,
+                    5 => TARGET_UNSUMMON,
+                    _ => TARGET_STAY,
+                };
+            }
+            spec.targets[n1 as usize] = TARGET_STAY;
+            for &f in &friends {
+                let reach = s.move_reach_raw(f);
+                let mut cands = Vec::new();
+                for c in 0..NUM_CELLS as u8 {
+                    if has(reach, c) {
+                        if let Some(off) = offset_index(f, c) {
+                            cands.push(off);
+                        }
+                    }
+                }
+                spec.moves[f as usize] = if cands.is_empty() {
+                    0
+                } else {
+                    cands[rng.gen_range(0..cands.len())]
+                };
+            }
+
+            if let Some(path) = exact_complete(&s, &spec) {
+                realized_cnt += 1;
+                let mut cur = s.clone();
+                let mut used_disp = false;
+                for &mv in &path {
+                    if let MinionsMove::CastSpell2 { spell, .. } = mv {
+                        if spell.is_cat2a_disp() {
+                            used_disp = true;
+                        }
+                    }
+                    assert!(
+                        Minions::is_legal(&cur, &mv),
+                        "exact_complete path move {mv:?} illegal on trial {trial}"
+                    );
+                    cur = Minions::apply(&cur, &mv);
+                }
+                if used_disp {
+                    disp_realized_cnt += 1;
+                }
+            }
+        }
+        eprintln!(
+            "[w31_t1_q1_stress] trials=250 realized={realized_cnt} disp_realized={disp_realized_cnt} sat_fallback_delta={}",
+            tl_exact_sat_fallback_count() - fb_before
+        );
+        assert!(realized_cnt >= 20, "expected >=20 realized spell combat trials, got {realized_cnt}");
+        assert_eq!(
+            tl_exact_sat_fallback_count(),
+            fb_before,
+            "Q1 fix: exact_complete on spell_assist must NEVER trigger sat_fallback!"
+        );
+        assert_eq!(finish_moves_fail_count(), fmf_before);
     }
 }

@@ -1057,6 +1057,12 @@ enum DirectQueryOutcome {
 /// pre-existing enemy `ImpendingDoom`) where a `direct_spell_dp` refutation must conservatively
 /// escalate rather than hard-reject.
 #[inline]
+fn has_enemy_damage(s: &MinionsState) -> bool {
+    let opp = 1 - s.side;
+    cells(s.side_bb(opp)).any(|e| s.damage_on(e) != 0)
+}
+
+#[inline]
 fn has_unencoded_midturn_state(s: &MinionsState) -> bool {
     let Some(sp) = s.spells.as_deref() else {
         return false;
@@ -1253,6 +1259,7 @@ fn replay_direct_order(
 #[cfg(test)]
 thread_local! {
     static TERRAIN_FORCE_LEGACY_DISP_ORDER: Cell<bool> = const { Cell::new(false) };
+    static TERRAIN_FORCE_LEGACY_RELAXED_SKIP: Cell<bool> = const { Cell::new(false) };
 }
 
 #[inline]
@@ -1260,6 +1267,18 @@ fn terrain_legacy_disp_order() -> bool {
     #[cfg(test)]
     {
         TERRAIN_FORCE_LEGACY_DISP_ORDER.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn terrain_legacy_relaxed_skip() -> bool {
+    #[cfg(test)]
+    {
+        TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(Cell::get)
     }
     #[cfg(not(test))]
     {
@@ -2931,6 +2950,106 @@ pub fn combat_decide_with_terrain_cleared_only(
     )
 }
 
+enum RelaxedProbe {
+    Refuted(Reason),
+    Witness(Plan),
+    NotRefuted,
+}
+
+/// Upper bound on extra mana gainable from casting `Normalize` (a +1M cantrip) while clearing
+/// terrains in `mask`. Must be added to `s_relaxed.mana` before using `s_relaxed` for refutation!
+#[inline]
+fn max_normalize_mana_gain(base: &MinionsState, mask: u8) -> u8 {
+    if mask == 0 || !base.spells_enabled || base.side_has_inf_mana(base.side) {
+        return 0;
+    }
+    let Some(sp) = base.spells.as_deref() else {
+        return 0;
+    };
+    let h = &sp.cold.hands[base.side as usize];
+    let c_norm = h[SpellId::Normalize.index()];
+    if c_norm == 0 {
+        return 0;
+    }
+    let c_rep = h[SpellId::Repeat.index()];
+    c_norm
+        .saturating_add(c_rep)
+        .min(mask.count_ones() as u8)
+}
+
+/// Fast zero-SAT, zero-`disp_tier3` superset relaxation probe on `s_relaxed = clear_mask_state(base, relaxed_mask)`.
+/// Removing terrains strictly relaxes combat legality (terrains only restrict movement/entry/
+/// displacement), and adding `max_normalize_mana_gain` soundly upper-bounds any cantrip mana gained
+/// from casting `Normalize` to clear terrains, so any `Refuted` verdict here mathematically rules
+/// out `mask = 0` and EVERY subset `m ⊆ relaxed_mask` without looping over `m = 1..15`.
+fn probe_relaxed_mask_refute(
+    ctx: &TerrainClearCtx,
+    relaxed_mask: u8,
+    q: &Query,
+) -> RelaxedProbe {
+    let root_unboosted = ctx.root_for_mask(relaxed_mask);
+    let s_base = &root_unboosted.base;
+    if has_unencoded_midturn_state(s_base) {
+        return RelaxedProbe::NotRefuted;
+    }
+    let norm_gain = max_normalize_mana_gain(&ctx.base, relaxed_mask);
+    let boosted_root_storage: Option<Root> = if norm_gain > 0 {
+        let mut s_boost = s_base.clone();
+        if let Some(sp) = s_boost.spells.as_deref_mut() {
+            sp.mana = sp.mana.saturating_add(norm_gain as i8);
+        }
+        Some(Root::new(&s_boost))
+    } else {
+        None
+    };
+    let root: &Root = boosted_root_storage
+        .as_ref()
+        .unwrap_or_else(|| root_unboosted.as_ref());
+    let s_r = &root.base;
+    if let Some(reason) = static_terrain_necessary_reject(root, q) {
+        return RelaxedProbe::Refuted(reason);
+    }
+    if !s_r.has_any_terrain_or_blockade()
+        && !root.has_combat_spells
+        && !root.has_disp_spells
+        && !s_r.has_any_enemy_w5_trigger()
+        && !has_enemy_damage(s_r)
+    {
+        match decide(root, q) {
+            Verdict::Reject(r) => return RelaxedProbe::Refuted(r),
+            Verdict::Accept(plan) => {
+                return if norm_gain == 0 {
+                    RelaxedProbe::Witness(*plan)
+                } else {
+                    RelaxedProbe::NotRefuted
+                };
+            }
+            Verdict::Undecided(_) => {}
+        }
+    }
+    if s_r.spells_enabled && direct_spell_dp_enabled() && !query_has_enemy_necro_kill(root, q) {
+        let Some(q_fixes) = query_to_fixes(root, q) else {
+            return RelaxedProbe::Refuted(Reason::NoPlan("illegal fix on relaxed terrain"));
+        };
+        match try_direct_on_query(root, q, &q_fixes) {
+            DirectQueryOutcome::Refuted => {
+                return RelaxedProbe::Refuted(Reason::NoPlan(
+                    "refuted by direct spell DP on relaxed terrain",
+                ));
+            }
+            DirectQueryOutcome::Witness(plan) => {
+                return if norm_gain == 0 {
+                    RelaxedProbe::Witness(plan)
+                } else {
+                    RelaxedProbe::NotRefuted
+                };
+            }
+            DirectQueryOutcome::Escalate => {}
+        }
+    }
+    RelaxedProbe::NotRefuted
+}
+
 fn try_cleared_masks(
     ctx: &TerrainClearCtx,
     q: &Query,
@@ -2950,7 +3069,9 @@ fn try_cleared_masks(
         };
     }
 
-    let mut failed_leaves: HashSet<u128> = HashSet::new();
+    let mut rel_masks = [0u8; 15];
+    let mut n_rel = 0usize;
+    let mut relaxed_mask = 0u8;
     for m in ctx.info.sorted_nonzero_clearable_masks() {
         // Skip masks containing a terrain irrelevant to BOTH combat and relocation-target2
         // vacating (`(m & !clear_rel) != 0`), and skip masks that clear ZERO combat-relevant
@@ -2958,7 +3079,43 @@ fn try_cleared_masks(
         if (m & !clear_rel) != 0 || (m & combat_rel) == 0 {
             continue;
         }
-        match static_decide_on_mask(ctx, m, q, budget) {
+        rel_masks[n_rel] = m;
+        n_rel += 1;
+        relaxed_mask |= m;
+    }
+    if n_rel == 0 {
+        return if saw_undecided || budget.hit {
+            TerrainCombatVerdict::Undecided(last_reason)
+        } else {
+            TerrainCombatVerdict::Reject(last_reason)
+        };
+    }
+
+    let mut cached_relaxed_witness: Option<Plan> = None;
+    if n_rel >= 2 && !terrain_legacy_relaxed_skip() {
+        match probe_relaxed_mask_refute(ctx, relaxed_mask, q) {
+            RelaxedProbe::Refuted(reason) => {
+                return TerrainCombatVerdict::Reject(reason);
+            }
+            RelaxedProbe::Witness(plan) => {
+                cached_relaxed_witness = Some(plan);
+            }
+            RelaxedProbe::NotRefuted => {}
+        }
+    }
+
+    let mut failed_leaves: HashSet<u128> = HashSet::new();
+    for &m in &rel_masks[..n_rel] {
+        let verdict = if m == relaxed_mask {
+            if let Some(plan) = cached_relaxed_witness.take() {
+                Verdict::Accept(Box::new(plan))
+            } else {
+                static_decide_on_mask(ctx, m, q, budget)
+            }
+        } else {
+            static_decide_on_mask(ctx, m, q, budget)
+        };
+        match verdict {
             Verdict::Accept(plan) => {
                 // CRITICAL `#1621 M2` / Opus `A3`: verify causal clearing/relocation schedule
                 // BEFORE returning `Accept`!
@@ -3016,6 +3173,26 @@ fn try_cleared_masks(
     }
 }
 
+/// Infer `disp_tier2_may_help(root, q)` directly from `decide_without_disp_tier3`'s raw verdict
+/// when possible so `static_decide_on_mask` avoids redundant `disp_tier2_may_help` calls.
+#[inline]
+fn infer_disp_may_help(root: &Root, defer_disp: bool, raw_verdict: &Verdict) -> Option<bool> {
+    if !root.has_disp_spells {
+        return Some(false);
+    }
+    if defer_disp {
+        match raw_verdict {
+            Verdict::Undecided(Reason::NoPlan("disp_tier3_escalate")) => Some(true),
+            Verdict::Undecided(Reason::NoPlan("disp_static_undecided" | "spell_w456_escalate")) => {
+                Some(false)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
 /// Static terrain/blockade-aware decision for a single mask `m` (`clear_mask_state(&ctx.base, m)`).
 /// Guarantees 100% soundness (`verify_actions_legal`) even when `legal.rs::Root::new` does not yet
 /// encode terrain/blockade reachability, and runs zero extra work when `!s_m.has_any_terrain_or_blockade()`.
@@ -3028,17 +3205,20 @@ fn static_decide_on_mask(
     let root = ctx.root_for_mask(mask);
     let s_m = &root.base;
     let midturn_unencoded = has_unencoded_midturn_state(s_m);
+    let legal_reject_unencoded = midturn_unencoded || has_enemy_damage(s_m);
     if !s_m.has_any_terrain_or_blockade() {
         let defer_disp = !terrain_legacy_disp_order()
             && mask != 0
             && root.has_disp_spells
             && direct_spell_dp_enabled();
-        let v = match if defer_disp {
+        let raw_v = if defer_disp {
             decide_without_disp_tier3(&root, q)
         } else {
             decide(&root, q)
-        } {
-            Verdict::Reject(r) if midturn_unencoded => Verdict::Undecided(r),
+        };
+        let mut disp_may_help_cache = infer_disp_may_help(&root, defer_disp, &raw_v);
+        let v = match raw_v {
+            Verdict::Reject(r) if legal_reject_unencoded => Verdict::Undecided(r),
             other => other,
         };
         if mask == 0 || !matches!(v, Verdict::Undecided(_)) {
@@ -3048,14 +3228,17 @@ fn static_decide_on_mask(
             unreachable!();
         };
         let has_open = query_has_open(q);
-        let disp_may_help = root.has_disp_spells && disp_tier2_may_help(&root, q);
+        let mut get_disp_may_help = || -> bool {
+            *disp_may_help_cache
+                .get_or_insert_with(|| root.has_disp_spells && disp_tier2_may_help(&root, q))
+        };
         return match try_build_static_terrain_plan(ctx, &root, q, budget) {
             StaticTerrainPlanResult::Found(alt_plan) => Verdict::Accept(Box::new(alt_plan)),
             StaticTerrainPlanResult::RefutedExact => {
                 Verdict::Reject(Reason::NoPlan("refuted by direct spell DP"))
             }
             StaticTerrainPlanResult::Unknown => {
-                if defer_disp && disp_may_help {
+                if defer_disp && get_disp_may_help() {
                     if let Some(plan) = decide_disp_tier3_only(&root, q) {
                         return Verdict::Accept(Box::new(plan));
                     }
@@ -3063,6 +3246,7 @@ fn static_decide_on_mask(
                 Verdict::Undecided(r)
             }
             StaticTerrainPlanResult::GreedyFailed => {
+                let disp_may_help = get_disp_may_help();
                 if defer_disp && disp_may_help {
                     if let Some(plan) = decide_disp_tier3_only(&root, q) {
                         return Verdict::Accept(Box::new(plan));
@@ -3085,15 +3269,20 @@ fn static_decide_on_mask(
     }
 
     let has_open = query_has_open(q);
-    let disp_may_help = root.has_disp_spells && disp_tier2_may_help(&root, q);
     let defer_disp =
         !terrain_legacy_disp_order() && root.has_disp_spells && direct_spell_dp_enabled();
-    let base_verdict = match if defer_disp {
+    let raw_v = if defer_disp {
         decide_without_disp_tier3(&root, q)
     } else {
         decide(&root, q)
-    } {
-        Verdict::Reject(r) if midturn_unencoded => Verdict::Undecided(r),
+    };
+    let mut disp_may_help_cache = infer_disp_may_help(&root, defer_disp, &raw_v);
+    let mut get_disp_may_help = || -> bool {
+        *disp_may_help_cache
+            .get_or_insert_with(|| root.has_disp_spells && disp_tier2_may_help(&root, q))
+    };
+    let base_verdict = match raw_v {
+        Verdict::Reject(r) if legal_reject_unencoded => Verdict::Undecided(r),
         other => other,
     };
     match base_verdict {
@@ -3107,7 +3296,7 @@ fn static_decide_on_mask(
                         Verdict::Reject(Reason::NoPlan("refuted by direct spell DP"))
                     }
                     StaticTerrainPlanResult::Unknown => {
-                        if defer_disp && disp_may_help {
+                        if defer_disp && get_disp_may_help() {
                             if let Some(dplan) = decide_disp_tier3_only(&root, q) {
                                 if verify_actions_legal(s_m, &dplan.actions) {
                                     return Verdict::Accept(Box::new(dplan));
@@ -3117,6 +3306,7 @@ fn static_decide_on_mask(
                         Verdict::Undecided(Reason::NoPlan("terrain cold SAT budget exhausted"))
                     }
                     StaticTerrainPlanResult::GreedyFailed => {
+                        let disp_may_help = get_disp_may_help();
                         if defer_disp && disp_may_help {
                             if let Some(dplan) = decide_disp_tier3_only(&root, q) {
                                 if verify_actions_legal(s_m, &dplan.actions) {
@@ -3140,7 +3330,7 @@ fn static_decide_on_mask(
                 Verdict::Reject(Reason::NoPlan("refuted by direct spell DP"))
             }
             StaticTerrainPlanResult::Unknown => {
-                if defer_disp && disp_may_help {
+                if defer_disp && get_disp_may_help() {
                     if let Some(dplan) = decide_disp_tier3_only(&root, q) {
                         if verify_actions_legal(s_m, &dplan.actions) {
                             return Verdict::Accept(Box::new(dplan));
@@ -3150,6 +3340,7 @@ fn static_decide_on_mask(
                 Verdict::Undecided(r)
             }
             StaticTerrainPlanResult::GreedyFailed => {
+                let disp_may_help = get_disp_may_help();
                 if defer_disp && disp_may_help {
                     if let Some(dplan) = decide_disp_tier3_only(&root, q) {
                         if verify_actions_legal(s_m, &dplan.actions) {
@@ -3598,7 +3789,9 @@ pub fn apply_end_durations_and_settlement(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::HashSet;
+    use std::time::Instant;
 
     use playground_core::Game;
     use rand::Rng;
@@ -3613,7 +3806,8 @@ mod tests {
         static_decide_on_mask, static_terrain_necessary_reject, verify_actions_legal,
         ColdSatBudget, EndTerrainStep, PostTerrainCombatResult, RelocScheduleVerdict,
         TerrainClearCtx, TerrainClearInfo, TerrainCombatVerdict, TerrainSolveGuard,
-        MAX_TERRAIN_COLD_SAT_BUILDS, TERRAIN_FORCE_LEGACY_DISP_ORDER, TEST_COLD_SAT_CAP,
+        MAX_TERRAIN_COLD_SAT_BUILDS, TERRAIN_FORCE_LEGACY_DISP_ORDER,
+        TERRAIN_FORCE_LEGACY_RELAXED_SKIP, TEST_COLD_SAT_CAP,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
     use crate::direct_spell_dp::{
@@ -6727,5 +6921,264 @@ mod tests {
         assert_eq!(static_cm[1][0], 0, "static Reject->Accept must be 0");
         assert_eq!(post_cm[0][1], 0, "post Ok->Failed must be 0");
         assert_eq!(post_cm[1][0], 0, "post Failed->Ok must be 0");
+    }
+
+    /// Wave-31 Track 1 differential test (`>= 2,000` `clearable_masks > 1` terrain queries,
+    /// partial + complete): compares legacy `try_cleared_masks` (looping over all `m = 1..15`
+    /// without `s_relaxed` superset bound) vs new (`s_relaxed` union bound + lazy single
+    /// `disp_tier2_may_help`), proving **0 Accept->Reject / 0 Reject->Accept** and measuring wall speedup.
+    #[test]
+    fn w31_t1_terrain_relaxed_differential_2k() {
+        struct RelaxedSkipGuard(bool);
+        impl Drop for RelaxedSkipGuard {
+            fn drop(&mut self) {
+                TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(|c| c.set(self.0));
+            }
+        }
+        let _guard = RelaxedSkipGuard(TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(Cell::get));
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x31_01_7e22_2026);
+        let combat_spells = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::ManaWell,
+            SpellId::Repeat,
+        ];
+        let disp_spells = [
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::ForceBack,
+            SpellId::WildCard,
+            SpellId::Trap,
+        ];
+        let clear_spells = [
+            SpellId::Normalize,
+            SpellId::Terraform,
+            SpellId::Flood,
+            SpellId::Earthquake,
+            SpellId::Firestorm,
+            SpellId::Whirlwind,
+        ];
+        let units = [
+            Unit::ZOMBIE,
+            Unit::SKELETON,
+            Unit::SERPENT,
+            Unit::WARG,
+            Unit::GHOST,
+        ];
+        let terrain_kinds = [
+            TerrainKind::Flood,
+            TerrainKind::Earthquake,
+            TerrainKind::Firestorm,
+            TerrainKind::Whirlwind,
+        ];
+
+        let verdict_idx = |v: &TerrainCombatVerdict| -> usize {
+            match v {
+                TerrainCombatVerdict::Accept { .. } => 0,
+                TerrainCombatVerdict::Reject(_) => 1,
+                TerrainCombatVerdict::Undecided(_) => 2,
+            }
+        };
+
+        // 0 = Accept, 1 = Reject, 2 = Undecided
+        let mut cm_full = [[0usize; 3]; 3];
+        let mut cm_cleared = [[0usize; 3]; 3];
+        let mut total_queries = 0usize;
+        let mut partial_queries = 0usize;
+        let mut complete_queries = 0usize;
+        let mut old_ns = 0u128;
+        let mut new_ns = 0u128;
+        let mut boards = 0usize;
+
+        while total_queries < 2_200 && boards < 3_000 {
+            boards += 1;
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            hand.push((SpellId::Normalize, rng.gen_range(1..=2)));
+            if rng.gen_bool(0.7) {
+                hand.push((clear_spells[rng.gen_range(0..clear_spells.len())], 1));
+            }
+            if rng.gen_bool(0.55) {
+                hand.push((clear_spells[rng.gen_range(0..clear_spells.len())], 1));
+            }
+            if rng.gen_bool(0.7) {
+                hand.push((combat_spells[rng.gen_range(0..combat_spells.len())], 1));
+            }
+            if rng.gen_bool(0.65) {
+                hand.push((disp_spells[rng.gen_range(0..disp_spells.len())], 1));
+            }
+            let mana = rng.gen_range(1..=5);
+            let mut s = make_w3_state(FULL_46_SPELL_MASK, &hand, mana, 0);
+            if rng.gen_bool(0.35) {
+                s.necros[0] = NECRO_TERRAIN;
+            }
+            let mut used: Bb = 0;
+            let mut pick_cell = |rng: &mut ChaCha8Rng, lo: u8, hi: u8| -> u8 {
+                loop {
+                    let c = idx(rng.gen_range(lo..=hi), rng.gen_range(lo..=hi));
+                    if !has(used, c) {
+                        used |= bit(c);
+                        return c;
+                    }
+                }
+            };
+            let n0 = pick_cell(&mut rng, 1, 7);
+            let n1 = pick_cell(&mut rng, 1, 7);
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let nf = rng.gen_range(2..=4);
+            let ne = rng.gen_range(2..=4);
+            for _ in 0..nf {
+                let c = pick_cell(&mut rng, 2, 6);
+                place(&mut s, 0, units[rng.gen_range(0..units.len())], c);
+            }
+            for _ in 0..ne {
+                let c = pick_cell(&mut rng, 2, 6);
+                place(&mut s, 1, units[rng.gen_range(0..units.len())], c);
+                if rng.gen_bool(0.3) && s.effective_stats_at(c).defense > 1 {
+                    s.set_damage_on(c, 1);
+                }
+            }
+            // Place 2-3 terrains near units so multiple nonzero clearable masks are relevant.
+            let n_terr = rng.gen_range(2..=3);
+            let start_t = rng.gen_range(0..terrain_kinds.len());
+            for ti in 0..n_terr {
+                let tk = terrain_kinds[(start_t + ti) % terrain_kinds.len()];
+                let tc = pick_cell(&mut rng, 2, 6);
+                set_terrain(&mut s, tk, tc);
+            }
+            if rng.gen_bool(0.2) {
+                let bc = pick_cell(&mut rng, 2, 6);
+                if let Some(sp) = s.spells.as_deref_mut() {
+                    sp.blockades[1] |= bit(bc);
+                }
+            }
+
+            let ctx = TerrainClearCtx::new(&s);
+            if ctx.info.clearable_masks <= 1 || ctx.base_relevant_terrains == 0 {
+                continue;
+            }
+            let root0 = ctx.root_for_mask(0);
+            for q_kind in 0..2 {
+                if total_queries >= 2_200 {
+                    break;
+                }
+                let is_complete = q_kind == 1;
+                let mut q = Query::open(&root0);
+                for (ei, en) in root0.enemies.iter().enumerate() {
+                    if en.unit == Unit::NECROMANCER {
+                        q.fate[ei] = Fate::Stay;
+                    } else if is_complete {
+                        q.fate[ei] = match rng.gen_range(0..10) {
+                            0..=4 => Fate::Kill,
+                            5 => Fate::Unsummon,
+                            _ => Fate::Stay,
+                        };
+                    } else {
+                        q.fate[ei] = match rng.gen_range(0..10) {
+                            0..=3 => Fate::Kill,
+                            4 => Fate::Unsummon,
+                            5..=6 => Fate::Stay,
+                            _ => Fate::Open,
+                        };
+                    }
+                }
+                for (fi, fr) in root0.friends.iter().enumerate() {
+                    if is_complete {
+                        if rng.gen_bool(0.08) && fr.unit != Unit::NECROMANCER {
+                            q.dest[fi] = DestCommit::Exiled;
+                        } else {
+                            let d = &root0.reach[fi][rng.gen_range(0..root0.reach[fi].len())];
+                            q.dest[fi] = DestCommit::At(d.cell);
+                        }
+                    } else if rng.gen_bool(0.45) {
+                        let d = &root0.reach[fi][rng.gen_range(0..root0.reach[fi].len())];
+                        q.dest[fi] = DestCommit::At(d.cell);
+                    }
+                }
+
+                // 1. Compare `combat_decide_with_terrain`
+                let t0 = Instant::now();
+                TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(|c| c.set(true));
+                let v_old = combat_decide_with_terrain(&ctx, &q);
+                old_ns += t0.elapsed().as_nanos();
+
+                let t1 = Instant::now();
+                TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(|c| c.set(false));
+                let v_new = combat_decide_with_terrain(&ctx, &q);
+                new_ns += t1.elapsed().as_nanos();
+
+                if let TerrainCombatVerdict::Accept { ref plan, .. } = v_new {
+                    assert!(
+                        verify_actions_legal(&s, &plan.actions),
+                        "new combat_decide_with_terrain returned illegal actions!"
+                    );
+                }
+                let oi = verdict_idx(&v_old);
+                let ni = verdict_idx(&v_new);
+                cm_full[oi][ni] += 1;
+                assert!(
+                    !(oi == 0 && ni == 1),
+                    "combat_decide_with_terrain FALSE REFUTATION: Accept -> Reject (complete={is_complete})"
+                );
+                assert!(
+                    !(oi == 1 && ni == 0),
+                    "combat_decide_with_terrain FALSE ACCEPT: Reject -> Accept (complete={is_complete}, board={boards}, old={v_old:?}, new={v_new:?})"
+                );
+
+                // 2. Compare `combat_decide_with_terrain_cleared_only`
+                let t2 = Instant::now();
+                TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(|c| c.set(true));
+                let vc_old = combat_decide_with_terrain_cleared_only(&ctx, &q);
+                old_ns += t2.elapsed().as_nanos();
+
+                let t3 = Instant::now();
+                TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(|c| c.set(false));
+                let vc_new = combat_decide_with_terrain_cleared_only(&ctx, &q);
+                new_ns += t3.elapsed().as_nanos();
+
+                if let TerrainCombatVerdict::Accept { ref plan, .. } = vc_new {
+                    assert!(
+                        verify_actions_legal(&s, &plan.actions),
+                        "new combat_decide_with_terrain_cleared_only returned illegal actions!"
+                    );
+                }
+                let coi = verdict_idx(&vc_old);
+                let cni = verdict_idx(&vc_new);
+                cm_cleared[coi][cni] += 1;
+                assert!(
+                    !(coi == 0 && cni == 1),
+                    "cleared_only FALSE REFUTATION: Accept -> Reject (complete={is_complete})"
+                );
+                assert!(
+                    !(coi == 1 && cni == 0),
+                    "cleared_only FALSE ACCEPT: Reject -> Accept (complete={is_complete})"
+                );
+
+                total_queries += 2;
+                if is_complete {
+                    complete_queries += 2;
+                } else {
+                    partial_queries += 2;
+                }
+            }
+        }
+        let speedup = (old_ns as f64) / (new_ns.max(1) as f64);
+        eprintln!(
+            "[w31_t1_terrain_relaxed_2k] total={total_queries} (partial={partial_queries}, complete={complete_queries}) | \
+             full_cm(A,R,U)={cm_full:?} | cleared_cm(A,R,U)={cm_cleared:?} | \
+             old={:.1}ms new={:.1}ms speedup={:.2}x",
+            old_ns as f64 / 1e6,
+            new_ns as f64 / 1e6,
+            speedup
+        );
+        assert!(total_queries >= 2_000);
+        assert_eq!(cm_full[0][1], 0, "full Accept->Reject must be 0");
+        assert_eq!(cm_full[1][0], 0, "full Reject->Accept must be 0");
+        assert_eq!(cm_cleared[0][1], 0, "cleared Accept->Reject must be 0");
+        assert_eq!(cm_cleared[1][0], 0, "cleared Reject->Accept must be 0");
     }
 }
