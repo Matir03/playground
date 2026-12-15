@@ -326,29 +326,24 @@ impl Hasher for DualHasher {
     }
 }
 
-/// Complete combat-board 128-bit hash EXCLUDING `sp.terrains` so all `<= 16` clearable-terrain
-/// subsets (`clear_mask_state`) share ONE terrain-parameterized `TurnSat` via assumption literals.
+/// Complete combat-board 128-bit hash EXCLUDING `sp.terrains` (and fields verified 100% unread
+/// by `TurnSat::new_inner` and all `TurnSat` methods via `self.base`: `graveyards`, `avail`,
+/// `turn_spawn_grant`, `scores`, `post_reset_same_turn`, `spawn_locked`, `at_turn_cap()`,
+/// `necro_pick_pending`) so all `<= 16` clearable-terrain subsets (`clear_mask_state`) and
+/// shop/graveyard/score transpositions share ONE terrain-parameterized `TurnSat` via assumption
+/// literals. (`model_for` and `verify_witness` ALWAYS replay against `query_base`, never `self.base`.)
 pub(crate) fn combat_board_no_terrain_hash(base: &MinionsState) -> u128 {
     let mut h = DualHasher::new();
     h.write(&base.cells);
     h.write(&base.pstate);
-    h.mix(base.graveyards as u64);
-    h.mix((base.graveyards >> 64) as u64);
     h.mix(base.water as u64);
     h.mix((base.water >> 64) as u64);
     let flags: u64 = u64::from(base.side)
         | (u64::from(base.phase) << 4)
         | (u64::from(base.winner) << 8)
-        | (u64::from(base.spells_enabled) << 12)
-        | (u64::from(base.scores[0].saturating_add(1) >= base.points_to_win) << 13)
-        | (u64::from(base.post_reset_same_turn) << 14)
-        | (u64::from(base.spawn_locked) << 15)
-        | (u64::from(base.at_turn_cap()) << 16)
-        | (u64::from(base.necro_pick_pending[0]) << 17)
-        | (u64::from(base.necro_pick_pending[1]) << 18);
+        | (u64::from(base.spells_enabled) << 12);
     h.mix(flags);
     base.necros.hash(&mut h);
-    h.mix(u64::from(base.avail[0]) | (u64::from(base.avail[1]) << 32));
     h.mix(base.roster.hash64);
     if let Some(sp) = base.spells.as_deref() {
         h.mix(1);
@@ -372,8 +367,6 @@ pub(crate) fn combat_board_no_terrain_hash(base: &MinionsState) -> u128 {
         }
         h.write(&sp.crit_stacks);
         h.write(&sp.last_attack_target);
-        h.mix(sp.turn_spawn_grant as u64);
-        h.mix((sp.turn_spawn_grant >> 64) as u64);
         h.mix(sp.cold.active_mask);
     } else {
         h.mix(0);
@@ -458,9 +451,11 @@ pub(crate) fn combat_board_hash(base: &MinionsState) -> u128 {
     h.finish128()
 }
 
-/// Combat-spell hand & mana key for `SPELL_SAT_CACHE` (`#129` §2A.2):
-/// hashes ONLY the 11 combat spell counts (`0..=7, 11, 12, 13`) + `Repeat` + `ManaWell` +
-/// `mana` + `hand_size` + `inf_mana` + `repeat_spell` + `active_mask`.
+/// Combat-spell hand & mana key for `SPELL_SAT_CACHE` (`#129` §2A.2, W35 Cut S2):
+/// hashes ONLY the 11 combat spell counts (`0..=7, 11, 12, 13`) + `Repeat.min(2)` +
+/// `(!base_inf && hand_mw > 0)` + `phi_0 = (m0 + h0).max(-1)` + `inf_mana` + `repeat_spell` +
+/// `active_mask`, matching every read in `TurnSat::new_inner` (`:1909-1958, :4704-4765`) while
+/// keeping `repeat_spell` (1 bit) for mid-turn / `terrain_solve` safety.
 pub(crate) fn combat_spell_hand_key(base: &MinionsState) -> u128 {
     let mut h = DualHasher::new();
     if !base.spells_enabled {
@@ -473,18 +468,26 @@ pub(crate) fn combat_spell_hand_key(base: &MinionsState) -> u128 {
     let active = sp.cold.active_mask;
     h.mix(active);
     let hand = &sp.cold.hands[me];
-    let mut counts = [0u8; 13];
-    const IDS: [usize; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 44, 45];
+    let mut counts = [0u8; 12];
+    const IDS: [usize; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13];
     for (i, &id) in IDS.iter().enumerate() {
         if (active & (1u64 << id)) != 0 {
             counts[i] = hand[id];
         }
     }
+    if (active & SpellId::Repeat.bit()) != 0 {
+        counts[11] = hand[SpellId::Repeat.index()].min(2);
+    }
     h.write(&counts);
-    let meta: u64 = u64::from(sp.mana as u8)
-        | (u64::from(sp.cold.hand_size(base.side)) << 8)
-        | (u64::from(base.side_has_inf_mana(base.side)) << 16)
-        | (u64::from(sp.repeat_spell) << 17);
+    let base_inf = base.side_has_inf_mana(base.side);
+    let has_mw_mode = !base_inf
+        && (active & SpellId::ManaWell.bit()) != 0
+        && hand[SpellId::ManaWell.index()] > 0;
+    let phi_0 = (i32::from(sp.mana) + i32::from(sp.cold.hand_size(base.side))).max(-1);
+    let meta: u64 = u64::from((phi_0 + 1) as u16)
+        | (u64::from(base_inf) << 16)
+        | (u64::from(has_mw_mode) << 17)
+        | (u64::from(sp.repeat_spell) << 18);
     h.mix(meta);
     h.finish128()
 }
@@ -1966,7 +1969,7 @@ impl TurnSat {
         };
 
         let mut t = TurnSat {
-            s: Solver::with_config("plain").unwrap_or_else(|_| Solver::new()),
+            s: Solver::new(),
             nv: 0,
             base: base.clone(),
             has_w5,
@@ -2312,12 +2315,27 @@ impl TurnSat {
         let n = t.n_ev;
         t.before = vec![0; n * n];
         t.sparse_before = !force_dense_before() && !use_legacy_w13_turnsat();
+        let rank_bits_est = if t.sparse_before && n > 1 {
+            (usize::BITS - (n - 1).leading_zeros()) as usize
+        } else {
+            0
+        };
+        let n_cands: usize = friend_cands.iter().map(Vec::len).sum();
+        let est_order_vars = if t.sparse_before {
+            n * rank_bits_est
+        } else {
+            n * n.saturating_sub(1)
+        };
+        let est_vars = (est_order_vars
+            + n_cands * 2
+            + nf * 12
+            + ne * 16
+            + usize::from(use_spells) * (48 + ne * 16 + n_b3_slots * 48)
+            + usize::from(has_w5) * (ne * 16))
+            .clamp(64, 16_384);
+        t.s.reserve(est_vars as i32);
         if t.sparse_before {
-            t.rank_bits = if n <= 1 {
-                0
-            } else {
-                (usize::BITS - (n - 1).leading_zeros()) as usize
-            };
+            t.rank_bits = rank_bits_est;
             t.rank_base = t.nv + 1;
             t.nv += (n * t.rank_bits) as i32;
         } else {
@@ -7389,7 +7407,11 @@ fn enumerate_combat_pareto_inner(
                             if let Some(sp) = s_one.spells.as_deref_mut() {
                                 let h = &mut sp.cold_mut().hands[0];
                                 let mut moved = 0u8;
-                                for id in [0usize, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13] {
+                                // Strip both other combat spells (`0..=7, 11..=13`) AND Cat-2a disp
+                                // spells (`8=Stumble, 9=DoubleStumble, 10=ForceBack`) into inert
+                                // `Shield` so static-only Pareto probes skip `disp_may_help_parsed`
+                                // while preserving exact `hand_size`/`Phi`.
+                                for id in 0usize..=13 {
                                     if id != keep_id as usize && h[id] > 0 {
                                         moved = moved.saturating_add(h[id]);
                                         h[id] = 0;
@@ -19872,11 +19894,13 @@ mod wave30_t1_pareto_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        build_combat_spell_plan, clear_pareto_memo, clear_sat_lru_caches, enumerate_combat_pareto,
+        build_combat_spell_plan, clear_pareto_memo, clear_sat_lru_caches,
+        combat_board_no_terrain_hash, combat_spell_hand_key, enumerate_combat_pareto,
         enumerate_combat_pareto_fresh_ref, is_zero_spell_plan, pareto_memo_stats,
-        populate_combat_spell_spec, sat_cache_stats, sat_lru_lens, sat_solver_builds,
-        single_affordable_combat_spell_hand, small_affordable_combat_spell_types,
-        spell_sat_complete, verify, Fix, SatResult, TurnSat, SPELL_SAT_LRU_CAP,
+        populate_combat_spell_spec, pure_sat_complete, sat_cache_stats, sat_lru_lens,
+        sat_solver_builds, single_affordable_combat_spell_hand,
+        small_affordable_combat_spell_types, spell_sat_complete, verify, Fix, SatResult, TurnSat,
+        SPELL_SAT_LRU_CAP,
     };
     use crate::bitboard::{bit, has};
     use crate::direct_spell_dp::clear_direct_dp_memo;
@@ -20806,6 +20830,399 @@ mod wave30_t1_pareto_tests {
             pareto_new_ns as f64 / 1e6,
         );
         assert!(total_queries >= 2_000);
+        clear_sat_lru_caches();
+        clear_direct_dp_memo();
+    }
+
+    /// Wave-35 Track 2 Cut S2: `>= 2,000`-query differential verifying 100% soundness of
+    /// `combat_board_no_terrain_hash` and `combat_spell_hand_key` deduplication (sharing one
+    /// cached `TurnSat` across differing `graveyards`, `avail`, `turn_spawn_grant`, `scores`,
+    /// `post_reset_same_turn`, `spawn_locked`, `at_turn_cap()`, `necro_pick_pending`, equal-`Phi`
+    /// `(m0, h0)` pairs, `Repeat >= 2`, `ManaWell >= 1` / `inf_mana`) plus Cat-2a disp stripping
+    /// in Step 0d 2..=3 spell Pareto probes.
+    #[test]
+    fn w35_t2_turnsat_key_dedup_diff_2000() {
+        clear_sat_lru_caches();
+        clear_direct_dp_memo();
+        let roster = w30_roster();
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+
+        // 1. Direct key-invariance & sensitivity checks.
+        let mut s0 = make_base(
+            roster,
+            &[
+                (SpellId::Fester, 1),
+                (SpellId::Dismember, 1),
+                (SpellId::Repeat, 2),
+                (SpellId::ManaWell, 1),
+                (SpellId::Shield, 2),
+            ],
+            1,
+        );
+        s0.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s0.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s0.cells[idx(3, 3) as usize] = encode_cell(0, Unit::slot(0));
+        s0.cells[idx(3, 4) as usize] = encode_cell(1, Unit::slot(1));
+
+        let bnh0 = combat_board_no_terrain_hash(&s0);
+        let hk0 = combat_spell_hand_key(&s0);
+
+        // Mutate ALL 8 dropped board fields -> identical `combat_board_no_terrain_hash`.
+        let mut s_board_mut = s0.clone();
+        s_board_mut.graveyards |= bit(idx(4, 4));
+        s_board_mut.avail[0] ^= 1;
+        s_board_mut.avail[1] ^= 2;
+        s_board_mut.scores = [1, 0];
+        s_board_mut.points_to_win = 2;
+        s_board_mut.post_reset_same_turn = true;
+        s_board_mut.spawn_locked = true;
+        s_board_mut.turn_cap = 10;
+        s_board_mut.turn = 10;
+        s_board_mut.necro_pick_pending = [true, true];
+        s_board_mut.spells.as_deref_mut().unwrap().turn_spawn_grant |= bit(idx(3, 3));
+        assert_eq!(combat_board_no_terrain_hash(&s_board_mut), bnh0);
+
+        // Equal-Phi `(m0, h0)` shift: `(mana=1, h0=7) -> (mana=3, h0=5)` (remove 2 Shields).
+        let mut s_eq_phi = s0.clone();
+        {
+            let sp = s_eq_phi.spells.as_deref_mut().unwrap();
+            sp.mana = 3;
+            sp.cold_mut().hands[0][SpellId::Shield.index()] = 0;
+        }
+        assert_eq!(combat_spell_hand_key(&s_eq_phi), hk0);
+
+        // `hand_rep.min(2)` and `hand_mw > 0` invariance at equal `Phi`:
+        // `+1 Repeat (2->3), +1 ManaWell (1->2), -2 mana` -> identical `phi_0`, `hand_rep.min(2)`, `has_mw_mode`.
+        let mut s_rep_mw = s0.clone();
+        {
+            let sp = s_rep_mw.spells.as_deref_mut().unwrap();
+            sp.mana = -1;
+            let h = &mut sp.cold_mut().hands[0];
+            h[SpellId::Repeat.index()] = 3;
+            h[SpellId::ManaWell.index()] = 2;
+        }
+        assert_eq!(combat_spell_hand_key(&s_rep_mw), hk0);
+
+        // Negative `phi_0` clamp: `(-4, 1) == (-7, 2)` (both clamp to `-1`).
+        let mut s_neg_a = make_base(roster, &[(SpellId::Fester, 1)], -4);
+        let mut s_neg_b = make_base(roster, &[(SpellId::Fester, 1), (SpellId::Shield, 1)], -7);
+        s_neg_a.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_neg_b.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        assert_eq!(combat_spell_hand_key(&s_neg_a), combat_spell_hand_key(&s_neg_b));
+
+        // `sp.repeat_spell` sensitivity preserved (#1413 guardrail).
+        let mut s_rep_armed = s0.clone();
+        s_rep_armed.spells.as_deref_mut().unwrap().repeat_spell = true;
+        assert_ne!(combat_spell_hand_key(&s_rep_armed), hk0);
+
+        // `base_inf == true` ignores `hand_mw > 0` at equal `Phi`.
+        let mut s_inf_0 = make_base(roster, &[(SpellId::Fester, 1), (SpellId::Shield, 1)], 1);
+        let mut s_inf_1 = make_base(roster, &[(SpellId::Fester, 1), (SpellId::ManaWell, 1)], 1);
+        s_inf_0.spells.as_deref_mut().unwrap().inf_mana = true;
+        s_inf_1.spells.as_deref_mut().unwrap().inf_mana = true;
+        assert_eq!(combat_spell_hand_key(&s_inf_0), combat_spell_hand_key(&s_inf_1));
+
+        // 2. `>= 2,000`-query shared-solver differential vs fresh unshared `TurnSat`.
+        let mut rng = ChaCha8Rng::seed_from_u64(0x35_02_5A70);
+        let combat_pool = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::CriticalHit,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::IntoTheVoid,
+            SpellId::UnholyMight,
+            SpellId::WildCard,
+            SpellId::Trap,
+            SpellId::ImpendingDoom,
+        ];
+        let w5_banners = [
+            SpellId::Absorb,
+            SpellId::Undying,
+            SpellId::Sticky,
+            SpellId::Taunt,
+            SpellId::SoulCatcher,
+        ];
+        let f_pool = [
+            Unit::slot(0),
+            Unit::slot(1),
+            Unit::slot(3),
+            Unit::slot(6),
+            Unit::slot(8),
+        ];
+        let e_pool = [
+            Unit::slot(0),
+            Unit::slot(1),
+            Unit::slot(2),
+            Unit::slot(4),
+            Unit::slot(5),
+        ];
+        let arena: Vec<u8> = (2..=6u8)
+            .flat_map(|r| (2..=6u8).map(move |c| idx(r, c)))
+            .collect();
+
+        let mut total_queries = 0usize;
+        let mut shared_hits = 0usize;
+        let mut wit_cnt = 0usize;
+        let mut ref_cnt = 0usize;
+        let mut pareto_disp_queries = 0usize;
+
+        for bi in 0..260usize {
+            let pure_board = bi % 11 == 0;
+            let mut hand_vec: Vec<(SpellId, u8)> = Vec::new();
+            let mut add_card = |id: SpellId| {
+                if let Some(e) = hand_vec.iter_mut().find(|(s, _)| *s == id) {
+                    e.1 = e.1.saturating_add(1);
+                } else {
+                    hand_vec.push((id, 1));
+                }
+            };
+            if !pure_board {
+                let n_c = rng.gen_range(1..=4);
+                for _ in 0..n_c {
+                    add_card(combat_pool[rng.gen_range(0..combat_pool.len())]);
+                }
+                if bi % 4 == 0 {
+                    add_card(SpellId::Repeat);
+                    add_card(SpellId::Repeat);
+                }
+                if bi % 5 == 0 {
+                    add_card(SpellId::ManaWell);
+                }
+                // Give 2 dummy Shields so sibling variants can shift `(mana, hand_size)` at equal `Phi`.
+                add_card(SpellId::Shield);
+                add_card(SpellId::Shield);
+            }
+            let mana = rng.gen_range(0..=3) as i8;
+            let mut base = make_base(roster, &hand_vec, mana);
+            if !pure_board && bi % 7 == 0 {
+                base.spells.as_deref_mut().unwrap().inf_mana = true;
+            }
+            let f_necro = if bi % 4 == 0 { idx(2, 4) } else { n0 };
+            base.cells[f_necro as usize] = encode_cell(0, Unit::NECROMANCER);
+            base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            let mut used = bit(f_necro) | bit(n1);
+            let mut friends = Vec::new();
+            let mut enemies = Vec::new();
+            for _ in 0..rng.gen_range(2..=4) {
+                let mut c = arena[rng.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                base.cells[c as usize] = encode_cell(0, f_pool[rng.gen_range(0..f_pool.len())]);
+                friends.push(c);
+            }
+            for _ in 0..rng.gen_range(1..=3) {
+                let mut c = arena[rng.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                let eu = e_pool[rng.gen_range(0..e_pool.len())];
+                base.cells[c as usize] = encode_cell(1, eu);
+                if bi % 3 == 0 {
+                    let est = base.stats_for(1, eu);
+                    let sp = base.spells.as_deref_mut().unwrap();
+                    sp.unit_durs[c as usize]
+                        .apply_spell(&est, w5_banners[rng.gen_range(0..w5_banners.len())]);
+                    sp.has_any_dur = true;
+                }
+                enemies.push(c);
+            }
+            if bi % 6 == 0 {
+                let tc = idx(4, 4);
+                base.spells.as_deref_mut().unwrap().terrains[TerrainKind::Firestorm.index()] = tc;
+            }
+
+            // Build 2 sibling variants with IDENTICAL `(bnh, hk)` and mutated dropped/merged fields.
+            let mut v1 = base.clone();
+            v1.graveyards |= bit(idx(1, 1));
+            v1.avail[0] ^= 1;
+            v1.scores = [1, 0];
+            v1.points_to_win = 2;
+            v1.post_reset_same_turn = true;
+            v1.spawn_locked = true;
+            v1.turn_cap = 12;
+            v1.turn = 12;
+            v1.necro_pick_pending = [true, false];
+            if let Some(sp) = v1.spells.as_deref_mut() {
+                sp.turn_spawn_grant |= bit(friends[0]);
+                if !pure_board {
+                    // Shift `(mana, h0)` -> `(mana + 2, h0 - 2)` keeping exact same `phi_0`!
+                    sp.mana = sp.mana.saturating_add(2);
+                    let sh = SpellId::Shield.index();
+                    sp.cold_mut().hands[0][sh] = sp.cold.hands[0][sh].saturating_sub(2);
+                }
+            }
+
+            let mut v2 = base.clone();
+            v2.graveyards |= bit(idx(8, 8));
+            v2.avail[1] ^= 3;
+            let v2_inf = v2.side_has_inf_mana(0);
+            if let Some(sp) = v2.spells.as_deref_mut() {
+                if !pure_board {
+                    let mut delta_h = 0i8;
+                    if sp.cold.hands[0][SpellId::Repeat.index()] >= 2 {
+                        sp.cold_mut().hands[0][SpellId::Repeat.index()] += 1;
+                        delta_h += 1;
+                    }
+                    if !v2_inf
+                        && sp.cold.hands[0][SpellId::ManaWell.index()] >= 1
+                    {
+                        sp.cold_mut().hands[0][SpellId::ManaWell.index()] += 1;
+                        delta_h += 1;
+                    } else if v2_inf {
+                        sp.cold_mut().hands[0][SpellId::ManaWell.index()] += 1;
+                        delta_h += 1;
+                    } else {
+                        sp.cold_mut().hands[0][SpellId::Shield.index()] += 1;
+                        delta_h += 1;
+                    }
+                    sp.mana = sp.mana.saturating_sub(delta_h);
+                }
+            }
+
+            assert_eq!(combat_board_no_terrain_hash(&base), combat_board_no_terrain_hash(&v1));
+            assert_eq!(combat_board_no_terrain_hash(&base), combat_board_no_terrain_hash(&v2));
+            assert_eq!(combat_spell_hand_key(&base), combat_spell_hand_key(&v1));
+            assert_eq!(combat_spell_hand_key(&base), combat_spell_hand_key(&v2));
+
+            // Prime the LRU cache on `base`, then run queries on `base`, `v1`, `v2` sharing that solver!
+            for qi in 0..4usize {
+                let mut fixes = Vec::new();
+                for (ei, &ec) in enemies.iter().enumerate() {
+                    let t = if ei == qi % enemies.len() {
+                        if qi % 3 == 2 { TARGET_UNSUMMON } else { TARGET_KILL }
+                    } else if rng.gen_bool(0.4) {
+                        TARGET_KILL
+                    } else {
+                        TARGET_STAY
+                    };
+                    fixes.push(Fix::Fate { cell: ec, t });
+                }
+                if qi % 2 == 0 {
+                    fixes.push(Fix::Move { cell: friends[0], k: 0 });
+                }
+
+                // Warm cache with `base` first on qi == 0.
+                let res_base = if pure_board {
+                    pure_sat_complete(&base, &fixes)
+                } else {
+                    spell_sat_complete(&base, &fixes)
+                };
+                if let SatResult::Witness(spec, order) = &res_base {
+                    assert!(
+                        verify(&base, spec, order).is_ok(),
+                        "board {bi} q={qi}: base witness failed verify!"
+                    );
+                }
+
+                for (vi, variant) in [&v1, &v2].into_iter().enumerate() {
+                    let b0 = sat_solver_builds();
+                    let got = if pure_board {
+                        pure_sat_complete(variant, &fixes)
+                    } else {
+                        spell_sat_complete(variant, &fixes)
+                    };
+                    let b1 = sat_solver_builds();
+                    if b1 == b0 {
+                        shared_hits += 1;
+                    }
+                    let mut fresh = if pure_board {
+                        TurnSat::new(variant)
+                    } else {
+                        TurnSat::new_with_spells(variant)
+                    };
+                    let want = fresh.complete(&fixes);
+                    let got_sat = matches!(got, SatResult::Witness(..));
+                    let want_sat = matches!(want, SatResult::Witness(..));
+                    let got_ref = matches!(got, SatResult::Refuted(..));
+                    let want_ref = matches!(want, SatResult::Refuted(..));
+                    assert!(
+                        !(got_sat && want_ref) && !(got_ref && want_sat),
+                        "board {bi} q={qi} variant={vi}: shared TurnSat ({got_sat}/{got_ref}) contradicted fresh ({want_sat}/{want_ref})!"
+                    );
+                    assert!(
+                        !(want_sat && !got_sat) && !(want_ref && !got_ref),
+                        "board {bi} q={qi} variant={vi}: shared TurnSat degraded to Unknown while fresh decided ({want_sat}/{want_ref})!"
+                    );
+                    if let SatResult::Witness(spec, order) = &got {
+                        assert!(
+                            verify(variant, spec, order).is_ok(),
+                            "board {bi} q={qi} variant={vi}: shared witness failed verify on variant!"
+                        );
+                        wit_cnt += 1;
+                    } else if got_ref {
+                        ref_cnt += 1;
+                    }
+                    total_queries += 1;
+                }
+            }
+
+            // 3. Also test Step 0d 2..=3 spell Pareto loop WITH Cat-2a disp spells in hand!
+            if !pure_board && bi < 100 {
+                let mut sp_disp = make_base(
+                    roster,
+                    &[
+                        (SpellId::Fester, 1),
+                        (SpellId::Dismember, 1),
+                        (SpellId::Cleave, 1),
+                        (SpellId::Stumble, 2),
+                        (SpellId::DoubleStumble, 1),
+                        (SpellId::ForceBack, 1),
+                    ],
+                    1,
+                );
+                sp_disp.cells = base.cells;
+                sp_disp.pstate = base.pstate;
+                let mut fixes = Vec::new();
+                for &ec in &enemies {
+                    fixes.push(Fix::Fate { cell: ec, t: TARGET_KILL });
+                }
+                fixes.push(Fix::Fate { cell: n1, t: TARGET_STAY });
+                fixes.push(Fix::Move { cell: f_necro, k: 0 });
+                for &fc in &friends {
+                    fixes.push(Fix::Move { cell: fc, k: 0 });
+                }
+                clear_pareto_memo();
+                let got = enumerate_combat_pareto(&sp_disp, &fixes);
+                let want = enumerate_combat_pareto_fresh_ref(&sp_disp, &fixes);
+                let sig = |ps: &[CombatSpellPlan]| -> Vec<_> {
+                    let mut v: Vec<_> = ps
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.combat_cards,
+                                p.repeat_spent,
+                                p.repeat_bounced_plus1,
+                                p.combat_ward_mana,
+                                p.sorcery_mana,
+                                p.needs_bounce_headroom,
+                            )
+                        })
+                        .collect();
+                    v.sort_unstable();
+                    v
+                };
+                assert_eq!(
+                    sig(&got),
+                    sig(&want),
+                    "board {bi}: Step 0d Cat-2a disp-stripped Pareto mismatch!"
+                );
+                pareto_disp_queries += 1;
+                total_queries += 1;
+            }
+        }
+
+        eprintln!(
+            "[w35_t2_turnsat_key_dedup_diff_2000] total_queries={total_queries} (shared_hits={shared_hits}, wit={wit_cnt}, ref={ref_cnt}, pareto_disp={pareto_disp_queries}) 0 mismatches"
+        );
+        assert!(total_queries >= 2_000, "expected >= 2000 queries, got {total_queries}");
+        assert!(shared_hits >= 1_800, "expected >= 1800 shared cache hits, got {shared_hits}");
+        assert!(wit_cnt > 100 && ref_cnt > 100);
         clear_sat_lru_caches();
         clear_direct_dp_memo();
     }
