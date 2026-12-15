@@ -6058,6 +6058,7 @@ fn compute_disp_root_hash(base: &MinionsState) -> (u64, u64) {
     feed!(base.points_to_win);
     feed!(base.spawn_locked);
     feed!(base.post_reset_same_turn);
+    feed!(base.necro_pick_pending);
     feed!(base.reinforcements[(1 - base.side) as usize]);
     feed!(base.necros);
     feed!(base.roster.hash64);
@@ -6069,10 +6070,12 @@ fn compute_disp_root_hash(base: &MinionsState) -> (u64, u64) {
         feed!(sp.turn_spawn_grant);
         feed!(sp.terrains);
         feed!(sp.blockades);
+        feed!(sp.terrain_necro_just_picked[base.side as usize]);
         feed!(sp.repeat_spell);
         feed!(sp.force_backed);
         feed!(sp.cold.active_mask);
         feed!(sp.cold.hands[base.side as usize]);
+        feed!(sp.cold.offered);
         let occ = base.side_bb(0) | base.side_bb(1);
         for c in cells(occ) {
             let ci = c as usize;

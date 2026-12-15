@@ -3704,8 +3704,12 @@ fn attack_pass(
     }
 
     let plan: Vec<Option<Vec<usize>>> = ATTACK_PASS_SCRATCH.with(|cell| {
-        let mut sc_guard = cell.borrow_mut();
-        let sc = &mut *sc_guard;
+        let mut borrow_guard = cell.try_borrow_mut().ok();
+        let mut fallback = AttackPassScratch::default();
+        let sc: &mut AttackPassScratch = match borrow_guard.as_deref_mut() {
+            Some(s) => s,
+            None => &mut fallback,
+        };
         sc.attackers.clear();
         sc.atk_stats.clear();
         for mut t in sc.targets.drain(..) {

@@ -1250,6 +1250,23 @@ fn replay_direct_order(
     Some((cur, acts, won))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TERRAIN_FORCE_LEGACY_DISP_ORDER: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn terrain_legacy_disp_order() -> bool {
+    #[cfg(test)]
+    {
+        TERRAIN_FORCE_LEGACY_DISP_ORDER.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// Pure-Rust `direct_spell_dp::try_solve_direct` probe on static board `root.base` for query `q`
 /// (must be called under `TerrainSolveGuard` so remaining terrains are treated as fixed).
 fn try_direct_on_query(root: &Root, q: &Query, q_fixes: &[Fix]) -> DirectQueryOutcome {
@@ -1704,7 +1721,8 @@ fn solve_post_terrain_combat(
     };
 
     let can_run_legal_check = !midturn_unencoded && no_midturn_enemy_state(s_fin);
-    let defer_disp_t3 = can_run_legal_check
+    let defer_disp_t3 = !terrain_legacy_disp_order()
+        && can_run_legal_check
         && budget.cap == u64::MAX
         && s_fin.spells_enabled
         && has_disp_spells(s_fin)
@@ -3011,7 +3029,10 @@ fn static_decide_on_mask(
     let s_m = &root.base;
     let midturn_unencoded = has_unencoded_midturn_state(s_m);
     if !s_m.has_any_terrain_or_blockade() {
-        let defer_disp = mask != 0 && root.has_disp_spells && direct_spell_dp_enabled();
+        let defer_disp = !terrain_legacy_disp_order()
+            && mask != 0
+            && root.has_disp_spells
+            && direct_spell_dp_enabled();
         let v = match if defer_disp {
             decide_without_disp_tier3(&root, q)
         } else {
@@ -3065,7 +3086,8 @@ fn static_decide_on_mask(
 
     let has_open = query_has_open(q);
     let disp_may_help = root.has_disp_spells && disp_tier2_may_help(&root, q);
-    let defer_disp = root.has_disp_spells && direct_spell_dp_enabled();
+    let defer_disp =
+        !terrain_legacy_disp_order() && root.has_disp_spells && direct_spell_dp_enabled();
     let base_verdict = match if defer_disp {
         decide_without_disp_tier3(&root, q)
     } else {
@@ -3588,10 +3610,10 @@ mod tests {
         combat_decide_with_terrain_cleared_only, end_terrain_topo_sort, has_valid_reloc_schedule,
         has_valid_reloc_schedule_tri, plan_end_durations_order, realize_combat_with_cspell,
         relevant_combat_terrain_mask, select_terrain_sources_on_state, solve_post_terrain_combat,
-        static_terrain_necessary_reject, verify_actions_legal, ColdSatBudget, EndTerrainStep,
-        PostTerrainCombatResult, RelocScheduleVerdict, TerrainClearCtx, TerrainClearInfo,
-        TerrainCombatVerdict, TerrainSolveGuard, MAX_TERRAIN_COLD_SAT_BUILDS,
-        TEST_COLD_SAT_CAP,
+        static_decide_on_mask, static_terrain_necessary_reject, verify_actions_legal,
+        ColdSatBudget, EndTerrainStep, PostTerrainCombatResult, RelocScheduleVerdict,
+        TerrainClearCtx, TerrainClearInfo, TerrainCombatVerdict, TerrainSolveGuard,
+        MAX_TERRAIN_COLD_SAT_BUILDS, TERRAIN_FORCE_LEGACY_DISP_ORDER, TEST_COLD_SAT_CAP,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
     use crate::direct_spell_dp::{
@@ -3600,7 +3622,7 @@ mod tests {
     use crate::game::{
         encode_cell, Minions, MinionsMove, MinionsState, EXHAUSTED, PHASE_ATTACK, PHASE_SPAWN,
     };
-    use crate::legal::{DestCommit, Fate, Query};
+    use crate::legal::{DestCommit, Fate, Query, Root, Verdict};
     use crate::map::{dist, idx, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::pcb::{pcb_enumerate_pareto, PcbCtx};
     use crate::sat::{
@@ -3616,7 +3638,7 @@ mod tests {
     use crate::steps::{attack_part, exact_sat_fallback_count, finish_moves_fail_count};
     use crate::turn::{
         offset_index, realize, realize_pcb_turn, TurnSpec, MOVE_EXILE, NO_MOVE, TARGET_KILL,
-        TARGET_STAY,
+        TARGET_STAY, TARGET_UNSUMMON,
     };
     use crate::units::{
         TerrainKind, Unit, UnitDef, UnitTable, NECRO_TERRAIN, NUM_BUYABLE, NUM_TERRAINS,
@@ -6422,5 +6444,288 @@ mod tests {
             0,
             "same-turn combat_decide_with_terrain after cleared_only must keep terrain LRU warm (0 builds)"
         );
+    }
+
+    /// Wave 30 Track 3 ordering differential (`#1150` Opus audit requirement):
+    /// compares legacy order (`legal::decide`/`legal_check` before `direct_spell_dp`) vs new order
+    /// (`direct_spell_dp` before `disp_tier3_search` with `disp_tier3_search` fallback) on BOTH
+    /// `static_decide_on_mask` (partial & complete, `mask != 0` & active terrain/blockade) AND
+    /// `solve_post_terrain_combat` (complete `cap == u64::MAX`) across `>= 2,000` disp-holding
+    /// queries, verifying **0 Accept->Reject / Ok->Failed / Reject->Accept / Failed->Ok** flips!
+    #[test]
+    fn w30_terrain_ordering_differential_2k() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x30_73_08de_2026);
+        let disp_spells = [
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::ForceBack,
+            SpellId::WildCard,
+            SpellId::Trap,
+        ];
+        let extra_spells = [
+            SpellId::ManaWell,
+            SpellId::Repeat,
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::Normalize,
+        ];
+        let units = [Unit::ZOMBIE, Unit::SKELETON, Unit::SERPENT, Unit::WARG, Unit::GHOST];
+        let terrain_kinds = [
+            TerrainKind::Flood,
+            TerrainKind::Earthquake,
+            TerrainKind::Firestorm,
+            TerrainKind::Whirlwind,
+        ];
+
+        // Confusion matrices:
+        // `static_decide_on_mask`: 0 = Accept, 1 = Reject, 2 = Undecided
+        let mut static_cm = [[0usize; 3]; 3];
+        // `solve_post_terrain_combat`: 0 = Ok, 1 = Failed, 2 = BudgetCapped
+        let mut post_cm = [[0usize; 3]; 3];
+
+        let verdict_idx = |v: &Verdict| -> usize {
+            match v {
+                Verdict::Accept(_) => 0,
+                Verdict::Reject(_) => 1,
+                Verdict::Undecided(_) => 2,
+            }
+        };
+        let post_idx = |r: &PostTerrainCombatResult| -> usize {
+            match r {
+                PostTerrainCombatResult::Ok(_, _) => 0,
+                PostTerrainCombatResult::Failed => 1,
+                PostTerrainCombatResult::BudgetCapped => 2,
+            }
+        };
+
+        let mut static_queries = 0usize;
+        let mut post_queries = 0usize;
+        let mut boards = 0usize;
+
+        while (static_queries < 1_400 || post_queries < 700) && boards < 4_000 {
+            boards += 1;
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            let n_disp = rng.gen_range(1..=3);
+            for _ in 0..n_disp {
+                hand.push((disp_spells[rng.gen_range(0..disp_spells.len())], rng.gen_range(1..=2)));
+            }
+            if rng.gen_bool(0.55) {
+                hand.push((extra_spells[rng.gen_range(0..extra_spells.len())], 1));
+            }
+            if rng.gen_bool(0.35) {
+                hand.push((SpellId::Normalize, 1));
+            }
+            let mana = rng.gen_range(0..=5);
+            let mut s = make_w3_state(FULL_46_SPELL_MASK, &hand, mana, 0);
+            let mut used: Bb = 0;
+            let mut pick_cell = |rng: &mut ChaCha8Rng, lo: u8, hi: u8| -> u8 {
+                loop {
+                    let c = idx(rng.gen_range(lo..=hi), rng.gen_range(lo..=hi));
+                    if !has(used, c) {
+                        used |= bit(c);
+                        return c;
+                    }
+                }
+            };
+            let n0 = pick_cell(&mut rng, 1, 7);
+            let n1 = pick_cell(&mut rng, 1, 7);
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let nf = rng.gen_range(2..=4);
+            let ne = rng.gen_range(2..=4);
+            for _ in 0..nf {
+                let c = pick_cell(&mut rng, 2, 6);
+                place(&mut s, 0, units[rng.gen_range(0..units.len())], c);
+            }
+            for _ in 0..ne {
+                let c = pick_cell(&mut rng, 2, 6);
+                place(&mut s, 1, units[rng.gen_range(0..units.len())], c);
+                if rng.gen_bool(0.45) {
+                    s.set_damage_on(c, 1);
+                }
+            }
+            // Place 1-2 terrains (so `mask != 0` and active terrain/blockade are both exercised).
+            let t1 = terrain_kinds[rng.gen_range(0..terrain_kinds.len())];
+            let tc1 = pick_cell(&mut rng, 2, 6);
+            set_terrain(&mut s, t1, tc1);
+            let mut mask_for_static = 1u8 << t1.index();
+            if rng.gen_bool(0.45) {
+                let t2 = terrain_kinds[(t1.index() + 1) % terrain_kinds.len()];
+                let tc2 = pick_cell(&mut rng, 2, 6);
+                set_terrain(&mut s, t2, tc2);
+                if rng.gen_bool(0.5) {
+                    mask_for_static |= 1u8 << t2.index();
+                }
+            }
+            if rng.gen_bool(0.25) {
+                let bc = pick_cell(&mut rng, 2, 6);
+                if let Some(sp) = s.spells.as_deref_mut() {
+                    sp.blockades[1] |= bit(bc);
+                }
+            }
+
+            // 1. `static_decide_on_mask` queries (partial AND complete, both `mask != 0` cleared
+            //    and `mask = 0` with active terrain/blockade).
+            if static_queries < 1_400 {
+                let ctx = TerrainClearCtx::new(&s);
+                let mask_choice = if (static_queries & 1) == 0 {
+                    mask_for_static
+                } else {
+                    0u8
+                };
+                let root_m = ctx.root_for_mask(mask_choice);
+                if root_m.has_disp_spells {
+                    for q_kind in 0..2 {
+                        if static_queries >= 1_400 {
+                            break;
+                        }
+                        let is_complete = q_kind == 1;
+                        let mut q = Query::open(&root_m);
+                        for (ei, en) in root_m.enemies.iter().enumerate() {
+                            if en.unit == Unit::NECROMANCER {
+                                q.fate[ei] = Fate::Stay;
+                            } else if is_complete {
+                                q.fate[ei] = match rng.gen_range(0..10) {
+                                    0..=4 => Fate::Kill,
+                                    5 => Fate::Unsummon,
+                                    _ => Fate::Stay,
+                                };
+                            } else {
+                                q.fate[ei] = match rng.gen_range(0..10) {
+                                    0..=3 => Fate::Kill,
+                                    4 => Fate::Unsummon,
+                                    5..=7 => Fate::Stay,
+                                    _ => Fate::Open,
+                                };
+                            }
+                        }
+                        for (fi, fr) in root_m.friends.iter().enumerate() {
+                            if is_complete {
+                                if rng.gen_bool(0.1) && fr.unit != Unit::NECROMANCER {
+                                    q.dest[fi] = DestCommit::Exiled;
+                                } else {
+                                    let d =
+                                        &root_m.reach[fi][rng.gen_range(0..root_m.reach[fi].len())];
+                                    q.dest[fi] = DestCommit::At(d.cell);
+                                }
+                            } else {
+                                q.dest[fi] = match rng.gen_range(0..10) {
+                                    0..=4 => {
+                                        let d = &root_m.reach[fi]
+                                            [rng.gen_range(0..root_m.reach[fi].len())];
+                                        DestCommit::At(d.cell)
+                                    }
+                                    5 if fr.unit != Unit::NECROMANCER => DestCommit::Exiled,
+                                    _ => DestCommit::Open,
+                                };
+                            }
+                        }
+
+                        ctx.failed_static_specs.borrow_mut().clear();
+                        let mut b_old = if is_complete {
+                            ColdSatBudget::unlimited()
+                        } else {
+                            ColdSatBudget::new(0)
+                        };
+                        TERRAIN_FORCE_LEGACY_DISP_ORDER.with(|c| c.set(true));
+                        let v_old = static_decide_on_mask(&ctx, mask_choice, &q, &mut b_old);
+
+                        ctx.failed_static_specs.borrow_mut().clear();
+                        let mut b_new = if is_complete {
+                            ColdSatBudget::unlimited()
+                        } else {
+                            ColdSatBudget::new(0)
+                        };
+                        TERRAIN_FORCE_LEGACY_DISP_ORDER.with(|c| c.set(false));
+                        let v_new = static_decide_on_mask(&ctx, mask_choice, &q, &mut b_new);
+
+                        let oi = verdict_idx(&v_old);
+                        let ni = verdict_idx(&v_new);
+                        static_cm[oi][ni] += 1;
+                        assert!(
+                            !(oi == 0 && ni == 1),
+                            "static_decide_on_mask SOUNDNESS REGRESSION: Accept -> Reject (mask={mask_choice}, complete={is_complete})"
+                        );
+                        assert!(
+                            !(oi == 1 && ni == 0),
+                            "static_decide_on_mask SOUNDNESS REGRESSION: Reject -> Accept (mask={mask_choice}, complete={is_complete})"
+                        );
+                        static_queries += 1;
+                    }
+                }
+            }
+
+            // 2. `solve_post_terrain_combat` queries (complete `cap == u64::MAX`, disp-holding).
+            if post_queries < 700 {
+                // Use cleared state (post-terrain) with no midturn enemy damage so `can_run_legal_check` is true!
+                let mut s_fin = clear_mask_state(&s, mask_for_static);
+                for e in cells(s_fin.side_bb(1)) {
+                    s_fin.set_damage_on(e, 0);
+                }
+                let root_f = Root::new(&s_fin);
+                if root_f.has_disp_spells {
+                    let mut rem_spec = TurnSpec::empty();
+                    for en in &root_f.enemies {
+                        if en.unit == Unit::NECROMANCER {
+                            rem_spec.targets[en.cell as usize] = TARGET_STAY;
+                        } else {
+                            rem_spec.targets[en.cell as usize] = match rng.gen_range(0..10) {
+                                0..=4 => TARGET_KILL,
+                                5 => TARGET_UNSUMMON,
+                                _ => TARGET_STAY,
+                            };
+                        }
+                    }
+                    for (fi, fr) in root_f.friends.iter().enumerate() {
+                        if rng.gen_bool(0.1) && fr.unit != Unit::NECROMANCER {
+                            rem_spec.moves[fr.cell as usize] = MOVE_EXILE;
+                        } else {
+                            let d = &root_f.reach[fi][rng.gen_range(0..root_f.reach[fi].len())];
+                            if let Some(k) = offset_index(fr.cell, d.cell) {
+                                rem_spec.moves[fr.cell as usize] = k;
+                            } else {
+                                rem_spec.moves[fr.cell as usize] = 0;
+                            }
+                        }
+                    }
+                    let mut fl_old = HashSet::new();
+                    let mut b_old = ColdSatBudget::unlimited();
+                    TERRAIN_FORCE_LEGACY_DISP_ORDER.with(|c| c.set(true));
+                    let r_old =
+                        solve_post_terrain_combat(&s_fin, &rem_spec, &mut fl_old, &mut b_old);
+
+                    let mut fl_new = HashSet::new();
+                    let mut b_new = ColdSatBudget::unlimited();
+                    TERRAIN_FORCE_LEGACY_DISP_ORDER.with(|c| c.set(false));
+                    let r_new =
+                        solve_post_terrain_combat(&s_fin, &rem_spec, &mut fl_new, &mut b_new);
+
+                    let oi = post_idx(&r_old);
+                    let ni = post_idx(&r_new);
+                    post_cm[oi][ni] += 1;
+                    assert!(
+                        !(oi == 0 && ni == 1),
+                        "solve_post_terrain_combat SOUNDNESS REGRESSION: Ok -> Failed"
+                    );
+                    assert!(
+                        !(oi == 1 && ni == 0),
+                        "solve_post_terrain_combat SOUNDNESS REGRESSION: Failed -> Ok"
+                    );
+                    post_queries += 1;
+                }
+            }
+        }
+        TERRAIN_FORCE_LEGACY_DISP_ORDER.with(|c| c.set(false));
+        let total = static_queries + post_queries;
+        assert!(total >= 2_000, "expected >= 2,000 queries, got {total}");
+        eprintln!(
+            "[w30_terrain_ordering_2k] total={total} (static={static_queries}, post={post_queries}) | \
+             static_cm(A,R,U x A,R,U)={static_cm:?} | post_cm(Ok,Fail,Cap x Ok,Fail,Cap)={post_cm:?}"
+        );
+        assert_eq!(static_cm[0][1], 0, "static Accept->Reject must be 0");
+        assert_eq!(static_cm[1][0], 0, "static Reject->Accept must be 0");
+        assert_eq!(post_cm[0][1], 0, "post Ok->Failed must be 0");
+        assert_eq!(post_cm[1][0], 0, "post Failed->Ok must be 0");
     }
 }
