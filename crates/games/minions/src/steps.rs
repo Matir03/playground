@@ -2396,7 +2396,7 @@ pub(crate) enum LazyPcbJobPlan {
 #[inline]
 fn alloc_step_uninit() -> Box<MaybeUninit<StepState>> {
     STEP_POOL
-        .try_with(|p| p.borrow_mut().pop())
+        .try_with(|p| p.try_borrow_mut().ok().and_then(|mut pool| pool.pop()))
         .ok()
         .flatten()
         .unwrap_or_else(|| Box::<StepState>::new_uninit())
@@ -2465,13 +2465,13 @@ impl StepPoolBatch<'_> {
 }
 
 /// Run `f` with a single borrow of TLS `STEP_POOL` (gracefully falling back to direct `drop`
-/// during thread destruction if TLS is already torn down).
+/// during thread destruction or re-entrant borrows if `STEP_POOL` is already mutably borrowed).
 #[inline]
 pub(crate) fn with_step_pool_batch<R>(f: impl FnOnce(&mut StepPoolBatch<'_>) -> R) -> R {
     let mut f = Some(f);
     match STEP_POOL.try_with(|p| {
         let mut batch = StepPoolBatch {
-            pool: Some(p.borrow_mut()),
+            pool: p.try_borrow_mut().ok(),
         };
         f.take().expect("batch closure called once")(&mut batch)
     }) {
@@ -2560,9 +2560,10 @@ impl Drop for PooledState {
             let uninit: Box<MaybeUninit<StepState>> =
                 Box::from_raw(raw.cast::<MaybeUninit<StepState>>());
             let _ = STEP_POOL.try_with(|p| {
-                let mut pool = p.borrow_mut();
-                if pool.len() < STEP_POOL_CAP {
-                    pool.push(uninit);
+                if let Ok(mut pool) = p.try_borrow_mut() {
+                    if pool.len() < STEP_POOL_CAP {
+                        pool.push(uninit);
+                    }
                 }
             });
         }
@@ -9677,15 +9678,14 @@ impl StepState {
                 pcb_fast_cache_lookup(ctx_arc, nm_next, &spawns_next).map(|fa| fa.to_witness());
             return LazyPcbPrecheck::Feasible(wit);
         }
-        if pcb_feasible_cached_lookup(ctx_arc, nm_next, &spawns_next, false)
-            == Some(PcbFeasVerdict::Infeasible)
-        {
+        let cached = pcb_feasible_cached_lookup(ctx_arc, nm_next, &spawns_next, false);
+        if cached == Some(PcbFeasVerdict::Infeasible) {
             return LazyPcbPrecheck::Dead {
                 exact_infeasible: true,
                 capped: false,
             };
         }
-        if is_capped_dead() {
+        if cached != Some(PcbFeasVerdict::Feasible) && is_capped_dead() {
             return LazyPcbPrecheck::Dead {
                 exact_infeasible: false,
                 capped: false,
@@ -26583,7 +26583,9 @@ mod opt_tests {
 
     use playground_core::Game;
 
-    use super::{PooledState, SparseOut, Stage, StepState, STEP_POOL, STEP_POOL_CAP};
+    use super::{
+        with_step_pool_batch, PooledState, SparseOut, Stage, StepState, STEP_POOL, STEP_POOL_CAP,
+    };
     use crate::game::Minions;
     use crate::turn::{TurnSpec, TARGET_STAY};
 
@@ -26615,6 +26617,29 @@ mod opt_tests {
         let c_pool =
             st.lattice_child_at_pooled_same(Some(e), TARGET_STAY, st.witness(), Some(true));
         assert_eq!(c_box.digest(), c_pool.digest());
+    }
+
+    #[test]
+    fn step_pool_batch_reentrant_drop_alloc_and_nested_no_panic() {
+        let s = Minions::initial_state();
+        let st = StepState::begin(&s, 99);
+        let p_recycled = PooledState::new(st.clone());
+        let p_direct_drop = PooledState::new(st.clone());
+        let p_nested = PooledState::new(st.clone());
+        with_step_pool_batch(|batch| {
+            // Re-entrant direct Drop of an extra `PooledState` while `STEP_POOL` is mutably borrowed.
+            drop(p_direct_drop);
+            // Re-entrant allocation while `STEP_POOL` is mutably borrowed.
+            let p_alloc = PooledState::new(st.clone());
+            assert_eq!(p_alloc.digest(), st.digest());
+            drop(p_alloc);
+            // Re-entrant nested `with_step_pool_batch` falls back cleanly without panicking.
+            with_step_pool_batch(|inner| {
+                inner.recycle(p_nested);
+            });
+            batch.recycle(p_recycled);
+        });
+        STEP_POOL.with(|pool| assert!(pool.borrow().len() <= STEP_POOL_CAP));
     }
 
     #[test]

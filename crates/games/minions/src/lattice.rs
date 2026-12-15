@@ -11628,7 +11628,15 @@ impl Lattice {
                     return Ok(None);
                 }
                 LazyPcbJobPlan::NeedsWorkerProbe(probe) => {
-                    if parent_pcb_ctx_id != 0 && !self.pcb_capped_dead.is_empty() {
+                    if parent_pcb_ctx_id != 0
+                        && !self.pcb_capped_dead.is_empty()
+                        && pcb_feasible_cached_lookup(
+                            &probe.ctx,
+                            probe.nm_next,
+                            &probe.spawns_next,
+                            false,
+                        ) != Some(PcbFeasVerdict::Feasible)
+                    {
                         if let Some(child_pk) = self
                             .pcb_key_ref(p)
                             .and_then(|pk| pk.with_option(kid.choice, kid.cell))
@@ -47188,7 +47196,8 @@ mod wave28_lattice_stats_tests {
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NUM_CELLS};
     use crate::pcb::{
-        clear_pcb_fast_cache, clear_pcb_feas_cache, PcbFastAccept, PcbFastWitness,
+        clear_pcb_fast_cache, clear_pcb_feas_cache, insert_pcb_feas_cache_for_test, PcbFastAccept,
+        PcbFastWitness, PcbFeasVerdict,
     };
     use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{
@@ -48442,6 +48451,8 @@ mod wave28_lattice_stats_tests {
         // - callback NOT invoked when `fast_accepted == true`
         // - callback short-circuits with `Dead { exact_infeasible: false, capped: false }` when `fast_accepted == false`
         let _ = (saw_real_capped, k2, kid2, child_pk2);
+        clear_pcb_fast_cache();
+        clear_pcb_feas_cache();
         let mut called = false;
         let res_capped_hit = lat
             .nodes[0]
@@ -48491,6 +48502,45 @@ mod wave28_lattice_stats_tests {
             "pcb_capped_dead MUST be checked strictly AFTER fast_accepted == false"
         );
         assert!(!lat_fast.nodes[0].kids[k1].dead);
+
+        // 4) `PCB_FEAS_CACHE` `Feasible` guard: if `PCB_FEAS_CACHE` later caches `Feasible`
+        //    for `(ctx, nm, spawns)`, NEITHER `make_child` NOR `child_job` may short-circuit via
+        //    stale `pcb_capped_dead`.
+        clear_pcb_fast_cache();
+        clear_pcb_feas_cache();
+        let mut lat_feas = Lattice::new_unpooled(lat.start.clone()).unwrap();
+        assert!(lat_feas.prepare(0).unwrap());
+        lat_feas.nodes[0].state_mut().pcb_fast = None;
+        let ctx_feas = Arc::clone(lat_feas.nodes[0].state().pcb_ctx.as_ref().unwrap());
+        let ctx_id_feas = ctx_feas.ctx_id();
+        let nm1 = if kid1.choice >= PCB_NECRO_BASE_CHOICE {
+            kid1.choice - PCB_NECRO_BASE_CHOICE
+        } else {
+            lat_feas.nodes[0].state().pcb_necro_move()
+        };
+        let mut sp1 = lat_feas.nodes[0].state().spec.spawns;
+        if (1..NUM_UNITS as u8).contains(&kid1.choice) {
+            sp1[kid1.cell as usize] = kid1.choice;
+        }
+        lat_feas.pcb_capped_dead.insert((ctx_id_feas, child_pk1));
+        insert_pcb_feas_cache_for_test(&ctx_feas, nm1, &sp1, false, PcbFeasVerdict::Feasible);
+        let mut called_when_feas = false;
+        let _ = lat_feas
+            .nodes[0]
+            .state()
+            .precheck_lazy_pcb_option_with_capped(kid1.choice, kid1.cell, || {
+                called_when_feas = true;
+                true
+            });
+        assert!(
+            !called_when_feas,
+            "is_capped_dead must NOT fire when PCB_FEAS_CACHE already holds Feasible"
+        );
+        let job_feas = lat_feas.child_job(0, k1 as u16).unwrap();
+        assert!(
+            job_feas.is_some(),
+            "child_job must NOT short-circuit on stale pcb_capped_dead when PCB_FEAS_CACHE holds Feasible"
+        );
     }
 
     #[test]
