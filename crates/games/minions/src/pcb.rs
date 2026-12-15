@@ -8081,6 +8081,19 @@ fn back_shift_reach(target: Bb, max_sh: u8, enter_bb: Bb) -> Bb {
     back
 }
 
+/// Exact Galois-adjoint preimage of `0..=max_sh` post-walk shift steps:
+/// returns all walk hexes `w` (not required to lie in `enter_bb`, e.g. an E3 buff-expired
+/// ground unit stranded on Water at `u.pos`) from which `unit_walk_shift_reach_capped` can
+/// reach `target` in `0..=max_sh` steps whose landing and intermediate hexes obey `enter_bb`/`inter_pass`.
+#[inline]
+fn back_walk_shift_preimage(target: Bb, max_sh: u8, enter_bb: Bb, inter_pass: Bb) -> Bb {
+    if max_sh == 0 {
+        return target;
+    }
+    let first_dests = back_shift_reach(target & enter_bb, max_sh - 1, inter_pass);
+    target | dilate(first_dests)
+}
+
 /// Exact fast MRV bitboard check: can pairwise-distinct placements of a subset of `spawners`
 /// (with `pos(m) in doms[m]`) simultaneously cover every hex in `h_need` at distance 1?
 /// Conservatively returns `true` if `spawners.len() > 6` or node budget (`64`) is exceeded,
@@ -8333,7 +8346,12 @@ fn tighten_0portal_spawner_reaches(
                         let u = &ctx.units[sole_wi];
                         let max_sh_u =
                             eff_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
-                        let pre_h = back_shift_reach(bit(h), max_sh_u, u.enter_bb);
+                        let pre_h = back_walk_shift_preimage(
+                            bit(h),
+                            max_sh_u,
+                            u.enter_bb,
+                            u.enter_bb & !perm_occ_min,
+                        );
                         let cur_r = if fixed_pos[sole_wi] != NO_CELL {
                             bit(fixed_pos[sole_wi])
                         } else if opt_reach[sole_wi] != 0 {
@@ -13590,15 +13608,7 @@ fn solve_zero_portal_fixed(
             let mut r = u.reach_0 & st_bb;
             let max_sh = ctx.budget.c_repo + if u.attacked { ctx.budget.c_retreat } else { 0 };
             if max_sh > 0 && st_bb != 0 {
-                let mut back = st_bb;
-                for _ in 0..max_sh {
-                    let nxt = back | (dilate(back) & u.enter_bb);
-                    if nxt == back {
-                        break;
-                    }
-                    back = nxt;
-                }
-                r |= u.reach_0 & back;
+                r |= u.reach_0 & back_walk_shift_preimage(st_bb, max_sh, u.enter_bb, u.enter_bb);
             }
             r
         };
@@ -20754,6 +20764,7 @@ pub fn pcb_realize_to_moves(
         || tc[CAT3_RAISE] < ctx.budget.c_raise;
     if can_clamp && strictly_tighter {
         let mut sub_ctx = ctx.clone();
+        sub_ctx.ctx_id = next_ctx_id();
         sub_ctx.budget.c_repo = tc[CAT3_REPO];
         sub_ctx.budget.c_portal = tc[CAT3_PORTAL];
         sub_ctx.budget.c_retreat = tc[CAT3_RETREAT];
@@ -20761,6 +20772,24 @@ pub fn pcb_realize_to_moves(
         sub_ctx.budget.c_lesser = tc[CAT3_LESSER];
         sub_ctx.budget.c_far = tc[CAT3_FAR];
         sub_ctx.budget.c_raise = tc[CAT3_RAISE];
+        let sub_eff_repo = sub_ctx.budget.c_repo.min(sub_ctx.budget.phi_budget);
+        let sub_eff_portal = sub_ctx.budget.c_portal.min(sub_ctx.budget.phi_budget);
+        sub_ctx.forced_spawns = [0u8; NUM_CELLS];
+        for u in &mut sub_ctx.units {
+            if u.is_necro {
+                u.forced_stay = u.in_combat || !u.can_move;
+            } else {
+                let can_exile_u = !u.doomed;
+                u.forced_stay = u.in_combat
+                    && sub_eff_repo == 0
+                    && (sub_ctx.budget.c_retreat == 0 || !u.attacked)
+                    && sub_eff_portal == 0
+                    && !can_exile_u;
+                if u.forced_stay {
+                    sub_ctx.forced_spawns[u.pos as usize] = u.utype.0;
+                }
+            }
+        }
         let sub_raw = solve_pcb_internal(&sub_ctx, necro_move, spawns, true, true);
         for (real, _, moves) in &sub_raw {
             if real == target
@@ -20996,8 +21025,9 @@ mod tests {
     };
     use crate::map::{dist, idx, N, NO_CELL, NUM_CELLS};
     use crate::spells::{
-        SpawnGrant, SpellId, SpellState, BANNER_STICKY, DUR_FROZEN_SYM, DUR_LUMBERING,
-        DUR_SHACKLE, DUR_WING_CLIP, FULL_46_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
+        SpawnGrant, SpellId, SpellState, BANNER_STICKY, DUR_DOOM_SHIFT, DUR_FROZEN_SYM,
+        DUR_LUMBERING, DUR_SHACKLE, DUR_WING_CLIP, FULL_46_SPELL_MASK, WAVE2_SPELL_MASK,
+        WAVE3_SPELL_MASK,
     };
     use crate::turn::{offset_index, NO_MOVE};
     use crate::units::{
@@ -30000,6 +30030,20 @@ mod tests {
     /// boards (complete & partial), asserting 0 diffs against frozen `3bf4fdb` digests!
     #[test]
     fn wave22_end_to_end_hash_parity_oracle_and_frozen640() {
+        let v_idx = |v: PcbFeasVerdict| -> usize {
+            match v {
+                PcbFeasVerdict::Feasible => 0,
+                PcbFeasVerdict::Infeasible => 1,
+                PcbFeasVerdict::Capped => 2,
+            }
+        };
+        // Per-bucket `[old_v][new_v]` counts (0=F, 1=I, 2=C) + same-verdict plan/move diffs.
+        let mut fp_mat = [[0usize; 3]; 3];
+        let mut fc_mat = [[0usize; 3]; 3];
+        let mut oc_mat = [[0usize; 3]; 3];
+        let mut op_mat = [[0usize; 3]; 3];
+        let mut same_v_plan_diff = [0usize; 4];
+
         let mut h_frozen_partial: u64 = 0xcbf2_9ce4_8422_2325;
         let mut h_frozen_complete: u64 = 0xcbf2_9ce4_8422_2325;
         let mut frozen_count = 0usize;
@@ -30018,7 +30062,28 @@ mod tests {
                 PARTIAL_PIN_BUDGET,
                 0,
             );
-            h_frozen_partial = fnv64_bytes(h_frozen_partial, format!("{:?}", (vp, &rp)).as_bytes());
+            let fp_str = format!("{:?}", (vp, &rp));
+            h_frozen_partial = fnv64_bytes(h_frozen_partial, fp_str.as_bytes());
+            set_w29_pcb_enabled(false);
+            clear_pcb_feas_cache();
+            clear_pcb_fast_cache();
+            clear_type_sol_cache();
+            let (vp_old, rp_old, _, _) = solve_pcb_internal_mode_depth(
+                ctx,
+                nm,
+                sp,
+                false,
+                false,
+                EmitMode::FullWithMoves,
+                0,
+                PARTIAL_PIN_BUDGET,
+                0,
+            );
+            set_w29_pcb_enabled(true);
+            fp_mat[v_idx(vp_old)][v_idx(vp)] += 1;
+            if vp_old == vp && format!("{:?}", (vp_old, &rp_old)) != fp_str {
+                same_v_plan_diff[0] += 1;
+            }
             clear_pcb_feas_cache();
             clear_pcb_fast_cache();
             clear_type_sol_cache();
@@ -30033,8 +30098,28 @@ mod tests {
                 0,
                 0,
             );
-            h_frozen_complete =
-                fnv64_bytes(h_frozen_complete, format!("{:?}", (vc, &rc)).as_bytes());
+            let fc_str = format!("{:?}", (vc, &rc));
+            h_frozen_complete = fnv64_bytes(h_frozen_complete, fc_str.as_bytes());
+            set_w29_pcb_enabled(false);
+            clear_pcb_feas_cache();
+            clear_pcb_fast_cache();
+            clear_type_sol_cache();
+            let (vc_old, rc_old, _, _) = solve_pcb_internal_mode_depth(
+                ctx,
+                nm,
+                sp,
+                true,
+                false,
+                EmitMode::FullWithMoves,
+                0,
+                0,
+                0,
+            );
+            set_w29_pcb_enabled(true);
+            fc_mat[v_idx(vc_old)][v_idx(vc)] += 1;
+            if vc_old == vc && format!("{:?}", (vc_old, &rc_old)) != fc_str {
+                same_v_plan_diff[1] += 1;
+            }
             frozen_count += 1;
         };
 
@@ -30453,8 +30538,25 @@ mod tests {
                 verify_moves_on_state(&s, &ctx, nm, &sp, &rc[0].0, &rc[0].2)
                     .expect("oracle2200 complete emitted moves must replay cleanly");
             }
-            h_oracle_complete =
-                fnv64_bytes(h_oracle_complete, format!("{:?}", (vc, &rc)).as_bytes());
+            let oc_str = format!("{:?}", (vc, &rc));
+            h_oracle_complete = fnv64_bytes(h_oracle_complete, oc_str.as_bytes());
+            set_w29_pcb_enabled(false);
+            let (vc_old, rc_old, _, _) = solve_pcb_internal_mode_depth(
+                &ctx,
+                nm,
+                &sp,
+                true,
+                false,
+                EmitMode::FullWithMoves,
+                0,
+                0,
+                0,
+            );
+            set_w29_pcb_enabled(true);
+            oc_mat[v_idx(vc_old)][v_idx(vc)] += 1;
+            if vc_old == vc && format!("{:?}", (vc_old, &rc_old)) != oc_str {
+                same_v_plan_diff[2] += 1;
+            }
             let (vp, rp, _, _) = solve_pcb_internal_mode_depth(
                 &ctx,
                 NO_MOVE,
@@ -30471,13 +30573,45 @@ mod tests {
                 PcbFeasVerdict::Infeasible,
                 "oracle2200 partial trial={trial} must never return false Infeasible"
             );
-            h_oracle_partial = fnv64_bytes(h_oracle_partial, format!("{:?}", (vp, &rp)).as_bytes());
+            let op_str = format!("{:?}", (vp, &rp));
+            h_oracle_partial = fnv64_bytes(h_oracle_partial, op_str.as_bytes());
+            set_w29_pcb_enabled(false);
+            let (vp_old, rp_old, _, _) = solve_pcb_internal_mode_depth(
+                &ctx,
+                NO_MOVE,
+                &sp,
+                false,
+                false,
+                EmitMode::FullWithMoves,
+                0,
+                PARTIAL_PIN_BUDGET,
+                0,
+            );
+            set_w29_pcb_enabled(true);
+            op_mat[v_idx(vp_old)][v_idx(vp)] += 1;
+            if vp_old == vp && format!("{:?}", (vp_old, &rp_old)) != op_str {
+                same_v_plan_diff[3] += 1;
+            }
             oracle_count += 1;
         }
         assert_eq!(oracle_count, 2200);
+        let fmt_mat = |m: [[usize; 3]; 3], plan_d: usize| {
+            format!(
+                "F->(F:{},I:{},C:{}) I->(F:{},I:{},C:{}) C->(F:{},I:{},C:{}) same_v_plan_diff={plan_d}",
+                m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2]
+            )
+        };
         eprintln!(
             "[wave22_e2e_hash] frozen640=(partial=0x{h_frozen_partial:016x}, complete=0x{h_frozen_complete:016x}) \
-             oracle2200=(complete=0x{h_oracle_complete:016x}, partial=0x{h_oracle_partial:016x})"
+             oracle2200=(complete=0x{h_oracle_complete:016x}, partial=0x{h_oracle_partial:016x})\n  \
+             frozen640_partial:  {}\n  \
+             frozen640_complete: {}\n  \
+             oracle2200_complete:{}\n  \
+             oracle2200_partial: {}",
+            fmt_mat(fp_mat, same_v_plan_diff[0]),
+            fmt_mat(fc_mat, same_v_plan_diff[1]),
+            fmt_mat(oc_mat, same_v_plan_diff[2]),
+            fmt_mat(op_mat, same_v_plan_diff[3]),
         );
         // Ground-truth deterministic Wave-29 digests (exact 0-usable-Cat-3 anchor resolution +
         // native-spawner reach tightening + exact additive lower-bound proofs + combine_type_fronts
@@ -32463,6 +32597,9 @@ mod tests {
         let mut new_bc_calls = 0u64;
         let mut old_af_fails = 0u64;
         let mut new_af_fails = 0u64;
+        let mut oracle_checked = 0usize;
+        let mut oracle_infeas = 0usize;
+        let mut oracle_capped = 0usize;
 
         // 2,500 distinct boards x 21 partial probes = 52,500 `0-usable-Cat-3` probes!
         for board_i in 0..2500usize {
@@ -32656,6 +32793,22 @@ mod tests {
                         old_capped += 1;
                         if v_new == PcbFeasVerdict::Infeasible {
                             capped_to_infeas += 1;
+                            clear_pcb_feas_cache();
+                            clear_pcb_fast_cache();
+                            set_w29_pcb_enabled(false);
+                            let v_ora = pcb_feasible_uncapped_tri(&ctx, nm, &sp);
+                            set_w29_pcb_enabled(true);
+                            assert_ne!(
+                                v_ora,
+                                PcbFeasVerdict::Feasible,
+                                "ORACLE VIOLATION: old-Capped -> new-Infeasible was Feasible under frozen uncapped oracle! board={board_i} probe={probe_i} nm={nm}"
+                            );
+                            oracle_checked += 1;
+                            if v_ora == PcbFeasVerdict::Infeasible {
+                                oracle_infeas += 1;
+                            } else {
+                                oracle_capped += 1;
+                            }
                         } else if v_new == PcbFeasVerdict::Feasible {
                             capped_to_feas += 1;
                             clear_pcb_feas_cache();
@@ -32787,6 +32940,7 @@ mod tests {
             "[w29_zero_cat3_50k_diff] probes={total_probes} gt_boards={gt_boards} | \
              old=(F:{old_feas}, I:{old_infeas}, C:{old_capped}) -> new=(F:{new_feas}, I:{new_infeas}, C:{new_capped}) | \
              capped_converted={conv_total}/{old_capped} ({conv_pct:.2}%: ->Infeas={capped_to_infeas}, ->Feas={capped_to_feas}, replayed_ok={new_feas_replayed}) | \
+             oracle_oldC_newI=(checked:{oracle_checked}, feas:0, infeas:{oracle_infeas}, capped:{oracle_capped}) | \
              feas_to_infeas=0 feas_to_capped=(t1:{feas_to_capped_t1}, esc:{feas_to_capped_esc}) | \
              build_compile: {old_bc_calls} -> {new_bc_calls} (-{bc_cut_pct:.1}%) | \
              anchor_free_fails: {old_af_fails} -> {new_af_fails} (-{af_cut_pct:.1}%) | \
@@ -32798,6 +32952,7 @@ mod tests {
         assert!(old_capped >= 5_000, "expected >= 5,000 old Capped probes, got {old_capped}");
         assert!(conv_pct >= 90.0, "expected >= 90% of old 0-Cat-3 Capped converted, got {conv_pct:.2}%");
         assert_eq!(new_feas_replayed, capped_to_feas);
+        assert_eq!(oracle_checked, capped_to_infeas);
     }
 
     /// Wave-29 Track B Gate #2 (`#1068` Q1 + `#1073` Q1b):
@@ -32836,6 +32991,9 @@ mod tests {
         let mut new_bc_calls = 0u64;
         let mut old_ps_calls = 0u64;
         let mut new_ps_calls = 0u64;
+        let mut oracle_checked = 0usize;
+        let mut oracle_infeas = 0usize;
+        let mut oracle_capped = 0usize;
         let mut old_ns = 0u128;
         let mut new_ns = 0u128;
 
@@ -32962,6 +33120,23 @@ mod tests {
                         old_capped += 1;
                         if v_new == PcbFeasVerdict::Infeasible {
                             capped_to_infeas += 1;
+                            clear_pcb_feas_cache();
+                            clear_pcb_fast_cache();
+                            clear_type_sol_cache();
+                            set_w29_pcb_enabled(false);
+                            let v_ora = pcb_feasible_uncapped_tri(&ctx, nm, &sp);
+                            set_w29_pcb_enabled(true);
+                            assert_ne!(
+                                v_ora,
+                                PcbFeasVerdict::Feasible,
+                                "ORACLE VIOLATION (Cat-3/Portal): old-Capped -> new-Infeasible was Feasible under frozen uncapped oracle! board={board_i} probe={probe_i} with_portal={with_portal} nm={nm}"
+                            );
+                            oracle_checked += 1;
+                            if v_ora == PcbFeasVerdict::Infeasible {
+                                oracle_infeas += 1;
+                            } else {
+                                oracle_capped += 1;
+                            }
                         } else if v_new == PcbFeasVerdict::Feasible {
                             capped_to_feas += 1;
                             clear_pcb_feas_cache();
@@ -32991,6 +33166,7 @@ mod tests {
             "[w29_cat3_combine_portal_10k_diff] probes={total_probes} | \
              old=(F:{old_feas}, I:{old_infeas}, C:{old_capped}) -> new=(F:{new_feas}, I:{new_infeas}, C:{new_capped}) | \
              capped_converted={}/{} ({conv_pct:.2}%: ->Infeas={capped_to_infeas}, ->Feas={capped_to_feas}, replayed_ok={new_feas_replayed}) | \
+             oracle_oldC_newI=(checked:{oracle_checked}, feas:0, infeas:{oracle_infeas}, capped:{oracle_capped}) | \
              feas_to_infeas=0 feas_to_capped=(t1:{feas_to_capped_t1}, esc:{feas_to_capped_esc}) | \
              build_compile: {old_bc_calls} -> {new_bc_calls} (-{bc_cut_pct:.1}%) | \
              portal_solve: {old_ps_calls} -> {new_ps_calls} (-{ps_cut_pct:.1}%) | \
@@ -33002,5 +33178,355 @@ mod tests {
         );
         assert!(total_probes >= 10_000);
         assert_eq!(new_feas_replayed, capped_to_feas);
+        assert_eq!(oracle_checked, capped_to_infeas);
+    }
+
+    /// Wave-29 audit test (`#1108` #1 & #2):
+    /// 1. E3 buff-expiry ground unit stranded on Water (`!has(u.enter_bb, u.pos)`, `has(u.reach_0, u.pos)`)
+    ///    shifting 1 step onto adjacent Land via `Reposition` — verifies `back_walk_shift_preimage`
+    ///    in both `tighten_0portal_spawner_reaches` Direction A and `solve_zero_portal_fixed` never
+    ///    strips `u.pos` (zero false `Infeasible`, full move replay verified).
+    /// 2. `pcb_realize_to_moves` tighter-budget `sub_ctx` fallback refreshes `ctx_id` (zero TLS
+    ///    cache aliasing) and recomputes `u.forced_stay` / `forced_spawns` under clamped budget.
+    #[test]
+    fn w29_e3_water_stranded_reposition_and_subctx_fallback() {
+        // Part 1: E3 ground unit stranded on Water shifting 1 step onto adjacent Land via Reposition.
+        let mut s = make_full46_state(
+            FULL_46_SPELL_MASK,
+            0,
+            0,
+            &[(SpellId::Reposition, 1)],
+            2,
+        );
+        let n0 = idx(1, 1);
+        let u_water = idx(3, 3);
+        let dst_land = idx(4, 3);
+        s.water = bit(u_water);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, idx(8, 8));
+        // Place a ground Zombie directly on Water (simulating expired Flying buff / E3 stranding).
+        place(&mut s, 0, Unit::ZOMBIE, u_water);
+        s.pstate[u_water as usize] |= MOVED;
+        s.prime_nw_hist();
+        let combat_bb = bit(u_water);
+        let ctx = PcbCtx::new(&s, &s, combat_bb);
+        let ui = ctx
+            .units
+            .iter()
+            .position(|u| u.pos == u_water)
+            .expect("water-stranded unit must exist");
+        assert!(has(ctx.units[ui].reach_0, u_water));
+        assert!(!has(ctx.units[ui].enter_bb, u_water));
+        assert!(has(ctx.units[ui].enter_bb, dst_land));
+
+        let nm = offset_index(n0, n0).unwrap();
+        let mut sp = [0u8; NUM_CELLS];
+        sp[dst_land as usize] = Unit::ZOMBIE.0;
+
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        assert_eq!(
+            pcb_feasible_tri(&ctx, nm, &sp, false),
+            PcbFeasVerdict::Feasible,
+            "E3 water-stranded ground unit shifting to adjacent Land via Reposition must be Feasible (partial)"
+        );
+        assert!(
+            pcb_feasible_complete_checked(&s, &ctx, nm, &sp),
+            "E3 water-stranded ground unit shifting to adjacent Land via Reposition must be Feasible + replay-verified (complete)"
+        );
+        let pareto = pcb_enumerate_pareto(&s, &ctx, nm, &sp);
+        assert!(!pareto.is_empty());
+        let moves = pcb_realize_to_moves(&s, &ctx, nm, &sp, &pareto[0])
+            .expect("must compile legal Reposition moves from water to land");
+        verify_moves_on_state(&s, &ctx, nm, &sp, &pareto[0], &moves)
+            .expect("replayed moves must succeed");
+
+        // Part 2: `pcb_realize_to_moves` tighter-budget `sub_ctx` fallback with doomed in-combat unit
+        // whose `forced_stay` becomes `true` when unused `Reposition` is clamped to 0.
+        let mut s2 = make_full46_state(
+            FULL_46_SPELL_MASK,
+            2,
+            0,
+            &[(SpellId::Reposition, 1)],
+            2,
+        );
+        s2.water = 0;
+        let n0_2 = idx(1, 1);
+        let doomed_c = idx(3, 3);
+        let adj_c = idx(4, 3);
+        place(&mut s2, 0, Unit::NECROMANCER, n0_2);
+        place(&mut s2, 1, Unit::NECROMANCER, idx(8, 8));
+        place(&mut s2, 0, Unit::ZOMBIE, doomed_c);
+        s2.pstate[doomed_c as usize] |= MOVED;
+        if let Some(sp_st) = s2.spells.as_deref_mut() {
+            sp_st.unit_durs[doomed_c as usize].flags |= 1 << DUR_DOOM_SHIFT; // ImpendingDoom -> doomed (cannot exile)
+            sp_st.has_any_dur = true;
+        }
+        s2.prime_nw_hist();
+        let ctx2 = PcbCtx::new(&s2, &s2, bit(doomed_c));
+        let du = ctx2.units.iter().find(|u| u.pos == doomed_c).unwrap();
+        assert!(du.doomed && !du.forced_stay, "unclamped ctx2 has Reposition so forced_stay == false");
+        let nm2 = offset_index(n0_2, n0_2).unwrap();
+        let mut sp_bad = [0u8; NUM_CELLS];
+        sp_bad[adj_c as usize] = Unit::ZOMBIE.0;
+        // Requesting a 0-spell realization when the doomed unit moved off `doomed_c` is impossible
+        // once Reposition is clamped to 0 (forced_stay becomes true!), so `pcb_realize_to_moves`
+        // must reject it instead of aliasing or violating `forced_stay`!
+        let zero_target = PcbRealization::from_parts([0; NUM_CAT3], 0, ctx2.reinf_0, 0);
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        assert!(
+            pcb_realize_to_moves(&s2, &ctx2, nm2, &sp_bad, &zero_target).is_err(),
+            "clamped 0-spell target must reject moving doomed in-combat unit off its hex"
+        );
+        // Conversely, keeping the doomed unit on `doomed_c` and spawning a fresh Zombie on `adj_c`
+        // with 2 gold succeeds cleanly via 0-spell realization!
+        let mut sp_ok = [0u8; NUM_CELLS];
+        sp_ok[doomed_c as usize] = Unit::ZOMBIE.0;
+        sp_ok[adj_c as usize] = Unit::ZOMBIE.0;
+        let zero_target_ok = PcbRealization::from_parts([0; NUM_CAT3], 2, ctx2.reinf_0, 0);
+        let m2 = pcb_realize_to_moves(&s2, &ctx2, nm2, &sp_ok, &zero_target_ok)
+            .expect("clamped 0-spell target keeping doomed unit at doomed_c must succeed");
+        verify_moves_on_state(&s2, &ctx2, nm2, &sp_ok, &zero_target_ok, &m2)
+            .expect("0-spell realization must replay cleanly");
+    }
+
+    /// Wave-29 audit test (`#1107` #2):
+    /// >= 12,000 randomized single-type instances across ALL 6 `MatchWeights::exact_min_*`
+    /// profiles (`gold`, `shifts`, `repo`, `adj_far`, `far`, `phi`) comparing `solve_single_type`
+    /// (with all fast paths active: `ns==0`, `nw==0`, FP3 `ns==1`, FP4 `ns==2`, `ns>=3`) against
+    /// plain MCMF (`solve_single_type_ref_3bf4fdb`, zero fast paths) — asserting exact feasibility
+    /// parity AND exact minimum objective equality on every instance!
+    #[test]
+    fn w29_exact_min_weights_vs_plain_mcmf_12k_diff() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x2929_EACC_7001_0001);
+        let types = [
+            Unit::ZOMBIE,
+            Unit::SKELETON,
+            Unit::WARG,
+            Unit::GHOST,
+            Unit::SERPENT,
+        ];
+        let spells_pool = [
+            SpellId::Reposition,
+            SpellId::Retreat,
+            SpellId::Spawn,
+            SpellId::LesserSpawn,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+        ];
+        let mut ref_mcmf = RefMiniMcmf3bf4fdb::new_scratch();
+        let mut scratch = PcbSolverScratch::new();
+        let mut total_q = 0usize;
+        let mut by_ns = [0usize; 4]; // 0, 1, 2, >=3
+        let mut feas_q = 0usize;
+
+        for trial in 0..700u32 {
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            for &sid in &spells_pool {
+                let cnt = rng.gen_range(0..=2u8);
+                if cnt > 0 {
+                    hand.push((sid, cnt));
+                }
+            }
+            let money = rng.gen_range(0..=8u16);
+            let reinf_z = rng.gen_range(0..=2u8);
+            let mana = rng.gen_range(0..=4i8);
+            let mut s = make_full46_state(FULL_46_SPELL_MASK, money, reinf_z, &hand, mana);
+            s.water = 0;
+            if trial % 4 == 0 {
+                s.necros[0] = NECRO_MOUNTED;
+            }
+            if trial % 5 == 0 {
+                s.water |= bit(idx(rng.gen_range(1..=5), rng.gen_range(1..=5)));
+            }
+            s.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] =
+                rng.gen_range(0..=2u8);
+            s.reinforcements[0][Unit::SERPENT.reinforcement_slot().unwrap()] =
+                rng.gen_range(0..=1u8);
+
+            let n0 = idx(rng.gen_range(1..=3), rng.gen_range(1..=3));
+            let n1 = idx(rng.gen_range(6..=8), rng.gen_range(6..=8));
+            s.water &= !(bit(n0) | bit(n1));
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let mut used = bit(n0) | bit(n1);
+
+            let mut combat_bb: Bb = 0;
+            for _ in 0..rng.gen_range(2..=5usize) {
+                let c = idx(rng.gen_range(0..=5), rng.gen_range(0..=5));
+                if has(used, c) {
+                    continue;
+                }
+                let u = types[rng.gen_range(0..types.len())];
+                if !s.buyable_stats(u).flying {
+                    s.water &= !bit(c);
+                }
+                place(&mut s, 0, u, c);
+                used |= bit(c);
+                if rng.gen_bool(0.35) {
+                    combat_bb |= bit(c);
+                    if rng.gen_bool(0.55) {
+                        s.pstate[c as usize] |= ATTACKED;
+                    }
+                }
+            }
+            let c_enemy = idx(rng.gen_range(1..=6), rng.gen_range(1..=6));
+            if !has(used, c_enemy) {
+                s.water &= !bit(c_enemy);
+                place(&mut s, 1, Unit::SKELETON, c_enemy);
+            }
+            let mut ctx = PcbCtx::new(&s, &s, combat_bb);
+            for u in &mut ctx.units {
+                if !u.is_necro && rng.gen_bool(0.30) {
+                    u.has_blink = true;
+                    u.exhausted = false;
+                    u.forced_stay = false;
+                }
+            }
+            let necro_final = if rng.gen_bool(0.5) { NO_CELL } else { n0 };
+            let mut fixed_pos = [NO_CELL; MAX_UNITS];
+            let mut opt_reach = [0 as Bb; MAX_UNITS];
+            let mut perm_occ = ctx.e_keep;
+            if necro_final != NO_CELL {
+                perm_occ |= bit(necro_final);
+            }
+            for (i, u) in ctx.units.iter().enumerate() {
+                if u.is_necro {
+                    fixed_pos[i] = necro_final;
+                } else if u.forced_stay {
+                    fixed_pos[i] = u.pos;
+                    perm_occ |= bit(u.pos);
+                } else {
+                    opt_reach[i] = u.reach_0;
+                }
+            }
+            let spawn_grant_mask: u128 = if ctx.budget.c_spawn > 0 && ctx.units.len() > 1 {
+                1u128 << rng.gen_range(0..ctx.units.len())
+            } else {
+                0
+            };
+            let cover = compute_cover_masks(&ctx, spawn_grant_mask, &fixed_pos, &opt_reach, None);
+            let pinned_walk = [NO_CELL; MAX_UNITS];
+
+            let mut sp = [0u8; NUM_CELLS];
+            let mut s_mask_all = 0 as Bb;
+            let n_targets = rng.gen_range(1..=5usize);
+            for _ in 0..n_targets {
+                let c = idx(rng.gen_range(0..=5), rng.gen_range(0..=5));
+                if !has(perm_occ | s_mask_all, c) {
+                    let ut = types[rng.gen_range(0..types.len())];
+                    if has(ctx.type_allowed_final_bb[ut.index()], c) {
+                        sp[c as usize] = ut.0;
+                        s_mask_all |= bit(c);
+                    }
+                }
+            }
+            let groups = group_types(&ctx, &sp, s_mask_all);
+            let c_repo = ctx.budget.c_repo;
+            let exact_profiles: [(&str, MatchWeights); 6] = [
+                ("exact_min_gold", MatchWeights::exact_min_gold(c_repo)),
+                ("exact_min_shifts", MatchWeights::exact_min_shifts(c_repo)),
+                ("exact_min_repo", MatchWeights::exact_min_repo(c_repo)),
+                ("exact_min_adj_far", MatchWeights::exact_min_adj_far(c_repo)),
+                ("exact_min_far", MatchWeights::exact_min_far(c_repo)),
+                ("exact_min_phi", MatchWeights::exact_min_phi(c_repo)),
+            ];
+
+            let has_non_exilable_attacked = ctx.budget.c_retreat > 0
+                && ctx
+                    .units
+                    .iter()
+                    .enumerate()
+                    .any(|(i, u)| !u.is_necro && u.attacked && !ctx.can_exile_unit(i));
+
+            for &ut in groups.active_types() {
+                let w_sl = groups.w_slice(ut);
+                let s_sl = groups.s_slice(ut);
+                for is_complete in [false, true] {
+                    for (pi, &(pname, ref w)) in exact_profiles.iter().enumerate() {
+                        if (pi == 2 || pi == 5) && has_non_exilable_attacked {
+                            continue;
+                        }
+                        scratch.type_sol_cache.clear();
+                        let actual = solve_single_type(
+                            &ctx,
+                            ut,
+                            w_sl,
+                            s_sl,
+                            &cover,
+                            spawn_grant_mask,
+                            &fixed_pos,
+                            &opt_reach,
+                            &pinned_walk,
+                            perm_occ,
+                            s_mask_all,
+                            is_complete,
+                            w,
+                            &mut scratch.mcmf,
+                            &mut scratch.type_sol_cache,
+                        );
+                        let expected = solve_single_type_ref_3bf4fdb(
+                            &ctx,
+                            ut,
+                            w_sl,
+                            s_sl,
+                            &cover,
+                            spawn_grant_mask,
+                            &fixed_pos,
+                            &opt_reach,
+                            &pinned_walk,
+                            perm_occ,
+                            s_mask_all,
+                            is_complete,
+                            w,
+                            &mut ref_mcmf,
+                        );
+                        assert_eq!(
+                            actual.is_some(),
+                            expected.is_some(),
+                            "exact_min feasibility mismatch trial={trial} ut={ut:?} ns={} nw={} complete={is_complete} prof={pname}",
+                            s_sl.len(),
+                            w_sl.len(),
+                        );
+                        if let (Some(a), Some(e)) = (actual, expected) {
+                            feas_q += 1;
+                            let obj = |ts: &TypeSolution| -> u32 {
+                                match pi {
+                                    0 => u32::from(ts.gold_spent),
+                                    1 => u32::from(ts.repo_steps) + u32::from(ts.retreat_steps),
+                                    2 => u32::from(ts.repo_steps),
+                                    3 => u32::from(ts.adj_grants) + u32::from(ts.far_grants),
+                                    4 => u32::from(ts.far_grants),
+                                    _ => {
+                                        u32::from(ts.repo_steps)
+                                            + u32::from(ts.far_grants)
+                                            + u32::from(ts.raise_d1)
+                                            + u32::from(ts.raise_d2)
+                                    }
+                                }
+                            };
+                            let oa = obj(&a);
+                            let oe = obj(&e);
+                            assert_eq!(
+                                oa,
+                                oe,
+                                "EXACT_MIN OPTIMUM MISMATCH trial={trial} ut={ut:?} ns={} nw={} complete={is_complete} prof={pname}: fast={oa} mcmf={oe} | a={a:?} e={e:?}",
+                                s_sl.len(),
+                                w_sl.len(),
+                            );
+                        }
+                        by_ns[s_sl.len().min(3)] += 1;
+                        total_q += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "[w29_exact_min_vs_plain_mcmf] queries={total_q} feas={feas_q} by_ns=(0:{}, 1:{}, 2:{}, >=3:{}) mismatches=0",
+            by_ns[0], by_ns[1], by_ns[2], by_ns[3]
+        );
+        assert!(total_q >= 12_000, "expected >= 12,000 exact_min queries, got {total_q}");
+        assert!(by_ns[1] >= 1_000 && by_ns[2] >= 500 && by_ns[3] >= 100);
     }
 }
