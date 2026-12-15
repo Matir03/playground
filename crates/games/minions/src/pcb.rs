@@ -4980,7 +4980,7 @@ thread_local! {
     #[cfg(test)]
     static W34_MRV_PROJ_REFUTED: Cell<u64> = const { Cell::new(0) };
     #[cfg(test)]
-    static W34_PORTAL_EXACT_INFEAS_ENABLED: Cell<bool> = const { Cell::new(true) };
+    static W34_PORTAL_EXACT_INFEAS_ENABLED: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static W34_PORTAL_EXACT_INFEAS_HITS: Cell<u64> = const { Cell::new(0) };
     #[cfg(test)]
@@ -5022,7 +5022,7 @@ fn w34_portal_exact_infeas_enabled() -> bool {
 #[cfg(not(test))]
 #[inline]
 const fn w34_portal_exact_infeas_enabled() -> bool {
-    true
+    false
 }
 
 #[cfg(test)]
@@ -9513,10 +9513,12 @@ fn solve_single_type_slow(
                 }
             }
         } else {
-            debug_assert!(s_hexes.windows(2).all(|w| w[0] < w[1]));
             let mut s_bb_all_t: Bb = 0;
             let mut cell_to_j = [0u8; NUM_CELLS];
+            let mut prev_h: i16 = -1;
             for (j, &h) in s_hexes.iter().enumerate() {
+                assert!(i16::from(h) > prev_h, "s_hexes must be strictly ascending");
+                prev_h = i16::from(h);
                 s_bb_all_t |= bit(h);
                 cell_to_j[h as usize] = j as u8;
             }
@@ -16870,11 +16872,13 @@ fn solve_single_type_zero_cat3(
     }
 
     debug_assert!(nw <= 64 && ns <= 64);
-    debug_assert!(s_hexes.windows(2).all(|w| w[0] < w[1]));
     let occ_now = s_mask_all | perm_occ;
     let mut s_bb_t: Bb = 0;
     let mut cell_to_j = [0u8; NUM_CELLS];
+    let mut prev_h: i16 = -1;
     for (j, &h) in s_hexes.iter().enumerate() {
+        assert!(i16::from(h) > prev_h, "s_hexes must be strictly ascending");
+        prev_h = i16::from(h);
         s_bb_t |= bit(h);
         cell_to_j[h as usize] = j as u8;
     }
@@ -43378,7 +43382,7 @@ mod tests {
         let mut extra_pruned_pairs = 0usize;
         let mut false_prunes = 0usize;
 
-        for trial in 0..160usize {
+        for trial in 0..2600usize {
             let mut s = make_wave2_state(8, 3, &[], 0);
             s.water = 0;
             let n0 = idx(rng.gen_range(1..=4), rng.gen_range(1..=4));
@@ -43387,7 +43391,7 @@ mod tests {
             place(&mut s, 1, Unit::NECROMANCER, e0);
             let mut occ: Bb = bit(n0) | bit(e0);
 
-            // Place 1..=3 movable native spawners (`Initiate`/`Ghost` patched to `native_spawn`)
+            // Place 1..=3 movable native spawners (`Serpent` patched to `native_spawn`)
             // so `1 <= n_mov <= 6` triggers MRV domain/cover projection!
             let n_sp = rng.gen_range(1..=3);
             for _ in 0..n_sp {
@@ -43406,9 +43410,6 @@ mod tests {
             }
             ctx.refresh_content_hash();
 
-            // Commit 2..=3 must-fresh Zombie targets so `h_need != 0` constrains movable spawners!
-            let mut sp = [0u8; NUM_CELLS];
-            let mut s_mask: Bb = 0;
             let sp_ring = cells(
                 ctx.units
                     .iter()
@@ -43420,73 +43421,107 @@ mod tests {
             if sp_ring.len() < 2 {
                 continue;
             }
-            let n_pick = rng.gen_range(2..=3).min(sp_ring.len());
-            for _ in 0..n_pick {
-                let h = sp_ring[rng.gen_range(0..sp_ring.len())];
-                if has(s_mask, h) {
+            // Test 4 target subsets per board (~10,400 parent states total!).
+            for _sub in 0..4usize {
+                let mut sp = [0u8; NUM_CELLS];
+                let mut s_mask: Bb = 0;
+                let n_pick = rng.gen_range(2..=3).min(sp_ring.len());
+                for _ in 0..n_pick {
+                    let h = sp_ring[rng.gen_range(0..sp_ring.len())];
+                    if has(s_mask, h) {
+                        continue;
+                    }
+                    sp[h as usize] = Unit::ZOMBIE.0;
+                    s_mask |= bit(h);
+                }
+                if s_mask == 0 {
                     continue;
                 }
-                sp[h as usize] = Unit::ZOMBIE.0;
-                s_mask |= bit(h);
-            }
-            let nm = if rng.gen_bool(0.5) {
-                NO_MOVE
-            } else {
-                offset_index(n0, n0).unwrap()
-            };
+                let nm = if rng.gen_bool(0.5) {
+                    NO_MOVE
+                } else {
+                    offset_index(n0, n0).unwrap()
+                };
 
-            let mut cands_off = [FULL & !ctx.e_keep & !s_mask; NUM_UNITS];
-            let mut cands_on = cands_off;
-            set_w34_mrv_proj_enabled(false);
-            let ok_off = pcb_filter_parent_union_reachable(&ctx, nm, &sp, &mut cands_off);
-            set_w34_mrv_proj_enabled(true);
-            let ok_on = pcb_filter_parent_union_reachable(&ctx, nm, &sp, &mut cands_on);
-            parents_checked += 1;
+                let mut cands_off = [FULL & !ctx.e_keep & !s_mask; NUM_UNITS];
+                let mut cands_on = cands_off;
+                set_w34_mrv_proj_enabled(false);
+                let ok_off = pcb_filter_parent_union_reachable(&ctx, nm, &sp, &mut cands_off);
+                set_w34_mrv_proj_enabled(true);
+                let ok_on = pcb_filter_parent_union_reachable(&ctx, nm, &sp, &mut cands_on);
+                parents_checked += 1;
 
-            if ok_off && !ok_on {
-                // Entire parent was refuted by MRV projection: verify infeasible with uncapped oracle!
-                clear_pcb_feas_cache();
-                let (v, _, _, _) = solve_pcb_internal_mode_depth(
-                    &ctx,
-                    nm,
-                    &sp,
-                    false,
-                    false,
-                    EmitMode::FeasibleOnly,
-                    2,
-                    u32::MAX,
-                    0,
-                );
-                if v == PcbFeasVerdict::Feasible {
-                    false_prunes += 1;
-                }
-                extra_pruned_pairs += 1;
-            } else if ok_off && ok_on {
-                for ti in 1..NUM_UNITS {
-                    assert_eq!(
-                        cands_on[ti] & !cands_off[ti],
+                if ok_off && !ok_on {
+                    // Entire parent was refuted by MRV projection: verify infeasible with uncapped oracle!
+                    clear_pcb_feas_cache();
+                    let (v, _, _, _) = solve_pcb_internal_mode_depth(
+                        &ctx,
+                        nm,
+                        &sp,
+                        false,
+                        false,
+                        EmitMode::FeasibleOnly,
+                        2,
+                        u32::MAX,
                         0,
-                        "MRV projection must only narrow candidates at trial={trial} ti={ti}"
                     );
-                    let pruned = cands_off[ti] & !cands_on[ti];
-                    for h in cells(pruned) {
-                        extra_pruned_pairs += 1;
-                        let mut sp_kid = sp;
-                        sp_kid[h as usize] = ti as u8;
-                        clear_pcb_feas_cache();
-                        let (v, _, _, _) = solve_pcb_internal_mode_depth(
-                            &ctx,
-                            nm,
-                            &sp_kid,
-                            false,
-                            false,
-                            EmitMode::FeasibleOnly,
-                            2,
-                            u32::MAX,
+                    if v == PcbFeasVerdict::Feasible {
+                        false_prunes += 1;
+                    }
+                    extra_pruned_pairs += 1;
+                } else if ok_off && ok_on {
+                    // Verify EVERY narrowed candidate cell on Zombie (and on sample of other types)!
+                    for ti in 1..NUM_UNITS {
+                        assert_eq!(
+                            cands_on[ti] & !cands_off[ti],
                             0,
+                            "MRV projection must only narrow candidates at trial={trial} ti={ti}"
                         );
-                        if v == PcbFeasVerdict::Feasible {
-                            false_prunes += 1;
+                        let pruned = cands_off[ti] & !cands_on[ti];
+                        if pruned == 0 {
+                            continue;
+                        }
+                        if ti == Unit::ZOMBIE.index() {
+                            for h in cells(pruned) {
+                                extra_pruned_pairs += 1;
+                                let mut sp_kid = sp;
+                                sp_kid[h as usize] = ti as u8;
+                                clear_pcb_feas_cache();
+                                let (v, _, _, _) = solve_pcb_internal_mode_depth(
+                                    &ctx,
+                                    nm,
+                                    &sp_kid,
+                                    false,
+                                    false,
+                                    EmitMode::FeasibleOnly,
+                                    2,
+                                    u32::MAX,
+                                    0,
+                                );
+                                if v == PcbFeasVerdict::Feasible {
+                                    false_prunes += 1;
+                                }
+                            }
+                        } else {
+                            let h = pruned.trailing_zeros() as u8;
+                            extra_pruned_pairs += 1;
+                            let mut sp_kid = sp;
+                            sp_kid[h as usize] = ti as u8;
+                            clear_pcb_feas_cache();
+                            let (v, _, _, _) = solve_pcb_internal_mode_depth(
+                                &ctx,
+                                nm,
+                                &sp_kid,
+                                false,
+                                false,
+                                EmitMode::FeasibleOnly,
+                                2,
+                                u32::MAX,
+                                0,
+                            );
+                            if v == PcbFeasVerdict::Feasible {
+                                false_prunes += 1;
+                            }
                         }
                     }
                 }
@@ -43496,6 +43531,10 @@ mod tests {
         set_w34_mrv_proj_enabled(true);
         eprintln!(
             "[w34_zero_cat3_mrv_proj] parents={parents_checked} narrowed={narrowed} refuted={refuted} extra_pruned_pairs={extra_pruned_pairs} false_prunes={false_prunes}"
+        );
+        assert!(
+            parents_checked >= 10_000,
+            "expected >= 10,000 parent states, got {parents_checked}"
         );
         assert_eq!(false_prunes, 0, "0-Cat-3 MRV projection had false prunes!");
         assert!(
@@ -43765,9 +43804,10 @@ mod tests {
             }
         }
         let exact_hits = take_w34_portal_exact_infeas_hits();
-        set_w34_portal_exact_infeas_enabled(true);
+        // Restore production default (`false`: never turn `solve_with_portals` `Capped` into `Infeasible`).
+        set_w34_portal_exact_infeas_enabled(false);
         eprintln!(
-            "[w34_portal_exact_infeas_5k] queries={total_portal_queries} exact_infeas_hits={exact_hits} c_to_i_verified={c_to_i_verified} false_infeas={false_infeas} | non_0p_cap_prunes={non_0p_cap_prunes} non_0p_false_prunes={non_0p_false_prunes}"
+            "[w34_portal_exact_infeas_5k] queries={total_portal_queries} opt_in_exact_infeas_hits={exact_hits} c_to_i_verified={c_to_i_verified} false_infeas={false_infeas} | non_0p_cap_prunes={non_0p_cap_prunes} non_0p_false_prunes={non_0p_false_prunes}"
         );
         assert!(
             total_portal_queries >= 5000,
@@ -43794,7 +43834,7 @@ mod tests {
         let mut extra_pf_prunes = 0usize;
         let mut false_prunes = 0usize;
 
-        for trial in 0..300usize {
+        for trial in 0..2600usize {
             let hand = [
                 (SpellId::Reposition, rng.gen_range(0..=1) as u8),
                 (SpellId::Farspawn, rng.gen_range(0..=1) as u8),
@@ -43936,6 +43976,10 @@ mod tests {
         set_w34_pigeonhole_enabled(true);
         eprintln!(
             "[w34_pigeonhole_must_fresh_bounds] checked={checked} extra_nec_prunes={extra_nec_prunes} extra_pf_prunes={extra_pf_prunes} counter_prunes={prunes} false_prunes={false_prunes}"
+        );
+        assert!(
+            checked >= 10_000,
+            "expected >= 10,000 pigeonhole board states, got {checked}"
         );
         assert_eq!(false_prunes, 0, "pigeonhole must_fresh_cnt bounds had false prunes!");
         assert!(
