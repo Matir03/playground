@@ -3164,29 +3164,25 @@ fn refine_valid_necro_bb_sound(
     } else {
         0
     };
-    let eff_retreat = if ctx.budget.phi_budget > 0 {
-        ctx.budget.c_retreat.min(ctx.budget.phi_budget)
-    } else {
-        0
-    };
-    // 1. Trapped doomed non-Necro friendly units cannot exile and cannot vacate `u.pos`.
+    // `Retreat` is a cantrip (`phi_drop == 0`) and remains castable even when `phi_budget == 0`.
+    let eff_retreat = ctx.budget.c_retreat;
+    // 1. Forced-stay or trapped doomed non-Necro friendly units (with 0 shifts/portals) cannot vacate `u.pos`.
     for u in &ctx.units {
-        if u.is_necro || !u.doomed || !has(valid, u.pos) {
+        if u.is_necro || !has(valid, u.pos) {
             continue;
         }
-        let mut esc = u.reach_0;
-        if u.attacked && eff_retreat > 0 {
-            esc |= dilate(bit(u.pos)) & u.enter_bb;
-        }
-        for _ in 0..eff_repo {
-            let nxt = esc | (dilate(esc) & u.enter_bb);
-            if nxt == esc {
-                break;
+        if u.forced_stay {
+            valid &= !bit(u.pos);
+            if valid == 0 {
+                return 0;
             }
-            esc = nxt;
+            continue;
+        }
+        if !u.doomed || eff_repo > 0 || (u.attacked && eff_retreat > 0) {
+            continue;
         }
         let blocked = bit(u.pos) | (s_mask & !s_bb_by_type[u.utype.index()]);
-        if (esc & !blocked) == 0 {
+        if (u.reach_0 & !blocked) == 0 {
             valid &= !bit(u.pos);
             if valid == 0 {
                 return 0;
@@ -39112,11 +39108,11 @@ mod wave33_t3_tests {
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
-    use crate::bitboard::{bit, cells, has, Bb};
-    use crate::game::{MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::bitboard::{bit, cells, dilate, has, Bb};
+    use crate::game::{MinionsMove, MinionsState, ATTACKED, MOVED, PHASE_ATTACK};
     use crate::map::{NO_CELL, NUM_CELLS};
     use crate::pcb::{
-        pcb_feasible_cached_lookup, pcb_feasible_tri, pcb_valid_necro_bb, PcbFeasVerdict,
+        pcb_feasible_cached_lookup, pcb_feasible_uncapped_tri, pcb_valid_necro_bb, PcbFeasVerdict,
     };
     use crate::spells::SpellId;
     use crate::steps::{
@@ -39353,28 +39349,61 @@ mod wave33_t3_tests {
         let mut rng = ChaCha8Rng::seed_from_u64(3304);
         let mut states_checked = 0usize;
         let mut moves_checked = 0usize;
+        let mut pruned_rule1 = 0usize;
+        let mut pruned_rule2 = 0usize;
         let mut pruned_infeas = 0usize;
 
-        for trial in 0..24u64 {
+        // Stress >= 2,000 diverse PCB states and >= 10,000 Necro moves across spells, cantrips
+        // (including `phi_budget == 0` with `Retreat` / `LesserSpawn`), doomed units, and spawns,
+        // verifying 0 false prunes against exact `pcb_feasible_uncapped_tri`.
+        for trial in 0..700u64 {
             let mut s = make_spells_state(3310 + trial);
-            s.money[0] = rng.gen_range(4..20);
+            s.turn = rng.gen_range(1..12);
+            s.spawn_locked = trial % 11 == 0;
+            s.money[0] = rng.gen_range(2..24);
             if let Some(sp) = s.spells.as_mut() {
+                if trial % 7 == 0 {
+                    // Exercise `phi_budget == 0` with cantrips (`Retreat`, `LesserSpawn`) still castable.
+                    sp.mana = 0;
+                }
                 let cold = Arc::make_mut(&mut sp.cold);
-                cold.hands[0][SpellId::Farspawn.index()] = u8::from(trial % 4 == 0);
-                cold.hands[0][SpellId::RaiseZombie.index()] = u8::from(trial % 3 == 0);
-                cold.hands[0][SpellId::Reposition.index()] = u8::from(trial % 5 == 0);
-                cold.hands[0][SpellId::Portal.index()] = u8::from(trial % 6 == 0);
+                cold.hands[0][SpellId::Spawn.index()] = u8::from(trial % 5 == 0);
+                cold.hands[0][SpellId::LesserSpawn.index()] = u8::from(trial % 4 == 1);
+                cold.hands[0][SpellId::Farspawn.index()] = u8::from(trial % 6 == 0);
+                cold.hands[0][SpellId::RaiseZombie.index()] = u8::from(trial % 4 == 0);
+                cold.hands[0][SpellId::Reposition.index()] = u8::from(trial % 7 == 1);
+                cold.hands[0][SpellId::Retreat.index()] = u8::from(trial % 5 == 2);
+                cold.hands[0][SpellId::Portal.index()] = u8::from(trial % 9 == 0);
+                // Keep some trials completely Cat-3-free so Rule 1 and Rule 2 fire heavily.
+                if trial % 3 == 0 {
+                    cold.hands[0][SpellId::Reposition.index()] = 0;
+                    cold.hands[0][SpellId::Retreat.index()] = 0;
+                    cold.hands[0][SpellId::Portal.index()] = 0;
+                }
             }
-            // Occasionally mark a non-Necro friendly unit doomed to test trapped-doomed filtering.
-            if trial % 3 == 0 {
-                if let Some((fc, st_u)) = cells(s.side_bb(0)).find_map(|c| {
-                    let (sd, u) = s.piece_at(c)?;
+            // Mark 1..2 non-Necro friendly units doomed (and sometimes MOVED/ATTACKED) to exercise Rule 1.
+            if trial % 2 == 0 {
+                let mut marked = 0usize;
+                for c in cells(s.side_bb(0)) {
+                    let Some((sd, u)) = s.piece_at(c) else {
+                        continue;
+                    };
                     let st_u = s.stats_for(sd, u);
-                    (!st_u.necromancer).then_some((c, st_u))
-                }) {
+                    if st_u.necromancer {
+                        continue;
+                    }
                     if let Some(sp) = s.spells.as_mut() {
-                        sp.unit_durs[fc as usize].apply_spell(&st_u, SpellId::ImpendingDoom);
+                        sp.unit_durs[c as usize].apply_spell(&st_u, SpellId::ImpendingDoom);
                         sp.refresh_has_any_dur();
+                    }
+                    if trial % 6 == 0 {
+                        s.pstate[c as usize] |= MOVED;
+                    } else if trial % 6 == 2 {
+                        s.pstate[c as usize] |= ATTACKED;
+                    }
+                    marked += 1;
+                    if marked >= 2 {
+                        break;
                     }
                 }
             }
@@ -39388,7 +39417,12 @@ mod wave33_t3_tests {
             }
             while st.stage == Stage::Moves && !st.is_terminal() {
                 let opts = st.children();
-                st = st.child(opts[0]);
+                let pick = if trial % 4 == 0 && opts.len() > 1 {
+                    opts[rng.gen_range(0..opts.len())]
+                } else {
+                    opts[0]
+                };
+                st = st.child(pick);
             }
             while st.stage == Stage::CombatSpells && !st.is_terminal() {
                 let opts = st.spell_options();
@@ -39398,9 +39432,9 @@ mod wave33_t3_tests {
             if st.stage != Stage::PostCombatBoard {
                 continue;
             }
-            // Check both root (`only_forced_spawns == true`) and 1..3 spawn-committed children (`necro_move == NO_MOVE`).
+            // Check both root (`only_forced_spawns == true`) and 1..4 spawn-committed children (`necro_move == NO_MOVE`).
             let mut cur = st;
-            for depth in 0..=3 {
+            for depth in 0..=4 {
                 if cur.stage != Stage::PostCombatBoard || cur.pcb_necro_move() != NO_MOVE {
                     break;
                 }
@@ -39430,6 +39464,16 @@ mod wave33_t3_tests {
                 } else {
                     ctx.units[ni].reach_0 & !s_mask
                 };
+                let refined_r1 = refine_valid_necro_bb_sound(
+                    ctx,
+                    &st_ctx,
+                    raw,
+                    s_mask,
+                    &s_cnt,
+                    &s_bb_by_type,
+                    has_portal,
+                    true,
+                );
                 let refined = refine_valid_necro_bb_sound(
                     ctx,
                     &st_ctx,
@@ -39448,13 +39492,18 @@ mod wave33_t3_tests {
                     }
                     moves_checked += 1;
                     if !has(refined, dst) {
-                        let v = pcb_feasible_tri(ctx, k, &cur.spec.spawns, false);
+                        let v = pcb_feasible_uncapped_tri(ctx, k, &cur.spec.spawns);
                         assert_ne!(
                             v,
                             PcbFeasVerdict::Feasible,
                             "FALSE PRUNE on trial={trial} depth={depth} k={k} dst={dst}"
                         );
                         pruned_infeas += 1;
+                        if !has(refined_r1, dst) {
+                            pruned_rule1 += 1;
+                        } else {
+                            pruned_rule2 += 1;
+                        }
                     }
                 }
                 states_checked += 1;
@@ -39470,21 +39519,42 @@ mod wave33_t3_tests {
                 cur = cur.spell_child(ch, cell);
             }
         }
-        // Also verify deterministic pruning on BOTH rules:
-        // (1) trapped doomed non-Necro unit at a Necro-reachable hex, and
-        // (2) pigeonhole Necro-only fresh-spawn preimage union (`s_cnt[t] > w_cnt[t]`).
-        {
-            let mut s = make_spells_state(3399);
-            s.turn = 2;
+        // Targeted stress for Rule 1 (forced_stay / trapped doomed) and Rule 2 (pigeonhole Necro-only
+        // fresh-spawn preimage union, including `phi_budget == 0 && c_retreat > 0` cantrip guard).
+        for seed in 0..64u64 {
+            let mut s = make_spells_state(3399 + seed);
+            s.turn = 2 + (seed as u16 % 4);
             s.spawn_locked = false;
             s.money[0] = 20;
-            // Clear hands so `has_portal == false`, `eff_repo == 0`, `eff_retreat == 0`.
             if let Some(sp) = s.spells.as_mut() {
                 let cold = Arc::make_mut(&mut sp.cold);
                 cold.hands[0] = [0; 46];
                 cold.hands[1] = [0; 46];
+                if seed % 8 == 7 {
+                    // Cantrip Retreat at `phi_budget == 0`: Rule 2 MUST NOT prune when `c_retreat > 0`.
+                    sp.mana = 0;
+                    cold.hands[0][SpellId::Retreat.index()] = 1;
+                }
             }
-            let mut st = StepState::begin(&s, 3399);
+            // Mark non-Necro units adjacent to Necro as doomed + MOVED (or ATTACKED on cantrip seeds)
+            // so Rule 1 exercises trapped-doomed pruning cleanly without filling `necro`'s neighbors.
+            let necro_c = cells(s.side_bb(0))
+                .find(|&c| s.piece_at(c).is_some_and(|(sd, u)| s.stats_for(sd, u).necromancer));
+            if let Some(nc) = necro_c {
+                for c in cells(s.side_bb(0) & dilate(bit(nc))) {
+                    if let Some((sd, u)) = s.piece_at(c) {
+                        let st_u = s.stats_for(sd, u);
+                        if !st_u.necromancer {
+                            if let Some(sp) = s.spells.as_mut() {
+                                sp.unit_durs[c as usize].apply_spell(&st_u, SpellId::ImpendingDoom);
+                                sp.refresh_has_any_dur();
+                            }
+                            s.pstate[c as usize] |= if seed % 8 == 7 { ATTACKED } else { MOVED };
+                        }
+                    }
+                }
+            }
+            let mut st = StepState::begin(&s, 3399 + seed);
             st.ensure_turn_lists();
             for _ in 0..st.enemies.len() {
                 if st.stage != Stage::Fates {
@@ -39501,12 +39571,64 @@ mod wave33_t3_tests {
                 let &(ch, cell) = opts.first().expect("cs opt");
                 st = st.spell_child(ch, cell);
             }
-            assert_eq!(st.stage, Stage::PostCombatBoard);
-            assert_eq!(st.pcb_necro_move(), NO_MOVE);
-            let ctx = st.pcb_ctx.as_deref().expect("pcb_ctx");
-            assert!(ctx.allow_spawn);
-            let ni = ctx.necro_idx.expect("necro_idx");
+            if st.stage != Stage::PostCombatBoard || st.pcb_necro_move() != NO_MOVE {
+                continue;
+            }
+            let Some(ctx) = st.pcb_ctx.as_deref() else {
+                continue;
+            };
+            if !ctx.allow_spawn {
+                continue;
+            }
+            let Some(ni) = ctx.necro_idx else {
+                continue;
+            };
             let st_ctx = pcb_ctx_static_get(ctx);
+            // Sub-check A (Rule 1 only, forced spawns): trapped doomed non-Necro on Necro's `reach_0`.
+            {
+                let sp_arr = ctx.forced_spawns;
+                let mut s_mask: Bb = 0;
+                let mut s_cnt = [0u8; NUM_UNITS];
+                let mut s_bb_by_type = [0 as Bb; NUM_UNITS];
+                for c in 0..NUM_CELLS {
+                    let code = sp_arr[c];
+                    if code != 0 {
+                        let b = bit(c as u8);
+                        s_mask |= b;
+                        s_cnt[code as usize] = s_cnt[code as usize].saturating_add(1);
+                        s_bb_by_type[code as usize] |= b;
+                    }
+                }
+                let raw = ctx.units[ni].reach_0 & !s_mask;
+                let refined_r1 = refine_valid_necro_bb_sound(
+                    ctx,
+                    &st_ctx,
+                    raw,
+                    s_mask,
+                    &s_cnt,
+                    &s_bb_by_type,
+                    false,
+                    true,
+                );
+                states_checked += 1;
+                for k in 0..N_OFFSETS as u8 {
+                    let dst = MOVE_DEST[ctx.necro_orig as usize][k as usize];
+                    if dst == NO_CELL || !has(raw, dst) {
+                        continue;
+                    }
+                    moves_checked += 1;
+                    if !has(refined_r1, dst) {
+                        assert_ne!(
+                            pcb_feasible_uncapped_tri(ctx, k, &sp_arr),
+                            PcbFeasVerdict::Feasible,
+                            "targeted Rule-1 Necro filter false prune seed={seed} dst={dst}"
+                        );
+                        pruned_infeas += 1;
+                        pruned_rule1 += 1;
+                    }
+                }
+            }
+            // Sub-check B (Rule 2 pigeonhole): Necro-only fresh-spawn preimage union.
             let z_idx = 1usize; // Unit::ZOMBIE
             let non_necro_sp =
                 st_ctx.sp_norm_non_necro & ctx.type_spawn_enter_bb[z_idx];
@@ -39515,11 +39637,21 @@ mod wave33_t3_tests {
                 ctx.type_spawn_enter_bb[z_idx] & !non_necro_sp & !ctx.e_keep,
             )
             .collect();
-            assert!(cand_hexes.len() >= need_n);
-            cand_hexes.truncate(need_n);
+            if cand_hexes.len() < need_n {
+                continue;
+            }
             let mut sp_arr = ctx.forced_spawns;
+            let start_off = (seed as usize) % cand_hexes.len();
+            cand_hexes.rotate_left(start_off);
+            let mut placed = 0usize;
             for &h in &cand_hexes {
-                sp_arr[h as usize] = z_idx as u8;
+                if sp_arr[h as usize] == 0 {
+                    sp_arr[h as usize] = z_idx as u8;
+                    placed += 1;
+                    if placed >= need_n {
+                        break;
+                    }
+                }
             }
             let mut s_mask: Bb = 0;
             let mut s_cnt = [0u8; NUM_UNITS];
@@ -39534,6 +39666,16 @@ mod wave33_t3_tests {
                 }
             }
             let raw = ctx.units[ni].reach_0 & !s_mask;
+            let refined_r1 = refine_valid_necro_bb_sound(
+                ctx,
+                &st_ctx,
+                raw,
+                s_mask,
+                &s_cnt,
+                &s_bb_by_type,
+                false,
+                true,
+            );
             let refined = refine_valid_necro_bb_sound(
                 ctx,
                 &st_ctx,
@@ -39544,25 +39686,38 @@ mod wave33_t3_tests {
                 false,
                 false,
             );
+            states_checked += 1;
             for k in 0..N_OFFSETS as u8 {
                 let dst = MOVE_DEST[ctx.necro_orig as usize][k as usize];
-                if dst != NO_CELL && has(raw, dst) && !has(refined, dst) {
+                if dst == NO_CELL || !has(raw, dst) {
+                    continue;
+                }
+                moves_checked += 1;
+                if !has(refined, dst) {
                     assert_ne!(
-                        pcb_feasible_tri(ctx, k, &sp_arr, false),
+                        pcb_feasible_uncapped_tri(ctx, k, &sp_arr),
                         PcbFeasVerdict::Feasible,
-                        "pigeonhole Necro filter false prune at dst={dst}"
+                        "targeted Necro filter false prune seed={seed} dst={dst}"
                     );
                     pruned_infeas += 1;
+                    if !has(refined_r1, dst) {
+                        pruned_rule1 += 1;
+                    } else {
+                        pruned_rule2 += 1;
+                    }
                 }
             }
         }
         eprintln!(
-            "[w33_t3_necro_diff] states={states_checked} moves={moves_checked} pruned_infeas={pruned_infeas} false_prunes=0"
+            "[w33_t3_necro_diff] states={states_checked} moves={moves_checked} pruned_total={pruned_infeas} (rule1_trapped_doomed={pruned_rule1}, rule2_pigeonhole={pruned_rule2}) false_prunes=0"
         );
-        assert!(states_checked >= 20 && moves_checked >= 60);
         assert!(
-            pruned_infeas >= 1,
-            "expected sound Necro filter to prune >= 1 infeasible Necro move"
+            states_checked >= 2_000 && moves_checked >= 10_000,
+            "expected >=2000 states and >=10000 moves, got states={states_checked} moves={moves_checked}"
+        );
+        assert!(
+            pruned_rule1 >= 1 && pruned_rule2 >= 1,
+            "expected both rules to prune >= 1 infeasible Necro move (r1={pruned_rule1}, r2={pruned_rule2})"
         );
         // Also verify `pcb_feasible_cached_lookup` is untouched by `refine_valid_necro_bb_sound` (cache-independent).
         let _ = pcb_feasible_cached_lookup;
