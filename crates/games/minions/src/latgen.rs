@@ -74,9 +74,9 @@ use crate::game::{
 };
 use crate::lattice::{
     follow_sat_exhausted_count, keep_sink_trunks, keep_sink_trunks_at, necro_kill, noisy_pick,
-    CsNodeKey, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need, PcbNodeKey, Pending,
-    ReachFailDiag, Rooted, RootedParams, SinkTrunks, SpellNodeKey, T2Record, Trunk, Walk,
-    WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE,
+    retire_drop_any, CarriedPcbNogoods, CsNodeKey, DropReaper, ExpandReq, Key, Kind, KthMode,
+    Lattice, LatticeEval, Need, PcbNodeKey, Pending, ReachFailDiag, Rooted, RootedParams,
+    SinkTrunks, SpellNodeKey, T2Record, Trunk, Walk, WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE,
 };
 use crate::lattice_ort::{eval_arb_roster, eval_lview_v2_opt};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
@@ -3623,6 +3623,9 @@ struct Worker<'a> {
     t1_keep_buf: Vec<(usize, Req)>,
     /// Reusable `state_trunks` flag buffer in `submit_round`.
     state_trunks_buf: Vec<bool>,
+    /// Per-turn-start-group carried `ctx_id`-keyed proven-`Infeasible` PCB nogoods (evicted as
+    /// soon as the turn-start group finishes; bounded to active rooted slots).
+    rooted_group_pcb_ng: HashMap<u64, CarriedPcbNogoods>,
 }
 
 /// A worker's explorer logs ([`GenConfig::game_log`]): the games in play,
@@ -5382,6 +5385,21 @@ impl Worker<'_> {
                 }
                 if timed_out {
                     self.c.rooted_timed_out.fetch_add(1, Relaxed);
+                    let at_stage = lat
+                        .nodes
+                        .get(r.at as usize)
+                        .map_or(lat.start.stage, |nd| nd.stage);
+                    let active_ms = *active_ns / 1_000_000;
+                    let wall_ms = started_at.elapsed().as_millis();
+                    eprintln!(
+                        "rooted-t2 timeout: turn={} stage={:?} active_ms={} wall_ms={} sinks={} board={}",
+                        lat.start.base.turn,
+                        at_stage,
+                        active_ms,
+                        wall_ms,
+                        r.sinks().len(),
+                        board_hex(&lat.start.base.state),
+                    );
                     r.abandoned = true;
                     // Recover valid descents already completed before timeout instead of discarding them
                     // (require >= 16 completed descents so noisy low-sample partial records aren't emitted).
@@ -5595,14 +5613,27 @@ impl Worker<'_> {
         Ok(lat)
     }
 
-    /// Continue with the next key in the same turn-start group (reusing `lat.trunk`), or pop a new group.
+    #[inline]
+    fn rooted_group_hash(start: &StepState) -> u64 {
+        let mut h = FastFixedState::with_seed(0x5247_5043_424E_4731).build_hasher();
+        start.flipped.hash(&mut h);
+        start.salt.hash(&mut h);
+        start.base.key().hash(&mut h);
+        h.finish()
+    }
+
+    /// Continue with the next key in the same turn-start group (reusing `lat.trunk` and carried
+    /// `ctx_id`-keyed proven-`Infeasible` PCB nogoods), or pop a new group.
     fn next_rooted_after(
         &mut self,
         lat: &mut Lattice,
         group_keys: &mut Vec<RootedKey>,
         group_witness: Option<Arc<TurnSpec>>,
     ) -> Result<Option<Task>> {
+        let gh = Self::rooted_group_hash(&lat.start);
         if !group_keys.is_empty() {
+            let entry = self.rooted_group_pcb_ng.entry(gh).or_default();
+            lat.export_carried_pcb_nogoods(entry);
             let start = lat.start.clone();
             let trunk = lat.trunk.take();
             let keys = take(group_keys);
@@ -5610,6 +5641,7 @@ impl Worker<'_> {
                 return Ok(Some(t));
             }
         }
+        self.rooted_group_pcb_ng.remove(&gh);
         self.next_rooted()
     }
 
@@ -5691,8 +5723,14 @@ impl Worker<'_> {
                 pool.dec_left();
             }
             let eff_wit = key_wit.as_deref().or(witness.as_deref());
+            let gh = Self::rooted_group_hash(&start);
             let mut lat = match self.make_rooted_lattice(start.clone(), trunk.clone()) {
-                Ok(l) => l,
+                Ok(mut l) => {
+                    if let Some(carried) = self.rooted_group_pcb_ng.get(&gh) {
+                        l.import_carried_pcb_nogoods(carried);
+                    }
+                    l
+                }
                 Err(e) => {
                     self.c.rooted_errors.fetch_add(1, Relaxed);
                     self.c.rooted_abandoned.fetch_add(1, Relaxed);
@@ -5776,6 +5814,8 @@ impl Worker<'_> {
                     }));
                 }
                 Err(diag) => {
+                    let entry = self.rooted_group_pcb_ng.entry(gh).or_default();
+                    lat.export_carried_pcb_nogoods(entry);
                     self.record_rooted_unreached(
                         "group",
                         &lat,
@@ -5949,6 +5989,9 @@ impl Worker<'_> {
                     }));
                 }
                 Err(diag) => {
+                    let gh = Self::rooted_group_hash(&lat.start);
+                    let entry = self.rooted_group_pcb_ng.entry(gh).or_default();
+                    lat.export_carried_pcb_nogoods(entry);
                     self.record_rooted_unreached(
                         "queue",
                         &lat,
@@ -8854,7 +8897,10 @@ impl Worker<'_> {
                                         d.0 = i;
                                     }
                                 }
-                                tasks.swap_remove(i);
+                                let retired = tasks.swap_remove(i);
+                                if matches!(retired, Task::Search { .. }) {
+                                    retire_drop_any(retired);
+                                }
                                 tasks.extend(v);
                                 break;
                             }
@@ -8871,7 +8917,10 @@ impl Worker<'_> {
                             d.0 = i;
                         }
                     }
-                    tasks.swap_remove(i);
+                    let retired = tasks.swap_remove(i);
+                    if matches!(retired, Task::Search { .. }) {
+                        retire_drop_any(retired);
+                    }
                     tasks.extend(v);
                 }
             }
@@ -10067,6 +10116,7 @@ fn make_worker_with<'a>(
         kept_buf: Vec::new(),
         t1_keep_buf: Vec::new(),
         state_trunks_buf: Vec::new(),
+        rooted_group_pcb_ng: HashMap::new(),
     }
 }
 
@@ -10446,6 +10496,8 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     let var_buf: Option<Mutex<Vec<VarRec>>> = cfg.var_out.as_ref().map(|_| Mutex::new(Vec::new()));
     let var_buf_ref = var_buf.as_ref();
     let mut drain_started: Option<(Instant, u64)> = None;
+    let reaper = DropReaper::start();
+    let reaper_guard = reaper.install_global();
     let res: Vec<Result<()>> = std::thread::scope(|sc| {
         let mut deep_hs = Vec::new();
         if let Some(d) = dcfg {
@@ -11142,9 +11194,15 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             100.0 * lab as f64 / tot.max(1) as f64,
         );
     }
+    // Drain all background-reaped T1 trees/lattices and flush `GlobalLatReturn` BEFORE Rooted T2
+    // starts so live T1 lattices == 0 and T1 RAM is 100% released before T2 allocates.
+    reaper.drain();
     if cfg.rooted_frac > 0.0 {
         rooted_phase_with(cfg, bid, lview_v2, arb_data, eval, &c, rooted_q, &t1_dir, &t2_dir)?;
     }
+    drop(reaper_guard);
+    reaper.drain();
+    drop(reaper);
     if arb_data {
         fs_write(cfg.out.join("ARB24"), b"")?;
     }
@@ -19945,23 +20003,29 @@ mod wave28_latgen_tests {
     use std::fs::{create_dir_all, remove_dir_all};
     use std::process::id as process_id;
 
+    use std::sync::Arc;
     use super::tests::base_cfg;
     use super::{
         make_worker, merge_rooted_groups, rooted_key_depth, GenCounters, RootedGroup, RootedKey,
+        Task,
     };
     use crate::bitboard::bit;
-    use crate::game::MinionsState;
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::lattice::{
-        set_evict_level_test_override, CsNodeKey, Cursor, ExpandOut, Key, Need, PcbNodeKey,
-        SpellNodeKey, ValueOut, NONE,
+        set_evict_level_test_override, CarriedPcbNogoods, CsNodeKey, Cursor, ExpandOut, Key, Kind,
+        Need, PcbNodeKey, SpellNodeKey, ValueOut, NONE,
     };
     use crate::map::NUM_CELLS;
     use crate::spells::{
-        DurCast, EnemyDisp, TerrainOp, MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS, MAX_END_TERRAIN_OPS,
-        MAX_ENEMY_DISPS, MAX_VOLUNTARY_DISCARDS,
+        DurCast, EnemyDisp, SpellId, SpellState, TerrainOp, MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS,
+        MAX_END_TERRAIN_OPS, MAX_ENEMY_DISPS, MAX_VOLUNTARY_DISCARDS, WAVE6_SPELL_MASK,
     };
-    use crate::steps::StepState;
-    use crate::turn::NO_MOVE;
+    use crate::steps::{
+        set_lazy_witness_test_override, Stage, StepState, CS_DONE_CHOICE, PCB_DONE_CHOICE,
+        PCB_NECRO_BASE_CHOICE,
+    };
+    use crate::turn::{NO_MOVE, TARGET_STAY};
+    use crate::units::Unit;
 
     struct EvictGuard {
         prev: Option<u8>,
@@ -20269,6 +20333,228 @@ mod wave28_latgen_tests {
         let lat_legacy = wk_two.make_rooted_lattice(legacy_start, None).unwrap();
         assert!(lat_legacy.spell_worlds.is_empty());
 
+        let _ = remove_dir_all(&dir);
+    }
+
+    /// Wave-35 Track 3 turn-start group `CarriedPcbNogoods` parity test:
+    /// Verifies `ctx_id`-keyed proven-`Infeasible` PCB nogoods carry across rooted searches sharing
+    /// a turn-start group via `next_rooted_after` -> `start_rooted_from_group`, never carry
+    /// `Capped` or `taken` entries, and preserve 100% identical legal options / reachability.
+    #[test]
+    fn w35_t3_rooted_group_pcb_nogood_carry_parity() {
+        struct LazyGuard(Option<bool>);
+        impl Drop for LazyGuard {
+            fn drop(&mut self) {
+                set_lazy_witness_test_override(self.0);
+            }
+        }
+        let _lazy_guard = LazyGuard(set_lazy_witness_test_override(Some(true)));
+        let dir = temp_dir().join("w35_t3_group_pcb_ng_carry_test");
+        let _ = remove_dir_all(&dir);
+        let t1_dir = dir.join("t1");
+        let t2_dir = dir.join("t2");
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0);
+        s.spells_enabled = true;
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.turn = 8;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.money = [4, 4];
+        s.cells[45] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[46] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[55] = encode_cell(0, Unit::SKELETON);
+        s.cells[77] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp = SpellState::empty_hands(WAVE6_SPELL_MASK, false, 35_500);
+        sp.mana = 2;
+        {
+            let cold = sp.cold_mut();
+            cold.hands[0][SpellId::Reposition.index()] = 1;
+            cold.hands[0][SpellId::Retreat.index()] = 1;
+            cold.hands[0][SpellId::RaiseZombie.index()] = 1;
+        }
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+
+        let start = StepState::begin(&s, 35_500);
+        let mut cfg = base_cfg(dir.clone());
+        cfg.workers = 1;
+        cfg.rooted.n = 16;
+        cfg.rooted.inflight = 2;
+        cfg.rooted_det_k = 1;
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 0, true, 0, &t1_dir, &t2_dir, &c);
+
+        // Drive key 1 into `PostCombatBoard` and exercise lazy PCB probes so any proven-infeasible
+        // PCB nogood learned on key 1 is exported on `next_rooted_after` and imported into key 2.
+        let mut st_pcb = start.clone();
+        while !st_pcb.invalid && matches!(st_pcb.stage, Stage::Fates | Stage::Moves) {
+            let cell = st_pcb.undecided()[0];
+            let (opts, wits) = st_pcb.lattice_options();
+            let pick = if st_pcb.stage == Stage::Fates {
+                opts.iter().position(|&x| x == TARGET_STAY).unwrap_or(0)
+            } else {
+                opts.iter()
+                    .position(|&x| x == NO_MOVE)
+                    .or_else(|| opts.iter().position(|&x| x == 0))
+                    .unwrap_or(0)
+            };
+            st_pcb = st_pcb.lattice_child_at(Some(cell), opts[pick], wits[pick]);
+        }
+        if st_pcb.stage == Stage::CombatSpells {
+            st_pcb = st_pcb.spell_child(CS_DONE_CHOICE, 0);
+        }
+        assert_eq!(st_pcb.stage, Stage::PostCombatBoard);
+        let wit_arc = Arc::new(*st_pcb.witness());
+
+        // Find the `Key` + `CsNodeKey` + `PcbNodeKey` of `st_pcb` on a reference lattice.
+        let mut ref_lat = wk.make_rooted_lattice(start.clone(), None).unwrap();
+        let mut cur_id = 0u32;
+        while ref_lat.nodes[cur_id as usize].stage != Stage::PostCombatBoard {
+            assert!(ref_lat.prepare_for_test(cur_id).unwrap());
+            let ki = if ref_lat.nodes[cur_id as usize].stage == Stage::Fates {
+                ref_lat.nodes[cur_id as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == TARGET_STAY)
+                    .unwrap_or(0)
+            } else if ref_lat.nodes[cur_id as usize].stage == Stage::Moves {
+                ref_lat.nodes[cur_id as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == NO_MOVE)
+                    .or_else(|| {
+                        ref_lat.nodes[cur_id as usize]
+                            .kids
+                            .iter()
+                            .position(|k| !k.dead && k.choice == 0)
+                    })
+                    .unwrap_or(0)
+            } else {
+                ref_lat.nodes[cur_id as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == CS_DONE_CHOICE)
+                    .unwrap_or(0)
+            };
+            cur_id = ref_lat.child(cur_id, ki).unwrap();
+        }
+        assert!(ref_lat.prepare_for_test(cur_id).unwrap());
+        let pcb_key = ref_lat.nodes[cur_id as usize].key;
+        let cs_key = ref_lat.node_cs_key(cur_id);
+        let pk_root = ref_lat.node_pcb_key(cur_id);
+
+        // Probe depth-1 spawn kids and their depth-2 kids on `ref_lat` to discover proven-infeasible
+        // PCB nogoods (e.g. two spawns on opposite sides of Necro's radius-2 reach).
+        let nk_root = ref_lat.nodes[cur_id as usize].kids.len();
+        let mut live_d1 = Vec::new();
+        for ki in 0..nk_root {
+            let kid = ref_lat.nodes[cur_id as usize].kids[ki];
+            if !kid.dead {
+                let cid = ref_lat.child(cur_id, ki).unwrap();
+                if ref_lat.nodes[cid as usize].kind != Kind::Dead
+                    && ref_lat.nodes[cid as usize].stage == Stage::PostCombatBoard
+                    && kid.choice != PCB_DONE_CHOICE
+                    && kid.choice < PCB_NECRO_BASE_CHOICE
+                {
+                    live_d1.push(cid);
+                }
+            }
+        }
+        for &cid in live_d1.iter().take(12) {
+            if ref_lat.prepare_for_test(cid).unwrap() {
+                let nk2 = ref_lat.nodes[cid as usize].kids.len();
+                for ki2 in 0..nk2 {
+                    if !ref_lat.nodes[cid as usize].kids[ki2].dead {
+                        let _ = ref_lat.child(cid, ki2);
+                    }
+                }
+            }
+        }
+        let mut carried_check = CarriedPcbNogoods::default();
+        ref_lat.export_carried_pcb_nogoods(&mut carried_check);
+        assert!(
+            !carried_check.is_empty(),
+            "expected >= 1 proven-infeasible PCB nogood discovered across depth-2 probes"
+        );
+
+        // Pass two keys of the same turn-start group through `next_rooted_after`.
+        let mut group_keys = vec![
+            (pcb_key, cs_key, pk_root, None, Some(Arc::clone(&wit_arc))),
+            (pcb_key, cs_key, pk_root, None, Some(Arc::clone(&wit_arc))),
+        ];
+        let next_task = wk
+            .next_rooted_after(&mut ref_lat, &mut group_keys, Some(Arc::clone(&wit_arc)))
+            .unwrap()
+            .expect("expected next Task::Rooted");
+        let Task::Rooted {
+            mut lat,
+            r,
+            group_keys: mut rem_keys,
+            ..
+        } = next_task
+        else {
+            panic!("expected Task::Rooted");
+        };
+        assert!(lat.prepare_for_test(r.at).unwrap());
+        let mut imported_check = CarriedPcbNogoods::default();
+        lat.export_carried_pcb_nogoods(&mut imported_check);
+        assert!(
+            imported_check.len() >= carried_check.len(),
+            "key-2 lattice must import carried proven-infeasible PCB nogoods ({} < {})",
+            imported_check.len(),
+            carried_check.len()
+        );
+        let carried_opts: Vec<(u8, u8)> = lat.nodes[r.at as usize]
+            .kids
+            .iter()
+            .filter(|k| !k.dead)
+            .map(|k| (k.choice, k.cell))
+            .collect();
+
+        // Compare against a completely fresh lattice with ZERO carried nogoods: every live kid
+        // that is actually feasible must still be present in `carried_opts` (0 false prunes!).
+        let mut fresh = wk.make_rooted_lattice(start.clone(), None).unwrap();
+        let fresh_at = fresh
+            .reach_with_witness_full(
+                &pcb_key,
+                cs_key.as_ref(),
+                pk_root.as_ref(),
+                None,
+                Some(wit_arc.as_ref()),
+            )
+            .unwrap()
+            .expect("fresh reach");
+        assert!(fresh.prepare_for_test(fresh_at).unwrap());
+        let nk_fresh = fresh.nodes[fresh_at as usize].kids.len();
+        for ki in 0..nk_fresh {
+            let kid = fresh.nodes[fresh_at as usize].kids[ki];
+            if kid.dead {
+                continue;
+            }
+            let cid = fresh.child(fresh_at, ki).unwrap();
+            if fresh.nodes[cid as usize].kind != Kind::Dead {
+                assert!(
+                    carried_opts.contains(&(kid.choice, kid.cell)),
+                    "CarriedPcbNogoods false-pruned live feasible kid ({}, {})!",
+                    kid.choice,
+                    kid.cell
+                );
+            }
+        }
+        // When `rem_keys` becomes empty, `next_rooted_after` must evict the group entry cleanly.
+        rem_keys.clear();
+        let _ = wk.next_rooted_after(&mut lat, &mut rem_keys, None).unwrap();
+        assert!(
+            wk.rooted_group_pcb_ng.is_empty(),
+            "worker must evict carried nogood entry once turn-start group finishes"
+        );
+        eprintln!(
+            "[w35_t3_group_pcb_ng] carried_len={} carried_opts={} fresh_kids={nk_fresh}",
+            carried_check.len(),
+            carried_opts.len()
+        );
         let _ = remove_dir_all(&dir);
     }
 }

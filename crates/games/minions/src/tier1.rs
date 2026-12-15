@@ -42,9 +42,9 @@ use crate::game::{
 };
 use crate::lattice::{
     child_compute, keep_sink_trunks_at, necro_kill_min_rebate, prep_compute,
-    resign_pareto_frontier, set_nnue_walk_tl, set_spawn_inherit_tl, step_can_possibly_kill_necro,
-    step_terminal_value, Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut,
-    NONE, T1_LATTICES,
+    resign_pareto_frontier, retire_drop_lattice, set_nnue_walk_tl, set_spawn_inherit_tl,
+    step_can_possibly_kill_necro, step_terminal_value, Cursor, ExpandOut, ExpandReq, Kind,
+    Lattice, LatticeEval, Need, ValueOut, NONE, T1_LATTICES,
 };
 use crate::lview::decl_state;
 use crate::spells::{
@@ -6006,7 +6006,7 @@ impl Tier1 {
         if self.nodes[t as usize].cache.is_some() {
             self.materialize_lazy_parent(t);
         }
-        let old = self.nodes[t as usize].lattice.take();
+        let mut old = self.nodes[t as usize].lattice.take();
         let n_kids = self.nodes[t as usize].children.len();
         if let Some(ref l) = old {
             for i in 0..n_kids {
@@ -6038,7 +6038,10 @@ impl Tier1 {
             }
         }
         if self.params.ts_cdf.is_some() && self.nodes[t as usize].trunk.is_none() {
-            self.nodes[t as usize].trunk = old.and_then(|mut l| l.trunk.take());
+            self.nodes[t as usize].trunk = old.as_mut().and_then(|l| l.trunk.take());
+        }
+        if let Some(l) = old {
+            retire_drop_lattice(l);
         }
         self.nodes[t as usize].cache = None;
         self.nodes[t as usize].compacted = false;
