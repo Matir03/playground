@@ -14115,6 +14115,7 @@ impl Lattice {
         st
     }
 
+    #[cfg(test)]
     fn stats_pcb_into(&self, p: u32, st: &mut Stats) {
         let mut vl_total = 0u32;
         let mut vl_kids = Vec::new();
@@ -18943,6 +18944,8 @@ impl Lattice {
             base_fated_bb,
             mut moved,
             base_moved_bb,
+            remaining_fates,
+            friends_empty,
             remaining_friends,
             open_combat_mask,
         ) = {
@@ -18950,7 +18953,18 @@ impl Lattice {
             if stage == Stage::Fates {
                 let fated: Vec<u8> = st.enemies[..st.idx].to_vec();
                 let fbb = fated.iter().fold(0, |b, &x| b | bit(x));
-                (st.spec, fated, fbb, Vec::new(), 0, 0usize, 0 as Bb)
+                let rem_fates = st.enemies.len().saturating_sub(st.idx);
+                (
+                    st.spec,
+                    fated,
+                    fbb,
+                    Vec::new(),
+                    0,
+                    rem_fates,
+                    st.friends.is_empty(),
+                    0usize,
+                    0 as Bb,
+                )
             } else {
                 let fated: Vec<u8> = st.enemies.to_vec();
                 let fbb = fated.iter().fold(0, |b, &x| b | bit(x));
@@ -18962,7 +18976,7 @@ impl Lattice {
                 } else {
                     0
                 };
-                (st.spec, fated, fbb, moved, mbb, rem, open_c)
+                (st.spec, fated, fbb, moved, mbb, 0usize, false, rem, open_c)
             }
         };
         let spell_assist = has_spell_combat_assist(&self.start.base);
@@ -19027,13 +19041,39 @@ impl Lattice {
                 stopped_early = true;
                 break;
             }
-            let all_moves_decided_after_kid = stage == Stage::Moves
-                && (remaining_friends <= 1
-                    || (open_combat_mask != 0 && open_combat_mask == bit(kid.cell)));
+            let mut child_spec = parent_spec;
+            let (fated_bb, mut decided_bb) = if stage == Stage::Fates {
+                child_spec.targets[kid.cell as usize] = kid.choice;
+                (base_fated_bb | bit(kid.cell), 0)
+            } else {
+                child_spec.moves[kid.cell as usize] = kid.choice;
+                (base_fated_bb, base_moved_bb | bit(kid.cell))
+            };
+            let (will_finish, finish_combat_mask) = if stage == Stage::Fates {
+                if remaining_fates <= 1 {
+                    if self.use_pcb {
+                        let cm = combat_core_masks(&self.start.base, &child_spec).0;
+                        (cm == 0, cm)
+                    } else {
+                        (friends_empty, 0)
+                    }
+                } else {
+                    (false, 0)
+                }
+            } else if self.use_pcb {
+                if open_combat_mask == 0 || open_combat_mask == bit(kid.cell) {
+                    let cm = combat_core_masks(&self.start.base, &child_spec).0;
+                    ((cm & !decided_bb) == 0, cm)
+                } else {
+                    (false, 0)
+                }
+            } else {
+                (remaining_friends <= 1, 0)
+            };
             let child_key = self.nodes[n as usize]
                 .key
                 .with(kid.var as usize, kid.choice);
-            if all_moves_decided_after_kid && self.follow_unknown_kids.contains(&child_key) {
+            if will_finish && self.follow_unknown_kids.contains(&child_key) {
                 any_unknown.get_or_insert(k);
                 consec_unknown += 1;
                 if consec_unknown >= FOLLOW_KID_UNKNOWN_CAP {
@@ -19045,16 +19085,26 @@ impl Lattice {
             self.stats.sat_calls += 1;
             probes += 1;
             let mut kid_used_real_sat = false;
-            let mut child_spec = parent_spec;
-            let (fated_bb, decided_bb) = if stage == Stage::Fates {
-                child_spec.targets[kid.cell as usize] = kid.choice;
+            let saved_moved_len = moved.len();
+            if stage == Stage::Fates {
                 fated.push(kid.cell);
-                (base_fated_bb | bit(kid.cell), 0)
             } else {
-                child_spec.moves[kid.cell as usize] = kid.choice;
                 moved.push(kid.cell);
-                (base_fated_bb, base_moved_bb | bit(kid.cell))
-            };
+            }
+            // When this kid finishes combat under `use_pcb`, pin every non-combat friend
+            // `g ∉ finish_combat_mask` to `0` (matching `verify_complete_combat_spec` and
+            // `finish_combat_for_pcb`) so NO solver can move an unconstrained non-combat unit
+            // out of a combat unit's path and strip `PENDING_MARK` with an unrealizable witness.
+            if will_finish && self.use_pcb {
+                let non_combat = self.start.base.side_bb(0) & !finish_combat_mask;
+                for g in cells(non_combat) {
+                    if !has(decided_bb, g) {
+                        child_spec.moves[g as usize] = 0;
+                        moved.push(g);
+                        decided_bb |= bit(g);
+                    }
+                }
+            }
             let open_necro_killable =
                 open_necro_killable_cell.is_some_and(|nc| !has(fated_bb, nc));
             let (verdict, end_opt) = match check_with_end(
@@ -19064,8 +19114,10 @@ impl Lattice {
                 &moved,
             ) {
                 Some(Ok((w, _, end_opt))) => (Exact::Found(w, Vec::new()), end_opt),
-                Some(Err(_)) => (Exact::Impossible, None),
-                None => {
+                Some(Err(_)) if rel_clearable == 0 && !midturn_unencoded && !has_w5_trigger => {
+                    (Exact::Impossible, None)
+                }
+                Some(Err(_)) | None => {
                     let mut direct_out: Option<Exact> = None;
                     let mut escalated = false;
                     let mut enemy_necro_kill = false;
@@ -19136,7 +19188,7 @@ impl Lattice {
                         exact
                     } else if (escalated || !use_direct_spell_dp)
                         && (spell_assist || terrain_assist)
-                        && all_moves_decided_after_kid
+                        && will_finish
                         && !enemy_necro_kill
                     {
                         if !fixes_built {
@@ -19260,7 +19312,7 @@ impl Lattice {
                             fated_bb,
                             budget,
                         );
-                        if matches!(res, Exact::Unknown) && all_moves_decided_after_kid {
+                        if matches!(res, Exact::Unknown) && will_finish {
                             dp_fixes.clear();
                             for &e in &fated {
                                 let t = child_spec.targets[e as usize];
@@ -19313,9 +19365,32 @@ impl Lattice {
             };
             if stage == Stage::Fates {
                 fated.pop();
-            } else {
-                moved.pop();
             }
+            moved.truncate(saved_moved_len);
+            let (verdict, end_opt) = match verdict {
+                Exact::Found(w, _)
+                    if will_finish
+                        && self.use_pcb
+                        && !cells(self.start.base.side_bb(0) & !finish_combat_mask)
+                            .all(|g| matches!(w.moves[g as usize], 0 | NO_MOVE)) =>
+                {
+                    debug_assert!(
+                        false,
+                        "will_finish PCB witness in follow moved a non-combat unit"
+                    );
+                    (Exact::Unknown, None)
+                }
+                Exact::Found(_, _) if will_finish && self.use_pcb && clearable_masks > 1 => {
+                    match self.start.verify_complete_combat_spec(&child_spec, true) {
+                        Some(mut vw) => {
+                            vw.spawns = child_spec.spawns;
+                            (Exact::Found(vw, Vec::new()), None)
+                        }
+                        None => (Exact::Unknown, None),
+                    }
+                }
+                other => (other, end_opt),
+            };
             match verdict {
                 Exact::Found(w, _) => {
                     FEV.with(|c| c.set(1));
@@ -19375,7 +19450,7 @@ impl Lattice {
                     }
                 }
                 Exact::Unknown => {
-                    if all_moves_decided_after_kid
+                    if will_finish
                         && kid_used_real_sat
                         && self.follow_unknown_kids.len() < 4096
                     {
@@ -37740,10 +37815,11 @@ mod final_15m_regression_tests {
     use crate::sat::{has_disp_spells, spell_sat_complete, Fix, SatResult};
     use crate::spells::{SpellId, SpellState, UnitDur, FULL_46_SPELL_MASK};
     use crate::steps::{
-        combat_core_masks, exact_realize, set_exact_budget_test_override,
-        set_lazy_witness_test_override, set_pcb_parent_filter_test_override, take_undecided,
-        tl_exact_sat_fallback_count, tl_finish_moves_fail_count, Exact, PooledState, Stage,
-        StepState, CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
+        combat_core_masks, exact_realize, has_spell_combat_assist,
+        set_exact_budget_test_override, set_lazy_witness_test_override,
+        set_pcb_parent_filter_test_override, take_undecided, tl_exact_sat_fallback_count,
+        tl_finish_moves_fail_count, witness_is_pending, Exact, PooledState, Stage, StepState,
+        CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
         PCB_NECRO_BASE_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
     };
     use crate::terrain_solve::{clear_mask_state, relevant_combat_terrain_mask, TerrainClearInfo};
@@ -42357,6 +42433,328 @@ mod final_15m_regression_tests {
         }
         assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup0);
         lat.abandon(&mut cur);
+    }
+
+    /// Wave-29 P0 regression (`#1064`, `#1065`, `#1067`):
+    /// 1. Synthetic `has_terrain = true` (`clearable_masks > 1`), `has_spells = true`,
+    ///    `use_pcb = true` board with a non-combat blocker `g ∉ combat_mask` trapped behind
+    ///    water at `(3, 4)` (the unique `dist <= 2` hex adjacent to `f1 = (3, 5)` from flying
+    ///    `e1 = (3, 2)`):
+    ///    - Moving `g` off `(3, 4)` lets `2x Stumble` pull `e1` onto `(3, 4)` so unpinned
+    ///      `check_with_end` returns `Some(Ok(_))`, whereas pinning `g -> 0` makes `k = 0`
+    ///      unrealizable (`verify_complete_combat_spec == None`).
+    ///    - `follow_kid_inner` on the pending `will_finish` kid MUST pin `g -> 0`, NEVER strip
+    ///      `PENDING_MARK` with an unrealizable witness, and both `child()` and
+    ///      `child_job() -> child_compute() -> child_done()` reject cleanly with `0`
+    ///      `finish_moves_fail` and `0` panics.
+    /// 2. Exact captured `gens13` `finish_fail_0` (`has_spells = false, clearable_masks = 65535`,
+    ///    `MOVE_EXILE` on `93`) and `finish_fail_3` (`has_spells = true, clearable_masks = 65535`,
+    ///    `MOVE_EXILE` on `93`):
+    ///    - Verifies `steps.rs::move_options_at` (`own_needs_pcb_recheck` + `k == MOVE_EXILE`
+    ///      under `use_pcb && will_finish`) emits `pending` instead of an unverified Theorem-1
+    ///      witness, `follow_kid_inner` never strips `PENDING_MARK`, and both `child()` and
+    ///      `child_job()` reject cleanly with `tl_finish_moves_fail_count() == 0`!
+    #[cfg(feature = "board10")]
+    #[test]
+    fn w29_p0_follow_will_finish_noncombat_blocker_zero_finish_moves_fail() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+
+        // Part 1: Synthetic non-combat blocker `g ∉ combat_mask` with `has_terrain = true`
+        // (`clearable_masks > 1`, both `rel_clearable == 0` and `rel_clearable != 0`),
+        // `has_spells = true`, `use_pcb = true`.
+        let blocker_def = UnitDef::new(2, 1, 1, 4, 1, 1, false, false, false, false);
+        let flyer_atk = UnitDef::new(3, 1, 2, 4, 2, 1, false, true, false, false);
+        let flyer_tgt = UnitDef::new(2, 1, 1, 3, 1, 1, false, true, false, false);
+        let roster = UnitTable::from_slice(&[blocker_def, flyer_atk, flyer_tgt]);
+
+        let n0 = idx(0, 0);
+        let n1 = idx(0, 9);
+        let f1 = idx(3, 5);
+        let g = idx(3, 4);
+        let e1 = idx(3, 2);
+        let k_bad = 0u8;
+
+        for (label, flood_cell, expect_rel_nonzero) in [
+            ("synth_rel0", idx(9, 9), false),
+            ("synth_rel_nonzero", idx(4, 3), true),
+        ] {
+            let mut base = MinionsState::with_bid(0).with_roster(roster, [7, 7]);
+            base.spells_enabled = true;
+            base.water = bit(idx(3, 3));
+            base.cells = [0; NUM_CELLS];
+            base.pstate = [0; NUM_CELLS];
+            base.phase = PHASE_ATTACK;
+            base.side = 0;
+            base.turn = 4;
+            base.spawn_locked = false;
+            base.necros = [NECRO_BASIC, NECRO_BASIC];
+            base.money = [0, 0];
+            base.reinforcements = [[0; NUM_BUYABLE]; 2];
+
+            let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 0x2900_0001);
+            sp.mana = 3;
+            sp.cold_mut().hands[0][SpellId::Normalize.index()] = 1;
+            sp.cold_mut().hands[0][SpellId::Stumble.index()] = 2;
+            sp.terrains[TerrainKind::Flood.index()] = flood_cell;
+            base.spells = Some(Box::new(sp));
+            base.prime_nw_hist();
+
+            base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            base.cells[f1 as usize] = encode_cell(0, Unit::slot(1));
+            base.cells[g as usize] = encode_cell(0, Unit::slot(0));
+            base.cells[e1 as usize] = encode_cell(1, Unit::slot(2));
+            base.set_damage_on(e1, 1);
+
+            let info = TerrainClearInfo::compute(&base);
+            assert!(
+                info.clearable_masks > 1,
+                "{label}: expected clearable_masks > 1, got {}",
+                info.clearable_masks
+            );
+            assert!(
+                has_spell_combat_assist(&base),
+                "{label}: expected has_spell_combat_assist = true"
+            );
+            assert_eq!(
+                relevant_combat_terrain_mask(&base) != 0,
+                expect_rel_nonzero,
+                "{label}: relevant_combat_terrain_mask mismatch"
+            );
+
+            let mut st = StepState::begin(&base, 2901);
+            while st.stage == Stage::Fates {
+                let c = st.undecided()[0];
+                let fate = if c == e1 { TARGET_KILL } else { TARGET_STAY };
+                st = st.child(fate);
+            }
+            assert_eq!(st.stage, Stage::Moves, "{label}: must reach Stage::Moves");
+            assert!(st.use_pcb(), "{label}: must use PCB");
+            let (cm, open_cm, _, _) = st.combat_move_masks();
+            assert_eq!(open_cm, bit(f1), "{label}: f1 must be sole open combat friend");
+            assert!(
+                !has(cm, g),
+                "{label}: non-flying blocker g must be strictly outside combat_mask"
+            );
+
+            let mut spec_bad = st.spec;
+            spec_bad.moves[f1 as usize] = k_bad;
+            assert!(
+                !has(combat_core_masks(&base, &spec_bad).0, g),
+                "{label}: f1 stay must NOT promote g into combat_mask"
+            );
+            // Precondition proving the pre-fix follow bug: with `g` UNPINNED, `check_with_end`
+            // moves `g` off `(3, 4)` and pulls `e1` onto `(3, 4)` -> `Some(Ok(_))`, whereas
+            // pinning `g -> 0` makes `spec_bad` unrealizable!
+            assert!(
+                matches!(
+                    check_with_end(&base, &spec_bad, &[n1, e1], &[f1]),
+                    Some(Ok(_))
+                ),
+                "{label}: unpinned check_with_end must realize by moving non-combat g"
+            );
+            assert!(
+                st.verify_complete_combat_spec(&spec_bad, true).is_none(),
+                "{label}: pinning g -> 0 must make spec_bad unrealizable"
+            );
+
+            let setup_lat = |st_in: StepState| -> (Lattice, usize) {
+                let mut lat = Lattice::new(st_in).unwrap();
+                assert!(lat.prepare(0).unwrap());
+                let bad_idx = lat.nodes[0]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.cell == f1 && k.choice == k_bad)
+                    .expect("lazy will_finish must emit pending kid for k_bad");
+                assert!(
+                    witness_is_pending(&lat.nodes[0].kid_witness(bad_idx)),
+                    "{label}: k_bad must start with PENDING_MARK"
+                );
+                let nk = lat.nodes[0].kids.len();
+                let mut logits = vec![-10.0f32; nk];
+                logits[bad_idx] = 10.0;
+                for (i, kid) in lat.nodes[0].kids.iter_mut().enumerate() {
+                    if i != bad_idx {
+                        kid.dead = true;
+                    }
+                }
+                lat.feed_expand(
+                    0,
+                    &ExpandOut {
+                        logits,
+                        values: vec![0.5; nk],
+                        value: 0.5,
+                        energy: 0.0,
+                        trunk: None,
+                    },
+                );
+                (lat, bad_idx)
+            };
+
+            let fail0 = tl_finish_moves_fail_count();
+
+            // Path A: `follow_kid_inner` + synchronous `child()`.
+            let (mut lat_sync, bad_idx) = setup_lat(st.clone());
+            let picked = lat_sync.follow_kid_inner(0, 1.5, 0, 0).unwrap();
+            if let Some(k) = picked {
+                assert_eq!(k, bad_idx);
+                assert!(
+                    witness_is_pending(&lat_sync.nodes[0].kid_witness(bad_idx)),
+                    "{label}: follow MUST NEVER strip PENDING_MARK from unrealizable will_finish kid!"
+                );
+                let res = lat_sync.child(0, bad_idx);
+                assert!(
+                    res.is_err() || lat_sync.nodes[0].kids[bad_idx].dead,
+                    "{label}: child() must reject unrealizable pending kid cleanly"
+                );
+            } else {
+                assert!(
+                    lat_sync.nodes[0].kids[bad_idx].dead,
+                    "{label}: refuted kid must be marked dead by follow"
+                );
+            }
+            assert_eq!(
+                tl_finish_moves_fail_count(),
+                fail0,
+                "{label} (sync child): finish_moves_fail must stay 0!"
+            );
+
+            // Path B: `follow_kid_inner` + async `child_job()` -> `child_compute()` -> `child_done()`.
+            let (mut lat_async, bad_idx_a) = setup_lat(st);
+            let picked_a = lat_async.follow_kid_inner(0, 1.5, 0, 0).unwrap();
+            if let Some(k) = picked_a {
+                assert!(
+                    witness_is_pending(&lat_async.nodes[0].kid_witness(k)),
+                    "{label} (async): follow MUST NEVER strip PENDING_MARK!"
+                );
+                if let Some(job) = lat_async.child_job(0, k as u16).unwrap() {
+                    let out = child_compute(&job);
+                    let _ = lat_async.child_done(0, k as u16, out);
+                }
+                assert!(
+                    lat_async.nodes[0].kids[bad_idx_a].dead,
+                    "{label} (async): child_job/child_done must mark unrealizable kid dead"
+                );
+            }
+            assert_eq!(
+                tl_finish_moves_fail_count(),
+                fail0,
+                "{label} (async child_job): finish_moves_fail must stay 0!"
+            );
+        }
+
+        // Part 2: Exact captured `gens13` `finish_fail_0` (`has_spells = false`) and
+        // `finish_fail_3` (`has_spells = true`), both `has_terrain = true`,
+        // `clearable_masks = 65535`, `use_pcb = true`, `MOVE_EXILE (37)` on cell `93`.
+        const FAIL0_HEX: &str = "00000000000000000000000000000000000000000000000000001c00000000000000001c0000001c0000000000001b0000000000003000001c00001c000000303030001c00000000003000301c0000000200003001001c000000000600061900000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008000a0000000000000000000000f3ffe6fff0ffdeffe6ffdeff000014005b010000000000000580412018000a0000000000001f0c100200000000008400830f0000003400000001000000000000000000000000000000000000000000000000000000000000000000000000000000000022000001021020000000000000000000000000000000000000000000000000000104010103004c440000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000503020204014201000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000301020104025000000000000000000000000000000000000502010104024c000000000000000000000a0101000079f00200000a0101000079000300af510c0201ffffffffff3f000064450c38c6cfac2b000000000a0a1a08060208020102020205020001010200020102010206020201000100070102010201010201010101010202020102010000000000000000000000000000000000000100000000000000000000000000000000000000000000000001000100000000000000000100010001000000000000000000000000000000000000000000000000000000000000000000030001000100000002000000000000000100000003000001010001020000000000000000000000000000000000000100000000000000010000000000010000000000010000000001000001000000010000000001010100000000000000000100000000000000010100000100000000000000000001000001000001000001000101000000000000000000000055405a520000";
+        const FAIL3_HEX: &str = "00000000000000000000000000000000000000000000000000001c00000000000000001c0000001c0200000000001b0000000000000000001c1c001c000030303030000000000030302700301c0000000030000001001c00000000001906190000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000600090000000000000000000000f3ffe6fff0ffdeffe6ffd6ff0000140059010000000000000580412018000a0000000000001f0c100200000000008400830f0000003400000001000000000000000000000000000000000000000000000000000000000000000000000000000000000022000001021020000000000000000000000000000000000000000000000000000104010103004c440000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000503020204014201000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000301020104025000000000000000000000000000000000000502010104024c000000000000000000000a0101000079f00200000a0101000079000300af510c0201ffffffffff3f00004924f3dd33f9dc3c000000000a0a130f060206020101000206020000010201000102010106020101000201070202010202010201010102020202020202020000010000000100000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000100000001000000000000000000000000000000000000000000000000000000000000000000030001000100000002000100000000000100000003000001010001020000000000000000000000000000000000000100010000010100010000010000000100000100000001000000000000000000000000000001000000000000000000000100000000000000010100000100000000000000000001000001000001000001000101000000000000000000000055405a520000";
+
+        let gens13_cases: [(&str, &str, bool, &[(u8, u8)], &[(u8, u8)], u8, u8); 2] = [
+            (
+                "gens13_fail0_no_spells",
+                FAIL0_HEX,
+                false,
+                &[(73, 1), (75, 2), (76, 1), (83, 1)],
+                &[(84, 0), (91, 19), (94, 13)],
+                93,
+                MOVE_EXILE,
+            ),
+            (
+                "gens13_fail3_with_spells",
+                FAIL3_HEX,
+                true,
+                &[(73, 1), (75, 1), (76, 1)],
+                &[(84, 24), (92, 13), (94, 13)],
+                93,
+                MOVE_EXILE,
+            ),
+        ];
+
+        for (label, hex, expect_spells, nonzero_fates, pre_moves, last_cell, last_choice) in
+            gens13_cases
+        {
+            let base = Minions::decode_state(&unhex(hex).unwrap()).expect("decode captured gens13 board");
+            assert_eq!(
+                has_spell_combat_assist(&base),
+                expect_spells,
+                "{label}: has_spell_combat_assist mismatch"
+            );
+            assert!(
+                TerrainClearInfo::compute(&base).clearable_masks > 1,
+                "{label}: expected clearable_masks > 1"
+            );
+            let mut st = StepState::begin(&base, 2902);
+            while st.stage == Stage::Fates {
+                let c = st.undecided()[0];
+                let fate = nonzero_fates
+                    .iter()
+                    .find(|&&(ec, _)| ec == c)
+                    .map_or(TARGET_STAY, |&(_, t)| t);
+                st = st.child(fate);
+            }
+            assert_eq!(st.stage, Stage::Moves, "{label}: must reach Stage::Moves");
+            for &(cell, mv) in pre_moves {
+                st = st.with_next(cell).child(mv);
+                assert!(!st.invalid, "{label}: prefix move ({cell}, {mv}) must stay valid");
+                assert_eq!(st.stage, Stage::Moves, "{label}: must stay in Stage::Moves");
+            }
+            assert_eq!(
+                st.combat_move_masks().1,
+                bit(last_cell),
+                "{label}: cell {last_cell} must be sole open combat friend"
+            );
+
+            let fail0 = tl_finish_moves_fail_count();
+            let mut lat = Lattice::new(st.clone()).unwrap();
+            assert!(lat.prepare(0).unwrap());
+            if let Some(bad_idx) = lat.nodes[0]
+                .kids
+                .iter()
+                .position(|k| !k.dead && k.cell == last_cell && k.choice == last_choice)
+            {
+                assert!(
+                    witness_is_pending(&lat.nodes[0].kid_witness(bad_idx)),
+                    "{label}: unrealizable MOVE_EXILE will_finish kid must carry PENDING_MARK"
+                );
+                let nk = lat.nodes[0].kids.len();
+                let mut logits = vec![-10.0f32; nk];
+                logits[bad_idx] = 10.0;
+                for (i, kid) in lat.nodes[0].kids.iter_mut().enumerate() {
+                    if i != bad_idx {
+                        kid.dead = true;
+                    }
+                }
+                lat.feed_expand(
+                    0,
+                    &ExpandOut {
+                        logits,
+                        values: vec![0.5; nk],
+                        value: 0.5,
+                        energy: 0.0,
+                        trunk: None,
+                    },
+                );
+                let picked = lat.follow_kid_inner(0, 1.5, 0, 0).unwrap();
+                if let Some(k) = picked {
+                    assert!(
+                        witness_is_pending(&lat.nodes[0].kid_witness(k)),
+                        "{label}: follow MUST NEVER strip PENDING_MARK on unrealizable kid"
+                    );
+                    let res = lat.child(0, k);
+                    assert!(
+                        res.is_err() || lat.nodes[0].kids[bad_idx].dead,
+                        "{label}: child() must reject unrealizable kid cleanly"
+                    );
+                }
+            }
+            assert_eq!(
+                tl_finish_moves_fail_count(),
+                fail0,
+                "{label}: finish_moves_fail must stay 0!"
+            );
+        }
     }
 }
 
