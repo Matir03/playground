@@ -37,7 +37,9 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use crate::bitboard::Bb;
 use crate::cdf::Dist;
 
-use crate::game::{match_equity_state, Minions, MinionsMove, MinionsState, MAX_TURNS};
+use crate::game::{
+    match_equity_state, Minions, MinionsMove, MinionsState, MAX_TURNS, PHASE_SPAWN,
+};
 use crate::lattice::{
     keep_sink_trunks_at, necro_kill_min_rebate, resign_pareto_frontier, set_nnue_walk_tl,
     set_spawn_inherit_tl, step_can_possibly_kill_necro, step_terminal_value, Cursor, ExpandOut,
@@ -2150,6 +2152,12 @@ pub struct Tier1 {
     root_spell_worlds: Vec<Arc<SpellColdState>>,
     /// Depth-1 sibling opponent turn pools keyed by root chance node id (`Option 1A+`, 0B added to `T1Node`).
     chance_pools: HashMap<u32, ChanceTurnPool, FixedState>,
+    /// Test-only switch to run legacy `#186` (`own >= 1` on visit 1) for exact fixed-seed A/B tests.
+    #[cfg(test)]
+    legacy_own_first_w1: bool,
+    /// Test-only counter of Ply-1 (`parent.is_chance`) `ensure_node_lattice` allocations.
+    #[cfg(test)]
+    ply1_lattices_built: u64,
 }
 
 const MAX_SHARED_OPP_TURNS: usize = 32;
@@ -2162,15 +2170,69 @@ pub(crate) struct SharedOppTurn {
     pub(crate) base: Arc<TurnBase>,
     pub(crate) hook_f2: Bb,
     pub(crate) req_cards: [u8; NUM_SPELLS],
+    pub(crate) req_mask: u64,
     pub(crate) req_total: u16,
     pub(crate) base_mana: i8,
     pub(crate) base_inf_mana: bool,
     pub(crate) base_hand_size: u16,
+    pub(crate) eot_mana_nonneg: bool,
+    pub(crate) pick_offer_ok: bool,
     pub(crate) core_key: u64,
     pub(crate) fates_key: u64,
     pub(crate) best_opp_q: f32,
     pub(crate) tried_mask: u64,
     pub(crate) turn_key: u128,
+}
+
+impl SharedOppTurn {
+    /// Construct a `SharedOppTurn` with precomputed `req_mask`, `eot_mana_nonneg`, and
+    /// `pick_offer_ok` so [`shared_turn_can_realize_prefilter`] matches
+    /// [`realize_shared_opp_turn`] identically without leaking unspent cards from `w_i`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        spec: TurnSpec,
+        pre_post: Arc<MinionsState>,
+        base: Arc<TurnBase>,
+        hook_f2: Bb,
+        base_mana: i8,
+        base_inf_mana: bool,
+        base_hand_size: u16,
+        core_key: u64,
+        fates_key: u64,
+        best_opp_q: f32,
+        tried_mask: u64,
+        turn_key: u128,
+    ) -> Self {
+        let (req_cards, req_total) = spell_turn_required_cards(&spec.spells);
+        let req_mask = spell_cards_mask(&req_cards);
+        let (eot_mana_nonneg, pick_offer_ok) = eval_shared_eot_and_offer(
+            &pre_post,
+            &base.state,
+            &spec.spells,
+            hook_f2,
+            &req_cards,
+            req_total,
+        );
+        Self {
+            spec,
+            pre_post,
+            base,
+            hook_f2,
+            req_cards,
+            req_mask,
+            req_total,
+            base_mana,
+            base_inf_mana,
+            base_hand_size,
+            eot_mana_nonneg,
+            pick_offer_ok,
+            core_key,
+            fates_key,
+            best_opp_q,
+            tried_mask,
+            turn_key,
+        }
+    }
 }
 
 struct ChanceTurnPool {
@@ -2294,6 +2356,162 @@ pub(crate) fn spell_turn_required_cards(sp: &SpellTurnSpec) -> ([u8; NUM_SPELLS]
     (req, total)
 }
 
+/// 46-bit occupancy mask of spell ids with count > 0 in `cards`.
+#[inline]
+pub(crate) fn spell_cards_mask(cards: &[u8; NUM_SPELLS]) -> u64 {
+    debug_assert!(NUM_SPELLS <= 64);
+    let mut mask = 0u64;
+    for (sid, &cnt) in cards.iter().enumerate() {
+        if cnt > 0 {
+            mask |= 1u64 << sid;
+        }
+    }
+    mask
+}
+
+/// Fast exact multiset subset check `req_cards <= hand` using precomputed bitmasks.
+#[inline]
+pub(crate) fn spell_cards_subset(
+    hand: &[u8; NUM_SPELLS],
+    hand_mask: u64,
+    req_cards: &[u8; NUM_SPELLS],
+    req_mask: u64,
+) -> bool {
+    if req_mask == 0 {
+        return true;
+    }
+    if (req_mask & !hand_mask) != 0 {
+        return false;
+    }
+    let mut m = req_mask;
+    while m != 0 {
+        let sid = m.trailing_zeros() as usize;
+        m &= m - 1;
+        if hand[sid] < req_cards[sid] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `PickSpell { idx: 0 }` is legal (or skipped because `winner != 0`) on post-spell state `s`
+/// whenever a sibling world carries `offered = Some(...)`.
+#[inline]
+fn shared_spec_pick_offer_ok(s: &MinionsState) -> bool {
+    s.winner != 0
+        || (s.spells_enabled
+            && s.spells.is_some()
+            && (s.phase == PHASE_SPAWN || s.spawn_locked)
+            && !s.necro_pick_pending[s.side as usize]
+            && !Minions::outcome(s).is_terminal())
+}
+
+/// Compute `(eot_mana_nonneg, pick_offer_ok)` for a published `SharedOppTurn` strictly from its
+/// required cards (`req_cards`, zero dependency on unspent cards in `w_i`).
+fn eval_shared_eot_and_offer(
+    pre_post: &MinionsState,
+    base: &MinionsState,
+    sp: &SpellTurnSpec,
+    hook_f2: Bb,
+    req_cards: &[u8; NUM_SPELLS],
+    req_total: u16,
+) -> (bool, bool) {
+    if sp.repeat_spent != 0 || sp.repeat_bounced_plus1 != [0, 0] || sp.settle_random != 0 {
+        return (false, false);
+    }
+    let pre_offer_ok = shared_spec_pick_offer_ok(pre_post);
+    if req_total == 0 {
+        let mana_ok = pre_post.spells.as_deref().is_none_or(|st_sp| st_sp.mana >= 0);
+        return (mana_ok, pre_offer_ok);
+    }
+    if pre_offer_ok
+        && sp.n_discards == 0
+        && pre_post
+            .spells
+            .as_deref()
+            .is_some_and(|st_sp| st_sp.mana >= 0 && (st_sp.inf_mana || sp.use_mana_well != 0))
+    {
+        return (true, true);
+    }
+    let mut s = pre_post.clone();
+    if let Some(st_sp) = s.spells.as_deref_mut() {
+        let cold = Arc::make_mut(&mut st_sp.cold);
+        cold.hands[0] = *req_cards;
+        cold.offered = None;
+        for (i, &cnt) in sp.pcb_cards.iter().enumerate() {
+            if cnt > 0 {
+                let sid = 20 + i;
+                if cold.hands[0][sid] < cnt {
+                    return (false, false);
+                }
+                cold.hands[0][sid] -= cnt;
+                cold.pub_spent[sid] = cold.pub_spent[sid].saturating_add(cnt);
+            }
+        }
+    }
+    let mut done_sp = *sp;
+    done_sp.pick_offer = 0;
+    if s.spells_enabled && s.winner == 0 {
+        apply_spell_turn_spec(&mut s, &done_sp, Some(base), hook_f2, None);
+    }
+    let mana_ok = s.spells.as_deref().is_none_or(|st_sp| st_sp.mana >= 0);
+    let offer_ok = shared_spec_pick_offer_ok(&s);
+    (mana_ok, offer_ok)
+}
+
+/// Exact hand/mana/offer pre-filter matching [`realize_shared_opp_turn`] (assuming identical
+/// board base across sibling worlds under the same chance node).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn shared_turn_matches_hand(
+    mana_j: i8,
+    inf_mana_j: bool,
+    hand_size_j: u16,
+    has_offer_j: bool,
+    hand_j: &[u8; NUM_SPELLS],
+    hand_mask: u64,
+    shared: &SharedOppTurn,
+) -> bool {
+    shared.eot_mana_nonneg
+        && (!has_offer_j || shared.pick_offer_ok)
+        && shared.spec.spells.repeat_spent == 0
+        && shared.spec.spells.repeat_bounced_plus1 == [0, 0]
+        && shared.spec.spells.settle_random == 0
+        && mana_j == shared.base_mana
+        && inf_mana_j == shared.base_inf_mana
+        && hand_size_j == shared.base_hand_size
+        && spell_cards_subset(hand_j, hand_mask, &shared.req_cards, shared.req_mask)
+}
+
+/// Exact fast pre-filter matching [`realize_shared_opp_turn`] (spells enabled, no Repeat/random
+/// settlement, mana/inf_mana/hand_size parity, EOT debt & offer legality, exact card multiset
+/// `req_cards <= hand_j`, and board-base parity) with zero allocations.
+#[cfg(test)]
+pub(crate) fn shared_turn_can_realize_prefilter(
+    w_j_start: &StepState,
+    shared: &SharedOppTurn,
+) -> bool {
+    if !w_j_start.base.spells_enabled {
+        return false;
+    }
+    let Some(sp_j) = w_j_start.base.state.spells.as_deref() else {
+        return false;
+    };
+    let hand_mask = spell_cards_mask(&sp_j.cold.hands[0]);
+    if !shared_turn_matches_hand(
+        sp_j.mana,
+        sp_j.inf_mana,
+        sp_j.cold.hand_size(0),
+        sp_j.cold.offered.is_some(),
+        &sp_j.cold.hands[0],
+        hand_mask,
+        shared,
+    ) {
+        return false;
+    }
+    same_opp_board_base(&w_j_start.base.state, &shared.base.state)
+}
+
 #[inline]
 fn shared_turn_key(spec: &TurnSpec, pre_post: &MinionsState) -> u128 {
     let s1 = FixedState::with_seed(0x5348_4152_4544_0001);
@@ -2314,7 +2532,11 @@ pub(crate) fn realize_shared_opp_turn(
     w_j_start: &StepState,
     shared: &SharedOppTurn,
 ) -> Option<StepState> {
-    if !w_j_start.base.spells_enabled {
+    if !w_j_start.base.spells_enabled
+        || shared.spec.spells.repeat_spent != 0
+        || shared.spec.spells.repeat_bounced_plus1 != [0, 0]
+        || shared.spec.spells.settle_random != 0
+    {
         return None;
     }
     let sp_j = w_j_start.base.state.spells.as_deref()?;
@@ -2333,10 +2555,14 @@ pub(crate) fn realize_shared_opp_turn(
         return None;
     }
     if shared.req_total > 0 {
-        for sid in 0..NUM_SPELLS {
-            if sp_j.cold.hands[0][sid] < shared.req_cards[sid] {
-                return None;
-            }
+        let hand_mask = spell_cards_mask(&sp_j.cold.hands[0]);
+        if !spell_cards_subset(
+            &sp_j.cold.hands[0],
+            hand_mask,
+            &shared.req_cards,
+            shared.req_mask,
+        ) {
+            return None;
         }
     }
     let mut s = (*shared.pre_post).clone();
@@ -2683,6 +2909,10 @@ impl Tier1 {
             core_stat_vals: Vec::new(),
             root_spell_worlds,
             chance_pools: HashMap::with_hasher(FixedState::with_seed(0x6368_706f_6f6c_7331)),
+            #[cfg(test)]
+            legacy_own_first_w1: false,
+            #[cfg(test)]
+            ply1_lattices_built: 0,
         }
     }
 
@@ -2865,6 +3095,7 @@ impl Tier1 {
             }
         }
         drop(old);
+        nodes[0].state.ensure_turn_lists();
         for p in 0..nodes.len() {
             let len = nodes[p].children.len();
             let mut has_necro = false;
@@ -8080,31 +8311,35 @@ impl Tier1 {
         if pool.entries.len() >= MAX_SHARED_OPP_TURNS {
             return;
         }
-        let (req_cards, req_total) = spell_turn_required_cards(&spec.spells);
-        pool.entries.push(SharedOppTurn {
+        let ent = SharedOppTurn::new(
             spec,
-            pre_post: Arc::clone(&pre.post),
-            base: Arc::clone(&pre.base),
-            hook_f2: pre.hook_f2,
-            req_cards,
-            req_total,
+            Arc::clone(&pre.post),
+            Arc::clone(&pre.base),
+            pre.hook_f2,
             base_mana,
             base_inf_mana,
             base_hand_size,
             core_key,
             fates_key,
-            best_opp_q: value_opp_pov,
-            tried_mask: 1u64 << wi,
+            value_opp_pov,
+            1u64 << wi,
             turn_key,
-        });
+        );
+        if !ent.eot_mana_nonneg {
+            return;
+        }
+        pool.entries.push(ent);
         self.stats.shared_pub += 1;
         XWORLD_SHARED_STATS[0].fetch_add(1, AtomicOrdering::Relaxed);
     }
 
-    /// Own-hand non-starvation schedule (`#128` §2.4, `#186` low-visit fix): inject from
-    /// `ChanceTurnPool` iff the world holds 0 cards OR its own-lattice child count has met
-    /// `own_quota(tot) = ((tot + 2) / 3).max(1)` (requiring `own >= 1` before any shared
-    /// injection on spell-holding worlds).
+    /// Own-hand non-starvation & lazy Ply-1 `K=4` schedule (`#128` §2.4, Wave-31 `#1195`/`#1196`):
+    /// - World `w_0` (`world_idx == 0`) with `hand_size > 0` always opens its own `Lattice` on
+    ///   visit 1 (`tot == 0`) so spell plays are explored immediately.
+    /// - Sibling worlds `w_1..w_{K-1}` (`world_idx > 0`) may inject a 100%-legal shared turn
+    ///   on visit 1 (`tot == 0`, `own_quota(0) = 0`) without allocating their own `Lattice`, and
+    ///   MUST open their own spell-aware `Lattice` on visit 2 (`tot == 1`, `own_quota(1) = 1`,
+    ///   then `own_quota(tot) = (tot + 2) / 3`).
     fn should_inject_shared(&self, wt: u32) -> bool {
         let nd = &self.nodes[wt as usize];
         let hand_size = nd
@@ -8123,7 +8358,15 @@ impl Tier1 {
             .iter()
             .filter(|&&c| self.nodes[c as usize].origin != ORIGIN_SHARED)
             .count();
-        let own_quota = ((tot + 2) / 3).max(1);
+        #[cfg(test)]
+        if self.legacy_own_first_w1 {
+            let own_quota = ((tot + 2) / 3).max(1);
+            return own >= own_quota;
+        }
+        if tot == 0 && nd.world_idx == 0 {
+            return false;
+        }
+        let own_quota = (tot + 2) / 3;
         own >= own_quota
     }
 
@@ -8157,9 +8400,25 @@ impl Tier1 {
     /// Attempt to start a 2us shared opponent turn injection from `ChanceTurnPool[parent]`
     /// into depth-1 world `wt` without allocating `wt`'s own `Lattice`.
     fn try_start_shared_inject(&mut self, vis: &mut Visit, wt: u32) -> Option<Need1> {
-        let (c, wi, wt_flipped) = {
+        let (c, wi, wt_flipped, mana_j, inf_mana_j, hand_size_j, has_offer_j, hand_j, hand_mask) = {
             let nd = &self.nodes[wt as usize];
-            (nd.parent, nd.world_idx, nd.state.flipped)
+            if !nd.state.base.spells_enabled {
+                return None;
+            }
+            let sp_j = nd.state.base.state.spells.as_deref()?;
+            let hand_j = sp_j.cold.hands[0];
+            let hand_mask = spell_cards_mask(&hand_j);
+            (
+                nd.parent,
+                nd.world_idx,
+                nd.state.flipped,
+                sp_j.mana,
+                sp_j.inf_mana,
+                sp_j.cold.hand_size(0),
+                sp_j.cold.offered.is_some(),
+                hand_j,
+                hand_mask,
+            )
         };
         if c == NONE || wi >= 64 || !self.chance_pools.contains_key(&c) {
             return None;
@@ -8167,10 +8426,23 @@ impl Tier1 {
         let wi_bit = 1u64 << wi;
         loop {
             let best_idx = {
-                let pool = self.chance_pools.get(&c)?;
+                let pool = self.chance_pools.get_mut(&c)?;
                 let mut best: Option<(usize, f32)> = None;
-                for (i, e) in pool.entries.iter().enumerate() {
+                for (i, e) in pool.entries.iter_mut().enumerate() {
                     if (e.tried_mask & wi_bit) != 0 {
+                        continue;
+                    }
+                    // Pre-filter strictly against `w_j`'s OWN hand/mana/offer before any realization.
+                    if !shared_turn_matches_hand(
+                        mana_j,
+                        inf_mana_j,
+                        hand_size_j,
+                        has_offer_j,
+                        &hand_j,
+                        hand_mask,
+                        e,
+                    ) {
+                        e.tried_mask |= wi_bit;
                         continue;
                     }
                     if best.is_none_or(|(_, q)| e.best_opp_q > q) {
@@ -8198,9 +8470,15 @@ impl Tier1 {
                 XWORLD_SHARED_STATS[2].fetch_add(1, AtomicOrdering::Relaxed);
                 continue;
             }
-            st.ensure_turn_lists();
             let same_side = st.flipped == wt_flipped;
-            let terminal = step_terminal_value(&st);
+            let terminal = if st.is_terminal() {
+                Some(st.terminal_value())
+            } else if step_can_possibly_kill_necro(&st) {
+                st.ensure_turn_lists();
+                step_terminal_value(&st)
+            } else {
+                None
+            };
             let id = self.nodes.len() as u32;
             self.nodes.push(T1Node {
                 state: BoxedState::new(st),
@@ -8334,6 +8612,11 @@ impl Tier1 {
     fn ensure_node_lattice(&mut self, t: u32) -> Result<()> {
         if self.nodes[t as usize].lattice.is_some() {
             return Ok(());
+        }
+        self.nodes[t as usize].state.ensure_turn_lists();
+        #[cfg(test)]
+        if t > 0 && self.nodes[self.nodes[t as usize].parent as usize].is_chance {
+            self.ply1_lattices_built += 1;
         }
         if t > 0
             && self.nodes[t as usize]
@@ -8521,12 +8804,14 @@ impl Tier1 {
         let lat_descents = l.stats.descents;
         let prefix = l.sink_prefixes(&[], sink);
         let core = l.sink_core_info(&[], sink);
+        let is_chance = chance_worlds.is_some();
         let mut state = match chance_worlds.as_ref() {
             Some((ws, _, _)) => ws[0].clone(),
             None => sn.state().clone(),
         };
-        state.ensure_turn_lists();
-        let is_chance = chance_worlds.is_some();
+        if !is_chance {
+            state.ensure_turn_lists();
+        }
         let same_side = if is_chance {
             true
         } else {
@@ -8551,12 +8836,12 @@ impl Tier1 {
                 .zip(wtrunks.into_iter())
                 .enumerate()
             {
-                wst.ensure_turn_lists();
                 let wid = id + 1 + wi as u32;
                 let w_same = wst.flipped == parent_flipped;
                 let w_term = if wst.is_terminal() {
                     Some(wst.terminal_value())
                 } else if can_necro_kill_any {
+                    wst.ensure_turn_lists();
                     step_terminal_value(&wst)
                 } else {
                     None
@@ -9063,7 +9348,7 @@ impl Tier1 {
                         for mv in &pt.actions {
                             cur = Minions::apply(&cur, mv);
                         }
-                        let mut wst = StepState::begin_canonical_lazy(
+                        let wst = StepState::begin_canonical_lazy(
                             cur.rotated(),
                             !flipped,
                             None,
@@ -9071,7 +9356,6 @@ impl Tier1 {
                             TurnSpec::empty(),
                             root_turn,
                         );
-                        wst.ensure_turn_lists();
                         wstates.push(wst);
                     }
                     let cid = self.alloc_synthetic_node(
@@ -9084,8 +9368,17 @@ impl Tier1 {
                     let mut wids = Vec::with_capacity(wstates.len());
                     let mut all_w_term = !wstates.is_empty();
                     let mut sum_w_term = 0.0f64;
-                    for (wi, wst) in wstates.into_iter().enumerate() {
-                        let w_term = step_terminal_value(&wst);
+                    let can_necro_kill_any =
+                        wstates.first().is_some_and(step_can_possibly_kill_necro);
+                    for (wi, mut wst) in wstates.into_iter().enumerate() {
+                        let w_term = if wst.is_terminal() {
+                            Some(wst.terminal_value())
+                        } else if can_necro_kill_any {
+                            wst.ensure_turn_lists();
+                            step_terminal_value(&wst)
+                        } else {
+                            None
+                        };
                         if let Some(tv) = w_term {
                             sum_w_term += edge_v(false, f64::from(tv));
                         } else {
@@ -19958,15 +20251,19 @@ mod cross_world_share_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        realize_shared_opp_turn, shared_turn_key, spell_turn_required_cards, CorePoolCand,
-        CorePoolState, ExpandOut, ExpandReq, Lattice, LatticeEval, Need, Need1, SharedOppTurn,
-        T1Params, Tier1, ValueOut, Visit, NONE, ORIGIN_LATTICE, ORIGIN_SHARED,
+        realize_shared_opp_turn, shared_turn_can_realize_prefilter, shared_turn_key,
+        spell_cards_mask, spell_turn_required_cards, CorePoolCand, CorePoolState, ExpandOut,
+        ExpandReq, Lattice, LatticeEval, Need, Need1, SharedOppTurn, T1Params, Tier1, ValueOut,
+        Visit, NONE, ORIGIN_LATTICE, ORIGIN_SHARED,
     };
-    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::game::{
+        encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SPAWN,
+    };
     use crate::lattice::Cursor;
+    use crate::lview::{arb_node_inputs, node_features_ver};
     use crate::map::{idx, NUM_CELLS};
     use crate::spells::{SpellId, SpellState, NUM_SPELLS, WAVE6_SPELL_MASK};
-    use crate::steps::{PreDoneSpellSink, StepState};
+    use crate::steps::{PreDoneSpellSink, StepState, N_SCALARS};
     use crate::turn::{realize, TurnSpec};
     use crate::units::{Unit, NECRO_BASIC, NECRO_DEADLY, NUM_BUYABLE};
 
@@ -20202,23 +20499,21 @@ mod cross_world_share_tests {
             };
             let mut spec = done;
             spec.spells.pick_offer = 0;
-            let (req_cards, req_total) = spell_turn_required_cards(&spec.spells);
-            let shared = SharedOppTurn {
+            let (_, req_total) = spell_turn_required_cards(&spec.spells);
+            let shared = SharedOppTurn::new(
                 spec,
-                pre_post: Arc::clone(&pre.post),
-                base: Arc::clone(&pre.base),
-                hook_f2: pre.hook_f2,
-                req_cards,
-                req_total,
-                base_mana: sp0.mana,
-                base_inf_mana: sp0.inf_mana,
-                base_hand_size: sp0.cold.hand_size(0),
-                core_key: 0,
-                fates_key: 0,
-                best_opp_q: 0.5,
-                tried_mask: 1,
-                turn_key: shared_turn_key(&spec, &pre.post),
-            };
+                Arc::clone(&pre.post),
+                Arc::clone(&pre.base),
+                pre.hook_f2,
+                sp0.mana,
+                sp0.inf_mana,
+                sp0.cold.hand_size(0),
+                0,
+                0,
+                0.5,
+                1,
+                shared_turn_key(&spec, &pre.post),
+            );
 
             let Some(out1) = realize_shared_opp_turn(&st1, &shared) else {
                 continue;
@@ -20337,27 +20632,25 @@ mod cross_world_share_tests {
                         let done = *lat0.nodes[n as usize].state().done();
                         let pre = lat0.nodes[n as usize].state().pre_done.clone().unwrap();
                         lat0.feed_value(n, &ValueOut { v: 0.5, trunk: None });
-                        let (req, tot) = spell_turn_required_cards(&done.spells);
+                        let (req, _) = spell_turn_required_cards(&done.spells);
                         if req[SpellId::Shield.index()] > 0 {
                             let s0_sp = opp0.spells.as_deref().unwrap();
                             let mut spec = done;
                             spec.spells.pick_offer = 0;
-                            shield_shared = Some(SharedOppTurn {
+                            shield_shared = Some(SharedOppTurn::new(
                                 spec,
-                                pre_post: Arc::clone(&pre.post),
-                                base: Arc::clone(&pre.base),
-                                hook_f2: pre.hook_f2,
-                                req_cards: req,
-                                req_total: tot,
-                                base_mana: s0_sp.mana,
-                                base_inf_mana: s0_sp.inf_mana,
-                                base_hand_size: s0_sp.cold.hand_size(0),
-                                core_key: 0,
-                                fates_key: 0,
-                                best_opp_q: 0.9,
-                                tried_mask: 1,
-                                turn_key: shared_turn_key(&spec, &pre.post),
-                            });
+                                Arc::clone(&pre.post),
+                                Arc::clone(&pre.base),
+                                pre.hook_f2,
+                                s0_sp.mana,
+                                s0_sp.inf_mana,
+                                s0_sp.cold.hand_size(0),
+                                0,
+                                0,
+                                0.9,
+                                1,
+                                shared_turn_key(&spec, &pre.post),
+                            ));
                             break;
                         }
                         if lat0.take(n).unwrap() {
@@ -20706,11 +20999,51 @@ mod cross_world_share_tests {
 
     #[test]
     fn cross_world_own_quota_requires_first_own_child_for_spell_hand() {
-        // `#186` regression: when a sibling world holds >= 1 card (`hand_size > 0`),
-        // `own_quota(0) = 1` must forbid injecting a shared opponent turn before that world
-        // has explored at least 1 own-lattice child (`own >= 1`), preventing low-visit bias.
-        // Once `own >= 1` (`tot == 1`), `should_inject_shared` becomes true so subsequent
-        // visits can inject `ORIGIN_SHARED`.
+        // Wave-31 T4 (`#1195`/`#1196`):
+        // - `w_0` (`world_idx == 0`) with `hand_size > 0` MUST open its own `Lattice` on visit 1
+        //   (`!should_inject_shared(w_0)` at `tot == 0`), so spell plays are explored immediately.
+        // - Sibling world `w_1` (`world_idx == 1`) with `hand_size > 0` injects a 100%-legal
+        //   compatible shared turn on visit 1 (`should_inject_shared(w_1) == true` at `tot == 0`)
+        //   WITHOUT allocating `w_1`'s `Lattice` or calling `ensure_turn_lists()`, evaluating on
+        //   `w_1`'s OWN world head (distinct from `w_0`'s value!).
+        // - On visit 2 (`tot == 1`, `own == 0`), `own_quota(1) = 1` forces `!should_inject_shared(w_1)`
+        //   so `w_1` immediately materializes `ensure_turn_lists()` + allocates its own `Lattice`
+        //   and attaches an own-lattice child (`origin != ORIGIN_SHARED`).
+        struct WorldDistinctEval;
+        impl LatticeEval for WorldDistinctEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq<'_>],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let outs = reqs
+                    .iter()
+                    .map(|r| ExpandOut {
+                        value: 0.5,
+                        logits: vec![0.0; r.slots.len()],
+                        values: vec![0.5; r.slots.len()],
+                        trunk: None,
+                        energy: 0.0,
+                    })
+                    .collect();
+                let vals = states
+                    .iter()
+                    .map(|s| {
+                        // Distinct value strictly determined by `s`'s own spell hand (after turn).
+                        let has_drain_side1 = s
+                            .base
+                            .state
+                            .spells
+                            .as_deref()
+                            .is_some_and(|sp| sp.cold.hands[1][SpellId::Drain.index()] > 0);
+                        let v = if has_drain_side1 { 0.81 } else { 0.27 };
+                        ValueOut { v, trunk: None }
+                    })
+                    .collect();
+                Ok((outs, vals))
+            }
+        }
+
         let mut base = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_DEADLY]);
         base.cells = [0; NUM_CELLS];
         base.pstate = [0; NUM_CELLS];
@@ -20729,6 +21062,7 @@ mod cross_world_share_tests {
 
         let mut sp0 = SpellState::empty_hands(WAVE6_SPELL_MASK, true, 301);
         sp0.cold_mut().offered = None;
+        sp0.cold_mut().hands[1][SpellId::Shield.index()] = 1;
         let mut sp1 = SpellState::empty_hands(WAVE6_SPELL_MASK, true, 302);
         sp1.cold_mut().offered = None;
         sp1.cold_mut().hands[1][SpellId::Drain.index()] = 1;
@@ -20749,41 +21083,91 @@ mod cross_world_share_tests {
         let mut t1 = Tier1::new(StepState::begin(&base, 77), params);
         t1.set_root_spell_worlds(worlds);
 
-        // Visit 1 creates chance node [w_0 (0 cards), w_1 (Drain)]; visit 2 widens w_0 and
-        // publishes a legal 0-card opponent turn into `chance_pools[c]`.
-        t1.run(&ConstEval, 2).unwrap();
+        // Visit 1 creates chance node [w_0 (Shield), w_1 (Drain)] with BOTH worlds lazy & lattice=None.
+        t1.run(&WorldDistinctEval, 1).unwrap();
         let c = t1.nodes[0].children[0];
         assert!(t1.nodes[c as usize].is_chance);
         let w0 = t1.nodes[c as usize].children[0];
         let w1 = t1.nodes[c as usize].children[1];
-        assert!(t1.nodes[w0 as usize].children.len() >= 1);
-        assert!(t1.chance_pools.get(&c).is_some_and(|p| !p.entries.is_empty()));
-        assert_eq!(t1.nodes[w1 as usize].children.len(), 0);
-        // Before any own child, `w_1` (holding Drain) MUST NOT allow shared injection,
-        // while a 0-card world (`w_0`) still satisfies `should_inject_shared`.
-        assert!(t1.should_inject_shared(w0));
+        assert!(t1.nodes[w0 as usize].lattice.is_none());
+        assert!(t1.nodes[w1 as usize].lattice.is_none());
+        assert!(t1.nodes[w0 as usize].state.is_lazy_turn());
+        assert!(t1.nodes[w1 as usize].state.is_lazy_turn());
+        // w_0 (`world_idx == 0`) with hand_size > 0 MUST NOT inject shared at tot == 0;
+        // w_1 (`world_idx == 1`) allows visit-1 shared injection at tot == 0.
         assert!(
-            !t1.should_inject_shared(w1),
-            "spell-holding world with 0 own children must require own >= 1 before shared inject"
+            !t1.should_inject_shared(w0),
+            "w_0 (world_idx==0) with cards must open its own lattice on visit 1"
         );
-
-        // Visit 3 goes to `w_1`: MUST build `w_1`'s own lattice and attach an own-lattice child first!
-        t1.run(&ConstEval, 1).unwrap();
-        assert!(
-            t1.nodes[w1 as usize].lattice.is_some(),
-            "w_1 must allocate its own lattice on its very first visit"
-        );
-        assert_eq!(t1.nodes[w1 as usize].children.len(), 1);
-        let first_child = t1.nodes[w1 as usize].children[0];
-        assert_ne!(
-            t1.nodes[first_child as usize].origin, ORIGIN_SHARED,
-            "w_1's first child must be an own-lattice child, not ORIGIN_SHARED"
-        );
-        // Once `own == 1`, `should_inject_shared(w_1)` unlocks for subsequent visits!
         assert!(
             t1.should_inject_shared(w1),
-            "after w_1 explores 1 own child, own_quota(1)=1 must allow shared injection"
+            "w_1 (world_idx>0) must allow legal visit-1 shared injection at tot == 0"
         );
+
+        // Visit 2 widens w_0 (allocates w_0's lattice & materializes turn lists, publishes into pool).
+        t1.run(&WorldDistinctEval, 1).unwrap();
+        assert!(t1.nodes[w0 as usize].lattice.is_some());
+        assert!(!t1.nodes[w0 as usize].state.is_lazy_turn());
+        assert_eq!(t1.nodes[w0 as usize].children.len(), 1);
+        assert!(t1.chance_pools.get(&c).is_some_and(|p| !p.entries.is_empty()));
+
+        // Visit 3 goes to w_1:
+        // - If w_0's turn is compatible with w_1 (0-spell), w_1 injects ORIGIN_SHARED WITHOUT
+        //   allocating w_1's lattice or turn lists, and evaluates w_1's OWN head value (0.81 != 0.27)!
+        // - If w_0's turn required Shield (absent from w_1), w_1 cleanly falls back to its own lattice!
+        let pool_req0 = t1.chance_pools[&c].entries[0].req_total;
+        t1.run(&WorldDistinctEval, 1).unwrap();
+        assert_eq!(t1.nodes[w1 as usize].children.len(), 1);
+        let first_child = t1.nodes[w1 as usize].children[0];
+        if pool_req0 == 0 {
+            assert_eq!(
+                t1.nodes[first_child as usize].origin, ORIGIN_SHARED,
+                "w_1 visit 1 must inject compatible 0-spell shared turn without building lattice"
+            );
+            assert!(
+                t1.nodes[w1 as usize].lattice.is_none(),
+                "w_1 must defer Lattice allocation on visit 1 when shared turn is compatible"
+            );
+            assert!(
+                t1.nodes[w1 as usize].state.is_lazy_turn(),
+                "w_1 must keep turn lists lazy on visit 1 when shared turn is compatible"
+            );
+            // Zero value leakage: w_1's injected child must hold w_1's OWN evaluated head value (0.81),
+            // NOT w_0's head value (0.27)!
+            let w1_child_q = t1.nodes[first_child as usize].q();
+            assert!(
+                (w1_child_q - 0.81).abs() < 1e-5,
+                "w_1 injected child must use w_1's own head value (0.81), got {w1_child_q}"
+            );
+            // Now at tot == 1, own == 0 -> own_quota(1) = 1 -> MUST block shared inject and build w_1's lattice!
+            assert!(
+                !t1.should_inject_shared(w1),
+                "after 1 shared child (tot=1, own=0), own_quota(1)=1 must force w_1's own lattice on visit 2"
+            );
+            // Run 2 more visits (visit 4 -> w_0, visit 5 -> w_1's 2nd visit): w_1 MUST allocate its own lattice!
+            t1.run(&WorldDistinctEval, 2).unwrap();
+            assert!(
+                t1.nodes[w1 as usize].lattice.is_some(),
+                "w_1 must allocate its own lattice on visit 2 (n >= 2)"
+            );
+            assert!(
+                !t1.nodes[w1 as usize].state.is_lazy_turn(),
+                "w_1 must materialize turn lists on visit 2 when opening its lattice"
+            );
+            let w1_own = t1.nodes[w1 as usize]
+                .children
+                .iter()
+                .filter(|&&gc| t1.nodes[gc as usize].origin != ORIGIN_SHARED)
+                .count();
+            assert!(
+                w1_own >= 1,
+                "w_1 must attach an own-lattice child on visit 2"
+            );
+        } else {
+            // w_0 cast Shield (absent from w_1) -> w_1 cleanly fell back to its own lattice on visit 1!
+            assert!(t1.nodes[w1 as usize].lattice.is_some());
+            assert_ne!(t1.nodes[first_child as usize].origin, ORIGIN_SHARED);
+        }
     }
 
     fn make_wave22_sweep_spell_state(seed: u64) -> MinionsState {
@@ -21402,5 +21786,954 @@ mod cross_world_share_tests {
                 "rebuilt children must not be crushed to ~0 by old kids (e^0 bug): ps={ps:?}"
             );
         }
+    }
+
+    #[test]
+    fn shared_turn_prefilter_exact_differential_vs_realize() {
+        // `@opus-3` (`#1202`) differential: prove `shared_turn_can_realize_prefilter(w_j, shared)`
+        // matches `realize_shared_opp_turn(w_j, shared).is_some()` with 0 false accepts and
+        // 0 false rejects across real Wave-6 turns (0-spell, combat/disp/PCB/terrain/dur/ManaWell/
+        // voluntary discard) AND adversarial mutations (Repeat, settle_random, EOT mana debt,
+        // mismatched mana/inf_mana/hand_size/board, illegal PickSpell phase, missing req_cards).
+        let mut rng = ChaCha8Rng::seed_from_u64(0xD1FF_3104);
+        let mut total_checks = 0usize;
+        let mut accepts = 0usize;
+        let mut rejects = 0usize;
+        let mut spell_checks = 0usize;
+        let mut adv_rejects = 0usize;
+
+        let check_pair = |label: &str,
+                          st: &StepState,
+                          shared: &SharedOppTurn,
+                          total: &mut usize,
+                          acc: &mut usize,
+                          rej: &mut usize| {
+            let pre = shared_turn_can_realize_prefilter(st, shared);
+            let real = realize_shared_opp_turn(st, shared).is_some();
+            assert_eq!(
+                pre, real,
+                "{label}: prefilter={pre} diverged from realize_shared_opp_turn={real} (req_total={}, mana_ok={}, offer_ok={}, rep={}, sr={})",
+                shared.req_total,
+                shared.eot_mana_nonneg,
+                shared.pick_offer_ok,
+                shared.spec.spells.repeat_spent,
+                shared.spec.spells.settle_random
+            );
+            *total += 1;
+            if real {
+                *acc += 1;
+            } else {
+                *rej += 1;
+            }
+        };
+
+        for trial in 0..80u64 {
+            let mut base =
+                MinionsState::with_map_and_bid(0, 0, 0).with_spells_wave6(0x7000 + trial);
+            base.cells = [0; NUM_CELLS];
+            base.pstate = [0; NUM_CELLS];
+            base.water = 0;
+            base.side = 0;
+            base.phase = PHASE_ATTACK;
+            base.turn = 4 + (trial % 5) as u16;
+            base.spawn_locked = false;
+            base.money = [4, 4];
+            base.reinforcements = [[0; NUM_BUYABLE]; 2];
+            base.reinforcements[0][0] = 1;
+            base.reinforcements[1][0] = 1;
+            base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+            base.cells[idx(1, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
+            base.cells[idx(5, 5) as usize] = encode_cell(0, Unit::ZOMBIE);
+            base.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+            base.cells[idx(8, 9) as usize] = encode_cell(1, Unit::ZOMBIE);
+            base.cells[idx(6, 5) as usize] = encode_cell(1, Unit::WARG);
+            base.prime_nw_hist();
+
+            // Give opponent 3 distinct sampled cards per world (preserving deck conservation)
+            // so `w_0` casts spells that sibling worlds `w_1..w_3` genuinely lack!
+            let base_worlds = base.sample_spell_worlds(4, 0x8000 + trial);
+            let spell_pool = [
+                SpellId::Shield,
+                SpellId::Drain,
+                SpellId::Stumble,
+                SpellId::Weaken,
+                SpellId::Dismember,
+                SpellId::FreezeRay,
+                SpellId::Blockade,
+                SpellId::ManaWell,
+            ];
+            let mut worlds = Vec::with_capacity(4);
+            for (wi, w) in base_worlds.into_iter().enumerate() {
+                let mut c = (*w).clone();
+                for k in 0..3usize {
+                    let sp_id = spell_pool[((trial as usize) + wi * 2 + k) % spell_pool.len()];
+                    let si = sp_id.index();
+                    if c.deck_counts[si] > 0 {
+                        c.deck_counts[si] -= 1;
+                        c.hands[1][si] += 1;
+                    }
+                }
+                worlds.push(Arc::new(c));
+            }
+            let mut w_states = Vec::with_capacity(4);
+            for w in &worlds {
+                let opp = end_turn_for_side0(&base.with_spell_cold(w)).rotated();
+                w_states.push(StepState::begin(&opp, 0x9000 + trial));
+            }
+            let Some(sp0) = w_states[0].base.state.spells.as_deref() else {
+                continue;
+            };
+            let mut lat0 = Lattice::new_unpooled(w_states[0].clone()).unwrap();
+            lat0.keep_pre_done_sinks = true;
+            for _ in 0..6 {
+                let mut cur = Cursor::at(0, 0.0);
+                let mut got: Option<(TurnSpec, Arc<PreDoneSpellSink>)> = None;
+                for _ in 0..200 {
+                    match lat0.advance(&mut cur, 1.5).unwrap() {
+                        Need::Expand(n) => {
+                            let (slots, _) = lat0.request(n);
+                            let logits: Vec<f32> = (0..slots.len())
+                                .map(|_| rng.gen_range(-2.0..2.0))
+                                .collect();
+                            lat0.feed_expand(
+                                n,
+                                &ExpandOut {
+                                    logits,
+                                    values: vec![0.5; slots.len()],
+                                    value: 0.5,
+                                    energy: 0.0,
+                                    trunk: None,
+                                },
+                            );
+                        }
+                        Need::Value(n) => {
+                            let done = *lat0.nodes[n as usize].state().done();
+                            let pre = lat0.nodes[n as usize].state().pre_done.clone();
+                            lat0.feed_value(n, &ValueOut { v: 0.5, trunk: None });
+                            let _ = lat0.take(n);
+                            if let Some(p) = pre {
+                                got = Some((done, p));
+                            }
+                            break;
+                        }
+                        Need::Done { .. } | Need::Dead | Need::Wait => break,
+                        Need::Prepare(_) | Need::Child(_, _) => break,
+                    }
+                }
+                let Some((done, pre)) = got else {
+                    continue;
+                };
+                let mut spec = done;
+                spec.spells.pick_offer = 0;
+                let shared = SharedOppTurn::new(
+                    spec,
+                    Arc::clone(&pre.post),
+                    Arc::clone(&pre.base),
+                    pre.hook_f2,
+                    sp0.mana,
+                    sp0.inf_mana,
+                    sp0.cold.hand_size(0),
+                    0,
+                    0,
+                    0.5,
+                    1,
+                    shared_turn_key(&spec, &pre.post),
+                );
+                if shared.req_total > 0 {
+                    spell_checks += 1;
+                }
+                for (wi, st_j) in w_states.iter().enumerate() {
+                    check_pair(
+                        &format!("trial={trial} w={wi}"),
+                        st_j,
+                        &shared,
+                        &mut total_checks,
+                        &mut accepts,
+                        &mut rejects,
+                    );
+                }
+
+                // Adversarial mutations on the first valid entry per trial.
+                if trial < 25 {
+                    let mut rep_spec = spec;
+                    rep_spec.spells.repeat_spent = 1;
+                    let s_rep = SharedOppTurn::new(
+                        rep_spec,
+                        Arc::clone(&pre.post),
+                        Arc::clone(&pre.base),
+                        pre.hook_f2,
+                        sp0.mana,
+                        sp0.inf_mana,
+                        sp0.cold.hand_size(0),
+                        0,
+                        0,
+                        0.5,
+                        1,
+                        shared_turn_key(&rep_spec, &pre.post),
+                    );
+                    check_pair(
+                        "adv_repeat_spent",
+                        &w_states[0],
+                        &s_rep,
+                        &mut total_checks,
+                        &mut accepts,
+                        &mut adv_rejects,
+                    );
+
+                    let mut rb_spec = spec;
+                    rb_spec.spells.repeat_bounced_plus1 = [1, 0];
+                    let s_rb = SharedOppTurn::new(
+                        rb_spec,
+                        Arc::clone(&pre.post),
+                        Arc::clone(&pre.base),
+                        pre.hook_f2,
+                        sp0.mana,
+                        sp0.inf_mana,
+                        sp0.cold.hand_size(0),
+                        0,
+                        0,
+                        0.5,
+                        1,
+                        shared_turn_key(&rb_spec, &pre.post),
+                    );
+                    check_pair(
+                        "adv_repeat_bounced",
+                        &w_states[0],
+                        &s_rb,
+                        &mut total_checks,
+                        &mut accepts,
+                        &mut adv_rejects,
+                    );
+
+                    let mut sr_spec = spec;
+                    sr_spec.spells.settle_random = 1;
+                    let s_sr = SharedOppTurn::new(
+                        sr_spec,
+                        Arc::clone(&pre.post),
+                        Arc::clone(&pre.base),
+                        pre.hook_f2,
+                        sp0.mana,
+                        sp0.inf_mana,
+                        sp0.cold.hand_size(0),
+                        0,
+                        0,
+                        0.5,
+                        1,
+                        shared_turn_key(&sr_spec, &pre.post),
+                    );
+                    check_pair(
+                        "adv_settle_random",
+                        &w_states[0],
+                        &s_sr,
+                        &mut total_checks,
+                        &mut accepts,
+                        &mut adv_rejects,
+                    );
+
+                    // EOT mana debt (`pre_post` forced to negative mana -> realize rejects at `#135 B3`).
+                    let mut debt_post = (*pre.post).clone();
+                    if let Some(dsp) = debt_post.spells.as_deref_mut() {
+                        dsp.mana = -3;
+                        dsp.inf_mana = false;
+                    }
+                    let s_debt = SharedOppTurn::new(
+                        spec,
+                        Arc::new(debt_post),
+                        Arc::clone(&pre.base),
+                        pre.hook_f2,
+                        sp0.mana,
+                        sp0.inf_mana,
+                        sp0.cold.hand_size(0),
+                        0,
+                        0,
+                        0.5,
+                        1,
+                        shared_turn_key(&spec, &pre.post),
+                    );
+                    check_pair(
+                        "adv_eot_debt",
+                        &w_states[0],
+                        &s_debt,
+                        &mut total_checks,
+                        &mut accepts,
+                        &mut adv_rejects,
+                    );
+
+                    // Illegal PickSpell phase (`PHASE_ATTACK` & `!spawn_locked`) vs `offered = Some(...)`.
+                    let mut bad_phase = (*pre.post).clone();
+                    bad_phase.phase = PHASE_ATTACK;
+                    bad_phase.spawn_locked = false;
+                    let s_phase = SharedOppTurn::new(
+                        spec,
+                        Arc::new(bad_phase),
+                        Arc::clone(&pre.base),
+                        pre.hook_f2,
+                        sp0.mana,
+                        sp0.inf_mana,
+                        sp0.cold.hand_size(0),
+                        0,
+                        0,
+                        0.5,
+                        1,
+                        shared_turn_key(&spec, &pre.post),
+                    );
+                    check_pair(
+                        "adv_pick_offer_phase",
+                        &w_states[0],
+                        &s_phase,
+                        &mut total_checks,
+                        &mut accepts,
+                        &mut adv_rejects,
+                    );
+
+                    // Mismatched `base_mana`, `base_inf_mana`, `base_hand_size`.
+                    let mut s_mana = SharedOppTurn::new(
+                        spec,
+                        Arc::clone(&pre.post),
+                        Arc::clone(&pre.base),
+                        pre.hook_f2,
+                        sp0.mana.wrapping_add(1),
+                        sp0.inf_mana,
+                        sp0.cold.hand_size(0),
+                        0,
+                        0,
+                        0.5,
+                        1,
+                        shared_turn_key(&spec, &pre.post),
+                    );
+                    check_pair(
+                        "adv_mana_mismatch",
+                        &w_states[0],
+                        &s_mana,
+                        &mut total_checks,
+                        &mut accepts,
+                        &mut adv_rejects,
+                    );
+                    s_mana.base_mana = sp0.mana;
+                    s_mana.base_inf_mana = !sp0.inf_mana;
+                    check_pair(
+                        "adv_inf_mana_mismatch",
+                        &w_states[0],
+                        &s_mana,
+                        &mut total_checks,
+                        &mut accepts,
+                        &mut adv_rejects,
+                    );
+                    s_mana.base_inf_mana = sp0.inf_mana;
+                    s_mana.base_hand_size = sp0.cold.hand_size(0).wrapping_add(1);
+                    check_pair(
+                        "adv_hand_size_mismatch",
+                        &w_states[0],
+                        &s_mana,
+                        &mut total_checks,
+                        &mut accepts,
+                        &mut adv_rejects,
+                    );
+
+                    // Debt-discard card missing from hand_j.
+                    let mut disc_spec = spec;
+                    if disc_spec.spells.push_discard(SpellId::Shield) {
+                        let s_disc = SharedOppTurn::new(
+                            disc_spec,
+                            Arc::clone(&pre.post),
+                            Arc::clone(&pre.base),
+                            pre.hook_f2,
+                            sp0.mana,
+                            sp0.inf_mana,
+                            sp0.cold.hand_size(0),
+                            0,
+                            0,
+                            0.5,
+                            1,
+                            shared_turn_key(&disc_spec, &pre.post),
+                        );
+                        for st_j in &w_states {
+                            check_pair(
+                                "adv_discard_req",
+                                st_j,
+                                &s_disc,
+                                &mut total_checks,
+                                &mut accepts,
+                                &mut adv_rejects,
+                            );
+                        }
+                    }
+
+                    // Board-base mismatch.
+                    let mut diff_board = w_states[0].base.state.clone();
+                    diff_board.money[0] = diff_board.money[0].wrapping_add(1);
+                    let st_diff = StepState::begin(&diff_board, 0x9999);
+                    check_pair(
+                        "adv_board_mismatch",
+                        &st_diff,
+                        &shared,
+                        &mut total_checks,
+                        &mut accepts,
+                        &mut adv_rejects,
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "W31_T4_PREFILTER_DIFF: total={total_checks}, accepts={accepts}, sibling_rejects={rejects}, \
+             spell_entries={spell_checks}, adv_rejects={adv_rejects}, divergences=0"
+        );
+        assert!(total_checks >= 500, "expected >= 500 differential checks, got {total_checks}");
+        assert!(accepts >= 100, "expected >= 100 matching accepts, got {accepts}");
+        assert!(rejects >= 20, "expected >= 20 sibling rejects, got {rejects}");
+        assert!(spell_checks >= 10, "expected >= 10 spell-casting entries, got {spell_checks}");
+        assert!(adv_rejects >= 50, "expected >= 50 adversarial rejects, got {adv_rejects}");
+        assert_eq!(spell_cards_mask(&[0u8; NUM_SPELLS]), 0);
+        let _ = PHASE_SPAWN;
+    }
+
+    #[test]
+    fn deferred_ensure_turn_lists_unwidened_safety_and_rng_order_parity() {
+        // `@opus-3` (`#1202`) & `@carbon-3` (`#1203`):
+        // 1. Unwidened `n=1` Ply-1 world nodes (and visit-1 shared-injected `w_1..w_3` nodes) stay
+        //    lazy (`is_lazy_turn() == true`), and `node_features_ver` (v1/v2) + `arb_node_inputs`
+        //    match eagerly materialized clones BIT-FOR-BIT.
+        // 2. Every widened world node (`lattice.is_some()`) has `!state.is_lazy_turn()` and its
+        //    `enemies`/`friends`/`stage`/`idx` AND `lattice.start.{enemies,friends}` match a fresh
+        //    eager `StepState::begin_canonical` BIT-FOR-BIT (exact RNG-order parity).
+        let base = make_wave22_sweep_spell_state(0x3104_0001);
+        let worlds = base.sample_spell_worlds(4, 0x3104_0002);
+        let mut params = T1Params::default();
+        params.spells_det_k = 4;
+        params.cross_world_share = true;
+        params.pw_c = 2.5;
+        params.pw_alpha = 0.5;
+        params.pw_c_deep = 3.0;
+        params.pw_alpha_deep = 0.5;
+        params.t2_take = true;
+        params.ply_dedup = true;
+
+        let mut t1 = Tier1::new(
+            StepState::begin(&base.with_spell_cold(&worlds[0]), 0x3104_0003),
+            params,
+        );
+        t1.set_root_spell_worlds(worlds);
+        t1.run(&ConstEval, 40).unwrap();
+
+        let mut lazy_unwidened = 0usize;
+        let mut lazy_shared_only = 0usize;
+        let mut widened_parity = 0usize;
+        for &cid in &t1.nodes[0].children {
+            let cn = &t1.nodes[cid as usize];
+            if !cn.is_chance {
+                continue;
+            }
+            for &wk in &cn.children {
+                let wn = &t1.nodes[wk as usize];
+                if wn.lattice.is_none() {
+                    if wn.state.is_lazy_turn() {
+                        if wn.n == 1 {
+                            lazy_unwidened += 1;
+                        } else if !wn.children.is_empty() {
+                            lazy_shared_only += 1;
+                        }
+                        // Prove NN value evaluation / feature extraction is bit-identical on lazy vs eager!
+                        let mut eager = wn.state.clone();
+                        eager.ensure_turn_lists();
+                        assert!(!eager.is_lazy_turn());
+                        assert_eq!(wn.state.stage, eager.stage);
+                        assert_eq!(wn.state.idx, eager.idx);
+                        for v2 in [false, true] {
+                            let (mut al, mut ae) = (Vec::new(), Vec::new());
+                            let (mut sl, mut se) = ([0.0f32; N_SCALARS], [0.0f32; N_SCALARS]);
+                            node_features_ver(&wn.state, v2, &mut al, &mut sl);
+                            node_features_ver(&eager, v2, &mut ae, &mut se);
+                            assert_eq!(al, ae, "lazy vs eager node_features_ver(v2={v2}) act diverged");
+                            assert_eq!(
+                                sl.map(f32::to_bits),
+                                se.map(f32::to_bits),
+                                "lazy vs eager node_features_ver(v2={v2}) scalars diverged"
+                            );
+                        }
+                        assert_eq!(
+                            arb_node_inputs(&wn.state),
+                            arb_node_inputs(&eager),
+                            "lazy vs eager arb_node_inputs diverged"
+                        );
+                    }
+                } else {
+                    // Widened node: MUST be materialized and match eager `StepState::begin_canonical`
+                    // RNG shuffle order bit-for-bit!
+                    assert!(
+                        !wn.state.is_lazy_turn(),
+                        "widened world node {wk} must have materialized turn lists"
+                    );
+                    let eager = StepState::begin_canonical(
+                        wn.state.base.state.clone(),
+                        wn.state.flipped,
+                        None,
+                        wn.state.salt,
+                        *wn.state.done(),
+                        wn.state.root_turn,
+                    );
+                    assert_eq!(wn.state.stage, eager.stage);
+                    assert_eq!(wn.state.idx, eager.idx);
+                    assert_eq!(
+                        wn.state.enemies, eager.enemies,
+                        "widened world {wk} enemies RNG order diverged from eager"
+                    );
+                    assert_eq!(
+                        wn.state.friends, eager.friends,
+                        "widened world {wk} friends RNG order diverged from eager"
+                    );
+                    let lat = wn.lattice.as_ref().unwrap();
+                    assert!(!lat.start.is_lazy_turn());
+                    assert_eq!(lat.start.enemies, eager.enemies);
+                    assert_eq!(lat.start.friends, eager.friends);
+                    widened_parity += 1;
+                }
+            }
+        }
+        assert!(
+            lazy_unwidened >= 8,
+            "expected >= 8 unwidened n=1 Ply-1 world nodes staying lazy, got {lazy_unwidened}"
+        );
+        assert!(
+            lazy_shared_only >= 1,
+            "expected >= 1 shared-injected visit-1 Ply-1 world staying lazy, got {lazy_shared_only}"
+        );
+        assert!(
+            widened_parity >= 2,
+            "expected >= 2 widened Ply-1 world nodes checked for RNG-order parity, got {widened_parity}"
+        );
+    }
+
+    #[test]
+    fn lazy_k4_savings_and_50_position_tactical_ab() {
+        // Brief + `@carbon-3` (`#1203` item 4):
+        // Fixed-seed A/B across 54 `K=4` Wave-6 searches (36 general midgame with real
+        // `hand_size >= 2` opponent hands + 18 tactical refutation positions where ONLY `w_2`
+        // holds a combat spell while `w_0, w_1, w_3` hold passive cards, evaluated with a
+        // material-sensitive evaluator so combat spells genuinely shift values!). Measures Ply-1
+        // lattice savings, lazy `ensure_turn_lists` savings, `shared_rej` reduction, root top-1
+        // agreement, and `|ΔV_root|` vs `4d9ea43`.
+        struct MaterialEval;
+        impl LatticeEval for MaterialEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq<'_>],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let outs = reqs
+                    .iter()
+                    .map(|r| {
+                        let n = r.slots.len();
+                        let logits = (0..n)
+                            .map(|i| -0.15 * (i as f32) + ((r.slots[i].0 as f32) * 0.01))
+                            .collect();
+                        ExpandOut {
+                            value: 0.5,
+                            logits,
+                            values: vec![0.5; n],
+                            trunk: None,
+                            energy: 0.0,
+                        }
+                    })
+                    .collect();
+                let vals = states
+                    .iter()
+                    .map(|s| {
+                        let st = &s.base.state;
+                        let my_cnt = st.side_bb(0).count_ones() as i32;
+                        let opp_cnt = st.side_bb(1).count_ones() as i32;
+                        let diff = (my_cnt - opp_cnt) as f32;
+                        let h = ((st.pos_key() & 0xFF) as f32) / 2550.0;
+                        let v = (0.5 + 0.08 * diff + h).clamp(0.05, 0.95);
+                        ValueOut { v, trunk: None }
+                    })
+                    .collect();
+                Ok((outs, vals))
+            }
+        }
+
+        let make_params = || {
+            let mut p = T1Params::default();
+            p.spells_det_k = 4;
+            p.cross_world_share = true;
+            p.backup_p = 16.0;
+            p.pw_c = 2.5;
+            p.pw_alpha = 0.5;
+            p.pw_c_deep = 3.0;
+            p.pw_alpha_deep = 0.5;
+            p.t2_take = true;
+            p.ply_dedup = true;
+            p.value_prior_tau = 100.0;
+            p.frac_visits = 2;
+            p
+        };
+
+        let mut leg_ply1_lats = 0u64;
+        let mut new_ply1_lats = 0u64;
+        let mut new_world_total = 0u64;
+        let mut new_world_materialized = 0u64;
+        let mut leg_shared_rej = 0u64;
+        let mut new_shared_rej = 0u64;
+        let mut new_shared_inj = 0u64;
+
+        let mut gen_n = 0usize;
+        let mut gen_top1_agree = 0usize;
+        let mut gen_dv_sum = 0.0f64;
+        let mut gen_dv_max = 0.0f64;
+
+        let mut tac_n = 0usize;
+        let mut tac_top1_agree = 0usize;
+        let mut tac_dv_sum = 0.0f64;
+        let mut tac_dv_max = 0.0f64;
+
+        let midgame_pool = [
+            SpellId::Shield,
+            SpellId::Drain,
+            SpellId::Stumble,
+            SpellId::Weaken,
+            SpellId::Dismember,
+            SpellId::FreezeRay,
+            SpellId::Blockade,
+            SpellId::ManaWell,
+            SpellId::Normalize,
+            SpellId::Terraform,
+        ];
+        let tactical_spells = [
+            SpellId::Dismember,
+            SpellId::Stumble,
+            SpellId::Weaken,
+            SpellId::Drain,
+            SpellId::Shield,
+            SpellId::FreezeRay,
+        ];
+
+        for case_idx in 0..54u64 {
+            let is_tactical = case_idx >= 36;
+            let mut base = make_wave22_sweep_spell_state(0x5400_0000 + case_idx);
+            let worlds = if !is_tactical {
+                base.turn = 4 + (case_idx % 6) as u16;
+                base.money = [3 + (case_idx % 3) as u16, 3 + ((case_idx + 1) % 3) as u16];
+                base.prime_nw_hist();
+                // Real midgame opponent hands (`hand_size = 2..3` per world, conserved deck).
+                let sampled = base.sample_spell_worlds(4, 0x5401_0000 + case_idx);
+                let mut ws = Vec::with_capacity(4);
+                for (wi, w) in sampled.into_iter().enumerate() {
+                    let mut c = (*w).clone();
+                    let deal_n = 2 + ((case_idx as usize) % 2);
+                    for k in 0..deal_n {
+                        let sp_id =
+                            midgame_pool[((case_idx as usize) * 3 + wi * 2 + k) % midgame_pool.len()];
+                        let si = sp_id.index();
+                        if c.deck_counts[si] > 0 {
+                            c.deck_counts[si] -= 1;
+                            c.hands[1][si] += 1;
+                        }
+                    }
+                    assert!(c.check_conservation());
+                    ws.push(Arc::new(c));
+                }
+                ws
+            } else {
+                // Tactical refutation setup: opponent pieces threaten hero; ONLY `w_2` holds a
+                // lethal/tactical spell while `w_0`, `w_1`, `w_3` hold passive cards!
+                let ti = (case_idx - 36) as usize;
+                base.cells = [0; NUM_CELLS];
+                base.pstate = [0; NUM_CELLS];
+                base.money = [2, 2];
+                base.reinforcements = [[0; NUM_BUYABLE]; 2];
+                base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+                base.cells[idx(4, 4) as usize] = encode_cell(0, Unit::ZOMBIE);
+                base.cells[idx(5, 5) as usize] = encode_cell(0, Unit::ZOMBIE);
+                base.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+                base.cells[idx(5, 4) as usize] = encode_cell(1, Unit::WARG);
+                base.cells[idx(6, 5) as usize] = encode_cell(1, Unit::ZOMBIE);
+                base.prime_nw_hist();
+
+                let tac_spell = tactical_spells[ti % tactical_spells.len()];
+                let mut ws = Vec::with_capacity(4);
+                for wi in 0..4u64 {
+                    let mut sp = SpellState::empty_hands(
+                        WAVE6_SPELL_MASK,
+                        true,
+                        0x6000 + case_idx * 8 + wi,
+                    );
+                    sp.cold_mut().offered = None;
+                    let card_idx = if wi == 2 {
+                        tac_spell.index()
+                    } else {
+                        SpellId::ManaWell.index()
+                    };
+                    let cold = sp.cold_mut();
+                    assert!(cold.deck_counts[card_idx] > 0);
+                    cold.deck_counts[card_idx] -= 1;
+                    cold.hands[1][card_idx] += 1;
+                    assert!(cold.check_conservation());
+                    ws.push(Arc::clone(&sp.cold));
+                }
+                base.spells = Some(Box::new({
+                    let mut s0 =
+                        SpellState::empty_hands(WAVE6_SPELL_MASK, true, 0x6000 + case_idx * 8);
+                    s0.cold = Arc::clone(&ws[0]);
+                    s0
+                }));
+                base.prime_nw_hist();
+                ws
+            };
+
+            let visits = if is_tactical { 48 } else { 40 };
+            let salt = 0x5402_0000 + case_idx;
+
+            // Legacy `4d9ea43` baseline (`own_quota = ((tot+2)/3).max(1)`).
+            let mut t_leg = Tier1::new(
+                StepState::begin(&base.with_spell_cold(&worlds[0]), salt),
+                make_params(),
+            );
+            t_leg.legacy_own_first_w1 = true;
+            t_leg.set_root_spell_worlds(worlds.clone());
+            t_leg.run(&MaterialEval, visits).unwrap();
+
+            // Wave-31 T4 lazy `K=4`.
+            let mut t_new = Tier1::new(
+                StepState::begin(&base.with_spell_cold(&worlds[0]), salt),
+                make_params(),
+            );
+            t_new.set_root_spell_worlds(worlds.clone());
+            t_new.run(&MaterialEval, visits).unwrap();
+
+            leg_ply1_lats += t_leg.ply1_lattices_built;
+            new_ply1_lats += t_new.ply1_lattices_built;
+            leg_shared_rej += t_leg.stats.shared_rej;
+            new_shared_rej += t_new.stats.shared_rej;
+            new_shared_inj += t_new.stats.shared_inj;
+
+            // Verify zero hidden-info leakage & exact 1/K chance expectation on every chance node!
+            for &cid in &t_new.nodes[0].children {
+                let cn = &t_new.nodes[cid as usize];
+                if !cn.is_chance {
+                    continue;
+                }
+                assert_eq!(cn.children.len(), 4);
+                let expected_mean: f64 = cn
+                    .children
+                    .iter()
+                    .map(|&wk| t_new.nodes[wk as usize].q_for_parent())
+                    .sum::<f64>()
+                    / 4.0;
+                assert!(
+                    (cn.q() - expected_mean).abs() < 1e-6,
+                    "case {case_idx}: chance node {cid} Q={} != exact 1/K mean {expected_mean}",
+                    cn.q()
+                );
+                for &wk in &cn.children {
+                    let wn = &t_new.nodes[wk as usize];
+                    new_world_total += 1;
+                    if !wn.state.is_lazy_turn() {
+                        new_world_materialized += 1;
+                    }
+                    let hand_j = wn
+                        .state
+                        .base
+                        .state
+                        .spells
+                        .as_deref()
+                        .unwrap()
+                        .cold
+                        .hands[0];
+                    for &gc in &wn.children {
+                        let gcn = &t_new.nodes[gc as usize];
+                        let (req, _) = spell_turn_required_cards(&gcn.state.done().spells);
+                        for sid in 0..NUM_SPELLS {
+                            assert!(
+                                req[sid] <= hand_j[sid],
+                                "case {case_idx} w={wk}: child {gc} spent card {sid} ({} > hand {})!",
+                                req[sid],
+                                hand_j[sid]
+                            );
+                        }
+                        assert!(
+                            gcn.state
+                                .base
+                                .state
+                                .spells
+                                .as_deref()
+                                .unwrap()
+                                .cold
+                                .check_conservation(),
+                            "case {case_idx} w={wk}: child {gc} violated card conservation"
+                        );
+                    }
+                }
+            }
+
+            let best_key = |t: &Tier1| -> u128 {
+                let best = t.nodes[0]
+                    .children
+                    .iter()
+                    .copied()
+                    .max_by(|&a, &b| {
+                        let na = &t.nodes[a as usize];
+                        let nb = &t.nodes[b as usize];
+                        na.n.cmp(&nb.n)
+                            .then_with(|| na.q_for_parent().total_cmp(&nb.q_for_parent()))
+                    })
+                    .unwrap();
+                t.nodes[best as usize].state.base.pos_key()
+            };
+            let agree = best_key(&t_leg) == best_key(&t_new);
+            let dv = (t_leg.nodes[0].q() - t_new.nodes[0].q()).abs();
+            if is_tactical {
+                tac_n += 1;
+                if agree {
+                    tac_top1_agree += 1;
+                }
+                tac_dv_sum += dv;
+                tac_dv_max = tac_dv_max.max(dv);
+            } else {
+                gen_n += 1;
+                if agree {
+                    gen_top1_agree += 1;
+                }
+                gen_dv_sum += dv;
+                gen_dv_max = gen_dv_max.max(dv);
+            }
+        }
+
+        let lat_drop_pct = 100.0 * (1.0 - (new_ply1_lats as f64 / leg_ply1_lats.max(1) as f64));
+        let lazy_saved_pct =
+            100.0 * (1.0 - (new_world_materialized as f64 / new_world_total.max(1) as f64));
+        eprintln!(
+            "W31_T4_AB_TACTICAL(N=54,MaterialEval): ply1_lats {leg_ply1_lats} -> {new_ply1_lats} (-{lat_drop_pct:.1}%), \
+             turn_lists_mat {new_world_materialized}/{new_world_total} (lazy saved {lazy_saved_pct:.1}%), \
+             shared_inj={new_shared_inj}, shared_rej {leg_shared_rej} -> {new_shared_rej} | \
+             general(36): top1={gen_top1_agree}/{gen_n}, mean|dV|={:.5}, max|dV|={gen_dv_max:.5} | \
+             tactical_w2_only(18): top1={tac_top1_agree}/{tac_n}, mean|dV|={:.5}, max|dV|={tac_dv_max:.5}",
+            gen_dv_sum / (gen_n as f64),
+            tac_dv_sum / (tac_n as f64),
+        );
+        assert!(
+            new_ply1_lats < leg_ply1_lats,
+            "expected Ply-1 ensure_node_lattice reduction even under spell-biased MaterialEval: {leg_ply1_lats} -> {new_ply1_lats}"
+        );
+        assert!(
+            new_shared_inj >= 50,
+            "expected >= 50 ORIGIN_SHARED injections across 54 K=4 searches, got {new_shared_inj}"
+        );
+        assert_eq!(
+            new_shared_rej, 0,
+            "pre-filter must eliminate incompatible-hand realize rejections (got {new_shared_rej})"
+        );
+
+        // Production-style (`pw_c = 3.0`, `96` visits, real midgame hands `hand_size = 2`)
+        // quantitative Ply-1 savings benchmark with neutral policy (`ConstEval`, where 0-spell
+        // replies are common like `gens15`): measure exact Ply-1 lattice drop & lazy `ensure_turn_lists` rate!
+        let make_wide_params = || {
+            let mut p = make_params();
+            p.pw_c = 3.5;
+            p.pw_alpha = 0.5;
+            p.value_prior_tau = 0.0;
+            p
+        };
+        let mut wide_leg_lats = 0u64;
+        let mut wide_new_lats = 0u64;
+        let mut wide_worlds_tot = 0u64;
+        let mut wide_worlds_mat = 0u64;
+        let mut wide_leg_rej = 0u64;
+        let mut wide_new_rej = 0u64;
+        let mut wide_new_inj = 0u64;
+        let mut wide_w0_lats = 0u64;
+        let mut wide_w13_leg_lats = 0u64;
+        let mut wide_w13_new_lats = 0u64;
+        for case_idx in 0..16u64 {
+            let mut base = make_wave22_sweep_spell_state(0x6400_0000 + case_idx);
+            base.turn = 4 + (case_idx % 5) as u16;
+            base.prime_nw_hist();
+            let sampled = base.sample_spell_worlds(4, 0x6401_0000 + case_idx);
+            let mut worlds = Vec::with_capacity(4);
+            for (wi, w) in sampled.into_iter().enumerate() {
+                let mut c = (*w).clone();
+                for k in 0..2usize {
+                    let sp_id =
+                        midgame_pool[((case_idx as usize) * 3 + wi * 2 + k) % midgame_pool.len()];
+                    let si = sp_id.index();
+                    if c.deck_counts[si] > 0 {
+                        c.deck_counts[si] -= 1;
+                        c.hands[1][si] += 1;
+                    }
+                }
+                assert!(c.check_conservation());
+                worlds.push(Arc::new(c));
+            }
+            let salt = 0x6402_0000 + case_idx;
+            let mut t_leg = Tier1::new(
+                StepState::begin(&base.with_spell_cold(&worlds[0]), salt),
+                make_wide_params(),
+            );
+            t_leg.legacy_own_first_w1 = true;
+            t_leg.set_root_spell_worlds(worlds.clone());
+            t_leg.run(&ConstEval, 96).unwrap();
+
+            let mut t_new = Tier1::new(
+                StepState::begin(&base.with_spell_cold(&worlds[0]), salt),
+                make_wide_params(),
+            );
+            t_new.set_root_spell_worlds(worlds);
+            t_new.run(&ConstEval, 96).unwrap();
+
+            wide_leg_lats += t_leg.ply1_lattices_built;
+            wide_new_lats += t_new.ply1_lattices_built;
+            wide_leg_rej += t_leg.stats.shared_rej;
+            wide_new_rej += t_new.stats.shared_rej;
+            wide_new_inj += t_new.stats.shared_inj;
+            for &cid in &t_leg.nodes[0].children {
+                let cn = &t_leg.nodes[cid as usize];
+                if !cn.is_chance {
+                    continue;
+                }
+                for &wk in &cn.children {
+                    let wn = &t_leg.nodes[wk as usize];
+                    if wn.world_idx > 0 && wn.lattice.is_some() {
+                        wide_w13_leg_lats += 1;
+                    }
+                }
+            }
+            for &cid in &t_new.nodes[0].children {
+                let cn = &t_new.nodes[cid as usize];
+                if !cn.is_chance {
+                    continue;
+                }
+                for &wk in &cn.children {
+                    let wn = &t_new.nodes[wk as usize];
+                    wide_worlds_tot += 1;
+                    if !wn.state.is_lazy_turn() {
+                        wide_worlds_mat += 1;
+                    }
+                    if wn.lattice.is_some() {
+                        if wn.world_idx == 0 {
+                            wide_w0_lats += 1;
+                        } else {
+                            wide_w13_new_lats += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let wide_lat_drop = 100.0 * (1.0 - (wide_new_lats as f64 / wide_leg_lats.max(1) as f64));
+        let wide_w13_drop =
+            100.0 * (1.0 - (wide_w13_new_lats as f64 / wide_w13_leg_lats.max(1) as f64));
+        let wide_lazy_saved =
+            100.0 * (1.0 - (wide_worlds_mat as f64 / wide_worlds_tot.max(1) as f64));
+        eprintln!(
+            "W31_T4_WIDE_SAVINGS(N=16,pw_c=3.5,96v): ply1_lats {wide_leg_lats} -> {wide_new_lats} (-{wide_lat_drop:.1}%), \
+             w0_lats={wide_w0_lats}, w1..3_lats {wide_w13_leg_lats} -> {wide_w13_new_lats} (-{wide_w13_drop:.1}%), \
+             turn_lists_mat {wide_worlds_mat}/{wide_worlds_tot} (lazy saved {wide_lazy_saved:.1}%), \
+             shared_inj={wide_new_inj}, shared_rej {wide_leg_rej} -> {wide_new_rej}"
+        );
+        assert!(
+            wide_new_lats * 2 <= wide_leg_lats,
+            "expected >= 50% Ply-1 lattice savings on wide K=4 search, got {wide_leg_lats} -> {wide_new_lats} (-{wide_lat_drop:.1}%)"
+        );
+        assert!(
+            wide_worlds_mat * 5 <= wide_worlds_tot,
+            "expected >= 80% of Ply-1 world nodes to skip ensure_turn_lists, got {wide_worlds_mat}/{wide_worlds_tot} ({wide_lazy_saved:.1}%)"
+        );
     }
 }
