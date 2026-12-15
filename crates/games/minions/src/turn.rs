@@ -1951,19 +1951,37 @@ fn realize_combat_with_pure_sat(
         let needs_strip = has_combat_spells(base)
             || has_disp_spells(base)
             || base.spells.as_deref().is_some_and(|sp| sp.repeat_spell);
-        let stripped;
-        let pure_view = if needs_strip {
-            let mut s_pure = base.clone();
-            if let Some(sp) = s_pure.spells.as_deref_mut() {
-                sp.cold_mut().hands[0] = [0; NUM_SPELLS];
-                sp.repeat_spell = false;
+        let direct_res = if needs_strip {
+            thread_local! {
+                static PURE_REALIZE_SCRATCH: RefCell<Option<MinionsState>> = const { RefCell::new(None) };
             }
-            stripped = s_pure;
-            &stripped
+            PURE_REALIZE_SCRATCH.with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    let s_pure = match slot.as_mut() {
+                        Some(s) => {
+                            s.clone_from(base);
+                            s
+                        }
+                        None => slot.insert(base.clone()),
+                    };
+                    if let Some(sp) = s_pure.spells.as_deref_mut() {
+                        sp.cold_mut().hands[0] = [0; NUM_SPELLS];
+                        sp.repeat_spell = false;
+                    }
+                    try_solve_direct(s_pure, &fixes)
+                } else {
+                    let mut s_pure = base.clone();
+                    if let Some(sp) = s_pure.spells.as_deref_mut() {
+                        sp.cold_mut().hands[0] = [0; NUM_SPELLS];
+                        sp.repeat_spell = false;
+                    }
+                    try_solve_direct(&s_pure, &fixes)
+                }
+            })
         } else {
-            base
+            try_solve_direct(base, &fixes)
         };
-        match try_solve_direct(pure_view, &fixes) {
+        match direct_res {
             DirectResult::Witness(w, order) => {
                 if sat_verify(base, &w, &order).is_ok() {
                     if let Some((s, acts)) = replay_sat_order(base, &order, None) {
@@ -2353,7 +2371,23 @@ fn combat_mask_with_cspell_relocators(base: &MinionsState, spec: &TurnSpec) -> (
                 if k == NO_MOVE || k == MOVE_EXILE || (k as usize) >= N_OFFSETS {
                     continue;
                 }
+                if spec.spells.pcb_mode == 1
+                    && (k == 0
+                        || base
+                            .piece_at(f)
+                            .is_some_and(|(sd, u)| base.stats_for(sd, u).necromancer))
+                {
+                    continue;
+                }
                 let d = MOVE_DEST[f as usize][k as usize];
+                if spec.spells.pcb_mode == 1
+                    && d != NO_CELL
+                    && d != f
+                    && has(all_friends, d)
+                    && spec.moves[d as usize] == NO_MOVE
+                {
+                    continue;
+                }
                 if d != NO_CELL && has(anchors, d) && !has(combat_mask, f) {
                     combat_mask |= bit(f);
                     committed_combat_dests |= bit(d);
@@ -3003,10 +3037,13 @@ pub fn realize_combat_with_cspell(
     // on live state `s` and verify every move via `Minions::is_legal`!
     let start_post_reset = base.post_reset_same_turn;
     let start_scores = base.scores;
+    let mut cur = s0.clone();
+    let mut cur_acts = Vec::with_capacity(acts0.len() + 32);
     for perm in index_permutations(relocs.len()) {
         for advance_mask in 0usize..(1usize << relocs.len()) {
-            let mut cur = s0.clone();
-            let mut cur_acts = acts0.clone();
+            cur.clone_from(&s0);
+            cur_acts.clear();
+            cur_acts.extend_from_slice(&acts0);
             let mut tr = init_combat_tracker(&cur, &fc);
             let mut perm_ok = true;
 
@@ -3228,9 +3265,11 @@ fn try_apply_reloc_subset(
     if ops.is_empty() {
         return Some((s_start.clone(), Vec::new()));
     }
+    let mut s_try = s_start.clone();
+    let mut out = Vec::with_capacity(ops.len());
     for perm in index_permutations(ops.len()) {
-        let mut s_try = s_start.clone();
-        let mut out = Vec::with_capacity(ops.len());
+        s_try.clone_from(s_start);
+        out.clear();
         let mut ok = true;
         for &idx in &perm {
             let Ok(mv) = terrain_op_to_move(ops[idx]) else {
@@ -6877,24 +6916,31 @@ mod pcb_turn_tests {
 
 #[cfg(test)]
 mod w456_combat_turn_tests {
+    use std::fs::read_to_string;
+    use std::path::Path;
     use std::time::Instant;
 
     use super::{
-        attack_part_combat_only, attack_pass, chip_enemy_preferring, offset_index, realize,
-        realize_combat_with_cspell, realize_pcb_combat_cspell_fallback, realize_pcb_turn,
-        wants_combat_spells, Fidelity, TurnSpec, TARGET_KILL, TARGET_UNSUMMON,
+        attack_part_combat_only, attack_pass, chip_enemy_preferring,
+        combat_mask_with_cspell_relocators, offset_index, realize, realize_combat_with_cspell,
+        realize_pcb_combat_cspell_fallback, realize_pcb_turn, wants_combat_spells, Fidelity,
+        TurnSpec, NO_MOVE, TARGET_KILL, TARGET_UNSUMMON,
     };
-    use crate::bitboard::bit;
+    use crate::bitboard::{bit, cells};
     use crate::direct_spell_dp::MAX_UNITS;
     use crate::game::{
         encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, MOVED, PHASE_ATTACK,
     };
     use crate::map::{dist, idx, NO_CELL, NUM_CELLS};
+    use crate::pcb::PcbCtx;
     use crate::sat::{clear_sat_lru_caches, has_cached_pure_sat, sat_solver_builds};
     use crate::spells::{
-        DurCast, EnemyDisp, SpellId, TerrainOp, FULL_46_SPELL_MASK, TERRAIN_OP_SPELL,
+        DurCast, EnemyDisp, SpellId, TerrainOp, FULL_46_SPELL_MASK, TERRAIN_OP_NATIVE,
+        TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
     };
-    use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable};
+    use crate::steps::combat_core_masks;
+    use crate::terrain_solve::terrain_op_to_move;
+    use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable, NUM_TERRAINS};
     use playground_core::Game;
 
     fn assert_legal_seq(base: &MinionsState, acts: &[MinionsMove]) -> MinionsState {
@@ -7799,5 +7845,534 @@ mod w456_combat_turn_tests {
                 "Case 3: bounded fallback must fail quickly (< 500ms), took {ms:.2}ms"
             );
         }
+    }
+
+    fn decode_hex_state(hex: &str) -> MinionsState {
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        let raw = hex.as_bytes();
+        let mut i = 0usize;
+        while i + 1 < raw.len() {
+            let hi = (raw[i] as char).to_digit(16).expect("hex hi") as u8;
+            let lo = (raw[i + 1] as char).to_digit(16).expect("hex lo") as u8;
+            bytes.push((hi << 4) | lo);
+            i += 2;
+        }
+        Minions::decode_state(&bytes).expect("decode_state")
+    }
+
+    /// Wave-34 Track 3 regression for ALL residual H2H `/plan` aborts (`#1339` Bug 1A & 1B):
+    /// 1. Exact Pair 20 Turn 2 (`openings40.jsonl` `turns=0` deterministic crash): `NO_MOVE`
+    ///    Zombie at `21` anchors `Flood` (`op.anchor = 21`) during `Stage::CombatSpells`, then
+    ///    vacates in `Stage::PostCombatBoard` while non-combat `terrain` Necro walks `22 -> 21`.
+    /// 2. Exact Pair 29 Turn 3 (`openings40.jsonl` `turns=1` & `turns=4` crashes, canonicalized
+    ///    from side 1):
+    ///    - Bug 1A: `NO_MOVE` friend anchors `SpawnTerrain`, non-combat Necro walks onto anchor in PCB.
+    ///    - Bug 1B: stationary non-combat Necro (`spec.moves[necro] == 0`) anchors `SpawnTerrain`
+    ///      (`op.anchor == necro`) -> must NOT flip `necro_in_combat = true`!
+    /// 3. Condition (c) non-Necro guard + `midturnInst` genuine relocator preservation.
+    #[test]
+    fn w34_t3_pair20_pair29_cspell_relocator_pcb_regression() {
+        // ── Case 1: Exact Pair 20 Turn 2 (`openings40.jsonl` pair=20, side=0, terrain necro at 22,
+        //    NO_MOVE Zombies at 21, 32, Flood in hand[0], combat_core_masks == 0). ──
+        const PAIR20_T0_HEX: &str = concat!(
+            "00000002000000000000000000000200000000000002010000000000000000000202000000000000",
+            "0002000000000000000000000000000000001c00000000000000261b0000000000001c001c001c00",
+            "00000000001c000000000000000000001c0000000000000000000000000000000000000000000000",
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "08000500010000000000000000000200020002000200020002000000020016000000000a00040200",
+            "0200040004020005000000a084000440801020000210520000000034000000010000000000000000",
+            "000000000000000000000000000000000000000000000000000000000000000000021a0200021a02",
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "00000000000000000000000000000000000502010104024c00000000000000000001010301030140",
+            "00030102010402400000000000000000000000000000000000000000000000000000000000000000",
+            "000104010103004c4400000000000000000000000000000000000000000000000000000000000000",
+            "000000000000000000000000000000000000000000000000000000000000000000000a0101000079",
+            "f002000a0f01010000590002008004080201ffffffffff3f0000e41dba845e9f4d3c000000000101",
+            "12080a020a02020202020902020202020202010201020a0102020201020a02020202010202010202",
+            "02020202010202020000000000000000000000000000000001000000000100000000000000000000",
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000001",
+            "00000000000001000000000000000000000000000000000000000000000000000000000000000000",
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "00000000000000000000000000000000000000000001000000000000000000000000000000000000",
+            "00000000000000000000000000000000000000000000000000000000000000000000010000000000",
+            "ff170c0d0000"
+        );
+        let p20 = decode_hex_state(PAIR20_T0_HEX);
+        assert_eq!(p20.side, 0);
+        let p20_necro = 22u8;
+        let p20_z = 21u8;
+        assert!(p20
+            .piece_at(p20_necro)
+            .is_some_and(|(sd, u)| sd == 0 && p20.stats_for(sd, u).necromancer));
+        assert_eq!(p20.piece_at(p20_z), Some((0, Unit::ZOMBIE)));
+        let (terr_op20, terr_kind20, terr_dst20) = (0..NUM_CELLS as u8)
+            .find_map(|c| {
+                if dist(p20_z, c) != 1 || c == p20_necro || !p20.is_empty_plain(c) {
+                    return None;
+                }
+                for kind in [
+                    TerrainKind::Earthquake,
+                    TerrainKind::Firestorm,
+                    TerrainKind::Flood,
+                    TerrainKind::Whirlwind,
+                ] {
+                    for op_tag in [TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM, TERRAIN_OP_NATIVE] {
+                        let op = TerrainOp::new(kind, op_tag, c, p20_z);
+                        if let Ok(mv) = terrain_op_to_move(op) {
+                            if Minions::is_legal(&p20, &mv) {
+                                return Some((op, kind, c));
+                            }
+                        }
+                    }
+                }
+                None
+            })
+            .expect("valid legal terrain op adjacent to Zombie 21");
+        let z_vacate = (0..NUM_CELLS as u8)
+            .find(|&c| {
+                dist(p20_z, c) == 1
+                    && c != p20_necro
+                    && c != terr_dst20
+                    && p20.is_empty_plain(c)
+            })
+            .expect("valid PCB vacate hex for Zombie 21");
+        let mut spec20 = TurnSpec::empty();
+        spec20.spells.pcb_mode = 1;
+        spec20.moves[p20_necro as usize] = offset_index(p20_necro, p20_z).unwrap();
+        // Record final non-Necro friendly board in `spec20.spawns`: Zombie 21 moves to `z_vacate`,
+        // all other non-Necro friends remain in place.
+        for f in cells(p20.side_bb(0)) {
+            if f == p20_necro {
+                continue;
+            }
+            let (_, u) = p20.piece_at(f).unwrap();
+            let dst = if f == p20_z { z_vacate } else { f };
+            spec20.spawns[dst as usize] = u.0;
+        }
+        assert!(spec20.spells.push_cs_terrain_op(terr_op20));
+        let (cm_core20, ccd_core20, _, _) = combat_core_masks(&p20, &spec20);
+        let (cm_rel20, ccd_rel20) = combat_mask_with_cspell_relocators(&p20, &spec20);
+        assert_eq!(cm_core20, 0);
+        assert_eq!(
+            (cm_rel20, ccd_rel20),
+            (cm_core20, ccd_core20),
+            "Pair 20 Bug 1A: non-combat Necro PCB walk 22->21 must NOT be promoted into combat_mask"
+        );
+        let acts20 = realize_pcb_turn(&p20, &spec20)
+            .expect("Pair 20 Turn 2 realize_pcb_turn must succeed with 0 aborts");
+        let end20 = assert_legal_seq(&p20, &acts20);
+        assert_eq!(end20.terrain_at(terr_dst20), Some(terr_kind20));
+        assert!(end20
+            .piece_at(p20_z)
+            .is_some_and(|(sd, u)| sd == 0 && end20.stats_for(sd, u).necromancer));
+
+        // ── Case 2: Exact Pair 29 Turn 3 (`openings40.jsonl` pair=29, side=1 terrain necro). ──
+        const PAIR29_T1_HEX: &str = concat!(
+            "00020002000000000000000000000000000000000000020202000000000000000201000000000000",
+            "00000200000000000000000200000000001c0000020000000000001b1c1c000000001c1c1c000000",
+            "0000000000001c001c00000000000000000000000000000000000000000000000000000000000000",
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "0500080000000000000000000000fafffafffafffafffaffffff0100030023000000000a01080000",
+            "0400002008010a00000000000001046e420401040020400000000034000000010000000000000000",
+            "000000000000000000000000000000000000000000000000000000000000000000ca008100c20880",
+            "00000000000000000001010103050340000000000000000000000000000000000000070201040160",
+            "00000101020402600200000000000000000000000000000000000000000000000001050201040240",
+            "00000000000000000000000000000000000000000000000000000000000000000002010102040340",
+            "84000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "000000000000000000040402010502480500000000000000000000000000000000030f010100007d",
+            "010200000a0101000079f002001080080201ffffffffff3f00006b759d48f912adcd000000000201",
+            "222b0a010902020202020902020202020202010201020a0201010202020902020202020201020202",
+            "02020202020102020001000000000000000000000000000000000000000000010000000000000000",
+            "00000000000000000000000000000000000000000000010000000000000000000100000000000000",
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "00000000000000010000000000000000000000000000000000000000000000000000000000000000",
+            "00000100000000000100000000000000000000000000000000000000000000000000010000000000",
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "ffff4d3a0000"
+        );
+        let p29_raw = decode_hex_state(PAIR29_T1_HEX);
+        assert_eq!(p29_raw.side, 1);
+        let p29 = p29_raw.rotated();
+        assert_eq!(p29.side, 0);
+        let p29_necro = cells(p29.side_bb(0))
+            .find(|&c| {
+                p29.piece_at(c)
+                    .is_some_and(|(sd, u)| p29.stats_for(sd, u).necromancer)
+            })
+            .expect("Pair 29 terrain necro");
+        // Subcase 2A (`turns=1` Bug 1A): `NO_MOVE` friend `p29_adj_friend` anchors a terrain
+        // spell (`Earthquake` in hand on Pair 29 Turn 3), then vacates in PCB while non-combat
+        // `terrain` Necro walks `p29_necro -> p29_adj_friend`.
+        let (p29_adj_friend, p29_terr_op, p29_terr_kind, p29_terr_dst, p29_vacate) =
+            cells(p29.side_bb(0))
+                .find_map(|f| {
+                    if f == p29_necro || dist(p29_necro, f) != 1 {
+                        return None;
+                    }
+                    let (op, kind, dst) = (0..NUM_CELLS as u8).find_map(|c| {
+                        if dist(f, c) != 1 || c == p29_necro || !p29.is_empty_plain(c) {
+                            return None;
+                        }
+                        for kind in [
+                            TerrainKind::Earthquake,
+                            TerrainKind::Firestorm,
+                            TerrainKind::Flood,
+                            TerrainKind::Whirlwind,
+                        ] {
+                            for op_tag in [TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM, TERRAIN_OP_NATIVE]
+                            {
+                                let op = TerrainOp::new(kind, op_tag, c, f);
+                                if let Ok(mv) = terrain_op_to_move(op) {
+                                    if Minions::is_legal(&p29, &mv) {
+                                        return Some((op, kind, c));
+                                    }
+                                }
+                            }
+                        }
+                        None
+                    })?;
+                    let vac = (0..NUM_CELLS as u8).find(|&c| {
+                        dist(f, c) == 1
+                            && c != p29_necro
+                            && c != dst
+                            && p29.is_empty_plain(c)
+                            && Minions::is_legal(&p29, &MinionsMove::Move { from: f, to: c })
+                    })?;
+                    Some((f, op, kind, dst, vac))
+                })
+                .expect("Pair 29 legal terrain op adj to friend with valid vacate hex");
+        let mut spec29a = TurnSpec::empty();
+        spec29a.spells.pcb_mode = 1;
+        spec29a.moves[p29_necro as usize] = offset_index(p29_necro, p29_adj_friend).unwrap();
+        for f in cells(p29.side_bb(0)) {
+            if f == p29_necro {
+                continue;
+            }
+            let (_, u) = p29.piece_at(f).unwrap();
+            let dst = if f == p29_adj_friend { p29_vacate } else { f };
+            spec29a.spawns[dst as usize] = u.0;
+        }
+        assert!(spec29a.spells.push_cs_terrain_op(p29_terr_op));
+        let (cm_core29a, ccd_core29a, _, _) = combat_core_masks(&p29, &spec29a);
+        let (cm_rel29a, ccd_rel29a) = combat_mask_with_cspell_relocators(&p29, &spec29a);
+        assert_eq!(
+            (cm_rel29a, ccd_rel29a),
+            (cm_core29a, ccd_core29a),
+            "Pair 29 Bug 1A: non-combat Necro PCB walk must NOT be promoted into combat_mask"
+        );
+        let acts29a = realize_pcb_turn(&p29, &spec29a)
+            .expect("Pair 29 Bug 1A realize_pcb_turn must succeed with 0 aborts");
+        let end29a = assert_legal_seq(&p29, &acts29a);
+        assert_eq!(end29a.terrain_at(p29_terr_dst), Some(p29_terr_kind));
+
+        // Subcase 2B (`turns=4` Bug 1B): stationary non-combat `terrain` Necro (`moves[necro] == 0`)
+        // anchors native `SpawnTerrain(Firestorm)` (`op.anchor == p29_necro`).
+        // Clear preexisting terrains on a clone of `p29` so an adjacent plain hex is open for
+        // `SpawnTerrain` (as on Turn 4 after terrains move/normalize).
+        // Must NOT promote `p29_necro` into `committed_combat_dests`, so `PcbCtx::new` keeps
+        // `necro_in_combat == false` matching `steps.rs:4300`!
+        let mut p29b = p29.clone();
+        if let Some(sp) = p29b.spells.as_deref_mut() {
+            sp.terrains = [NO_CELL; NUM_TERRAINS];
+        }
+        let p29_necro_terr_dst = (0..NUM_CELLS as u8)
+            .find(|&c| {
+                dist(p29_necro, c) == 1
+                    && p29b.is_empty_plain(c)
+                    && terrain_op_to_move(TerrainOp::new(
+                        TerrainKind::Firestorm,
+                        TERRAIN_OP_NATIVE,
+                        c,
+                        p29_necro,
+                    ))
+                    .is_ok_and(|mv| Minions::is_legal(&p29b, &mv))
+            })
+            .expect("Pair 29 Firestorm dst adj to necro");
+        let mut spec29b = TurnSpec::empty();
+        spec29b.spells.pcb_mode = 1;
+        spec29b.moves[p29_necro as usize] = 0;
+        for f in cells(p29b.side_bb(0)) {
+            if f == p29_necro {
+                continue;
+            }
+            let (_, u) = p29b.piece_at(f).unwrap();
+            spec29b.spawns[f as usize] = u.0;
+        }
+        assert!(spec29b.spells.push_cs_terrain_op(TerrainOp::new(
+            TerrainKind::Firestorm,
+            TERRAIN_OP_NATIVE,
+            p29_necro_terr_dst,
+            p29_necro,
+        )));
+        let (cm_core29b, ccd_core29b, _, _) = combat_core_masks(&p29b, &spec29b);
+        let (cm_rel29b, ccd_rel29b) = combat_mask_with_cspell_relocators(&p29b, &spec29b);
+        assert_eq!(
+            (cm_rel29b, ccd_rel29b),
+            (cm_core29b, ccd_core29b),
+            "Pair 29 Bug 1B: stationary non-combat Necro (k=0) must NOT be promoted into committed_combat_dests"
+        );
+        let ctx_search = PcbCtx::new(&p29b, &p29b, ccd_core29b & p29b.side_bb(0));
+        let ctx_realize = PcbCtx::new(&p29b, &p29b, ccd_rel29b & p29b.side_bb(0));
+        assert!(!ctx_search.necro_in_combat);
+        assert_eq!(
+            ctx_realize.necro_in_combat, ctx_search.necro_in_combat,
+            "Pair 29 Bug 1B: realize PcbCtx::necro_in_combat must match search (false)"
+        );
+        let acts29b = realize_pcb_turn(&p29b, &spec29b)
+            .expect("Pair 29 Bug 1B realize_pcb_turn must succeed with 0 aborts");
+        let end29b = assert_legal_seq(&p29b, &acts29b);
+        assert_eq!(
+            end29b.terrain_at(p29_necro_terr_dst),
+            Some(TerrainKind::Firestorm)
+        );
+
+        // ── Case 3: Condition (c) non-Necro guard + genuine `midturnInst` relocator preserved. ──
+        let roster = w456_roster();
+        let u_grunt = Unit::slot(0);
+        let u_flier = Unit::slot(1);
+        let mut s3 = base_turn(roster, &[(SpellId::Flood, 1)], 4);
+        s3.water = 0;
+        s3.graveyards = 0;
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let f_mover = idx(2, 2);
+        let f_no_move = idx(3, 2);
+        let empty_anchor = idx(2, 3);
+        s3.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s3.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s3.cells[f_mover as usize] = encode_cell(0, u_flier);
+        s3.cells[f_no_move as usize] = encode_cell(0, u_grunt);
+        // 3a: non-Necro `f_mover` moving onto `NO_MOVE` friend `f_no_move` (`op.anchor = f_no_move`) -> skipped!
+        let mut spec3a = TurnSpec::empty();
+        spec3a.spells.pcb_mode = 1;
+        spec3a.moves[f_mover as usize] = offset_index(f_mover, f_no_move).unwrap();
+        assert_eq!(spec3a.moves[f_no_move as usize], NO_MOVE);
+        assert!(spec3a.spells.push_cs_terrain_op(TerrainOp::new(
+            TerrainKind::Flood,
+            TERRAIN_OP_SPELL,
+            idx(4, 2),
+            f_no_move,
+        )));
+        let (cm3a, ccd3a) = combat_mask_with_cspell_relocators(&s3, &spec3a);
+        assert_eq!(
+            (cm3a, ccd3a),
+            (0, 0),
+            "Condition (c): non-Necro move onto NO_MOVE PCB friend anchor must NOT be promoted"
+        );
+        // 3b: genuine `midturnInst` non-Necro relocator moving onto empty `empty_anchor` -> promoted!
+        let mut spec3b = TurnSpec::empty();
+        spec3b.spells.pcb_mode = 1;
+        spec3b.moves[f_mover as usize] = offset_index(f_mover, empty_anchor).unwrap();
+        assert!(spec3b.spells.push_cs_terrain_op(TerrainOp::new(
+            TerrainKind::Flood,
+            TERRAIN_OP_SPELL,
+            idx(2, 4),
+            empty_anchor,
+        )));
+        let (cm3b, ccd3b) = combat_mask_with_cspell_relocators(&s3, &spec3b);
+        assert_eq!(cm3b, bit(f_mover));
+        assert_eq!(ccd3b, bit(empty_anchor));
+    }
+
+    /// Opus `#1357` / Carbon `#1362` real-game verification over `/tmp/perf_integrated/w32/openings40.jsonl`
+    /// and `/home/matir/playground/data/models/minions/board10_spells/data/gens18/games/w09.jsonl`:
+    /// verifies `combat_mask_with_cspell_relocators` (`necro_in_combat` & `committed_combat_dests`)
+    /// agrees 100% with `combat_core_masks` (`steps.rs`) AND `realize_pcb_turn` completes with `0`
+    /// aborts and exact `Minions::is_legal` replay across hundreds of real spell-era positions.
+    #[test]
+    #[ignore]
+    fn w34_t3_openings40_and_gens18_realize_pcb_parity() {
+        let paths = [
+            "/tmp/perf_integrated/w32/openings40.jsonl",
+            "/home/matir/playground/data/models/minions/board10_spells/data/gens18/games/w09.jsonl",
+        ];
+        let mut hex_positions: Vec<String> = Vec::new();
+        for p in paths {
+            if !Path::new(p).exists() {
+                continue;
+            }
+            let content = read_to_string(p).expect("read jsonl");
+            for line in content.lines() {
+                let mut rest = line;
+                while let Some(pos_idx) = rest.find("\"pos\":\"") {
+                    rest = &rest[pos_idx + 7..];
+                    if let Some(end_idx) = rest.find('"') {
+                        let hex = &rest[..end_idx];
+                        if hex.len() >= 1600 && hex.len() % 2 == 0 {
+                            hex_positions.push(hex.to_string());
+                        }
+                        rest = &rest[end_idx + 1..];
+                    } else {
+                        break;
+                    }
+                }
+                if hex_positions.len() >= 300 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            !hex_positions.is_empty(),
+            "expected openings40.jsonl / gens18 positions"
+        );
+        let mut checked_1a = 0usize;
+        let mut checked_1b = 0usize;
+        let mut aborts = 0usize;
+        let mut mask_diffs = 0usize;
+        for hex in hex_positions.iter().take(300) {
+            let mut bytes = Vec::with_capacity(hex.len() / 2);
+            let b = hex.as_bytes();
+            let mut ok_hex = true;
+            for i in (0..b.len()).step_by(2) {
+                let Ok(val) = u8::from_str_radix(&hex[i..i + 2], 16) else {
+                    ok_hex = false;
+                    break;
+                };
+                bytes.push(val);
+            }
+            if !ok_hex {
+                continue;
+            }
+            let Ok(raw) = Minions::decode_state(&bytes) else {
+                continue;
+            };
+            if !raw.spells_enabled || raw.phase != PHASE_ATTACK || raw.winner != 0 {
+                continue;
+            }
+            let s = if raw.side == 1 { raw.rotated() } else { raw };
+            let Some(necro) = cells(s.side_bb(0)).find(|&c| {
+                s.piece_at(c)
+                    .is_some_and(|(sd, u)| s.stats_for(sd, u).necromancer)
+            }) else {
+                continue;
+            };
+            // Test Bug 1A pattern: non-combat Necro walks onto adjacent NO_MOVE friend that anchors a legal terrain op.
+            for anchor in cells(s.side_bb(0)) {
+                if anchor == necro || dist(necro, anchor) != 1 {
+                    continue;
+                }
+                let Some((op, kind, dst)) = (0..NUM_CELLS as u8).find_map(|c| {
+                    if dist(anchor, c) != 1 || c == necro || !s.is_empty_plain(c) {
+                        return None;
+                    }
+                    for kind in [
+                        TerrainKind::Earthquake,
+                        TerrainKind::Firestorm,
+                        TerrainKind::Flood,
+                        TerrainKind::Whirlwind,
+                    ] {
+                        for tag in [TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM, TERRAIN_OP_NATIVE] {
+                            let op = TerrainOp::new(kind, tag, c, anchor);
+                            if terrain_op_to_move(op).is_ok_and(|mv| Minions::is_legal(&s, &mv)) {
+                                return Some((op, kind, c));
+                            }
+                        }
+                    }
+                    None
+                }) else {
+                    continue;
+                };
+                let Some(vacate) = (0..NUM_CELLS as u8).find(|&c| {
+                    dist(anchor, c) == 1
+                        && c != necro
+                        && c != dst
+                        && s.is_empty_plain(c)
+                        && Minions::is_legal(&s, &MinionsMove::Move { from: anchor, to: c })
+                }) else {
+                    continue;
+                };
+                let mut spec = TurnSpec::empty();
+                spec.spells.pcb_mode = 1;
+                if let Some(k) = offset_index(necro, anchor) {
+                    spec.moves[necro as usize] = k;
+                } else {
+                    continue;
+                }
+                for f in cells(s.side_bb(0)) {
+                    if f == necro {
+                        continue;
+                    }
+                    let (_, u) = s.piece_at(f).unwrap();
+                    let target_c = if f == anchor { vacate } else { f };
+                    spec.spawns[target_c as usize] = u.0;
+                }
+                let (cm_base, ccd_base) = combat_mask_with_cspell_relocators(&s, &spec);
+                assert!(spec.spells.push_cs_terrain_op(op));
+                let (cm_rel, ccd_rel) = combat_mask_with_cspell_relocators(&s, &spec);
+                let ctx_s = PcbCtx::new(&s, &s, ccd_base & s.side_bb(0));
+                let ctx_r = PcbCtx::new(&s, &s, ccd_rel & s.side_bb(0));
+                if (cm_rel, ccd_rel) != (cm_base, ccd_base)
+                    || ctx_r.necro_in_combat != ctx_s.necro_in_combat
+                {
+                    mask_diffs += 1;
+                }
+                match realize_pcb_turn(&s, &spec) {
+                    Ok(acts) => {
+                        let end = assert_legal_seq(&s, &acts);
+                        assert_eq!(end.terrain_at(dst), Some(kind));
+                    }
+                    Err(_) => aborts += 1,
+                }
+                checked_1a += 1;
+                break;
+            }
+            // Test Bug 1B pattern: stationary non-combat Necro (`k = 0`) anchors a legal terrain op.
+            if let Some((op, kind, dst)) = (0..NUM_CELLS as u8).find_map(|c| {
+                if dist(necro, c) != 1 || !s.is_empty_plain(c) {
+                    return None;
+                }
+                for kind in [
+                    TerrainKind::Firestorm,
+                    TerrainKind::Earthquake,
+                    TerrainKind::Flood,
+                    TerrainKind::Whirlwind,
+                ] {
+                    for tag in [TERRAIN_OP_NATIVE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM] {
+                        let op = TerrainOp::new(kind, tag, c, necro);
+                        if terrain_op_to_move(op).is_ok_and(|mv| Minions::is_legal(&s, &mv)) {
+                            return Some((op, kind, c));
+                        }
+                    }
+                }
+                None
+            }) {
+                let mut spec = TurnSpec::empty();
+                spec.spells.pcb_mode = 1;
+                spec.moves[necro as usize] = 0;
+                for f in cells(s.side_bb(0)) {
+                    if f == necro {
+                        continue;
+                    }
+                    let (_, u) = s.piece_at(f).unwrap();
+                    spec.spawns[f as usize] = u.0;
+                }
+                let (cm_base, ccd_base) = combat_mask_with_cspell_relocators(&s, &spec);
+                assert!(spec.spells.push_cs_terrain_op(op));
+                let (cm_rel, ccd_rel) = combat_mask_with_cspell_relocators(&s, &spec);
+                let ctx_s = PcbCtx::new(&s, &s, ccd_base & s.side_bb(0));
+                let ctx_r = PcbCtx::new(&s, &s, ccd_rel & s.side_bb(0));
+                if (cm_rel, ccd_rel) != (cm_base, ccd_base)
+                    || ctx_r.necro_in_combat != ctx_s.necro_in_combat
+                {
+                    mask_diffs += 1;
+                }
+                match realize_pcb_turn(&s, &spec) {
+                    Ok(acts) => {
+                        let end = assert_legal_seq(&s, &acts);
+                        assert_eq!(end.terrain_at(dst), Some(kind));
+                    }
+                    Err(_) => aborts += 1,
+                }
+                checked_1b += 1;
+            }
+        }
+        eprintln!(
+            "[w34_t3_openings40_gens18_parity] checked_1a={checked_1a} checked_1b={checked_1b} mask_diffs={mask_diffs} aborts={aborts}"
+        );
+        assert!(checked_1a >= 10 && checked_1b >= 10);
+        assert_eq!(mask_diffs, 0);
+        assert_eq!(aborts, 0);
     }
 }

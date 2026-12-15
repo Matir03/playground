@@ -581,7 +581,7 @@ impl Clone for MinionsState {
             necros_used: self.necros_used,
             necro_pick_pending: self.necro_pick_pending,
             spells_enabled: self.spells_enabled,
-            spells: self.spells.clone(),
+            spells: self.spells.as_deref().map(SpellState::clone_boxed),
         }
     }
 
@@ -638,54 +638,9 @@ impl Clone for MinionsState {
         self.necro_pick_pending = *necro_pick_pending;
         self.spells_enabled = *spells_enabled;
         match (&mut self.spells, spells) {
-            (Some(dst_box), Some(src_box)) => {
-                let dst_sp = dst_box.as_mut();
-                let SpellState {
-                    unit_durs,
-                    dmg_hi,
-                    mana,
-                    inf_mana,
-                    mana_drains,
-                    has_any_dur,
-                    turn_spawn_grant,
-                    spawn_grants,
-                    n_spawn_grants,
-                    next_grant_order,
-                    terrains,
-                    blockades,
-                    terrain_necro_just_picked,
-                    repeat_spell,
-                    crit_stacks,
-                    last_attack_target,
-                    force_backed,
-                    cold,
-                } = src_box.as_ref();
-                dst_sp.unit_durs = *unit_durs;
-                dst_sp.dmg_hi = *dmg_hi;
-                dst_sp.mana = *mana;
-                dst_sp.inf_mana = *inf_mana;
-                dst_sp.mana_drains = *mana_drains;
-                dst_sp.has_any_dur = *has_any_dur;
-                dst_sp.turn_spawn_grant = *turn_spawn_grant;
-                dst_sp.spawn_grants = *spawn_grants;
-                dst_sp.n_spawn_grants = *n_spawn_grants;
-                dst_sp.next_grant_order = *next_grant_order;
-                dst_sp.terrains = *terrains;
-                dst_sp.blockades = *blockades;
-                dst_sp.terrain_necro_just_picked = *terrain_necro_just_picked;
-                dst_sp.repeat_spell = *repeat_spell;
-                dst_sp.crit_stacks = *crit_stacks;
-                dst_sp.last_attack_target = *last_attack_target;
-                dst_sp.force_backed = *force_backed;
-                if !Arc::ptr_eq(&dst_sp.cold, cold) {
-                    if let Some(dst_cold) = Arc::get_mut(&mut dst_sp.cold) {
-                        *dst_cold = (**cold).clone();
-                    } else {
-                        dst_sp.cold = Arc::clone(cold);
-                    }
-                }
-            }
-            (dst, src) => *dst = src.clone(),
+            (Some(dst_box), Some(src_box)) => dst_box.as_mut().clone_from(src_box.as_ref()),
+            (dst, Some(src_box)) => *dst = Some(src_box.clone_boxed()),
+            (dst, None) => *dst = None,
         }
     }
 }
