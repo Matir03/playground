@@ -228,10 +228,10 @@ pub(crate) fn sat_solver_builds() -> u64 {
     THREAD_SAT_SOLVER_BUILDS.with(Cell::get)
 }
 
-pub(crate) const PURE_SAT_LRU_CAP: usize = 48;
-pub(crate) const SPELL_SAT_LRU_CAP: usize = 72;
-pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 48;
-pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 64;
+pub(crate) const PURE_SAT_LRU_CAP: usize = 24;
+pub(crate) const SPELL_SAT_LRU_CAP: usize = 32;
+pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 16;
+pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 24;
 pub(crate) const SAT_SOLVER_MAX_CALLS: u32 = 2048;
 const PARETO_REUSE_LIMIT: u16 = 256;
 
@@ -9031,8 +9031,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(PURE_SAT_LRU_CAP, 48);
-        assert_eq!(SPELL_SAT_LRU_CAP, 72);
+        assert_eq!(PURE_SAT_LRU_CAP, 24);
+        assert_eq!(SPELL_SAT_LRU_CAP, 32);
         assert_eq!(
             sat_lru_lens(),
             (PURE_SAT_LRU_CAP, SPELL_SAT_LRU_CAP, 0, 0),
@@ -9066,8 +9066,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 48);
-        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 64);
+        assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 16);
+        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 24);
         assert_eq!(
             sat_lru_lens(),
             (
@@ -9076,7 +9076,7 @@ mod tests {
                 TERRAIN_PURE_SAT_LRU_CAP,
                 TERRAIN_SPELL_SAT_LRU_CAP,
             ),
-            "terrain SAT LRUs must cap strictly at 48 and 64 without evicting main LRUs"
+            "terrain SAT LRUs must cap strictly at 16 and 24 without evicting main LRUs"
         );
 
         // Clearing terrain SAT caches drops ONLY terrain entries, preserving main caches intact.
@@ -19984,8 +19984,8 @@ mod wave30_t1_pareto_tests {
         }
         assert_eq!(multi_refutes_zero_sat, 40);
 
-        // 2. Measure actual per-thread RSS delta between 48 and 96 resident `SPELL_SAT_CACHE`
-        //    `TurnSat` instances on realistic mid-game spell-combat boards (`#1202` guardrail).
+        // 2. Measure actual per-thread RSS delta across `SPELL_SAT_LRU_CAP` resident `SPELL_SAT_CACHE`
+        //    `TurnSat` instances on realistic mid-game spell-combat boards (`#1202`/`#1257` guardrail).
         clear_sat_lru_caches();
         let mut rng = ChaCha8Rng::seed_from_u64(0x3131_5A77);
         let mut boards = Vec::with_capacity(SPELL_SAT_LRU_CAP);
@@ -20019,26 +20019,27 @@ mod wave30_t1_pareto_tests {
             boards.push(s);
         }
 
+        let half = SPELL_SAT_LRU_CAP / 2;
         let rss0 = read_vm_rss_kib().unwrap_or(0);
-        for b in &boards[..48] {
+        for b in &boards[..half] {
             let _ = spell_sat_complete(b, &[]);
         }
-        let rss48 = read_vm_rss_kib().unwrap_or(0);
-        for b in &boards[48..SPELL_SAT_LRU_CAP] {
+        let rss_half = read_vm_rss_kib().unwrap_or(0);
+        for b in &boards[half..SPELL_SAT_LRU_CAP] {
             let _ = spell_sat_complete(b, &[]);
         }
         let rss_cap = read_vm_rss_kib().unwrap_or(0);
         assert_eq!(sat_lru_lens().1, SPELL_SAT_LRU_CAP);
-        let delta_48_to_cap_mib = (rss_cap.saturating_sub(rss48)) as f64 / 1024.0;
+        let delta_half_to_cap_mib = (rss_cap.saturating_sub(rss_half)) as f64 / 1024.0;
         let total_cap_mib = (rss_cap.saturating_sub(rss0)) as f64 / 1024.0;
         eprintln!(
-            "[wave31_t3_sat_lru_rss] multi_spell_0sat_refutes={multi_refutes_zero_sat} | SPELL_SAT_LRU_CAP={SPELL_SAT_LRU_CAP} VmRSS_KiB: base={rss0}, @48={rss48}, @{SPELL_SAT_LRU_CAP}={rss_cap} | delta(48->{SPELL_SAT_LRU_CAP})={delta_48_to_cap_mib:.2} MiB, total(0->{SPELL_SAT_LRU_CAP})={total_cap_mib:.2} MiB"
+            "[wave31_t3_sat_lru_rss] multi_spell_0sat_refutes={multi_refutes_zero_sat} | SPELL_SAT_LRU_CAP={SPELL_SAT_LRU_CAP} VmRSS_KiB: base={rss0}, @{half}={rss_half}, @{SPELL_SAT_LRU_CAP}={rss_cap} | delta({half}->{SPELL_SAT_LRU_CAP})={delta_half_to_cap_mib:.2} MiB, total(0->{SPELL_SAT_LRU_CAP})={total_cap_mib:.2} MiB"
         );
         // Note: `VmRSS` is process-wide (other parallel test threads may allocate concurrently);
-        // isolated single-threaded delta is ~5.2-5.4 MiB for 48->72 (< 15 MiB budget).
+        // isolated single-threaded delta is ~3-4 MiB for 16->32 (< 15 MiB budget).
         assert!(
-            delta_48_to_cap_mib < 64.0,
-            "unexpectedly huge process VmRSS delta 48->{SPELL_SAT_LRU_CAP}: {delta_48_to_cap_mib:.2} MiB"
+            delta_half_to_cap_mib < 64.0,
+            "unexpectedly huge process VmRSS delta {half}->{SPELL_SAT_LRU_CAP}: {delta_half_to_cap_mib:.2} MiB"
         );
         clear_sat_lru_caches();
     }
