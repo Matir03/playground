@@ -801,8 +801,9 @@ fn pcb_option_fast_accepted(st: &StepState, choice: u8, cell: u8) -> bool {
 /// using the already-warm exact DP/SAT caches, returning a sound nogood [`Key`] (projected onto a
 /// minimal UNSAT core when `core ⊆ key`, else full `key`) ONLY when exhaustive UNSAT is guaranteed.
 /// Returns `None` on any budget/conflict cap (`Unknown`), W5 enemy triggers, unencoded midturn spell
-/// state, enemy necromancer kill, combat-relevant clearable terrain, non-exhaustive displacement
-/// refutation, or incomplete combat commitment.
+/// state, enemy necromancer kill, any clearable terrain (`clearable_masks > 1`, including `Normalize`
+/// `+1M` cantrip on unrelated terrains), non-exhaustive displacement refutation, or incomplete combat
+/// commitment.
 fn proven_moves_will_finish_nogood(
     st: &StepState,
     key: Key,
@@ -841,15 +842,7 @@ fn proven_moves_will_finish_nogood(
     if st.base.spells_enabled && st.base.has_any_terrain_or_blockade() {
         let clearable_masks = TerrainClearInfo::compute(&st.base).clearable_masks;
         if clearable_masks > 1 {
-            let mut union = 0u8;
-            for m in 1u8..16u8 {
-                if (clearable_masks & (1u16 << m)) != 0 {
-                    union |= m;
-                }
-            }
-            if (relevant_combat_terrain_mask(&st.base) & union) != 0 {
-                return None;
-            }
+            return None;
         }
     }
     let enemies_bb = st.base.side_bb(1);
@@ -51459,7 +51452,7 @@ mod wave31_t5_tests {
 
     use super::{
         child_compute, joint_taken_state_key, proven_moves_will_finish_nogood,
-        set_evict_level_test_override, stats_new_zeroed, Cursor, ExpandOut, Kind, LatBufs,
+        set_evict_level_test_override, stats_new_zeroed, Cursor, ExpandOut, Key, Kind, LatBufs,
         Lattice, Need, Stats, StatsCache, StepState, ValueOut, DEATH_CAUSE, LAT_POOL, NONE,
         PRUNE_DEAD, SCACHE_MEM_STATS, SMALL_LAT_POOL, SMALL_LAT_POOL_MAX_BYTES,
         SMALL_LAT_POOL_SLOTS, SMALL_LAT_POOL_STATS,
@@ -51473,8 +51466,9 @@ mod wave31_t5_tests {
         clear_pcb_done_memo, set_lazy_witness_test_override, tl_exact_sat_fallback_count,
         tl_finish_moves_fail_count, Stage, CS_DONE_CHOICE, PCB_DONE_CHOICE,
     };
+    use crate::terrain_solve::{relevant_combat_terrain_mask, TerrainClearInfo};
     use crate::turn::{TARGET_KILL, TARGET_STAY};
-    use crate::units::{Unit, BUYABLE, NECRO_BASIC, NUM_BUYABLE};
+    use crate::units::{TerrainKind, Unit, BUYABLE, NECRO_BASIC, NUM_BUYABLE};
 
     struct W31Guard {
         prev_evict: Option<u8>,
@@ -52247,6 +52241,217 @@ mod wave31_t5_tests {
                 );
                 sound_guard_checked += 1;
             }
+        }
+
+        // 3. Regression test (`#1225`/`#1227`): `mana = 0` + `Normalize` (`0M`, `+1M` cantrip) +
+        //    `Dismember` (`1M`, +3 dmg) + unrelated `Flood` at `(9,9)` (outside combat:
+        //    `relevant_combat_terrain_mask == 0`, `clearable_masks > 1`) + two enemies `(e1, e2)`
+        //    each needing `1` extra dmg (`1M` `Dismember`) or helper `f3` at `(3,4)` to kill.
+        //    Branch `Kill(e1), Kill(e2)` is feasible at `Fates` (helper `f3` can cover one enemy
+        //    while `Normalize(9,9) [+1M] -> Dismember [-1M]` covers the other), then FAILS at
+        //    `Stage::Moves` `will_finish` when all movers stay (`k = 0`, needing `2` kills with
+        //    only `1` `Dismember` / `+1M`). `proven_moves_will_finish_nogood` MUST return `None`
+        //    (never running unboosted refutation / projecting a false nogood), leaving sibling
+        //    `Kill(e1), Stay(e2)` (all movers stay, ONLY realizable via `Normalize(9,9) [+1M] ->
+        //    Attack(e1) -> Dismember(e1) [-1M]`) alive and reaching a realizable `Kind::Sink`!
+        {
+            let mut base =
+                MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+            base.spells_enabled = true;
+            base.cells = [0; NUM_CELLS];
+            base.pstate = [0; NUM_CELLS];
+            base.water = 0;
+            base.side = 0;
+            base.phase = PHASE_ATTACK;
+            base.turn = 4;
+            base.spawn_locked = false;
+            base.money = [0, 0];
+            base.reinforcements = [[0; NUM_BUYABLE]; 2];
+            let mask = SpellId::Normalize.bit() | SpellId::Dismember.bit();
+            let mut sp = SpellState::empty_hands(mask, false, 0x31_1225);
+            sp.mana = 0;
+            sp.cold_mut().hands[0][SpellId::Normalize.index()] = 1;
+            sp.cold_mut().hands[0][SpellId::Dismember.index()] = 1;
+            sp.terrains[TerrainKind::Flood.index()] = idx(9, 9);
+            base.spells = Some(Box::new(sp));
+            base.prime_nw_hist();
+
+            let n0 = idx(0, 0);
+            let n1 = idx(0, 9);
+            let f1 = idx(2, 2);
+            let e1 = idx(2, 3);
+            let f2 = idx(5, 2);
+            let e2 = idx(5, 3);
+            let f3 = idx(3, 4);
+            base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            base.cells[f1 as usize] = encode_cell(0, Unit::ZOMBIE);
+            base.cells[e1 as usize] = encode_cell(1, Unit::GHOST);
+            base.set_damage_on(e1, 2);
+            base.cells[f2 as usize] = encode_cell(0, Unit::ZOMBIE);
+            base.cells[e2 as usize] = encode_cell(1, Unit::GHOST);
+            base.set_damage_on(e2, 2);
+            base.cells[f3 as usize] = encode_cell(0, Unit::WARG);
+
+            assert_eq!(base.effective_stats_at(e1).defense, 4);
+            assert_eq!(base.effective_stats_at(e1).ward, 0);
+
+            assert!(!base.side_has_inf_mana(0));
+            assert_eq!(
+                relevant_combat_terrain_mask(&base),
+                0,
+                "Flood at (9,9) must be outside combat"
+            );
+            assert!(
+                TerrainClearInfo::compute(&base).clearable_masks > 1,
+                "Normalize must make Flood clearable"
+            );
+
+            let st0 = StepState::begin(&base, 31_1225);
+            let mut lat = Lattice::new_unpooled(st0).unwrap();
+            assert!(lat.prepare(0).unwrap());
+
+            let walk_combo = |lat: &mut Lattice, t_e1: u8, t_e2: u8| -> (u32, Stage) {
+                let mut cur = 0u32;
+                let mut last_stage = Stage::Fates;
+                for _ in 0..16 {
+                    let stg = lat.nodes[cur as usize].stage;
+                    last_stage = stg;
+                    if stg != Stage::Fates && stg != Stage::Moves {
+                        return (cur, last_stage);
+                    }
+                    if !lat.nodes[cur as usize].prepared && !lat.prepare(cur).unwrap() {
+                        return (lat.dead_stub, last_stage);
+                    }
+                    let want_choice = |cell: u8| -> u8 {
+                        if stg == Stage::Fates {
+                            if cell == e1 {
+                                t_e1
+                            } else if cell == e2 {
+                                t_e2
+                            } else {
+                                TARGET_STAY
+                            }
+                        } else {
+                            0
+                        }
+                    };
+                    let Some(k) = lat.nodes[cur as usize]
+                        .kids
+                        .iter()
+                        .position(|kid| !kid.dead && kid.choice == want_choice(kid.cell))
+                    else {
+                        return (lat.dead_stub, last_stage);
+                    };
+                    let cid = lat.child(cur, k).unwrap();
+                    if cid == lat.dead_stub {
+                        return (cid, last_stage);
+                    }
+                    cur = cid;
+                }
+                (cur, last_stage)
+            };
+
+            // 1) Visit infeasible `Kill(e1), Kill(e2)` + all-stay branch: must reach `Stage::Moves`
+            //    and die at `will_finish` WITHOUT emitting ANY nogood!
+            let ng0 = lat.nogoods.len();
+            let (dead_both, dead_stage) = walk_combo(&mut lat, TARGET_KILL, TARGET_KILL);
+            assert_eq!(
+                dead_both, lat.dead_stub,
+                "Kill(e1), Kill(e2) with all movers staying and only 1x Dismember must be infeasible"
+            );
+            assert_eq!(
+                dead_stage,
+                Stage::Moves,
+                "Kill(e1), Kill(e2) must reach Stage::Moves will_finish before dying"
+            );
+            assert_eq!(
+                lat.nogoods.len(),
+                ng0,
+                "clearable_masks > 1 (Normalize +1M cantrip) must NOT emit a proven nogood"
+            );
+
+            // 2) Visit legal sibling `Kill(e1), Stay(e2)` in the SAME lattice: must survive past
+            //    `Moves` and realize a valid turn (`Normalize(9,9) [+1M] -> Attack -> Dismember`)!
+            let (live_e1, _) = walk_combo(&mut lat, TARGET_KILL, TARGET_STAY);
+            assert_ne!(
+                live_e1, lat.dead_stub,
+                "sibling Kill(e1), Stay(e2) must NOT be falsely pruned by Kill(e1), Kill(e2) death"
+            );
+            assert_ne!(lat.nodes[live_e1 as usize].kind, Kind::Dead);
+            let live_st = lat.nodes[live_e1 as usize].state().clone();
+            assert!(
+                live_st.stage != Stage::Fates && live_st.stage != Stage::Moves,
+                "sibling Kill(e1), Stay(e2) must advance past Moves (got {:?})",
+                live_st.stage
+            );
+            let mut cur_fin = live_e1;
+            for _ in 0..8 {
+                if lat.nodes[cur_fin as usize].kind == Kind::Sink {
+                    break;
+                }
+                if !lat.nodes[cur_fin as usize].prepared {
+                    assert!(
+                        lat.prepare(cur_fin).unwrap(),
+                        "sibling Kill(e1), Stay(e2) post-combat branch must stay alive"
+                    );
+                }
+                let done_k = lat.nodes[cur_fin as usize]
+                    .kids
+                    .iter()
+                    .position(|kid| {
+                        !kid.dead
+                            && (kid.choice == PCB_DONE_CHOICE || kid.choice == CS_DONE_CHOICE)
+                    })
+                    .or_else(|| lat.nodes[cur_fin as usize].kids.iter().position(|kid| !kid.dead))
+                    .expect("live post-combat kid");
+                cur_fin = lat.child(cur_fin, done_k).unwrap();
+                assert_ne!(cur_fin, lat.dead_stub);
+            }
+            assert_eq!(
+                lat.nodes[cur_fin as usize].kind,
+                Kind::Sink,
+                "sibling Kill(e1), Stay(e2) must reach a realizable Sink leaf"
+            );
+
+            // 3) Direct `proven_moves_will_finish_nogood` check on invalid `Stage::Moves` state.
+            let mut st_inv = StepState::begin(&base, 31_1226);
+            st_inv.stage = Stage::Moves;
+            st_inv.invalid = true;
+            st_inv.spec.targets[e1 as usize] = TARGET_KILL;
+            st_inv.spec.targets[e2 as usize] = TARGET_KILL;
+            st_inv.spec.targets[n1 as usize] = TARGET_STAY;
+            for f in [n0, f1, f2, f3] {
+                st_inv.spec.moves[f as usize] = 0;
+            }
+            st_inv.idx = st_inv.friends.len();
+            let mut full_key = Key::default();
+            for &(cell, val) in &[
+                (e1, TARGET_KILL),
+                (e2, TARGET_KILL),
+                (n1, TARGET_STAY),
+                (n0, 0u8),
+                (f1, 0u8),
+                (f2, 0u8),
+                (f3, 0u8),
+            ] {
+                let v = lat.var_of[cell as usize] as usize;
+                if v < lat.n_fm {
+                    full_key = full_key.with(v, val);
+                }
+            }
+            assert_eq!(
+                proven_moves_will_finish_nogood(
+                    &st_inv,
+                    full_key,
+                    &lat.var_of,
+                    lat.n_f,
+                    lat.n_fm
+                ),
+                None,
+                "direct proven_moves_will_finish_nogood must return None when clearable_masks > 1"
+            );
+            sound_guard_checked += 1;
         }
 
         eprintln!(
