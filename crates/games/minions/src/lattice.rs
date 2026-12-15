@@ -743,37 +743,172 @@ impl PcbInfeasSet {
     }
 }
 
+/// O(1) exact-keyed thread-local `PCB_FEAS_CACHE` lookup (WITHOUT invoking the solver) for
+/// applying non-DONE `(choice, cell)` on `st` (`is_complete == false`).
+#[inline]
+fn cached_pcb_option_verdict(st: &StepState, choice: u8, cell: u8) -> Option<PcbFeasVerdict> {
+    if choice == PCB_DONE_CHOICE {
+        return None;
+    }
+    let ctx = st.pcb_ctx.as_deref()?;
+    let nm = st.pcb_necro_move();
+    if (1..NUM_UNITS as u8).contains(&choice) {
+        if (cell as usize) >= NUM_CELLS || st.spec.spawns[cell as usize] != 0 {
+            return None;
+        }
+        let mut next_spawns = st.spec.spawns;
+        next_spawns[cell as usize] = choice;
+        pcb_feasible_cached_lookup(ctx, nm, &next_spawns, false)
+    } else if choice >= PCB_NECRO_BASE_CHOICE
+        && ((choice - PCB_NECRO_BASE_CHOICE) as usize) < N_OFFSETS
+    {
+        if ctx.necro_orig == NO_CELL || nm != NO_MOVE {
+            return None;
+        }
+        pcb_feasible_cached_lookup(ctx, choice - PCB_NECRO_BASE_CHOICE, &st.spec.spawns, false)
+    } else {
+        None
+    }
+}
+
 /// Check O(1) exact-keyed thread-local `PCB_FEAS_CACHE` (WITHOUT invoking the solver) whether
 /// applying non-DONE `(choice, cell)` on `st` was strictly proven `PcbFeasVerdict::Infeasible`
 /// (`is_complete == false`).
 #[inline]
 fn cached_pcb_option_is_exact_infeasible(st: &StepState, choice: u8, cell: u8) -> bool {
-    if choice == PCB_DONE_CHOICE {
-        return false;
-    }
-    let Some(ctx) = st.pcb_ctx.as_deref() else {
+    cached_pcb_option_verdict(st, choice, cell) == Some(PcbFeasVerdict::Infeasible)
+}
+
+/// True iff `st.pcb_fast` already holds a proven-feasible witness accepting non-DONE `(choice, cell)`.
+#[inline]
+fn pcb_option_fast_accepted(st: &StepState, choice: u8, cell: u8) -> bool {
+    let Some(fast) = st.pcb_fast.as_deref() else {
         return false;
     };
-    let nm = st.pcb_necro_move();
     if (1..NUM_UNITS as u8).contains(&choice) {
-        if (cell as usize) >= NUM_CELLS || st.spec.spawns[cell as usize] != 0 {
-            return false;
-        }
-        let mut next_spawns = st.spec.spawns;
-        next_spawns[cell as usize] = choice;
-        pcb_feasible_cached_lookup(ctx, nm, &next_spawns, false)
-            == Some(PcbFeasVerdict::Infeasible)
+        fast.accepts_spawn(choice, cell)
     } else if choice >= PCB_NECRO_BASE_CHOICE
         && ((choice - PCB_NECRO_BASE_CHOICE) as usize) < N_OFFSETS
     {
-        if ctx.necro_orig == NO_CELL || nm != NO_MOVE {
-            return false;
-        }
-        pcb_feasible_cached_lookup(ctx, choice - PCB_NECRO_BASE_CHOICE, &st.spec.spawns, false)
-            == Some(PcbFeasVerdict::Infeasible)
+        let k = choice - PCB_NECRO_BASE_CHOICE;
+        move_dest_opt(cell as usize, k).is_some_and(|dst| fast.accepts_necro_dest(dst as u8))
     } else {
         false
     }
+}
+
+/// Prove upward-monotone UNSAT on a dead lazy `Stage::Moves` `will_finish` child state (`st.invalid`)
+/// using the already-warm exact DP/SAT caches, returning a sound nogood [`Key`] (projected onto a
+/// minimal UNSAT core when `core ⊆ key`, else full `key`) ONLY when exhaustive UNSAT is guaranteed.
+/// Returns `None` on any budget/conflict cap (`Unknown`), W5 enemy triggers, unencoded midturn spell
+/// state, enemy necromancer kill, any clearable terrain (`clearable_masks > 1`, including `Normalize`
+/// `+1M` cantrip on unrelated terrains), non-exhaustive displacement refutation, or incomplete combat
+/// commitment.
+fn proven_moves_will_finish_nogood(
+    st: &StepState,
+    key: Key,
+    var_of: &[u8; NUM_CELLS],
+    n_f: usize,
+    n_fm: usize,
+) -> Option<Key> {
+    if st.stage != Stage::Moves || !st.invalid {
+        return None;
+    }
+    if n_f > 0 && (key.mask & kmask_lo(n_f)) != kmask_lo(n_f) {
+        return None;
+    }
+    let for_pcb = st.use_pcb();
+    let combat_mask = if for_pcb {
+        let (cm, open_combat, _, _) = st.combat_move_masks();
+        if open_combat != 0 {
+            return None;
+        }
+        for f in cells(cm) {
+            let v = var_of[f as usize] as usize;
+            if v < n_f || v >= n_fm || (key.mask & kbit(v as u8)) == 0 {
+                return None;
+            }
+        }
+        cm
+    } else {
+        if st.idx < st.friends.len() || (key.mask & kmask_lo(n_fm)) != kmask_lo(n_fm) {
+            return None;
+        }
+        st.base.side_bb(0)
+    };
+    if st.base.has_any_enemy_w5_trigger() || has_sat_unencoded_midturn_state(&st.base) {
+        return None;
+    }
+    if st.base.spells_enabled && st.base.has_any_terrain_or_blockade() {
+        let clearable_masks = TerrainClearInfo::compute(&st.base).clearable_masks;
+        if clearable_masks > 1 {
+            return None;
+        }
+    }
+    let enemies_bb = st.base.side_bb(1);
+    let friends_bb = st.base.side_bb(0);
+    let mut fc_spec = st.spec;
+    fc_spec.spawns = [0; NUM_CELLS];
+    fc_spec.spells = SpellTurnSpec::EMPTY;
+    if for_pcb {
+        fc_spec.spells.pcb_mode = 1;
+        for f in cells(friends_bb & !combat_mask) {
+            fc_spec.moves[f as usize] = 0;
+        }
+    }
+    let mut fated: Vec<u8> = Vec::with_capacity(enemies_bb.count_ones() as usize);
+    let mut moved: Vec<u8> = Vec::with_capacity(friends_bb.count_ones() as usize);
+    let mut fixes: Vec<Fix> =
+        Vec::with_capacity((enemies_bb | friends_bb).count_ones() as usize);
+    for e in cells(enemies_bb) {
+        let t = fc_spec.targets[e as usize];
+        if t == TARGET_KILL
+            && st
+                .base
+                .piece_at(e)
+                .is_some_and(|(sd, u)| st.base.stats_for(sd, u).necromancer)
+        {
+            return None;
+        }
+        fated.push(e);
+        fixes.push(Fix::Fate { cell: e, t });
+    }
+    for f in cells(friends_bb) {
+        let mv = fc_spec.moves[f as usize];
+        let k = if mv == NO_MOVE { 0 } else { mv };
+        moved.push(f);
+        fixes.push(Fix::Move { cell: f, k });
+    }
+    let core_opt: Option<Vec<Fix>> = if has_spell_combat_assist(&st.base) {
+        let (sat_res, disp_exhausted, _) =
+            spell_combat_complete_with_disp_and_sat(&st.base, &fixes);
+        match sat_res {
+            SatResult::Refuted(core)
+                if disp_exhausted
+                    || !has_disp_spells(&st.base)
+                    || !disp_tier2_may_help_spec(&st.base, &fc_spec, &fated, &moved) =>
+            {
+                Some(core)
+            }
+            _ => None,
+        }
+    } else if st.base.spells_enabled && direct_spell_dp_enabled() {
+        match try_solve_direct_with_disp(&st.base, &fixes) {
+            (DirectResult::Refuted(core), true) => Some(core),
+            (DirectResult::EscalateToSat, _) => match pure_sat_complete(&st.base, &fixes) {
+                SatResult::Refuted(core) => Some(core),
+                _ => None,
+            },
+            _ => None,
+        }
+    } else {
+        match pure_sat_complete(&st.base, &fixes) {
+            SatResult::Refuted(core) => Some(core),
+            _ => None,
+        }
+    };
+    let core = core_opt?;
+    Some(project_nogood_key_from_fixes(var_of, n_f, n_fm, key, &core).unwrap_or(key))
 }
 
 /// Project a `Fates`/`Moves` node's full commitment `key` onto ONLY the variables present in a
@@ -4038,32 +4173,31 @@ impl Stats {
 }
 
 impl StatsAcc<'_> {
+    /// Reset scalars and selectively zero only kid slices not already proven all-zero by
+    /// `pre_zeroed_mask` (`bit 0` = `kids`, `bit 1` = `skids`, `bit 2` = `qkids`).
     #[inline]
-    fn reset_zeroed(&mut self) {
+    fn reset_with_mask(&mut self, pre_zeroed_mask: u8) {
         self.n = 0.0;
         self.w = 0.0;
         self.sn = 0.0;
         self.sw = 0.0;
         self.qn = 0.0;
         self.qw = 0.0;
-        self.kids.fill((0.0, 0.0));
-        self.skids.fill((0.0, 0.0));
-        self.qkids.fill((0.0, 0.0));
-    }
-
-    /// Reset only scalar fields when `scache_prepare_slot` just allocated a freshly zeroed slice,
-    /// avoiding a redundant `__memset` over `3 * nk * 16` bytes.
-    #[inline]
-    fn reset_scalars_only(&mut self) {
-        self.n = 0.0;
-        self.w = 0.0;
-        self.sn = 0.0;
-        self.sw = 0.0;
-        self.qn = 0.0;
-        self.qw = 0.0;
-        debug_assert!(self.kids.iter().all(|&(a, b)| a == 0.0 && b == 0.0));
-        debug_assert!(self.skids.iter().all(|&(a, b)| a == 0.0 && b == 0.0));
-        debug_assert!(self.qkids.iter().all(|&(a, b)| a == 0.0 && b == 0.0));
+        if (pre_zeroed_mask & 1) == 0 {
+            self.kids.fill((0.0, 0.0));
+        } else {
+            debug_assert!(self.kids.iter().all(|&(a, b)| a == 0.0 && b == 0.0));
+        }
+        if (pre_zeroed_mask & 2) == 0 {
+            self.skids.fill((0.0, 0.0));
+        } else {
+            debug_assert!(self.skids.iter().all(|&(a, b)| a == 0.0 && b == 0.0));
+        }
+        if (pre_zeroed_mask & 4) == 0 {
+            self.qkids.fill((0.0, 0.0));
+        } else {
+            debug_assert!(self.qkids.iter().all(|&(a, b)| a == 0.0 && b == 0.0));
+        }
     }
 }
 
@@ -4302,6 +4436,24 @@ const SCACHE_CAP: usize = 256;
 const SCACHE_BUF_COMPACT_MIN: usize = 8192;
 /// Minimum flat `scache_vl` length before in-place dead-slack compaction runs.
 const SCACHE_VL_COMPACT_MIN: usize = 1024;
+/// Half-power-of-2 size classes (in `(f64, f64)` elements) for `scache_buf` slot reuse without
+/// shrink/compaction churn between small-`nk` (`Fates`/`Moves`) and large-`nk` (`PostCombatBoard`) nodes.
+const SCACHE_TIER_CAPS: [u32; 14] = [
+    16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048,
+];
+
+#[inline]
+fn scache_tier_for(need: usize) -> (u8, usize) {
+    if need == 0 {
+        return (0, 0);
+    }
+    for (ti, &cap) in SCACHE_TIER_CAPS.iter().enumerate() {
+        if need <= cap as usize {
+            return (ti as u8, cap as usize);
+        }
+    }
+    (SCACHE_TIER_CAPS.len() as u8, need.next_multiple_of(512))
+}
 
 /// Compact inline-1/2 + overflow bucket for joint-stage deduplication indices
 /// (`cs_index`, `pcb_index`, `spell_index`), avoiding a 24B `Vec` + heap allocation
@@ -4949,6 +5101,11 @@ pub struct Lattice {
     scache_buf: Vec<(f64, f64)>,
     /// Flat per-lattice backing slab holding all joint-stage `scache` entries' active `vl_kids` deltas.
     scache_vl: Vec<(u32, u32)>,
+    /// Released `(buf_off, buf_cap)` ranges in `scache_buf` available for O(1)/tiered reuse
+    /// without growing or compacting `scache_buf` across mixed small/large `nk` evictions.
+    scache_free: Vec<(u32, u32)>,
+    /// Bitmask of size-class tiers currently present in `scache_free` (1-cycle empty check).
+    scache_free_mask: u16,
     /// FIFO/clock eviction cursor into `scache`.
     scache_hand: usize,
     /// Highest `dlog` length read by any `scache` entry since the last log clear.
@@ -5392,6 +5549,10 @@ struct StatsCache {
     has_qkids: bool,
     /// CLOCK second-chance reference bit: set on cache hit, cleared once by the eviction hand.
     used: bool,
+    /// True iff `skids[0..nk]` in `scache_buf` is known all-zero (skips redundant `__memset` on refresh).
+    skids_zero: bool,
+    /// True iff `qkids[0..nk]` in `scache_buf` is known all-zero (skips redundant `__memset` on refresh).
+    qkids_zero: bool,
 }
 
 const _: () = assert!(!needs_drop::<StatsCache>());
@@ -5422,6 +5583,8 @@ impl StatsCache {
             full_kids: false,
             has_qkids: false,
             used: false,
+            skids_zero: false,
+            qkids_zero: false,
         }
     }
 
@@ -5538,6 +5701,8 @@ impl StatsCache {
 
 /// `scache` telemetry: `[allocs, evicts]` (bumped only on miss/eviction, zero hot-hit overhead).
 pub static SCACHE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// `scache_buf` memory telemetry: `[free_list_hits, bump_allocs, compactions]`.
+pub static SCACHE_MEM_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Joint-stage `stats_refresh_joint` telemetry: `[exact_hits, vl_overlay_hits, full_scans]`.
 pub static JOINT_SCACHE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// `post_cache` + `fc_post_cache` telemetry: `[hits, misses]`.
@@ -5553,8 +5718,16 @@ pub static TAKE_ON_ARRIVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// `STEPS_DEFER` dead-end resolution: prefix checks run, prefixes killed; sinks reached (paths marked valid).
 /// `LATTICE_PRUNE_DEAD` (default OFF: 2026-11-03 tput21 null, 12M kids pruned but expansions/value unchanged): [`Lattice::prune_dead_kids`] before every expansion request.
 pub fn prune_dead_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LATTICE_PRUNE_DEAD").map_or(false, |v| v != "0"))
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_var("LATTICE_PRUNE_DEAD").map_or(false, |v| v != "0"))
+}
+
+/// Enable O(1) pre-expand dead transposition pruning on joint stages (`PostCombatBoard`,
+/// `EndDurations`, `CardSettlement`) via `try_joint_transposition_fast` (default ON; disable
+/// with `LATTICE_PRUNE_DEAD_JOINT=0`).
+fn prune_dead_joint_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_var("LATTICE_PRUNE_DEAD_JOINT").map_or(true, |v| v != "0"))
 }
 /// Kids pruned as already dead before an expansion request; nodes left with none (killed unexpanded).
 pub static PRUNE_DEAD: [std::sync::atomic::AtomicU64; 2] =
@@ -7979,74 +8152,38 @@ impl Drop for Lattice {
         tally_add_signed(TALLY_LIVE + 1, -n_nodes);
         tally_add_signed(TALLY_LIVE + 2, -live_kids);
         tally_add_signed(TALLY_LIVE + 3, -live_wit);
-        // Only recycle substantial lattice buffers into LAT_POOL so dropping small interior
-        // tier-1 lattices never overwrites a pooled root/rooted buffer or leaks slack into tiny nodes.
-        if self.nodes.capacity() >= 512 {
-            fn keep<T>(mut v: Vec<T>, cap_bytes: usize) -> Vec<T> {
-                v.clear();
-                if v.capacity() * size_of::<T>() > cap_bytes {
-                    return Vec::new();
-                }
-                v
+        // Recycle large root lattices into `LAT_POOL` and small interior lattices (`16 <= cap < 512`)
+        // into the bounded, panic-proof TLS `SMALL_LAT_POOL` (cutting per-drop `mi_free` churn).
+        let node_cap = self.nodes.capacity();
+        if node_cap >= SMALL_LAT_MIN_NODE_CAP {
+            if node_cap >= SMALL_LAT_MAX_NODE_CAP {
+                let _ = LAT_POOL.try_with(|p| {
+                    if let Ok(mut slot) = p.try_borrow_mut() {
+                        *slot = self.take_recyclable_bufs(
+                            NODE_POOL_BYTES,
+                            ARENA_POOL_BYTES,
+                            LAT_POOL_BYTES,
+                        );
+                    }
+                });
+            } else {
+                let _ = SMALL_LAT_POOL.try_with(|p| {
+                    if let Ok(mut pool) = p.try_borrow_mut() {
+                        if pool.slots.len() < SMALL_LAT_POOL_SLOTS
+                            && pool.total_bytes < SMALL_LAT_POOL_MAX_BYTES
+                        {
+                            let b = self.take_recyclable_bufs(
+                                SMALL_NODE_POOL_BYTES,
+                                SMALL_ARENA_POOL_BYTES,
+                                SMALL_LAT_VEC_BYTES,
+                            );
+                            if pool.push(b) {
+                                SMALL_LAT_POOL_STATS[1].fetch_add(1, Relaxed);
+                            }
+                        }
+                    }
+                });
             }
-            fn keep_map<K, V, S: Default>(
-                mut m: HashMap<K, V, S>,
-                cap_bytes: usize,
-            ) -> HashMap<K, V, S> {
-                m.clear();
-                if m.capacity() * (size_of::<K>() + size_of::<V>() + 8) > cap_bytes {
-                    return HashMap::default();
-                }
-                m
-            }
-            fn keep_set<T, S: Default>(mut s: HashSet<T, S>, cap_bytes: usize) -> HashSet<T, S> {
-                s.clear();
-                if s.capacity() * (size_of::<T>() + 8) > cap_bytes {
-                    return HashSet::default();
-                }
-                s
-            }
-            let nodes = take(&mut self.nodes).keep(NODE_POOL_BYTES);
-            let mut arena = take(&mut self.arena);
-            arena.keep(ARENA_POOL_BYTES);
-            let b = LatBufs {
-                nodes,
-                arena,
-                index: take(&mut self.index).keep(LAT_POOL_BYTES),
-                cs_touched_by_core: keep_map(take(&mut self.cs_touched_by_core), LAT_POOL_BYTES),
-                pcb_keys: keep(take(&mut self.pcb_keys), LAT_POOL_BYTES),
-                pcb_key_id: keep(take(&mut self.pcb_key_id), LAT_POOL_BYTES),
-                pcb_index: keep_map(take(&mut self.pcb_index), LAT_POOL_BYTES),
-                pcb_touched_by_core: keep_map(take(&mut self.pcb_touched_by_core), LAT_POOL_BYTES),
-                spell_keys: keep(take(&mut self.spell_keys), LAT_POOL_BYTES),
-                spell_key_id: keep(take(&mut self.spell_key_id), LAT_POOL_BYTES),
-                spell_index: keep_map(take(&mut self.spell_index), LAT_POOL_BYTES),
-                spell_touched_by_board: keep_map(
-                    take(&mut self.spell_touched_by_board),
-                    LAT_POOL_BYTES,
-                ),
-                touched: keep(take(&mut self.touched), LAT_POOL_BYTES),
-                tmasks: keep(take(&mut self.tmasks), LAT_POOL_BYTES),
-                tpacked: keep(take(&mut self.tpacked), LAT_POOL_BYTES),
-                tsig: keep(take(&mut self.tsig), LAT_POOL_BYTES),
-                texp_seq: keep(take(&mut self.texp_seq), LAT_POOL_BYTES),
-                tstats: keep(take(&mut self.tstats), LAT_POOL_BYTES),
-                cidx: take(&mut self.cidx).keep(LAT_POOL_BYTES),
-                kidx: take(&mut self.kidx).keep(LAT_POOL_BYTES),
-                exp_pending: keep(take(&mut self.exp_pending), LAT_POOL_BYTES),
-                pool: keep(take(&mut self.pool), LAT_POOL_BYTES),
-                pool_seen: keep_set(take(&mut self.pool_seen), LAT_POOL_BYTES),
-                pool_post: keep_map(take(&mut self.pool_post), LAT_POOL_BYTES),
-                dlog: keep(take(&mut self.dlog), LAT_POOL_BYTES),
-                dskip: keep(take(&mut self.dskip), LAT_POOL_BYTES),
-                dlane: keep(take(&mut self.dlane), LAT_POOL_BYTES),
-                kdeath: keep_map(take(&mut self.kdeath), LAT_POOL_BYTES),
-                dsnap: keep(take(&mut self.dsnap), LAT_POOL_BYTES),
-                scache: keep(take(&mut self.scache), LAT_POOL_BYTES),
-                scache_buf: keep(take(&mut self.scache_buf), LAT_POOL_BYTES),
-                scache_vl: keep(take(&mut self.scache_vl), LAT_POOL_BYTES),
-            };
-            LAT_POOL.with(|p| *p.borrow_mut() = b);
         }
     }
 }
@@ -8057,6 +8194,63 @@ const NODE_POOL_BYTES: usize = 4 << 20;
 const ARENA_POOL_BYTES: usize = 4 << 20;
 /// (2026-11-17) The largest of each other vector [`LAT_POOL`] keeps.
 const LAT_POOL_BYTES: usize = 1 << 20;
+/// Minimum `nodes.capacity()` recycled into [`SMALL_LAT_POOL`].
+const SMALL_LAT_MIN_NODE_CAP: usize = 16;
+/// Boundary between [`SMALL_LAT_POOL`] (`< 512`) and [`LAT_POOL`] (`>= 512`).
+const SMALL_LAT_MAX_NODE_CAP: usize = 512;
+/// Maximum number of recycled small interior [`LatBufs`] cached per thread.
+const SMALL_LAT_POOL_SLOTS: usize = 24;
+/// Per-slot capacity caps for [`SMALL_LAT_POOL`] (keep small interior nodes lean).
+const SMALL_NODE_POOL_BYTES: usize = 160 << 10;
+const SMALL_ARENA_POOL_BYTES: usize = 64 << 10;
+const SMALL_LAT_VEC_BYTES: usize = 32 << 10;
+/// Hard per-thread RSS cap across all slots in [`SMALL_LAT_POOL`] (`3 MiB < 4 MiB/thread`).
+const SMALL_LAT_POOL_MAX_BYTES: usize = 3 << 20;
+
+/// [`SMALL_LAT_POOL`] telemetry: `[hits, recycles]`.
+pub static SMALL_LAT_POOL_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[inline]
+fn incremental_default() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_var("LATTICE_INCREMENTAL").map_or(true, |v| v != "0"))
+}
+
+#[inline]
+fn keep_vec<T>(mut v: Vec<T>, cap_bytes: usize) -> Vec<T> {
+    if v.capacity() == 0 {
+        return v;
+    }
+    v.clear();
+    if v.capacity() * size_of::<T>() > cap_bytes {
+        return Vec::new();
+    }
+    v
+}
+
+#[inline]
+fn keep_map<K, V, S: Default>(mut m: HashMap<K, V, S>, cap_bytes: usize) -> HashMap<K, V, S> {
+    if m.capacity() == 0 {
+        return m;
+    }
+    m.clear();
+    if m.capacity() * (size_of::<K>() + size_of::<V>() + 8) > cap_bytes {
+        return HashMap::default();
+    }
+    m
+}
+
+#[inline]
+fn keep_set<T, S: Default>(mut s: HashSet<T, S>, cap_bytes: usize) -> HashSet<T, S> {
+    if s.capacity() == 0 {
+        return s;
+    }
+    s.clear();
+    if s.capacity() * (size_of::<T>() + 8) > cap_bytes {
+        return HashSet::default();
+    }
+    s
+}
 
 /// (2026-11-17) A dropped lattice's emptied large vectors/maps (capacity kept), for the thread's next [`Lattice::new`].
 #[derive(Default)]
@@ -8064,11 +8258,15 @@ struct LatBufs {
     nodes: NodeSlab<LNode>,
     arena: Arena,
     index: KeyIndex,
+    cs_keys: Vec<CsNodeKey>,
+    cs_intern: HashMap<CsNodeKey, u16, FxBuild>,
+    cs_index: HashMap<(u64, u16), SmallIds, FxBuild>,
     cs_touched_by_core: HashMap<u64, JointBucket, FxBuild>,
     pcb_keys: Vec<PcbNodeKey>,
     pcb_key_id: Vec<u32>,
     pcb_index: HashMap<(u64, u64, u16), SmallIds, FxBuild>,
     pcb_touched_by_core: HashMap<(u64, u16), PcbJointBucket, FxBuild>,
+    pcb_exact_infeas: HashMap<u32, PcbInfeasSet, FxBuild>,
     spell_keys: Vec<SpellNodeKey>,
     spell_key_id: Vec<u32>,
     spell_index: HashMap<(u64, u64), SmallIds, FxBuild>,
@@ -8093,11 +8291,87 @@ struct LatBufs {
     scache: Vec<StatsCache>,
     scache_buf: Vec<(f64, f64)>,
     scache_vl: Vec<(u32, u32)>,
+    scache_free: Vec<(u32, u32)>,
+}
+
+impl LatBufs {
+    fn approx_bytes(&self) -> usize {
+        self.nodes.capacity() * size_of::<LNode>()
+            + self.arena.reserved()
+            + self.index.bytes()
+            + self.cs_keys.capacity() * size_of::<CsNodeKey>()
+            + self.cs_intern.capacity() * (size_of::<CsNodeKey>() + 10)
+            + self.cs_index.capacity() * (size_of::<(u64, u16)>() + size_of::<SmallIds>() + 8)
+            + self.cs_touched_by_core.capacity() * (size_of::<u64>() + size_of::<JointBucket>() + 8)
+            + self.pcb_keys.capacity() * size_of::<PcbNodeKey>()
+            + self.pcb_key_id.capacity() * size_of::<u32>()
+            + self.pcb_index.capacity() * (size_of::<(u64, u64, u16)>() + size_of::<SmallIds>() + 8)
+            + self.pcb_touched_by_core.capacity()
+                * (size_of::<(u64, u16)>() + size_of::<PcbJointBucket>() + 8)
+            + self.pcb_exact_infeas.capacity() * (size_of::<u32>() + size_of::<PcbInfeasSet>() + 8)
+            + self.spell_keys.capacity() * size_of::<SpellNodeKey>()
+            + self.spell_key_id.capacity() * size_of::<u32>()
+            + self.spell_index.capacity() * (size_of::<(u64, u64)>() + size_of::<SmallIds>() + 8)
+            + self.spell_touched_by_board.capacity()
+                * (size_of::<u64>() + size_of::<JointBucket>() + 8)
+            + self.touched.capacity() * size_of::<u32>()
+            + self.tmasks.capacity() * size_of::<KMask>()
+            + self.tpacked.capacity() * size_of::<[u64; WORDS]>()
+            + self.tsig.capacity()
+            + self.texp_seq.capacity() * size_of::<u64>()
+            + self.tstats.capacity() * size_of::<TouchedAtom>()
+            + self.cidx.bytes()
+            + self.kidx.bytes()
+            + self.exp_pending.capacity() * size_of::<u32>()
+            + self.pool.capacity() * size_of::<KMask>()
+            + self.pool_seen.capacity() * (size_of::<u64>() + 8)
+            + self.pool_post.capacity() * (size_of::<u16>() + size_of::<ArenaVec<u32>>() + 8)
+            + self.dlog.capacity() * size_of::<Delta>()
+            + self.dskip.capacity() * size_of::<(u64, u64, u32, u32)>()
+            + self.dlane.capacity() * size_of::<([u8; 16], u16)>()
+            + self.kdeath.capacity() * (size_of::<(u32, u16)>() + size_of::<u64>() + 8)
+            + self.dsnap.capacity() * size_of::<[f64; 7]>()
+            + self.scache.capacity() * size_of::<StatsCache>()
+            + self.scache_buf.capacity() * size_of::<(f64, f64)>()
+            + self.scache_vl.capacity() * size_of::<(u32, u32)>()
+            + self.scache_free.capacity() * size_of::<(u32, u32)>()
+    }
+}
+
+#[derive(Default)]
+struct SmallLatPool {
+    slots: Vec<(LatBufs, usize)>,
+    total_bytes: usize,
+}
+
+impl SmallLatPool {
+    #[inline]
+    fn push(&mut self, b: LatBufs) -> bool {
+        if self.slots.len() >= SMALL_LAT_POOL_SLOTS {
+            return false;
+        }
+        let bytes = b.approx_bytes();
+        if bytes == 0 || self.total_bytes.saturating_add(bytes) > SMALL_LAT_POOL_MAX_BYTES {
+            return false;
+        }
+        self.total_bytes += bytes;
+        self.slots.push((b, bytes));
+        true
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<LatBufs> {
+        let (b, bytes) = self.slots.pop()?;
+        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        Some(b)
+    }
 }
 
 thread_local! {
-    /// (2026-11-16) One spare set of [`LatBufs`] per thread (the latest dropped lattice's).
-    static LAT_POOL: std::cell::RefCell<LatBufs> = std::cell::RefCell::new(LatBufs::default());
+    /// (2026-11-16) One spare set of large [`LatBufs`] per thread (the latest dropped large lattice's).
+    static LAT_POOL: RefCell<LatBufs> = RefCell::new(LatBufs::default());
+    /// Bounded panic-proof pool of small interior [`LatBufs`] (`16 <= nodes.cap < 512`, hard cap `3 MiB/thread`).
+    static SMALL_LAT_POOL: RefCell<SmallLatPool> = RefCell::new(SmallLatPool::default());
 }
 
 /// Memory accounting categories ([`Lattice::mem`]): node structs, state
@@ -8235,7 +8509,8 @@ impl Lattice {
     pub fn mem_extra(&self) -> [usize; 4] {
         let scache = self.scache.capacity() * size_of::<StatsCache>()
             + self.scache_buf.capacity() * size_of::<(f64, f64)>()
-            + self.scache_vl.capacity() * size_of::<(u32, u32)>();
+            + self.scache_vl.capacity() * size_of::<(u32, u32)>()
+            + self.scache_free.capacity() * size_of::<(u32, u32)>();
         let dlog_all = self.dlog.capacity() * size_of::<Delta>()
             + self.dskip.capacity() * size_of::<(u64, u64, u32, u32)>()
             + self.dlane.capacity() * size_of::<([u8; 16], u16)>()
@@ -8278,17 +8553,90 @@ impl Lattice {
         [scache, dlog_all, post_caches, misc]
     }
 
+    fn take_recyclable_bufs(
+        &mut self,
+        node_lim: usize,
+        arena_lim: usize,
+        vec_lim: usize,
+    ) -> LatBufs {
+        let nodes = take(&mut self.nodes).keep(node_lim);
+        let mut arena = take(&mut self.arena);
+        arena.keep(arena_lim);
+        LatBufs {
+            nodes,
+            arena,
+            index: take(&mut self.index).keep(vec_lim),
+            cs_keys: keep_vec(take(&mut self.cs_keys), vec_lim),
+            cs_intern: keep_map(take(&mut self.cs_intern), vec_lim),
+            cs_index: keep_map(take(&mut self.cs_index), vec_lim),
+            cs_touched_by_core: keep_map(take(&mut self.cs_touched_by_core), vec_lim),
+            pcb_keys: keep_vec(take(&mut self.pcb_keys), vec_lim),
+            pcb_key_id: keep_vec(take(&mut self.pcb_key_id), vec_lim),
+            pcb_index: keep_map(take(&mut self.pcb_index), vec_lim),
+            pcb_touched_by_core: keep_map(take(&mut self.pcb_touched_by_core), vec_lim),
+            pcb_exact_infeas: keep_map(take(&mut self.pcb_exact_infeas), vec_lim),
+            spell_keys: keep_vec(take(&mut self.spell_keys), vec_lim),
+            spell_key_id: keep_vec(take(&mut self.spell_key_id), vec_lim),
+            spell_index: keep_map(take(&mut self.spell_index), vec_lim),
+            spell_touched_by_board: keep_map(take(&mut self.spell_touched_by_board), vec_lim),
+            touched: keep_vec(take(&mut self.touched), vec_lim),
+            tmasks: keep_vec(take(&mut self.tmasks), vec_lim),
+            tpacked: keep_vec(take(&mut self.tpacked), vec_lim),
+            tsig: keep_vec(take(&mut self.tsig), vec_lim),
+            texp_seq: keep_vec(take(&mut self.texp_seq), vec_lim),
+            tstats: keep_vec(take(&mut self.tstats), vec_lim),
+            cidx: take(&mut self.cidx).keep(vec_lim),
+            kidx: take(&mut self.kidx).keep(vec_lim),
+            exp_pending: keep_vec(take(&mut self.exp_pending), vec_lim),
+            pool: keep_vec(take(&mut self.pool), vec_lim),
+            pool_seen: keep_set(take(&mut self.pool_seen), vec_lim),
+            pool_post: keep_map(take(&mut self.pool_post), vec_lim),
+            dlog: keep_vec(take(&mut self.dlog), vec_lim),
+            dskip: keep_vec(take(&mut self.dskip), vec_lim),
+            dlane: keep_vec(take(&mut self.dlane), vec_lim),
+            kdeath: keep_map(take(&mut self.kdeath), vec_lim),
+            dsnap: keep_vec(take(&mut self.dsnap), vec_lim),
+            scache: keep_vec(take(&mut self.scache), vec_lim),
+            scache_buf: keep_vec(take(&mut self.scache_buf), vec_lim),
+            scache_vl: keep_vec(take(&mut self.scache_vl), vec_lim),
+            scache_free: keep_vec(take(&mut self.scache_free), vec_lim),
+        }
+    }
+
+    #[inline]
+    fn take_small_pooled_bufs() -> Option<LatBufs> {
+        let popped = SMALL_LAT_POOL
+            .try_with(|p| p.try_borrow_mut().ok().and_then(|mut pool| pool.pop()))
+            .ok()
+            .flatten();
+        if popped.is_some() {
+            SMALL_LAT_POOL_STATS[0].fetch_add(1, Relaxed);
+        }
+        popped
+    }
+
     /// The lattice of the turn starting at `start` (a fresh
     /// [`StepState::begin`]), reusing this thread's pooled buffers.
     pub fn new(start: StepState) -> Result<Self> {
-        let bufs = LAT_POOL.with(|p| mem::take(&mut *p.borrow_mut()));
+        let large = LAT_POOL
+            .try_with(|p| p.try_borrow_mut().ok().map(|mut slot| take(&mut *slot)))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let bufs = if large.nodes.capacity() > 0 {
+            large
+        } else {
+            Self::take_small_pooled_bufs().unwrap_or(large)
+        };
         Self::new_with_bufs(start, bufs)
     }
 
-    /// Like [`Self::new`], starting with fresh empty vectors instead of taking from [`LAT_POOL`].
+    /// Like [`Self::new`], drawing from the bounded [`SMALL_LAT_POOL`] (or fresh empty vectors if
+    /// empty) instead of taking multi-MiB root capacities from [`LAT_POOL`].
     /// Use for small interior tier-1 nodes so they never pin multi-MiB capacities from dropped roots.
     pub fn new_unpooled(start: StepState) -> Result<Self> {
-        Self::new_with_bufs(start, LatBufs::default())
+        let bufs = Self::take_small_pooled_bufs().unwrap_or_default();
+        Self::new_with_bufs(start, bufs)
     }
 
     fn new_with_bufs(mut start: StepState, bufs: LatBufs) -> Result<Self> {
@@ -8305,21 +8653,21 @@ impl Lattice {
             })
             .unwrap_or(NO_CELL);
         let mut l = Lattice {
-            start: start.clone(),
+            start,
             nodes: bufs.nodes,
             arena: bufs.arena,
             index: bufs.index,
             use_pcb,
             start_necro_orig,
-            cs_keys: Vec::new(),
-            cs_intern: HashMap::default(),
-            cs_index: HashMap::default(),
+            cs_keys: bufs.cs_keys,
+            cs_intern: bufs.cs_intern,
+            cs_index: bufs.cs_index,
             cs_touched_by_core: bufs.cs_touched_by_core,
             pcb_keys: bufs.pcb_keys,
             pcb_key_id: bufs.pcb_key_id,
             pcb_index: bufs.pcb_index,
             pcb_touched_by_core: bufs.pcb_touched_by_core,
-            pcb_exact_infeas: HashMap::default(),
+            pcb_exact_infeas: bufs.pcb_exact_infeas,
             pcb_capped_dead: HashSet::default(),
             pcb_witness_probe_bb: HashMap::default(),
             taken_joint_states: HashSet::default(),
@@ -8371,7 +8719,7 @@ impl Lattice {
             async_prep: false,
             async_child: true,
             use_match_equity: true,
-            child_out: std::collections::HashSet::new(),
+            child_out: HashSet::new(),
             child_par: HashMap::new(),
             sink_from_kid: false,
             trunk: None,
@@ -8416,7 +8764,7 @@ impl Lattice {
             vl_scale: f64::NAN,
             fresh_ret: false,
             fresh_div: 0,
-            incremental: std::env::var("LATTICE_INCREMENTAL").map_or(true, |v| v != "0"),
+            incremental: incremental_default(),
             dlog: bufs.dlog,
             dskip: bufs.dskip,
             dlane: bufs.dlane,
@@ -8429,6 +8777,8 @@ impl Lattice {
             scache: bufs.scache,
             scache_buf: bufs.scache_buf,
             scache_vl: bufs.scache_vl,
+            scache_free: bufs.scache_free,
+            scache_free_mask: 0,
             scache_hand: 0,
             scache_max_pos: 0,
             post_cache: HashMap::default(),
@@ -8453,12 +8803,12 @@ impl Lattice {
             post_cache_hits: 0,
             post_cache_misses: 0,
         };
-        if start.is_terminal() {
-            l.terminal = Some(start.terminal_value());
+        if l.start.is_terminal() {
+            l.terminal = Some(l.start.terminal_value());
             return Ok(l);
         }
-        if start.stage == Stage::PickNecro {
-            let c = start.friends[0];
+        if l.start.stage == Stage::PickNecro {
+            let c = l.start.friends[0];
             l.var_of[c as usize] = 0;
             l.cell_of[0] = c;
             l.n_f = 0;
@@ -8468,26 +8818,31 @@ impl Lattice {
             let root_key = Key::default();
             l.idx_root_mask = root_key.mask;
             l.idx_root_key = root_key;
-            let kind = l.classify(&start);
-            let node = LNode::new(root_key, PooledState::new(start), kind);
+            let kind = l.classify(&l.start);
+            let node = LNode::new(root_key, PooledState::new(l.start.clone()), kind);
             l.push_node(node);
             tally_add_signed(TALLY_LIVE + 1, 1);
             l.index.insert(&l.nodes, root_key, 0);
             return Ok(l);
         }
-        let root = match necro_kill(&start) {
+        let root = match necro_kill(&l.start) {
             Ok(end) => {
-                l.terminal = Some(for_root(&start, &end, end.terminal_value()));
+                l.terminal = Some(for_root(&l.start, &end, end.terminal_value()));
                 return Ok(l);
             }
             Err(r) => r,
         };
-        let mut fates: Vec<u8> = if root.stage == Stage::Fates {
-            root.undecided().to_vec()
+        let mut fates_buf = [0u8; NUM_CELLS];
+        let n_fates = if root.stage == Stage::Fates {
+            let undec = root.undecided();
+            let n = undec.len();
+            fates_buf[..n].copy_from_slice(undec);
+            fates_buf[..n].sort_unstable();
+            n
         } else {
-            Vec::new()
+            0
         };
-        fates.sort_unstable();
+        let fates = &fates_buf[..n_fates];
         let mut friends = root.friends.clone();
         friends.sort_unstable();
         for (i, &c) in fates.iter().chain(&friends).enumerate() {
@@ -8496,15 +8851,16 @@ impl Lattice {
                 l.cell_of[i] = c;
             }
         }
-        l.n_fm = fates.len() + friends.len();
+        l.n_fm = n_fates + friends.len();
         l.pool_words = l.n_fm.div_ceil(PER_WORD).max(1);
-        l.n_f = fates.len();
+        l.n_f = n_fates;
         l.wit0 = *root.witness();
         if l.n_fm >= MAX_VARS {
             bail!("{} fate and move variables", l.n_fm);
         }
         let mut root = root;
-        let root_key = collapse_unbuyable_spawns(Key::default(), &mut root, start.flipped, l.n_fm)?;
+        let root_key =
+            collapse_unbuyable_spawns(Key::default(), &mut root, l.start.flipped, l.n_fm)?;
         l.idx_root_mask = root_key.mask;
         l.idx_root_key = root_key;
         let kind = l.classify(&root);
@@ -9626,6 +9982,7 @@ impl Lattice {
             || self.scache.capacity() > 0
             || self.scache_buf.capacity() > 0
             || self.scache_vl.capacity() > 0
+            || self.scache_free.capacity() > 0
         {
             for c in &self.scache {
                 self.nodes[c.node as usize].scache_idx = NONE;
@@ -9633,6 +9990,8 @@ impl Lattice {
             self.scache = Vec::new();
             self.scache_buf = Vec::new();
             self.scache_vl = Vec::new();
+            self.scache_free = Vec::new();
+            self.scache_free_mask = 0;
             self.scache_hand = 0;
         }
         if !self.dlog.is_empty() || self.dlog.capacity() > 0 {
@@ -9940,6 +10299,10 @@ impl Lattice {
         if JOINT_TRANSPO_FAST_OFF.with(Cell::get) {
             return None;
         }
+        self.try_joint_transposition_lookup(p, kid)
+    }
+
+    fn try_joint_transposition_lookup(&self, p: u32, kid: Kid) -> Option<u32> {
         let pn = &self.nodes[p as usize];
         let p_key = pn.key;
         let p_cs_id = pn.cs_id;
@@ -10121,8 +10484,22 @@ impl Lattice {
                     _ => {}
                 }
             }
+            let mut recorded_moves_ng = false;
+            if p_stage == Stage::Moves
+                && st.stage == Stage::Moves
+                && nogood_cap() > 0
+            {
+                if let Some(ng) =
+                    proven_moves_will_finish_nogood(&st, key, &self.var_of, self.n_f, self.n_fm)
+                {
+                    self.nogood_push(ng);
+                    recorded_moves_ng = true;
+                }
+            }
             let idx = if st.stage == Stage::PostCombatBoard {
                 2
+            } else if recorded_moves_ng {
+                1
             } else {
                 3
             };
@@ -11031,24 +11408,83 @@ impl Lattice {
             | Stage::CardSettlement
             | Stage::PostCombatBoard
             | Stage::CombatSpells => {
+                let mut dropped_by_taken = false;
+                if self.take_mode
+                    && old_kids.is_empty()
+                    && !self.taken_joint_states.is_empty()
+                    && matches!(
+                        stage,
+                        Stage::PostCombatBoard | Stage::EndDurations | Stage::CardSettlement
+                    )
+                    && joint_taken_state_key(&st, self.ply_dedup)
+                        .is_some_and(|jk| self.taken_joint_states.contains(&jk))
+                {
+                    let node = &mut self.nodes[n as usize];
+                    node.st = Some(st);
+                    node.kids = ArenaVec::new();
+                    node.kvars = 0;
+                    node.wit_tbl = null_mut();
+                    node.set_non_own_pending(false);
+                    tally_add_signed(TALLY_LIVE + 2, -(old_kids.len() as i64));
+                    tally_add_signed(TALLY_LIVE + 3, -(old_wit_ex as i64));
+                    self.taken_nodes.insert(n);
+                    self.no_nogood = Some(n);
+                    return Ok(false);
+                }
                 let mut opts = st.spell_options_lazy();
                 if stage == Stage::PostCombatBoard {
-                    if let Some(ctx) = st.pcb_ctx.as_deref() {
-                        let ctx_id = ctx.ctx_id();
-                        let nm = st.pcb_necro_move();
+                    let done_taken = self.take_mode
+                        && !self.taken_pcb_done.is_empty()
+                        && joint_taken_state_key(&st, self.ply_dedup)
+                            .is_some_and(|jk| self.taken_pcb_done.contains(&jk));
+                    let pcb_info = st
+                        .pcb_ctx
+                        .as_deref()
+                        .map(|ctx| (ctx.ctx_id(), st.pcb_necro_move()));
+                    if let Some((ctx_id, nm)) = pcb_info {
                         self.inherit_pcb_exact_infeas(n, ctx_id, nm);
-                        if let Some(infeas) = self.pcb_exact_infeas.get(&n) {
-                            let before = opts.len();
-                            opts.retain(|&(ch, cell)| {
-                                ch == PCB_DONE_CHOICE
-                                    || !infeas.contains(ch, cell)
-                                    || old_kids.iter().any(|ok| ok.1 == ch)
-                            });
-                            let dropped = before.saturating_sub(opts.len()) as u64;
-                            if dropped > 0 {
-                                PCB_MONOTONE_PRUNED[0].fetch_add(dropped, Relaxed);
+                    }
+                    let p_pk_opt = if !self.pcb_capped_dead.is_empty() {
+                        self.pcb_key_ref(n).copied()
+                    } else {
+                        None
+                    };
+                    let mut monotone_dropped = 0u64;
+                    {
+                        let infeas = self.pcb_exact_infeas.get(&n);
+                        let capped_dead = &self.pcb_capped_dead;
+                        opts.retain(|&(ch, cell)| {
+                            if old_kids.iter().any(|ok| ok.1 == ch) {
+                                return true;
                             }
-                        }
+                            if ch == PCB_DONE_CHOICE {
+                                if done_taken {
+                                    dropped_by_taken = true;
+                                    return false;
+                                }
+                                return true;
+                            }
+                            if infeas.is_some_and(|set| set.contains(ch, cell)) {
+                                monotone_dropped += 1;
+                                return false;
+                            }
+                            if !capped_dead.is_empty() && !pcb_option_fast_accepted(&st, ch, cell) {
+                                if let (Some((ctx_id, _)), Some(p_pk)) = (pcb_info, p_pk_opt) {
+                                    if p_pk
+                                        .with_option(ch, cell)
+                                        .is_some_and(|cpk| capped_dead.contains(&(ctx_id, cpk)))
+                                        && cached_pcb_option_verdict(&st, ch, cell)
+                                            != Some(PcbFeasVerdict::Feasible)
+                                    {
+                                        return false;
+                                    }
+                                }
+                            }
+                            true
+                        });
+                    }
+                    if monotone_dropped > 0 {
+                        PCB_MONOTONE_PRUNED[0].fetch_add(monotone_dropped, Relaxed);
                     }
                 }
                 let n_kids = opts.len();
@@ -11082,6 +11518,12 @@ impl Lattice {
                 } else {
                     self.merge_partial_kids(n, &old_kids)
                 };
+                if !alive {
+                    self.no_nogood = Some(n);
+                    if dropped_by_taken {
+                        self.taken_nodes.insert(n);
+                    }
+                }
                 Ok(alive)
             }
             Stage::Terminal => {
@@ -11476,34 +11918,98 @@ impl Lattice {
         self.ensure_state(n);
         let old_kids = self.snapshot_partial_kids(n);
         let old_wit_ex = self.nodes[n as usize].wit_ex_len();
-        if self.nodes[n as usize].stage == Stage::PostCombatBoard {
-            let pcb_info = self.nodes[n as usize]
-                .state()
-                .pcb_ctx
-                .as_deref()
-                .map(|ctx| (ctx.ctx_id(), self.nodes[n as usize].state().pcb_necro_move()));
+        let mut dropped_by_taken = false;
+        let n_stage = self.nodes[n as usize].stage;
+        if self.take_mode
+            && old_kids.is_empty()
+            && !self.taken_joint_states.is_empty()
+            && matches!(
+                n_stage,
+                Stage::PostCombatBoard | Stage::EndDurations | Stage::CardSettlement
+            )
+            && joint_taken_state_key(self.nodes[n as usize].state(), self.ply_dedup)
+                .is_some_and(|jk| self.taken_joint_states.contains(&jk))
+        {
+            kids.clear();
+            wloc.clear();
+            dropped_by_taken = true;
+        }
+        if n_stage == Stage::PostCombatBoard && !kids.is_empty() {
+            let (done_taken, pcb_info) = {
+                let st = self.nodes[n as usize].state();
+                let dt = self.take_mode
+                    && !self.taken_pcb_done.is_empty()
+                    && joint_taken_state_key(st, self.ply_dedup)
+                        .is_some_and(|jk| self.taken_pcb_done.contains(&jk));
+                let pi = st
+                    .pcb_ctx
+                    .as_deref()
+                    .map(|ctx| (ctx.ctx_id(), st.pcb_necro_move()));
+                (dt, pi)
+            };
             if let Some((ctx_id, nm)) = pcb_info {
                 self.inherit_pcb_exact_infeas(n, ctx_id, nm);
-                if let Some(infeas) = self.pcb_exact_infeas.get(&n) {
-                    let before = kids.len();
-                    let mut write = 0usize;
-                    for read in 0..before {
-                        let k = kids[read];
-                        let keep = k.choice == PCB_DONE_CHOICE
-                            || !infeas.contains(k.choice, k.cell)
-                            || old_kids.iter().any(|ok| ok.1 == k.choice);
-                        if keep {
-                            kids[write] = k;
-                            wloc[write] = wloc[read];
-                            write += 1;
+            }
+            let p_pk_opt = if !self.pcb_capped_dead.is_empty() {
+                self.pcb_key_ref(n).copied()
+            } else {
+                None
+            };
+            let mut monotone_dropped = 0u64;
+            {
+                let st = self.nodes[n as usize].state();
+                let infeas = self.pcb_exact_infeas.get(&n);
+                let capped_dead = &self.pcb_capped_dead;
+                let before = kids.len();
+                let mut write = 0usize;
+                for read in 0..before {
+                    let k = kids[read];
+                    let keep = if old_kids.iter().any(|ok| ok.1 == k.choice) {
+                        true
+                    } else if k.choice == PCB_DONE_CHOICE {
+                        if done_taken {
+                            dropped_by_taken = true;
+                            false
+                        } else {
+                            true
                         }
-                    }
-                    if write < before {
-                        kids.truncate(write);
-                        wloc.truncate(write);
-                        PCB_MONOTONE_PRUNED[0].fetch_add((before - write) as u64, Relaxed);
+                    } else if infeas.is_some_and(|set| set.contains(k.choice, k.cell)) {
+                        monotone_dropped += 1;
+                        false
+                    } else if !capped_dead.is_empty()
+                        && !pcb_option_fast_accepted(st, k.choice, k.cell)
+                    {
+                        if let (Some((ctx_id, _)), Some(p_pk)) = (pcb_info, p_pk_opt) {
+                            !(p_pk
+                                .with_option(k.choice, k.cell)
+                                .is_some_and(|cpk| capped_dead.contains(&(ctx_id, cpk)))
+                                && cached_pcb_option_verdict(st, k.choice, k.cell)
+                                    != Some(PcbFeasVerdict::Feasible))
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    };
+                    if keep {
+                        kids[write] = k;
+                        wloc[write] = wloc[read];
+                        write += 1;
                     }
                 }
+                if write < before {
+                    kids.truncate(write);
+                    wloc.truncate(write);
+                }
+            }
+            if monotone_dropped > 0 {
+                PCB_MONOTONE_PRUNED[0].fetch_add(monotone_dropped, Relaxed);
+            }
+        }
+        if kids.is_empty() && old_kids.is_empty() && n_stage.is_joint_stage() {
+            self.no_nogood = Some(n);
+            if dropped_by_taken {
+                self.taken_nodes.insert(n);
             }
         }
         let kids_v = kids;
@@ -12000,6 +12506,7 @@ impl Lattice {
                 start_stage: self.start.stage,
                 start_flipped: self.start.flipped,
                 var_of: self.var_of,
+                n_f: self.n_f,
                 n_fm: self.n_fm,
                 canon_spawns: self.canon_spawns,
                 multi_spell_worlds: self.spell_worlds.len() > 1,
@@ -12028,6 +12535,7 @@ impl Lattice {
             pcb_exact_infeas,
             parent_pcb_ctx_id,
             parent_pcb_necro_move,
+            moves_proven_nogood,
         } = out?;
         let (st, kind, value, terminal, dead_stage, pcb_exact_infeas, use_sink_value) =
             if let Some(wit_opt) = pcb_prechecked_wit {
@@ -12086,8 +12594,17 @@ impl Lattice {
                     }
                 }
             }
+            let mut recorded_moves_ng = false;
+            if let Some(ng) = moves_proven_nogood {
+                if nogood_cap() > 0 {
+                    self.nogood_push(ng);
+                    recorded_moves_ng = true;
+                }
+            }
             let idx = if stage == Stage::PostCombatBoard {
                 2
+            } else if recorded_moves_ng {
+                1
             } else {
                 3
             };
@@ -12363,8 +12880,43 @@ impl Lattice {
     /// False (and `n` killed) when no kid is left (2026-11-03: 2.8M expanded nodes per 180 s died that way).
     fn prune_dead_kids(&mut self, n: u32) -> Result<bool> {
         let nd0 = &self.nodes[n as usize];
+        if nd0.stage.is_joint_stage() {
+            if !prune_dead_joint_on() || nd0.stage == Stage::CombatSpells {
+                return Ok(true);
+            }
+            let stage = nd0.stage;
+            if (stage == Stage::PostCombatBoard && self.pcb_index.is_empty())
+                || (stage.is_spell_stage() && self.spell_index.is_empty())
+            {
+                return Ok(true);
+            }
+            let mut stack = Vec::new();
+            let mut pruned = 0u64;
+            for k in 0..self.nodes[n as usize].kids.len() {
+                let kid = self.nodes[n as usize].kids[k];
+                if kid.dead || kid.node != NONE {
+                    continue;
+                }
+                if let Some(id) = self.try_joint_transposition_lookup(n, kid) {
+                    if self.nodes[id as usize].kind == Kind::Dead {
+                        self.nodes[n as usize].kids[k].node = id;
+                        self.drop_kid(n, k, &mut stack);
+                        pruned += 1;
+                    }
+                }
+            }
+            if pruned > 0 {
+                PRUNE_DEAD[0].fetch_add(pruned, Relaxed);
+            }
+            if !stack.is_empty() {
+                PRUNE_DEAD[1].fetch_add(1, Relaxed);
+                KSITE.with(|c| c.set(1));
+                self.kill_all(stack)?;
+                return Ok(false);
+            }
+            return Ok(true);
+        }
         if !prune_dead_on()
-            || nd0.stage.is_joint_stage()
             || (nd0.stage == Stage::Spawns && (nd0.cs_id != 0 || self.cs_keys.len() > 1))
         {
             return Ok(true);
@@ -13528,6 +14080,8 @@ impl Lattice {
         c.full_kids = false;
         c.has_qkids = false;
         c.used = false;
+        c.skids_zero = false;
+        c.qkids_zero = false;
         c.joint_pos = 0;
         c.joint_epoch = u64::MAX;
         c.vl_epoch = u64::MAX;
@@ -13543,10 +14097,60 @@ impl Lattice {
         i
     }
 
+    #[inline]
+    fn scache_free_push(&mut self, off: u32, cap: u32) {
+        if cap == 0 {
+            return;
+        }
+        let (ti, _) = scache_tier_for(cap as usize);
+        self.scache_free.push((off, cap));
+        self.scache_free_mask |= 1u16 << ti;
+    }
+
+    #[inline]
+    fn scache_free_pop(&mut self, need: usize, tier_cap: usize) -> Option<(u32, u32)> {
+        let (ti, _) = scache_tier_for(need);
+        let eligible_mask = !((1u16 << ti) - 1);
+        if (self.scache_free_mask & eligible_mask) == 0 {
+            return None;
+        }
+        let max_cap = tier_cap.saturating_mul(2).max(64);
+        let mut best_idx: Option<usize> = None;
+        let mut best_cap = usize::MAX;
+        for (idx, &(_, cap)) in self.scache_free.iter().enumerate() {
+            let c = cap as usize;
+            if c >= need && c <= max_cap && c < best_cap {
+                best_cap = c;
+                best_idx = Some(idx);
+                if c == tier_cap {
+                    break;
+                }
+            }
+        }
+        let idx = best_idx?;
+        let (off, cap) = self.scache_free.swap_remove(idx);
+        if self.scache_free.is_empty() {
+            self.scache_free_mask = 0;
+        } else {
+            let (removed_ti, _) = scache_tier_for(cap as usize);
+            let still_has = self
+                .scache_free
+                .iter()
+                .any(|&(_, c)| scache_tier_for(c as usize).0 == removed_ti);
+            if !still_has {
+                self.scache_free_mask &= !(1u16 << removed_ti);
+            }
+        }
+        Some((off, cap))
+    }
+
     /// Compact `self.scache_buf` in place (zero heap allocations) to reclaim slack left by
     /// evicted or resized slots.
     #[cold]
     fn compact_scache_buf(&mut self) {
+        SCACHE_MEM_STATS[2].fetch_add(1, Relaxed);
+        self.scache_free.clear();
+        self.scache_free_mask = 0;
         let mut order = [(0u32, 0u16); SCACHE_CAP];
         let mut count = 0usize;
         for (idx, c) in self.scache.iter().enumerate() {
@@ -13577,35 +14181,103 @@ impl Lattice {
     }
 
     /// Ensure `self.scache[i]` has flat `scache_buf` capacity for `(nk, full_kids, has_qkids)`.
-    /// Returns `true` iff a fresh zeroed region was just allocated via `scache_buf.resize` so the
-    /// caller can skip redundant kid-slice `__memset`s.
+    /// Returns a 3-bit `pre_zeroed_mask` (`bit 0` = `kids`, `bit 1` = `skids`, `bit 2` = `qkids`)
+    /// indicating slices already proven all-zero so callers skip redundant `__memset`s.
     #[inline]
-    fn scache_prepare_slot(&mut self, i: usize, nk: usize, full_kids: bool, has_qkids: bool) -> bool {
+    fn scache_prepare_slot(
+        &mut self,
+        i: usize,
+        nk: usize,
+        full_kids: bool,
+        has_qkids: bool,
+    ) -> u8 {
         let need = StatsCache::buf_needed(nk, full_kids, has_qkids);
-        let mut just_zeroed = false;
-        if (self.scache[i].buf_cap as usize) < need {
-            // Release slot `i`'s old range before any compaction so it is not copied.
-            self.scache[i].buf_off = 0;
-            self.scache[i].buf_cap = 0;
-            self.scache[i].nkids = 0;
-            if self.scache_buf.len() + need > SCACHE_BUF_COMPACT_MIN {
-                let live: usize = self.scache.iter().map(|c| c.buf_used()).sum();
-                if self.scache_buf.len() > live.saturating_mul(2) {
-                    self.compact_scache_buf();
-                }
+        let (_, tier_cap) = scache_tier_for(need);
+        let cur_cap = self.scache[i].buf_cap as usize;
+        if need == 0 {
+            if cur_cap > 0 {
+                let off = self.scache[i].buf_off;
+                let cap = self.scache[i].buf_cap;
+                self.scache_free_push(off, cap);
+                let c = &mut self.scache[i];
+                c.buf_off = 0;
+                c.buf_cap = 0;
             }
-            let off = self.scache_buf.len();
-            self.scache_buf.resize(off + need, (0.0, 0.0));
             let c = &mut self.scache[i];
-            c.buf_off = off as u32;
-            c.buf_cap = need as u32;
-            just_zeroed = true;
+            c.nkids = 0;
+            c.full_kids = full_kids;
+            c.has_qkids = has_qkids;
+            c.skids_zero = true;
+            c.qkids_zero = true;
+            return 0b111;
         }
+        let max_reuse = tier_cap.saturating_mul(2).max(64);
+        if cur_cap >= need && cur_cap <= max_reuse {
+            let c = &mut self.scache[i];
+            let same_layout = c.nkids as usize == nk
+                && c.full_kids == full_kids
+                && c.has_qkids == has_qkids;
+            let mut mask = 0u8;
+            if same_layout {
+                if full_kids && c.skids_zero {
+                    mask |= 0b010;
+                }
+                if has_qkids && c.qkids_zero {
+                    mask |= 0b100;
+                }
+            } else {
+                c.skids_zero = false;
+                c.qkids_zero = false;
+            }
+            c.nkids = nk as u32;
+            c.full_kids = full_kids;
+            c.has_qkids = has_qkids;
+            return mask;
+        }
+        if cur_cap > 0 {
+            let off = self.scache[i].buf_off;
+            let cap = self.scache[i].buf_cap;
+            self.scache_free_push(off, cap);
+            let c = &mut self.scache[i];
+            c.buf_off = 0;
+            c.buf_cap = 0;
+            c.nkids = 0;
+        }
+        if let Some((off, cap)) = self.scache_free_pop(need, tier_cap) {
+            SCACHE_MEM_STATS[0].fetch_add(1, Relaxed);
+            let c = &mut self.scache[i];
+            c.buf_off = off;
+            c.buf_cap = cap;
+            c.nkids = nk as u32;
+            c.full_kids = full_kids;
+            c.has_qkids = has_qkids;
+            c.skids_zero = false;
+            c.qkids_zero = false;
+            return 0;
+        }
+        if self.scache_buf.len() + tier_cap > SCACHE_BUF_COMPACT_MIN {
+            let live_cap: usize = self.scache.iter().map(|c| c.buf_cap as usize).sum();
+            if self.scache_buf.len() > live_cap.saturating_mul(2) {
+                self.compact_scache_buf();
+            }
+        }
+        let off = self.scache_buf.len();
+        let target_len = off + tier_cap;
+        if self.scache_buf.capacity() < target_len {
+            let grow_to = target_len.max(256).next_power_of_two();
+            self.scache_buf.reserve(grow_to - off);
+        }
+        self.scache_buf.resize(target_len, (0.0, 0.0));
+        SCACHE_MEM_STATS[1].fetch_add(1, Relaxed);
         let c = &mut self.scache[i];
+        c.buf_off = off as u32;
+        c.buf_cap = tier_cap as u32;
         c.nkids = nk as u32;
         c.full_kids = full_kids;
         c.has_qkids = has_qkids;
-        just_zeroed
+        c.skids_zero = true;
+        c.qkids_zero = true;
+        0b111
     }
 
     /// Compact `self.scache_vl` in place (zero heap allocations).
@@ -13706,7 +14378,7 @@ impl Lattice {
         if idx != NONE {
             self.nodes[x as usize].scache_idx = NONE;
             let idx = idx as usize;
-            self.scache.swap_remove(idx);
+            let removed = self.scache.swap_remove(idx);
             if idx < self.scache.len() {
                 let moved = self.scache[idx].node;
                 self.nodes[moved as usize].scache_idx = idx as u32;
@@ -13714,6 +14386,10 @@ impl Lattice {
             if self.scache.is_empty() {
                 self.scache_buf.clear();
                 self.scache_vl.clear();
+                self.scache_free.clear();
+                self.scache_free_mask = 0;
+            } else if removed.buf_cap > 0 {
+                self.scache_free_push(removed.buf_off, removed.buf_cap);
             }
         }
     }
@@ -14041,7 +14717,7 @@ impl Lattice {
         let stage = self.nodes[p as usize].stage;
         if stage.is_joint_stage() {
             if self.incremental && !check_stats() {
-                let idx = self.stats_refresh_joint(p);
+                let idx = self.stats_refresh_joint(p, true);
                 let st = self.scache[idx].to_owned_stats(&self.scache_buf);
                 return self.stats_zero_dead_kids(p, st);
             }
@@ -14199,7 +14875,7 @@ impl Lattice {
             VL_TMP.with(|v| {
                 let mut vl_kids = v.borrow_mut();
                 let mut vl_total = 0u32;
-                self.stats_joint_into_with_vl_mode(p, acc, &mut vl_total, &mut vl_kids, true);
+                self.stats_joint_into_with_vl_mode(p, acc, &mut vl_total, &mut vl_kids, 0b111);
             });
         });
     }
@@ -14213,24 +14889,20 @@ impl Lattice {
         st: &mut StatsAcc<'_>,
         vl_total: &mut u32,
         vl_kids: &mut Vec<(u32, u32)>,
-        pre_zeroed: bool,
+        pre_zeroed_mask: u8,
     ) {
         match self.nodes[p as usize].stage {
             Stage::CombatSpells => {
-                self.stats_cs_into_with_vl(p, st, vl_total, vl_kids, pre_zeroed)
+                self.stats_cs_into_with_vl(p, st, vl_total, vl_kids, pre_zeroed_mask)
             }
             Stage::PostCombatBoard => {
-                self.stats_pcb_into_with_vl(p, st, vl_total, vl_kids, pre_zeroed)
+                self.stats_pcb_into_with_vl(p, st, vl_total, vl_kids, pre_zeroed_mask)
             }
             Stage::EndDurations | Stage::CardSettlement => {
-                self.stats_spell_into_with_vl(p, st, vl_total, vl_kids, pre_zeroed)
+                self.stats_spell_into_with_vl(p, st, vl_total, vl_kids, pre_zeroed_mask)
             }
             _ => {
-                if pre_zeroed {
-                    st.reset_scalars_only();
-                } else {
-                    st.reset_zeroed();
-                }
+                st.reset_with_mask(pre_zeroed_mask);
                 *vl_total = 0;
                 vl_kids.clear();
             }
@@ -14267,10 +14939,11 @@ impl Lattice {
                 st.sn
             };
         }
+        let has_qkids = quick && !st.qkids.is_empty();
         for &(ki, v) in vl_kids {
             let idx = ki as usize;
             st.kids[idx].0 += f64::from(v);
-            if quick {
+            if has_qkids {
                 st.qkids[idx].0 = st.skids[idx].0 + f64::from(v) * vls;
             }
         }
@@ -14949,11 +15622,12 @@ impl Lattice {
                         acc.qn += 1.0;
                         acc.qw += delta.w;
                     }
-                    if x != p {
+                    if x != p && !acc.skids.is_empty() {
+                        let has_qkids = quick && !acc.qkids.is_empty();
                         Self::for_each_pcb_matching_kid(pn, p_pk, x_pk, |i| {
                             acc.skids[i].0 += 1.0;
                             acc.skids[i].1 += delta.w;
-                            if quick {
+                            if has_qkids {
                                 acc.qkids[i].0 += 1.0;
                                 acc.qkids[i].1 += delta.w;
                             }
@@ -15006,11 +15680,12 @@ impl Lattice {
     ///   `O(Δ)` and/or swaps the active VL overlay in `O(|vl_nodes| * |diff| log nk)` without
     ///   rescanning `bucket.nodes` or zeroing `3 * nk * 16` bytes!
     /// - Real miss: lazily prunes dead entries and runs zero-alloc `stats_joint_into_with_vl_mode`.
-    fn stats_refresh_joint(&mut self, p: u32) -> usize {
+    fn stats_refresh_joint(&mut self, p: u32, need_full_kids: bool) -> usize {
         let stage = self.nodes[p as usize].stage;
         let nk = self.nodes[p as usize].kids.len();
         let (cur_real_epoch, cur_vl_epoch, cur_log_len) = self.joint_bucket_state(p);
         let quick = self.quick;
+        let want_qkids = need_full_kids && quick;
         let idx = self.nodes[p as usize].scache_idx;
         if idx != NONE {
             let i = idx as usize;
@@ -15019,8 +15694,8 @@ impl Lattice {
                 c.joint_epoch == cur_real_epoch
                     && cur_real_epoch != u64::MAX
                     && c.nkids as usize == nk
-                    && c.full_kids
-                    && c.has_qkids == quick
+                    && (!need_full_kids || c.full_kids)
+                    && (!want_qkids || c.has_qkids)
             };
             if hit_real {
                 let prev_pos = self.scache[i].joint_pos;
@@ -15050,6 +15725,7 @@ impl Lattice {
                 if can_replay_pcb {
                     let vls = self.vls();
                     let mut c = self.scache[i];
+                    let has_qkids = quick && c.has_qkids;
                     if !vl_same {
                         let voff = c.vl_off as usize;
                         let vlen = c.vl_len as usize;
@@ -15065,7 +15741,7 @@ impl Lattice {
                             for &(ki, v) in vl_slice {
                                 let kidx = ki as usize;
                                 acc.kids[kidx].0 -= f64::from(v);
-                                if quick {
+                                if has_qkids {
                                     acc.qkids[kidx].0 = acc.skids[kidx].0;
                                 }
                             }
@@ -15091,6 +15767,10 @@ impl Lattice {
                         self.scache_buf = buf;
                     }
                     if replay_ok {
+                        if saw_sink {
+                            c.skids_zero = false;
+                            c.qkids_zero = false;
+                        }
                         if !vl_same {
                             VL_TMP.with(|tmp| {
                                 let mut vl_kids = tmp.borrow_mut();
@@ -15105,6 +15785,9 @@ impl Lattice {
                                         &vl_kids,
                                     );
                                 });
+                                if !vl_kids.is_empty() {
+                                    c.qkids_zero = false;
+                                }
                                 c.vl_total_n = new_vl_total;
                                 c.vl_epoch = cur_vl_epoch;
                                 c.joint_pos = cur_log_len;
@@ -15122,9 +15805,12 @@ impl Lattice {
                                 let vl_slice = &self.scache_vl[voff..voff + vlen];
                                 c.with_acc(&mut self.scache_buf, |acc| {
                                     acc.qn = acc.sn + f64::from(vl_total) * vls;
-                                    for &(ki, v) in vl_slice {
-                                        let kidx = ki as usize;
-                                        acc.qkids[kidx].0 = acc.skids[kidx].0 + f64::from(v) * vls;
+                                    if has_qkids {
+                                        for &(ki, v) in vl_slice {
+                                            let kidx = ki as usize;
+                                            acc.qkids[kidx].0 =
+                                                acc.skids[kidx].0 + f64::from(v) * vls;
+                                        }
                                     }
                                 });
                             }
@@ -15149,7 +15835,7 @@ impl Lattice {
             if stage == Stage::PostCombatBoard {
                 self.prune_pcb_bucket_dead(p);
             }
-            let pre_zeroed = self.scache_prepare_slot(i, nk, true, quick);
+            let pre_zeroed_mask = self.scache_prepare_slot(i, nk, need_full_kids, want_qkids);
             let mut buf = take(&mut self.scache_buf);
             let mut c = self.scache[i];
             VL_TMP.with(|tmp| {
@@ -15161,7 +15847,7 @@ impl Lattice {
                         acc,
                         &mut vl_total,
                         &mut vl_kids,
-                        pre_zeroed,
+                        pre_zeroed_mask,
                     );
                 });
                 self.scache_buf = buf;
@@ -15169,6 +15855,8 @@ impl Lattice {
                 c.joint_pos = cur_log_len;
                 c.vl_epoch = cur_vl_epoch;
                 c.vl_total_n = vl_total;
+                c.skids_zero = c.sn == 0.0;
+                c.qkids_zero = c.sn == 0.0 && vl_kids.is_empty();
                 c.used = true;
                 self.scache[i] = c;
                 self.scache_store_vl(i, &vl_kids);
@@ -15184,7 +15872,7 @@ impl Lattice {
                 self.prune_pcb_bucket_dead(p);
             }
             let i = self.scache_alloc_slot(p);
-            let pre_zeroed = self.scache_prepare_slot(i, nk, true, quick);
+            let pre_zeroed_mask = self.scache_prepare_slot(i, nk, need_full_kids, want_qkids);
             let mut buf = take(&mut self.scache_buf);
             let mut c = self.scache[i];
             VL_TMP.with(|tmp| {
@@ -15196,7 +15884,7 @@ impl Lattice {
                         acc,
                         &mut vl_total,
                         &mut vl_kids,
-                        pre_zeroed,
+                        pre_zeroed_mask,
                     );
                 });
                 self.scache_buf = buf;
@@ -15207,6 +15895,8 @@ impl Lattice {
                 c.joint_pos = cur_log_len;
                 c.vl_epoch = cur_vl_epoch;
                 c.vl_total_n = vl_total;
+                c.skids_zero = c.sn == 0.0;
+                c.qkids_zero = c.sn == 0.0 && vl_kids.is_empty();
                 self.scache[i] = c;
                 self.scache_store_vl(i, &vl_kids);
             });
@@ -15222,15 +15912,13 @@ impl Lattice {
         st: &mut StatsAcc<'_>,
         vl_total: &mut u32,
         vl_kids: &mut Vec<(u32, u32)>,
-        pre_zeroed: bool,
+        pre_zeroed_mask: u8,
     ) {
         let pn = &self.nodes[p as usize];
         let pk = pn.key;
-        if pre_zeroed {
-            st.reset_scalars_only();
-        } else {
-            st.reset_zeroed();
-        }
+        st.reset_with_mask(pre_zeroed_mask);
+        let has_skids = !st.skids.is_empty();
+        let has_qkids = self.quick && !st.qkids.is_empty();
         *vl_total = 0;
         vl_kids.clear();
         let p_ck = self.cs_key_ref(pn.cs_id);
@@ -15306,10 +15994,10 @@ impl Lattice {
                             st.kids[i].0 += kn;
                             st.kids[i].1 += kw;
                         }
-                        if do_s {
+                        if do_s && has_skids {
                             st.skids[i].0 += sn;
                             st.skids[i].1 += sw;
-                            if quick {
+                            if has_qkids {
                                 st.qkids[i].0 += sn;
                                 st.qkids[i].1 += sw;
                             }
@@ -15399,7 +16087,7 @@ impl Lattice {
             VL_TMP.with(|v| {
                 let mut vl_kids = v.borrow_mut();
                 let mut vl_total = 0u32;
-                self.stats_pcb_into_with_vl(p, acc, &mut vl_total, &mut vl_kids, true);
+                self.stats_pcb_into_with_vl(p, acc, &mut vl_total, &mut vl_kids, 0b111);
             });
         });
     }
@@ -15410,15 +16098,13 @@ impl Lattice {
         st: &mut StatsAcc<'_>,
         vl_total: &mut u32,
         vl_kids: &mut Vec<(u32, u32)>,
-        pre_zeroed: bool,
+        pre_zeroed_mask: u8,
     ) {
         let pn = &self.nodes[p as usize];
         let pk = pn.key;
-        if pre_zeroed {
-            st.reset_scalars_only();
-        } else {
-            st.reset_zeroed();
-        }
+        st.reset_with_mask(pre_zeroed_mask);
+        let has_skids = !st.skids.is_empty();
+        let has_qkids = self.quick && !st.qkids.is_empty();
         *vl_total = 0;
         vl_kids.clear();
         let p_pk_id = self.pcb_key_id_of(p);
@@ -15512,10 +16198,10 @@ impl Lattice {
                             st.kids[i].0 += kn;
                             st.kids[i].1 += kw;
                         }
-                        if do_s {
+                        if do_s && has_skids {
                             st.skids[i].0 += sn;
                             st.skids[i].1 += sw;
-                            if quick {
+                            if has_qkids {
                                 st.qkids[i].0 += sn;
                                 st.qkids[i].1 += sw;
                             }
@@ -15605,7 +16291,7 @@ impl Lattice {
         st: &mut StatsAcc<'_>,
         vl_total: &mut u32,
         vl_kids: &mut Vec<(u32, u32)>,
-        pre_zeroed: bool,
+        pre_zeroed_mask: u8,
     ) {
         let pn = &self.nodes[p as usize];
         let pk = pn.key;
@@ -15613,11 +16299,9 @@ impl Lattice {
         let p_pk_id = self.pcb_key_id_of(p);
         let p_pcb = (p_pk_id != NONE).then(|| &self.pcb_keys[p_pk_id as usize]);
         let bh = Self::board_hash_of(&pk, p_pcb, p_cs_id);
-        if pre_zeroed {
-            st.reset_scalars_only();
-        } else {
-            st.reset_zeroed();
-        }
+        st.reset_with_mask(pre_zeroed_mask);
+        let has_skids = !st.skids.is_empty();
+        let has_qkids = self.quick && !st.qkids.is_empty();
         *vl_total = 0;
         vl_kids.clear();
         let p_sk_id = self.spell_key_id_of(p);
@@ -15709,10 +16393,10 @@ impl Lattice {
                             st.kids[i].0 += kn;
                             st.kids[i].1 += kw;
                         }
-                        if do_s {
+                        if do_s && has_skids {
                             st.skids[i].0 += sn;
                             st.skids[i].1 += sw;
-                            if quick {
+                            if has_qkids {
                                 st.qkids[i].0 += sn;
                                 st.qkids[i].1 += sw;
                             }
@@ -16283,7 +16967,7 @@ impl Lattice {
         }
         let t0 = Tick::now();
         let idx = if stage.is_joint_stage() {
-            self.stats_refresh_joint(p)
+            self.stats_refresh_joint(p, need_full_kids)
         } else {
             self.stats_refresh_mode(p, need_full_kids)
         };
@@ -16383,7 +17067,8 @@ impl Lattice {
             } else {
                 (self.scache_alloc_slot(p), false)
             };
-            let pre_zeroed = self.scache_prepare_slot(out_idx, nk, need_full_kids, want_qkids);
+            let pre_zeroed_mask =
+                self.scache_prepare_slot(out_idx, nk, need_full_kids, want_qkids);
             let mut buf = take(&mut self.scache_buf);
             let mut c = self.scache[out_idx];
             c.with_acc(&mut buf, |acc| {
@@ -16394,7 +17079,7 @@ impl Lattice {
                         &mut slot.borrow_mut(),
                         true,
                         need_full_kids,
-                        pre_zeroed,
+                        pre_zeroed_mask,
                     )
                 });
             });
@@ -16402,9 +17087,11 @@ impl Lattice {
             c.epoch = self.depoch;
             c.pos = dlen;
             c.used = is_existing;
+            c.skids_zero = c.sn == 0.0;
+            c.qkids_zero = c.sn == 0.0 && c.qn == 0.0 && self.vls() > 0.0;
             if !is_existing {
                 c.joint_pos = 0;
-        c.joint_epoch = u64::MAX;
+                c.joint_epoch = u64::MAX;
             }
             self.scache[out_idx] = c;
             self.scache_max_pos = self.scache_max_pos.max(dlen);
@@ -16425,6 +17112,8 @@ impl Lattice {
                 let mut buf = take(&mut self.scache_buf);
                 let mut c = self.scache[i];
                 SLOT.with(|slot| self.apply_log(p, &mut c, &mut buf, &mut slot.borrow_mut()));
+                c.skids_zero = false;
+                c.qkids_zero = false;
                 c.used = true;
                 self.scache[i] = c;
                 self.scache_buf = buf;
@@ -17028,7 +17717,7 @@ impl Lattice {
                 Vec::new()
             },
         };
-        st.with_acc(|acc| self.stats_with_into(p, acc, slot_m, use_index, full_kids, true));
+        st.with_acc(|acc| self.stats_with_into(p, acc, slot_m, use_index, full_kids, 0b111));
         st
     }
 
@@ -17039,7 +17728,7 @@ impl Lattice {
         slot_m: &mut [u16],
         use_index: bool,
         full_kids: bool,
-        pre_zeroed: bool,
+        pre_zeroed_mask: u8,
     ) {
         let pn = &self.nodes[p as usize];
         let pk = pn.key;
@@ -17047,11 +17736,7 @@ impl Lattice {
         let p_stage = stage_code(pn.stage);
         let filter_cs = pn.stage == Stage::Spawns && self.cs_keys.len() > 1;
         let p_cs_id = pn.cs_id;
-        if pre_zeroed {
-            st.reset_scalars_only();
-        } else {
-            st.reset_zeroed();
-        }
+        st.reset_with_mask(pre_zeroed_mask);
         let nt = self.touched.len();
         if nt == 0 || (use_index && self.idx_root_mask != 0 && pk.conflicts(&self.idx_root_key)) {
             return;
@@ -22323,6 +23008,9 @@ impl Lattice {
                         if let Some(k) = self.forced_only_live_kid(n) {
                             self.nodes[n as usize].kids[k].logp = 0.0;
                             let c = self.child(n, k)?;
+                            if self.dead_stub != NONE && c == self.dead_stub {
+                                continue;
+                            }
                             cur.push_step(n, k as u16, 0.0);
                             cur.at = c;
                             continue;
@@ -26963,6 +27651,7 @@ struct FullChildJob {
     start_stage: Stage,
     start_flipped: bool,
     var_of: [u8; NUM_CELLS],
+    n_f: usize,
     n_fm: usize,
     canon_spawns: bool,
     multi_spell_worlds: bool,
@@ -26993,6 +27682,7 @@ pub struct ChildNode {
     pcb_exact_infeas: bool,
     parent_pcb_ctx_id: u64,
     parent_pcb_necro_move: u8,
+    moves_proven_nogood: Option<Key>,
 }
 
 /// (2026-11-10) [`Lattice::child_state`] + `classify` + `sink_value` from a [`ChildJob`] alone (off the lattice's
@@ -27016,6 +27706,7 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
                     pcb_exact_infeas: verdict == PcbFeasVerdict::Infeasible,
                     parent_pcb_ctx_id: probe.ctx.ctx_id(),
                     parent_pcb_necro_move: probe.p_nm,
+                    moves_proven_nogood: None,
                 });
             }
             return Ok(ChildNode {
@@ -27029,6 +27720,7 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
                 pcb_exact_infeas: false,
                 parent_pcb_ctx_id: probe.ctx.ctx_id(),
                 parent_pcb_necro_move: probe.p_nm,
+                moves_proven_nogood: None,
             });
         }
         ChildJobKind::Full(full) => {
@@ -27190,6 +27882,15 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
             } else {
                 (false, 0, NO_MOVE)
             };
+            let moves_proven_nogood = if kind == Kind::Dead
+                && full.parent_stage == Stage::Moves
+                && st.stage == Stage::Moves
+                && nogood_cap() > 0
+            {
+                proven_moves_will_finish_nogood(&st, key, &full.var_of, full.n_f, full.n_fm)
+            } else {
+                None
+            };
             let dead_stage = st.stage;
             let st_out = if kind == Kind::Dead { None } else { Some(st) };
             Ok(ChildNode {
@@ -27203,6 +27904,7 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
                 pcb_exact_infeas,
                 parent_pcb_ctx_id,
                 parent_pcb_necro_move,
+                moves_proven_nogood,
             })
         }
     }
@@ -38551,6 +39253,7 @@ mod spell_convergence_rooted_tests {
                 pcb_exact_infeas: false,
                 parent_pcb_ctx_id: 0,
                 parent_pcb_necro_move: NO_MOVE,
+                moves_proven_nogood: None,
             }),
         )
         .unwrap();
@@ -42440,6 +43143,7 @@ mod final_15m_regression_tests {
             pcb_exact_infeas: false,
             parent_pcb_ctx_id: 0,
             parent_pcb_necro_move: NO_MOVE,
+            moves_proven_nogood: None,
         };
         lat2.child_done(0, sync_idx as u16, Ok(self_cn)).unwrap();
         let linked = lat2.nodes[0].kids[sync_idx].node;
@@ -50734,5 +51438,1029 @@ mod wave30_t4_tests {
             mask0_disagreements, 0,
             "mask0_terrain_verified must agree 100% with verify_complete_combat_spec!"
         );
+    }
+}
+
+#[cfg(test)]
+mod wave31_t5_tests {
+    use std::mem::{needs_drop, size_of};
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Instant;
+
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        child_compute, joint_taken_state_key, proven_moves_will_finish_nogood,
+        set_evict_level_test_override, stats_new_zeroed, Cursor, ExpandOut, Key, Kind, LatBufs,
+        Lattice, Need, Stats, StatsCache, StepState, ValueOut, DEATH_CAUSE, LAT_POOL, NONE,
+        PRUNE_DEAD, SCACHE_MEM_STATS, SMALL_LAT_POOL, SMALL_LAT_POOL_MAX_BYTES,
+        SMALL_LAT_POOL_SLOTS, SMALL_LAT_POOL_STATS,
+    };
+    use crate::bitboard::bit;
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::pcb::{clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache};
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::steps::{
+        clear_pcb_done_memo, set_lazy_witness_test_override, tl_exact_sat_fallback_count,
+        tl_finish_moves_fail_count, Stage, CS_DONE_CHOICE, PCB_DONE_CHOICE,
+    };
+    use crate::terrain_solve::{relevant_combat_terrain_mask, TerrainClearInfo};
+    use crate::turn::{TARGET_KILL, TARGET_STAY};
+    use crate::units::{TerrainKind, Unit, BUYABLE, NECRO_BASIC, NUM_BUYABLE};
+
+    struct W31Guard {
+        prev_evict: Option<u8>,
+        prev_lazy: Option<bool>,
+    }
+
+    impl Drop for W31Guard {
+        fn drop(&mut self) {
+            set_evict_level_test_override(self.prev_evict);
+            set_lazy_witness_test_override(self.prev_lazy);
+        }
+    }
+
+    fn buyable_slot(u: Unit) -> usize {
+        BUYABLE.iter().position(|&x| x == u).expect("buyable unit")
+    }
+
+    fn make_w31_board(seed: u64, with_disp: bool) -> MinionsState {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut s =
+            MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.spells_enabled = true;
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = bit(idx(4, 4)) | bit(idx(4, 5));
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = false;
+        s.money = [rng.gen_range(3..=7), 4];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.reinforcements[0][buyable_slot(Unit::ZOMBIE)] = rng.gen_range(1..=2);
+        s.reinforcements[0][buyable_slot(Unit::SKELETON)] = rng.gen_range(1..=2);
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, seed ^ 0x3131_55AA);
+        sp.mana = rng.gen_range(2..=4);
+        sp.cold_mut().hands[0][SpellId::Fester.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Reposition.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::RaiseZombie.index()] = 1;
+        if with_disp {
+            let disp_spells = [
+                SpellId::Stumble,
+                SpellId::DoubleStumble,
+                SpellId::ForceBack,
+                SpellId::WildCard,
+                SpellId::Trap,
+            ];
+            let d1 = disp_spells[(seed as usize) % disp_spells.len()];
+            let d2 = disp_spells[((seed as usize) + 2) % disp_spells.len()];
+            sp.cold_mut().hands[0][d1.index()] = 1;
+            sp.cold_mut().hands[0][d2.index()] = 1;
+        }
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+
+        s.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let f_spots = [idx(2, 2), idx(3, 3), idx(2, 4), idx(5, 2)];
+        let e_spots = [idx(3, 4), idx(5, 4), idx(6, 5), idx(4, 3)];
+        let f_units = [Unit::ZOMBIE, Unit::SKELETON, Unit::GHOST, Unit::WARG];
+        let nf = rng.gen_range(2..=4);
+        for i in 0..nf {
+            let c = f_spots[i];
+            if (s.water & bit(c)) == 0 && s.cells[c as usize] == 0 {
+                s.cells[c as usize] =
+                    encode_cell(0, f_units[(seed as usize + i) % f_units.len()]);
+            }
+        }
+        let ne = rng.gen_range(1..=3);
+        for i in 0..ne {
+            let c = e_spots[i];
+            if (s.water & bit(c)) == 0 && s.cells[c as usize] == 0 {
+                s.cells[c as usize] =
+                    encode_cell(1, f_units[(seed as usize + i + 1) % f_units.len()]);
+            }
+        }
+        s
+    }
+
+    fn det_expand(lat: &Lattice, n: u32) -> ExpandOut {
+        let nk = lat.nodes[n as usize].kids.len();
+        let logits: Vec<f32> = (0..nk).map(|i| -0.04 * ((i % 9) as f32)).collect();
+        let values: Vec<f32> = (0..nk).map(|i| 0.35 + 0.03 * ((i % 7) as f32)).collect();
+        ExpandOut {
+            logits,
+            values,
+            value: 0.48,
+            energy: 0.0,
+            trunk: None,
+        }
+    }
+
+    fn det_val(n: u32) -> ValueOut {
+        ValueOut {
+            v: 0.25 + 0.05 * ((n % 11) as f32),
+            trunk: None,
+        }
+    }
+
+    fn assert_stats_close(got: &Stats, want: &Stats, ctx: &str) {
+        let eps = 1e-9;
+        assert_eq!(got.n.to_bits(), want.n.to_bits(), "{ctx}: n");
+        assert!((got.w - want.w).abs() <= eps, "{ctx}: w {} vs {}", got.w, want.w);
+        assert_eq!(got.sn.to_bits(), want.sn.to_bits(), "{ctx}: sn");
+        assert!((got.sw - want.sw).abs() <= eps, "{ctx}: sw {} vs {}", got.sw, want.sw);
+        assert_eq!(got.qn.to_bits(), want.qn.to_bits(), "{ctx}: qn");
+        assert!((got.qw - want.qw).abs() <= eps, "{ctx}: qw {} vs {}", got.qw, want.qw);
+        assert_eq!(got.kids.len(), want.kids.len(), "{ctx}: kids len");
+        for i in 0..got.kids.len() {
+            assert_eq!(got.kids[i].0.to_bits(), want.kids[i].0.to_bits(), "{ctx}: kids[{i}].0");
+            assert!(
+                (got.kids[i].1 - want.kids[i].1).abs() <= eps,
+                "{ctx}: kids[{i}].1"
+            );
+        }
+        assert_eq!(got.skids.len(), want.skids.len(), "{ctx}: skids len");
+        for i in 0..got.skids.len() {
+            assert_eq!(
+                got.skids[i].0.to_bits(),
+                want.skids[i].0.to_bits(),
+                "{ctx}: skids[{i}].0"
+            );
+            assert!(
+                (got.skids[i].1 - want.skids[i].1).abs() <= eps,
+                "{ctx}: skids[{i}].1"
+            );
+        }
+        assert_eq!(got.qkids.len(), want.qkids.len(), "{ctx}: qkids len");
+        for i in 0..got.qkids.len() {
+            assert_eq!(
+                got.qkids[i].0.to_bits(),
+                want.qkids[i].0.to_bits(),
+                "{ctx}: qkids[{i}].0"
+            );
+            assert!(
+                (got.qkids[i].1 - want.qkids[i].1).abs() <= eps,
+                "{ctx}: qkids[{i}].1"
+            );
+        }
+    }
+
+    #[test]
+    fn w31_t5_scache_tiered_reuse_parity_and_microbench() {
+        assert!(!needs_drop::<StatsCache>());
+        assert!(size_of::<StatsCache>() <= 128);
+
+        let base = make_w31_board(31_100, true);
+        let start = StepState::begin(&base, 31_101);
+        for evict_lvl in [0u8, 3u8] {
+            let _g = W31Guard {
+                prev_evict: set_evict_level_test_override(Some(evict_lvl)),
+                prev_lazy: set_lazy_witness_test_override(Some(true)),
+            };
+            let mut lat = Lattice::new_unpooled(start.clone()).unwrap();
+            lat.incremental = true;
+            lat.quick = true;
+            lat.quick_visited_plain = true;
+            lat.take_mode = true;
+            lat.keep_taken_returns = true;
+
+            let mut curs: Vec<Cursor> = (0..12).map(|_| Cursor::at(0, 0.0)).collect();
+            for step in 0..600usize {
+                let ci = step % curs.len();
+                match lat.advance(&mut curs[ci], 1.5).unwrap() {
+                    Need::Expand(n) => {
+                        let out = det_expand(&lat, n);
+                        lat.feed_expand(n, &out);
+                    }
+                    Need::Value(n) => lat.feed_value(n, &det_val(n)),
+                    Need::Done { .. } | Need::Dead => curs[ci] = Cursor::at(0, 0.0),
+                    Need::Wait | Need::Prepare(_) | Need::Child(_, _) => {}
+                }
+            }
+
+            // Collect mixed small-`nk` (Fates/Moves) and large-`nk` (PostCombatBoard) prepared nodes.
+            let mut mixed: Vec<u32> = Vec::new();
+            for p in 0..lat.nodes.len() as u32 {
+                let nd = &lat.nodes[p as usize];
+                if nd.kind == Kind::Inner && nd.prepared && !nd.kids.is_empty() {
+                    mixed.push(p);
+                }
+            }
+            assert!(mixed.len() >= 16, "expected >= 16 prepared inner nodes, got {}", mixed.len());
+
+            // Verify bit-exact parity for BOTH `need_full_kids = false` (qvp=1 `select`) and `true`.
+            for &p in &mixed {
+                let nd = &lat.nodes[p as usize];
+                let stage = nd.stage;
+                let nk = nd.kids.len();
+                let idx_compact = lat.stats_cached_mode(p, false).expect("cached compact");
+                let compact_kids = lat.scache[idx_compact].as_view(&lat.scache_buf).kids.to_vec();
+                let idx_full = lat.stats_cached_mode(p, true).expect("cached full");
+                let got = lat.stats_zero_dead_kids(p, lat.scache[idx_full].to_owned_stats(&lat.scache_buf));
+                let want = if stage.is_joint_stage() {
+                    let mut w = stats_new_zeroed(nk, lat.quick);
+                    lat.stats_joint_into(p, &mut w);
+                    w
+                } else {
+                    let prev = lat.incremental;
+                    lat.incremental = false;
+                    let w = lat.stats(p);
+                    lat.incremental = prev;
+                    w
+                };
+                assert_stats_close(&got, &want, &format!("evict={evict_lvl} p={p}"));
+                assert_eq!(compact_kids.len(), want.kids.len());
+                for (i, kid) in lat.nodes[p as usize].kids.iter().enumerate() {
+                    if !kid.dead {
+                        assert_eq!(
+                            compact_kids[i].0.to_bits(),
+                            want.kids[i].0.to_bits(),
+                            "compact kids[{i}].0 mismatch"
+                        );
+                    }
+                }
+            }
+
+            // Steady-state churn across mixed `nk` slots: verify free-list reuse with 0 compactions.
+            let free_hits_0 = SCACHE_MEM_STATS[0].load(Relaxed);
+            let compactions_0 = SCACHE_MEM_STATS[2].load(Relaxed);
+            let t0 = Instant::now();
+            for round in 0..8usize {
+                for &p in &mixed {
+                    let _ = lat.stats_cached_mode(p, (round & 1) == 0);
+                }
+                for (j, &p) in mixed.iter().enumerate() {
+                    if (j + round) % 3 == 0 {
+                        lat.scache_remove(p);
+                    }
+                }
+            }
+            let elapsed_us = t0.elapsed().as_micros();
+            let free_hits_d = SCACHE_MEM_STATS[0].load(Relaxed) - free_hits_0;
+            let compactions_d = SCACHE_MEM_STATS[2].load(Relaxed) - compactions_0;
+            assert!(
+                free_hits_d > 0,
+                "expected tiered scache_free reuse hits > 0 under mixed churn, got {free_hits_d}"
+            );
+            assert_eq!(
+                compactions_d, 0,
+                "steady-state mixed-size churn should trigger 0 scache_buf compactions (got {compactions_d})"
+            );
+            eprintln!(
+                "[w31_t5_scache] evict={evict_lvl} nodes={} free_hits={free_hits_d} compactions={compactions_d} buf_len={} buf_cap={} churn_us={elapsed_us}",
+                mixed.len(),
+                lat.scache_buf.len(),
+                lat.scache_buf.capacity()
+            );
+
+            for c in &mut curs {
+                lat.abandon(c);
+            }
+            lat.compact_cold();
+            assert!(lat.scache.is_empty() && lat.scache_buf.capacity() == 0);
+            assert!(lat.scache_free.is_empty() && lat.scache_free.capacity() == 0);
+            assert_eq!(lat.scache_free_mask, 0);
+        }
+    }
+
+    #[test]
+    fn w31_t5_small_lat_pool_panic_proof_rss_and_microbench() {
+        let base = make_w31_board(31_200, false);
+        let start = StepState::begin(&base, 31_201);
+
+        // Drain TLS pools on this test thread first for deterministic measurement.
+        let _ = SMALL_LAT_POOL.try_with(|p| {
+            if let Ok(mut pool) = p.try_borrow_mut() {
+                pool.slots.clear();
+                pool.total_bytes = 0;
+            }
+        });
+        let _ = LAT_POOL.try_with(|p| {
+            if let Ok(mut slot) = p.try_borrow_mut() {
+                *slot = LatBufs::default();
+            }
+        });
+
+        // 1. Panic-proof `try_borrow_mut()` check: holding outer mutable borrows on BOTH pools
+        //    during `new`, `new_unpooled`, and `drop` must NEVER panic.
+        LAT_POOL.with(|lp| {
+            let _lg = lp.borrow_mut();
+            SMALL_LAT_POOL.with(|sp| {
+                let _sg = sp.borrow_mut();
+                let mut l1 = Lattice::new(start.clone()).unwrap();
+                assert!(l1.prepare(0).unwrap());
+                drop(l1);
+                let mut l2 = Lattice::new_unpooled(start.clone()).unwrap();
+                assert!(l2.prepare(0).unwrap());
+                drop(l2);
+            });
+        });
+
+        // 2. Bounded RSS & slot cap check: construct & drop 40 small interior lattices (cap >= 16, < 512).
+        let hits0 = SMALL_LAT_POOL_STATS[0].load(Relaxed);
+        let recycles0 = SMALL_LAT_POOL_STATS[1].load(Relaxed);
+        let mut live_batch: Vec<Lattice> = Vec::with_capacity(40);
+        for _ in 0..40 {
+            let mut lat = Lattice::new_unpooled(start.clone()).unwrap();
+            assert!(lat.prepare(0).unwrap());
+            let mut cur = Cursor::at(0, 0.0);
+            for _ in 0..6 {
+                match lat.advance(&mut cur, 1.5).unwrap() {
+                    Need::Expand(n) => {
+                        let out = det_expand(&lat, n);
+                        lat.feed_expand(n, &out);
+                    }
+                    Need::Value(n) => lat.feed_value(n, &det_val(n)),
+                    Need::Done { .. } | Need::Dead | Need::Wait => break,
+                    Need::Prepare(_) | Need::Child(_, _) => {}
+                }
+            }
+            lat.abandon(&mut cur);
+            assert!(lat.nodes.capacity() >= 16 && lat.nodes.capacity() < 512);
+            live_batch.push(lat);
+        }
+        drop(live_batch);
+
+        let (slots_n, total_bytes) = SMALL_LAT_POOL.with(|p| {
+            let pool = p.borrow();
+            (pool.slots.len(), pool.total_bytes)
+        });
+        assert!(
+            slots_n > 0 && slots_n <= SMALL_LAT_POOL_SLOTS,
+            "SMALL_LAT_POOL slots {slots_n} out of 1..={SMALL_LAT_POOL_SLOTS}"
+        );
+        assert!(
+            total_bytes <= SMALL_LAT_POOL_MAX_BYTES && total_bytes < (4 << 20),
+            "SMALL_LAT_POOL total_bytes {total_bytes} exceeded cap {SMALL_LAT_POOL_MAX_BYTES}"
+        );
+        let large_cap = LAT_POOL.with(|p| p.borrow().nodes.capacity());
+        assert_eq!(large_cap, 0, "small interior drops must NEVER pollute LAT_POOL");
+
+        // Re-acquiring via `new_unpooled` hits `SMALL_LAT_POOL` directly.
+        let lat_reused = Lattice::new_unpooled(start.clone()).unwrap();
+        assert!(lat_reused.nodes.capacity() >= 16);
+        assert!(SMALL_LAT_POOL_STATS[0].load(Relaxed) > hits0);
+        assert!(SMALL_LAT_POOL_STATS[1].load(Relaxed) > recycles0);
+        drop(lat_reused);
+
+        // 3. Microbench: realistic Ply-1 interior lattice working-buffer alloc+drop
+        //    (24 simultaneous small lattices with 128-node NodeSlab, ~28 KiB Arena, scache_buf,
+        //    touched SoA, dlog/dskip/dlane, pcb/cs maps) comparing unpooled vs `SMALL_LAT_POOL`.
+        let reserve_bufs = |b: &mut LatBufs| {
+            while b.nodes.capacity() < 128 {
+                b.nodes.grow();
+            }
+            for _ in 0..32 {
+                let _ = b.arena.alloc::<u64>(110);
+            }
+            b.scache.reserve(32);
+            b.scache_buf.reserve(1536);
+            b.scache_vl.reserve(64);
+            b.touched.reserve(128);
+            b.tmasks.reserve(128);
+            b.tpacked.reserve(128);
+            b.tsig.reserve(128);
+            b.texp_seq.reserve(128);
+            b.tstats.reserve(128);
+            b.dlog.reserve(512);
+            b.dskip.reserve(16);
+            b.dlane.reserve(16);
+            b.pcb_keys.reserve(64);
+            b.pcb_key_id.reserve(128);
+            b.pcb_index.reserve(64);
+            b.pcb_touched_by_core.reserve(8);
+            b.cs_touched_by_core.reserve(8);
+            b.pool.reserve(64);
+            b.pool_seen.reserve(64);
+        };
+
+        // Drain and warm pool with 16 small-lattice buffer sets matching Tier-1 Ply-1 batches.
+        let _ = SMALL_LAT_POOL.try_with(|p| {
+            if let Ok(mut pool) = p.try_borrow_mut() {
+                pool.slots.clear();
+                pool.total_bytes = 0;
+            }
+        });
+        let batch_n = 16usize;
+        let rounds = 40usize;
+        {
+            let mut warm = Vec::with_capacity(batch_n);
+            for _ in 0..batch_n {
+                let mut b = LatBufs::default();
+                reserve_bufs(&mut b);
+                warm.push(b);
+            }
+            let _ = SMALL_LAT_POOL.try_with(|p| {
+                if let Ok(mut pool) = p.try_borrow_mut() {
+                    for mut b in warm {
+                        b.arena.keep(64 << 10);
+                        let _ = pool.push(b);
+                    }
+                }
+            });
+        }
+
+        let t_unpooled_buf = Instant::now();
+        for _ in 0..rounds {
+            let mut batch = Vec::with_capacity(batch_n);
+            for _ in 0..batch_n {
+                let mut b = LatBufs::default();
+                reserve_bufs(&mut b);
+                batch.push(b);
+            }
+            drop(batch);
+        }
+        let unpooled_buf_us = t_unpooled_buf.elapsed().as_micros().max(1);
+
+        let t_pooled_buf = Instant::now();
+        for _ in 0..rounds {
+            let mut batch = Vec::with_capacity(batch_n);
+            for _ in 0..batch_n {
+                let mut b = Lattice::take_small_pooled_bufs().unwrap_or_default();
+                reserve_bufs(&mut b);
+                batch.push(b);
+            }
+            let _ = SMALL_LAT_POOL.try_with(|p| {
+                if let Ok(mut pool) = p.try_borrow_mut() {
+                    for mut b in batch {
+                        b.arena.keep(64 << 10);
+                        let _ = pool.push(b);
+                    }
+                }
+            });
+        }
+        let pooled_buf_us = t_pooled_buf.elapsed().as_micros().max(1);
+
+        let speedup = (unpooled_buf_us as f64) / (pooled_buf_us as f64);
+        eprintln!(
+            "[w31_t5_small_lat_pool] slots={slots_n} total_bytes={total_bytes} unpooled_us={unpooled_buf_us} pooled_us={pooled_buf_us} speedup={speedup:.2}x"
+        );
+        assert!(
+            speedup >= 2.0,
+            "SMALL_LAT_POOL must deliver >= 2.0x faster small-lattice alloc+drop (got {speedup:.2}x: unpooled={unpooled_buf_us}us pooled={pooled_buf_us}us)"
+        );
+    }
+
+    #[test]
+    fn w31_t5_joint_prune_dead_and_o1_prepare_filtering() {
+        let _g = W31Guard {
+            prev_evict: set_evict_level_test_override(Some(0)),
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        let base = make_w31_board(31_300, false);
+        let mut st = StepState::begin(&base, 31_301);
+        while st.stage != Stage::PostCombatBoard {
+            if st.stage == Stage::CombatSpells {
+                st = st.spell_child(CS_DONE_CHOICE, 0);
+            } else {
+                let c = st.undecided()[0];
+                let (o, w) = st.options_of(c, None, None);
+                let pick = if st.stage == Stage::Fates {
+                    o.iter().position(|&x| x == TARGET_STAY).unwrap_or(0)
+                } else {
+                    o.iter().position(|&x| x == 0).unwrap_or(0)
+                };
+                st = st.lattice_child_at(Some(c), o[pick], w[pick]);
+            }
+        }
+        assert_eq!(st.stage, Stage::PostCombatBoard);
+
+        // 1. Joint-stage `prune_dead_kids`: create two commuting PCB children `a` and `b`,
+        //    reach their shared transposition `ab` via `a`, kill `ab`, then verify `prune_dead_kids(b)`
+        //    drops `b -> ab` BEFORE GPU expand!
+        let mut lat = Lattice::new_unpooled(st.clone()).unwrap();
+        assert!(lat.prepare(0).unwrap());
+        let mut two_live: Vec<(usize, u32)> = Vec::new();
+        for k in 0..lat.nodes[0].kids.len() {
+            let kid = lat.nodes[0].kids[k];
+            if kid.choice == PCB_DONE_CHOICE || !(1..20).contains(&kid.choice) {
+                continue;
+            }
+            let cid = lat.child(0, k).unwrap();
+            if cid != lat.dead_stub && lat.nodes[cid as usize].stage == Stage::PostCombatBoard {
+                two_live.push((k, cid));
+                if two_live.len() == 2 {
+                    break;
+                }
+            }
+        }
+        if two_live.len() == 2 {
+            let (ka, a) = two_live[0];
+            let (kb, b) = two_live[1];
+            let kid_a = lat.nodes[0].kids[ka];
+            let kid_b = lat.nodes[0].kids[kb];
+            if lat.prepare(a).unwrap() && lat.prepare(b).unwrap() {
+                if let Some(ab_k) = lat.nodes[a as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == kid_b.choice && k.cell == kid_b.cell)
+                {
+                    let ab = lat.child(a, ab_k).unwrap();
+                    if ab != lat.dead_stub && lat.nodes[ab as usize].stage == Stage::PostCombatBoard {
+                        lat.kill(ab).unwrap();
+                        assert_eq!(lat.nodes[ab as usize].kind, Kind::Dead);
+                        if let Some(ba_k) = lat.nodes[b as usize]
+                            .kids
+                            .iter()
+                            .position(|k| !k.dead && k.choice == kid_a.choice && k.cell == kid_a.cell)
+                        {
+                            let pd0 = PRUNE_DEAD[0].load(Relaxed);
+                            let alive = lat.prune_dead_kids(b).unwrap();
+                            assert!(
+                                lat.nodes[b as usize].kids[ba_k].dead,
+                                "joint prune_dead_kids must drop already-Kind::Dead transposition pre-expand"
+                            );
+                            assert_eq!(lat.nodes[b as usize].kids[ba_k].node, ab);
+                            assert!(PRUNE_DEAD[0].load(Relaxed) > pd0);
+                            if !alive {
+                                assert_eq!(lat.nodes[b as usize].kind, Kind::Dead);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. O(1) `taken_joint_states` filtering in `prepare_inner`: cleanly returns `Ok(false)`
+        //    with `taken_nodes` set and ZERO 0-kid `ExpandReq` from `ensure_expanded`!
+        let mut lat_taken = Lattice::new_unpooled(st.clone()).unwrap();
+        lat_taken.take_mode = true;
+        lat_taken.taken_any = true;
+        let jk = joint_taken_state_key(&st, lat_taken.ply_dedup).expect("joint key");
+        lat_taken.taken_joint_states.insert(jk);
+        assert!(
+            !lat_taken.prepare(0).unwrap(),
+            "prepare_inner must return Ok(false) when taken_joint_states already covers joint node"
+        );
+        assert!(lat_taken.taken_nodes.contains(&0));
+        assert!(
+            lat_taken.ensure_expanded(0).unwrap().is_none(),
+            "ensure_expanded must never emit a 0-kid ExpandReq for a filtered dead joint node"
+        );
+        assert_eq!(lat_taken.nodes[0].kind, Kind::Dead);
+
+        // 3. O(1) `taken_pcb_done` filtering in `prepare_inner` drops `PCB_DONE_CHOICE` pre-expand.
+        let mut lat_done = Lattice::new_unpooled(st.clone()).unwrap();
+        lat_done.take_mode = true;
+        lat_done.taken_pcb_done.insert(jk);
+        let alive_done = lat_done.prepare(0).unwrap();
+        assert!(
+            lat_done.nodes[0]
+                .kids
+                .iter()
+                .all(|k| k.choice != PCB_DONE_CHOICE),
+            "prepare_inner must filter PCB_DONE_CHOICE when taken_pcb_done contains joint key"
+        );
+        if !alive_done {
+            assert!(lat_done.ensure_expanded(0).unwrap().is_none());
+            assert_eq!(lat_done.nodes[0].kind, Kind::Dead);
+        }
+
+        // 4. O(1) `pcb_capped_dead` filtering in `prepare_inner` drops exact `(ctx_id, child_pk)`
+        //    when `!fast_accepted` and `PCB_FEAS_CACHE != Feasible`, NEVER polluting `pcb_exact_infeas`.
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        clear_type_sol_cache();
+        clear_pcb_done_memo();
+        let mut lat_cap_probe = Lattice::new_unpooled(st.clone()).unwrap();
+        assert!(lat_cap_probe.prepare(0).unwrap());
+        let ctx_id = lat_cap_probe.nodes[0]
+            .state()
+            .pcb_ctx
+            .as_deref()
+            .expect("pcb_ctx")
+            .ctx_id();
+        let p_pk = lat_cap_probe.node_pcb_key(0).expect("p_pk");
+        if let Some(kid_sp) = lat_cap_probe.nodes[0]
+            .kids
+            .iter()
+            .copied()
+            .find(|k| k.choice != PCB_DONE_CHOICE && p_pk.with_option(k.choice, k.cell).is_some())
+        {
+            let child_pk = p_pk.with_option(kid_sp.choice, kid_sp.cell).unwrap();
+            let mut st_no_fast = st.clone();
+            st_no_fast.pcb_fast = None;
+            let mut lat_cap = Lattice::new_unpooled(st_no_fast).unwrap();
+            lat_cap.pcb_capped_dead.insert((ctx_id, child_pk));
+            assert!(lat_cap.prepare(0).unwrap());
+            assert!(
+                lat_cap.nodes[0]
+                    .kids
+                    .iter()
+                    .all(|k| !(k.choice == kid_sp.choice && k.cell == kid_sp.cell)),
+                "prepare_inner must filter exact pcb_capped_dead kid when !fast_accepted"
+            );
+            assert!(
+                lat_cap.pcb_exact_infeas.is_empty(),
+                "pcb_capped_dead filtering must NEVER pollute pcb_exact_infeas"
+            );
+        }
+    }
+
+    #[test]
+    fn w31_t5_moves_will_finish_proven_nogood_and_soundness() {
+        let _g = W31Guard {
+            prev_evict: set_evict_level_test_override(Some(0)),
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        let fm0 = tl_finish_moves_fail_count();
+        let sat0 = tl_exact_sat_fallback_count();
+
+        // 1. Construct a board with `Stage::Moves` `will_finish` lazy failures and verify BOTH
+        //    sync `make_child` AND async `child_job -> child_compute -> child_done` record a sound
+        //    nogood when proven UNSAT (NEVER false-refuting any feasible sibling!).
+        let mut proven_recorded = 0usize;
+        let mut async_proven_recorded = 0usize;
+        let mut sound_guard_checked = 0usize;
+
+        for seed in 31_400..31_430u64 {
+            let base = make_w31_board(seed, seed % 2 == 0);
+            let st0 = StepState::begin(&base, seed + 100);
+            let mut lat = Lattice::new_unpooled(st0.clone()).unwrap();
+            if !lat.prepare(0).unwrap() {
+                continue;
+            }
+            // Walk to a `Stage::Moves` node with a lazy `will_finish` dead kid (if any).
+            let mut cur_n = 0u32;
+            let mut walk_steps: Vec<(u8, u8)> = Vec::new();
+            for _ in 0..12 {
+                let stage = lat.nodes[cur_n as usize].stage;
+                if stage == Stage::Moves {
+                    break;
+                }
+                if stage != Stage::Fates {
+                    break;
+                }
+                if !lat.nodes[cur_n as usize].prepared && !lat.prepare(cur_n).unwrap() {
+                    break;
+                }
+                let pick = lat.nodes[cur_n as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == TARGET_KILL)
+                    .or_else(|| lat.nodes[cur_n as usize].kids.iter().position(|k| !k.dead));
+                let Some(k) = pick else {
+                    break;
+                };
+                let picked = lat.nodes[cur_n as usize].kids[k];
+                let cid = lat.child(cur_n, k).unwrap();
+                if cid == lat.dead_stub || lat.nodes[cid as usize].kind != Kind::Inner {
+                    break;
+                }
+                walk_steps.push((picked.cell, picked.choice));
+                cur_n = cid;
+            }
+            if lat.nodes[cur_n as usize].stage != Stage::Moves {
+                continue;
+            }
+            if !lat.nodes[cur_n as usize].prepared && !lat.prepare(cur_n).unwrap() {
+                continue;
+            }
+            // Walk down until 1 open combat mover remains (`will_finish`).
+            for _ in 0..8 {
+                let oc = lat.nodes[cur_n as usize].state().combat_move_masks().1;
+                if oc.count_ones() <= 1 {
+                    break;
+                }
+                let Some(k) = lat.nodes[cur_n as usize].kids.iter().position(|k| !k.dead) else {
+                    break;
+                };
+                let picked = lat.nodes[cur_n as usize].kids[k];
+                let cid = lat.child(cur_n, k).unwrap();
+                if cid == lat.dead_stub || lat.nodes[cid as usize].kind != Kind::Inner {
+                    break;
+                }
+                walk_steps.push((picked.cell, picked.choice));
+                cur_n = cid;
+                if !lat.nodes[cur_n as usize].prepared && !lat.prepare(cur_n).unwrap() {
+                    break;
+                }
+            }
+            if lat.nodes[cur_n as usize].stage != Stage::Moves || !lat.nodes[cur_n as usize].prepared {
+                continue;
+            }
+            let nk = lat.nodes[cur_n as usize].kids.len();
+            for k in 0..nk {
+                if lat.nodes[cur_n as usize].kids[k].dead
+                    || lat.nodes[cur_n as usize].kids[k].node != NONE
+                {
+                    continue;
+                }
+                let ng_before = lat.nogoods.len();
+                let dc1_before = DEATH_CAUSE[1].load(Relaxed);
+                let cid = lat.child(cur_n, k).unwrap();
+                if cid == lat.dead_stub && lat.nogoods.len() > ng_before {
+                    proven_recorded += 1;
+                    assert!(
+                        DEATH_CAUSE[1].load(Relaxed) > dc1_before,
+                        "proven Moves will_finish death must tally DEATH_CAUSE[1]"
+                    );
+                    let ng = *lat.nogoods.last().unwrap();
+                    assert_ne!(ng.mask, 0);
+                    // Replay the exact same walk on a fresh lattice and trigger async
+                    // `child_job -> child_compute -> child_done` on the same `will_finish` kid!
+                    let mut lat_async = Lattice::new_unpooled(st0.clone()).unwrap();
+                    let mut an = 0u32;
+                    let mut ok_walk = lat_async.prepare(0).unwrap();
+                    for &(cell, ch) in &walk_steps {
+                        if !ok_walk {
+                            break;
+                        }
+                        if let Some(wk) = lat_async.nodes[an as usize]
+                            .kids
+                            .iter()
+                            .position(|x| !x.dead && x.cell == cell && x.choice == ch)
+                        {
+                            an = lat_async.child(an, wk).unwrap();
+                            ok_walk = an != lat_async.dead_stub
+                                && lat_async.nodes[an as usize].kind == Kind::Inner
+                                && (lat_async.nodes[an as usize].prepared
+                                    || lat_async.prepare(an).unwrap());
+                        } else {
+                            ok_walk = false;
+                        }
+                    }
+                    if ok_walk {
+                        let kid_target = lat.nodes[cur_n as usize].kids[k];
+                        if let Some(ak) = lat_async.nodes[an as usize]
+                            .kids
+                            .iter()
+                            .position(|x| x.cell == kid_target.cell && x.choice == kid_target.choice)
+                        {
+                            let ang0 = lat_async.nogoods.len();
+                            if let Some(job) = lat_async.child_job(an, ak as u16).unwrap() {
+                                let out = child_compute(&job);
+                                lat_async.child_done(an, ak as u16, out).unwrap();
+                                assert!(
+                                    lat_async.nogoods.len() > ang0,
+                                    "async child_compute+child_done must also record proven will_finish nogood"
+                                );
+                                async_proven_recorded += 1;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+
+            // 2. Soundness exclusion check: `proven_moves_will_finish_nogood` MUST return `None`
+            //    when `st.invalid == false`, OR when `enemy_necro_kill` is set, OR when `open_combat != 0`.
+            if lat.nodes[cur_n as usize].has_state() {
+                let st_ref = lat.nodes[cur_n as usize].state();
+                let k_ref = lat.nodes[cur_n as usize].key;
+                assert_eq!(
+                    proven_moves_will_finish_nogood(st_ref, k_ref, &lat.var_of, lat.n_f, lat.n_fm),
+                    None,
+                    "live (non-invalid) state must NEVER produce a proven nogood"
+                );
+                let mut st_necro = st_ref.clone();
+                st_necro.invalid = true;
+                for c in 0..NUM_CELLS {
+                    if st_necro
+                        .base
+                        .piece_at(c as u8)
+                        .is_some_and(|(sd, u)| sd == 1 && st_necro.base.stats_for(sd, u).necromancer)
+                    {
+                        st_necro.spec.targets[c] = TARGET_KILL;
+                    }
+                }
+                assert_eq!(
+                    proven_moves_will_finish_nogood(
+                        &st_necro,
+                        k_ref,
+                        &lat.var_of,
+                        lat.n_f,
+                        lat.n_fm
+                    ),
+                    None,
+                    "enemy_necro_kill must NEVER produce a proven nogood"
+                );
+                sound_guard_checked += 1;
+            }
+        }
+
+        // 3. Regression test (`#1225`/`#1227`): `mana = 0` + `Normalize` (`0M`, `+1M` cantrip) +
+        //    `Dismember` (`1M`, +3 dmg) + unrelated `Flood` at `(9,9)` (outside combat:
+        //    `relevant_combat_terrain_mask == 0`, `clearable_masks > 1`) + two enemies `(e1, e2)`
+        //    each needing `1` extra dmg (`1M` `Dismember`) or helper `f3` at `(3,4)` to kill.
+        //    Branch `Kill(e1), Kill(e2)` is feasible at `Fates` (helper `f3` can cover one enemy
+        //    while `Normalize(9,9) [+1M] -> Dismember [-1M]` covers the other), then FAILS at
+        //    `Stage::Moves` `will_finish` when all movers stay (`k = 0`, needing `2` kills with
+        //    only `1` `Dismember` / `+1M`). `proven_moves_will_finish_nogood` MUST return `None`
+        //    (never running unboosted refutation / projecting a false nogood), leaving sibling
+        //    `Kill(e1), Stay(e2)` (all movers stay, ONLY realizable via `Normalize(9,9) [+1M] ->
+        //    Attack(e1) -> Dismember(e1) [-1M]`) alive and reaching a realizable `Kind::Sink`!
+        {
+            let mut base =
+                MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+            base.spells_enabled = true;
+            base.cells = [0; NUM_CELLS];
+            base.pstate = [0; NUM_CELLS];
+            base.water = 0;
+            base.side = 0;
+            base.phase = PHASE_ATTACK;
+            base.turn = 4;
+            base.spawn_locked = false;
+            base.money = [0, 0];
+            base.reinforcements = [[0; NUM_BUYABLE]; 2];
+            let mask = SpellId::Normalize.bit() | SpellId::Dismember.bit();
+            let mut sp = SpellState::empty_hands(mask, false, 0x31_1225);
+            sp.mana = 0;
+            sp.cold_mut().hands[0][SpellId::Normalize.index()] = 1;
+            sp.cold_mut().hands[0][SpellId::Dismember.index()] = 1;
+            sp.terrains[TerrainKind::Flood.index()] = idx(9, 9);
+            base.spells = Some(Box::new(sp));
+            base.prime_nw_hist();
+
+            let n0 = idx(0, 0);
+            let n1 = idx(0, 9);
+            let f1 = idx(2, 2);
+            let e1 = idx(2, 3);
+            let f2 = idx(5, 2);
+            let e2 = idx(5, 3);
+            let f3 = idx(3, 4);
+            base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            base.cells[f1 as usize] = encode_cell(0, Unit::ZOMBIE);
+            base.cells[e1 as usize] = encode_cell(1, Unit::GHOST);
+            base.set_damage_on(e1, 2);
+            base.cells[f2 as usize] = encode_cell(0, Unit::ZOMBIE);
+            base.cells[e2 as usize] = encode_cell(1, Unit::GHOST);
+            base.set_damage_on(e2, 2);
+            base.cells[f3 as usize] = encode_cell(0, Unit::WARG);
+
+            assert_eq!(base.effective_stats_at(e1).defense, 4);
+            assert_eq!(base.effective_stats_at(e1).ward, 0);
+
+            assert!(!base.side_has_inf_mana(0));
+            assert_eq!(
+                relevant_combat_terrain_mask(&base),
+                0,
+                "Flood at (9,9) must be outside combat"
+            );
+            assert!(
+                TerrainClearInfo::compute(&base).clearable_masks > 1,
+                "Normalize must make Flood clearable"
+            );
+
+            let st0 = StepState::begin(&base, 31_1225);
+            let mut lat = Lattice::new_unpooled(st0).unwrap();
+            assert!(lat.prepare(0).unwrap());
+
+            let walk_combo = |lat: &mut Lattice, t_e1: u8, t_e2: u8| -> (u32, Stage) {
+                let mut cur = 0u32;
+                let mut last_stage = Stage::Fates;
+                for _ in 0..16 {
+                    let stg = lat.nodes[cur as usize].stage;
+                    last_stage = stg;
+                    if stg != Stage::Fates && stg != Stage::Moves {
+                        return (cur, last_stage);
+                    }
+                    if !lat.nodes[cur as usize].prepared && !lat.prepare(cur).unwrap() {
+                        return (lat.dead_stub, last_stage);
+                    }
+                    let want_choice = |cell: u8| -> u8 {
+                        if stg == Stage::Fates {
+                            if cell == e1 {
+                                t_e1
+                            } else if cell == e2 {
+                                t_e2
+                            } else {
+                                TARGET_STAY
+                            }
+                        } else {
+                            0
+                        }
+                    };
+                    let Some(k) = lat.nodes[cur as usize]
+                        .kids
+                        .iter()
+                        .position(|kid| !kid.dead && kid.choice == want_choice(kid.cell))
+                    else {
+                        return (lat.dead_stub, last_stage);
+                    };
+                    let cid = lat.child(cur, k).unwrap();
+                    if cid == lat.dead_stub {
+                        return (cid, last_stage);
+                    }
+                    cur = cid;
+                }
+                (cur, last_stage)
+            };
+
+            // 1) Visit infeasible `Kill(e1), Kill(e2)` + all-stay branch: must reach `Stage::Moves`
+            //    and die at `will_finish` WITHOUT emitting ANY nogood!
+            let ng0 = lat.nogoods.len();
+            let (dead_both, dead_stage) = walk_combo(&mut lat, TARGET_KILL, TARGET_KILL);
+            assert_eq!(
+                dead_both, lat.dead_stub,
+                "Kill(e1), Kill(e2) with all movers staying and only 1x Dismember must be infeasible"
+            );
+            assert_eq!(
+                dead_stage,
+                Stage::Moves,
+                "Kill(e1), Kill(e2) must reach Stage::Moves will_finish before dying"
+            );
+            assert_eq!(
+                lat.nogoods.len(),
+                ng0,
+                "clearable_masks > 1 (Normalize +1M cantrip) must NOT emit a proven nogood"
+            );
+
+            // 2) Visit legal sibling `Kill(e1), Stay(e2)` in the SAME lattice: must survive past
+            //    `Moves` and realize a valid turn (`Normalize(9,9) [+1M] -> Attack -> Dismember`)!
+            let (live_e1, _) = walk_combo(&mut lat, TARGET_KILL, TARGET_STAY);
+            assert_ne!(
+                live_e1, lat.dead_stub,
+                "sibling Kill(e1), Stay(e2) must NOT be falsely pruned by Kill(e1), Kill(e2) death"
+            );
+            assert_ne!(lat.nodes[live_e1 as usize].kind, Kind::Dead);
+            let live_st = lat.nodes[live_e1 as usize].state().clone();
+            assert!(
+                live_st.stage != Stage::Fates && live_st.stage != Stage::Moves,
+                "sibling Kill(e1), Stay(e2) must advance past Moves (got {:?})",
+                live_st.stage
+            );
+            let mut cur_fin = live_e1;
+            for _ in 0..8 {
+                if lat.nodes[cur_fin as usize].kind == Kind::Sink {
+                    break;
+                }
+                if !lat.nodes[cur_fin as usize].prepared {
+                    assert!(
+                        lat.prepare(cur_fin).unwrap(),
+                        "sibling Kill(e1), Stay(e2) post-combat branch must stay alive"
+                    );
+                }
+                let done_k = lat.nodes[cur_fin as usize]
+                    .kids
+                    .iter()
+                    .position(|kid| {
+                        !kid.dead
+                            && (kid.choice == PCB_DONE_CHOICE || kid.choice == CS_DONE_CHOICE)
+                    })
+                    .or_else(|| lat.nodes[cur_fin as usize].kids.iter().position(|kid| !kid.dead))
+                    .expect("live post-combat kid");
+                cur_fin = lat.child(cur_fin, done_k).unwrap();
+                assert_ne!(cur_fin, lat.dead_stub);
+            }
+            assert_eq!(
+                lat.nodes[cur_fin as usize].kind,
+                Kind::Sink,
+                "sibling Kill(e1), Stay(e2) must reach a realizable Sink leaf"
+            );
+
+            // 3) Direct `proven_moves_will_finish_nogood` check on invalid `Stage::Moves` state.
+            let mut st_inv = StepState::begin(&base, 31_1226);
+            st_inv.stage = Stage::Moves;
+            st_inv.invalid = true;
+            st_inv.spec.targets[e1 as usize] = TARGET_KILL;
+            st_inv.spec.targets[e2 as usize] = TARGET_KILL;
+            st_inv.spec.targets[n1 as usize] = TARGET_STAY;
+            for f in [n0, f1, f2, f3] {
+                st_inv.spec.moves[f as usize] = 0;
+            }
+            st_inv.idx = st_inv.friends.len();
+            let mut full_key = Key::default();
+            for &(cell, val) in &[
+                (e1, TARGET_KILL),
+                (e2, TARGET_KILL),
+                (n1, TARGET_STAY),
+                (n0, 0u8),
+                (f1, 0u8),
+                (f2, 0u8),
+                (f3, 0u8),
+            ] {
+                let v = lat.var_of[cell as usize] as usize;
+                if v < lat.n_fm {
+                    full_key = full_key.with(v, val);
+                }
+            }
+            assert_eq!(
+                proven_moves_will_finish_nogood(
+                    &st_inv,
+                    full_key,
+                    &lat.var_of,
+                    lat.n_f,
+                    lat.n_fm
+                ),
+                None,
+                "direct proven_moves_will_finish_nogood must return None when clearable_masks > 1"
+            );
+            sound_guard_checked += 1;
+        }
+
+        eprintln!(
+            "[w31_t5_will_finish_ng] proven_recorded={proven_recorded} async_proven={async_proven_recorded} sound_guards={sound_guard_checked} fm_fail={} sat_fb={}",
+            tl_finish_moves_fail_count() - fm0,
+            tl_exact_sat_fallback_count() - sat0
+        );
+        assert!(sound_guard_checked > 0, "expected >= 1 soundness guard check");
+        assert_eq!(tl_finish_moves_fail_count(), fm0, "0 finish_moves_fail allowed");
+        assert_eq!(tl_exact_sat_fallback_count(), sat0, "0 sat_fallback allowed");
     }
 }
