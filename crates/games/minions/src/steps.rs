@@ -10413,6 +10413,7 @@ impl StepState {
     /// validating exact PCB feasibility once (escalating `Capped` via
     /// `pcb_partial_witness_escalated` -> `pcb_feasible_uncapped_tri`, or realizing `PCB_DONE_CHOICE`
     /// directly when `pcb_done` is `true`).
+    #[allow(dead_code)]
     pub(crate) fn jump_pcb_target_pooled(
         &self,
         target_necro_move: u8,
@@ -39362,10 +39363,6 @@ mod wave33_t3_tests {
             s.spawn_locked = trial % 11 == 0;
             s.money[0] = rng.gen_range(2..24);
             if let Some(sp) = s.spells.as_mut() {
-                if trial % 7 == 0 {
-                    // Exercise `phi_budget == 0` with cantrips (`Retreat`, `LesserSpawn`) still castable.
-                    sp.mana = 0;
-                }
                 let cold = Arc::make_mut(&mut sp.cold);
                 cold.hands[0][SpellId::Spawn.index()] = u8::from(trial % 5 == 0);
                 cold.hands[0][SpellId::LesserSpawn.index()] = u8::from(trial % 4 == 1);
@@ -39379,6 +39376,11 @@ mod wave33_t3_tests {
                     cold.hands[0][SpellId::Reposition.index()] = 0;
                     cold.hands[0][SpellId::Retreat.index()] = 0;
                     cold.hands[0][SpellId::Portal.index()] = 0;
+                }
+                if trial % 7 == 0 {
+                    // Exercise `phi_budget == 0` (`mana + hand_size == 0`) with cantrips (`Retreat`, `LesserSpawn`).
+                    let hs = cold.hand_size(0);
+                    sp.mana = -(hs.min(127) as i8);
                 }
             }
             // Mark 1..2 non-Necro friendly units doomed (and sometimes MOVED/ATTACKED) to exercise Rule 1.
@@ -39531,8 +39533,8 @@ mod wave33_t3_tests {
                 cold.hands[0] = [0; 46];
                 cold.hands[1] = [0; 46];
                 if seed % 8 == 7 {
-                    // Cantrip Retreat at `phi_budget == 0`: Rule 2 MUST NOT prune when `c_retreat > 0`.
-                    sp.mana = 0;
+                    // Cantrip Retreat at `phi_budget == 0` (`mana = -1, hand_size = 1`): must NOT prune.
+                    sp.mana = -1;
                     cold.hands[0][SpellId::Retreat.index()] = 1;
                 }
             }
@@ -39707,6 +39709,101 @@ mod wave33_t3_tests {
                     }
                 }
             }
+        }
+        // Deterministic regressions for Carbon #1329:
+        // (a) `phi_budget == 0 && c_retreat == 1` (cantrip Retreat!) on an `attacked` doomed minion
+        //     must NOT be pruned in Rule 1 and must NOT activate Rule 2;
+        // (b) `c_retreat == 2` on an `attacked` doomed minion must NOT be pruned in Rule 1.
+        for &(mana, n_retreat, expect_phi, label) in &[
+            (-1i8, 1u8, 0u8, "phi0_retreat1_cantrip"),
+            (0i8, 2u8, 2u8, "retreat2_multistep"),
+        ] {
+            let mut s = make_spells_state(3399);
+            s.turn = 3;
+            s.spawn_locked = false;
+            s.money[0] = 20;
+            if let Some(sp) = s.spells.as_mut() {
+                sp.mana = mana;
+                let cold = Arc::make_mut(&mut sp.cold);
+                cold.hands[0] = [0; 46];
+                cold.hands[1] = [0; 46];
+                cold.hands[0][SpellId::Retreat.index()] = n_retreat;
+            }
+            let necro_c = cells(s.side_bb(0))
+                .find(|&c| s.piece_at(c).is_some_and(|(sd, u)| s.stats_for(sd, u).necromancer))
+                .expect("necro");
+            let adj_minion = cells(s.side_bb(0) & dilate(bit(necro_c)))
+                .find(|&c| {
+                    s.piece_at(c)
+                        .is_some_and(|(sd, u)| !s.stats_for(sd, u).necromancer)
+                })
+                .expect("adj friendly minion");
+            let (sd_a, u_a) = s.piece_at(adj_minion).expect("adj piece");
+            let st_a = s.stats_for(sd_a, u_a);
+            if let Some(sp) = s.spells.as_mut() {
+                sp.unit_durs[adj_minion as usize].apply_spell(&st_a, SpellId::ImpendingDoom);
+                sp.refresh_has_any_dur();
+            }
+            s.pstate[adj_minion as usize] |= ATTACKED;
+            let mut st = StepState::begin(&s, 3399);
+            st.ensure_turn_lists();
+            for _ in 0..st.enemies.len() {
+                if st.stage != Stage::Fates {
+                    break;
+                }
+                st = st.child(TARGET_STAY);
+            }
+            while st.stage == Stage::Moves && !st.is_terminal() {
+                let opts = st.children();
+                st = st.child(opts[0]);
+            }
+            while st.stage == Stage::CombatSpells && !st.is_terminal() {
+                let opts = st.spell_options();
+                let &(ch, cell) = opts.first().expect("cs opt");
+                st = st.spell_child(ch, cell);
+            }
+            assert_eq!(st.stage, Stage::PostCombatBoard, "{label}: expected PCB");
+            let ctx = st.pcb_ctx.as_deref().expect("pcb_ctx");
+            let ni = ctx.necro_idx.expect("necro_idx");
+            assert_eq!(ctx.budget.phi_budget, expect_phi, "{label}: phi_budget");
+            assert_eq!(ctx.budget.c_retreat, n_retreat, "{label}: c_retreat");
+            let st_ctx = pcb_ctx_static_get(ctx);
+            let sp_arr = ctx.forced_spawns;
+            let mut s_mask: Bb = 0;
+            let mut s_cnt = [0u8; NUM_UNITS];
+            let mut s_bb_by_type = [0 as Bb; NUM_UNITS];
+            for c in 0..NUM_CELLS {
+                let code = sp_arr[c];
+                if code != 0 {
+                    let b = bit(c as u8);
+                    s_mask |= b;
+                    s_cnt[code as usize] = s_cnt[code as usize].saturating_add(1);
+                    s_bb_by_type[code as usize] |= b;
+                }
+            }
+            let raw = ctx.units[ni].reach_0 & !s_mask;
+            assert!(
+                has(raw, adj_minion),
+                "{label}: adj_minion must be in Necro reach_0"
+            );
+            let refined = refine_valid_necro_bb_sound(
+                ctx,
+                &st_ctx,
+                raw,
+                s_mask,
+                &s_cnt,
+                &s_bb_by_type,
+                false,
+                false,
+            );
+            assert!(
+                has(refined, adj_minion),
+                "{label}: attacked doomed minion with Retreat available must NOT be pruned"
+            );
+            assert_eq!(
+                refined, raw,
+                "{label}: Retreat cantrip/multi-step must bypass Rule 2 pigeonhole too"
+            );
         }
         eprintln!(
             "[w33_t3_necro_diff] states={states_checked} moves={moves_checked} pruned_total={pruned_infeas} (rule1_trapped_doomed={pruned_rule1}, rule2_pigeonhole={pruned_rule2}) false_prunes=0"

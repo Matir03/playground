@@ -24546,6 +24546,7 @@ impl Lattice {
         spell_target: Option<&SpellNodeKey>,
         replay_ck: CsNodeKey,
         wit_fm: &TurnSpec,
+        witness: Option<&TurnSpec>,
     ) -> Result<Option<PooledState>> {
         const MAX_JOINT_DFS_STATES: usize = 128;
         let base_terrains = self.base_terrains();
@@ -24642,9 +24643,12 @@ impl Lattice {
                     && p_pk.is_ancestor_of(tpk)
                     && byte_mask(&tpk.spawns, 1, u8::MAX) == tpk.mask
                 {
-                    if let Some(jumped) =
-                        st.jump_pcb_target_pooled(tpk.necro_move, &tpk.spawns, tpk.pcb_done != 0)
-                    {
+                    if let Some(jumped) = st.jump_pcb_target_pooled_with_witness(
+                        tpk.necro_move,
+                        &tpk.spawns,
+                        tpk.pcb_done != 0,
+                        witness,
+                    ) {
                         stack.push((jumped, key, stepped));
                     }
                 }
@@ -25041,6 +25045,7 @@ impl Lattice {
                     spell_target,
                     replay_ck,
                     &wit_fm,
+                    Some(witness),
                 )?
                 else {
                     return Ok(Err(greedy_err.unwrap_or("wit_joint_dfs_exhausted")));
