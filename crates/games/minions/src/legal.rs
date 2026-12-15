@@ -64,7 +64,7 @@ use crate::turn::{
 };
 #[cfg(test)]
 use crate::turn::{MOVE_DEST, N_OFFSETS};
-use crate::units::{Attack, NecroSpec, Unit, NUM_BUYABLE};
+use crate::units::{Attack, NecroSpec, Unit, UnitStats, NUM_BUYABLE};
 use playground_core::Game;
 
 /// A commitment on one enemy.
@@ -6479,12 +6479,188 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
     res
 }
 
+/// Epoch-1 non-lethal chip helper for [`disp_tier3_search_uncached`]: prefers a stationary
+/// non-moving chipper first, then `Minions::choose_doom_chips`, then a bounded move-to-chip
+/// search with O(1) distance/non-lethal pre-filters and explicit `budget` charging so 1 tick
+/// never explodes into hundreds of `choose_doom_chips::dfs` calls.
+/// Returns `Some((moved_fi, moved_dst))` on success (`(None, NO_CELL)` if stationary).
+#[allow(clippy::too_many_arguments)]
+fn disp_tier3_epoch1_chip(
+    s1: &mut MinionsState,
+    acts: &mut Vec<MinionsMove>,
+    f_pos: &mut [u8; NUM_CELLS],
+    nf: usize,
+    f_stats: &[UnitStats; NUM_CELLS],
+    q: &Query,
+    h1: u8,
+    forbid_cell: u8,
+    s_try_scratch: &mut Option<MinionsState>,
+    chip_budget: &mut usize,
+) -> Option<(Option<usize>, u8)> {
+    let abs_cnt = s1.unit_dur_at(h1).absorb_count();
+    let rem_hp = s1.effective_defense_at(h1);
+    let h1_pers = s1.effective_persistent_at(h1);
+    let rem_crit = s1
+        .spells
+        .as_deref()
+        .map_or(0, |sp| sp.crit_stacks[h1 as usize]);
+    let crit_mult = if rem_crit > 0 { 2u16 } else { 1u16 };
+
+    if abs_cnt == 0 {
+        for fi in 0..nf {
+            let p = f_pos[fi];
+            let fst = &f_stats[fi];
+            if dist(p, h1) > u32::from(fst.range)
+                || matches!(fst.attack, Attack::Damage(0))
+                || matches!(q.dest[fi], DestCommit::At(d) if d != p)
+            {
+                continue;
+            }
+            if !s1.can_attack_with_stats(p, fst) || !s1.taunt_allows(p, h1) {
+                continue;
+            }
+            let mv = match fst.attack {
+                Attack::Damage(0) => None,
+                Attack::Damage(_) if fst.flurry && crit_mult < rem_hp => {
+                    Some(MinionsMove::AttackSplit {
+                        from: p,
+                        to: h1,
+                        dmg: 1,
+                    })
+                }
+                Attack::Damage(d) => {
+                    let deal = u16::from(d).saturating_mul(crit_mult);
+                    if deal >= 1 && deal < rem_hp {
+                        Some(MinionsMove::Attack { from: p, to: h1 })
+                    } else {
+                        None
+                    }
+                }
+                Attack::Unsummon(_) if h1_pers && crit_mult < rem_hp => {
+                    Some(MinionsMove::Attack { from: p, to: h1 })
+                }
+                _ => None,
+            };
+            if let Some(m) = mv {
+                if Minions::is_legal(s1, &m) {
+                    s1.apply_in_place(&m);
+                    acts.push(m);
+                    if s1.damage_on(h1) > 0 {
+                        return Some((None, NO_CELL));
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    if let Some(chips) = Minions::choose_doom_chips(s1, &[h1]) {
+        for mv in chips {
+            if !Minions::is_legal(s1, &mv) {
+                return None;
+            }
+            s1.apply_in_place(&mv);
+            acts.push(mv);
+        }
+        return if s1.damage_on(h1) > 0 {
+            Some((None, NO_CELL))
+        } else {
+            None
+        };
+    }
+
+    // Try moving one ready non-lumbering friend into range of `h1` to chip it, guarded by O(1)
+    // distance + non-lethal pre-filters and bounded `chip_attempts` + `budget` charging!
+    let forbid_bb = if forbid_cell == NO_CELL {
+        0
+    } else {
+        bit(forbid_cell)
+    };
+    let mut chip_attempts = 8usize;
+    for fi in 0..nf {
+        if chip_attempts == 0 || *chip_budget == 0 {
+            break;
+        }
+        let p = f_pos[fi];
+        let fst = &f_stats[fi];
+        if fst.lumbering
+            || matches!(fst.attack, Attack::Damage(0))
+            || !s1.can_move_piece(p)
+            || !s1.can_attack_with_stats(p, fst)
+        {
+            continue;
+        }
+        if dist(p, h1) > u32::from(fst.speed) + u32::from(fst.range) {
+            continue;
+        }
+        if abs_cnt == 0 {
+            let can_chip = match fst.attack {
+                Attack::Damage(0) => false,
+                Attack::Damage(_) if fst.flurry => crit_mult < rem_hp,
+                Attack::Damage(d) => {
+                    let deal = u16::from(d).saturating_mul(crit_mult);
+                    deal >= 1 && deal < rem_hp
+                }
+                Attack::Unsummon(_) => h1_pers && crit_mult < rem_hp,
+            };
+            if !can_chip {
+                continue;
+            }
+        }
+        let ring = attack_ring(h1, fst.range);
+        let cand_m = match q.dest[fi] {
+            DestCommit::At(d) if has(ring, d) => bit(d),
+            DestCommit::Open => s1.move_reach_raw(p) & ring,
+            _ => 0,
+        } & s1.empty_bb()
+            & !forbid_bb;
+        for m in cells(cand_m) {
+            if chip_attempts == 0 || *chip_budget == 0 {
+                break;
+            }
+            let mv = MinionsMove::Move { from: p, to: m };
+            if !Minions::is_legal(s1, &mv) {
+                continue;
+            }
+            chip_attempts -= 1;
+            *chip_budget = chip_budget.saturating_sub(1);
+            let s_try = match s_try_scratch {
+                Some(st) => {
+                    st.clone_from(s1);
+                    st
+                }
+                None => s_try_scratch.insert(s1.clone()),
+            };
+            s_try.apply_in_place(&mv);
+            if let Some(chips) = Minions::choose_doom_chips(s_try, &[h1]) {
+                let mut ok_c = true;
+                for cmv in &chips {
+                    if !Minions::is_legal(s_try, cmv) {
+                        ok_c = false;
+                        break;
+                    }
+                    s_try.apply_in_place(cmv);
+                }
+                if ok_c && s_try.damage_on(h1) > 0 {
+                    s1.clone_from(s_try);
+                    acts.push(mv);
+                    acts.extend(chips);
+                    f_pos[fi] = m;
+                    return Some((Some(fi), m));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn disp_tier3_search_uncached(root: &Root, q: &Query) -> Option<Plan> {
     let base = &root.base;
     let base_committed = committed_stay_bb(root, q) | stay_bb(root, q);
     let nf = root.friends.len();
     let ne = root.enemies.len();
     let mut budget = 32usize;
+    let mut chip_budget = 24usize;
 
     // Precompute friendly unsticky stats, attack ranges, and optimistic reach bitboards ONCE.
     let dummy_stats = base.stats_for(base.side, Unit::ZOMBIE);
@@ -6611,6 +6787,8 @@ fn disp_tier3_search_uncached(root: &Root, q: &Query) -> Option<Plan> {
     let mut s1_scratch: Option<MinionsState> = None;
     let mut sm_scratch: Option<MinionsState> = None;
     let mut s_try_scratch: Option<MinionsState> = None;
+    let mut hoisted_s: [Option<MinionsState>; 2] = [None, None];
+    let mut hoisted_acts: [Vec<MinionsMove>; 2] = [Vec::with_capacity(8), Vec::with_capacity(8)];
     let mut acts: Vec<MinionsMove> = Vec::with_capacity(16);
     let mut m_acts: Vec<MinionsMove> = Vec::with_capacity(4);
     let mut h_cands = [0u8; NUM_CELLS];
@@ -6905,6 +7083,11 @@ fn disp_tier3_search_uncached(root: &Root, q: &Query) -> Option<Plan> {
         let mut tried_clean_d1 = false;
         let mut tried_clean_d2 = false;
         let clean_forbid_bb = mover_path_blockers | chip_move_ring | target_atk_rings;
+        // Hoisted Epoch-1 chip cache per `(e, use_mw)` for `hp_empty == true` candidates:
+        // `0 = uncomputed`, `1 = impossible (even without forbidding any h')`, `2 = ready`.
+        let mut hoisted_status = [0u8; 2];
+        let mut hoisted_chip_fi: [Option<usize>; 2] = [None, None];
+        let mut hoisted_chip_dst = [NO_CELL; 2];
 
         for &h_prime in &h_cands[..nh] {
             if budget == 0 {
@@ -6926,6 +7109,9 @@ fn disp_tier3_search_uncached(root: &Root, q: &Query) -> Option<Plan> {
                 }
                 None => true,
             };
+            if hp_empty && mw_opts.iter().all(|&mw| hoisted_status[usize::from(mw)] == 1) {
+                continue;
+            }
             let d12 = dist(h1, h_prime);
             if d12 == 2 && !has_dstumble && (dilate(bit(h1)) & dilate(bit(h_prime)) & enter_bb) == 0
             {
@@ -6948,189 +7134,191 @@ fn disp_tier3_search_uncached(root: &Root, q: &Query) -> Option<Plan> {
             let mut all_mw_disp_d1 = true;
             let mut all_mw_disp_d2_direct = true;
             for &use_mw in mw_opts {
-                let s1 = match &mut s1_scratch {
-                    Some(s) => {
-                        s.clone_from(base);
-                        s
-                    }
-                    None => s1_scratch.insert(base.clone()),
-                };
-                acts.clear();
-                for fi in 0..nf {
-                    f_pos[fi] = root.friends[fi].cell;
+                let mw_i = usize::from(use_mw);
+                if hp_empty && hoisted_status[mw_i] == 1 {
+                    all_mw_disp_d1 = false;
+                    all_mw_disp_d2_direct = false;
+                    continue;
                 }
                 let mut f_exiled: u128 = 0;
-                if use_mw {
-                    let mv = MinionsMove::CastSpell {
-                        spell: SpellId::ManaWell,
-                        target: NO_CELL,
-                    };
-                    if Minions::is_legal(s1, &mv) {
-                        s1.apply_in_place(&mv);
-                        acts.push(mv);
-                    }
-                }
-                // Clear `h_prime` if a movable friendly unit currently stands on `h_prime`.
-                if let Some((sd, _)) = s1.piece_at(h_prime) {
-                    if sd != base.side {
-                        all_mw_disp_d1 = false;
-                        all_mw_disp_d2_direct = false;
-                        continue;
-                    }
-                    let fi_blk = root.friend_at[h_prime as usize] as usize;
-                    let dst_opt = match q.dest[fi_blk] {
-                        DestCommit::At(d) if d != h_prime => Some(d),
-                        DestCommit::Open => {
-                            let reach_bb = s1.move_reach_raw(h_prime) & s1.empty_bb() & !bit(h1);
-                            cells(reach_bb).next()
+
+                // Lazily compute hoisted Epoch-1 chip prefix ONCE per `(e, use_mw)` for empty `h'`.
+                if hp_empty && hoisted_status[mw_i] == 0 {
+                    let sh = match &mut hoisted_s[mw_i] {
+                        Some(s) => {
+                            s.clone_from(base);
+                            s
                         }
-                        _ => None,
+                        None => hoisted_s[mw_i].insert(base.clone()),
                     };
-                    let Some(d_clr) = dst_opt else {
-                        all_mw_disp_d1 = false;
-                        all_mw_disp_d2_direct = false;
-                        continue;
-                    };
-                    let mv = MinionsMove::Move {
-                        from: h_prime,
-                        to: d_clr,
-                    };
-                    if !Minions::is_legal(s1, &mv) {
+                    let hacts = &mut hoisted_acts[mw_i];
+                    hacts.clear();
+                    for fi in 0..nf {
+                        f_pos[fi] = root.friends[fi].cell;
+                    }
+                    let mut mw_ok = true;
+                    if use_mw {
+                        let mv = MinionsMove::CastSpell {
+                            spell: SpellId::ManaWell,
+                            target: NO_CELL,
+                        };
+                        if Minions::is_legal(sh, &mv) {
+                            sh.apply_in_place(&mv);
+                            hacts.push(mv);
+                        } else {
+                            // `use_mw = false` already covers the identical non-ManaWell state.
+                            mw_ok = false;
+                        }
+                    }
+                    if !mw_ok {
+                        hoisted_status[mw_i] = 1;
                         all_mw_disp_d1 = false;
                         all_mw_disp_d2_direct = false;
                         continue;
                     }
-                    s1.apply_in_place(&mv);
-                    acts.push(mv);
-                    f_pos[fi_blk] = d_clr;
+                    let mut c_fi: Option<usize> = None;
+                    let mut c_dst = NO_CELL;
+                    let ok = if sh.damage_on(h1) == 0 {
+                        match disp_tier3_epoch1_chip(
+                            sh,
+                            hacts,
+                            &mut f_pos,
+                            nf,
+                            &f_stats,
+                            q,
+                            h1,
+                            NO_CELL,
+                            &mut s_try_scratch,
+                            &mut chip_budget,
+                        ) {
+                            Some((mfi, mdst)) => {
+                                c_fi = mfi;
+                                c_dst = mdst;
+                                sh.piece_at(h1).is_some_and(|(sd, _)| sd != base.side)
+                                    && sh.damage_on(h1) > 0
+                            }
+                            None => false,
+                        }
+                    } else {
+                        sh.piece_at(h1).is_some_and(|(sd, _)| sd != base.side)
+                    };
+                    if ok {
+                        hoisted_status[mw_i] = 2;
+                        hoisted_chip_fi[mw_i] = c_fi;
+                        hoisted_chip_dst[mw_i] = c_dst;
+                    } else {
+                        hoisted_status[mw_i] = 1;
+                        all_mw_disp_d1 = false;
+                        all_mw_disp_d2_direct = false;
+                        continue;
+                    }
                 }
 
-                // Epoch 1: ensure `h1` is strictly damaged & alive (`0 < dmg < def`).
-                // Prefer a stationary/non-moving chipper first so we don't burn a committed
-                // mover's `Move` (which becomes illegal once `ATTACKED` is set!).
-                if s1.damage_on(h1) == 0 {
-                    let mut chipped_safe = false;
-                    if s1.unit_dur_at(h1).absorb_count() == 0 {
-                        let rem_hp = s1.effective_defense_at(h1);
-                        let h1_pers = s1.effective_persistent_at(h1);
-                        for fi in 0..nf {
-                            let p = f_pos[fi];
-                            let fst = &f_stats[fi];
-                            if dist(p, h1) > u32::from(fst.range)
-                                || matches!(fst.attack, Attack::Damage(0))
-                                || matches!(q.dest[fi], DestCommit::At(d) if d != p)
-                            {
-                                continue;
-                            }
-                            if !s1.can_attack_with_stats(p, fst) || !s1.taunt_allows(p, h1) {
-                                continue;
-                            }
-                            let mv = match fst.attack {
-                                Attack::Damage(0) => None,
-                                Attack::Damage(_) if fst.flurry && rem_hp > 1 => {
-                                    Some(MinionsMove::AttackSplit {
-                                        from: p,
-                                        to: h1,
-                                        dmg: 1,
-                                    })
-                                }
-                                Attack::Damage(d) if u16::from(d) < rem_hp => {
-                                    Some(MinionsMove::Attack { from: p, to: h1 })
-                                }
-                                Attack::Unsummon(_) if h1_pers && rem_hp > 1 => {
-                                    Some(MinionsMove::Attack { from: p, to: h1 })
-                                }
-                                _ => None,
-                            };
-                            if let Some(m) = mv {
-                                if Minions::is_legal(s1, &m) {
-                                    s1.apply_in_place(&m);
-                                    acts.push(m);
-                                    chipped_safe = true;
-                                    break;
-                                }
-                            }
+                let s1 = if hp_empty
+                    && hoisted_status[mw_i] == 2
+                    && hoisted_chip_dst[mw_i] != h_prime
+                {
+                    let sh = hoisted_s[mw_i].as_ref().expect("hoisted_s ready");
+                    let s1 = match &mut s1_scratch {
+                        Some(s) => {
+                            s.clone_from(sh);
+                            s
                         }
+                        None => s1_scratch.insert(sh.clone()),
+                    };
+                    acts.clear();
+                    acts.extend_from_slice(&hoisted_acts[mw_i]);
+                    for fi in 0..nf {
+                        f_pos[fi] = root.friends[fi].cell;
                     }
-                    if !chipped_safe {
-                        if let Some(chips) = Minions::choose_doom_chips(s1, &[h1]) {
-                            let mut ok = true;
-                            for mv in chips {
-                                if !Minions::is_legal(s1, &mv) {
-                                    ok = false;
-                                    break;
-                                }
-                                s1.apply_in_place(&mv);
-                                acts.push(mv);
-                            }
-                            if !ok {
-                                all_mw_disp_d1 = false;
-                                all_mw_disp_d2_direct = false;
-                                continue;
-                            }
+                    if let Some(cfi) = hoisted_chip_fi[mw_i] {
+                        f_pos[cfi] = hoisted_chip_dst[mw_i];
+                    }
+                    s1
+                } else {
+                    let s1 = match &mut s1_scratch {
+                        Some(s) => {
+                            s.clone_from(base);
+                            s
+                        }
+                        None => s1_scratch.insert(base.clone()),
+                    };
+                    acts.clear();
+                    for fi in 0..nf {
+                        f_pos[fi] = root.friends[fi].cell;
+                    }
+                    if use_mw {
+                        let mv = MinionsMove::CastSpell {
+                            spell: SpellId::ManaWell,
+                            target: NO_CELL,
+                        };
+                        if Minions::is_legal(s1, &mv) {
+                            s1.apply_in_place(&mv);
+                            acts.push(mv);
                         } else {
-                            // Try moving one ready non-lumbering friend into range of `h1` to chip it!
-                            let mut chipped = false;
-                            for fi in 0..nf {
-                                let p = f_pos[fi];
-                                let fst = &f_stats[fi];
-                                if fst.lumbering
-                                    || matches!(fst.attack, Attack::Damage(0))
-                                    || !s1.can_move_piece(p)
-                                {
-                                    continue;
-                                }
-                                let ring = attack_ring(h1, fst.range);
-                                let cand_m = match q.dest[fi] {
-                                    DestCommit::At(d) if has(ring, d) => bit(d),
-                                    DestCommit::Open => s1.move_reach_raw(p) & ring,
-                                    _ => 0,
-                                } & s1.empty_bb()
-                                    & !bit(h_prime);
-                                for m in cells(cand_m) {
-                                    let mv = MinionsMove::Move { from: p, to: m };
-                                    if !Minions::is_legal(s1, &mv) {
-                                        continue;
-                                    }
-                                    let s_try = match &mut s_try_scratch {
-                                        Some(st) => {
-                                            st.clone_from(s1);
-                                            st
-                                        }
-                                        None => s_try_scratch.insert(s1.clone()),
-                                    };
-                                    s_try.apply_in_place(&mv);
-                                    if let Some(chips) = Minions::choose_doom_chips(s_try, &[h1]) {
-                                        let mut ok_c = true;
-                                        for cmv in &chips {
-                                            if !Minions::is_legal(s_try, cmv) {
-                                                ok_c = false;
-                                                break;
-                                            }
-                                            s_try.apply_in_place(cmv);
-                                        }
-                                        if ok_c && s_try.damage_on(h1) > 0 {
-                                            s1.clone_from(s_try);
-                                            acts.push(mv);
-                                            acts.extend(chips);
-                                            f_pos[fi] = m;
-                                            chipped = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if chipped {
-                                    break;
-                                }
-                            }
-                            if !chipped {
-                                all_mw_disp_d1 = false;
-                                all_mw_disp_d2_direct = false;
-                                continue;
-                            }
+                            all_mw_disp_d1 = false;
+                            all_mw_disp_d2_direct = false;
+                            continue;
                         }
                     }
-                }
+                    // Clear `h_prime` if a movable friendly unit currently stands on `h_prime`.
+                    if let Some((sd, _)) = s1.piece_at(h_prime) {
+                        if sd != base.side {
+                            all_mw_disp_d1 = false;
+                            all_mw_disp_d2_direct = false;
+                            continue;
+                        }
+                        let fi_blk = root.friend_at[h_prime as usize] as usize;
+                        let dst_opt = match q.dest[fi_blk] {
+                            DestCommit::At(d) if d != h_prime => Some(d),
+                            DestCommit::Open => {
+                                let reach_bb =
+                                    s1.move_reach_raw(h_prime) & s1.empty_bb() & !bit(h1);
+                                cells(reach_bb).next()
+                            }
+                            _ => None,
+                        };
+                        let Some(d_clr) = dst_opt else {
+                            all_mw_disp_d1 = false;
+                            all_mw_disp_d2_direct = false;
+                            continue;
+                        };
+                        let mv = MinionsMove::Move {
+                            from: h_prime,
+                            to: d_clr,
+                        };
+                        if !Minions::is_legal(s1, &mv) {
+                            all_mw_disp_d1 = false;
+                            all_mw_disp_d2_direct = false;
+                            continue;
+                        }
+                        s1.apply_in_place(&mv);
+                        acts.push(mv);
+                        f_pos[fi_blk] = d_clr;
+                    }
+
+                    // Epoch 1: ensure `h1` is strictly damaged & alive (`0 < dmg < def`).
+                    if s1.damage_on(h1) == 0
+                        && disp_tier3_epoch1_chip(
+                            s1,
+                            &mut acts,
+                            &mut f_pos,
+                            nf,
+                            &f_stats,
+                            q,
+                            h1,
+                            h_prime,
+                            &mut s_try_scratch,
+                            &mut chip_budget,
+                        )
+                        .is_none()
+                    {
+                        all_mw_disp_d1 = false;
+                        all_mw_disp_d2_direct = false;
+                        continue;
+                    }
+                    s1
+                };
                 if s1.piece_at(h1).is_none_or(|(sd, _)| sd == base.side) || s1.damage_on(h1) == 0 {
                     all_mw_disp_d1 = false;
                     all_mw_disp_d2_direct = false;
@@ -7901,7 +8089,7 @@ pub fn eager() -> bool {
 /// [`check`]'s verdicts: accepted, rejected, undecided, accepted by a necromancer kill (passed on as undecided).
 pub static LEGAL_STATS: [std::sync::atomic::AtomicU64; crate::tally::LEGAL_N] = [const { std::sync::atomic::AtomicU64::new(0) }; crate::tally::LEGAL_N];
 
-const ROOT_SETS: usize = 64;
+const ROOT_SETS: usize = 32;
 const ROOT_WAYS: usize = 4;
 
 struct RootCache {
@@ -9259,7 +9447,7 @@ thread_local! {
     static CTX: std::cell::RefCell<std::collections::HashMap<u64, MinionsState, crate::steps::KeyBuild>> =
         std::cell::RefCell::new(std::collections::HashMap::default());
 }
-const CTX_CAP: usize = 1 << 15;
+const CTX_CAP: usize = 1 << 12;
 
 const CTX_BASE_SLOTS: usize = 8;
 
@@ -13024,35 +13212,38 @@ mod opt4_cpu_cache_tests {
         assert!(Rc::ptr_eq(&r_ranged, &root_of(&s_ranged)));
         assert!(Rc::ptr_eq(&r_basic, &root_of(&s_basic)));
 
-        // 2. Interleaving 96 distinct states (> old 64-entry limit) retains high residency.
-        let states_96: Vec<MinionsState> = (0u16..96)
+        // 2. Interleaving `cap / 2` distinct states retains high residency in the 4-way set-associative cache.
+        let cap = ROOT_SETS * ROOT_WAYS;
+        let sample_n = (cap / 2) as u16;
+        let states_sample: Vec<MinionsState> = (0u16..sample_n)
             .map(|t| fresh_state([NECRO_BASIC, NECRO_BASIC], 10 + t))
             .collect();
-        let first_rcs: Vec<Rc<Root>> = states_96.iter().map(root_of).collect();
-        let hits = states_96
+        let first_rcs: Vec<Rc<Root>> = states_sample.iter().map(root_of).collect();
+        let hits = states_sample
             .iter()
             .zip(&first_rcs)
             .filter(|(s, prev)| Rc::ptr_eq(prev, &root_of(s)))
             .count();
+        let min_hits = (sample_n as usize * 3) / 4;
         assert!(
-            hits >= 80,
-            "expected >= 80/96 cache hits in 256-slot 4-way cache, got {hits}/96"
+            hits >= min_hits,
+            "expected >= {min_hits}/{sample_n} cache hits in {cap}-slot 4-way cache, got {hits}/{sample_n}"
         );
 
-        // 3. Inserting 400 distinct states keeps memory strictly bounded to <= 256 entries.
+        // 3. Inserting 400 distinct states keeps memory strictly bounded to <= `cap` entries.
         for t in 0u16..400 {
             let s = fresh_state([NECRO_FLURRY, NECRO_MOUNTED], 200 + t);
             let _ = root_of(&s);
         }
         let count = ROOT_CACHE.with(|c| c.borrow().as_ref().map_or(0, |cache| cache.count()));
         assert!(
-            count <= ROOT_SETS * ROOT_WAYS,
-            "root cache exceeded bound {}: {count}",
-            ROOT_SETS * ROOT_WAYS
+            count <= cap,
+            "root cache exceeded bound {cap}: {count}",
         );
+        let min_pop = (cap * 3) / 4;
         assert!(
-            count >= 200,
-            "root cache should populate near full capacity after 400 inserts, got {count}"
+            count >= min_pop,
+            "root cache should populate near full capacity after 400 inserts, got {count} (min {min_pop})"
         );
     }
 

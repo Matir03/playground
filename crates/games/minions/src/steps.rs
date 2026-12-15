@@ -58,7 +58,7 @@ use crate::game::{
 };
 use crate::lattice::{flip_applies, flip_arm};
 use crate::legal::{
-    check as legal_check, check_with_end, construct_only, ctx_of, ctx_record,
+    check as legal_check, check_disp_t3_only, check_with_end, construct_only, ctx_of, ctx_record,
     dis_on as legal_dis_on, disp_tier2_may_help_spec, disprove_spec, eager as legal_eager,
     fate_try, inc_on, inc_verify, inc_verify_on, move_fast_raw, move_try, move_try_edits,
     move_try_into, on as legal_on, plan_pos, query_from, DestCommit, Edits, Fate, FateTryCtx,
@@ -71,7 +71,8 @@ use crate::steps::cand_log::{
     RELAXED as CL_RELAXED,
 };
 use crate::direct_spell_dp::{
-    direct_spell_dp_enabled, spell_combat_complete_with_disp, try_solve_direct, DirectResult,
+    direct_spell_dp_enabled, spell_combat_complete_with_disp,
+    spell_combat_complete_with_disp_and_sat, try_solve_direct, DirectResult,
 };
 use crate::map::{cell_name, dist, rot, NECRO_START, NO_CELL, NUM_CELLS};
 use crate::pcb::{
@@ -2352,7 +2353,7 @@ pub struct StepState {
 
 /// Per-thread `Box<StepState>` pool cap (`2048 * ~1.3 KiB ~= 2.6 MiB/thread`, `<= 42 MiB` across 16 threads),
 /// absorbing full `Lattice::drop` and `compact_cold` eviction bursts without spilling to `mi_free`.
-const STEP_POOL_CAP: usize = 2048;
+const STEP_POOL_CAP: usize = 512;
 
 thread_local! {
     static STEP_POOL: RefCell<Vec<Box<MaybeUninit<StepState>>>> =
@@ -5551,7 +5552,8 @@ impl StepState {
             }
         }
         let skip_exact_for_spells = (spell_assist || clearable_masks > 1)
-            && (!dp_on()
+            && ((clearable_masks > 1 && spell_assist)
+                || !dp_on()
                 || decided != side_bb(&self.base, 0)
                 || fated != side_bb(&self.base, 1)
                 || !pure_unit_complete_bound_ok(&self.base, &self.spec));
@@ -5585,6 +5587,7 @@ impl StepState {
                 }
                 let mut undec_bucket: usize = 5;
                 let mut mask0_refuted_sound = false;
+                let mut mask0_static_zero_disp_refuted = false;
                 let mut norm_mana_may_rescue = false;
                 if spell_assist {
                     let enemy_necro_kill_cell = self.enemies[..n_fated].iter().copied().find(|&e| {
@@ -5634,8 +5637,8 @@ impl StepState {
                                 fixes.push(Fix::Move { cell: f, k });
                             }
                         }
-                        let (sat_res, disp_exhausted) =
-                            spell_combat_complete_with_disp(&self.base, &fixes);
+                        let (sat_res, disp_exhausted, used_sat) =
+                            spell_combat_complete_with_disp_and_sat(&self.base, &fixes);
                         match sat_res {
                             SatResult::Witness(w, order) => {
                                 if sat_verify(&self.base, &w, &order).is_ok() {
@@ -5662,6 +5665,7 @@ impl StepState {
                                         moved,
                                     )
                                 {
+                                    mask0_static_zero_disp_refuted = true;
                                     undec_bucket = 0;
                                 } else {
                                     // Sound across clearable terrains too: if no clearable terrain can
@@ -5720,6 +5724,7 @@ impl StepState {
                                         tally_add(TALLY_LAZY + 2, 1);
                                         return None;
                                     }
+                                    let outer_in_terrain = in_terrain_solve();
                                     let _tg = TerrainSolveGuard::enter();
                                     let mut s_relaxed = clear_mask_state(&self.base, clearable_union);
                                     if norm_mana_gain > 0 {
@@ -5740,6 +5745,40 @@ impl StepState {
                                                 &self.enemies[..n_fated],
                                                 moved,
                                             );
+                                        // When `direct_spell_dp` (`!used_sat`) already returned
+                                        // `RefutedFull` (`disp_exhausted`) outside `in_terrain_solve()`
+                                        // with `norm_mana_gain == 0`, `clearable_masks` was already
+                                        // folded into its proof — skip the redundant second
+                                        // `s_relaxed` solve!
+                                        if disp_exhausted
+                                            && !used_sat
+                                            && !outer_in_terrain
+                                            && norm_mana_gain == 0
+                                            && (relaxed_disp_clear
+                                                || (has_disp_spells(&self.base)
+                                                    && disp_tier2_may_help_spec(
+                                                        &self.base,
+                                                        &self.spec,
+                                                        &self.enemies[..n_fated],
+                                                        moved,
+                                                    )))
+                                        {
+                                            if relaxed_disp_clear {
+                                                if let Some(sound_core) = finalize_sound_refute_core(
+                                                    &self.base,
+                                                    Some(&s_relaxed),
+                                                    core_base,
+                                                    &fixes,
+                                                    &self.enemies[..n_fated],
+                                                    &self.spec,
+                                                    true,
+                                                ) {
+                                                    set_refute_core(sound_core);
+                                                }
+                                            }
+                                            tally_add(TALLY_LAZY + 2, 1);
+                                            return None;
+                                        }
                                         let (res_rel, rel_disp_ex) = if relaxed_disp_clear {
                                             spell_combat_complete_with_disp(&s_relaxed, &fixes)
                                         } else if direct_spell_dp_enabled() {
@@ -5799,7 +5838,54 @@ impl StepState {
                     }
                 }
                 if skip_upfront_full_legal {
-                    if clearable_masks > 1 {
+                    if mask0_static_zero_disp_refuted {
+                        // Static 0-disp is already proven UNSAT on `mask = 0` (`disp_tier2_may_help_spec`
+                        // held): run `decide_disp_tier3_only` at most once on `mask = 0`, then on
+                        // `clearable_masks > 1 && rel_clearable > 0` route straight to
+                        // `decide_with_terrain_cleared_only_cached` (single relaxed probe, never
+                        // re-entering full 16-mask `combat_check`!).
+                        if let Some((w, path)) =
+                            check_disp_t3_only(&self.base, &self.spec, &self.enemies[..n_fated], moved)
+                        {
+                            exact_cache_put(&self.base, &w, &path);
+                            tally_add(TALLY_LAZY + 1, 1);
+                            return Some((w, None));
+                        }
+                        if clearable_masks > 1 {
+                            let mut union = 0u8;
+                            for m in 1u8..16u8 {
+                                if (clearable_masks & (1u16 << m)) != 0 {
+                                    union |= m;
+                                }
+                            }
+                            let rel_clearable = relevant_combat_terrain_mask(&self.base) & union;
+                            if rel_clearable > 0 {
+                                let bk = self.base.base_key();
+                                let oh = self.base.obs_hash();
+                                if let TerrainCombatVerdict::Accept { mut plan, .. } =
+                                    decide_with_terrain_cleared_only_cached(
+                                        &self.base,
+                                        bk,
+                                        oh,
+                                        &self.spec,
+                                        &self.enemies[..n_fated],
+                                        moved,
+                                    )
+                                {
+                                    let mut w = plan.spec;
+                                    w.spawns = self.spec.spawns;
+                                    if !plan.won
+                                        && !matches!(plan.actions.last(), Some(MinionsMove::EndPhase))
+                                    {
+                                        plan.actions.push(MinionsMove::EndPhase);
+                                    }
+                                    exact_cache_put(&self.base, &w, &plan.actions);
+                                    tally_add(TALLY_LAZY + 1, 1);
+                                    return Some((w, None));
+                                }
+                            }
+                        }
+                    } else if clearable_masks > 1 {
                         let terrain_fallback = if mask0_refuted_sound {
                             let bk = self.base.base_key();
                             let oh = self.base.obs_hash();

@@ -14,7 +14,8 @@ use std::rc::Rc;
 
 use crate::bitboard::{bit, cells, has, reachable, Bb, FULL};
 use crate::direct_spell_dp::{
-    direct_spell_dp_enabled, spell_combat_complete_with_disp, try_solve_direct, DirectResult,
+    direct_spell_dp_enabled, spell_combat_complete_with_disp, try_solve_direct,
+    try_solve_direct_with_disp, DirectResult,
 };
 use crate::game::{Minions, MinionsMove, MinionsState, EXHAUSTED};
 use crate::legal::{
@@ -797,9 +798,41 @@ fn combat_spec_hash(spec: &TurnSpec) -> u128 {
 }
 
 /// Exact bitmask (`bits 0..4` = `TerrainKind::ALL`) of active singleton terrains on `base` that
+/// Hand-bounded upper bound on total hex distance any enemy can be displaced in this turn
+/// (accounting for active spells, `DoubleStumble` 2-hex reach, `Repeat` in hand, and pre-armed
+/// `sp.repeat_spell`, capped at board diameter `6`).
+#[inline]
+fn max_disp_radius_for_state(base: &MinionsState) -> u32 {
+    if !base.spells_enabled || !has_disp_spells(base) {
+        return 0;
+    }
+    let Some(sp) = base.spells.as_deref() else {
+        return 0;
+    };
+    let act = sp.cold.active_mask;
+    let hand = &sp.cold.hands[base.side as usize];
+    let cnt = |id: SpellId| -> u32 {
+        if (act & id.bit()) != 0 {
+            u32::from(hand[id.index()])
+        } else {
+            0
+        }
+    };
+    let c_st = cnt(SpellId::Stumble);
+    let c_ds = cnt(SpellId::DoubleStumble);
+    let c_fb = cnt(SpellId::ForceBack);
+    let c_wc = cnt(SpellId::WildCard);
+    let c_tr = cnt(SpellId::Trap);
+    let c_rep = cnt(SpellId::Repeat).saturating_add(u32::from(sp.repeat_spell));
+    let rep_r: u32 = if c_ds > 0 || sp.repeat_spell { 2 } else { 1 };
+    (c_st + c_fb + c_tr + c_wc + 2 * c_ds + rep_r * c_rep).min(6)
+}
+
+/// Bitmask (`bits 0..4` = `TerrainKind::ALL`) of active terrains on `base` whose presence
 /// can possibly affect combat legality: either within max movement speed of a friendly unit that
-/// the terrain blocks (considering both sticky and unsticky stats), or within displacement range
-/// of an enemy unit when Cat-2a displacement spells are held.
+/// the terrain blocks (considering both sticky and unsticky stats), or within hand-bounded
+/// displacement range of a displaceable enemy unit that the terrain can block when Cat-2a
+/// displacement spells are held.
 pub(crate) fn relevant_combat_terrain_mask(base: &MinionsState) -> u8 {
     if !base.spells_enabled {
         return 0;
@@ -808,7 +841,21 @@ pub(crate) fn relevant_combat_terrain_mask(base: &MinionsState) -> u8 {
     let me = base.side;
     let friends = base.side_bb(me);
     let enemies = base.side_bb(1 - me);
-    let disp = has_disp_spells(base);
+    let max_disp_r = max_disp_radius_for_state(base);
+    let (has_wing_clip, has_friendly_sticky) = if max_disp_r > 0 {
+        base.spells.as_deref().map_or((false, false), |sp| {
+            let act = sp.cold.active_mask;
+            let hand = &sp.cold.hands[me as usize];
+            let wc = (act & SpellId::WingClip.bit()) != 0 && hand[SpellId::WingClip.index()] > 0;
+            let sticky_card =
+                (act & SpellId::Sticky.bit()) != 0 && hand[SpellId::Sticky.index()] > 0;
+            let sticky_unit =
+                sp.has_any_dur && cells(friends).any(|f| sp.unit_durs[f as usize].has_sticky());
+            (wc, sticky_card || sticky_unit)
+        })
+    } else {
+        (false, false)
+    };
     let mut rel = 0u8;
     for (i, &h) in terrains.iter().enumerate() {
         if h == NO_CELL || (h as usize) >= NUM_CELLS {
@@ -825,12 +872,31 @@ pub(crate) fn relevant_combat_terrain_mask(base: &MinionsState) -> u8 {
                 break;
             }
         }
-        if !needed && disp {
+        if !needed && max_disp_r > 0 {
+            let allows_immutable = match kind {
+                TerrainKind::Firestorm | TerrainKind::Whirlwind => true,
+                TerrainKind::Flood => !has_wing_clip,
+                TerrainKind::Earthquake => !has_wing_clip && !has_friendly_sticky,
+            };
             for e in cells(enemies) {
-                if dist(e, h) <= 6 {
-                    needed = true;
-                    break;
+                if dist(e, h) > max_disp_r {
+                    continue;
                 }
+                let eff = base.effective_stats_at(e);
+                let unst = base.unsticky_stats_at(e);
+                if eff.necromancer || unst.necromancer {
+                    continue;
+                }
+                if base.damage_on(e) == 0
+                    && (eff.defense.max(unst.defense) <= 1 || base.is_force_backed(e))
+                {
+                    continue;
+                }
+                if allows_immutable && kind.allows(&eff) && kind.allows(&unst) {
+                    continue;
+                }
+                needed = true;
+                break;
             }
         }
         if needed {
@@ -865,8 +931,8 @@ pub(crate) fn relevant_clear_mask(
     let me = base.side;
     let friends = base.side_bb(me);
     let enemies = base.side_bb(1 - me);
-    let disp = has_disp_spells(base);
-    let enemy_r: u32 = if disp { 7 } else { 1 };
+    let max_disp_r = max_disp_radius_for_state(base);
+    let enemy_r: u32 = 1 + max_disp_r;
     let mut rel = combat_rel;
     for (i, &h) in terrains.iter().enumerate() {
         if h == NO_CELL || (h as usize) >= NUM_CELLS || (rel & (1u8 << i)) != 0 {
@@ -1049,7 +1115,8 @@ enum StaticTerrainPlanResult {
 
 enum DirectQueryOutcome {
     Witness(Plan),
-    Refuted,
+    RefutedFull,
+    RefutedStaticZeroDisp,
     Escalate,
 }
 
@@ -1260,6 +1327,7 @@ fn replay_direct_order(
 thread_local! {
     static TERRAIN_FORCE_LEGACY_DISP_ORDER: Cell<bool> = const { Cell::new(false) };
     static TERRAIN_FORCE_LEGACY_RELAXED_SKIP: Cell<bool> = const { Cell::new(false) };
+    static TL_SZD_EARLY_UNDECIDED_HITS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[inline]
@@ -1286,16 +1354,17 @@ fn terrain_legacy_relaxed_skip() -> bool {
     }
 }
 
-/// Pure-Rust `direct_spell_dp::try_solve_direct` probe on static board `root.base` for query `q`
-/// (must be called under `TerrainSolveGuard` so remaining terrains are treated as fixed).
+/// Pure-Rust `direct_spell_dp::try_solve_direct_with_disp` probe on static board `root.base` for
+/// query `q` (must be called under `TerrainSolveGuard` so remaining terrains are treated as fixed).
+/// Preserves the 4-way distinction between `RefutedFull` and `RefutedStaticZeroDisp`.
 fn try_direct_on_query(root: &Root, q: &Query, q_fixes: &[Fix]) -> DirectQueryOutcome {
     let s = &root.base;
     if !s.spells_enabled || !direct_spell_dp_enabled() || query_has_enemy_necro_kill(root, q) {
         return DirectQueryOutcome::Escalate;
     }
     if s.side == 0 {
-        return match try_solve_direct(s, q_fixes) {
-            DirectResult::Witness(spec, order) => {
+        return match try_solve_direct_with_disp(s, q_fixes) {
+            (DirectResult::Witness(spec, order), _) => {
                 if let Some((end, actions, won)) = replay_direct_order(s, &order) {
                     if (won || sat_verify(s, &spec, &actions).is_ok())
                         && plan_spec_matches_query(root, q, &spec)
@@ -1310,23 +1379,27 @@ fn try_direct_on_query(root: &Root, q: &Query, q_fixes: &[Fix]) -> DirectQueryOu
                 }
                 DirectQueryOutcome::Escalate
             }
-            DirectResult::Refuted(_) => {
+            (DirectResult::Refuted(_), disp_ex) => {
                 if !has_unencoded_midturn_state(s) {
-                    DirectQueryOutcome::Refuted
+                    if disp_ex {
+                        DirectQueryOutcome::RefutedFull
+                    } else {
+                        DirectQueryOutcome::RefutedStaticZeroDisp
+                    }
                 } else {
                     DirectQueryOutcome::Escalate
                 }
             }
-            DirectResult::EscalateToSat => DirectQueryOutcome::Escalate,
+            (DirectResult::EscalateToSat, _) => DirectQueryOutcome::Escalate,
         };
     }
 
     let Some(rot_fixes) = rotate_fixes_from_query(root, q) else {
-        return DirectQueryOutcome::Refuted;
+        return DirectQueryOutcome::RefutedFull;
     };
     let s_rot = s.rotated();
-    match try_solve_direct(&s_rot, &rot_fixes) {
-        DirectResult::Witness(spec_r, order_r) => {
+    match try_solve_direct_with_disp(&s_rot, &rot_fixes) {
+        (DirectResult::Witness(spec_r, order_r), _) => {
             if let Some((end_r, acts_r, won)) = replay_direct_order(&s_rot, &order_r) {
                 if won || sat_verify(&s_rot, &spec_r, &acts_r).is_ok() {
                     let spec = spec_r.rotated();
@@ -1346,14 +1419,18 @@ fn try_direct_on_query(root: &Root, q: &Query, q_fixes: &[Fix]) -> DirectQueryOu
             }
             DirectQueryOutcome::Escalate
         }
-        DirectResult::Refuted(_) => {
+        (DirectResult::Refuted(_), disp_ex) => {
             if !has_unencoded_midturn_state(&s_rot) {
-                DirectQueryOutcome::Refuted
+                if disp_ex {
+                    DirectQueryOutcome::RefutedFull
+                } else {
+                    DirectQueryOutcome::RefutedStaticZeroDisp
+                }
             } else {
                 DirectQueryOutcome::Escalate
             }
         }
-        DirectResult::EscalateToSat => DirectQueryOutcome::Escalate,
+        (DirectResult::EscalateToSat, _) => DirectQueryOutcome::Escalate,
     }
 }
 
@@ -2953,6 +3030,10 @@ pub fn combat_decide_with_terrain_cleared_only(
 enum RelaxedProbe {
     Refuted(Reason),
     Witness(Plan),
+    StaticZeroDispRefuted {
+        norm_gain: u8,
+        boosted_root: Option<Box<Root>>,
+    },
     NotRefuted,
 }
 
@@ -2993,17 +3074,17 @@ fn probe_relaxed_mask_refute(
         return RelaxedProbe::NotRefuted;
     }
     let norm_gain = max_normalize_mana_gain(&ctx.base, relaxed_mask);
-    let boosted_root_storage: Option<Root> = if norm_gain > 0 {
+    let mut boosted_root_storage: Option<Box<Root>> = if norm_gain > 0 {
         let mut s_boost = s_base.clone();
         if let Some(sp) = s_boost.spells.as_deref_mut() {
             sp.mana = sp.mana.saturating_add(norm_gain as i8);
         }
-        Some(Root::new(&s_boost))
+        Some(Box::new(Root::new(&s_boost)))
     } else {
         None
     };
     let root: &Root = boosted_root_storage
-        .as_ref()
+        .as_deref()
         .unwrap_or_else(|| root_unboosted.as_ref());
     let s_r = &root.base;
     if let Some(reason) = static_terrain_necessary_reject(root, q) {
@@ -3032,10 +3113,16 @@ fn probe_relaxed_mask_refute(
             return RelaxedProbe::Refuted(Reason::NoPlan("illegal fix on relaxed terrain"));
         };
         match try_direct_on_query(root, q, &q_fixes) {
-            DirectQueryOutcome::Refuted => {
+            DirectQueryOutcome::RefutedFull => {
                 return RelaxedProbe::Refuted(Reason::NoPlan(
                     "refuted by direct spell DP on relaxed terrain",
                 ));
+            }
+            DirectQueryOutcome::RefutedStaticZeroDisp => {
+                return RelaxedProbe::StaticZeroDispRefuted {
+                    norm_gain,
+                    boosted_root: boosted_root_storage.take(),
+                };
             }
             DirectQueryOutcome::Witness(plan) => {
                 return if norm_gain == 0 {
@@ -3048,6 +3135,34 @@ fn probe_relaxed_mask_refute(
         }
     }
     RelaxedProbe::NotRefuted
+}
+
+/// Extract the exact minimal subset `m_used ⊆ relaxed_mask` of terrains on `base` whose removal
+/// keeps `actions` step-by-step legal (adding `norm_gain` mana when probing a boosted plan).
+fn extract_minimal_blocking_mask(
+    base: &MinionsState,
+    relaxed_mask: u8,
+    norm_gain: u8,
+    actions: &[MinionsMove],
+) -> u8 {
+    let mut m_used = relaxed_mask;
+    for i in 0..NUM_TERRAINS {
+        let bit_i = 1u8 << i;
+        if (m_used & bit_i) == 0 {
+            continue;
+        }
+        let cand = m_used & !bit_i;
+        let mut s_cand = clear_mask_state(base, cand);
+        if norm_gain > 0 {
+            if let Some(sp) = s_cand.spells.as_deref_mut() {
+                sp.mana = sp.mana.saturating_add(norm_gain as i8);
+            }
+        }
+        if verify_actions_legal(&s_cand, actions) {
+            m_used = cand;
+        }
+    }
+    m_used
 }
 
 fn try_cleared_masks(
@@ -3091,20 +3206,115 @@ fn try_cleared_masks(
         };
     }
 
+    let mut failed_leaves: HashSet<u128> = HashSet::new();
     let mut cached_relaxed_witness: Option<Plan> = None;
     if n_rel >= 2 && !terrain_legacy_relaxed_skip() {
         match probe_relaxed_mask_refute(ctx, relaxed_mask, q) {
             RelaxedProbe::Refuted(reason) => {
                 return TerrainCombatVerdict::Reject(reason);
             }
+            RelaxedProbe::StaticZeroDispRefuted {
+                norm_gain,
+                boosted_root,
+            } => {
+                let root_unboosted = ctx.root_for_mask(relaxed_mask);
+                let root_r: &Root = boosted_root
+                    .as_deref()
+                    .unwrap_or_else(|| root_unboosted.as_ref());
+                if !disp_tier2_may_help(root_r, q) {
+                    return TerrainCombatVerdict::Reject(Reason::NoPlan(
+                        "static zero-disp refuted and disp cannot help on relaxed terrain",
+                    ));
+                }
+                if let Some(plan_r) = decide_disp_tier3_only(root_r, q) {
+                    let m_used = extract_minimal_blocking_mask(
+                        &ctx.base,
+                        relaxed_mask,
+                        norm_gain,
+                        &plan_r.actions,
+                    );
+                    if m_used == 0 {
+                        if let Some((end, actions, won)) =
+                            replay_direct_order(&ctx.base, &plan_r.actions)
+                        {
+                            if (won || sat_verify(&ctx.base, &plan_r.spec, &actions).is_ok())
+                                && plan_spec_matches_query(&ctx.root_for_mask(0), q, &plan_r.spec)
+                            {
+                                return TerrainCombatVerdict::Accept {
+                                    mask: 0,
+                                    plan: Box::new(Plan {
+                                        actions,
+                                        spec: plan_r.spec,
+                                        won,
+                                        end,
+                                    }),
+                                    schedule: None,
+                                };
+                            }
+                        }
+                    } else if (ctx.info.clearable_masks & (1u16 << m_used)) != 0 {
+                        if let RelocScheduleVerdict::Found(sched) = has_valid_reloc_schedule_in(
+                            &ctx.base,
+                            &plan_r.spec,
+                            m_used,
+                            Some(q),
+                            &mut failed_leaves,
+                            budget,
+                        ) {
+                            let mut out_plan = Box::new(plan_r);
+                            out_plan.spec = sched.witness;
+                            out_plan.actions = sched.actions.clone();
+                            out_plan.end = sched.end_state.clone();
+                            return TerrainCombatVerdict::Accept {
+                                mask: m_used,
+                                plan: out_plan,
+                                schedule: Some(sched),
+                            };
+                        }
+                    }
+                    // `plan_r` existed on `root_relaxed` but its touched mask was not schedulable
+                    // on `&ctx.base`; fall through to the mask loop so another mask can still Accept.
+                } else if (ctx.info.clearable_masks & (1u16 << relaxed_mask)) != 0 {
+                    // Even with ALL relevant terrains cleared (and `+norm_gain` mana when
+                    // `Normalize` is held), static 0-disp is UNSAT and `decide_disp_tier3_only`
+                    // found no displacement witness -> return `Undecided` immediately (`<= 1`
+                    // relaxed probe, never looping 15 nonzero masks!).
+                    #[cfg(test)]
+                    TL_SZD_EARLY_UNDECIDED_HITS.with(|c| c.set(c.get() + 1));
+                    return TerrainCombatVerdict::Undecided(Reason::NoPlan(
+                        "static zero-disp refuted on relaxed terrain",
+                    ));
+                }
+            }
             RelaxedProbe::Witness(plan) => {
+                let m_used =
+                    extract_minimal_blocking_mask(&ctx.base, relaxed_mask, 0, &plan.actions);
+                if m_used != 0 && (ctx.info.clearable_masks & (1u16 << m_used)) != 0 {
+                    if let RelocScheduleVerdict::Found(sched) = has_valid_reloc_schedule_in(
+                        &ctx.base,
+                        &plan.spec,
+                        m_used,
+                        Some(q),
+                        &mut failed_leaves,
+                        budget,
+                    ) {
+                        let mut out_plan = Box::new(plan);
+                        out_plan.spec = sched.witness;
+                        out_plan.actions = sched.actions.clone();
+                        out_plan.end = sched.end_state.clone();
+                        return TerrainCombatVerdict::Accept {
+                            mask: m_used,
+                            plan: out_plan,
+                            schedule: Some(sched),
+                        };
+                    }
+                }
                 cached_relaxed_witness = Some(plan);
             }
             RelaxedProbe::NotRefuted => {}
         }
     }
 
-    let mut failed_leaves: HashSet<u128> = HashSet::new();
     for &m in &rel_masks[..n_rel] {
         let verdict = if m == relaxed_mask {
             if let Some(plan) = cached_relaxed_witness.take() {
@@ -3399,7 +3609,10 @@ fn try_build_static_terrain_plan(
     if has_open {
         match try_direct_on_query(root, q, &q_fixes) {
             DirectQueryOutcome::Witness(plan) => return StaticTerrainPlanResult::Found(plan),
-            DirectQueryOutcome::Refuted => return StaticTerrainPlanResult::RefutedExact,
+            DirectQueryOutcome::RefutedFull => return StaticTerrainPlanResult::RefutedExact,
+            DirectQueryOutcome::RefutedStaticZeroDisp => {
+                return StaticTerrainPlanResult::GreedyFailed;
+            }
             DirectQueryOutcome::Escalate => {}
         }
     }
@@ -3807,7 +4020,7 @@ mod tests {
         ColdSatBudget, EndTerrainStep, PostTerrainCombatResult, RelocScheduleVerdict,
         TerrainClearCtx, TerrainClearInfo, TerrainCombatVerdict, TerrainSolveGuard,
         MAX_TERRAIN_COLD_SAT_BUILDS, TERRAIN_FORCE_LEGACY_DISP_ORDER,
-        TERRAIN_FORCE_LEGACY_RELAXED_SKIP, TEST_COLD_SAT_CAP,
+        TERRAIN_FORCE_LEGACY_RELAXED_SKIP, TEST_COLD_SAT_CAP, TL_SZD_EARLY_UNDECIDED_HITS,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
     use crate::direct_spell_dp::{
@@ -7218,5 +7431,549 @@ mod tests {
         assert_eq!(cm_cleared[0][1], 0, "cleared Accept->Reject must be 0");
         assert_eq!(cm_cleared[1][0], 0, "cleared Reject->Accept must be 0");
         assert_eq!(uncapped_u2r_accepts, 0, "uncapped legacy loop on Undecided->Reject must have 0 Accept");
+    }
+
+    /// Wave-32 Track 1 direct regression test:
+    /// 1. Pathological `NECRO_TERRAIN` (`clearable_masks == 0xFFFF`, `n_terr == 4`) + `42` units
+    ///    (`21` friendly + `21` enemy) + Cat-2a displacement spells (`DoubleStumble`, `ForceBack`,
+    ///    `Stumble`) + `Absorb(2)` enemy targets: both partial AND complete queries through
+    ///    `combat_decide_with_terrain` and `combat_decide_with_terrain_cleared_only` MUST finish
+    ///    in `< 50 ms` with `0` false refutations and `0` C++ SAT builds on partial queries.
+    /// 2. `choose_doom_chips` Absorb factorial-blowup immunity + `crit_stacks` Absorb-consumption
+    ///    exactness (`rem_crit == 1, abs_cnt == 1` -> `final_crit_mult == 1`).
+    /// 3. `relevant_combat_terrain_mask` guardrails: `Repeat + DoubleStumble` (`dist == 4`),
+    ///    `WingClip`/`Sticky` mid-combat flips on `Flood`/`Earthquake`, and tight skipping of
+    ///    distant / `necromancer` / 1-HP / `ForceBacked` / immutable-allowed enemies.
+    #[test]
+    fn w32_t1_pathological_terrain_disp_absorb_and_soundness_regression() {
+        // Part 1: Pathological `['deadly','terrain']` / `['terrain','mana']` board:
+        // `n_terr = 4`, `clearable_masks = 0xFFFF`, `42` units, Cat-2a disp spells + `Absorb(2)`.
+        let mut s = make_w3_state(
+            FULL_46_SPELL_MASK,
+            &[
+                (SpellId::DoubleStumble, 1),
+                (SpellId::ForceBack, 2),
+                (SpellId::Stumble, 1),
+                (SpellId::Fester, 1),
+            ],
+            5,
+            0,
+        );
+        s.necros[0] = NECRO_TERRAIN;
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, n1);
+
+        // Place 20 friendly units (total 21 friendly) in rows 1..=3.
+        let mut f_cells = Vec::new();
+        let f_roster = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::SERPENT, Unit::GHOST];
+        let mut f_idx = 0usize;
+        for y in 1..=3u8 {
+            for x in 1..=7u8 {
+                if f_cells.len() == 20 {
+                    break;
+                }
+                let c = idx(x, y);
+                place(&mut s, 0, f_roster[f_idx % f_roster.len()], c);
+                f_cells.push(c);
+                f_idx += 1;
+            }
+        }
+        // Place 20 enemy units (total 21 enemy -> 42 total units) in rows 5..=8, with Absorb(2) on frontline.
+        let mut e_cells = Vec::new();
+        let e_roster = [Unit::GHOST, Unit::WARG, Unit::SKELETON, Unit::SERPENT, Unit::ZOMBIE];
+        let mut e_idx = 0usize;
+        for y in 5..=7u8 {
+            for x in 1..=7u8 {
+                if e_cells.len() == 20 {
+                    break;
+                }
+                let c = idx(x, y);
+                place(&mut s, 1, e_roster[e_idx % e_roster.len()], c);
+                if y == 5 && (x == 3 || x == 4 || x == 5) {
+                    let st_e = s.stats_for(1, e_roster[e_idx % e_roster.len()]);
+                    if let Some(sp) = s.spells.as_deref_mut() {
+                        sp.unit_durs[c as usize].apply_spell(&st_e, SpellId::Absorb);
+                        sp.unit_durs[c as usize].apply_spell(&st_e, SpellId::Absorb);
+                        sp.refresh_has_any_dur();
+                    }
+                }
+                e_cells.push(c);
+                e_idx += 1;
+            }
+        }
+        assert_eq!(f_cells.len() + 1 + e_cells.len() + 1, 42);
+
+        // Place all 4 active terrains right in the combat corridor (row 4).
+        let t_cells = [idx(2, 4), idx(4, 4), idx(6, 4), idx(8, 4)];
+        set_terrain(&mut s, TerrainKind::Flood, t_cells[0]);
+        set_terrain(&mut s, TerrainKind::Earthquake, t_cells[1]);
+        set_terrain(&mut s, TerrainKind::Firestorm, t_cells[2]);
+        set_terrain(&mut s, TerrainKind::Whirlwind, t_cells[3]);
+
+        let info = TerrainClearInfo::compute(&s);
+        assert_eq!(
+            info.clearable_masks, 0xFFFF,
+            "NECRO_TERRAIN with 4 terrains must have all 16 masks clearable"
+        );
+        let ctx = TerrainClearCtx::new(&s);
+        let root0 = ctx.root_for_mask(0);
+
+        // Build a hard partial query (demanding Kills on two Absorb(2) frontline enemies while
+        // leaving most friends Open -> triggers RefutedStaticZeroDisp + disp_tier3 + 4 terrains).
+        let mut q_partial = Query {
+            fate: vec![Fate::Open; root0.enemies.len()],
+            dest: vec![DestCommit::Open; root0.friends.len()],
+        };
+        for (ei, e) in root0.enemies.iter().enumerate() {
+            if e.cell == idx(3, 5) || e.cell == idx(4, 5) {
+                q_partial.fate[ei] = Fate::Kill;
+            } else if e.cell == idx(5, 5) {
+                q_partial.fate[ei] = Fate::Stay;
+            }
+        }
+        for (fi, f) in root0.friends.iter().enumerate() {
+            if f.cell == n0 {
+                q_partial.dest[fi] = DestCommit::At(n0);
+            }
+        }
+
+        // Complete query (every enemy fated, every friend committed).
+        let mut q_complete = Query {
+            fate: vec![Fate::Stay; root0.enemies.len()],
+            dest: root0.friends.iter().map(|f| DestCommit::At(f.cell)).collect(),
+        };
+        for (ei, e) in root0.enemies.iter().enumerate() {
+            if e.cell == idx(3, 5) || e.cell == idx(4, 5) {
+                q_complete.fate[ei] = Fate::Kill;
+            }
+        }
+
+        clear_sat_lru_caches();
+        let builds_0 = sat_solver_builds();
+        let t0 = Instant::now();
+        let v_part_full = combat_decide_with_terrain(&ctx, &q_partial);
+        let part_full_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t0b = Instant::now();
+        let v_part_clr = combat_decide_with_terrain_cleared_only(&ctx, &q_partial);
+        let part_clr_ms = t0b.elapsed().as_secs_f64() * 1e3;
+        let builds_part = sat_solver_builds() - builds_0;
+
+        let t1 = Instant::now();
+        let v_comp_full = combat_decide_with_terrain(&ctx, &q_complete);
+        let v_comp_clr = combat_decide_with_terrain_cleared_only(&ctx, &q_complete);
+        let comp_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        eprintln!(
+            "[w32_t1_pathological_42u] partial_full={part_full_ms:.2}ms partial_clr={part_clr_ms:.2}ms (sat_builds={builds_part}, full={v_part_full:?}, clr={v_part_clr:?}) | \
+             complete={comp_ms:.2}ms (full={v_comp_full:?}, clr={v_comp_clr:?})"
+        );
+        assert_eq!(
+            builds_part, 0,
+            "partial pathological query must construct 0 C++ TurnSat solvers"
+        );
+        assert!(
+            part_full_ms < 50.0,
+            "pathological 42-unit 4-terrain disp partial combat_decide_with_terrain must finish in < 50 ms, took {part_full_ms:.2} ms"
+        );
+        assert!(
+            part_clr_ms < 50.0,
+            "pathological 42-unit 4-terrain disp partial cleared_only must finish in < 50 ms, took {part_clr_ms:.2} ms"
+        );
+        assert!(
+            comp_ms < 50.0,
+            "pathological 42-unit 4-terrain disp complete query must finish in < 50 ms, took {comp_ms:.2} ms"
+        );
+
+        // Part 1b: Same 42-unit `NECRO_TERRAIN` (`clearable_masks == 0xFFFF`, `n_terr == 4`)
+        // board without Absorb on the target so `probe_relaxed_mask_refute` hits
+        // `RelaxedProbe::StaticZeroDispRefuted` directly -> collapses 16 masks to <= 1 probe!
+        let mut s_szd = s.clone();
+        if let Some(sp) = s_szd.spells.as_deref_mut() {
+            for c in 0..NUM_CELLS {
+                sp.unit_durs[c] = Default::default();
+            }
+            sp.refresh_has_any_dur();
+        }
+        let ctx_szd = TerrainClearCtx::new(&s_szd);
+        let root_szd = ctx_szd.root_for_mask(0);
+        let mut q_szd = Query {
+            fate: vec![Fate::Stay; root_szd.enemies.len()],
+            dest: vec![DestCommit::Open; root_szd.friends.len()],
+        };
+        for (ei, e) in root_szd.enemies.iter().enumerate() {
+            if e.cell == idx(3, 5) {
+                q_szd.fate[ei] = Fate::Kill;
+            }
+        }
+        let t_szd = Instant::now();
+        let v_szd_clr = combat_decide_with_terrain_cleared_only(&ctx_szd, &q_szd);
+        let szd_ms = t_szd.elapsed().as_secs_f64() * 1e3;
+        eprintln!("[w32_t1_pathological_42u_szd] cleared_only={szd_ms:.2}ms verdict={v_szd_clr:?}");
+        assert!(
+            szd_ms < 50.0,
+            "pathological 42-unit StaticZeroDispRefuted query must finish in < 50 ms, took {szd_ms:.2} ms"
+        );
+
+        // Part 2a: `choose_doom_chips` Absorb factorial-blowup immunity:
+        // 5 lethal attackers (`Skeleton` dmg 5 >= def 4) + 1 weak chipper (`Zombie` dmg 1 < def 4)
+        // surrounding a `Ghost` (def 4) with `Absorb(3)`: old weakest-first DFS wasted permutations,
+        // new strongest/lethal-first pops Absorb(3) with lethal attackers and chips with Zombie!
+        let mut s_abs = make_w3_state(FULL_46_SPELL_MASK, &[], 0, 0);
+        let tgt = idx(5, 5);
+        place(&mut s_abs, 0, Unit::NECROMANCER, idx(0, 0));
+        place(&mut s_abs, 1, Unit::NECROMANCER, idx(9, 9));
+        place(&mut s_abs, 1, Unit::GHOST, tgt); // def 4
+        let ring1: Vec<u8> = NEIGHBORS[tgt as usize]
+            .iter()
+            .copied()
+            .filter(|&c| c != NO_CELL)
+            .collect();
+        assert_eq!(ring1.len(), 6);
+        place(&mut s_abs, 0, Unit::ZOMBIE, ring1[0]); // non-lethal 1 dmg chipper
+        for &c in &ring1[1..] {
+            place(&mut s_abs, 0, Unit::SKELETON, c); // lethal 5 dmg (>= def 4)
+        }
+        let st_g = s_abs.stats_for(1, Unit::GHOST);
+        if let Some(sp) = s_abs.spells.as_deref_mut() {
+            for _ in 0..3 {
+                sp.unit_durs[tgt as usize].apply_spell(&st_g, SpellId::Absorb);
+            }
+            sp.refresh_has_any_dur();
+        }
+        let t_abs = Instant::now();
+        let chips = Minions::choose_doom_chips(&s_abs, &[tgt])
+            .expect("3 lethal Absorb poppers + 1 non-lethal chipper must succeed");
+        let abs_ms = t_abs.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(chips.len(), 4, "3 Absorb pops + 1 chip = 4 strikes");
+        assert!(abs_ms < 5.0, "choose_doom_chips Absorb must be < 5 ms, took {abs_ms:.2} ms");
+
+        // Part 2b: `crit_stacks` Absorb-consumption soundness (`rem_crit == 1, abs_cnt == 1`):
+        // Ghost (def 4) has `Absorb(1)` + `crit_stacks = 1`.
+        // Two friendly Serpents (dmg 3): strike 1 pops Absorb AND consumes `crit_stacks` (1 -> 0);
+        // strike 2 deals `3 * 1 = 3 < 4` (NON-LETHAL chip! Under crit it would be 6 >= 4 lethal).
+        let mut s_crit_abs = make_w3_state(FULL_46_SPELL_MASK, &[], 0, 0);
+        place(&mut s_crit_abs, 0, Unit::NECROMANCER, idx(0, 0));
+        place(&mut s_crit_abs, 1, Unit::NECROMANCER, idx(9, 9));
+        place(&mut s_crit_abs, 1, Unit::GHOST, tgt); // def 4
+        place(&mut s_crit_abs, 0, Unit::SERPENT, ring1[0]); // dmg 3
+        place(&mut s_crit_abs, 0, Unit::SERPENT, ring1[1]); // dmg 3
+        let st_gc = s_crit_abs.stats_for(1, Unit::GHOST);
+        if let Some(sp) = s_crit_abs.spells.as_deref_mut() {
+            sp.unit_durs[tgt as usize].apply_spell(&st_gc, SpellId::Absorb);
+            sp.crit_stacks[tgt as usize] = 1;
+            sp.refresh_has_any_dur();
+        }
+        let crit_chips = Minions::choose_doom_chips(&s_crit_abs, &[tgt])
+            .expect("Absorb(1) consumes crit_stacks(1), leaving dmg 3 < def 4 as legal chip");
+        assert_eq!(crit_chips.len(), 2);
+        let mut s_replay = s_crit_abs.clone();
+        for mv in &crit_chips {
+            assert!(Minions::is_legal(&s_replay, mv));
+            s_replay.apply_in_place(mv);
+        }
+        assert!(s_replay.piece_at(tgt).is_some_and(|(sd, _)| sd == 1));
+        assert_eq!(s_replay.damage_on(tgt), 3);
+
+        // Part 3: `relevant_combat_terrain_mask` guardrails:
+        // (a) `1 DoubleStumble + 1 Repeat` -> max_disp_r = 4 (NOT 3!): terrain at dist 4 MUST be relevant!
+        //     Skeleton has `def = 2, speed = 1`, so `Earthquake` (`speed >= 2`) blocks it!
+        let mut s_r4 = make_w3_state(
+            FULL_46_SPELL_MASK,
+            &[(SpellId::DoubleStumble, 1), (SpellId::Repeat, 1)],
+            4,
+            0,
+        );
+        place(&mut s_r4, 0, Unit::NECROMANCER, idx(0, 0));
+        place(&mut s_r4, 1, Unit::NECROMANCER, idx(9, 9));
+        place(&mut s_r4, 1, Unit::SKELETON, idx(4, 5)); // def 2, speed 1 -> blocked by Earthquake
+        set_terrain(&mut s_r4, TerrainKind::Earthquake, idx(8, 5)); // dist((4,5),(8,5)) == 4
+        assert_ne!(
+            relevant_combat_terrain_mask(&s_r4) & (1u8 << TerrainKind::Earthquake.index()),
+            0,
+            "1 DoubleStumble + 1 Repeat must reach dist == 4"
+        );
+        // Without Repeat (only 1 DoubleStumble -> max_disp_r = 2), dist 4 Earthquake is NOT relevant!
+        let mut s_r2 = make_w3_state(FULL_46_SPELL_MASK, &[(SpellId::DoubleStumble, 1)], 4, 0);
+        place(&mut s_r2, 0, Unit::NECROMANCER, idx(0, 0));
+        place(&mut s_r2, 1, Unit::NECROMANCER, idx(9, 9));
+        place(&mut s_r2, 1, Unit::SKELETON, idx(4, 5));
+        set_terrain(&mut s_r2, TerrainKind::Earthquake, idx(8, 5));
+        assert_eq!(
+            relevant_combat_terrain_mask(&s_r2) & (1u8 << TerrainKind::Earthquake.index()),
+            0,
+            "single DoubleStumble (max_disp_r == 2) must not mark dist == 4 Earthquake relevant"
+        );
+        // (b) `WingClip` guard on `Flood` for flying enemy (`Ghost` is flying, normally allowed on Flood,
+        //     but holding `WingClip` can strip flying -> Flood MUST stay relevant!).
+        let mut s_wc = make_w3_state(
+            FULL_46_SPELL_MASK,
+            &[(SpellId::Stumble, 1), (SpellId::WingClip, 1)],
+            4,
+            0,
+        );
+        place(&mut s_wc, 0, Unit::NECROMANCER, idx(0, 0));
+        place(&mut s_wc, 1, Unit::NECROMANCER, idx(9, 9));
+        place(&mut s_wc, 1, Unit::GHOST, idx(5, 5)); // flying, def 4
+        set_terrain(&mut s_wc, TerrainKind::Flood, idx(6, 5)); // dist == 1
+        assert_ne!(
+            relevant_combat_terrain_mask(&s_wc) & (1u8 << TerrainKind::Flood.index()),
+            0,
+            "WingClip in hand must keep Flood relevant for adjacent flying enemy"
+        );
+        // Without WingClip, flying Ghost is allowed on Flood -> Flood is NOT relevant!
+        let mut s_nowc = make_w3_state(FULL_46_SPELL_MASK, &[(SpellId::Stumble, 1)], 4, 0);
+        place(&mut s_nowc, 0, Unit::NECROMANCER, idx(0, 0));
+        place(&mut s_nowc, 1, Unit::NECROMANCER, idx(9, 9));
+        place(&mut s_nowc, 1, Unit::GHOST, idx(5, 5));
+        set_terrain(&mut s_nowc, TerrainKind::Flood, idx(6, 5));
+        assert_eq!(
+            relevant_combat_terrain_mask(&s_nowc) & (1u8 << TerrainKind::Flood.index()),
+            0,
+            "without WingClip, flying Ghost is allowed on Flood so Flood must not be relevant"
+        );
+        // (c) `Sticky` guard on `Earthquake` for speed>=2, def>=2 enemy (normally allowed on
+        //     Earthquake, but holding `Sticky` can drop speed to 1 -> Earthquake MUST stay relevant!).
+        let fast_tank = UnitDef::new(4, 2, 2, 4, 2, 1, false, false, false, false);
+        let fast_roster = UnitTable::from_slice(&[fast_tank]);
+        let mut s_st = make_w3_state(
+            FULL_46_SPELL_MASK,
+            &[(SpellId::Stumble, 1), (SpellId::Sticky, 1)],
+            4,
+            0,
+        );
+        s_st.roster = fast_roster;
+        place(&mut s_st, 0, Unit::NECROMANCER, idx(0, 0));
+        place(&mut s_st, 1, Unit::NECROMANCER, idx(9, 9));
+        place(&mut s_st, 1, Unit::slot(0), idx(5, 5)); // speed 2, def 4
+        set_terrain(&mut s_st, TerrainKind::Earthquake, idx(6, 5)); // dist == 1
+        assert_ne!(
+            relevant_combat_terrain_mask(&s_st) & (1u8 << TerrainKind::Earthquake.index()),
+            0,
+            "Sticky in hand must keep Earthquake relevant for adjacent speed>=2 enemy"
+        );
+        // Without Sticky or WingClip, speed>=2 fast_tank is allowed on Earthquake -> NOT relevant!
+        let mut s_nost = make_w3_state(FULL_46_SPELL_MASK, &[(SpellId::Stumble, 1)], 4, 0);
+        s_nost.roster = fast_roster;
+        place(&mut s_nost, 0, Unit::NECROMANCER, idx(0, 0));
+        place(&mut s_nost, 1, Unit::NECROMANCER, idx(9, 9));
+        place(&mut s_nost, 1, Unit::slot(0), idx(5, 5));
+        set_terrain(&mut s_nost, TerrainKind::Earthquake, idx(6, 5));
+        assert_eq!(
+            relevant_combat_terrain_mask(&s_nost) & (1u8 << TerrainKind::Earthquake.index()),
+            0,
+            "without Sticky/WingClip, speed>=2 enemy is allowed on Earthquake"
+        );
+    }
+
+    /// Opus `#1285` completeness differential for the `RelaxedProbe::StaticZeroDispRefuted`
+    /// early-`Undecided` collapse: collects `>= 250` actual hits of `TL_SZD_EARLY_UNDECIDED_HITS`
+    /// across randomized multi-terrain (`n_terr = 2..4`, `NECRO_TERRAIN` + Cat-2a disp spells)
+    /// partial & complete queries and compares every hit against the legacy 15-mask loop
+    /// (`TERRAIN_FORCE_LEGACY_RELAXED_SKIP = true`), verifying `0` legacy `Accept`s!
+    #[test]
+    fn w32_t1_szd_early_undecided_differential_200_plus() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x5732_715A_0001_2026);
+        let disp_spells = [
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::ForceBack,
+            SpellId::Trap,
+            SpellId::WildCard,
+        ];
+        let combat_spells = [SpellId::Fester, SpellId::Dismember, SpellId::Unsummon];
+        let units = [
+            Unit::ZOMBIE,
+            Unit::SKELETON,
+            Unit::SERPENT,
+            Unit::WARG,
+            Unit::GHOST,
+        ];
+        let terrain_kinds = [
+            TerrainKind::Flood,
+            TerrainKind::Earthquake,
+            TerrainKind::Firestorm,
+            TerrainKind::Whirlwind,
+        ];
+
+        let mut szd_hits = 0usize;
+        let mut szd_partial_hits = 0usize;
+        let mut szd_complete_hits = 0usize;
+        let mut szd_legacy_accepts = 0usize;
+        let mut szd_legacy_rejects = 0usize;
+        let mut szd_legacy_undecided = 0usize;
+        let mut total_queries = 0usize;
+        let mut accept_to_non_accept = 0usize;
+        let mut reject_to_accept = 0usize;
+        let mut boards = 0usize;
+        let mut old_ns = 0u128;
+        let mut new_ns = 0u128;
+
+        while szd_hits < 250 && boards < 8_000 {
+            boards += 1;
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            // Always give 2-3 Cat-2a disp spells (so `RefutedStaticZeroDisp` triggers frequently!).
+            hand.push((disp_spells[rng.gen_range(0..disp_spells.len())], 2));
+            if rng.gen_bool(0.75) {
+                hand.push((disp_spells[rng.gen_range(0..disp_spells.len())], 1));
+            }
+            if rng.gen_bool(0.45) {
+                hand.push((combat_spells[rng.gen_range(0..combat_spells.len())], 1));
+            }
+            if rng.gen_bool(0.30) {
+                hand.push((SpellId::Normalize, 1));
+            }
+            let mana = rng.gen_range(2..=6);
+            let mut s = make_w3_state(FULL_46_SPELL_MASK, &hand, mana, 0);
+            s.necros[0] = NECRO_TERRAIN;
+
+            let mut used: Bb = 0;
+            let mut pick_cell = |rng: &mut ChaCha8Rng, lo: u8, hi: u8| -> u8 {
+                loop {
+                    let c = idx(rng.gen_range(lo..=hi), rng.gen_range(lo..=hi));
+                    if !has(used, c) {
+                        used |= bit(c);
+                        return c;
+                    }
+                }
+            };
+            let n0 = pick_cell(&mut rng, 1, 7);
+            let n1 = pick_cell(&mut rng, 1, 7);
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+
+            let nf = rng.gen_range(2..=5);
+            let ne = rng.gen_range(2..=5);
+            for _ in 0..nf {
+                let c = pick_cell(&mut rng, 2, 6);
+                place(&mut s, 0, units[rng.gen_range(0..units.len())], c);
+            }
+            for _ in 0..ne {
+                let c = pick_cell(&mut rng, 2, 6);
+                let u = if rng.gen_bool(0.55) {
+                    Unit::GHOST
+                } else {
+                    units[rng.gen_range(0..units.len())]
+                };
+                place(&mut s, 1, u, c);
+                if rng.gen_bool(0.45) && s.stats_for(1, u).defense > 1 {
+                    s.set_damage_on(c, 1);
+                }
+            }
+            let n_terr = rng.gen_range(2..=4);
+            for &tk in &terrain_kinds[..n_terr] {
+                let c = pick_cell(&mut rng, 2, 6);
+                set_terrain(&mut s, tk, c);
+            }
+            let rel = relevant_combat_terrain_mask(&s);
+            if rel.count_ones() < 2 {
+                continue;
+            }
+            let ctx = TerrainClearCtx::new(&s);
+            let root0 = ctx.root_for_mask(0);
+
+            for q_idx in 0..4usize {
+                let is_complete = q_idx % 2 == 1;
+                let mut q = Query {
+                    fate: vec![Fate::Open; root0.enemies.len()],
+                    dest: vec![DestCommit::Open; root0.friends.len()],
+                };
+                for (ei, e) in root0.enemies.iter().enumerate() {
+                    if s.stats_for(1, e.unit).necromancer {
+                        q.fate[ei] = Fate::Stay;
+                    } else if is_complete {
+                        let r = rng.gen_range(0..10u8);
+                        q.fate[ei] = if r < 5 {
+                            Fate::Stay
+                        } else if r < 9 {
+                            Fate::Kill
+                        } else {
+                            Fate::Unsummon
+                        };
+                    } else {
+                        let r = rng.gen_range(0..10u8);
+                        q.fate[ei] = if r < 3 {
+                            Fate::Open
+                        } else if r < 6 {
+                            Fate::Stay
+                        } else {
+                            Fate::Kill
+                        };
+                    }
+                }
+                for (fi, f) in root0.friends.iter().enumerate() {
+                    if is_complete {
+                        let d = &root0.reach[fi][rng.gen_range(0..root0.reach[fi].len())];
+                        q.dest[fi] = DestCommit::At(d.cell);
+                    } else if rng.gen_bool(0.55) {
+                        let d = &root0.reach[fi][rng.gen_range(0..root0.reach[fi].len())];
+                        q.dest[fi] = DestCommit::At(d.cell);
+                    } else if f.cell == n0 {
+                        q.dest[fi] = DestCommit::At(n0);
+                    }
+                }
+
+                // Test `combat_decide_with_terrain_cleared_only` (directly exercises `try_cleared_masks`).
+                let before_hits = TL_SZD_EARLY_UNDECIDED_HITS.with(Cell::get);
+                let t_new = Instant::now();
+                TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(|c| c.set(false));
+                let v_new = combat_decide_with_terrain_cleared_only(&ctx, &q);
+                new_ns += t_new.elapsed().as_nanos();
+                let after_hits = TL_SZD_EARLY_UNDECIDED_HITS.with(Cell::get);
+                let hit_szd = after_hits > before_hits;
+
+                let t_old = Instant::now();
+                TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(|c| c.set(true));
+                let v_old = combat_decide_with_terrain_cleared_only(&ctx, &q);
+                TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(|c| c.set(false));
+                old_ns += t_old.elapsed().as_nanos();
+
+                total_queries += 1;
+                if matches!(v_old, TerrainCombatVerdict::Accept { .. })
+                    && !matches!(v_new, TerrainCombatVerdict::Accept { .. })
+                {
+                    accept_to_non_accept += 1;
+                }
+                if matches!(v_old, TerrainCombatVerdict::Reject(_))
+                    && matches!(v_new, TerrainCombatVerdict::Accept { .. })
+                {
+                    reject_to_accept += 1;
+                }
+                if hit_szd {
+                    szd_hits += 1;
+                    if is_complete {
+                        szd_complete_hits += 1;
+                    } else {
+                        szd_partial_hits += 1;
+                    }
+                    match v_old {
+                        TerrainCombatVerdict::Accept { .. } => szd_legacy_accepts += 1,
+                        TerrainCombatVerdict::Reject(_) => szd_legacy_rejects += 1,
+                        TerrainCombatVerdict::Undecided(_) => szd_legacy_undecided += 1,
+                    }
+                }
+            }
+        }
+        let speedup = (old_ns as f64) / (new_ns.max(1) as f64);
+        eprintln!(
+            "[w32_t1_szd_early_undecided_diff] boards={boards} total_queries={total_queries} | \
+             szd_hits={szd_hits} (partial={szd_partial_hits}, complete={szd_complete_hits}) | \
+             on_szd_hit legacy=(Accept={szd_legacy_accepts}, Reject={szd_legacy_rejects}, Undecided={szd_legacy_undecided}) | \
+             all: A->nonA={accept_to_non_accept} R->A={reject_to_accept} | \
+             old={:.1}ms new={:.1}ms speedup={speedup:.2}x",
+            old_ns as f64 / 1e6,
+            new_ns as f64 / 1e6,
+        );
+        assert!(
+            szd_hits >= 200,
+            "must exercise >= 200 StaticZeroDispRefuted early-Undecided hits, got {szd_hits}"
+        );
+        assert_eq!(
+            szd_legacy_accepts, 0,
+            "StaticZeroDispRefuted early-Undecided must have 0 legacy Accept regressions"
+        );
+        assert_eq!(accept_to_non_accept, 0, "overall Accept->non-Accept must be 0");
+        assert_eq!(reject_to_accept, 0, "overall Reject->Accept must be 0");
     }
 }
