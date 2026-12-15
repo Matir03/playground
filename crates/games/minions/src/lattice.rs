@@ -20014,7 +20014,17 @@ impl Lattice {
     /// The nodes passed get the base's log prior for the kid taken until
     /// they are expanded. `cur` ends on the last node reached. The commits
     /// made (0: `n` has no live kid).
+    #[cfg(test)]
     fn quick_commit(&mut self, n: u32, cur: &mut Cursor, drop_dead_node: bool) -> Result<u64> {
+        Ok(self.quick_commit_ex(n, cur, drop_dead_node)?.0)
+    }
+
+    fn quick_commit_ex(
+        &mut self,
+        n: u32,
+        cur: &mut Cursor,
+        drop_dead_node: bool,
+    ) -> Result<(u64, bool)> {
         if self.canon_at(&self.nodes[n as usize]) {
             self.ensure_state(n);
         }
@@ -20084,7 +20094,9 @@ impl Lattice {
         plan: Vec<(u8, u8, f32)>,
         drop_dead_node: bool,
     ) -> Result<u64> {
-        self.quick_commit_plan_slice(n, cur, &plan, false, drop_dead_node)
+        Ok(self
+            .quick_commit_plan_slice(n, cur, &plan, false, drop_dead_node)?
+            .0)
     }
 
     /// [`Self::quick_commit_plan`]; `resume`: the rest of a halted chain (not counted as a new chain).
@@ -20095,7 +20107,7 @@ impl Lattice {
         plan: Vec<(u8, u8, f32)>,
         resume: bool,
         drop_dead_node: bool,
-    ) -> Result<u64> {
+    ) -> Result<(u64, bool)> {
         self.quick_commit_plan_slice(n, cur, &plan, resume, drop_dead_node)
     }
 
@@ -20591,9 +20603,10 @@ impl Lattice {
         plan: &[(u8, u8, f32)],
         resume: bool,
         drop_dead_node: bool,
-    ) -> Result<u64> {
+    ) -> Result<(u64, bool)> {
         let mut x = n;
         let mut commits = 0;
+        let mut dropped_dead = false;
         for (i, &(var, choice, logp)) in plan.iter().enumerate() {
             let xn = &self.nodes[x as usize];
             if xn.kind != Kind::Inner {
@@ -20665,12 +20678,14 @@ impl Lattice {
             let c = self.child(x, k)?;
             self.ensure_dead_kid_dropped(x, k, c, drop_dead_node)?;
             if self.dead_stub != NONE && c == self.dead_stub {
+                dropped_dead = true;
                 break;
             }
             if c == x
                 || (cur.path.len() >= 64 && cur.path.iter().any(|&(anc, _)| anc == c))
             {
                 self.drop_dead_lazy_kid(x, k)?;
+                dropped_dead = true;
                 break;
             }
             let step_lp = self.nodes[x as usize].kids[k].logp;
@@ -20683,7 +20698,7 @@ impl Lattice {
         }
         self.stats.quick_commits += commits;
         cur.at = x;
-        Ok(commits)
+        Ok((commits, dropped_dead))
     }
 
     /// The user's NNUE completion (2026-11-04): from `x0`, where a quick chain ran out of certainty, walk to a
@@ -20838,9 +20853,15 @@ impl Lattice {
                 let rest = take(&mut cur.plan_rest);
                 let drop_dead_node = (!cur.yield_on_taken_burst && !cur.follow_exhausted)
                     || dead_in_call > NONFOLLOW_DEAD_BURST;
-                self.quick_commit_plan_r(n, cur, rest, true, drop_dead_node)?;
-                cur.fresh = Some(true);
-                cur.chained = true;
+                let (commits, dropped_dead) =
+                    self.quick_commit_plan_r(n, cur, rest, true, drop_dead_node)?;
+                if commits == 0 && dropped_dead && cur.halt == 0 {
+                    cur.fresh = None;
+                    cur.chained = false;
+                } else {
+                    cur.fresh = Some(true);
+                    cur.chained = true;
+                }
                 if cur.halt != 0 {
                     return Ok(halt_need(cur));
                 }
@@ -21196,9 +21217,23 @@ impl Lattice {
                     if fresh {
                         let drop_dead_node = (!cur.yield_on_taken_burst && !cur.follow_exhausted)
                             || dead_in_call > NONFOLLOW_DEAD_BURST;
-                        if self.quick_commit(n, cur, drop_dead_node)? == 0 && cur.halt == 0 {
-                            KSITE.with(|c| c.set(3));
-                            self.kill(n)?;
+                        let (commits, dropped_dead) =
+                            self.quick_commit_ex(n, cur, drop_dead_node)?;
+                        if commits == 0 && cur.halt == 0 {
+                            if self.nodes[n as usize].kind != Kind::Dead {
+                                if dropped_dead && !self.has_dead_var(n) {
+                                    if self.rooted_dead_lazy_cap > 0
+                                        && self.stats.dead_lazy_probes >= self.rooted_dead_lazy_cap
+                                    {
+                                        self.move_vl(cur, NONE);
+                                        return Ok(Need::Dead);
+                                    }
+                                    cur.fresh = None;
+                                    continue;
+                                }
+                                KSITE.with(|c| c.set(3));
+                                self.kill(n)?;
+                            }
                         }
                         // The node reached is the next base.
                         cur.fresh = Some(true);
@@ -55105,5 +55140,163 @@ mod w34_t2_tests {
             v: 0.0,
             node: NONE,
         };
+    }
+
+    #[test]
+    fn w34_t2_quick_commit_lazy_dead_first_kid_preserves_live_node() {
+        // Regression for Opus #1381: on a sync lattice (`async_prep = false`) with `quick = true`,
+        // when expanded node `n` (even root `0` with `take_mode = false`!) has >= 2 live kids and
+        // the greedy first kid in `quick_plan` hits `dead_stub` at step `i == 0` (`commits == 0`),
+        // `advance` MUST drop only that dead kid and keep `n` alive as `Kind::Inner` (never
+        // triggering `KSITE 3 -> self.kill(n)` or bailing with "the lattice's root is a dead end").
+        let _lazy_guard = LazyGuard(set_lazy_witness_test_override(Some(true)));
+
+        // 1. Pre-linked `dead_stub` on greedy first kid of expanded root `0` (`quick = true`, `take_mode = false`):
+        let mut rng = ChaCha8Rng::seed_from_u64(34_1381);
+        let s = random_opening(16, 1.0884, &mut rng).0;
+        let st = StepState::begin(&s, 34_1381);
+        let mut lat = Lattice::new_unpooled(st).unwrap();
+        lat.quick = true;
+        lat.async_prep = false;
+        lat.take_mode = false;
+        assert!(lat.prepare(0).unwrap());
+        let nk = lat.nodes[0].kids.len();
+        // Find a variable with >= 2 kids so dropping the greedy kid leaves root alive.
+        let (k_greedy, k_live, v_pick) = (0..nk)
+            .find_map(|i| {
+                let vi = lat.nodes[0].kids[i].var;
+                ((i + 1)..nk)
+                    .find(|&j| lat.nodes[0].kids[j].var == vi)
+                    .map(|j| (i, j, vi))
+            })
+            .expect("opening root must have a variable with >= 2 kids");
+        let mut logits = vec![-10.0f32; nk];
+        logits[k_greedy] = 20.0;
+        logits[k_live] = 5.0;
+        lat.feed_expand(
+            0,
+            &ExpandOut {
+                logits,
+                values: vec![0.5; nk],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        // Restrict `kvars` to `v_pick` with only `k_greedy` and `k_live` live; wire `k_greedy`
+        // to `dead_stub` with `dead = false` so `quick_commit` hits `dead_stub` at `i == 0`!
+        lat.nodes[0].kvars = kbit(v_pick);
+        for i in 0..nk {
+            if i != k_greedy && i != k_live {
+                lat.nodes[0].kids[i].dead = true;
+            }
+        }
+        let stub = lat.dead_stub_id();
+        lat.nodes[0].kids[k_greedy].node = stub;
+        lat.nodes[0].kids[k_greedy].dead = false;
+
+        let mut cur = Cursor::at(0, 0.0);
+        let need = lat
+            .advance(&mut cur, 1.5)
+            .expect("lazy-dead first kid in quick_commit must NOT kill live root");
+        assert!(!matches!(need, Need::Dead));
+        assert_eq!(
+            lat.nodes[0].kind,
+            Kind::Inner,
+            "root with another live kid must stay Kind::Inner"
+        );
+        assert!(
+            lat.nodes[0].kids[k_greedy].dead,
+            "greedy dead_stub kid must be marked dead"
+        );
+        assert!(
+            !lat.nodes[0].kids[k_live].dead,
+            "remaining live kid must stay alive"
+        );
+        lat.abandon(&mut cur);
+        assert_eq!(lat.vl_total(), 0);
+
+        // 2. Dynamic lazy-dead `PCB_DONE_CHOICE` (`drop_dead_lazy_kid` -> `dead_stub` at `i == 0`)
+        //    on a real `Stage::PostCombatBoard` root with `quick = true`, `take_mode = false`:
+        let mut s2 = MinionsState::with_bid(3).with_spells_wave6(34_1382);
+        s2.turn = 3;
+        s2.spawn_locked = false;
+        s2.money[0] = 6;
+        let z_slot = BUYABLE.iter().position(|&u| u == Unit::ZOMBIE).unwrap();
+        s2.reinforcements[0][z_slot] = 1;
+        let z1 = idx(2, 2);
+        let z2 = idx(2, 4);
+        let h_mid = idx(2, 3);
+        let n0 = idx(6, 7);
+        let h_far = idx(7, 7);
+        s2.cells = [0; NUM_CELLS];
+        s2.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s2.cells[idx(0, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s2.cells[z1 as usize] = encode_cell(0, Unit::ZOMBIE);
+        s2.cells[z2 as usize] = encode_cell(0, Unit::ZOMBIE);
+        let st_z = s2.stats_for(0, Unit::ZOMBIE);
+        if let Some(sp) = s2.spells.as_deref_mut() {
+            sp.mana = 0;
+            sp.cold_mut().hands[0] = [0; 46];
+            sp.unit_durs[z1 as usize].apply_spell(&st_z, SpellId::ImpendingDoom);
+            sp.unit_durs[z2 as usize].apply_spell(&st_z, SpellId::ImpendingDoom);
+            sp.refresh_has_any_dur();
+        }
+        s2.prime_nw_hist();
+        let mut st0 = StepState::begin(&s2, 34_1382);
+        while matches!(st0.stage, Stage::Fates | Stage::Moves) {
+            let (o, w) = st0.lattice_options();
+            let c = st0.undecided()[0];
+            let pick = if st0.stage == Stage::Fates {
+                o.iter().position(|&x| x == TARGET_STAY).unwrap_or(0)
+            } else {
+                o.iter().position(|&x| x == 0).unwrap_or(0)
+            };
+            st0 = st0.lattice_child_at(Some(c), o[pick], w[pick]);
+        }
+        if st0.stage == Stage::CombatSpells {
+            st0 = st0.spell_child(CS_DONE_CHOICE, 0);
+        }
+        let st_pcb = st0
+            .spell_child(PCB_NECRO_BASE_CHOICE, 0)
+            .spell_child(Unit::ZOMBIE.0, h_mid)
+            .spell_child(Unit::ZOMBIE.0, h_far);
+        assert_eq!(st_pcb.stage, Stage::PostCombatBoard);
+
+        clear_pcb_done_memo();
+        let mut lat_pcb = Lattice::new_unpooled(st_pcb).unwrap();
+        lat_pcb.quick = true;
+        lat_pcb.async_prep = false;
+        lat_pcb.take_mode = false;
+        assert!(lat_pcb.prepare(0).unwrap());
+        let nk_p = lat_pcb.nodes[0].kids.len();
+        assert!(nk_p >= 2, "PCB node must have >= 2 kids");
+        let done_k = lat_pcb.nodes[0]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.choice == PCB_DONE_CHOICE)
+            .expect("must have invalid PCB_DONE_CHOICE kid");
+        let mut logits_p = vec![-1.0f32; nk_p];
+        logits_p[done_k] = 20.0; // make the lazily-dead PCB_DONE_CHOICE the greedy first kid!
+        lat_pcb.feed_expand(
+            0,
+            &ExpandOut {
+                logits: logits_p,
+                values: vec![0.5; nk_p],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        let mut cur_p = Cursor::at(0, 0.0);
+        let need_p = lat_pcb
+            .advance(&mut cur_p, 1.5)
+            .expect("dynamic lazy-dead PCB_DONE_CHOICE in quick_commit must NOT kill live root");
+        assert!(!matches!(need_p, Need::Dead));
+        assert_eq!(lat_pcb.nodes[0].kind, Kind::Inner);
+        assert!(lat_pcb.nodes[0].kids[done_k].dead);
+        assert!(lat_pcb.nodes[0].kids.iter().any(|k| !k.dead));
+        lat_pcb.abandon(&mut cur_p);
+        assert_eq!(lat_pcb.vl_total(), 0);
     }
 }
