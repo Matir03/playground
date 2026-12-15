@@ -20987,7 +20987,7 @@ mod tests {
     use super::{
         back_shift_reach, back_walk_shift_preimage,
         build_fast_witness_from_plan, build_weight_profiles, clear_pcb_fast_cache,
-        next_ctx_id, unit_walk_shift_reach_capped,
+        forward_spawn_reach, unit_walk_shift_reach_capped,
         clear_pcb_feas_cache,
         clear_type_sol_cache, compile_plan_to_moves, compute_cover_masks,
         compute_portal_parent_bounds, compute_portal_reserve,
@@ -30047,6 +30047,7 @@ mod tests {
         let mut op_mat = [[0usize; 3]; 3];
         let mut same_v_plan_diff = [0usize; 4];
         let mut frozen_ci_decided_infeas = 0usize;
+        let mut frozen_ci_reasons: Vec<(usize, &'static str, Cat3OracleReason)> = Vec::new();
 
         let mut h_frozen_partial: u64 = 0xcbf2_9ce4_8422_2325;
         let mut h_frozen_complete: u64 = 0xcbf2_9ce4_8422_2325;
@@ -30087,11 +30088,11 @@ mod tests {
             fp_mat[v_idx(vp_old)][v_idx(vp)] += 1;
             if vp_old == PcbFeasVerdict::Capped && vp == PcbFeasVerdict::Infeasible {
                 let dec = exact_cat3_decisive_oracle(ctx, nm, sp, false);
-                assert_eq!(
-                    dec,
-                    Some(false),
-                    "frozen640_partial C->I board={frozen_count} must be decisively Infeasible under independent oracle!"
+                assert!(
+                    matches!(dec, Some((false, _))),
+                    "frozen640_partial C->I board={frozen_count} must be decisively Infeasible under independent oracle! got={dec:?}"
                 );
+                frozen_ci_reasons.push((frozen_count, "partial", dec.unwrap().1));
                 frozen_ci_decided_infeas += 1;
             }
             if vp_old == vp && format!("{:?}", (vp_old, &rp_old)) != fp_str {
@@ -30132,11 +30133,11 @@ mod tests {
             fc_mat[v_idx(vc_old)][v_idx(vc)] += 1;
             if vc_old == PcbFeasVerdict::Capped && vc == PcbFeasVerdict::Infeasible {
                 let dec = exact_cat3_decisive_oracle(ctx, nm, sp, true);
-                assert_eq!(
-                    dec,
-                    Some(false),
-                    "frozen640_complete C->I board={frozen_count} must be decisively Infeasible under independent oracle!"
+                assert!(
+                    matches!(dec, Some((false, _))),
+                    "frozen640_complete C->I board={frozen_count} must be decisively Infeasible under independent oracle! got={dec:?}"
                 );
+                frozen_ci_reasons.push((frozen_count, "complete", dec.unwrap().1));
                 frozen_ci_decided_infeas += 1;
             }
             if vc_old == vc && format!("{:?}", (vc_old, &rc_old)) != fc_str {
@@ -30626,7 +30627,7 @@ mod tests {
         eprintln!(
             "[wave22_e2e_hash] frozen640=(partial=0x{h_frozen_partial:016x}, complete=0x{h_frozen_complete:016x}) \
              oracle2200=(complete=0x{h_oracle_complete:016x}, partial=0x{h_oracle_partial:016x}) \
-             frozen_C_to_I_decided_infeas={frozen_ci_decided_infeas}\n  \
+             frozen_C_to_I_decided_infeas={frozen_ci_decided_infeas} reasons={frozen_ci_reasons:?}\n  \
              frozen640_partial:  {}\n  \
              frozen640_complete: {}\n  \
              oracle2200_complete:{}\n  \
@@ -32918,23 +32919,39 @@ mod tests {
         false
     }
 
-    /// Independent decisive oracle for Cat-3 / Portal boards (`#1114`):
-    /// - On `0-usable-Cat-3` boards: delegates to `exact_zero_cat3_bruteforce_oracle`.
-    /// - On `0-portal + Cat-3` boards: exhaustively enumerates ALL `(necro_final, spawn_grant_mask)`
-    ///   using un-tightened `opt_reach[i] = u.reach_0` and frozen Wave-22 plain MCMF
-    ///   (`solve_single_type_ref_3bf4fdb`, ZERO fast paths, ZERO W29 code) across all 6 exact
-    ///   single-objective lower bounds; returns `Some(false)` iff EVERY `(nf, mask)` is decisively
-    ///   refuted by plain MCMF!
-    /// - On `c_portal > 0` boards: checks independent `0-portal` plain-MCMF refutation PLUS
-    ///   independent cross-type supply/gold lower bound (Portal never creates free units or free gold).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Cat3OracleReason {
+        ZeroCat3Bruteforce,
+        OptLeafPlainMcmf,
+        ExactConcreteBranchPlainMcmf,
+        PortalSupplyGoldBound,
+        PortalSubsetPBound,
+    }
+
+    /// Independent decisive oracle for Cat-3 / Portal boards (`#1114` / `#1118`):
+    /// Returns `Some((is_feas, reason))` ONLY when 100% mathematically sound & decisive; `None`
+    /// otherwise.
+    /// - `(i) ZeroCat3Bruteforce`: delegates `0-usable-Cat-3` to `exact_zero_cat3_bruteforce_oracle`.
+    /// - `(ii) OptLeafPlainMcmf`: exhaustively enumerates ALL `(necro_final, spawn_grant_mask)`
+    ///   (returning `None` if `c_spawn.min(phi_budget) > 2`) using un-tightened `opt_reach[i] = u.reach_0`
+    ///   and frozen Wave-22 plain MCMF (`solve_single_type_ref_3bf4fdb`, zero fast paths, zero W29 code).
+    /// - `(iii) ExactConcreteBranchPlainMcmf`: branches over concrete positions of movable anchors
+    ///   using plain MCMF, with rep reduction strictly disabled whenever `c_repo + c_retreat > 0`.
+    /// - `(iv) PortalSupplyGoldBound`: pure supply/gold bound (`Portal` never creates free units/gold).
+    /// - `(v) PortalSubsetPBound`: conservative `2 * max_portals` displaced-target gold & grant bound
+    ///   (NO zero-portal `S \ P` sub-solve assumption — strictly relaxes Portal moves to arbitrary
+    ///   teleports on at most `2 * max_portals` targets!).
     fn exact_cat3_decisive_oracle(
         ctx: &PcbCtx,
         necro_move: u8,
         spawns: &[u8; NUM_CELLS],
         is_complete: bool,
-    ) -> Option<bool> {
+    ) -> Option<(bool, Cat3OracleReason)> {
         if !ctx.budget.has_any_usable_cat3() {
-            return Some(exact_zero_cat3_bruteforce_oracle(ctx, necro_move, spawns, is_complete));
+            return Some((
+                exact_zero_cat3_bruteforce_oracle(ctx, necro_move, spawns, is_complete),
+                Cat3OracleReason::ZeroCat3Bruteforce,
+            ));
         }
 
         let mut s_mask: Bb = 0;
@@ -32943,14 +32960,20 @@ mod tests {
             let code = spawns[c];
             if code != 0 {
                 if (code as usize) >= NUM_UNITS || has(ctx.e_keep, c as u8) {
-                    return Some(false);
+                    return Some((false, Cat3OracleReason::OptLeafPlainMcmf));
                 }
                 s_mask |= bit(c as u8);
                 s_cnt[code as usize] = s_cnt[code as usize].saturating_add(1);
             }
         }
 
+        let max_sp_cards = ctx.budget.c_spawn.min(ctx.budget.phi_budget) as usize;
+        if max_sp_cards > 2 {
+            return None;
+        }
+
         // Independent 0-portal exhaustive `(nf, spawn_grant_mask)` plain-MCMF refutation check.
+        let mut used_concrete_branch = false;
         let zero_portal_refuted = {
             let groups = group_types(ctx, spawns, s_mask);
             let active = groups.active_types();
@@ -32977,7 +33000,6 @@ mod tests {
                 necro_cands.push(NO_CELL);
             }
 
-            let max_sp_cards = ctx.budget.c_spawn.min(ctx.budget.phi_budget) as usize;
             let grant_elig: Vec<usize> = ctx
                 .units
                 .iter()
@@ -33123,8 +33145,9 @@ mod tests {
                         continue;
                     }
                     // Optimistic `opt_reach` survived plain MCMF — exhaustively branch on concrete
-                    // Phase-A positions of movable cover-affecting units (`<= 3` units) using ONLY
-                    // plain MCMF `solve_single_type_ref_3bf4fdb` (zero W29 code)!
+                    // Phase-A positions of movable cover-affecting units (`<= 4` units) using ONLY
+                    // plain MCMF `solve_single_type_ref_3bf4fdb`. Rep reduction is STRICTLY DISABLED
+                    // whenever `c_repo + c_retreat > 0` so multi-step shift reach is 100% lossless!
                     let mov_anc: Vec<usize> = ctx
                         .units
                         .iter()
@@ -33144,29 +33167,51 @@ mod tests {
                     let mut branch_refuted = false;
                     if !mov_anc.is_empty() && mov_anc.len() <= 4 {
                         let k_rep = mov_anc.len() + 1;
+                        let eff_repo_z = ctx.budget.c_repo.min(ctx.budget.phi_budget);
+                        let spawn_zone = back_shift_reach(s_mask, eff_repo_z, FULL & !ctx.e_keep);
                         let mut cands_per_m: Vec<Vec<u8>> = Vec::with_capacity(mov_anc.len());
                         for &m in &mov_anc {
                             let u = &ctx.units[m];
+                            let max_sh_u = eff_repo_z
+                                .saturating_add(if u.attacked { ctx.budget.c_retreat } else { 0 });
+                            let s_own = groups.s_bb[u.utype.index()];
                             let mut reps: Vec<u8> = Vec::new();
-                            let mut seen: HashMap<(u8, Bb, Bb), usize> = HashMap::new();
-                            for h in cells(u.reach_0 & !perm_occ) {
-                                let own_hit = if has(groups.s_bb[u.utype.index()], h) {
-                                    h
-                                } else {
-                                    NO_CELL
-                                };
-                                let d1 = dilate(bit(h)) & s_mask;
-                                let d2 = if u.banner_ok
-                                    && (ctx.budget.c_far > 0 || ctx.budget.c_raise > 0)
-                                {
-                                    (REACH_BALL[h as usize][2] & !bit(h)) & s_mask
-                                } else {
-                                    0
-                                };
-                                let cnt = seen.entry((own_hit, d1, d2)).or_insert(0);
-                                if *cnt < k_rep {
-                                    *cnt += 1;
-                                    reps.push(h);
+                            if max_sh_u > 4 {
+                                // Unreduced fallback if shift depth ever exceeds 4.
+                                reps.extend(cells(u.reach_0 & !perm_occ));
+                            } else {
+                                // 100%-lossless equivalence key encoding exact target reach at every
+                                // shift distance `0..=max_sh_u`, exact distance-1/2 cover over the
+                                // full shifted spawn preimage `spawn_zone`, and `u.pos`/`s_mask` flags:
+                                // two hexes with the same key induce identical MCMF edges and costs!
+                                let mut seen: HashMap<(bool, bool, [Bb; 5], Bb, Bb), usize> =
+                                    HashMap::new();
+                                for h in cells(u.reach_0 & !perm_occ) {
+                                    let mut sh_hits = [0 as Bb; 5];
+                                    sh_hits[0] = bit(h) & s_own;
+                                    for step in 1..=(max_sh_u as usize) {
+                                        sh_hits[step] = unit_walk_shift_reach_capped(
+                                            u,
+                                            h,
+                                            0,
+                                            perm_occ,
+                                            step as u8,
+                                        ) & s_own;
+                                    }
+                                    let d1 = dilate(bit(h)) & spawn_zone;
+                                    let d2 = if u.banner_ok
+                                        && (ctx.budget.c_far > 0 || ctx.budget.c_raise > 0)
+                                    {
+                                        (REACH_BALL[h as usize][2] & !bit(h)) & spawn_zone
+                                    } else {
+                                        0
+                                    };
+                                    let key = (h == u.pos, has(s_mask, h), sh_hits, d1, d2);
+                                    let cnt = seen.entry(key).or_insert(0);
+                                    if *cnt < k_rep {
+                                        *cnt += 1;
+                                        reps.push(h);
+                                    }
                                 }
                             }
                             if ctx.can_exile_unit(m) && !reps.contains(&u.pos) {
@@ -33176,7 +33221,7 @@ mod tests {
                         }
                         let total_prod: usize =
                             cands_per_m.iter().map(Vec::len).product::<usize>();
-                        if total_prod <= 16_384 {
+                        if total_prod <= 65_536 {
                             let mut fp_cur = fixed_pos;
                             let mut or_cur = opt_reach;
                             let mut pin_cur = pinned_none;
@@ -33223,6 +33268,7 @@ mod tests {
                                 }
                             }
                             if !any_leaf_survives {
+                                used_concrete_branch = true;
                                 branch_refuted = true;
                             }
                         }
@@ -33237,17 +33283,24 @@ mod tests {
         };
 
         if ctx.budget.c_portal == 0 || ctx.budget.phi_budget == 0 {
-            return if zero_portal_refuted { Some(false) } else { None };
+            return if zero_portal_refuted {
+                Some((
+                    false,
+                    if used_concrete_branch {
+                        Cat3OracleReason::ExactConcreteBranchPlainMcmf
+                    } else {
+                        Cat3OracleReason::OptLeafPlainMcmf
+                    },
+                ))
+            } else {
+                None
+            };
         }
         if !zero_portal_refuted {
             return None;
         }
-        // Independent Portal refutation (`c_portal >= 1` and `phi_budget >= 1`, ZERO calls to
-        // `compute_portal_parent_bounds`!):
-        // Any `k`-portal realization (`1 <= k <= max_p`) displaces at most `2 * k` targets `P ⊆ S`.
-        // Every remaining target `S \ P` MUST be satisfied WITHOUT Portal under `rem_phi = phi_budget - k`,
-        // AND the `|P|` displaced targets still require supply/gold (at most `w_cnt[t] + reinf_0[t] + raise_cap`
-        // free units across ALL of `S`, and any fresh spawn in `P` requires a non-empty spawn cover!).
+        // Portal branch (`c_portal >= 1` and `phi_budget >= 1`):
+        // 1) Pure supply/gold bound (Portal never creates free units or free gold).
         let max_p = ctx.budget.c_portal.min(ctx.budget.phi_budget);
         let max_disp = usize::from(max_p) * 2;
         let s_cells: Vec<u8> = cells(s_mask).collect();
@@ -33274,24 +33327,23 @@ mod tests {
             let buy = s_cnt[ti].saturating_sub(free_u);
             if buy > 0 {
                 if !ctx.allow_spawn || !ctx.can_buy[ti - 1] {
-                    return Some(false);
+                    return Some((false, Cat3OracleReason::PortalSupplyGoldBound));
                 }
                 min_gold_p += u32::from(buy) * u32::from(ctx.unit_cost[ti - 1]);
             }
         }
         if min_gold_p > u32::from(ctx.money_0) {
-            return Some(false);
+            return Some((false, Cat3OracleReason::PortalSupplyGoldBound));
         }
 
-        // Exact subset-`P` (`1 <= |P| <= max_disp`) independent refutation on `|S| <= 8`:
-        // For every possible subset `P ⊆ S` of portaled targets, check if `S \ P` can even be
-        // satisfied under `0`-portal with `phi_budget - k_min(|P|)` AND remaining gold after paying
-        // for any unmatchable targets in `P`!
+        // 2) Pure conservative `2 * max_portals` displaced-actor bound WITHOUT assuming `S \ P`
+        //    is 0-portal solvable from original positions (every Portal exhausts both swapped units
+        //    so ready spawn anchors can NEVER come from a post-portal hex, and any unit NOT in the
+        //    `<= 2*k` displaced set `P` MUST reach its target in `S \ P` via `reach_0 + shift`!):
         if s_cells.len() <= 8 {
             let ns_all = s_cells.len();
             let mut any_subset_possible = false;
-            let mut sub_ctx = ctx.clone();
-            sub_ctx.budget.c_portal = 0;
+            let groups_all = group_types(ctx, spawns, s_mask);
 
             let max_mask = 1usize << ns_all;
             'subset_loop: for p_mask in 0..max_mask {
@@ -33304,175 +33356,177 @@ mod tests {
                     continue;
                 }
                 let rem_phi = ctx.budget.phi_budget - k_portals;
-                // Reserve minimum mandatory gold for targets in `P` that exceed `w_cnt[t]`? No:
-                // an existing unit of `t` might be used in `P` instead of `S \ P`, so keep full
-                // `money_0` and check exact `0`-portal feasibility of `S \ P` under `rem_phi`,
-                // plus check exact cross-type gold lower bound:
-                // `gold(S \ P) + min_extra_gold_for_P <= money_0`!
-                let mut sp_rem = [0u8; NUM_CELLS];
-                let mut s_rem_mask = 0 as Bb;
+                let mut s_rem_by_t = [0 as Bb; NUM_UNITS];
+                let mut s_rem_cnt = [0u8; NUM_UNITS];
                 let mut p_cnt = [0u8; NUM_UNITS];
                 for (bi, &hc) in s_cells.iter().enumerate() {
+                    let ti = spawns[hc as usize] as usize;
                     if (p_mask & (1usize << bi)) != 0 {
-                        let code = spawns[hc as usize] as usize;
-                        p_cnt[code] = p_cnt[code].saturating_add(1);
+                        p_cnt[ti] = p_cnt[ti].saturating_add(1);
                     } else {
-                        sp_rem[hc as usize] = spawns[hc as usize];
-                        s_rem_mask |= bit(hc);
+                        s_rem_by_t[ti] |= bit(hc);
+                        s_rem_cnt[ti] = s_rem_cnt[ti].saturating_add(1);
                     }
                 }
-                sub_ctx.budget.phi_budget = rem_phi;
-                sub_ctx.ctx_id = next_ctx_id();
-                // Check if `S \ P` is refuted under `sub_ctx` (`c_portal = 0, phi_budget = rem_phi`)
-                // using ONLY independent `exact_cat3_decisive_oracle` (or plain MCMF gold lower bound
-                // combined with `P`'s type counts)!
-                let rem_refuted = if s_rem_mask != 0 {
-                    exact_cat3_decisive_oracle(&sub_ctx, necro_move, &sp_rem, false) == Some(false)
-                } else {
-                    false
-                };
-                if rem_refuted {
-                    continue;
-                }
-                // Check cross-type gold lower bound on `S \ P` + `P`:
-                // Even if every target in `P` can teleport for 0 shifts, if `S \ P` + `P` still
-                // requires `> money_0` (because every `h in S \ P` not reachable by an existing unit
-                // MUST be fresh-spawned, and `P` can use at most `w_cnt[t]` existing units total):
-                let groups_rem = group_types(&sub_ctx, &sp_rem, s_rem_mask);
-                let mut total_min_gold = 0u32;
-                let eff_repo_p = sub_ctx.budget.c_repo.min(rem_phi);
-                let c_ret_p = sub_ctx.budget.c_retreat;
+                // Pure conservative cross-type gold & grant lower bound for `(S \ P, P)`:
+                // - Existing unit `u` NOT portaled can reach `S \ P` ONLY if `unit_walk_shift_reach_capped`
+                //   (with `perm_occ = e_keep`, ignoring all friendly blockers!) hits `s_rem_by_t[ti]`.
+                // - At most `p_cnt[ti]` existing units of `ti` can be portaled into `P`.
+                // - Every target in `S \ P` that cannot be reached by ANY existing unit AND cannot be
+                //   fresh-spawned (from ANY ready pre-portal anchor expanded by `eff_repo_p`) is impossible!
+                let eff_repo_p = ctx.budget.c_repo.min(rem_phi);
+                let c_ret_p = ctx.budget.c_retreat;
+                let eff_sp_p = ctx.budget.c_spawn > 0 && rem_phi > 0;
+                let eff_lesser_p = ctx.budget.c_lesser > 0;
+                let eff_far_p = ctx.budget.c_far > 0 && rem_phi > 0;
                 let raise_p = if ctx.allow_spawn && ctx.budget.c_raise > 0 && rem_phi > 0 {
                     ctx.budget.c_raise.min(rem_phi)
                 } else {
                     0
                 };
+                let eff_d2_raise_p = raise_p > 0 && eff_far_p && rem_phi >= 2;
+                let non_e = FULL & !(ctx.e_keep | ctx.blockades);
+                let mut free_nat_src = 0 as Bb;
+                let mut norm_d1_src = 0 as Bb;
+                let mut norm_d2_src = 0 as Bb;
+                let mut raise_d1_src = 0 as Bb;
+                let mut raise_d2_src = 0 as Bb;
+                for u in &ctx.units {
+                    if u.exhausted {
+                        continue;
+                    }
+                    let r = u.reach_0 | bit(u.pos);
+                    if u.native_spawn {
+                        free_nat_src |= r;
+                    }
+                    if u.native_spawn
+                        || (!u.is_necro && eff_sp_p)
+                        || (!u.is_necro && u.banner_ok && eff_lesser_p)
+                        || (u.banner_ok && eff_far_p)
+                    {
+                        norm_d1_src |= r;
+                    }
+                    if u.banner_ok && eff_far_p {
+                        norm_d2_src |= r;
+                    }
+                    if !u.is_necro && raise_p > 0 {
+                        raise_d1_src |= r;
+                        if u.banner_ok && eff_d2_raise_p {
+                            raise_d2_src |= r;
+                        }
+                    }
+                }
+                let free_nat_cov = dilate(free_nat_src) & non_e;
+                let norm_cov = (dilate(norm_d1_src)
+                    | if norm_d2_src != 0 {
+                        let s1 = dilate(norm_d2_src);
+                        s1 | dilate(s1)
+                    } else {
+                        0
+                    })
+                    & non_e;
+                let raise_cov = if raise_p > 0 {
+                    (dilate(raise_d1_src)
+                        | if raise_d2_src != 0 {
+                            dilate(dilate(raise_d2_src))
+                        } else {
+                            0
+                        })
+                        & ctx.type_spawn_enter_bb[Unit::ZOMBIE.index()]
+                } else {
+                    0
+                };
+
+                let mut total_min_gold = 0u32;
+                let mut req_grants = 0u16;
+                let mut req_raise_z = 0u16;
                 for ti in 1..NUM_UNITS {
-                    let need_rem = groups_rem.s_slice(Unit(ti as u8)).len() as u8;
-                    let need_p = p_cnt[ti];
-                    let need_tot = need_rem.saturating_add(need_p);
+                    let need_tot = s_rem_cnt[ti].saturating_add(p_cnt[ti]);
                     if need_tot == 0 {
                         continue;
                     }
-                    // Count how many existing units of `ti` can reach `S \ P` without Portal (`u_0p`),
-                    // plus at most `need_p` existing units can be portaled to `P` -> total existing
-                    // units of `ti` usable across `S` is at most `w_cnt[ti].min(u_0p + need_p)`.
+                    let sp_e = ctx.type_spawn_enter_bb[ti];
+                    let free_nat_reach_t = if ctx.allow_spawn && (free_nat_cov & sp_e) != 0 {
+                        forward_spawn_reach(free_nat_cov & sp_e, sp_e, sp_e & !ctx.e_keep, eff_repo_p)
+                    } else {
+                        0
+                    };
+                    let sp_reach_t = if ctx.allow_spawn {
+                        let sp0 = (norm_cov & sp_e)
+                            | if ti == Unit::ZOMBIE.index() {
+                                raise_cov & sp_e
+                            } else {
+                                0
+                            };
+                        if sp0 != 0 {
+                            forward_spawn_reach(sp0, sp_e, sp_e & !ctx.e_keep, eff_repo_p)
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
                     let mut u_0p = 0u8;
-                    for &wi_u8 in groups_rem.w_slice(Unit(ti as u8)) {
+                    let mut exist_0p_bb = 0 as Bb;
+                    for &wi_u8 in groups_all.w_slice(Unit(ti as u8)) {
                         let u = &ctx.units[wi_u8 as usize];
                         let msh = eff_repo_p.saturating_add(if u.attacked { c_ret_p } else { 0 });
                         let r = unit_walk_shift_reach_capped(u, NO_CELL, 0, ctx.e_keep, msh);
-                        if (r & groups_rem.s_bb[ti]) != 0 {
+                        exist_0p_bb |= r;
+                        if (r & s_rem_by_t[ti]) != 0 {
                             u_0p = u_0p.saturating_add(1);
                         }
                     }
-                    let usable_exist = w_cnt[ti].min(u_0p.saturating_add(need_p));
-                    let free_u = usable_exist
-                        .saturating_add(if ctx.allow_spawn { ctx.reinf_0[ti - 1] } else { 0 })
+                    // Every hex in `S \ P` must be reachable either by an existing unit OR by a fresh spawn!
+                    if (s_rem_by_t[ti] & !(exist_0p_bb | sp_reach_t)) != 0 {
+                        continue 'subset_loop;
+                    }
+                    // Any hex in `S \ P` outside `exist_0p_bb` MUST be fresh-spawned; if also outside
+                    // `free_nat_reach_t` (and `!eff_sp_p`), it MUST consume a grant or RaiseZombie!
+                    let must_fresh_rem_bb = s_rem_by_t[ti] & !exist_0p_bb;
+                    let must_fresh_rem = must_fresh_rem_bb.count_ones() as u8;
+                    let must_non_nat_rem = (must_fresh_rem_bb & !free_nat_reach_t).count_ones() as u8;
+                    let usable_exist = w_cnt[ti].min(u_0p.saturating_add(p_cnt[ti]));
+                    let min_fresh = need_tot.saturating_sub(usable_exist).max(must_fresh_rem);
+                    let free_fresh = if ctx.allow_spawn { ctx.reinf_0[ti - 1] } else { 0 }
                         .saturating_add(if ti == Unit::ZOMBIE.index() { raise_p } else { 0 });
-                    let buy = need_tot.saturating_sub(free_u);
+                    let buy = min_fresh.saturating_sub(free_fresh);
                     if buy > 0 {
                         if !ctx.allow_spawn || !ctx.can_buy[ti - 1] {
                             continue 'subset_loop;
                         }
                         total_min_gold += u32::from(buy) * u32::from(ctx.unit_cost[ti - 1]);
                     }
+                    if !eff_sp_p {
+                        let has_free_nat = (free_nat_cov & sp_e) != 0;
+                        let has_norm = (norm_cov & sp_e) != 0;
+                        let need_non_nat = if !has_free_nat {
+                            min_fresh
+                        } else {
+                            must_non_nat_rem
+                        };
+                        if need_non_nat > 0 {
+                            if ti == Unit::ZOMBIE.index() && raise_p > 0 && (raise_cov & sp_e) != 0 {
+                                let rem_after_r = need_non_nat.saturating_sub(raise_p);
+                                req_raise_z += u16::from(need_non_nat - rem_after_r);
+                                if rem_after_r > 0 {
+                                    if !has_norm {
+                                        continue 'subset_loop;
+                                    }
+                                    req_grants += u16::from(rem_after_r);
+                                }
+                            } else if has_norm {
+                                req_grants += u16::from(need_non_nat);
+                            } else {
+                                continue 'subset_loop;
+                            }
+                        }
+                    }
                 }
                 if total_min_gold > u32::from(ctx.money_0) {
                     continue;
                 }
-                // Also check exact `!eff_spawn_p` grant/`phi` bound for `S` when `c_spawn == 0 || rem_phi == 0`:
-                // every fresh-spawned unit in `S` (across `S \ P` and `P`) requires a valid anchor
-                // hex in `norm_cov_p` (or `raise_cov_p` for Zombie); if `!eff_spawn_p` and no native
-                // spawner covers any spawn hex of type `ti`, every non-raised fresh spawn of `ti`
-                // consumes 1 `LesserSpawn`/`Farspawn` grant!
-                let eff_sp_p = ctx.budget.c_spawn > 0 && rem_phi > 0;
                 if !eff_sp_p {
-                    let eff_lesser_p = ctx.budget.c_lesser > 0;
-                    let eff_far_p = ctx.budget.c_far > 0 && rem_phi > 0;
-                    let mut free_nat_src = 0 as Bb;
-                    let mut grant_d1_src = 0 as Bb;
-                    let mut grant_d2_src = 0 as Bb;
-                    for u in &ctx.units {
-                        if u.exhausted {
-                            continue;
-                        }
-                        let r = if u.is_necro {
-                            u.reach_0 & !s_mask
-                        } else {
-                            u.reach_0 | bit(u.pos)
-                        };
-                        if u.native_spawn {
-                            free_nat_src |= r;
-                        }
-                        if (!u.is_necro && u.banner_ok && eff_lesser_p)
-                            || (u.banner_ok && eff_far_p)
-                        {
-                            grant_d1_src |= r;
-                        }
-                        if u.banner_ok && eff_far_p {
-                            grant_d2_src |= r;
-                        }
-                    }
-                    let non_e = FULL & !(ctx.e_keep | ctx.blockades);
-                    let free_nat_cov = dilate(free_nat_src) & non_e;
-                    let grant_cov = (dilate(grant_d1_src)
-                        | if grant_d2_src != 0 {
-                            let s1 = dilate(grant_d2_src);
-                            s1 | dilate(s1)
-                        } else {
-                            0
-                        })
-                        & non_e;
-                    let mut req_grants = 0u16;
-                    let mut req_raise_z = 0u16;
-                    let mut grant_impossible = false;
-                    for ti in 1..NUM_UNITS {
-                        let need_rem = groups_rem.s_slice(Unit(ti as u8)).len() as u8;
-                        let need_tot = need_rem.saturating_add(p_cnt[ti]);
-                        if need_tot == 0 {
-                            continue;
-                        }
-                        let mut u_0p = 0u8;
-                        for &wi_u8 in groups_rem.w_slice(Unit(ti as u8)) {
-                            let u = &ctx.units[wi_u8 as usize];
-                            let msh =
-                                eff_repo_p.saturating_add(if u.attacked { c_ret_p } else { 0 });
-                            let r = unit_walk_shift_reach_capped(u, NO_CELL, 0, ctx.e_keep, msh);
-                            if (r & groups_rem.s_bb[ti]) != 0 {
-                                u_0p = u_0p.saturating_add(1);
-                            }
-                        }
-                        let usable_exist = w_cnt[ti].min(u_0p.saturating_add(p_cnt[ti]));
-                        let min_fresh = need_tot.saturating_sub(usable_exist);
-                        if min_fresh == 0 {
-                            continue;
-                        }
-                        let sp_e = ctx.type_spawn_enter_bb[ti];
-                        let has_free_nat = (free_nat_cov & sp_e) != 0;
-                        let has_grant = (grant_cov & sp_e) != 0;
-                        if !has_free_nat {
-                            if ti == Unit::ZOMBIE.index() && raise_p > 0 {
-                                let rem_after_r = min_fresh.saturating_sub(raise_p);
-                                req_raise_z += u16::from(min_fresh - rem_after_r);
-                                if rem_after_r > 0 {
-                                    if !has_grant {
-                                        grant_impossible = true;
-                                        break;
-                                    }
-                                    req_grants += u16::from(rem_after_r);
-                                }
-                            } else if has_grant {
-                                req_grants += u16::from(min_fresh);
-                            } else {
-                                grant_impossible = true;
-                                break;
-                            }
-                        }
-                    }
-                    if grant_impossible {
-                        continue;
-                    }
                     let max_grants = u16::from(ctx.budget.c_lesser)
                         + u16::from(if eff_far_p { ctx.budget.c_far } else { 0 });
                     if req_grants > max_grants {
@@ -33487,7 +33541,7 @@ mod tests {
                 break;
             }
             if !any_subset_possible {
-                return Some(false);
+                return Some((false, Cat3OracleReason::PortalSubsetPBound));
             }
         }
         None
@@ -33998,6 +34052,7 @@ mod tests {
         let mut oracle_checked = 0usize;
         let mut oracle_decided_infeas = 0usize;
         let mut oracle_undecided = 0usize;
+        let mut oracle_by_reason = [0usize; 5]; // [zero_cat3, opt_leaf, exact_branch, portal_supply, portal_subset_p]
         let mut old_ns = 0u128;
         let mut new_ns = 0u128;
 
@@ -34125,15 +34180,26 @@ mod tests {
                         if v_new == PcbFeasVerdict::Infeasible {
                             capped_to_infeas += 1;
                             let dec = exact_cat3_decisive_oracle(&ctx, nm, &sp, false);
-                            assert_ne!(
-                                dec,
-                                Some(true),
+                            assert!(
+                                !matches!(dec, Some((true, _))),
                                 "INDEPENDENT ORACLE VIOLATION (Cat-3/Portal): old-Capped -> new-Infeasible was FEASIBLE! board={board_i} probe={probe_i} with_portal={with_portal} nm={nm}"
                             );
                             oracle_checked += 1;
-                            if dec == Some(false) {
+                            if let Some((false, rsn)) = dec {
                                 oracle_decided_infeas += 1;
+                                let ri = match rsn {
+                                    Cat3OracleReason::ZeroCat3Bruteforce => 0,
+                                    Cat3OracleReason::OptLeafPlainMcmf => 1,
+                                    Cat3OracleReason::ExactConcreteBranchPlainMcmf => 2,
+                                    Cat3OracleReason::PortalSupplyGoldBound => 3,
+                                    Cat3OracleReason::PortalSubsetPBound => 4,
+                                };
+                                oracle_by_reason[ri] += 1;
                             } else {
+                                eprintln!(
+                                    "[DBG oracle undecided] board={board_i} probe={probe_i} with_portal={with_portal} nm={nm} budget={:?} money={} reinf={:?}",
+                                    ctx.budget, ctx.money_0, ctx.reinf_0
+                                );
                                 oracle_undecided += 1;
                             }
                         } else if v_new == PcbFeasVerdict::Feasible {
@@ -34165,13 +34231,18 @@ mod tests {
             "[w29_cat3_combine_portal_10k_diff] probes={total_probes} | \
              old=(F:{old_feas}, I:{old_infeas}, C:{old_capped}) -> new=(F:{new_feas}, I:{new_infeas}, C:{new_capped}) | \
              capped_converted={}/{} ({conv_pct:.2}%: ->Infeas={capped_to_infeas}, ->Feas={capped_to_feas}, replayed_ok={new_feas_replayed}) | \
-             decisive_oracle_oldC_newI=(checked:{oracle_checked}, decided_infeas:{oracle_decided_infeas}, feas:0, undecided:{oracle_undecided}) | \
+             decisive_oracle_oldC_newI=(checked:{oracle_checked}, decided_infeas:{oracle_decided_infeas}, feas:0, undecided:{oracle_undecided}, by_path=(i_0cat3:{}, ii_opt_leaf:{}, iii_exact_branch:{}, iv_portal_supply:{}, v_portal_subset_p:{})) | \
              feas_to_infeas=0 feas_to_capped=(t1:{feas_to_capped_t1}, esc:{feas_to_capped_esc}) | \
              build_compile: {old_bc_calls} -> {new_bc_calls} (-{bc_cut_pct:.1}%) | \
              portal_solve: {old_ps_calls} -> {new_ps_calls} (-{ps_cut_pct:.1}%) | \
              time: {:.1}ms -> {:.1}ms ({speedup:.2}x)",
             capped_to_infeas + capped_to_feas,
             old_capped,
+            oracle_by_reason[0],
+            oracle_by_reason[1],
+            oracle_by_reason[2],
+            oracle_by_reason[3],
+            oracle_by_reason[4],
             old_ns as f64 * 1e-6,
             new_ns as f64 * 1e-6,
         );
