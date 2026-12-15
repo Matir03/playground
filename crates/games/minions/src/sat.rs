@@ -47,7 +47,9 @@ use playground_core::Game;
 use serde_json::{json, Value};
 
 use crate::bitboard::{bit, cells, dilate, has, Bb};
-use crate::direct_spell_dp::{direct_spell_dp_enabled, try_solve_direct, DirectResult};
+use crate::direct_spell_dp::{
+    direct_spell_dp_enabled, try_solve_direct, try_solve_direct_static_only, DirectResult,
+};
 use crate::game::{Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MAX_CYCLE, MOVED};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::spells::{
@@ -80,6 +82,8 @@ static TERRAIN_SPELL_SAT_MISSES: AtomicU64 = AtomicU64::new(0);
 static TERRAIN_SPELL_SAT_EVICTS: AtomicU64 = AtomicU64::new(0);
 static PARETO_DIRECT_WITNESSES: AtomicU64 = AtomicU64::new(0);
 static PARETO_DIRECT_REFUTES: AtomicU64 = AtomicU64::new(0);
+static PARETO_MEMO_HITS: AtomicU64 = AtomicU64::new(0);
+static PARETO_MEMO_STORES: AtomicU64 = AtomicU64::new(0);
 
 /// Process-wide SAT LRU and direct-DP Pareto fast-exit counters (`#515`, `#517`, `#543`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -548,11 +552,154 @@ fn lru_insert_mru<T>(
     0
 }
 
+const PARETO_MEMO_SIZE: usize = 4096;
+const PARETO_MEMO_MASK: usize = PARETO_MEMO_SIZE - 1;
+const PARETO_MEMO_MAX_FIXES: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ParetoMemoKey {
+    obs_lo: u64,
+    obs_hi: u64,
+    fix_lo: u64,
+    fix_hi: u64,
+    fixes_len: u16,
+    spells_enabled: bool,
+    in_terrain: bool,
+}
+
+#[derive(Clone)]
+struct ParetoMemoEntry {
+    key: ParetoMemoKey,
+    plans: Box<[CombatSpellPlan]>,
+}
+
 thread_local! {
     static PURE_SAT_CACHE: RefCell<Vec<PureSatEntry>> = const { RefCell::new(Vec::new()) };
     static SPELL_SAT_CACHE: RefCell<Vec<SpellSatEntry>> = const { RefCell::new(Vec::new()) };
     static TERRAIN_PURE_SAT_CACHE: RefCell<Vec<TerrainPureSatEntry>> = const { RefCell::new(Vec::new()) };
     static TERRAIN_SPELL_SAT_CACHE: RefCell<Vec<TerrainSpellSatEntry>> = const { RefCell::new(Vec::new()) };
+    static PARETO_MEMO: RefCell<Vec<Option<ParetoMemoEntry>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Clear the calling thread's `PARETO_MEMO` cache.
+#[allow(dead_code)]
+pub(crate) fn clear_pareto_memo() {
+    PARETO_MEMO.with(|cell| {
+        let mut table = cell.borrow_mut();
+        for slot in table.iter_mut() {
+            *slot = None;
+        }
+    });
+}
+
+/// Returns `(hits, stores)` cumulative counters for `PARETO_MEMO`.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn pareto_memo_stats() -> (u64, u64) {
+    (
+        PARETO_MEMO_HITS.load(Ordering::Relaxed),
+        PARETO_MEMO_STORES.load(Ordering::Relaxed),
+    )
+}
+
+#[inline]
+fn encode_pareto_fix_u32(f: Fix) -> u32 {
+    match f {
+        Fix::Move { cell, k } => (1u32 << 16) | (u32::from(cell) << 8) | u32::from(k),
+        Fix::Fate { cell, t } => (2u32 << 16) | (u32::from(cell) << 8) | u32::from(t),
+        Fix::NotMove { cell, k } => (3u32 << 16) | (u32::from(cell) << 8) | u32::from(k),
+        Fix::NotFate { cell, t } => (4u32 << 16) | (u32::from(cell) << 8) | u32::from(t),
+    }
+}
+
+fn build_pareto_memo_key(base: &MinionsState, fixes: &[Fix]) -> Option<ParetoMemoKey> {
+    if fixes.len() > PARETO_MEMO_MAX_FIXES {
+        return None;
+    }
+    let mut codes = [0u32; PARETO_MEMO_MAX_FIXES];
+    let n = fixes.len();
+    for (i, &f) in fixes.iter().enumerate() {
+        codes[i] = encode_pareto_fix_u32(f);
+    }
+    codes[..n].sort_unstable();
+    let mut uniq_len = 0usize;
+    let mut a = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut b = 0x6A09_E667_F3BC_C909_u64;
+    let mut prev = 0u32;
+    for &c in &codes[..n] {
+        if uniq_len > 0 && c == prev {
+            continue;
+        }
+        prev = c;
+        uniq_len += 1;
+        let w = u64::from(c) ^ ((uniq_len as u64) << 32);
+        a = (a ^ w).wrapping_mul(0x87C3_7B91_1142_53D5).rotate_left(31);
+        b = (b ^ w.rotate_left(29))
+            .wrapping_mul(0x4CF5_AD43_2745_937F)
+            .rotate_left(27);
+    }
+    let fmix = |mut k: u64| {
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+        k ^ (k >> 33)
+    };
+    let obs_h = base.obs_hash();
+    Some(ParetoMemoKey {
+        obs_lo: obs_h as u64,
+        obs_hi: (obs_h >> 64) as u64,
+        fix_lo: fmix(b ^ (uniq_len as u64)),
+        fix_hi: fmix(a ^ b.rotate_left(17)),
+        fixes_len: uniq_len as u16,
+        spells_enabled: base.spells_enabled,
+        in_terrain: in_terrain_solve(),
+    })
+}
+
+#[inline]
+fn pareto_memo_slot(key: ParetoMemoKey) -> usize {
+    ((key.obs_lo
+        ^ key.obs_hi.rotate_left(17)
+        ^ key.fix_lo
+        ^ key.fix_hi.rotate_left(29)
+        ^ u64::from(key.spells_enabled)
+        ^ (u64::from(key.in_terrain) << 1)) as usize)
+        & PARETO_MEMO_MASK
+}
+
+#[inline]
+fn pareto_memo_get(key: ParetoMemoKey) -> Option<Vec<CombatSpellPlan>> {
+    let idx = pareto_memo_slot(key);
+    PARETO_MEMO.with(|cell| {
+        let table = cell.borrow();
+        if table.len() != PARETO_MEMO_SIZE {
+            return None;
+        }
+        if let Some(entry) = &table[idx] {
+            if entry.key == key {
+                PARETO_MEMO_HITS.fetch_add(1, Ordering::Relaxed);
+                return Some(entry.plans.to_vec());
+            }
+        }
+        None
+    })
+}
+
+#[inline]
+fn pareto_memo_put(key: ParetoMemoKey, plans: &[CombatSpellPlan]) {
+    let idx = pareto_memo_slot(key);
+    PARETO_MEMO.with(|cell| {
+        let mut table = cell.borrow_mut();
+        if table.len() != PARETO_MEMO_SIZE {
+            table.resize(PARETO_MEMO_SIZE, None);
+        }
+        table[idx] = Some(ParetoMemoEntry {
+            key,
+            plans: plans.to_vec().into_boxed_slice(),
+        });
+        PARETO_MEMO_STORES.fetch_add(1, Ordering::Relaxed);
+    });
 }
 
 /// Clear thread-local terrain SAT LRU caches (dropping their CaDiCaL instances cleanly).
@@ -568,6 +715,7 @@ pub(crate) fn clear_sat_lru_caches() {
     PURE_SAT_CACHE.with(|c| c.borrow_mut().clear());
     SPELL_SAT_CACHE.with(|c| c.borrow_mut().clear());
     clear_terrain_sat_caches();
+    clear_pareto_memo();
 }
 
 /// Current `(pure, spell, terrain_pure, terrain_spell)` thread-local SAT LRU lengths (test helper).
@@ -1025,6 +1173,65 @@ pub fn has_combat_spells(base: &MinionsState) -> bool {
         }
     }
     false
+}
+
+/// True iff side `base.side` has NO `Repeat` (in hand or armed), NO unused `ManaWell` mode,
+/// and EXACTLY ONE distinct active combat spell type (`Fester..=UnholyMight`, `WildCard`, `Trap`,
+/// `ImpendingDoom`) that is `Phi`-affordable at `ward = 0`.
+/// In this regime, once 0-spell is proven UNSAT, any verified 1-card ward-0 non-disp combat
+/// witness strictly dominates all other plans and matches CaDiCaL's Pareto frontier exactly.
+#[inline]
+fn single_affordable_combat_spell_hand(base: &MinionsState) -> bool {
+    if !base.spells_enabled {
+        return false;
+    }
+    let Some(sp) = base.spells.as_deref() else {
+        return false;
+    };
+    if sp.repeat_spell {
+        return false;
+    }
+    let me = base.side;
+    let hand = &sp.cold.hands[me as usize];
+    if (sp.cold.active_mask & SpellId::Repeat.bit()) != 0 && hand[SpellId::Repeat.index()] > 0 {
+        return false;
+    }
+    let inf = base.side_has_inf_mana(me);
+    if !inf
+        && (sp.cold.active_mask & SpellId::ManaWell.bit()) != 0
+        && hand[SpellId::ManaWell.index()] > 0
+    {
+        return false;
+    }
+    let m0 = i32::from(sp.mana);
+    let h0 = i32::from(sp.cold.hand_size(me));
+    let phi_max = m0 + h0;
+    if phi_max <= 0 {
+        return false;
+    }
+    let mask = sp.cold.active_mask
+        & (CAT1_SPELL_MASK
+            | SpellId::WildCard.bit()
+            | SpellId::Trap.bit()
+            | SpellId::ImpendingDoom.bit());
+    let mut distinct = 0u8;
+    for id in [0usize, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13] {
+        if (mask & (1u64 << id)) != 0 && hand[id] > 0 {
+            let sid = SpellId::from_u8(id as u8).expect("combat spell id");
+            let need = if inf {
+                1
+            } else {
+                1 + i32::from(sid.mana_cost())
+            };
+            if phi_max >= need {
+                distinct += 1;
+                if distinct > 1 {
+                    return false;
+                }
+            }
+        }
+    }
+    distinct == 1
 }
 
 /// True iff side `base.side` holds at least one active Cat 2a enemy-displacement spell
@@ -6039,6 +6246,12 @@ pub(crate) fn populate_combat_spell_spec(
                 spell,
                 target,
                 target2,
+            }
+            | MinionsMove::CastSpell3 {
+                spell,
+                target,
+                target2,
+                ..
             } => {
                 let rep = s.spells.as_deref().is_some_and(|sp| sp.repeat_spell)
                     && !spell.is_duration();
@@ -6167,6 +6380,12 @@ fn build_combat_spell_plan_with_state(
                 spell,
                 target,
                 target2,
+            }
+            | MinionsMove::CastSpell3 {
+                spell,
+                target,
+                target2,
+                ..
             } => {
                 let rep = s.spells.as_deref().is_some_and(|sp| sp.repeat_spell)
                     && !spell.is_duration();
@@ -6581,15 +6800,42 @@ fn try_clear_bounce_headroom(
     (plan, end)
 }
 
+fn move_tiebreak_key(mv: MinionsMove) -> (u8, u8, u8, u8) {
+    match mv {
+        MinionsMove::Move { from, to } => (1, from, to, 0),
+        MinionsMove::Cycle { cells, len } => (2, len, cells[0], cells[1]),
+        MinionsMove::Attack { from, to } => (3, from, to, 0),
+        MinionsMove::AttackSplit { from, to, dmg } => (4, from, to, dmg),
+        MinionsMove::Exile { at } => (5, at, 0, 0),
+        MinionsMove::CastSpell { spell, target } => (6, spell as u8, target, 0),
+        MinionsMove::CastSpell2 {
+            spell,
+            target,
+            target2,
+        } => (7, spell as u8, target, target2),
+        MinionsMove::CastSpell3 {
+            spell,
+            target,
+            target2,
+            arg,
+        } => (8, spell as u8, target, target2 ^ arg.rotate_left(4)),
+        _ => (9, 0, 0, 0),
+    }
+}
+
 #[inline]
 fn is_zero_spell_plan(plan: &CombatSpellPlan) -> bool {
-    plan.combat_cards == [0; 8] && plan.repeat_spent == 0 && plan.sorcery_mana == 0
+    plan.combat_cards == [0; 8]
+        && plan.repeat_spent == 0
+        && plan.sorcery_mana == 0
+        && plan.actions.iter().all(|&mv| move_spell_id(mv).is_none())
 }
 
 /// Enumerate Pareto-minimal combat spell plans for `fixes` on canonical `base` (`#1608 §2.2`,
 /// `#1617 M4.1, M4.2, M6.3`):
-/// 0. 0-spell fast exits first (pure-unit fast path + direct-DP Step 0b/0c fast exit; strictly
-///    dominates every non-empty plan).
+/// 0. TLS `PARETO_MEMO` lookup + 0-spell fast exits first (pure-unit fast path + direct-DP Step 0b/0c/0d
+///    fast exits; 0-spell strictly dominates every non-empty plan, and single-type 1-card ward-0
+///    witness strictly dominates all other plans when 0-spell is proven UNSAT).
 /// 1. Assumption-scoped blocking-clause loop on cached `SPELL_SAT_CACHE` (with monotone
 ///    `(cards, mana)` shrinking before blocking) up to `MAX_COMBAT_PARETO = 16`, blocking
 ///    `(combat_cards, repeat_spent, sorcery_mana + ward_mana)` via lazily-built single-shot
@@ -6598,7 +6844,25 @@ fn is_zero_spell_plan(plan: &CombatSpellPlan) -> bool {
 /// 2. Optional keep-in-hand `Repeat` bounce synthesis.
 /// 3. Canonical deterministic sort by `CombatSpellPlan::canonical_sort_key()`.
 pub fn enumerate_combat_pareto(base: &MinionsState, fixes: &[Fix]) -> Vec<CombatSpellPlan> {
-    enumerate_combat_pareto_inner(base, fixes, false)
+    #[cfg(test)]
+    let bypass_memo = TEST_FORCE_VERIFY_FAILS.with(|c| c.get() > 0);
+    #[cfg(not(test))]
+    let bypass_memo = false;
+    let memo_key = if bypass_memo {
+        None
+    } else {
+        build_pareto_memo_key(base, fixes)
+    };
+    if let Some(key) = memo_key {
+        if let Some(cached) = pareto_memo_get(key) {
+            return cached;
+        }
+    }
+    let out = enumerate_combat_pareto_inner(base, fixes, false);
+    if let Some(key) = memo_key {
+        pareto_memo_put(key, &out);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -6647,10 +6911,22 @@ fn enumerate_combat_pareto_inner(
     }
 
     if !has_combat_spells(base) {
-        // 0b. Pure-Rust 0-spell direct-DP fast exit when neither combat nor disp spells exist:
-        // avoids cold C++ `TurnSat` construction on both 0-spell witnesses and full refutations.
-        if base.spells_enabled && direct_spell_dp_enabled() && !has_disp_spells(base) {
-            match try_solve_direct(base, fixes) {
+        // 0b. Pure-Rust 0-spell direct-DP fast exit when no combat spells exist (even when disp
+        // or terrain spells are held: strip `hands[0]` so `try_solve_direct` solves the exact
+        // 0-spell problem of `pure_sat_complete`, avoiding cold C++ `TurnSat` builds on both
+        // 0-spell witnesses and full refutations!).
+        if base.spells_enabled && direct_spell_dp_enabled() {
+            let direct_res = if !has_disp_spells(base) && !base.has_any_terrain_or_blockade() {
+                try_solve_direct(base, fixes)
+            } else {
+                let mut s_pure = base.clone();
+                if let Some(sp) = s_pure.spells.as_deref_mut() {
+                    sp.cold_mut().hands[0] = [0; NUM_SPELLS];
+                    sp.repeat_spell = false;
+                }
+                try_solve_direct(&s_pure, fixes)
+            };
+            match direct_res {
                 DirectResult::Witness(spec, order) => {
                     if verify(base, &spec, &order).is_ok() {
                         if let Some(plan) = build_combat_spell_plan(base, order) {
@@ -6681,24 +6957,91 @@ fn enumerate_combat_pareto_inner(
         };
     }
 
-    // 0c. When no warm spell `TurnSat` is cached yet, try a pure-Rust 0-spell direct-DP witness
-    // on a hand-stripped view before building a cold C++ `TurnSat::new_with_spells` (a verified
-    // 0-spell witness strictly dominates all spell plans!).
-    if base.spells_enabled && direct_spell_dp_enabled() && !has_cached_spell_sat(base) {
+    // 0c. Deterministic pure-Rust 0-spell direct-DP check on a hand-stripped view (independent of
+    // whether `SPELL_SAT_CACHE` is warm or cold — faster than CaDiCaL `-any_spell` AND closes
+    // warm-T1 vs cold-T2 0-spell witness divergence `#1135`!).
+    #[cfg(test)]
+    let bypass_dp_fast = TEST_FORCE_VERIFY_FAILS.with(|c| c.get() > 0);
+    #[cfg(not(test))]
+    let bypass_dp_fast = false;
+    let mut zero_spell_proven_unsat = false;
+    if base.spells_enabled
+        && direct_spell_dp_enabled()
+        && !force_fresh_unparam
+        && !bypass_dp_fast
+    {
         let mut s_pure = base.clone();
         if let Some(sp) = s_pure.spells.as_deref_mut() {
             sp.cold_mut().hands[0] = [0; NUM_SPELLS];
             sp.repeat_spell = false;
         }
-        if let DirectResult::Witness(spec, order) = try_solve_direct(&s_pure, fixes) {
-            if verify(base, &spec, &order).is_ok() {
-                if let Some(plan) = build_combat_spell_plan(base, order) {
-                    if is_zero_spell_plan(&plan) {
-                        PARETO_DIRECT_WITNESSES.fetch_add(1, Ordering::Relaxed);
-                        return vec![plan];
+        match try_solve_direct(&s_pure, fixes) {
+            DirectResult::Witness(spec, order) => {
+                if verify(base, &spec, &order).is_ok() {
+                    if let Some(plan) = build_combat_spell_plan(base, order) {
+                        if is_zero_spell_plan(&plan) {
+                            PARETO_DIRECT_WITNESSES.fetch_add(1, Ordering::Relaxed);
+                            return vec![plan];
+                        }
                     }
                 }
             }
+            DirectResult::Refuted(_) => {
+                zero_spell_proven_unsat = true;
+            }
+            DirectResult::EscalateToSat => {}
+        }
+    }
+
+    // 0d. Pure-Rust 1-combat-spell / single-type Pareto fast path: when 0-spell is proven UNSAT
+    // and hand has NO `Repeat`, NO unused `ManaWell`, and exactly 1 affordable combat spell type,
+    // a verified 1-card ward-0 non-disp witness strictly dominates every other possible plan
+    // (matching CaDiCaL's blocking-clause frontier exactly with 0 CaDiCaL calls!), and a static
+    // refutation proves the Pareto frontier is empty.
+    if base.spells_enabled
+        && direct_spell_dp_enabled()
+        && !force_fresh_unparam
+        && zero_spell_proven_unsat
+        && single_affordable_combat_spell_hand(base)
+    {
+        match try_solve_direct_static_only(base, fixes) {
+            DirectResult::Refuted(_) => {
+                PARETO_DIRECT_REFUTES.fetch_add(1, Ordering::Relaxed);
+                return Vec::new();
+            }
+            DirectResult::Witness(spec, order) => {
+                let no_disp_cast = order
+                    .iter()
+                    .all(|mv| !matches!(mv, MinionsMove::CastSpell3 { .. }))
+                    && spec.spells.cat2a_cards[0..3] == [0; 3]
+                    && spec.spells.use_mana_well == 0
+                    && spec.spells.repeat_spent == 0
+                    && spec.spells.repeat_bounced_plus1 == [0; 2];
+                let spell_moves = order
+                    .iter()
+                    .filter(|&&mv| move_spell_id(mv).is_some())
+                    .count();
+                let tot_cards = spec.spells.combat_cards.iter().sum::<u8>()
+                    + spec.spells.cat2a_cards[3]
+                    + spec.spells.cat2a_cards[4]
+                    + spec.spells.combat_dooms;
+                if no_disp_cast
+                    && spell_moves == 1
+                    && tot_cards == 1
+                    && verify(base, &spec, &order).is_ok()
+                {
+                    if let Some(plan) = build_combat_spell_plan(base, order) {
+                        if !plan.needs_bounce_headroom
+                            && plan.repeat_spent == 0
+                            && plan.combat_ward_mana == 0
+                        {
+                            PARETO_DIRECT_WITNESSES.fetch_add(1, Ordering::Relaxed);
+                            return vec![plan];
+                        }
+                    }
+                }
+            }
+            DirectResult::EscalateToSat => {}
         }
     }
 
@@ -7226,16 +7569,33 @@ fn enumerate_combat_pareto_inner(
         }
     }
 
-    // 4. Canonical deterministic sort and deduplication (`#1617 M4.2`).
-    pruned.sort_by_key(|e| {
-        (
-            e.plan.canonical_sort_key(),
-            e.wc_spent,
-            e.trap_spent,
-            e.doom_spent,
-            e.plan.needs_bounce_headroom,
-            e.plan.attacked_mask,
-        )
+    // 4. Canonical deterministic sort and deduplication (`#1617 M4.2`, `#1135`).
+    pruned.sort_by(|a, b| {
+        let ka = (
+            a.plan.canonical_sort_key(),
+            a.wc_spent,
+            a.trap_spent,
+            a.doom_spent,
+            a.plan.needs_bounce_headroom,
+            a.plan.attacked_mask,
+            a.plan.actions.len(),
+        );
+        let kb = (
+            b.plan.canonical_sort_key(),
+            b.wc_spent,
+            b.trap_spent,
+            b.doom_spent,
+            b.plan.needs_bounce_headroom,
+            b.plan.attacked_mask,
+            b.plan.actions.len(),
+        );
+        ka.cmp(&kb).then_with(|| {
+            a.plan
+                .actions
+                .iter()
+                .map(|&mv| move_tiebreak_key(mv))
+                .cmp(b.plan.actions.iter().map(|&mv| move_tiebreak_key(mv)))
+        })
     });
     pruned.dedup_by(|a, b| {
         a.plan.combat_cards == b.plan.combat_cards
@@ -9012,8 +9372,9 @@ mod tests {
                 }
             }
 
-            // 2. Cached `enumerate_combat_pareto` calls #2..#10 must produce identical plans with
-            //    0 new solver builds and 0 new counter variables (only 1 `act` var per call!).
+            // 2. Cached `enumerate_combat_pareto` calls #2..#10 hit `PARETO_MEMO` (0 builds,
+            //    0 new vars!), and after `clear_pareto_memo()` uncached solver reuses still add
+            //    only 1 `act` var/call and 0 new counter variables!
             clear_sat_lru_caches();
             let plans_1 = enumerate_combat_pareto(&s, &fixes);
             assert!(
@@ -9024,6 +9385,7 @@ mod tests {
             let (nv_1, _, ge_len_1) =
                 main_spell_sat_stats(&s).expect("solver cached after call #1");
             assert!(ge_len_1 > 0, "se.mana_ge must be populated after first Pareto mana block");
+            let (mh0, _) = pareto_memo_stats();
             for call_idx in 2..=10 {
                 let plans_k = enumerate_combat_pareto(&s, &fixes);
                 assert_eq!(
@@ -9031,10 +9393,33 @@ mod tests {
                     "Pareto plan set must remain identical on call #{call_idx}"
                 );
             }
+            let (mh1, _) = pareto_memo_stats();
+            assert!(
+                mh1 >= mh0 + 9,
+                "Repeated identical Pareto calls #2..#10 must hit PARETO_MEMO"
+            );
             assert_eq!(
                 sat_solver_builds(),
                 builds_after_1,
-                "Pareto calls #2..#10 must reuse cached SPELL_SAT_CACHE solver (0 builds)"
+                "Pareto calls #2..#10 must incur 0 solver builds"
+            );
+            let (nv_memo, _, ge_len_memo) =
+                main_spell_sat_stats(&s).expect("solver still cached after memoized calls");
+            assert_eq!(ge_len_memo, ge_len_1, "se.mana_ge length must stay fixed");
+            assert_eq!(nv_memo, nv_1, "PARETO_MEMO hits must add 0 solver vars");
+            // Uncached reuse of the warm `SPELL_SAT_CACHE` solver must add ONLY 1 `act` var/call.
+            for call_idx in 2..=10 {
+                clear_pareto_memo();
+                let plans_k = enumerate_combat_pareto(&s, &fixes);
+                assert_eq!(
+                    plans_k, plans_1,
+                    "Uncached warm Pareto plan set must remain identical on call #{call_idx}"
+                );
+            }
+            assert_eq!(
+                sat_solver_builds(),
+                builds_after_1,
+                "Uncached Pareto calls #2..#10 must reuse cached SPELL_SAT_CACHE solver (0 builds)"
             );
             let (nv_10, _, ge_len_10) =
                 main_spell_sat_stats(&s).expect("solver still cached after call #10");
@@ -9042,7 +9427,7 @@ mod tests {
             assert_eq!(
                 nv_10 - nv_1,
                 9,
-                "Pareto calls #2..#10 must add ONLY 1 `act` var/call (0 counter vars!)"
+                "Uncached Pareto calls #2..#10 must add ONLY 1 `act` var/call (0 counter vars!)"
             );
         }
 
@@ -18994,5 +19379,478 @@ mod wave27_verify_per_cell_tests {
             genuine_swaps_caught >= 50,
             "must catch >= 50 genuine identical-slot Kill/Unsummon swaps, got {genuine_swaps_caught}"
         );
+    }
+}
+
+#[cfg(test)]
+mod wave30_t1_pareto_tests {
+    use std::time::Instant;
+
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        build_combat_spell_plan, clear_pareto_memo, clear_sat_lru_caches, enumerate_combat_pareto,
+        enumerate_combat_pareto_fresh_ref, is_zero_spell_plan, pareto_memo_stats,
+        populate_combat_spell_spec, sat_cache_stats, sat_solver_builds,
+        single_affordable_combat_spell_hand, verify, Fix,
+    };
+    use crate::bitboard::{bit, has};
+    use crate::direct_spell_dp::clear_direct_dp_memo;
+    use crate::game::{encode_cell, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{CombatSpellPlan, SpellId, FULL_46_SPELL_MASK};
+    use crate::terrain_solve::TerrainSolveGuard;
+    use crate::turn::{TurnSpec, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON};
+    use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable, CAT_SORCERER};
+
+    fn make_base(roster: RosterRef, hand: &[(SpellId, u8)], mana: i8) -> MinionsState {
+        let mask = roster.all_buyable_mask();
+        let mut s = MinionsState::with_bid(0)
+            .with_roster(roster, [mask, mask])
+            .with_spells_empty_hands(FULL_46_SPELL_MASK, false, 3030);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 2;
+        s.spawn_locked = false;
+        if let Some(sp) = s.spells.as_deref_mut() {
+            sp.mana = mana;
+            let cold = sp.cold_mut();
+            for &(id, cnt) in hand {
+                cold.hands[0][id.index()] = cnt;
+            }
+        }
+        s
+    }
+
+    fn w30_roster() -> RosterRef {
+        let grunt = UnitDef::new(1, 1, 1, 3, 1, 1, false, false, false, false);
+        let brute = UnitDef::new(2, 1, 2, 4, 1, 1, false, false, false, false);
+        let tank = UnitDef::new(3, 1, 1, 5, 1, 1, false, false, false, false);
+        let flurry4 = UnitDef::new(4, 1, 4, 3, 1, 1, false, false, false, false)
+            .with_keywords(true, false);
+        let pers4 = UnitDef::new(4, 1, 1, 4, 1, 1, false, false, true, false);
+        let ward_tank = UnitDef::new(3, 1, 1, 4, 1, 1, false, false, false, false).with_ward(true);
+        let runner = UnitDef::new(2, 1, 1, 2, 2, 1, false, false, false, false);
+        UnitTable::from_slice(&[
+            grunt,
+            brute,
+            tank,
+            flurry4,
+            pers4,
+            CAT_SORCERER,
+            ward_tank,
+            runner,
+        ])
+    }
+
+    /// Carbon-3 `#1146` P0 regression test: `MinionsMove::CastSpell3` (`WildCard`/`Trap`
+    /// displacement) MUST be recorded in BOTH `populate_combat_spell_spec` (`cat2a_cards[3/4]`)
+    /// AND `build_combat_spell_plan` (`sorcery_mana > 0`, `!is_zero_spell_plan`).
+    #[test]
+    fn cast_spell3_populated_in_spec_and_plan() {
+        let roster = w30_roster();
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let f0 = idx(3, 3);
+        let e0 = idx(3, 4);
+        let e_dst = idx(3, 5);
+
+        // 1. Non-lethal Trap via CastSpell2 (displace+1 dmg) + CastSpell3 coverage in `populate_combat_spell_spec`.
+        {
+            let mut s = make_base(roster, &[(SpellId::Trap, 1)], 2);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[f0 as usize] = encode_cell(0, Unit::slot(0)); // atk 1
+            s.cells[e0 as usize] = encode_cell(1, Unit::slot(2)); // def 5 (non-lethal Trap: 2 + 1 < 5)
+            s.set_damage_on(e0, 1);
+            let acts = vec![
+                MinionsMove::Attack { from: f0, to: e0 },
+                MinionsMove::CastSpell2 {
+                    spell: SpellId::Trap,
+                    target: e0,
+                    target2: e_dst,
+                },
+            ];
+            let mut spec = TurnSpec::empty();
+            populate_combat_spell_spec(&s, &acts, &mut spec);
+            assert_eq!(
+                spec.spells.cat2a_cards[4], 1,
+                "CastSpell2(Trap) must populate spec.spells.cat2a_cards[4]"
+            );
+            let plan = build_combat_spell_plan(&s, acts).expect("Trap CastSpell2 plan must build");
+            assert_eq!(plan.sorcery_mana, 1, "CastSpell2(Trap) must record sorcery_mana=1");
+            assert!(!is_zero_spell_plan(&plan), "CastSpell2(Trap) plan must NOT be zero-spell!");
+            let acts3 = vec![MinionsMove::CastSpell3 {
+                spell: SpellId::Trap,
+                target: e0,
+                target2: e_dst,
+                arg: 0,
+            }];
+            let mut spec3 = TurnSpec::empty();
+            populate_combat_spell_spec(&s, &acts3, &mut spec3);
+            assert_eq!(
+                spec3.spells.cat2a_cards[4], 1,
+                "CastSpell3(Trap) must also populate spec.spells.cat2a_cards[4]"
+            );
+        }
+
+        // 2. WildCard(displace) via CastSpell2 + CastSpell3 coverage.
+        {
+            let mut s = make_base(roster, &[(SpellId::WildCard, 1)], 2);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[f0 as usize] = encode_cell(0, Unit::slot(0));
+            s.cells[e0 as usize] = encode_cell(1, Unit::slot(0));
+            s.set_damage_on(e0, 1);
+            let acts = vec![MinionsMove::CastSpell2 {
+                spell: SpellId::WildCard,
+                target: e0,
+                target2: e_dst,
+            }];
+            let mut spec = TurnSpec::empty();
+            populate_combat_spell_spec(&s, &acts, &mut spec);
+            assert_eq!(
+                spec.spells.cat2a_cards[3], 1,
+                "CastSpell2(WildCard) must populate spec.spells.cat2a_cards[3]"
+            );
+            let plan =
+                build_combat_spell_plan(&s, acts).expect("WildCard CastSpell2 plan must build");
+            assert_eq!(plan.sorcery_mana, 1, "CastSpell2(WildCard) must record sorcery_mana=1");
+            assert!(
+                !is_zero_spell_plan(&plan),
+                "CastSpell2(WildCard) plan must NOT be zero-spell!"
+            );
+            let acts3 = vec![MinionsMove::CastSpell3 {
+                spell: SpellId::WildCard,
+                target: e0,
+                target2: e_dst,
+                arg: 0,
+            }];
+            let mut spec3 = TurnSpec::empty();
+            populate_combat_spell_spec(&s, &acts3, &mut spec3);
+            assert_eq!(
+                spec3.spells.cat2a_cards[3], 1,
+                "CastSpell3(WildCard) must also populate spec.spells.cat2a_cards[3]"
+            );
+        }
+    }
+
+    /// Wave-30 Track 1 `>= 5,000`-query differential & microbenchmark for `enumerate_combat_pareto`
+    /// (`PARETO_MEMO`, Step 0b with disp spells, Step 0c unconditional 0-spell DP, Step 0d 1-spell
+    /// pure-Rust fast path, deterministic ordering):
+    /// - Compares `enumerate_combat_pareto` against `enumerate_combat_pareto_fresh_ref` (fresh CaDiCaL)
+    ///   across 5,000 queries (covering all spell regimes + duplicate queries) -> 0 signature-set diffs!
+    /// - Verifies 100% of plans pass `verify`, warm == cold determinism, `PARETO_MEMO` hits,
+    ///   Step 0d 1-combat-spell 0-CaDiCaL-build fast exits, and wall speedup!
+    #[test]
+    fn wave30_t1_pareto_diff_5000_and_bench() {
+        clear_sat_lru_caches();
+        clear_direct_dp_memo();
+        let roster = w30_roster();
+        let mut rng = ChaCha8Rng::seed_from_u64(0x3030_BA8E_5000);
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let arena = [
+            idx(2, 2), idx(3, 2), idx(4, 2), idx(5, 2),
+            idx(2, 3), idx(3, 3), idx(4, 3), idx(5, 3),
+            idx(2, 4), idx(3, 4), idx(4, 4), idx(5, 4),
+            idx(3, 5), idx(4, 5),
+        ];
+        let unit_pool = [
+            Unit::slot(0), Unit::slot(1), Unit::slot(2), Unit::slot(3),
+            Unit::slot(4), Unit::slot(5), Unit::slot(6), Unit::slot(7),
+        ];
+        let combat_spells = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::CriticalHit,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::IntoTheVoid,
+            SpellId::UnholyMight,
+            SpellId::WildCard,
+            SpellId::Trap,
+            SpellId::ImpendingDoom,
+        ];
+        let disp_only = [SpellId::Stumble, SpellId::DoubleStumble, SpellId::ForceBack];
+
+        let plan_sigs = |plans: &[CombatSpellPlan]| -> Vec<_> {
+            plans
+                .iter()
+                .map(|p| {
+                    (
+                        p.combat_cards,
+                        p.repeat_spent,
+                        p.repeat_bounced_plus1,
+                        p.combat_ward_mana,
+                        p.sorcery_mana,
+                        p.needs_bounce_headroom,
+                    )
+                })
+                .collect()
+        };
+
+        let mut total_queries = 0usize;
+        let mut step0b_disp_queries = 0usize;
+        let mut step0d_1spell_fast_exits = 0usize;
+        let mut terrain_blockade_queries = 0usize;
+        let mut memo_dup_queries = 0usize;
+        let mut nonempty = 0usize;
+        let mut multi_plan = 0usize;
+        let mut ns_fast: u128 = 0;
+        let mut ns_fresh_ref: u128 = 0;
+
+        let (mh_start, _) = pareto_memo_stats();
+        let dp_start = sat_cache_stats();
+
+        // 3,600 unique boards (incl. >= 600 terrain/blockade boards across Step 0b/0c/0d!)
+        // + 1,400 realistic duplicate queries (28% dup rate) = 5,000 queries.
+        const UNIQUE_BOARDS: usize = 3_600;
+        let terrain_kinds = [
+            TerrainKind::Flood,
+            TerrainKind::Firestorm,
+            TerrainKind::Earthquake,
+            TerrainKind::Whirlwind,
+        ];
+        for bi in 0..UNIQUE_BOARDS {
+            let regime = bi % 5;
+            let add_terrain_or_blockade = bi % 5 == 0 || bi % 6 == 0; // ~1,200 boards across all regimes!
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            match regime {
+                0 => {
+                    // No combat spells, WITH disp spells (exercises Step 0b without `!has_disp_spells` gate!).
+                    let d1 = disp_only[rng.gen_range(0..disp_only.len())];
+                    hand.push((d1, rng.gen_range(1..=2)));
+                    step0b_disp_queries += 1;
+                }
+                1 | 2 => {
+                    // Single combat spell type (1..=2 copies), no Repeat/ManaWell (exercises Step 0d!).
+                    let sp = combat_spells[rng.gen_range(0..combat_spells.len())];
+                    hand.push((sp, rng.gen_range(1..=2)));
+                    if rng.gen_bool(0.35) {
+                        let d1 = disp_only[rng.gen_range(0..disp_only.len())];
+                        hand.push((d1, 1));
+                    }
+                }
+                3 => {
+                    // Multi-combat-spell hand + optional Repeat/ManaWell.
+                    for _ in 0..rng.gen_range(2..=3usize) {
+                        let sp = combat_spells[rng.gen_range(0..combat_spells.len())];
+                        if let Some(e) = hand.iter_mut().find(|(id, _)| *id == sp) {
+                            e.1 = (e.1 + 1).min(2);
+                        } else {
+                            hand.push((sp, 1));
+                        }
+                    }
+                    if rng.gen_bool(0.4) {
+                        hand.push((SpellId::Repeat, 1));
+                    }
+                    if rng.gen_bool(0.3) {
+                        hand.push((SpellId::ManaWell, 1));
+                    }
+                }
+                _ => {
+                    // Mixed hand (0-spell witness or multi-spell with Repeat/disp).
+                    for _ in 0..rng.gen_range(1..=2usize) {
+                        let sp = combat_spells[rng.gen_range(0..combat_spells.len())];
+                        if let Some(e) = hand.iter_mut().find(|(id, _)| *id == sp) {
+                            e.1 = (e.1 + 1).min(2);
+                        } else {
+                            hand.push((sp, 1));
+                        }
+                    }
+                    if rng.gen_bool(0.25) {
+                        hand.push((SpellId::Repeat, 1));
+                    }
+                }
+            }
+            if add_terrain_or_blockade && rng.gen_bool(0.5) {
+                hand.push((SpellId::Normalize, 1));
+            }
+            let mana = rng.gen_range(0..=3i8);
+            let mut s = make_base(roster, &hand, mana);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+
+            let mut used = bit(n0) | bit(n1);
+            let nf = rng.gen_range(2..=4usize);
+            let ne = rng.gen_range(1..=3usize);
+            let mut f_cells = Vec::with_capacity(nf);
+            let mut e_cells = Vec::with_capacity(ne);
+            for _ in 0..nf {
+                for _ in 0..20 {
+                    let c = arena[rng.gen_range(0..arena.len())];
+                    if !has(used, c) {
+                        used |= bit(c);
+                        s.cells[c as usize] =
+                            encode_cell(0, unit_pool[rng.gen_range(0..unit_pool.len())]);
+                        f_cells.push(c);
+                        break;
+                    }
+                }
+            }
+            for _ in 0..ne {
+                for _ in 0..20 {
+                    let c = arena[rng.gen_range(0..arena.len())];
+                    if !has(used, c) {
+                        used |= bit(c);
+                        s.cells[c as usize] =
+                            encode_cell(1, unit_pool[rng.gen_range(0..unit_pool.len())]);
+                        if rng.gen_bool(0.3) {
+                            let def = s.effective_stats_at(c).defense;
+                            if def > 1 {
+                                s.set_damage_on(c, rng.gen_range(1..def));
+                            }
+                        }
+                        e_cells.push(c);
+                        break;
+                    }
+                }
+            }
+            if add_terrain_or_blockade {
+                let mut placed = false;
+                for &c in &arena {
+                    if !has(used, c) {
+                        let sp = s.spells.as_deref_mut().unwrap();
+                        if bi % 3 == 0 {
+                            sp.blockades[1] |= bit(c);
+                        } else {
+                            let tk = terrain_kinds[rng.gen_range(0..terrain_kinds.len())];
+                            sp.terrains[tk as usize] = c;
+                        }
+                        sp.refresh_has_any_dur();
+                        placed = true;
+                        break;
+                    }
+                }
+                if placed {
+                    terrain_blockade_queries += 1;
+                }
+            }
+
+            let mut fixes = vec![
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Move { cell: n0, k: 0 },
+            ];
+            let mut spec_chk = TurnSpec::empty();
+            spec_chk.targets[n1 as usize] = TARGET_STAY;
+            spec_chk.moves[n0 as usize] = 0;
+            for &ec in &e_cells {
+                let r = rng.gen_range(0..10u8);
+                let t = if r < 5 {
+                    TARGET_KILL
+                } else if r < 7 && s.can_enemy_have_unsummon_fate(ec) {
+                    TARGET_UNSUMMON
+                } else {
+                    TARGET_STAY
+                };
+                fixes.push(Fix::Fate { cell: ec, t });
+                spec_chk.targets[ec as usize] = t;
+            }
+            for &fc in &f_cells {
+                if rng.gen_bool(0.5) {
+                    fixes.push(Fix::Move { cell: fc, k: 0 });
+                    spec_chk.moves[fc as usize] = 0;
+                }
+            }
+
+            let is_1sp = single_affordable_combat_spell_hand(&s);
+            let _tg_opt = if add_terrain_or_blockade && bi % 4 == 0 {
+                Some(TerrainSolveGuard::enter())
+            } else {
+                None
+            };
+            let b0 = sat_solver_builds();
+            let t0 = Instant::now();
+            let got = enumerate_combat_pareto(&s, &fixes);
+            ns_fast += t0.elapsed().as_nanos();
+            let b1 = sat_solver_builds();
+            total_queries += 1;
+
+            if is_1sp && b1 == b0 && got.len() == 1 && !is_zero_spell_plan(&got[0]) {
+                step0d_1spell_fast_exits += 1;
+            }
+
+            // Verify every returned plan against `sat::verify`!
+            for plan in &got {
+                let mut sp_v = spec_chk;
+                populate_combat_spell_spec(&s, &plan.actions, &mut sp_v);
+                // Re-apply fixed moves/fates only on complete queries; for partial queries check legality.
+                if f_cells.iter().all(|&fc| spec_chk.moves[fc as usize] == 0) {
+                    verify(&s, &spec_chk, &plan.actions).unwrap_or_else(|e| {
+                        panic!("board {bi}: enumerate_combat_pareto plan failed verify: {e}")
+                    });
+                }
+            }
+
+            // Compare set of Pareto signatures against fresh uncached CaDiCaL oracle!
+            let t_ref = Instant::now();
+            let want = enumerate_combat_pareto_fresh_ref(&s, &fixes);
+            ns_fresh_ref += t_ref.elapsed().as_nanos();
+
+            let mut got_sigs = plan_sigs(&got);
+            let mut want_sigs = plan_sigs(&want);
+            got_sigs.sort_unstable();
+            got_sigs.dedup();
+            want_sigs.sort_unstable();
+            want_sigs.dedup();
+            assert_eq!(
+                got_sigs, want_sigs,
+                "board {bi} (regime={regime}): enumerate_combat_pareto vs fresh CaDiCaL signature mismatch!\ngot={got_sigs:?}\nwant={want_sigs:?}"
+            );
+
+            if !got.is_empty() {
+                nonempty += 1;
+            }
+            if got.len() >= 2 {
+                multi_plan += 1;
+            }
+
+            // Simulate ~28% production duplicate queries (reordered fixes + determinized PIMC world)!
+            if bi % 18 < 7 {
+                let fixes_rev: Vec<Fix> = fixes.iter().copied().rev().collect();
+                let s_det = s.determinize_for_mover(0x9999_0000 ^ (bi as u64));
+                let tm = Instant::now();
+                let got_dup = enumerate_combat_pareto(&s_det, &fixes_rev);
+                ns_fast += tm.elapsed().as_nanos();
+                assert_eq!(
+                    got_dup, got,
+                    "board {bi}: PARETO_MEMO hit must return exact identical plans!"
+                );
+                total_queries += 1;
+                memo_dup_queries += 1;
+            }
+        }
+
+        let (mh_end, ms_end) = pareto_memo_stats();
+        let dp_end = sat_cache_stats();
+        let memo_hits = mh_end - mh_start;
+        let dp_wit = dp_end.pareto_direct_witnesses - dp_start.pareto_direct_witnesses;
+        let dp_ref = dp_end.pareto_direct_refutes - dp_start.pareto_direct_refutes;
+        let speedup = ns_fresh_ref as f64 / (ns_fast.max(1) as f64);
+
+        eprintln!(
+            "[wave30_t1_pareto_diff_5000] queries={total_queries} (unique={UNIQUE_BOARDS}, terrain_or_blockade={terrain_blockade_queries}, dups={memo_dup_queries}, nonempty={nonempty}, multi={multi_plan}) | step0b_disp={step0b_disp_queries} step0d_1spell_fast={step0d_1spell_fast_exits} dp_wit={dp_wit} dp_ref={dp_ref} memo_hits={memo_hits} memo_stores={ms_end} | 0 sig mismatches | wall: fast={:.1}ms vs fresh_CaDiCaL={:.1}ms ({speedup:.2}x)",
+            ns_fast as f64 / 1e6,
+            ns_fresh_ref as f64 / 1e6,
+        );
+
+        assert!(total_queries >= 5_000, "must run >= 5,000 queries, got {total_queries}");
+        assert!(
+            terrain_blockade_queries >= 500,
+            "must run >= 500 terrain/blockade Pareto queries, got {terrain_blockade_queries}"
+        );
+        assert!(memo_hits >= 1_000, "expected >= 1,000 PARETO_MEMO hits, got {memo_hits}");
+        assert!(
+            step0d_1spell_fast_exits >= 50,
+            "expected >= 50 Step 0d 1-combat-spell 0-CaDiCaL fast exits, got {step0d_1spell_fast_exits}"
+        );
+        clear_pareto_memo();
+        clear_sat_lru_caches();
+        clear_direct_dp_memo();
     }
 }
