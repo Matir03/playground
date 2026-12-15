@@ -4177,26 +4177,38 @@ impl StatsAcc<'_> {
     /// `pre_zeroed_mask` (`bit 0` = `kids`, `bit 1` = `skids`, `bit 2` = `qkids`).
     #[inline]
     fn reset_with_mask(&mut self, pre_zeroed_mask: u8) {
+        self.reset_scalars_and_tail(pre_zeroed_mask);
+        if (pre_zeroed_mask & 1) == 0 {
+            self.kids.fill((0.0, 0.0));
+        } else {
+            debug_assert!(self.kids.iter().all(|&(a, b)| a == 0.0 && b == 0.0));
+        }
+    }
+
+    /// Reset scalars and zero only non-empty `skids`/`qkids` slices not already proven all-zero by
+    /// `pre_zeroed_mask` (`bit 1` = `skids`, `bit 2` = `qkids`), leaving `kids` for caller-driven
+    /// single-pass initialization.
+    #[inline]
+    fn reset_scalars_and_tail(&mut self, pre_zeroed_mask: u8) {
         self.n = 0.0;
         self.w = 0.0;
         self.sn = 0.0;
         self.sw = 0.0;
         self.qn = 0.0;
         self.qw = 0.0;
-        if (pre_zeroed_mask & 1) == 0 {
-            self.kids.fill((0.0, 0.0));
-        } else {
-            debug_assert!(self.kids.iter().all(|&(a, b)| a == 0.0 && b == 0.0));
+        if !self.skids.is_empty() {
+            if (pre_zeroed_mask & 2) == 0 {
+                self.skids.fill((0.0, 0.0));
+            } else {
+                debug_assert!(self.skids.iter().all(|&(a, b)| a == 0.0 && b == 0.0));
+            }
         }
-        if (pre_zeroed_mask & 2) == 0 {
-            self.skids.fill((0.0, 0.0));
-        } else {
-            debug_assert!(self.skids.iter().all(|&(a, b)| a == 0.0 && b == 0.0));
-        }
-        if (pre_zeroed_mask & 4) == 0 {
-            self.qkids.fill((0.0, 0.0));
-        } else {
-            debug_assert!(self.qkids.iter().all(|&(a, b)| a == 0.0 && b == 0.0));
+        if !self.qkids.is_empty() {
+            if (pre_zeroed_mask & 4) == 0 {
+                self.qkids.fill((0.0, 0.0));
+            } else {
+                debug_assert!(self.qkids.iter().all(|&(a, b)| a == 0.0 && b == 0.0));
+            }
         }
     }
 }
@@ -4427,9 +4439,9 @@ impl Drop for Stats {
 }
 
 /// Default root `post_cache` / `fc_post_cache` cap.
-const ROOT_POST_CACHE_CAP: usize = 512;
+const ROOT_POST_CACHE_CAP: usize = 256;
 /// Interior `post_cache` / `fc_post_cache` cap (applied when `post_cache_cap <= 128`).
-const INTERIOR_POST_CACHE_CAP: usize = 32;
+const INTERIOR_POST_CACHE_CAP: usize = 16;
 /// Maximum active `scache` entries retained per lattice (FIFO/clock eviction, sparing root `0`).
 const SCACHE_CAP: usize = 256;
 /// Minimum flat `scache_buf` length before in-place dead-slack compaction runs.
@@ -4495,6 +4507,194 @@ impl SmallIds {
 
 /// Maximum exact-keyed `(ctx_id, PcbNodeKey)` entries retained in `Lattice::pcb_capped_dead`.
 const PCB_CAPPED_DEAD_CAP: usize = 4096;
+
+/// Per-`ctx_id` bucket of exact `PcbNodeKey`s whose lazy Tier-1 probe returned `Capped`.
+/// Small buckets (`<= 8` entries) use linear scan (1-word `mask` reject, zero hashing);
+/// larger buckets promote to a `HashSet` for O(1) lookup.
+enum PcbCappedBucket {
+    Small(Vec<PcbNodeKey>),
+    Set(HashSet<PcbNodeKey, FxBuild>),
+}
+
+impl PcbCappedBucket {
+    #[inline]
+    fn contains(&self, pk: &PcbNodeKey) -> bool {
+        match self {
+            Self::Small(v) => v.iter().any(|k| k == pk),
+            Self::Set(s) => s.contains(pk),
+        }
+    }
+
+    fn insert(&mut self, pk: PcbNodeKey) -> bool {
+        match self {
+            Self::Small(v) => {
+                if v.iter().any(|k| k == &pk) {
+                    return false;
+                }
+                if v.len() >= 8 {
+                    let mut set = HashSet::with_capacity_and_hasher(16, FxBuild::default());
+                    for old in v.drain(..) {
+                        set.insert(old);
+                    }
+                    set.insert(pk);
+                    *self = Self::Set(set);
+                } else {
+                    v.push(pk);
+                }
+                true
+            }
+            Self::Set(s) => s.insert(pk),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Small(v) => v.capacity() * size_of::<PcbNodeKey>(),
+            Self::Set(s) => s.capacity() * (size_of::<PcbNodeKey>() + 8),
+        }
+    }
+}
+
+/// `ctx_id`-indexed exact-keyed set of `Stage::PostCombatBoard` states whose lazy Tier-1 probe
+/// returned `Capped`. Keying by `ctx_id` lets `prepare_inner`/`prep_done`/`child_job` perform ONE
+/// O(1) lookup outside the per-option loop and skip completely when the current `ctx_id` has zero
+/// entries, while strictly bounding total entries at `PCB_CAPPED_DEAD_CAP` (`<= 4,096`).
+#[derive(Default)]
+struct PcbCappedDead {
+    by_ctx: HashMap<u64, PcbCappedBucket, FxBuild>,
+    total: usize,
+}
+
+impl PcbCappedDead {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.total
+    }
+
+    #[inline]
+    fn get_ctx(&self, ctx_id: u64) -> Option<&PcbCappedBucket> {
+        if self.total == 0 {
+            return None;
+        }
+        self.by_ctx.get(&ctx_id)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn contains(&self, ctx_id: u64, pk: &PcbNodeKey) -> bool {
+        self.get_ctx(ctx_id).is_some_and(|b| b.contains(pk))
+    }
+
+    #[inline]
+    fn insert(&mut self, ctx_id: u64, pk: PcbNodeKey) -> bool {
+        if self.total >= PCB_CAPPED_DEAD_CAP {
+            return false;
+        }
+        let added = match self.by_ctx.get_mut(&ctx_id) {
+            Some(b) => b.insert(pk),
+            None => {
+                let mut v = Vec::with_capacity(2);
+                v.push(pk);
+                self.by_ctx.insert(ctx_id, PcbCappedBucket::Small(v));
+                true
+            }
+        };
+        if added {
+            self.total += 1;
+        }
+        added
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let mut bytes =
+            self.by_ctx.capacity() * (size_of::<u64>() + size_of::<PcbCappedBucket>() + 8);
+        for b in self.by_ctx.values() {
+            bytes += b.heap_bytes();
+        }
+        bytes
+    }
+}
+
+/// Canonical per-core hash key for `Lattice::dead_joint_hashes` (`PostCombatBoard` nodes).
+#[inline]
+fn dead_pcb_core_hash(key_hash: u64, cs_id: u16) -> u64 {
+    let mut h = FxHasher::default();
+    1u8.hash(&mut h);
+    key_hash.hash(&mut h);
+    cs_id.hash(&mut h);
+    h.finish()
+}
+
+/// Canonical per-board hash key for `Lattice::dead_joint_hashes` (`EndDurations`/`CardSettlement`).
+#[inline]
+fn dead_spell_core_hash(board_hash: u64) -> u64 {
+    let mut h = FxHasher::default();
+    2u8.hash(&mut h);
+    board_hash.hash(&mut h);
+    h.finish()
+}
+
+/// Compact inline-4 + overflow set of dead joint-stage child hashes under one combat core / board,
+/// avoiding heap allocation for the common `1..=4` dead joint transpositions per core.
+enum DeadJointBucket {
+    Inline { len: u8, hashes: [u64; 4] },
+    Set(Box<HashSet<u64, FxBuild>>),
+}
+
+impl DeadJointBucket {
+    #[inline]
+    fn single(h: u64) -> Self {
+        let mut hashes = [0u64; 4];
+        hashes[0] = h;
+        Self::Inline { len: 1, hashes }
+    }
+
+    #[inline]
+    fn contains(&self, h: u64) -> bool {
+        match self {
+            Self::Inline { len, hashes } => hashes[..usize::from(*len)].contains(&h),
+            Self::Set(s) => s.contains(&h),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, h: u64) {
+        match self {
+            Self::Inline { len, hashes } => {
+                let n = usize::from(*len);
+                if hashes[..n].contains(&h) {
+                    return;
+                }
+                if n < 4 {
+                    hashes[n] = h;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut set = HashSet::with_capacity_and_hasher(8, FxBuild::default());
+                    for &old in &hashes[..4] {
+                        set.insert(old);
+                    }
+                    set.insert(h);
+                    *self = Self::Set(Box::new(set));
+                }
+            }
+            Self::Set(s) => {
+                s.insert(h);
+            }
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Set(s) => size_of::<HashSet<u64, FxBuild>>() + s.capacity() * (size_of::<u64>() + 8),
+        }
+    }
+}
 /// Maximum nogood width that proactively triggers strict-superset subsumption eviction below cap.
 const NOGOOD_SUBSUME_MAX_WIDTH: u32 = 4;
 
@@ -4793,9 +4993,14 @@ pub struct Lattice {
     /// (kept out of `LNode` for zero memory overhead on non-PCB nodes).
     pcb_exact_infeas: HashMap<u32, PcbInfeasSet, FxBuild>,
     /// Exact-keyed `(ctx_id, child_pcb_key)` set of `Stage::PostCombatBoard` states whose lazy Tier-1
-    /// probe returned `Capped` (non-exact dead) on this lattice. Strictly exact-keyed (`==`, NEVER
-    /// downward-monotone across superset `spawns`) and checked only after `fast_accepted == false`.
-    pcb_capped_dead: HashSet<(u64, PcbNodeKey), FxBuild>,
+    /// probe returned `Capped` (non-exact dead) on this lattice. Keyed by `ctx_id` for O(1) skip
+    /// outside per-option loops; strictly exact-keyed (`==`, NEVER downward-monotone across superset
+    /// `spawns`) and checked only after `fast_accepted == false`.
+    pcb_capped_dead: PcbCappedDead,
+    /// Per-core/per-board set of child hashes for joint-stage (`PostCombatBoard`, `EndDurations`,
+    /// `CardSettlement`) nodes that actually transitioned to `Kind::Dead`, letting `prune_dead_kids`
+    /// skip `get_joint_node` in O(1) whenever empty or the current core/child has no dead joint node.
+    dead_joint_hashes: HashMap<u64, DeadJointBucket, FxBuild>,
     /// Per-node last `dead_necro_bb` passed to `pcb_witness_completion_steps` in `follow_kid_inner`,
     /// preventing redundant re-probes on repeated backtracks with unchanged `dead_necro_bb`.
     pcb_witness_probe_bb: HashMap<u32, Bb, FxBuild>,
@@ -5161,7 +5366,7 @@ pub struct Lattice {
     sink_trunks_root: Option<bool>,
     /// Optional per-lattice override of [`sink_trunks_mode`] (for unit tests / explicit control).
     sink_trunks_override: Option<SinkTrunks>,
-    /// Maximum entries in `post_cache` / `fc_post_cache` (default 512; interior capped at 32).
+    /// Maximum entries in `post_cache` / `fc_post_cache` (default 256; interior capped at 16).
     pub post_cache_cap: usize,
     /// Per-lattice `post_cache` + `fc_post_cache` `[hits, misses]` flushed to `POST_CACHE_STATS` on drop.
     post_cache_hits: u64,
@@ -8189,23 +8394,23 @@ impl Drop for Lattice {
 }
 
 /// The largest node slab [`LAT_POOL`] keeps.
-const NODE_POOL_BYTES: usize = 4 << 20;
+const NODE_POOL_BYTES: usize = 2 << 20;
 /// The largest bump arena [`LAT_POOL`] keeps (retains warm chunks without hoarding RSS).
-const ARENA_POOL_BYTES: usize = 4 << 20;
+const ARENA_POOL_BYTES: usize = 2 << 20;
 /// (2026-11-17) The largest of each other vector [`LAT_POOL`] keeps.
-const LAT_POOL_BYTES: usize = 1 << 20;
+const LAT_POOL_BYTES: usize = 256 << 10;
 /// Minimum `nodes.capacity()` recycled into [`SMALL_LAT_POOL`].
 const SMALL_LAT_MIN_NODE_CAP: usize = 16;
 /// Boundary between [`SMALL_LAT_POOL`] (`< 512`) and [`LAT_POOL`] (`>= 512`).
 const SMALL_LAT_MAX_NODE_CAP: usize = 512;
 /// Maximum number of recycled small interior [`LatBufs`] cached per thread.
-const SMALL_LAT_POOL_SLOTS: usize = 24;
+const SMALL_LAT_POOL_SLOTS: usize = 16;
 /// Per-slot capacity caps for [`SMALL_LAT_POOL`] (keep small interior nodes lean).
 const SMALL_NODE_POOL_BYTES: usize = 160 << 10;
 const SMALL_ARENA_POOL_BYTES: usize = 64 << 10;
 const SMALL_LAT_VEC_BYTES: usize = 32 << 10;
-/// Hard per-thread RSS cap across all slots in [`SMALL_LAT_POOL`] (`3 MiB < 4 MiB/thread`).
-const SMALL_LAT_POOL_MAX_BYTES: usize = 3 << 20;
+/// Hard per-thread RSS cap across all slots in [`SMALL_LAT_POOL`] (`1 MiB/thread`).
+const SMALL_LAT_POOL_MAX_BYTES: usize = 1 << 20;
 
 /// [`SMALL_LAT_POOL`] telemetry: `[hits, recycles]`.
 pub static SMALL_LAT_POOL_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -8267,6 +8472,7 @@ struct LatBufs {
     pcb_index: HashMap<(u64, u64, u16), SmallIds, FxBuild>,
     pcb_touched_by_core: HashMap<(u64, u16), PcbJointBucket, FxBuild>,
     pcb_exact_infeas: HashMap<u32, PcbInfeasSet, FxBuild>,
+    dead_joint_hashes: HashMap<u64, DeadJointBucket, FxBuild>,
     spell_keys: Vec<SpellNodeKey>,
     spell_key_id: Vec<u32>,
     spell_index: HashMap<(u64, u64), SmallIds, FxBuild>,
@@ -8309,6 +8515,8 @@ impl LatBufs {
             + self.pcb_touched_by_core.capacity()
                 * (size_of::<(u64, u16)>() + size_of::<PcbJointBucket>() + 8)
             + self.pcb_exact_infeas.capacity() * (size_of::<u32>() + size_of::<PcbInfeasSet>() + 8)
+            + self.dead_joint_hashes.capacity()
+                * (size_of::<u64>() + size_of::<DeadJointBucket>() + 8)
             + self.spell_keys.capacity() * size_of::<SpellNodeKey>()
             + self.spell_key_id.capacity() * size_of::<u32>()
             + self.spell_index.capacity() * (size_of::<(u64, u64)>() + size_of::<SmallIds>() + 8)
@@ -8370,7 +8578,7 @@ impl SmallLatPool {
 thread_local! {
     /// (2026-11-16) One spare set of large [`LatBufs`] per thread (the latest dropped large lattice's).
     static LAT_POOL: RefCell<LatBufs> = RefCell::new(LatBufs::default());
-    /// Bounded panic-proof pool of small interior [`LatBufs`] (`16 <= nodes.cap < 512`, hard cap `3 MiB/thread`).
+    /// Bounded panic-proof pool of small interior [`LatBufs`] (`16 <= nodes.cap < 512`, hard cap `1 MiB/thread`).
     static SMALL_LAT_POOL: RefCell<SmallLatPool> = RefCell::new(SmallLatPool::default());
 }
 
@@ -8549,7 +8757,15 @@ impl Lattice {
             + sw_vals_bytes
             + self.sink_world_pos_keys.capacity()
                 * (size_of::<u32>() + size_of::<(u128, u128, bool)>() + 8)
-            + self.follow_unknown_kids.capacity() * (size_of::<Key>() + 8);
+            + self.follow_unknown_kids.capacity() * (size_of::<Key>() + 8)
+            + self.pcb_capped_dead.heap_bytes()
+            + self.dead_joint_hashes.capacity()
+                * (size_of::<u64>() + size_of::<DeadJointBucket>() + 8)
+            + self
+                .dead_joint_hashes
+                .values()
+                .map(DeadJointBucket::heap_bytes)
+                .sum::<usize>();
         [scache, dlog_all, post_caches, misc]
     }
 
@@ -8575,6 +8791,7 @@ impl Lattice {
             pcb_index: keep_map(take(&mut self.pcb_index), vec_lim),
             pcb_touched_by_core: keep_map(take(&mut self.pcb_touched_by_core), vec_lim),
             pcb_exact_infeas: keep_map(take(&mut self.pcb_exact_infeas), vec_lim),
+            dead_joint_hashes: keep_map(take(&mut self.dead_joint_hashes), vec_lim),
             spell_keys: keep_vec(take(&mut self.spell_keys), vec_lim),
             spell_key_id: keep_vec(take(&mut self.spell_key_id), vec_lim),
             spell_index: keep_map(take(&mut self.spell_index), vec_lim),
@@ -8668,7 +8885,8 @@ impl Lattice {
             pcb_index: bufs.pcb_index,
             pcb_touched_by_core: bufs.pcb_touched_by_core,
             pcb_exact_infeas: bufs.pcb_exact_infeas,
-            pcb_capped_dead: HashSet::default(),
+            pcb_capped_dead: PcbCappedDead::default(),
+            dead_joint_hashes: bufs.dead_joint_hashes,
             pcb_witness_probe_bb: HashMap::default(),
             taken_joint_states: HashSet::default(),
             taken_pcb_done: HashSet::default(),
@@ -10387,9 +10605,12 @@ impl Lattice {
                 let Some((ctx_id, _)) = p_pcb_info else {
                     return false;
                 };
+                let Some(ctx_dead) = self.pcb_capped_dead.get_ctx(ctx_id) else {
+                    return false;
+                };
                 self.pcb_key_ref(p)
                     .and_then(|pk| pk.with_option(kid.choice, kid.cell))
-                    .is_some_and(|child_pk| self.pcb_capped_dead.contains(&(ctx_id, child_pk)))
+                    .is_some_and(|child_pk| ctx_dead.contains(&child_pk))
             };
             match self.nodes[p as usize]
                 .state()
@@ -10410,7 +10631,7 @@ impl Lattice {
                                 .pcb_key_ref(p)
                                 .and_then(|pk| pk.with_option(kid.choice, kid.cell))
                             {
-                                self.pcb_capped_dead.insert((ctx_id, child_pk));
+                                self.pcb_capped_dead.insert(ctx_id, child_pk);
                             }
                         }
                     }
@@ -10478,7 +10699,7 @@ impl Lattice {
                             .pcb_key_ref(p)
                             .and_then(|pk| pk.with_option(kid.choice, kid.cell))
                         {
-                            self.pcb_capped_dead.insert((ctx_id, child_pk));
+                            self.pcb_capped_dead.insert(ctx_id, child_pk);
                         }
                     }
                     _ => {}
@@ -11444,7 +11665,9 @@ impl Lattice {
                     if let Some((ctx_id, nm)) = pcb_info {
                         self.inherit_pcb_exact_infeas(n, ctx_id, nm);
                     }
-                    let p_pk_opt = if !self.pcb_capped_dead.is_empty() {
+                    let capped_dead_ctx =
+                        pcb_info.and_then(|(ctx_id, _)| self.pcb_capped_dead.get_ctx(ctx_id));
+                    let p_pk_opt = if capped_dead_ctx.is_some() {
                         self.pcb_key_ref(n).copied()
                     } else {
                         None
@@ -11452,7 +11675,6 @@ impl Lattice {
                     let mut monotone_dropped = 0u64;
                     {
                         let infeas = self.pcb_exact_infeas.get(&n);
-                        let capped_dead = &self.pcb_capped_dead;
                         opts.retain(|&(ch, cell)| {
                             if old_kids.iter().any(|ok| ok.1 == ch) {
                                 return true;
@@ -11468,16 +11690,15 @@ impl Lattice {
                                 monotone_dropped += 1;
                                 return false;
                             }
-                            if !capped_dead.is_empty() && !pcb_option_fast_accepted(&st, ch, cell) {
-                                if let (Some((ctx_id, _)), Some(p_pk)) = (pcb_info, p_pk_opt) {
-                                    if p_pk
+                            if let (Some(ctx_dead), Some(p_pk)) = (capped_dead_ctx, p_pk_opt) {
+                                if !pcb_option_fast_accepted(&st, ch, cell)
+                                    && p_pk
                                         .with_option(ch, cell)
-                                        .is_some_and(|cpk| capped_dead.contains(&(ctx_id, cpk)))
-                                        && cached_pcb_option_verdict(&st, ch, cell)
-                                            != Some(PcbFeasVerdict::Feasible)
-                                    {
-                                        return false;
-                                    }
+                                        .is_some_and(|cpk| ctx_dead.contains(&cpk))
+                                    && cached_pcb_option_verdict(&st, ch, cell)
+                                        != Some(PcbFeasVerdict::Feasible)
+                                {
+                                    return false;
                                 }
                             }
                             true
@@ -11950,7 +12171,9 @@ impl Lattice {
             if let Some((ctx_id, nm)) = pcb_info {
                 self.inherit_pcb_exact_infeas(n, ctx_id, nm);
             }
-            let p_pk_opt = if !self.pcb_capped_dead.is_empty() {
+            let capped_dead_ctx =
+                pcb_info.and_then(|(ctx_id, _)| self.pcb_capped_dead.get_ctx(ctx_id));
+            let p_pk_opt = if capped_dead_ctx.is_some() {
                 self.pcb_key_ref(n).copied()
             } else {
                 None
@@ -11959,7 +12182,6 @@ impl Lattice {
             {
                 let st = self.nodes[n as usize].state();
                 let infeas = self.pcb_exact_infeas.get(&n);
-                let capped_dead = &self.pcb_capped_dead;
                 let before = kids.len();
                 let mut write = 0usize;
                 for read in 0..before {
@@ -11976,15 +12198,15 @@ impl Lattice {
                     } else if infeas.is_some_and(|set| set.contains(k.choice, k.cell)) {
                         monotone_dropped += 1;
                         false
-                    } else if !capped_dead.is_empty()
-                        && !pcb_option_fast_accepted(st, k.choice, k.cell)
-                    {
-                        if let (Some((ctx_id, _)), Some(p_pk)) = (pcb_info, p_pk_opt) {
-                            !(p_pk
+                    } else if let (Some(ctx_dead), Some(p_pk)) = (capped_dead_ctx, p_pk_opt) {
+                        if !pcb_option_fast_accepted(st, k.choice, k.cell)
+                            && p_pk
                                 .with_option(k.choice, k.cell)
-                                .is_some_and(|cpk| capped_dead.contains(&(ctx_id, cpk)))
-                                && cached_pcb_option_verdict(st, k.choice, k.cell)
-                                    != Some(PcbFeasVerdict::Feasible))
+                                .is_some_and(|cpk| ctx_dead.contains(&cpk))
+                            && cached_pcb_option_verdict(st, k.choice, k.cell)
+                                != Some(PcbFeasVerdict::Feasible)
+                        {
+                            false
                         } else {
                             true
                         }
@@ -12427,27 +12649,25 @@ impl Lattice {
                     return Ok(None);
                 }
                 LazyPcbJobPlan::NeedsWorkerProbe(probe) => {
-                    if parent_pcb_ctx_id != 0
-                        && !self.pcb_capped_dead.is_empty()
-                        && pcb_feasible_cached_lookup(
-                            &probe.ctx,
-                            probe.nm_next,
-                            &probe.spawns_next,
-                            false,
-                        ) != Some(PcbFeasVerdict::Feasible)
-                    {
-                        if let Some(child_pk) = self
-                            .pcb_key_ref(p)
-                            .and_then(|pk| pk.with_option(kid.choice, kid.cell))
-                        {
-                            if self
-                                .pcb_capped_dead
-                                .contains(&(parent_pcb_ctx_id, child_pk))
+                    if parent_pcb_ctx_id != 0 {
+                        if let Some(ctx_dead) = self.pcb_capped_dead.get_ctx(parent_pcb_ctx_id) {
+                            if let Some(child_pk) = self
+                                .pcb_key_ref(p)
+                                .and_then(|pk| pk.with_option(kid.choice, kid.cell))
                             {
-                                DEATH_CAUSE[2].fetch_add(1, Relaxed);
-                                self.child_release(p, k);
-                                self.drop_dead_lazy_kid(p, k as usize)?;
-                                return Ok(None);
+                                if ctx_dead.contains(&child_pk)
+                                    && pcb_feasible_cached_lookup(
+                                        &probe.ctx,
+                                        probe.nm_next,
+                                        &probe.spawns_next,
+                                        false,
+                                    ) != Some(PcbFeasVerdict::Feasible)
+                                {
+                                    DEATH_CAUSE[2].fetch_add(1, Relaxed);
+                                    self.child_release(p, k);
+                                    self.drop_dead_lazy_kid(p, k as usize)?;
+                                    return Ok(None);
+                                }
                             }
                         }
                     }
@@ -12590,7 +12810,7 @@ impl Lattice {
                         .pcb_key_ref(p)
                         .and_then(|pk| pk.with_option(kid.choice, kid.cell))
                     {
-                        self.pcb_capped_dead.insert((parent_pcb_ctx_id, child_pk));
+                        self.pcb_capped_dead.insert(parent_pcb_ctx_id, child_pk);
                     }
                 }
             }
@@ -12875,13 +13095,47 @@ impl Lattice {
         Ok(None)
     }
 
+    /// Record joint-stage node `x`'s canonical child hash in `self.dead_joint_hashes` when `x`
+    /// transitions to `Kind::Dead`, so `prune_dead_kids` skips `get_joint_node` in O(1) whenever
+    /// no joint node (or none in the current core/board) has died.
+    #[inline]
+    fn record_dead_joint(&mut self, x: u32) {
+        let nd = &self.nodes[x as usize];
+        let (core, child_hash) = match nd.stage {
+            Stage::PostCombatBoard => {
+                let Some(pk) = self.pcb_key_ref(x) else {
+                    return;
+                };
+                (dead_pcb_core_hash(nd.key.hash64(), nd.cs_id), pk.hash64())
+            }
+            Stage::EndDurations | Stage::CardSettlement => {
+                let Some(sk) = self.spell_key_ref(x) else {
+                    return;
+                };
+                let bh = Self::board_hash_of(&nd.key, self.pcb_key_ref(x), nd.cs_id);
+                (dead_spell_core_hash(bh), sk.hash64())
+            }
+            _ => return,
+        };
+        match self.dead_joint_hashes.get_mut(&core) {
+            Some(bucket) => bucket.insert(child_hash),
+            None => {
+                self.dead_joint_hashes
+                    .insert(core, DeadJointBucket::single(child_hash));
+            }
+        }
+    }
+
     /// Before node `n`'s expansion is requested: drop each kid whose node already exists, dead (taken or refuted),
     /// reached another way -- otherwise the descent finds it only after paying the expansion, one kid at a time.
     /// False (and `n` killed) when no kid is left (2026-11-03: 2.8M expanded nodes per 180 s died that way).
     fn prune_dead_kids(&mut self, n: u32) -> Result<bool> {
         let nd0 = &self.nodes[n as usize];
         if nd0.stage.is_joint_stage() {
-            if !prune_dead_joint_on() || nd0.stage == Stage::CombatSpells {
+            if !prune_dead_joint_on()
+                || nd0.stage == Stage::CombatSpells
+                || self.dead_joint_hashes.is_empty()
+            {
                 return Ok(true);
             }
             let stage = nd0.stage;
@@ -12890,24 +13144,111 @@ impl Lattice {
             {
                 return Ok(true);
             }
-            let mut stack = Vec::new();
-            let mut pruned = 0u64;
-            for k in 0..self.nodes[n as usize].kids.len() {
-                let kid = self.nodes[n as usize].kids[k];
-                if kid.dead || kid.node != NONE {
-                    continue;
-                }
-                if let Some(id) = self.try_joint_transposition_lookup(n, kid) {
-                    if self.nodes[id as usize].kind == Kind::Dead {
-                        self.nodes[n as usize].kids[k].node = id;
-                        self.drop_kid(n, k, &mut stack);
-                        pruned += 1;
+            let p_key = nd0.key;
+            let p_cs_id = nd0.cs_id;
+            let mut hits_inline = [(0usize, 0u32); 8];
+            let mut n_inline = 0usize;
+            let mut hits_spill: Vec<(usize, u32)> = Vec::new();
+            match stage {
+                Stage::PostCombatBoard => {
+                    let Some(p_pk) = self.pcb_key_ref(n) else {
+                        return Ok(true);
+                    };
+                    if p_pk.pcb_done != 0 {
+                        return Ok(true);
+                    }
+                    let core = dead_pcb_core_hash(p_key.hash64(), p_cs_id);
+                    let Some(dead_bucket) = self.dead_joint_hashes.get(&core) else {
+                        return Ok(true);
+                    };
+                    let kids = &self.nodes[n as usize].kids[..];
+                    for (k, &kid) in kids.iter().enumerate() {
+                        if kid.dead || kid.node != NONE || kid.choice == PCB_DONE_CHOICE {
+                            continue;
+                        }
+                        if kid.choice >= PCB_NECRO_BASE_CHOICE {
+                            if p_pk.necro_move != NO_MOVE {
+                                continue;
+                            }
+                        } else if (1..NUM_UNITS as u8).contains(&kid.choice) {
+                            if (kid.cell as usize) >= NUM_CELLS || has(p_pk.mask, kid.cell) {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                        let Some(child_pk) = p_pk.with_option(kid.choice, kid.cell) else {
+                            continue;
+                        };
+                        if !dead_bucket.contains(child_pk.hash64()) {
+                            continue;
+                        }
+                        if let Some(id) = self.get_joint_node(&p_key, p_cs_id, Some(&child_pk), None)
+                        {
+                            let target = &self.nodes[id as usize];
+                            if id != n
+                                && target.stage == Stage::PostCombatBoard
+                                && target.kind == Kind::Dead
+                            {
+                                if n_inline < hits_inline.len() {
+                                    hits_inline[n_inline] = (k, id);
+                                    n_inline += 1;
+                                } else {
+                                    hits_spill.push((k, id));
+                                }
+                            }
+                        }
                     }
                 }
+                Stage::EndDurations | Stage::CardSettlement => {
+                    let Some(p_sk) = self.spell_key_ref(n) else {
+                        return Ok(true);
+                    };
+                    let p_pk = self.pcb_key_ref(n);
+                    let bh = Self::board_hash_of(&p_key, p_pk, p_cs_id);
+                    let core = dead_spell_core_hash(bh);
+                    let Some(dead_bucket) = self.dead_joint_hashes.get(&core) else {
+                        return Ok(true);
+                    };
+                    let kids = &self.nodes[n as usize].kids[..];
+                    for (k, &kid) in kids.iter().enumerate() {
+                        if kid.dead || kid.node != NONE {
+                            continue;
+                        }
+                        let Some(child_sk) = p_sk.with_pure_option(stage, kid.choice, kid.cell)
+                        else {
+                            continue;
+                        };
+                        if !dead_bucket.contains(child_sk.hash64()) {
+                            continue;
+                        }
+                        if let Some(id) =
+                            self.get_joint_node(&p_key, p_cs_id, p_pk, Some(&child_sk))
+                        {
+                            let target = &self.nodes[id as usize];
+                            if id != n && target.stage == stage && target.kind == Kind::Dead {
+                                if n_inline < hits_inline.len() {
+                                    hits_inline[n_inline] = (k, id);
+                                    n_inline += 1;
+                                } else {
+                                    hits_spill.push((k, id));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => return Ok(true),
             }
-            if pruned > 0 {
-                PRUNE_DEAD[0].fetch_add(pruned, Relaxed);
+            let pruned = (n_inline + hits_spill.len()) as u64;
+            if pruned == 0 {
+                return Ok(true);
             }
+            let mut stack = Vec::new();
+            for &(k, id) in hits_inline[..n_inline].iter().chain(hits_spill.iter()) {
+                self.nodes[n as usize].kids[k].node = id;
+                self.drop_kid(n, k, &mut stack);
+            }
+            PRUNE_DEAD[0].fetch_add(pruned, Relaxed);
             if !stack.is_empty() {
                 PRUNE_DEAD[1].fetch_add(1, Relaxed);
                 KSITE.with(|c| c.set(1));
@@ -14264,8 +14605,20 @@ impl Lattice {
         let off = self.scache_buf.len();
         let target_len = off + tier_cap;
         if self.scache_buf.capacity() < target_len {
-            let grow_to = target_len.max(256).next_power_of_two();
-            self.scache_buf.reserve(grow_to - off);
+            let is_joint = self.nodes[self.scache[i].node as usize]
+                .stage
+                .is_joint_stage();
+            let init_min = if is_joint {
+                if self.nodes.capacity() >= SMALL_LAT_MAX_NODE_CAP {
+                    4096
+                } else {
+                    1024
+                }
+            } else {
+                512
+            };
+            let grow_to = target_len.max(init_min).next_power_of_two();
+            self.scache_buf.reserve_exact(grow_to - off);
         }
         self.scache_buf.resize(target_len, (0.0, 0.0));
         SCACHE_MEM_STATS[1].fetch_add(1, Relaxed);
@@ -14275,8 +14628,8 @@ impl Lattice {
         c.nkids = nk as u32;
         c.full_kids = full_kids;
         c.has_qkids = has_qkids;
-        c.skids_zero = true;
-        c.qkids_zero = true;
+        c.skids_zero = full_kids;
+        c.qkids_zero = has_qkids;
         0b111
     }
 
@@ -14545,6 +14898,7 @@ impl Lattice {
                     self.stats.dead += 1;
                     self.log_kill(0);
                     self.nodes[0].kind = Kind::Dead;
+                    self.record_dead_joint(0);
                     let tpos0 = self.nodes[0].tpos;
                     let killed_not_kept =
                         tpos0 != NONE && (self.touched[tpos0 as usize] & TKEPT_BIT) == 0;
@@ -14665,7 +15019,9 @@ impl Lattice {
                     self.nogood_push(k);
                 }
                 self.log_kill(x);
+                let was_inner = self.nodes[x as usize].kind == Kind::Inner;
                 self.nodes[x as usize].kind = Kind::Dead;
+                self.record_dead_joint(x);
                 let tpos = self.nodes[x as usize].tpos;
                 let killed_not_kept =
                     tpos != NONE && (self.touched[tpos as usize] & TKEPT_BIT) == 0;
@@ -14679,7 +15035,9 @@ impl Lattice {
                         st.clear_pre_done();
                     }
                 }
-                if self.eff_evict_level() >= 1 && self.nodes[x as usize].st.is_some() {
+                if self.nodes[x as usize].st.is_some()
+                    && (self.eff_evict_level() >= 1 || (!self.evict_off && was_inner))
+                {
                     self.evict_state(x);
                 }
                 parents_buf.clear();
@@ -15855,8 +16213,8 @@ impl Lattice {
                 c.joint_pos = cur_log_len;
                 c.vl_epoch = cur_vl_epoch;
                 c.vl_total_n = vl_total;
-                c.skids_zero = c.sn == 0.0;
-                c.qkids_zero = c.sn == 0.0 && vl_kids.is_empty();
+                c.skids_zero = c.full_kids && c.sn == 0.0;
+                c.qkids_zero = c.has_qkids && c.sn == 0.0 && vl_kids.is_empty();
                 c.used = true;
                 self.scache[i] = c;
                 self.scache_store_vl(i, &vl_kids);
@@ -15895,8 +16253,8 @@ impl Lattice {
                 c.joint_pos = cur_log_len;
                 c.vl_epoch = cur_vl_epoch;
                 c.vl_total_n = vl_total;
-                c.skids_zero = c.sn == 0.0;
-                c.qkids_zero = c.sn == 0.0 && vl_kids.is_empty();
+                c.skids_zero = c.full_kids && c.sn == 0.0;
+                c.qkids_zero = c.has_qkids && c.sn == 0.0 && vl_kids.is_empty();
                 self.scache[i] = c;
                 self.scache_store_vl(i, &vl_kids);
             });
@@ -15916,7 +16274,30 @@ impl Lattice {
     ) {
         let pn = &self.nodes[p as usize];
         let pk = pn.key;
-        st.reset_with_mask(pre_zeroed_mask);
+        let bucket = self.cs_touched_by_core.get(&pk.prefix(self.n_fm).hash64());
+        let p_tpos = pn.tpos;
+        let p_self_do_k = bucket.is_some()
+            && p_tpos != NONE
+            && (p_tpos as usize) < self.touched.len()
+            && {
+                let raw = self.touched[p_tpos as usize];
+                (raw & TNODE_MASK) == p
+                    && (raw & TDEAD_BIT) == 0
+                    && (raw & TEXP_BIT) != 0
+                    && self.tstats[p_tpos as usize].kid_n > 0
+            };
+        if p_self_do_k {
+            st.reset_scalars_and_tail(pre_zeroed_mask);
+            for (slot, kid) in st.kids.iter_mut().zip(pn.kids.iter()) {
+                *slot = if !kid.dead {
+                    (1.0, f64::from(kid.v))
+                } else {
+                    (0.0, 0.0)
+                };
+            }
+        } else {
+            st.reset_with_mask(pre_zeroed_mask);
+        }
         let has_skids = !st.skids.is_empty();
         let has_qkids = self.quick && !st.qkids.is_empty();
         *vl_total = 0;
@@ -15925,7 +16306,9 @@ impl Lattice {
         let p_terrains = cs_terrains_at(self.base_terrains(), p_ck);
         let vls = self.vls();
         let quick = self.quick;
-        if let Some(bucket) = self.cs_touched_by_core.get(&pk.prefix(self.n_fm).hash64()) {
+        #[cfg(debug_assertions)]
+        let mut saw_self_do_k = false;
+        if let Some(bucket) = bucket {
             for &x in &bucket.nodes[..] {
                 let xn = &self.nodes[x as usize];
                 let tpos = xn.tpos;
@@ -15979,10 +16362,16 @@ impl Lattice {
                 }
                 if x == p {
                     if do_k {
-                        for (i, kid) in pn.kids.iter().enumerate() {
-                            if !kid.dead {
-                                st.kids[i].0 += 1.0;
-                                st.kids[i].1 += f64::from(kid.v);
+                        #[cfg(debug_assertions)]
+                        {
+                            saw_self_do_k = true;
+                        }
+                        if !p_self_do_k {
+                            for (i, kid) in pn.kids.iter().enumerate() {
+                                if !kid.dead {
+                                    st.kids[i].0 += 1.0;
+                                    st.kids[i].1 += f64::from(kid.v);
+                                }
                             }
                         }
                     }
@@ -16009,6 +16398,8 @@ impl Lattice {
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(saw_self_do_k, p_self_do_k);
         Self::apply_joint_vl_totals(st, quick, vls, *vl_total, vl_kids);
     }
 
@@ -16102,12 +16493,40 @@ impl Lattice {
     ) {
         let pn = &self.nodes[p as usize];
         let pk = pn.key;
-        st.reset_with_mask(pre_zeroed_mask);
+        let p_cs_id = pn.cs_id;
+        let p_pk_id = self.pcb_key_id_of(p);
+        let bucket = if p_pk_id != NONE {
+            self.pcb_touched_by_core.get(&(pk.hash64(), p_cs_id))
+        } else {
+            None
+        };
+        let p_tpos = pn.tpos;
+        let p_self_do_k = bucket.is_some()
+            && p_tpos != NONE
+            && (p_tpos as usize) < self.touched.len()
+            && {
+                let raw = self.touched[p_tpos as usize];
+                (raw & TNODE_MASK) == p
+                    && (raw & TDEAD_BIT) == 0
+                    && (raw & TEXP_BIT) != 0
+                    && self.tstats[p_tpos as usize].kid_n > 0
+            };
+        if p_self_do_k {
+            st.reset_scalars_and_tail(pre_zeroed_mask);
+            for (slot, kid) in st.kids.iter_mut().zip(pn.kids.iter()) {
+                *slot = if !kid.dead {
+                    (1.0, f64::from(kid.v))
+                } else {
+                    (0.0, 0.0)
+                };
+            }
+        } else {
+            st.reset_with_mask(pre_zeroed_mask);
+        }
         let has_skids = !st.skids.is_empty();
         let has_qkids = self.quick && !st.qkids.is_empty();
         *vl_total = 0;
         vl_kids.clear();
-        let p_pk_id = self.pcb_key_id_of(p);
         if p_pk_id == NONE {
             return;
         }
@@ -16115,10 +16534,11 @@ impl Lattice {
         let p_mask = p_pk.mask;
         let p_nm = p_pk.necro_move;
         let p_done = p_pk.pcb_done;
-        let p_cs_id = pn.cs_id;
         let vls = self.vls();
         let quick = self.quick;
-        if let Some(bucket) = self.pcb_touched_by_core.get(&(pk.hash64(), p_cs_id)) {
+        #[cfg(debug_assertions)]
+        let mut saw_self_do_k = false;
+        if let Some(bucket) = bucket {
             for &e in &bucket.nodes[..] {
                 if (e.mask() & p_mask) != p_mask {
                     continue;
@@ -16183,10 +16603,16 @@ impl Lattice {
                 }
                 if x == p {
                     if do_k {
-                        for (i, kid) in pn.kids.iter().enumerate() {
-                            if !kid.dead {
-                                st.kids[i].0 += 1.0;
-                                st.kids[i].1 += f64::from(kid.v);
+                        #[cfg(debug_assertions)]
+                        {
+                            saw_self_do_k = true;
+                        }
+                        if !p_self_do_k {
+                            for (i, kid) in pn.kids.iter().enumerate() {
+                                if !kid.dead {
+                                    st.kids[i].0 += 1.0;
+                                    st.kids[i].1 += f64::from(kid.v);
+                                }
                             }
                         }
                     }
@@ -16213,6 +16639,8 @@ impl Lattice {
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(saw_self_do_k, p_self_do_k);
         Self::apply_joint_vl_totals(st, quick, vls, *vl_total, vl_kids);
     }
 
@@ -16299,12 +16727,39 @@ impl Lattice {
         let p_pk_id = self.pcb_key_id_of(p);
         let p_pcb = (p_pk_id != NONE).then(|| &self.pcb_keys[p_pk_id as usize]);
         let bh = Self::board_hash_of(&pk, p_pcb, p_cs_id);
-        st.reset_with_mask(pre_zeroed_mask);
+        let p_sk_id = self.spell_key_id_of(p);
+        let bucket = if p_sk_id != NONE {
+            self.spell_touched_by_board.get(&bh)
+        } else {
+            None
+        };
+        let p_tpos = pn.tpos;
+        let p_self_do_k = bucket.is_some()
+            && p_tpos != NONE
+            && (p_tpos as usize) < self.touched.len()
+            && {
+                let raw = self.touched[p_tpos as usize];
+                (raw & TNODE_MASK) == p
+                    && (raw & TDEAD_BIT) == 0
+                    && (raw & TEXP_BIT) != 0
+                    && self.tstats[p_tpos as usize].kid_n > 0
+            };
+        if p_self_do_k {
+            st.reset_scalars_and_tail(pre_zeroed_mask);
+            for (slot, kid) in st.kids.iter_mut().zip(pn.kids.iter()) {
+                *slot = if !kid.dead {
+                    (1.0, f64::from(kid.v))
+                } else {
+                    (0.0, 0.0)
+                };
+            }
+        } else {
+            st.reset_with_mask(pre_zeroed_mask);
+        }
         let has_skids = !st.skids.is_empty();
         let has_qkids = self.quick && !st.qkids.is_empty();
         *vl_total = 0;
         vl_kids.clear();
-        let p_sk_id = self.spell_key_id_of(p);
         if p_sk_id == NONE {
             return;
         }
@@ -16316,7 +16771,9 @@ impl Lattice {
         };
         let vls = self.vls();
         let quick = self.quick;
-        if let Some(bucket) = self.spell_touched_by_board.get(&bh) {
+        #[cfg(debug_assertions)]
+        let mut saw_self_do_k = false;
+        if let Some(bucket) = bucket {
             for &x in &bucket.nodes[..] {
                 let xn = &self.nodes[x as usize];
                 let tpos = xn.tpos;
@@ -16378,10 +16835,16 @@ impl Lattice {
                 }
                 if x == p {
                     if do_k {
-                        for (i, kid) in pn.kids.iter().enumerate() {
-                            if !kid.dead {
-                                st.kids[i].0 += 1.0;
-                                st.kids[i].1 += f64::from(kid.v);
+                        #[cfg(debug_assertions)]
+                        {
+                            saw_self_do_k = true;
+                        }
+                        if !p_self_do_k {
+                            for (i, kid) in pn.kids.iter().enumerate() {
+                                if !kid.dead {
+                                    st.kids[i].0 += 1.0;
+                                    st.kids[i].1 += f64::from(kid.v);
+                                }
                             }
                         }
                     }
@@ -16408,6 +16871,8 @@ impl Lattice {
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(saw_self_do_k, p_self_do_k);
         Self::apply_joint_vl_totals(st, quick, vls, *vl_total, vl_kids);
     }
 
@@ -17087,8 +17552,8 @@ impl Lattice {
             c.epoch = self.depoch;
             c.pos = dlen;
             c.used = is_existing;
-            c.skids_zero = c.sn == 0.0;
-            c.qkids_zero = c.sn == 0.0 && c.qn == 0.0 && self.vls() > 0.0;
+            c.skids_zero = c.full_kids && c.sn == 0.0;
+            c.qkids_zero = c.has_qkids && c.sn == 0.0 && c.qn == 0.0 && self.vls() > 0.0;
             if !is_existing {
                 c.joint_pos = 0;
                 c.joint_epoch = u64::MAX;
@@ -18598,7 +19063,7 @@ impl Lattice {
     /// may change later.
     pub fn select(&mut self, p: u32, c_puct: f32) -> Option<usize> {
         let owned;
-        let st = match self.stats_cached_mode(p, !self.quick_visited_plain) {
+        let st = match self.stats_cached_mode(p, false) {
             Some(idx) => self.scache[idx].as_view(&self.scache_buf),
             None => {
                 owned = self.stats(p);
@@ -18629,7 +19094,7 @@ impl Lattice {
     /// Like [`Self::select`], restricted to the kid slice `lo..hi` (e.g., a single variable).
     fn select_range(&mut self, p: u32, lo: usize, hi: usize, c_puct: f32) -> Option<usize> {
         let owned;
-        let st = match self.stats_cached_mode(p, !self.quick_visited_plain) {
+        let st = match self.stats_cached_mode(p, false) {
             Some(idx) => self.scache[idx].as_view(&self.scache_buf),
             None => {
                 owned = self.stats(p);
@@ -25133,7 +25598,7 @@ impl Lattice {
     }
 
     /// Effective entry cap for `post_cache` / `fc_post_cache`, clamping legacy interior (`<= 128`)
-    /// caps to `INTERIOR_POST_CACHE_CAP` (32) and root caps to `ROOT_POST_CACHE_CAP` (512).
+    /// caps to `INTERIOR_POST_CACHE_CAP` (16) and root caps to `ROOT_POST_CACHE_CAP` (256).
     #[inline]
     fn effective_post_cache_cap(&self) -> usize {
         let raw = self.post_cache_cap.max(1);
@@ -46039,8 +46504,8 @@ mod wave20_rooted_reach_tests {
     use super::{
         set_evict_level_test_override, set_joint_transpo_fast_off, ArenaVec, CsNodeKey, Cursor,
         ExpandOut, Key, Kid, Kind, Lattice, Need, PcbNodeKey, SmallIds, SpellNodeKey, StepState,
-        ValueOut, INTERIOR_POST_CACHE_CAP, LAT_POOL_BYTES, NODE_POOL_BYTES, NONE,
-        ROOT_POST_CACHE_CAP, SCACHE_CAP,
+        ValueOut, ARENA_POOL_BYTES, INTERIOR_POST_CACHE_CAP, LAT_POOL_BYTES, NODE_POOL_BYTES, NONE,
+        ROOT_POST_CACHE_CAP, SCACHE_CAP, SMALL_LAT_POOL_MAX_BYTES, SMALL_LAT_POOL_SLOTS,
     };
     use crate::bitboard::has;
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
@@ -46630,23 +47095,26 @@ mod wave20_rooted_reach_tests {
 
     #[test]
     fn wave22_scache_cap_post_cache_caps_and_lat_pool() {
-        assert_eq!(NODE_POOL_BYTES, 4 << 20);
-        assert_eq!(LAT_POOL_BYTES, 1 << 20);
-        assert_eq!(ROOT_POST_CACHE_CAP, 512);
-        assert_eq!(INTERIOR_POST_CACHE_CAP, 32);
+        assert_eq!(NODE_POOL_BYTES, 2 << 20);
+        assert_eq!(ARENA_POOL_BYTES, 2 << 20);
+        assert_eq!(LAT_POOL_BYTES, 256 << 10);
+        assert_eq!(SMALL_LAT_POOL_SLOTS, 16);
+        assert_eq!(SMALL_LAT_POOL_MAX_BYTES, 1 << 20);
+        assert_eq!(ROOT_POST_CACHE_CAP, 256);
+        assert_eq!(INTERIOR_POST_CACHE_CAP, 16);
         assert_eq!(SCACHE_CAP, 256);
 
         let base = make_combat_joint_board(2201, true, false);
         let start = StepState::begin(&base, 22010);
         let mut lat = Lattice::new_unpooled(start).unwrap();
-        assert_eq!(lat.post_cache_cap, 512);
-        assert_eq!(lat.effective_post_cache_cap(), 512);
+        assert_eq!(lat.post_cache_cap, 256);
+        assert_eq!(lat.effective_post_cache_cap(), 256);
         lat.post_cache_cap = 4096;
-        assert_eq!(lat.effective_post_cache_cap(), 512);
+        assert_eq!(lat.effective_post_cache_cap(), 256);
         lat.post_cache_cap = 128;
-        assert_eq!(lat.effective_post_cache_cap(), 32);
-        lat.post_cache_cap = 16;
         assert_eq!(lat.effective_post_cache_cap(), 16);
+        lat.post_cache_cap = 8;
+        assert_eq!(lat.effective_post_cache_cap(), 8);
 
         lat.incremental = true;
         lat.take_mode = true;
@@ -49612,10 +50080,10 @@ mod wave28_lattice_stats_tests {
         sup_pk.spawns[extra_cell as usize] = Unit::ZOMBIE.0;
         assert_ne!(sup_pk, child_pk);
 
-        lat.pcb_capped_dead.insert((ctx_id, child_pk));
-        assert!(lat.pcb_capped_dead.contains(&(ctx_id, child_pk)));
+        lat.pcb_capped_dead.insert(ctx_id, child_pk);
+        assert!(lat.pcb_capped_dead.contains(ctx_id, &child_pk));
         assert!(
-            !lat.pcb_capped_dead.contains(&(ctx_id, sup_pk)),
+            !lat.pcb_capped_dead.contains(ctx_id, &sup_pk),
             "pcb_capped_dead must be strictly exact-keyed (NEVER downward-monotone across supersets)"
         );
         assert!(
@@ -50032,8 +50500,8 @@ mod wave28_lattice_stats_tests {
             .expect("empty cell");
         sup_pk.mask |= bit(extra_cell);
         sup_pk.spawns[extra_cell as usize] = Unit::ZOMBIE.0;
-        lat.pcb_capped_dead.insert((ctx_id, child_pk1));
-        assert!(!lat.pcb_capped_dead.contains(&(ctx_id, sup_pk)));
+        lat.pcb_capped_dead.insert(ctx_id, child_pk1);
+        assert!(!lat.pcb_capped_dead.contains(ctx_id, &sup_pk));
 
         reset_step_raw_clone_count();
         let id1 = lat.child(0, k1).unwrap();
@@ -50074,7 +50542,7 @@ mod wave28_lattice_stats_tests {
                 assert_eq!(step_raw_clone_count(), 0);
                 assert_eq!(id_c, lat.dead_stub);
                 assert!(
-                    lat.pcb_capped_dead.contains(&(ctx_id, cpk)),
+                    lat.pcb_capped_dead.contains(ctx_id, &cpk),
                     "synchronous make_child must record real Capped dead verdict in pcb_capped_dead"
                 );
                 assert!(
@@ -50138,7 +50606,7 @@ mod wave28_lattice_stats_tests {
         }
         lat_fast.nodes[0].state_mut().pcb_fast = PcbFastAccept::from_witness(&w).map(Arc::new);
         let ctx_id_fast = lat_fast.nodes[0].state().pcb_ctx.as_deref().unwrap().ctx_id();
-        lat_fast.pcb_capped_dead.insert((ctx_id_fast, child_pk1));
+        lat_fast.pcb_capped_dead.insert(ctx_id_fast, child_pk1);
         let id_fast = lat_fast.child(0, k1).unwrap();
         assert_ne!(
             id_fast, lat_fast.dead_stub,
@@ -50165,7 +50633,7 @@ mod wave28_lattice_stats_tests {
         if (1..NUM_UNITS as u8).contains(&kid1.choice) {
             sp1[kid1.cell as usize] = kid1.choice;
         }
-        lat_feas.pcb_capped_dead.insert((ctx_id_feas, child_pk1));
+        lat_feas.pcb_capped_dead.insert(ctx_id_feas, child_pk1);
         insert_pcb_feas_cache_for_test(&ctx_feas, nm1, &sp1, false, PcbFeasVerdict::Feasible);
         let mut called_when_feas = false;
         let _ = lat_feas
@@ -51859,15 +52327,15 @@ mod wave31_t5_tests {
             b.pool_seen.reserve(64);
         };
 
-        // Drain and warm pool with 16 small-lattice buffer sets matching Tier-1 Ply-1 batches.
+        // Drain and warm pool with small-lattice buffer sets fitting within the 1 MiB pool cap.
         let _ = SMALL_LAT_POOL.try_with(|p| {
             if let Ok(mut pool) = p.try_borrow_mut() {
                 pool.slots.clear();
                 pool.total_bytes = 0;
             }
         });
-        let batch_n = 16usize;
-        let rounds = 40usize;
+        let batch_n = 6usize;
+        let rounds = 80usize;
         {
             let mut warm = Vec::with_capacity(batch_n);
             for _ in 0..batch_n {
@@ -52066,7 +52534,7 @@ mod wave31_t5_tests {
             let mut st_no_fast = st.clone();
             st_no_fast.pcb_fast = None;
             let mut lat_cap = Lattice::new_unpooled(st_no_fast).unwrap();
-            lat_cap.pcb_capped_dead.insert((ctx_id, child_pk));
+            lat_cap.pcb_capped_dead.insert(ctx_id, child_pk);
             assert!(lat_cap.prepare(0).unwrap());
             assert!(
                 lat_cap.nodes[0]
@@ -52483,5 +52951,571 @@ mod wave31_t5_tests {
         assert!(sound_guard_checked > 0, "expected >= 1 soundness guard check");
         assert_eq!(tl_finish_moves_fail_count(), fm0, "0 finish_moves_fail allowed");
         assert_eq!(tl_exact_sat_fallback_count(), sat0, "0 sat_fallback allowed");
+    }
+}
+
+#[cfg(test)]
+mod wave32_t4_tests {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        dead_pcb_core_hash, set_evict_level_test_override, Cursor, ExpandOut, Kind, Lattice, Need,
+        PcbNodeKey, Stats, StepState, ValueOut, ARENA_POOL_BYTES, INTERIOR_POST_CACHE_CAP,
+        LAT_POOL_BYTES, NODE_POOL_BYTES, PCB_CAPPED_DEAD_CAP, PRUNE_DEAD, ROOT_POST_CACHE_CAP,
+        SMALL_LAT_POOL_MAX_BYTES, SMALL_LAT_POOL_SLOTS,
+    };
+    use crate::bitboard::bit;
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::pcb::{clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache};
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::steps::{
+        clear_pcb_done_memo, set_lazy_witness_test_override, turn_actions, Stage, PCB_DONE_CHOICE,
+    };
+    use crate::turn::TARGET_STAY;
+    use crate::units::{Unit, BUYABLE, NECRO_BASIC, NUM_BUYABLE};
+
+    struct W32Guard {
+        prev_evict: Option<u8>,
+        prev_lazy: Option<bool>,
+    }
+
+    impl Drop for W32Guard {
+        fn drop(&mut self) {
+            let _ = set_evict_level_test_override(self.prev_evict);
+            let _ = set_lazy_witness_test_override(self.prev_lazy);
+        }
+    }
+
+    fn buyable_slot(u: Unit) -> usize {
+        BUYABLE.iter().position(|&x| x == u).expect("buyable unit")
+    }
+
+    fn make_w32_board(seed: u64, with_disp: bool) -> MinionsState {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut s =
+            MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.spells_enabled = true;
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = bit(idx(4, 4)) | bit(idx(4, 5));
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = false;
+        s.money = [rng.gen_range(3..=7), 4];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.reinforcements[0][buyable_slot(Unit::ZOMBIE)] = rng.gen_range(1..=2);
+        s.reinforcements[0][buyable_slot(Unit::SKELETON)] = rng.gen_range(1..=2);
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, seed ^ 0x3232_55AA);
+        sp.mana = rng.gen_range(2..=4);
+        sp.cold_mut().hands[0][SpellId::Fester.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Reposition.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::RaiseZombie.index()] = 1;
+        if with_disp {
+            sp.cold_mut().hands[0][SpellId::Stumble.index()] = 1;
+            sp.cold_mut().hands[0][SpellId::ForceBack.index()] = 1;
+        }
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+
+        s.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let f_spots = [idx(2, 2), idx(3, 3), idx(2, 4), idx(5, 2)];
+        let e_spots = [idx(3, 4), idx(5, 4), idx(6, 5), idx(4, 3)];
+        let f_units = [Unit::ZOMBIE, Unit::SKELETON, Unit::GHOST, Unit::WARG];
+        let nf = rng.gen_range(2..=4);
+        for i in 0..nf {
+            let c = f_spots[i];
+            if (s.water & bit(c)) == 0 && s.cells[c as usize] == 0 {
+                s.cells[c as usize] =
+                    encode_cell(0, f_units[(seed as usize + i) % f_units.len()]);
+            }
+        }
+        let ne = rng.gen_range(1..=3);
+        for i in 0..ne {
+            let c = e_spots[i];
+            if (s.water & bit(c)) == 0 && s.cells[c as usize] == 0 {
+                s.cells[c as usize] =
+                    encode_cell(1, f_units[(seed as usize + i + 1) % f_units.len()]);
+            }
+        }
+        s
+    }
+
+    fn det_expand(lat: &Lattice, n: u32) -> ExpandOut {
+        let nk = lat.nodes[n as usize].kids.len();
+        let logits: Vec<f32> = (0..nk).map(|i| -0.04 * ((i % 9) as f32)).collect();
+        let values: Vec<f32> = (0..nk).map(|i| 0.35 + 0.03 * ((i % 7) as f32)).collect();
+        ExpandOut {
+            logits,
+            values,
+            value: 0.48,
+            energy: 0.0,
+            trunk: None,
+        }
+    }
+
+    fn det_val(n: u32) -> ValueOut {
+        ValueOut {
+            v: 0.25 + 0.05 * ((n % 11) as f32),
+            trunk: None,
+        }
+    }
+
+    fn assert_stats_bit_exact(a: &Stats, b: &Stats, label: &str) {
+        assert!((a.n - b.n).abs() <= 1e-9, "{label}: n {} vs {}", a.n, b.n);
+        assert!((a.w - b.w).abs() <= 1e-9, "{label}: w {} vs {}", a.w, b.w);
+        assert!(
+            (a.sn - b.sn).abs() <= 1e-9,
+            "{label}: sn {} vs {}",
+            a.sn,
+            b.sn
+        );
+        assert!(
+            (a.sw - b.sw).abs() <= 1e-9,
+            "{label}: sw {} vs {}",
+            a.sw,
+            b.sw
+        );
+        assert!(
+            (a.qn - b.qn).abs() <= 1e-9,
+            "{label}: qn {} vs {}",
+            a.qn,
+            b.qn
+        );
+        assert!(
+            (a.qw - b.qw).abs() <= 1e-9,
+            "{label}: qw {} vs {}",
+            a.qw,
+            b.qw
+        );
+        assert_eq!(a.kids.len(), b.kids.len(), "{label}: kids len");
+        for (i, (&(an, aw), &(bn, bw))) in a.kids.iter().zip(&b.kids).enumerate() {
+            assert!(
+                (an - bn).abs() <= 1e-9 && (aw - bw).abs() <= 1e-9,
+                "{label}: kids[{i}] ({an},{aw}) vs ({bn},{bw})"
+            );
+        }
+        assert_eq!(a.skids.len(), b.skids.len(), "{label}: skids len");
+        for (i, (&(an, aw), &(bn, bw))) in a.skids.iter().zip(&b.skids).enumerate() {
+            assert!(
+                (an - bn).abs() <= 1e-9 && (aw - bw).abs() <= 1e-9,
+                "{label}: skids[{i}] ({an},{aw}) vs ({bn},{bw})"
+            );
+        }
+        assert_eq!(a.qkids.len(), b.qkids.len(), "{label}: qkids len");
+        for (i, (&(an, aw), &(bn, bw))) in a.qkids.iter().zip(&b.qkids).enumerate() {
+            assert!(
+                (an - bn).abs() <= 1e-9 && (aw - bw).abs() <= 1e-9,
+                "{label}: qkids[{i}] ({an},{aw}) vs ({bn},{bw})"
+            );
+        }
+    }
+
+    #[test]
+    fn w32_t4_kill_all_evicts_dead_inner_at_evict0_and_pool_caps() {
+        let _g = W32Guard {
+            prev_evict: set_evict_level_test_override(Some(0)),
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+
+        // 1. Verify trimmed pool/cache caps.
+        assert_eq!(NODE_POOL_BYTES, 2 << 20);
+        assert_eq!(ARENA_POOL_BYTES, 2 << 20);
+        assert_eq!(LAT_POOL_BYTES, 256 << 10);
+        assert_eq!(SMALL_LAT_POOL_SLOTS, 16);
+        assert_eq!(SMALL_LAT_POOL_MAX_BYTES, 1 << 20);
+        assert_eq!(ROOT_POST_CACHE_CAP, 256);
+        assert_eq!(INTERIOR_POST_CACHE_CAP, 16);
+
+        // 2. At `evict_level == 0`, `kill_all` MUST evict `nd.st` on non-sink `Kind::Dead` `Inner`
+        //    nodes immediately, while `restore_states()` rebuilds them cleanly and `no_evict()`
+        //    respects `evict_off == true`.
+        let base = make_w32_board(32_001, false);
+        let mut start_moves = StepState::begin(&base, 32_002);
+        let start = start_moves.clone();
+        for _ in 0..32 {
+            if start_moves.stage != Stage::Fates {
+                break;
+            }
+            let (opts, wits) = start_moves.lattice_options();
+            let pick = opts
+                .iter()
+                .position(|&c| c == TARGET_STAY)
+                .unwrap_or(0);
+            start_moves = start_moves.lattice_child(opts[pick], wits[pick]);
+        }
+        let pick_safe_inner_child = |lat: &mut Lattice| -> u32 {
+            assert!(lat.prepare(0).unwrap());
+            let mut safe_k = None;
+            let nk = lat.nodes[0].kids.len();
+            let is_joint = lat.nodes[0].stage.is_joint_stage();
+            for k in 0..nk {
+                if is_joint {
+                    if nk < 2 {
+                        continue;
+                    }
+                } else {
+                    let v = lat.nodes[0].kids[k].var;
+                    let n_for_var = lat.nodes[0]
+                        .kids
+                        .iter()
+                        .filter(|x| !x.dead && x.var == v)
+                        .count();
+                    if n_for_var < 2 {
+                        continue;
+                    }
+                }
+                let cid = lat.child(0, k).unwrap();
+                if cid != lat.dead_stub
+                    && cid != 0
+                    && lat.nodes[cid as usize].kind == Kind::Inner
+                {
+                    safe_k = Some(cid);
+                    break;
+                }
+            }
+            safe_k.expect("expected a live Inner child on a >=2-choice root variable")
+        };
+        let mut lat = Lattice::new_unpooled(start_moves.clone()).unwrap();
+        let c0 = pick_safe_inner_child(&mut lat);
+        assert!(lat.nodes[c0 as usize].has_state());
+        lat.kill(c0).unwrap();
+        assert_eq!(lat.nodes[c0 as usize].kind, Kind::Dead);
+        assert!(
+            !lat.nodes[c0 as usize].has_state(),
+            "kill_all must evict StepState on Kind::Dead Inner node even at evict_level == 0"
+        );
+        assert!(lat.evicted >= 1);
+
+        // `restore_states` must cleanly rebuild `c0` back to `evicted == 0`.
+        lat.restore_states();
+        assert_eq!(lat.evicted, 0);
+        assert!(lat.nodes[c0 as usize].has_state());
+
+        // `no_evict()` disables eviction on subsequent kills (fresh lattice so root stays alive).
+        let mut lat_no_ev = Lattice::new_unpooled(start_moves).unwrap();
+        let ne_c = pick_safe_inner_child(&mut lat_no_ev);
+        lat_no_ev.no_evict();
+        lat_no_ev.kill(ne_c).unwrap();
+        assert_eq!(lat_no_ev.nodes[ne_c as usize].kind, Kind::Dead);
+        assert!(
+            lat_no_ev.nodes[ne_c as usize].has_state(),
+            "no_evict() must keep StepState even on Kind::Dead Inner nodes"
+        );
+
+        // 3. Full multi-descent search + `take()` at `evict_level == 0`: zero panics, all taken
+        //    turns legal, taken sinks still keep `StepState` at `evict_level == 0`, while dead
+        //    non-root `Inner` nodes evict immediately.
+        let mut lat_run = Lattice::new_unpooled(start).unwrap();
+        lat_run.incremental = true;
+        lat_run.quick = true;
+        lat_run.quick_visited_plain = true;
+        lat_run.take_mode = true;
+        let mut taken = 0usize;
+        for _ in 0..20 {
+            let mut cur = Cursor::at(0, 0.0);
+            for _ in 0..1024 {
+                match lat_run.advance(&mut cur, 1.5).unwrap() {
+                    Need::Expand(n) => {
+                        let out = det_expand(&lat_run, n);
+                        lat_run.feed_expand(n, &out);
+                    }
+                    Need::Value(n) => lat_run.feed_value(n, &det_val(n)),
+                    Need::Done { sink, .. } => {
+                        let done_spec = *lat_run.nodes[sink as usize].state().done();
+                        assert!(turn_actions(&lat_run.start.base, &done_spec).is_ok());
+                        let exhausted = lat_run.take(sink).unwrap();
+                        assert!(
+                            lat_run.nodes[sink as usize].has_state(),
+                            "taken Kind::Sink keeps StepState at evict_level == 0"
+                        );
+                        taken += 1;
+                        if exhausted {
+                            break;
+                        }
+                        break;
+                    }
+                    Need::Dead | Need::Wait => break,
+                    Need::Prepare(_) | Need::Child(_, _) => unreachable!(),
+                }
+            }
+        }
+        assert!(taken >= 8, "expected >= 8 taken sinks, got {taken}");
+        for (idx, nd) in lat_run.nodes.iter().enumerate() {
+            if idx > 0
+                && nd.kind == Kind::Dead
+                && !nd.parents.is_empty()
+                && !nd.busy
+                && !nd.pinned()
+                && !nd.prep_wait
+                && !matches!(nd.stage, Stage::Terminal)
+                && nd.value.is_none()
+            {
+                assert!(
+                    !nd.has_state(),
+                    "dead non-sink Inner node {idx} must not retain StepState at evict_level == 0"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w32_t4_pcb_capped_dead_ctx_index_dead_joint_hashes_and_scache_parity() {
+        let _g = W32Guard {
+            prev_evict: set_evict_level_test_override(Some(0)),
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        clear_type_sol_cache();
+        clear_pcb_done_memo();
+
+        let base = make_w32_board(32_100, false);
+        let mut st = StepState::begin(&base, 32_101);
+        for _ in 0..64 {
+            if st.stage == Stage::PostCombatBoard {
+                break;
+            }
+            let (opts, wits) = st.lattice_options();
+            let pick = opts
+                .iter()
+                .position(|&c| c == TARGET_STAY)
+                .or_else(|| opts.iter().position(|&c| c == 0))
+                .unwrap_or(0);
+            st = st.lattice_child(opts[pick], wits[pick]);
+        }
+        assert_eq!(st.stage, Stage::PostCombatBoard);
+
+        // 1. `ctx_id`-indexed `PcbCappedDead`: unrelated `ctx_id` entries never leak into `ctx_id`,
+        //    promotion from Small (<=8) -> Set (>8) stays exact, and total cap stays <= 4,096.
+        let mut probe = Lattice::new_unpooled(st.clone()).unwrap();
+        assert!(probe.prepare(0).unwrap());
+        let ctx_id = probe.nodes[0]
+            .state()
+            .pcb_ctx
+            .as_deref()
+            .expect("pcb_ctx")
+            .ctx_id();
+        let p_pk = probe.node_pcb_key(0).expect("p_pk");
+        let spawn_kids: Vec<(u8, u8, PcbNodeKey)> = probe.nodes[0]
+            .kids
+            .iter()
+            .filter_map(|k| {
+                if k.choice == PCB_DONE_CHOICE {
+                    return None;
+                }
+                let cpk = p_pk.with_option(k.choice, k.cell)?;
+                Some((k.choice, k.cell, cpk))
+            })
+            .collect();
+        assert!(spawn_kids.len() >= 10, "expected >= 10 PCB spawn kids");
+
+        // Populate 12 entries under an unrelated `other_ctx_id`, verify `get_ctx(ctx_id)` is None
+        // and `prepare_inner` retains every single option of `ctx_id`.
+        let mut st_no_fast = st.clone();
+        st_no_fast.pcb_fast = None;
+        let mut lat_other = Lattice::new_unpooled(st_no_fast.clone()).unwrap();
+        let other_ctx = ctx_id ^ 0xDEAD_BEEF_CAFE_BABEu64;
+        for &(_, _, cpk) in spawn_kids.iter().take(12) {
+            assert!(lat_other.pcb_capped_dead.insert(other_ctx, cpk));
+        }
+        assert_eq!(lat_other.pcb_capped_dead.len(), 12);
+        assert!(lat_other.pcb_capped_dead.get_ctx(ctx_id).is_none());
+        assert!(lat_other.prepare(0).unwrap());
+        assert_eq!(
+            lat_other.nodes[0].kids.len(),
+            probe.nodes[0].kids.len(),
+            "unrelated ctx_id entries must never filter current ctx_id options"
+        );
+
+        // Populate 10 entries under `ctx_id` (crossing Small -> HashSet promotion threshold > 8)
+        // and verify bit-exact filtering + superset non-matching + global cap bound <= 4096.
+        let mut lat_same = Lattice::new_unpooled(st_no_fast).unwrap();
+        for &(_, _, cpk) in spawn_kids.iter().take(10) {
+            assert!(lat_same.pcb_capped_dead.insert(ctx_id, cpk));
+        }
+        assert_eq!(lat_same.pcb_capped_dead.len(), 10);
+        // Re-inserting duplicates must not inflate `len()`.
+        assert!(!lat_same.pcb_capped_dead.insert(ctx_id, spawn_kids[0].2));
+        assert_eq!(lat_same.pcb_capped_dead.len(), 10);
+        let mut sup_pk = spawn_kids[0].2;
+        let extra_cell = (0..NUM_CELLS as u8)
+            .find(|&c| (sup_pk.mask & bit(c)) == 0)
+            .expect("empty cell");
+        sup_pk.mask |= bit(extra_cell);
+        sup_pk.spawns[extra_cell as usize] = Unit::ZOMBIE.0;
+        assert!(!lat_same.pcb_capped_dead.contains(ctx_id, &sup_pk));
+        assert!(lat_same.prepare(0).unwrap());
+        for &(ch, cell, _) in spawn_kids.iter().take(10) {
+            assert!(
+                lat_same.nodes[0]
+                    .kids
+                    .iter()
+                    .all(|k| !(k.choice == ch && k.cell == cell)),
+                "ctx_id-indexed pcb_capped_dead must filter exact kid ({ch},{cell})"
+            );
+        }
+        assert!(lat_same.pcb_exact_infeas.is_empty());
+
+        // Enforce global cap across multiple ctx_ids (`<= PCB_CAPPED_DEAD_CAP`).
+        let mut cap_lat = Lattice::new_unpooled(st.clone()).unwrap();
+        for i in 0..(PCB_CAPPED_DEAD_CAP + 32) {
+            let cid = (i / 16) as u64 + 1;
+            let mut k = p_pk;
+            k.mask = (i as u64 + 1) as u128;
+            let inserted = cap_lat.pcb_capped_dead.insert(cid, k);
+            if i < PCB_CAPPED_DEAD_CAP {
+                assert!(inserted);
+            } else {
+                assert!(!inserted);
+            }
+        }
+        assert_eq!(cap_lat.pcb_capped_dead.len(), PCB_CAPPED_DEAD_CAP);
+
+        // 2. `dead_joint_hashes` gate on `prune_dead_kids` + `LatBufs` recycle clear:
+        let mut lat_dj = Lattice::new_unpooled(st.clone()).unwrap();
+        assert!(lat_dj.dead_joint_hashes.is_empty());
+        assert!(lat_dj.prepare(0).unwrap());
+        assert!(lat_dj.prune_dead_kids(0).unwrap());
+        let mut two_live: Vec<(usize, u32)> = Vec::new();
+        for k in 0..lat_dj.nodes[0].kids.len() {
+            let kid = lat_dj.nodes[0].kids[k];
+            if kid.choice == PCB_DONE_CHOICE || !(1..20).contains(&kid.choice) {
+                continue;
+            }
+            let cid = lat_dj.child(0, k).unwrap();
+            if cid != lat_dj.dead_stub && lat_dj.nodes[cid as usize].stage == Stage::PostCombatBoard
+            {
+                two_live.push((k, cid));
+                if two_live.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(two_live.len(), 2);
+        let (ka, a) = two_live[0];
+        let (kb, b) = two_live[1];
+        let kid_a = lat_dj.nodes[0].kids[ka];
+        let kid_b = lat_dj.nodes[0].kids[kb];
+        assert!(lat_dj.prepare(a).unwrap() && lat_dj.prepare(b).unwrap());
+        let ab_k = lat_dj.nodes[a as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.choice == kid_b.choice && k.cell == kid_b.cell)
+            .expect("ab_k");
+        let ab = lat_dj.child(a, ab_k).unwrap();
+        assert_ne!(ab, lat_dj.dead_stub);
+        let ab_pk = *lat_dj.pcb_key_ref(ab).expect("ab_pk");
+        let ab_core = dead_pcb_core_hash(
+            lat_dj.nodes[ab as usize].key.hash64(),
+            lat_dj.nodes[ab as usize].cs_id,
+        );
+        assert!(lat_dj.dead_joint_hashes.is_empty());
+        lat_dj.kill(ab).unwrap();
+        assert!(
+            lat_dj
+                .dead_joint_hashes
+                .get(&ab_core)
+                .is_some_and(|bk| bk.contains(ab_pk.hash64())),
+            "kill_all must record dead joint node hash in dead_joint_hashes"
+        );
+        let ba_k = lat_dj.nodes[b as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.choice == kid_a.choice && k.cell == kid_a.cell)
+            .expect("ba_k");
+        let pd0 = PRUNE_DEAD[0].load(Relaxed);
+        let _ = lat_dj.prune_dead_kids(b).unwrap();
+        assert!(lat_dj.nodes[b as usize].kids[ba_k].dead);
+        assert_eq!(lat_dj.nodes[b as usize].kids[ba_k].node, ab);
+        assert!(PRUNE_DEAD[0].load(Relaxed) > pd0);
+        // Dropping & re-acquiring via `new_unpooled` must never leak stale `dead_joint_hashes`.
+        drop(lat_dj);
+        let lat_recycled = Lattice::new_unpooled(st.clone()).unwrap();
+        assert!(
+            lat_recycled.dead_joint_hashes.is_empty(),
+            "recycled LatBufs must clear dead_joint_hashes"
+        );
+
+        // 3. Bit-exact parity of `stats_pcb_into_with_vl` single-pass `kids` init & compact `1*nk`
+        //    vs full `3*nk` across both fresh and reused `scache` slots.
+        let mut lat_sc = Lattice::new_unpooled(st).unwrap();
+        lat_sc.incremental = true;
+        lat_sc.quick = true;
+        lat_sc.quick_visited_plain = true;
+        for _ in 0..24 {
+            let mut cur = Cursor::at(0, 0.0);
+            for _ in 0..256 {
+                match lat_sc.advance(&mut cur, 1.5).unwrap() {
+                    Need::Expand(n) => {
+                        let out = det_expand(&lat_sc, n);
+                        lat_sc.feed_expand(n, &out);
+                    }
+                    Need::Value(n) => lat_sc.feed_value(n, &det_val(n)),
+                    Need::Done { .. } | Need::Dead | Need::Wait => break,
+                    Need::Prepare(_) | Need::Child(_, _) => unreachable!(),
+                }
+            }
+        }
+        assert!(
+            lat_sc.scache_buf.capacity() >= 1024,
+            "first joint scache allocation must pre-reserve >= 1024 entries"
+        );
+        let mut checked_pcb = 0usize;
+        for p in 0..lat_sc.nodes.len() as u32 {
+            let nd = &lat_sc.nodes[p as usize];
+            if nd.kind != Kind::Inner || !nd.expanded || nd.stage != Stage::PostCombatBoard {
+                continue;
+            }
+            // Force a compact (`need_full_kids = false`) miss, then upgrade to full (`true`),
+            // then force a reused-slot full refresh, verifying bit-exact match to naive `stats()`.
+            lat_sc.scache_remove(p);
+            let idx_compact = lat_sc.stats_refresh_joint(p, false);
+            assert!(!lat_sc.scache[idx_compact].full_kids);
+            assert!(!lat_sc.scache[idx_compact].has_qkids);
+            let compact_kids = lat_sc.scache[idx_compact]
+                .as_view(&lat_sc.scache_buf)
+                .kids
+                .to_vec();
+            let idx_full = lat_sc.stats_refresh_joint(p, true);
+            assert!(lat_sc.scache[idx_full].full_kids);
+            let got_full = lat_sc.stats_zero_dead_kids(
+                p,
+                lat_sc.scache[idx_full].to_owned_stats(&lat_sc.scache_buf),
+            );
+            // Force in-place reused-slot full rescan by invalidating `joint_epoch`.
+            lat_sc.scache[idx_full].joint_epoch = u64::MAX;
+            let idx_reused = lat_sc.stats_refresh_joint(p, true);
+            assert_eq!(idx_reused, idx_full);
+            let got_reused = lat_sc.stats_zero_dead_kids(
+                p,
+                lat_sc.scache[idx_reused].to_owned_stats(&lat_sc.scache_buf),
+            );
+            lat_sc.incremental = false;
+            let want = lat_sc.stats(p);
+            lat_sc.incremental = true;
+            assert_stats_bit_exact(&got_full, &want, "w32_t4_pcb_full");
+            assert_stats_bit_exact(&got_reused, &want, "w32_t4_pcb_reused");
+            let mut compact_zeroed = compact_kids;
+            for (k, kid) in lat_sc.nodes[p as usize].kids.iter().enumerate() {
+                if kid.dead {
+                    compact_zeroed[k] = (0.0, 0.0);
+                }
+            }
+            assert_eq!(compact_zeroed.len(), want.kids.len());
+            for (k, (&(cn, cw), &(wn, ww))) in compact_zeroed.iter().zip(&want.kids).enumerate() {
+                assert!(
+                    (cn - wn).abs() <= 1e-9 && (cw - ww).abs() <= 1e-9,
+                    "w32_t4_pcb_compact kids[{k}] ({cn},{cw}) vs ({wn},{ww})"
+                );
+            }
+            checked_pcb += 1;
+        }
+        assert!(checked_pcb > 0, "expected >= 1 expanded PCB node checked");
     }
 }
