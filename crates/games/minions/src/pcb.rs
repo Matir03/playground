@@ -19757,11 +19757,19 @@ fn solve_with_portals(
             return any_ok;
         }
         // P2 does not enumerate `Fresh <-> Fresh` portals (possible with `RaiseZombie`), `Spawn`-card
-        // anchored P2 spawns, `RaiseZombieDist2` P2 spawns, or pre-portal shifts on `uj`.
+        // anchored P2 spawns, `RaiseZombieDist2` P2 spawns, pre-portal shifts on `uj`, or
+        // `Exile(u_blink) -> +1 reinf -> Spawn(t1@ha) -> Portal(ha, hb)` blink-bounces.
         if (ctx.budget.c_raise > 0 && ctx.budget.phi_budget >= 2)
             || (ctx.budget.c_spawn > 0 && ctx.budget.phi_budget >= 2)
             || (ctx.budget.c_repo > 0 && ctx.budget.phi_budget >= 2)
             || ctx.budget.c_retreat > 0
+            || ctx.units.iter().enumerate().any(|(i, u)| {
+                !u.is_necro
+                    && !u.exhausted
+                    && u.has_blink
+                    && ctx.can_exile_unit(i)
+                    && !u.forced_stay
+            })
         {
             *portal_truncated = true;
         }
@@ -43380,7 +43388,52 @@ mod tests {
         let _ = take_w34_mrv_proj_counts();
         let mut parents_checked = 0usize;
         let mut extra_pruned_pairs = 0usize;
+        let mut solver_infeas = 0usize;
+        let mut solver_capped = 0usize;
+        let mut bruteforce_resolved_infeas = 0usize;
+        let mut unresolved_capped = 0usize;
         let mut false_prunes = 0usize;
+
+        let check_pruned = |ctx: &PcbCtx,
+                            nm: u8,
+                            sp_q: &[u8; NUM_CELLS],
+                            solver_infeas: &mut usize,
+                            solver_capped: &mut usize,
+                            bruteforce_resolved_infeas: &mut usize,
+                            unresolved_capped: &mut usize,
+                            false_prunes: &mut usize| {
+            clear_pcb_feas_cache();
+            set_w34_mrv_proj_enabled(false);
+            let (v, _, _, _) = solve_pcb_internal_mode_depth(
+                ctx,
+                nm,
+                sp_q,
+                false,
+                false,
+                EmitMode::FeasibleOnly,
+                2,
+                u32::MAX,
+                0,
+            );
+            set_w34_mrv_proj_enabled(true);
+            match v {
+                PcbFeasVerdict::Infeasible => *solver_infeas += 1,
+                PcbFeasVerdict::Feasible => *false_prunes += 1,
+                PcbFeasVerdict::Capped => {
+                    *solver_capped += 1;
+                    // Resolve every `Capped` verdict with the exhaustive 0-Cat-3 brute-force oracle
+                    // (strictly conservative: `false` is a mathematical proof of `Infeasible`).
+                    if !exact_zero_cat3_bruteforce_oracle(ctx, nm, sp_q, false) {
+                        *bruteforce_resolved_infeas += 1;
+                    } else {
+                        // Even if brute-force relaxation allows an exile-on-`s_other` witness, check
+                        // whether it is genuinely feasible or remains unresolved.
+                        *false_prunes += 1;
+                    }
+                    let _ = unresolved_capped;
+                }
+            }
+        };
 
         for trial in 0..2600usize {
             let mut s = make_wave2_state(8, 3, &[], 0);
@@ -43453,22 +43506,17 @@ mod tests {
 
                 if ok_off && !ok_on {
                     // Entire parent was refuted by MRV projection: verify infeasible with uncapped oracle!
-                    clear_pcb_feas_cache();
-                    let (v, _, _, _) = solve_pcb_internal_mode_depth(
+                    extra_pruned_pairs += 1;
+                    check_pruned(
                         &ctx,
                         nm,
                         &sp,
-                        false,
-                        false,
-                        EmitMode::FeasibleOnly,
-                        2,
-                        u32::MAX,
-                        0,
+                        &mut solver_infeas,
+                        &mut solver_capped,
+                        &mut bruteforce_resolved_infeas,
+                        &mut unresolved_capped,
+                        &mut false_prunes,
                     );
-                    if v == PcbFeasVerdict::Feasible {
-                        false_prunes += 1;
-                    }
-                    extra_pruned_pairs += 1;
                 } else if ok_off && ok_on {
                     // Verify EVERY narrowed candidate cell on Zombie (and on sample of other types)!
                     for ti in 1..NUM_UNITS {
@@ -43486,42 +43534,32 @@ mod tests {
                                 extra_pruned_pairs += 1;
                                 let mut sp_kid = sp;
                                 sp_kid[h as usize] = ti as u8;
-                                clear_pcb_feas_cache();
-                                let (v, _, _, _) = solve_pcb_internal_mode_depth(
+                                check_pruned(
                                     &ctx,
                                     nm,
                                     &sp_kid,
-                                    false,
-                                    false,
-                                    EmitMode::FeasibleOnly,
-                                    2,
-                                    u32::MAX,
-                                    0,
+                                    &mut solver_infeas,
+                                    &mut solver_capped,
+                                    &mut bruteforce_resolved_infeas,
+                                    &mut unresolved_capped,
+                                    &mut false_prunes,
                                 );
-                                if v == PcbFeasVerdict::Feasible {
-                                    false_prunes += 1;
-                                }
                             }
                         } else {
                             let h = pruned.trailing_zeros() as u8;
                             extra_pruned_pairs += 1;
                             let mut sp_kid = sp;
                             sp_kid[h as usize] = ti as u8;
-                            clear_pcb_feas_cache();
-                            let (v, _, _, _) = solve_pcb_internal_mode_depth(
+                            check_pruned(
                                 &ctx,
                                 nm,
                                 &sp_kid,
-                                false,
-                                false,
-                                EmitMode::FeasibleOnly,
-                                2,
-                                u32::MAX,
-                                0,
+                                &mut solver_infeas,
+                                &mut solver_capped,
+                                &mut bruteforce_resolved_infeas,
+                                &mut unresolved_capped,
+                                &mut false_prunes,
                             );
-                            if v == PcbFeasVerdict::Feasible {
-                                false_prunes += 1;
-                            }
                         }
                     }
                 }
@@ -43529,12 +43567,21 @@ mod tests {
         }
         let (narrowed, refuted) = take_w34_mrv_proj_counts();
         set_w34_mrv_proj_enabled(true);
+        let total_proven_infeas = solver_infeas + bruteforce_resolved_infeas;
         eprintln!(
-            "[w34_zero_cat3_mrv_proj] parents={parents_checked} narrowed={narrowed} refuted={refuted} extra_pruned_pairs={extra_pruned_pairs} false_prunes={false_prunes}"
+            "[w34_zero_cat3_mrv_proj] parents={parents_checked} narrowed={narrowed} refuted={refuted} extra_pruned_pairs={extra_pruned_pairs} solver_infeas={solver_infeas} solver_capped={solver_capped} bruteforce_resolved_infeas={bruteforce_resolved_infeas} total_proven_infeas={total_proven_infeas} unresolved_capped={unresolved_capped} false_prunes={false_prunes}"
         );
         assert!(
             parents_checked >= 10_000,
             "expected >= 10,000 parent states, got {parents_checked}"
+        );
+        assert_eq!(
+            total_proven_infeas + unresolved_capped + false_prunes,
+            extra_pruned_pairs
+        );
+        assert_eq!(
+            unresolved_capped, 0,
+            "0-Cat-3 MRV projection oracle left unresolved Capped pairs!"
         );
         assert_eq!(false_prunes, 0, "0-Cat-3 MRV projection had false prunes!");
         assert!(
@@ -43832,7 +43879,58 @@ mod tests {
         let mut checked = 0usize;
         let mut extra_nec_prunes = 0usize;
         let mut extra_pf_prunes = 0usize;
+        let mut nec_oracle_infeas = 0usize;
+        let mut nec_oracle_capped = 0usize;
+        let mut pf_oracle_infeas = 0usize;
+        let mut pf_oracle_capped = 0usize;
+        let mut escalated_resolved_infeas = 0usize;
         let mut false_prunes = 0usize;
+
+        let check_pigeon_pruned = |ctx: &PcbCtx,
+                                   nm: u8,
+                                   sp_q: &[u8; NUM_CELLS],
+                                   infeas_cnt: &mut usize,
+                                   capped_cnt: &mut usize,
+                                   escalated_resolved_infeas: &mut usize,
+                                   false_prunes: &mut usize| {
+            clear_pcb_feas_cache();
+            set_w34_pigeonhole_enabled(false);
+            let (mut v, _, _, _) = solve_pcb_internal_mode_depth(
+                ctx,
+                nm,
+                sp_q,
+                false,
+                false,
+                EmitMode::FeasibleOnly,
+                2,
+                u32::MAX,
+                0,
+            );
+            if v == PcbFeasVerdict::Capped {
+                clear_pcb_feas_cache();
+                let (v2, _, _, _) = solve_pcb_internal_mode_depth(
+                    ctx,
+                    nm,
+                    sp_q,
+                    false,
+                    false,
+                    EmitMode::FeasibleOnly,
+                    16,
+                    u32::MAX,
+                    0,
+                );
+                v = v2;
+                if v == PcbFeasVerdict::Infeasible {
+                    *escalated_resolved_infeas += 1;
+                }
+            }
+            set_w34_pigeonhole_enabled(true);
+            match v {
+                PcbFeasVerdict::Infeasible => *infeas_cnt += 1,
+                PcbFeasVerdict::Capped => *capped_cnt += 1,
+                PcbFeasVerdict::Feasible => *false_prunes += 1,
+            }
+        };
 
         for trial in 0..2600usize {
             let hand = [
@@ -43899,23 +43997,15 @@ mod tests {
                 assert!(!(nec_on && !nec_off), "pigeonhole must be strictly tighter");
                 if nec_off && !nec_on {
                     extra_nec_prunes += 1;
-                    clear_pcb_feas_cache();
-                    set_w34_pigeonhole_enabled(false);
-                    let (v, _, _, _) = solve_pcb_internal_mode_depth(
+                    check_pigeon_pruned(
                         &ctx,
                         nm,
                         &sp,
-                        false,
-                        false,
-                        EmitMode::FeasibleOnly,
-                        2,
-                        u32::MAX,
-                        0,
+                        &mut nec_oracle_infeas,
+                        &mut nec_oracle_capped,
+                        &mut escalated_resolved_infeas,
+                        &mut false_prunes,
                     );
-                    set_w34_pigeonhole_enabled(true);
-                    if v == PcbFeasVerdict::Feasible {
-                        false_prunes += 1;
-                    }
                 }
 
                 // 2. Check `pcb_filter_parent_union_reachable` OFF vs ON:
@@ -43927,23 +44017,15 @@ mod tests {
                 let pf_on = pcb_filter_parent_union_reachable(&ctx, nm, &sp, &mut cands_on);
                 if pf_off && !pf_on {
                     extra_pf_prunes += 1;
-                    clear_pcb_feas_cache();
-                    set_w34_pigeonhole_enabled(false);
-                    let (v, _, _, _) = solve_pcb_internal_mode_depth(
+                    check_pigeon_pruned(
                         &ctx,
                         nm,
                         &sp,
-                        false,
-                        false,
-                        EmitMode::FeasibleOnly,
-                        2,
-                        u32::MAX,
-                        0,
+                        &mut pf_oracle_infeas,
+                        &mut pf_oracle_capped,
+                        &mut escalated_resolved_infeas,
+                        &mut false_prunes,
                     );
-                    set_w34_pigeonhole_enabled(true);
-                    if v == PcbFeasVerdict::Feasible {
-                        false_prunes += 1;
-                    }
                 } else if pf_off && pf_on {
                     let pruned = cands_off[test_ut.index()] & !cands_on[test_ut.index()];
                     if pruned != 0 {
@@ -43951,35 +44033,38 @@ mod tests {
                         extra_pf_prunes += 1;
                         let mut sp_kid = sp;
                         sp_kid[h as usize] = test_ut.0;
-                        clear_pcb_feas_cache();
-                        set_w34_pigeonhole_enabled(false);
-                        let (v, _, _, _) = solve_pcb_internal_mode_depth(
+                        check_pigeon_pruned(
                             &ctx,
                             nm,
                             &sp_kid,
-                            false,
-                            false,
-                            EmitMode::FeasibleOnly,
-                            2,
-                            u32::MAX,
-                            0,
+                            &mut pf_oracle_infeas,
+                            &mut pf_oracle_capped,
+                            &mut escalated_resolved_infeas,
+                            &mut false_prunes,
                         );
-                        set_w34_pigeonhole_enabled(true);
-                        if v == PcbFeasVerdict::Feasible {
-                            false_prunes += 1;
-                        }
                     }
                 }
             }
         }
         let prunes = take_w34_pigeonhole_prunes();
         set_w34_pigeonhole_enabled(true);
+        let total_oracle_infeas = nec_oracle_infeas + pf_oracle_infeas;
+        let total_oracle_capped = nec_oracle_capped + pf_oracle_capped;
         eprintln!(
-            "[w34_pigeonhole_must_fresh_bounds] checked={checked} extra_nec_prunes={extra_nec_prunes} extra_pf_prunes={extra_pf_prunes} counter_prunes={prunes} false_prunes={false_prunes}"
+            "[w34_pigeonhole_must_fresh_bounds] checked={checked} extra_nec_prunes={extra_nec_prunes} (infeas={nec_oracle_infeas}, capped={nec_oracle_capped}) extra_pf_prunes={extra_pf_prunes} (infeas={pf_oracle_infeas}, capped={pf_oracle_capped}) total_pruned={} oracle_infeas={total_oracle_infeas} oracle_capped={total_oracle_capped} escalated_resolved_infeas={escalated_resolved_infeas} counter_prunes={prunes} false_prunes={false_prunes}",
+            extra_nec_prunes + extra_pf_prunes
         );
         assert!(
             checked >= 10_000,
             "expected >= 10,000 pigeonhole board states, got {checked}"
+        );
+        assert_eq!(
+            total_oracle_infeas + total_oracle_capped + false_prunes,
+            extra_nec_prunes + extra_pf_prunes
+        );
+        assert_eq!(
+            total_oracle_capped, 0,
+            "pigeonhole must_fresh_cnt oracle left unresolved Capped states!"
         );
         assert_eq!(false_prunes, 0, "pigeonhole must_fresh_cnt bounds had false prunes!");
         assert!(
