@@ -2418,66 +2418,217 @@ const COMPLETE_GROUPS_PER_TARGET: usize = 16;
 
 /// Candidate attacking groups for a target needing `need_e` from `slots`, best first: ranked by
 /// `(new_blockers, relays, uses, len, excess)` so zero-blocker exile relays outrank blocker-pulling groups.
-fn groups(
-    slots: &[Slot],
+const ASSIGN_POOL_CAP: usize = 64;
+
+type FoundSpan = (u32, u32, usize, usize, u32, u128, Bb, usize, usize);
+
+/// Panic-proof, re-entrancy-safe thread-local scratch & `Vec` pool for `legal::assign` / `groups`.
+struct AssignScratch {
+    slots_buf: Vec<Slot>,
+    target_spans: Vec<(usize, usize, usize)>,
+    chosen_slots: Vec<Slot>,
+    singles: Vec<Slot>,
+    cand: Vec<Slot>,
+    cur: Vec<Slot>,
+    found: Vec<FoundSpan>,
+    found_slots: Vec<Slot>,
+    seen: HashSet<(u128, Bb)>,
+    skipped: Vec<(usize, usize)>,
+    frame_slots: Vec<Slot>,
+    frame_spans: Vec<(usize, usize)>,
+    ordered_group: Vec<Slot>,
+    work_pool: Vec<Vec<usize>>,
+    deps_pool: Vec<Vec<(u128, u128)>>,
+    spends_pool: Vec<Vec<(u8, u8, u8)>>,
+}
+
+impl AssignScratch {
+    fn new() -> Self {
+        Self {
+            slots_buf: Vec::new(),
+            target_spans: Vec::new(),
+            chosen_slots: Vec::new(),
+            singles: Vec::new(),
+            cand: Vec::new(),
+            cur: Vec::new(),
+            found: Vec::new(),
+            found_slots: Vec::new(),
+            seen: HashSet::new(),
+            skipped: Vec::new(),
+            frame_slots: Vec::new(),
+            frame_spans: Vec::new(),
+            ordered_group: Vec::new(),
+            work_pool: Vec::new(),
+            deps_pool: Vec::new(),
+            spends_pool: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn reset_frames(&mut self) {
+        self.frame_slots.clear();
+        self.frame_spans.clear();
+    }
+
+    #[inline]
+    fn clone_work(&mut self, work: &[usize]) -> Vec<usize> {
+        let mut v = self.work_pool.pop().unwrap_or_default();
+        v.clear();
+        v.extend_from_slice(work);
+        v
+    }
+
+    #[inline]
+    fn recycle_work(&mut self, mut v: Vec<usize>) {
+        if self.work_pool.len() < ASSIGN_POOL_CAP {
+            v.clear();
+            self.work_pool.push(v);
+        }
+    }
+
+    #[inline]
+    fn clone_draft(&mut self, d: &Draft) -> Draft {
+        let mut deps = self.deps_pool.pop().unwrap_or_default();
+        deps.clear();
+        deps.extend_from_slice(&d.deps);
+        let mut attack_spends = self.spends_pool.pop().unwrap_or_default();
+        attack_spends.clear();
+        if !d.attack_spends.is_empty() {
+            attack_spends.extend_from_slice(&d.attack_spends);
+        }
+        Draft {
+            fin: d.fin,
+            exiled: d.exiled,
+            attack_mask: d.attack_mask,
+            rem_cap: d.rem_cap,
+            attack_spends,
+            removed: d.removed,
+            taken: d.taken,
+            perm_taken: d.perm_taken,
+            ex_occupant: d.ex_occupant,
+            relay_hexes: d.relay_hexes,
+            deps,
+        }
+    }
+
+    #[inline]
+    fn recycle_draft(&mut self, mut d: Draft) {
+        if self.deps_pool.len() < ASSIGN_POOL_CAP {
+            d.deps.clear();
+            self.deps_pool.push(d.deps);
+        }
+        if d.attack_spends.capacity() > 0 && self.spends_pool.len() < ASSIGN_POOL_CAP {
+            d.attack_spends.clear();
+            self.spends_pool.push(d.attack_spends);
+        }
+    }
+}
+
+thread_local! {
+    static ASSIGN_SCRATCH: RefCell<AssignScratch> = RefCell::new(AssignScratch::new());
+}
+
+/// Pooled version of `groups` appending selected attacking groups directly into `scratch.frame_slots` /
+/// `scratch.frame_spans` and returning the number of groups pushed (bit-exact with original `groups`).
+#[allow(clippy::too_many_arguments)]
+fn groups_into(
     need_e: u32,
     rb: Bb,
     can_exile: u128,
     multi_cap: &[u8],
-    uses: &dyn Fn(usize) -> usize,
+    uses: &[usize; NUM_CELLS],
     max_groups: usize,
-) -> Vec<Vec<Slot>> {
-    // (new_blk, relays, uses_sum, len, excess, friend_mask, blk_bb, group)
-    type Found = (u32, u32, usize, usize, u32, u128, Bb, Vec<Slot>);
-    let mut singles: Vec<&Slot> = slots.iter().filter(|s| s.2 >= need_e).collect();
-    singles.sort_by_key(|s| ((s.3 & !rb).count_ones(), uses(s.0), s.2));
+    scratch: &mut AssignScratch,
+) -> usize {
+    scratch.singles.clear();
+    for &s in &scratch.chosen_slots {
+        if s.2 >= need_e {
+            scratch.singles.push(s);
+        }
+    }
+    scratch
+        .singles
+        .sort_by_key(|s| ((s.3 & !rb).count_ones(), uses[s.0], s.2));
     let is_wide = max_groups > GROUPS_PER_TARGET;
     let has_split_multi = is_wide
         && need_e > 1
-        && singles
+        && scratch
+            .singles
             .iter()
-            .any(|s| multi_cap[s.0] > 1 && uses(s.0) > 0);
+            .any(|s| multi_cap[s.0] > 1 && uses[s.0] > 0);
+    let spans_start = scratch.frame_spans.len();
+    let slots_start = scratch.frame_slots.len();
     // Fast path: enough distinct zero-blocker singles already exist (skipped on wide complete specs
     // when an overlapping multi-attacker may need to split with a weaker partner).
     if !has_split_multi {
-        let mut zero_out: Vec<Vec<Slot>> = Vec::new();
         let mut zero_seen: u128 = 0;
-        for s in &singles {
+        let mut zero_count = 0usize;
+        for &s in &scratch.singles {
             let blk = s.3 & !rb;
             if blk != 0 {
                 break;
             }
             if !has(zero_seen, s.0 as u8) {
                 zero_seen |= bit(s.0 as u8);
-                zero_out.push(vec![**s]);
-                if zero_out.len() >= max_groups {
-                    return zero_out;
+                let st = scratch.frame_slots.len();
+                scratch.frame_slots.push(s);
+                scratch.frame_spans.push((st, 1));
+                zero_count += 1;
+                if zero_count >= max_groups {
+                    return zero_count;
                 }
             }
         }
+        scratch.frame_spans.truncate(spans_start);
+        scratch.frame_slots.truncate(slots_start);
     }
-    let mut found: Vec<Found> = Vec::new();
+
+    scratch.found.clear();
+    scratch.found_slots.clear();
     let single_cap = max_groups.max(16);
-    for s in &singles {
+    for &s in &scratch.singles {
         let blk = s.3 & !rb;
-        found.push((blk.count_ones(), 0, uses(s.0), 1, s.2 - need_e, bit(s.0 as u8), blk, vec![**s]));
-        if found.len() >= single_cap {
+        let st = scratch.found_slots.len();
+        scratch.found_slots.push(s);
+        scratch.found.push((
+            blk.count_ones(),
+            0,
+            uses[s.0],
+            1,
+            s.2 - need_e,
+            bit(s.0 as u8),
+            blk,
+            st,
+            1,
+        ));
+        if scratch.found.len() >= single_cap {
             break;
         }
     }
     // multi-attacker groups: fewest new blockers first, then strongest, then scarcest elsewhere
-    let mut cand: Vec<Slot> = slots.iter().filter(|s| s.2 < need_e).copied().collect();
-    cand.sort_by_key(|s| ((s.3 & !rb).count_ones(), Reverse(s.2), uses(s.0)));
+    scratch.cand.clear();
+    for &s in &scratch.chosen_slots {
+        if s.2 < need_e {
+            scratch.cand.push(s);
+        }
+    }
+    scratch
+        .cand
+        .sort_by_key(|s| ((s.3 & !rb).count_ones(), Reverse(s.2), uses[s.0]));
     // Allow an overlapping multi-attacker that could solo `need_e` to split the target with a
     // weaker partner so it preserves remaining capacity for another target.
-    if need_e > 1 && !cand.is_empty() {
+    if need_e > 1 && !scratch.cand.is_empty() {
         let split_singles = if is_wide { max_groups } else { 4 };
         let split_cands = if is_wide { max_groups } else { 6 };
-        for s in singles.iter().take(split_singles) {
-            if multi_cap[s.0] <= 1 || uses(s.0) == 0 {
+        let n_sing = scratch.singles.len().min(split_singles);
+        let n_cand = scratch.cand.len().min(split_cands);
+        for si in 0..n_sing {
+            let s = scratch.singles[si];
+            if multi_cap[s.0] <= 1 || uses[s.0] == 0 {
                 continue;
             }
-            for &c in cand.iter().take(split_cands) {
+            for ci in 0..n_cand {
+                let c = scratch.cand[ci];
                 if c.0 == s.0 {
                     continue;
                 }
@@ -2488,15 +2639,19 @@ fn groups(
                 let relays = u32::from(s.1 == c.1);
                 let fmask = bit(s.0 as u8) | bit(c.0 as u8);
                 let excess = (s.2 + c.2).saturating_sub(need_e);
-                found.push((
+                let st = scratch.found_slots.len();
+                scratch.found_slots.push(s);
+                scratch.found_slots.push(c);
+                scratch.found.push((
                     blk.count_ones(),
                     relays,
-                    uses(s.0) + uses(c.0),
+                    uses[s.0] + uses[c.0],
                     2,
                     excess,
                     fmask,
                     blk,
-                    vec![**s, c],
+                    st,
+                    2,
                 ));
             }
         }
@@ -2505,8 +2660,18 @@ fn groups(
     let mut nodes = 0u32;
     #[allow(clippy::too_many_arguments)]
     fn dfs(
-        cand: &[Slot], i: usize, acc: u32, need_e: u32, cur: &mut Vec<Slot>, rb: Bb, can_exile: u128, uses: &dyn Fn(usize) -> usize,
-        found: &mut Vec<Found>, found_cap: usize, nodes: &mut u32,
+        cand: &[Slot],
+        i: usize,
+        acc: u32,
+        need_e: u32,
+        cur: &mut Vec<Slot>,
+        rb: Bb,
+        can_exile: u128,
+        uses: &[usize; NUM_CELLS],
+        found: &mut Vec<FoundSpan>,
+        found_slots: &mut Vec<Slot>,
+        found_cap: usize,
+        nodes: &mut u32,
     ) {
         *nodes += 1;
         if *nodes > 512 || found.len() >= found_cap {
@@ -2523,7 +2688,19 @@ fn groups(
                 }
                 hmask |= bit(s.1);
             }
-            found.push((blk.count_ones(), relays, cur.iter().map(|s| uses(s.0)).sum(), cur.len(), acc - need_e, fmask, blk, cur.clone()));
+            let st = found_slots.len();
+            found_slots.extend_from_slice(cur);
+            found.push((
+                blk.count_ones(),
+                relays,
+                cur.iter().map(|s| uses[s.0]).sum(),
+                cur.len(),
+                acc - need_e,
+                fmask,
+                blk,
+                st,
+                cur.len(),
+            ));
             return;
         }
         let rest: u32 = cand[i..].iter().map(|s| s.2).sum();
@@ -2536,45 +2713,154 @@ fn groups(
                 continue;
             }
             // At most one non-exilable attacker per hex; exilable attackers may relay through shared hexes.
-            if !has(can_exile, s.0 as u8) && cur.iter().any(|t| t.1 == s.1 && !has(can_exile, t.0 as u8)) {
+            if !has(can_exile, s.0 as u8)
+                && cur.iter().any(|t| t.1 == s.1 && !has(can_exile, t.0 as u8))
+            {
                 continue;
             }
             cur.push(s);
-            dfs(cand, j + 1, acc + s.2, need_e, cur, rb, can_exile, uses, found, found_cap, nodes);
+            dfs(
+                cand,
+                j + 1,
+                acc + s.2,
+                need_e,
+                cur,
+                rb,
+                can_exile,
+                uses,
+                found,
+                found_slots,
+                found_cap,
+                nodes,
+            );
             cur.pop();
         }
     }
-    dfs(&cand, 0, 0, need_e, &mut Vec::new(), rb, can_exile, uses, &mut found, found_cap, &mut nodes);
-    found.sort_by_key(|x| (x.0, x.1, x.2, x.3, x.4));
-    let mut out: Vec<Vec<Slot>> = Vec::with_capacity(max_groups);
-    let mut seen: HashSet<(u128, Bb)> = HashSet::new();
-    let mut skipped: Vec<Vec<Slot>> = Vec::new();
-    for f in found {
-        if seen.insert((f.5, f.6)) {
-            out.push(f.7);
-            if out.len() >= max_groups {
-                return out;
+    scratch.cur.clear();
+    dfs(
+        &scratch.cand,
+        0,
+        0,
+        need_e,
+        &mut scratch.cur,
+        rb,
+        can_exile,
+        uses,
+        &mut scratch.found,
+        &mut scratch.found_slots,
+        found_cap,
+        &mut nodes,
+    );
+    scratch.found.sort_by_key(|x| (x.0, x.1, x.2, x.3, x.4));
+    scratch.seen.clear();
+    scratch.skipped.clear();
+    let mut emitted = 0usize;
+    for &(.., fmask, blk, st, len) in &scratch.found {
+        if scratch.seen.insert((fmask, blk)) {
+            let dst = scratch.frame_slots.len();
+            scratch
+                .frame_slots
+                .extend_from_slice(&scratch.found_slots[st..st + len]);
+            scratch.frame_spans.push((dst, len));
+            emitted += 1;
+            if emitted >= max_groups {
+                return emitted;
             }
-        } else if skipped.len() < max_groups {
-            skipped.push(f.7);
+        } else if scratch.skipped.len() < max_groups {
+            scratch.skipped.push((st, len));
         }
     }
-    for g in skipped {
-        if out.len() >= max_groups {
+    for &(st, len) in &scratch.skipped {
+        if emitted >= max_groups {
             break;
         }
-        out.push(g);
+        let dst = scratch.frame_slots.len();
+        scratch
+            .frame_slots
+            .extend_from_slice(&scratch.found_slots[st..st + len]);
+        scratch.frame_spans.push((dst, len));
+        emitted += 1;
     }
-    out
+    emitted
+}
+
+/// Re-entrancy-safe entry point borrowing TLS `ASSIGN_SCRATCH` via `.try_borrow_mut()` with local fallback.
+#[allow(clippy::too_many_arguments)]
+fn assign_pooled(
+    root: &Root,
+    q: &Query,
+    d: Draft,
+    work: Vec<usize>,
+    layer: &[u8],
+    stays: Bb,
+    all_dead: Bb,
+    win_only: bool,
+    layer_order: bool,
+    budget: &mut u32,
+) -> Result<Draft, &'static str> {
+    ASSIGN_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            guard.reset_frames();
+            match assign(
+                root,
+                q,
+                d,
+                work,
+                layer,
+                stays,
+                all_dead,
+                win_only,
+                layer_order,
+                budget,
+                &mut guard,
+            ) {
+                Ok(done) => Ok(done),
+                Err((why, d_back, w_back)) => {
+                    guard.recycle_draft(d_back);
+                    guard.recycle_work(w_back);
+                    Err(why)
+                }
+            }
+        } else {
+            let mut local = AssignScratch::new();
+            match assign(
+                root,
+                q,
+                d,
+                work,
+                layer,
+                stays,
+                all_dead,
+                win_only,
+                layer_order,
+                budget,
+                &mut local,
+            ) {
+                Ok(done) => Ok(done),
+                Err((why, _, _)) => Err(why),
+            }
+        }
+    })
 }
 
 /// Choose attacking groups for every target in `work` (and the blockers they pull in), most constrained target
-/// first (least spare damage; `layer_order`: deepest layer first), backtracking over [`groups`] within `budget`.
+/// first (least spare damage; `layer_order`: deepest layer first), backtracking over [`groups_into`] within `budget`.
 #[allow(clippy::too_many_arguments)]
 fn assign(
-    root: &Root, q: &Query, d: Draft, mut work: Vec<usize>, layer: &[u8], stays: Bb, all_dead: Bb, win_only: bool, layer_order: bool, budget: &mut u32,
-) -> Result<Draft, &'static str> {
+    root: &Root,
+    q: &Query,
+    d: Draft,
+    mut work: Vec<usize>,
+    layer: &[u8],
+    stays: Bb,
+    all_dead: Bb,
+    win_only: bool,
+    layer_order: bool,
+    budget: &mut u32,
+    scratch: &mut AssignScratch,
+) -> Result<Draft, (&'static str, Draft, Vec<usize>)> {
     if work.is_empty() {
+        scratch.recycle_work(work);
         return Ok(d);
     }
     let ne = root.enemies.len();
@@ -2585,16 +2871,32 @@ fn assign(
             can_ex |= bit(f as u8);
         }
     }
-    let rb: Bb = (0..ne).filter(|&e| d.removed[e] != 0).fold(0, |b, e| b | bit(root.enemies[e].cell));
+    let rb: Bb = (0..ne)
+        .filter(|&e| d.removed[e] != 0)
+        .fold(0, |b, e| b | bit(root.enemies[e].cell));
     let perm_staying_taken = draft_perm_staying_taken(root, &d, can_ex);
-    let mut all: Vec<(usize, Vec<Slot>)> = Vec::with_capacity(work.len());
+    scratch.slots_buf.clear();
+    scratch.target_spans.clear();
     for &e in &work {
         if layer[e] == u8::MAX {
-            return Err("target in no layer");
+            return Err(("target in no layer", d, work));
         }
-        let mut v = Vec::new();
-        slots_for(root, q, &d, stays, layer, e, win_only, rb, can_ex, perm_staying_taken, &mut v);
-        all.push((e, v));
+        let start = scratch.slots_buf.len();
+        slots_for(
+            root,
+            q,
+            &d,
+            stays,
+            layer,
+            e,
+            win_only,
+            rb,
+            can_ex,
+            perm_staying_taken,
+            &mut scratch.cur,
+        );
+        scratch.slots_buf.extend_from_slice(&scratch.cur);
+        scratch.target_spans.push((e, start, scratch.slots_buf.len()));
     }
     let slack = |e: usize, v: &[Slot]| -> i64 {
         let mut per = [0u32; NUM_CELLS];
@@ -2614,13 +2916,35 @@ fn assign(
         sum - i64::from(need_of(root, e, d.removed_of(e).unwrap()))
     };
     let wi = if layer_order {
-        (0..all.len()).max_by_key(|&i| layer[all[i].0]).unwrap()
+        (0..scratch.target_spans.len())
+            .max_by_key(|&i| layer[scratch.target_spans[i].0])
+            .unwrap()
     } else {
-        (0..all.len()).min_by_key(|&i| (slack(all[i].0, &all[i].1), Reverse(layer[all[i].0]))).unwrap()
+        (0..scratch.target_spans.len())
+            .min_by_key(|&i| {
+                let (e_i, s_st, s_en) = scratch.target_spans[i];
+                (slack(e_i, &scratch.slots_buf[s_st..s_en]), Reverse(layer[e_i]))
+            })
+            .unwrap()
     };
-    let (e, slots) = all.swap_remove(wi);
+    let (e, e_start, e_end) = scratch.target_spans.swap_remove(wi);
+    scratch.chosen_slots.clear();
+    scratch
+        .chosen_slots
+        .extend_from_slice(&scratch.slots_buf[e_start..e_end]);
+    let mut uses_arr = [0usize; NUM_CELLS];
+    for &(_, s_st, s_en) in &scratch.target_spans {
+        let mut seen_f: u128 = 0;
+        for s in &scratch.slots_buf[s_st..s_en] {
+            seen_f |= bit(s.0 as u8);
+        }
+        while seen_f != 0 {
+            let f = seen_f.trailing_zeros() as usize;
+            seen_f &= seen_f - 1;
+            uses_arr[f] += 1;
+        }
+    }
     work.retain(|&x| x != e);
-    let uses = |f: usize| all.iter().filter(|(_, v)| v.iter().any(|s| s.0 == f)).count();
     let mode_e = d.removed_of(e).unwrap();
     let need_e = need_of(root, e, mode_e);
     let is_complete = q.fate.iter().all(|&f| f != Fate::Open)
@@ -2630,38 +2954,49 @@ fn assign(
     } else {
         GROUPS_PER_TARGET
     };
-    let mut why = "no attacking group";
-    for group in groups(
-        &slots,
+    let frame_slots_base = scratch.frame_slots.len();
+    let frame_spans_base = scratch.frame_spans.len();
+    let n_groups = groups_into(
         need_e,
         rb,
         can_ex,
         &root.friend_multi_cap,
-        &uses,
+        &uses_arr,
         max_groups,
-    ) {
+        scratch,
+    );
+    let mut why = "no attacking group";
+    for gi in 0..n_groups {
         if *budget == 0 {
-            return Err("assignment budget");
+            scratch.frame_slots.truncate(frame_slots_base);
+            scratch.frame_spans.truncate(frame_spans_base);
+            return Err(("assignment budget", d, work));
         }
         *budget -= 1;
-        let mut d2 = d.clone();
-        let mut w2 = work.clone();
-        let mut bad = false;
+        let (g_start, g_len) = scratch.frame_spans[frame_spans_base + gi];
+        scratch.ordered_group.clear();
+        scratch
+            .ordered_group
+            .extend_from_slice(&scratch.frame_slots[g_start..g_start + g_len]);
         // Place non-exilable attackers first; among exilable attackers place movers before stayers
         // (`origin == h`) so a unit already standing on `h` attacks and exiles first, freeing `h`
         // for a moving partner to step onto afterwards.
-        let mut ordered_group = group;
-        ordered_group.sort_by_key(|s| (has(can_ex, s.0 as u8), root.friends[s.0].cell == s.1));
+        scratch
+            .ordered_group
+            .sort_by_key(|s| (has(can_ex, s.0 as u8), root.friends[s.0].cell == s.1));
+        let mut d2 = scratch.clone_draft(&d);
+        let mut w2 = scratch.clone_work(&work);
+        let mut bad = false;
         let mut other_dmg = 0u32;
         if mode_e != Mode::Unsummon {
-            for &(f, _, dmg, _) in &ordered_group {
+            for &(f, _, dmg, _) in &scratch.ordered_group {
                 if root.friend_multi_cap[f] <= 1 {
                     other_dmg += dmg;
                 }
             }
         }
         let mut rem_need = need_e.saturating_sub(other_dmg);
-        for &(f, h, _, b) in &ordered_group {
+        for &(f, h, _, b) in &scratch.ordered_group {
             let is_multi = root.friend_multi_cap[f] > 1;
             let spend: u8 = if mode_e == Mode::Unsummon {
                 1
@@ -2824,14 +3159,40 @@ fn assign(
             d2.fin[f] = h;
         }
         if bad {
+            scratch.recycle_draft(d2);
+            scratch.recycle_work(w2);
             continue;
         }
-        match assign(root, q, d2, w2, layer, stays, all_dead, win_only, layer_order, budget) {
-            Ok(done) => return Ok(done),
-            Err(w) => why = w,
+        match assign(
+            root,
+            q,
+            d2,
+            w2,
+            layer,
+            stays,
+            all_dead,
+            win_only,
+            layer_order,
+            budget,
+            scratch,
+        ) {
+            Ok(done) => {
+                scratch.frame_slots.truncate(frame_slots_base);
+                scratch.frame_spans.truncate(frame_spans_base);
+                scratch.recycle_draft(d);
+                scratch.recycle_work(work);
+                return Ok(done);
+            }
+            Err((w, d_back, w_back)) => {
+                scratch.recycle_draft(d_back);
+                scratch.recycle_work(w_back);
+                why = w;
+            }
         }
     }
-    Err(why)
+    scratch.frame_slots.truncate(frame_slots_base);
+    scratch.frame_spans.truncate(frame_spans_base);
+    Err((why, d, work))
 }
 
 /// Total `assign` node budget shared across passes and blocker-set retries inside [`construct`].
@@ -3063,7 +3424,7 @@ fn construct_in(
         }
         let cap = ASSIGN_BUDGET.min(*total_budget);
         let mut budget = cap;
-        let mut d = match assign(root, q, d, work, layer, stays, all_dead, win_only, layer_order, &mut budget) {
+        let mut d = match assign_pooled(root, q, d, work, layer, stays, all_dead, win_only, layer_order, &mut budget) {
             Ok(done) => {
                 *total_budget = total_budget.saturating_sub(cap - budget);
                 done

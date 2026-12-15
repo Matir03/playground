@@ -228,10 +228,10 @@ pub(crate) fn sat_solver_builds() -> u64 {
     THREAD_SAT_SOLVER_BUILDS.with(Cell::get)
 }
 
-pub(crate) const PURE_SAT_LRU_CAP: usize = 24;
-pub(crate) const SPELL_SAT_LRU_CAP: usize = 32;
-pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 16;
-pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 24;
+pub(crate) const PURE_SAT_LRU_CAP: usize = 36;
+pub(crate) const SPELL_SAT_LRU_CAP: usize = 48;
+pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 24;
+pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 36;
 pub(crate) const SAT_SOLVER_MAX_CALLS: u32 = 2048;
 const PARETO_REUSE_LIMIT: u16 = 256;
 
@@ -9031,8 +9031,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(PURE_SAT_LRU_CAP, 24);
-        assert_eq!(SPELL_SAT_LRU_CAP, 32);
+        assert_eq!(PURE_SAT_LRU_CAP, 36);
+        assert_eq!(SPELL_SAT_LRU_CAP, 48);
         assert_eq!(
             sat_lru_lens(),
             (PURE_SAT_LRU_CAP, SPELL_SAT_LRU_CAP, 0, 0),
@@ -9066,8 +9066,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 16);
-        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 24);
+        assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 24);
+        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 36);
         assert_eq!(
             sat_lru_lens(),
             (
@@ -9076,7 +9076,7 @@ mod tests {
                 TERRAIN_PURE_SAT_LRU_CAP,
                 TERRAIN_SPELL_SAT_LRU_CAP,
             ),
-            "terrain SAT LRUs must cap strictly at 16 and 24 without evicting main LRUs"
+            "terrain SAT LRUs must cap strictly at 24 and 36 without evicting main LRUs"
         );
 
         // Clearing terrain SAT caches drops ONLY terrain entries, preserving main caches intact.

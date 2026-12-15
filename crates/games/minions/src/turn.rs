@@ -3107,6 +3107,491 @@ pub fn realize_combat_with_cspell(
         }
     }
 
+    realize_combat_with_cspell_fallback(
+        base,
+        &s0,
+        &acts0,
+        &fc,
+        &relocs,
+        start_post_reset,
+        start_scores,
+    )
+}
+
+/// Replay + combat-spec preservation check for `realize_combat_with_cspell_fallback`:
+/// ensures every emitted action is legal from `base` and the original declared combat targets
+/// (`fc.targets`, both kills/unsummons and staying enemies) are preserved unless a mid-turn win
+/// or round reset occurred.
+fn fallback_preserves_combat_spec(
+    base: &MinionsState,
+    s_fin: &MinionsState,
+    fc: &TurnSpec,
+    acts: &[MinionsMove],
+    start_post_reset: bool,
+    start_scores: [u8; 2],
+) -> bool {
+    if !verify_actions_legal(base, acts) {
+        return false;
+    }
+    let ended = s_fin.winner != 0
+        || (!start_post_reset && s_fin.post_reset_same_turn)
+        || s_fin.scores != start_scores;
+    if ended {
+        return true;
+    }
+    let has_disp = acts.iter().any(|mv| {
+        matches!(
+            mv,
+            MinionsMove::CastSpell2 { spell, .. } if spell.is_cat2a_disp()
+        )
+    });
+    if !has_disp {
+        if !cells(side_bb(s_fin, 1)).all(|e| fc.targets[e as usize] == TARGET_STAY) {
+            return false;
+        }
+        for e in cells(side_bb(base, 1)) {
+            if fc.targets[e as usize] == TARGET_STAY
+                && !s_fin.piece_at(e).is_some_and(|(sd, _)| sd == 1)
+            {
+                return false;
+            }
+        }
+    } else {
+        let stay_count = cells(side_bb(base, 1))
+            .filter(|&e| fc.targets[e as usize] == TARGET_STAY)
+            .count();
+        if side_bb(s_fin, 1).count_ones() as usize != stay_count {
+            return false;
+        }
+    }
+    true
+}
+
+/// Build a residual combat spec from `cur` and `tr`, with configurable pinning for non-pending
+/// friendly units (`pin_mode`: 0 = pin only explicitly-declared `fc.moves[c] != NO_MOVE` units,
+/// 1 = leave all non-pending friendly units `NO_MOVE`).
+fn build_relaxed_residual_spec(
+    cur: &MinionsState,
+    fc: &TurnSpec,
+    tr: &CombatFixpointTracker,
+    pin_mode: u8,
+) -> TurnSpec {
+    let mut rem = TurnSpec::empty();
+    rem.spells = fc.spells;
+    rem.spells.pcb_mode = 0;
+    if pin_mode == 0 {
+        for c in cells(side_bb(cur, 0)) {
+            if fc.moves[c as usize] != NO_MOVE {
+                rem.moves[c as usize] = 0;
+            }
+        }
+    }
+    for o in cells(tr.pending) {
+        let d = tr.want[o as usize];
+        if d != NO_CELL && cur.piece_at(o).is_some_and(|(sd, _)| sd == 0) {
+            if let Some(k) = offset_index(o, d) {
+                rem.moves[o as usize] = k;
+            }
+        }
+    }
+    for o in cells(tr.exile_pending) {
+        let c_ex = tr.exile_at[o as usize];
+        if c_ex != NO_CELL && cur.piece_at(c_ex).is_some_and(|(sd, _)| sd == 0) {
+            rem.moves[c_ex as usize] = MOVE_EXILE;
+        }
+    }
+    for e in cells(side_bb(cur, 1)) {
+        if fc.targets[e as usize] != TARGET_STAY {
+            rem.targets[e as usize] = fc.targets[e as usize];
+        }
+    }
+    rem
+}
+
+/// Apply `ops` in any valid permutation on `s_start`, returning the resulting state & appended moves.
+fn try_apply_reloc_subset(
+    s_start: &MinionsState,
+    ops: &[TerrainOp],
+) -> Option<(MinionsState, Vec<MinionsMove>)> {
+    if ops.is_empty() {
+        return Some((s_start.clone(), Vec::new()));
+    }
+    for perm in index_permutations(ops.len()) {
+        let mut s_try = s_start.clone();
+        let mut out = Vec::with_capacity(ops.len());
+        let mut ok = true;
+        for &idx in &perm {
+            let Ok(mv) = terrain_op_to_move(ops[idx]) else {
+                ok = false;
+                break;
+            };
+            if !Minions::is_legal(&s_try, &mv) {
+                ok = false;
+                break;
+            }
+            s_try.apply_in_place(&mv);
+            out.push(mv);
+        }
+        if ok {
+            return Some((s_try, out));
+        }
+    }
+    None
+}
+
+/// Failure-only fallback for [`realize_combat_with_cspell`] when the primary pinned permutation
+/// search fails:
+/// 1. Relax non-combat / non-pending friendly pins in the residual `attack_part_combat_only` call
+///    (fixing over-constraining when an unpinned/non-combat friendly unit blocks a pending mover or
+///    displacement).
+/// 2. Run combat (`attack_part_combat_only`) FIRST, then apply `relocs` (fixing `Stage::CombatSpells`
+///    relocations selected on the post-combat board after combat spells / non-greedy combat).
+/// 3. Try unpinned `t = 0` batch and `(pre_relocs, post_relocs)` subset splits for mixed schedules.
+///
+/// Every candidate is strictly verified by [`fallback_preserves_combat_spec`] (full `Minions::is_legal`
+/// replay from `base` + exact preservation of `fc.targets`).
+fn realize_combat_with_cspell_fallback(
+    base: &MinionsState,
+    s0: &MinionsState,
+    acts0: &[MinionsMove],
+    fc: &TurnSpec,
+    relocs: &[TerrainOp],
+    start_post_reset: bool,
+    start_scores: [u8; 2],
+) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
+    // Stage 1: Relax non-combat / non-pending friendly pins in the permutation residual fallback.
+    for perm in index_permutations(relocs.len()) {
+        for advance_mask in 0usize..(1usize << relocs.len()) {
+            let mut cur = s0.clone();
+            let mut cur_acts = acts0.to_vec();
+            let mut tr = init_combat_tracker(&cur, fc);
+            let mut perm_ok = true;
+
+            for (step_pos, &idx) in perm.iter().enumerate() {
+                let Ok(mv) = terrain_op_to_move(relocs[idx]) else {
+                    perm_ok = false;
+                    break;
+                };
+                let advance_before = ((advance_mask >> step_pos) & 1) != 0;
+                if advance_before || !Minions::is_legal(&cur, &mv) {
+                    combat_fixpoint_step(
+                        &mut cur,
+                        fc,
+                        &mut tr,
+                        &mut cur_acts,
+                        start_post_reset,
+                        start_scores,
+                        false,
+                    );
+                    let reset = (!start_post_reset && cur.post_reset_same_turn)
+                        || cur.scores != start_scores;
+                    if cur.winner != 0 || reset {
+                        break;
+                    }
+                }
+                if !Minions::is_legal(&cur, &mv) {
+                    perm_ok = false;
+                    break;
+                }
+                cur.apply_in_place(&mv);
+                cur_acts.push(mv);
+            }
+            if !perm_ok {
+                continue;
+            }
+            let reset_now =
+                (!start_post_reset && cur.post_reset_same_turn) || cur.scores != start_scores;
+            if cur.winner == 0 && !reset_now {
+                combat_fixpoint_step(
+                    &mut cur,
+                    fc,
+                    &mut tr,
+                    &mut cur_acts,
+                    start_post_reset,
+                    start_scores,
+                    true,
+                );
+            }
+            let reset_after =
+                (!start_post_reset && cur.post_reset_same_turn) || cur.scores != start_scores;
+            if cur.winner != 0 || reset_after {
+                if fallback_preserves_combat_spec(
+                    base,
+                    &cur,
+                    fc,
+                    &cur_acts,
+                    start_post_reset,
+                    start_scores,
+                ) {
+                    return Ok((cur, cur_acts));
+                }
+                continue;
+            }
+            for pin_mode in [0u8, 1u8] {
+                let rem = build_relaxed_residual_spec(&cur, fc, &tr, pin_mode);
+                if let Ok((s_fin, rem_acts)) = attack_part_combat_only(&cur, &rem) {
+                    let mut cand_acts = cur_acts.clone();
+                    cand_acts.extend(rem_acts);
+                    if fallback_preserves_combat_spec(
+                        base,
+                        &s_fin,
+                        fc,
+                        &cand_acts,
+                        start_post_reset,
+                        start_scores,
+                    ) {
+                        return Ok((s_fin, cand_acts));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut fc_unpinned = *fc;
+    fc_unpinned.spells.pcb_mode = 0;
+
+    // Stage 2: Combat FIRST (`attack_part_combat_only`), then apply `relocs` in any legal order
+    // (handles `Stage::CombatSpells` relocations chosen on the post-combat board after combat spells).
+    for fc_try in [fc, &fc_unpinned] {
+        if let Ok((s_after, combat_acts)) = attack_part_combat_only(s0, fc_try) {
+            let mut base_acts = acts0.to_vec();
+            base_acts.extend(combat_acts);
+            let ended = s_after.winner != 0
+                || (!start_post_reset && s_after.post_reset_same_turn)
+                || s_after.scores != start_scores;
+            if ended {
+                if fallback_preserves_combat_spec(
+                    base,
+                    &s_after,
+                    fc,
+                    &base_acts,
+                    start_post_reset,
+                    start_scores,
+                ) {
+                    return Ok((s_after, base_acts));
+                }
+                continue;
+            }
+            if let Some((s_fin, reloc_acts)) = try_apply_reloc_subset(&s_after, relocs) {
+                base_acts.extend(reloc_acts);
+                if fallback_preserves_combat_spec(
+                    base,
+                    &s_fin,
+                    fc,
+                    &base_acts,
+                    start_post_reset,
+                    start_scores,
+                ) {
+                    return Ok((s_fin, base_acts));
+                }
+            }
+        }
+    }
+
+    // Stage 3a: Unpinned `t = 0` batch of all `relocs` (when `pcb_mode == 1` over-pinned `fc`).
+    if fc.spells.pcb_mode == 1 {
+        if let Some((s_batch, reloc_acts)) = try_apply_reloc_subset(s0, relocs) {
+            if let Ok((s_fin, combat_acts)) = attack_part_combat_only(&s_batch, &fc_unpinned) {
+                let mut cand_acts = acts0.to_vec();
+                cand_acts.extend(reloc_acts);
+                cand_acts.extend(combat_acts);
+                if fallback_preserves_combat_spec(
+                    base,
+                    &s_fin,
+                    fc,
+                    &cand_acts,
+                    start_post_reset,
+                    start_scores,
+                ) {
+                    return Ok((s_fin, cand_acts));
+                }
+            }
+        }
+    }
+
+    // Stage 3b: Mixed `(pre_relocs, post_relocs)` subset splits for `relocs.len() >= 2`.
+    if relocs.len() >= 2 {
+        for pre_mask in 1usize..((1usize << relocs.len()) - 1) {
+            let mut pre_ops = Vec::with_capacity(relocs.len());
+            let mut post_ops = Vec::with_capacity(relocs.len());
+            for (i, &op) in relocs.iter().enumerate() {
+                if ((pre_mask >> i) & 1) != 0 {
+                    pre_ops.push(op);
+                } else {
+                    post_ops.push(op);
+                }
+            }
+            // Try pre_ops at t = 0, then combat, then post_ops.
+            if let Some((s_pre, pre_acts)) = try_apply_reloc_subset(s0, &pre_ops) {
+                for fc_try in [fc, &fc_unpinned] {
+                    if let Ok((s_mid, combat_acts)) = attack_part_combat_only(&s_pre, fc_try) {
+                        let mut cand_acts = acts0.to_vec();
+                        cand_acts.extend_from_slice(&pre_acts);
+                        cand_acts.extend(combat_acts);
+                        let ended = s_mid.winner != 0
+                            || (!start_post_reset && s_mid.post_reset_same_turn)
+                            || s_mid.scores != start_scores;
+                        if ended {
+                            if fallback_preserves_combat_spec(
+                                base,
+                                &s_mid,
+                                fc,
+                                &cand_acts,
+                                start_post_reset,
+                                start_scores,
+                            ) {
+                                return Ok((s_mid, cand_acts));
+                            }
+                            continue;
+                        }
+                        if let Some((s_fin, post_acts)) = try_apply_reloc_subset(&s_mid, &post_ops)
+                        {
+                            cand_acts.extend(post_acts);
+                            if fallback_preserves_combat_spec(
+                                base,
+                                &s_fin,
+                                fc,
+                                &cand_acts,
+                                start_post_reset,
+                                start_scores,
+                            ) {
+                                return Ok((s_fin, cand_acts));
+                            }
+                        }
+                    }
+                }
+            }
+            // Also try interleaving pre_ops with `combat_fixpoint_step`, then residual combat, then post_ops.
+            for perm in index_permutations(pre_ops.len()) {
+                for advance_mask in 0usize..(1usize << pre_ops.len()) {
+                    let mut cur = s0.clone();
+                    let mut cur_acts = acts0.to_vec();
+                    let mut tr = init_combat_tracker(&cur, fc);
+                    let mut perm_ok = true;
+                    for (step_pos, &idx) in perm.iter().enumerate() {
+                        let Ok(mv) = terrain_op_to_move(pre_ops[idx]) else {
+                            perm_ok = false;
+                            break;
+                        };
+                        let advance_before = ((advance_mask >> step_pos) & 1) != 0;
+                        if advance_before || !Minions::is_legal(&cur, &mv) {
+                            combat_fixpoint_step(
+                                &mut cur,
+                                fc,
+                                &mut tr,
+                                &mut cur_acts,
+                                start_post_reset,
+                                start_scores,
+                                false,
+                            );
+                            let reset = (!start_post_reset && cur.post_reset_same_turn)
+                                || cur.scores != start_scores;
+                            if cur.winner != 0 || reset {
+                                break;
+                            }
+                        }
+                        if !Minions::is_legal(&cur, &mv) {
+                            perm_ok = false;
+                            break;
+                        }
+                        cur.apply_in_place(&mv);
+                        cur_acts.push(mv);
+                    }
+                    if !perm_ok {
+                        continue;
+                    }
+                    let reset_now = (!start_post_reset && cur.post_reset_same_turn)
+                        || cur.scores != start_scores;
+                    if cur.winner == 0 && !reset_now {
+                        combat_fixpoint_step(
+                            &mut cur,
+                            fc,
+                            &mut tr,
+                            &mut cur_acts,
+                            start_post_reset,
+                            start_scores,
+                            true,
+                        );
+                    }
+                    let reset_after = (!start_post_reset && cur.post_reset_same_turn)
+                        || cur.scores != start_scores;
+                    if cur.winner != 0 || reset_after {
+                        if fallback_preserves_combat_spec(
+                            base,
+                            &cur,
+                            fc,
+                            &cur_acts,
+                            start_post_reset,
+                            start_scores,
+                        ) {
+                            return Ok((cur, cur_acts));
+                        }
+                        continue;
+                    }
+                    let done_all = tr.pending == 0
+                        && tr.exile_pending == 0
+                        && tr.fid.done_kills == tr.fid.declared_kills
+                        && cells(side_bb(&cur, 1))
+                            .all(|e| fc.targets[e as usize] == TARGET_STAY);
+                    if done_all {
+                        if let Some((s_fin, post_acts)) = try_apply_reloc_subset(&cur, &post_ops) {
+                            let mut cand_acts = cur_acts.clone();
+                            cand_acts.extend(post_acts);
+                            if fallback_preserves_combat_spec(
+                                base,
+                                &s_fin,
+                                fc,
+                                &cand_acts,
+                                start_post_reset,
+                                start_scores,
+                            ) {
+                                return Ok((s_fin, cand_acts));
+                            }
+                        }
+                    }
+                    for pin_mode in [0u8, 1u8] {
+                        let rem = build_relaxed_residual_spec(&cur, fc, &tr, pin_mode);
+                        if let Ok((s_mid, rem_acts)) = attack_part_combat_only(&cur, &rem) {
+                            let mut cand_acts = cur_acts.clone();
+                            cand_acts.extend(rem_acts);
+                            let ended = s_mid.winner != 0
+                                || (!start_post_reset && s_mid.post_reset_same_turn)
+                                || s_mid.scores != start_scores;
+                            if ended {
+                                if fallback_preserves_combat_spec(
+                                    base,
+                                    &s_mid,
+                                    fc,
+                                    &cand_acts,
+                                    start_post_reset,
+                                    start_scores,
+                                ) {
+                                    return Ok((s_mid, cand_acts));
+                                }
+                                continue;
+                            }
+                            if let Some((s_fin, post_acts)) =
+                                try_apply_reloc_subset(&s_mid, &post_ops)
+                            {
+                                cand_acts.extend(post_acts);
+                                if fallback_preserves_combat_spec(
+                                    base,
+                                    &s_fin,
+                                    fc,
+                                    &cand_acts,
+                                    start_post_reset,
+                                    start_scores,
+                                ) {
+                                    return Ok((s_fin, cand_acts));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Err("combat terrain relocation schedule failed")
 }
 
@@ -6462,7 +6947,9 @@ mod w456_combat_turn_tests {
     };
     use crate::bitboard::bit;
     use crate::direct_spell_dp::MAX_UNITS;
-    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::game::{
+        encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, MOVED, PHASE_ATTACK,
+    };
     use crate::map::{dist, idx, NO_CELL, NUM_CELLS};
     use crate::sat::{clear_sat_lru_caches, has_cached_pure_sat, sat_solver_builds};
     use crate::spells::{
@@ -7155,5 +7642,101 @@ mod w456_combat_turn_tests {
             b0,
             "Fix 2E: 0-spell refute in realize_combat_with_pure_sat must use try_solve_direct (0 CaDiCaL builds)"
         );
+    }
+
+    #[test]
+    fn w33_t2_combat_terrain_reloc_schedule_fallback_regression() {
+        let roster = w456_roster();
+        let u_grunt = Unit::slot(0); // atk 1, def 3, spd 1
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+
+        // Case 1: Non-combat friendly unit (`pcb_mode == 1`, `NO_MOVE`) occupies a combat mover's
+        // declared destination after a mid-combat terrain relocation clears `Whirlwind`.
+        // The primary residual fallback pins every non-pending friendly unit to `rem.moves[c] = 0`,
+        // over-constraining residual SAT; the W33-T2 relaxed-pin fallback lets the non-combat unit
+        // step aside while preserving legal replay and exact declared combat targets!
+        {
+            let mut s = base_turn(roster, &[(SpellId::Whirlwind, 1)], 3);
+            s.water = 0;
+            s.graveyards = 0;
+            let c_rel = idx(0, 3);
+            let c_anc = idx(1, 3);
+            let c_ww_old = idx(3, 3);
+            let c_ww_new = idx(1, 4); // adj to c_anc
+            let c_atk_from = idx(2, 3);
+            let c_atk_to = idx(4, 3); // speed-2 flier crosses c_ww_old onto c_atk_to
+            let c_e = idx(5, 3);
+            let u_flier = Unit::slot(1); // atk 1, def 4, spd 2, flying (blocked by Whirlwind!)
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_rel as usize] = encode_cell(0, u_grunt);
+            s.cells[c_atk_from as usize] = encode_cell(0, u_flier);
+            // Non-combat friendly unit sitting right on `c_atk_to`, with `spec.moves[c_atk_to] == NO_MOVE`!
+            s.cells[c_atk_to as usize] = encode_cell(0, u_grunt);
+            s.cells[c_e as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(c_e, 2); // 1 HP left -> c_atk_from kills from c_atk_to!
+            if let Some(sp) = s.spells.as_deref_mut() {
+                sp.terrains[TerrainKind::Whirlwind.index()] = c_ww_old;
+                sp.refresh_has_any_dur();
+            }
+            let mut spec = TurnSpec::empty();
+            spec.spells.pcb_mode = 1;
+            spec.targets[c_e as usize] = TARGET_KILL;
+            spec.moves[c_rel as usize] = offset_index(c_rel, c_anc).unwrap();
+            spec.moves[c_atk_from as usize] = offset_index(c_atk_from, c_atk_to).unwrap();
+            assert!(spec.spells.push_cs_terrain_op(TerrainOp::new(
+                TerrainKind::Whirlwind,
+                TERRAIN_OP_SPELL,
+                c_ww_new,
+                c_anc,
+            )));
+            let (s_cs, acts) = realize_combat_with_cspell(&s, &spec)
+                .expect("Case 1: relaxed residual fallback must resolve non-combat blocker");
+            let _ = assert_legal_seq(&s, &acts);
+            assert_eq!(s_cs.terrain_at(c_ww_new), Some(TerrainKind::Whirlwind));
+            assert!(
+                s_cs.piece_at(c_e).is_none(),
+                "declared enemy kill must be preserved"
+            );
+        }
+
+        // Case 2: Combat spell (`Fester`) kills an enemy standing on the `cs_terrain_op`
+        // relocation destination `c_dst`. Both `t = 0` batch and pure-unit `combat_fixpoint_step`
+        // fail because the enemy occupies `c_dst` until `Fester` kills it; Stage 2 (combat-first,
+        // then relocs) resolves it cleanly with verified replay and preserved targets!
+        {
+            let mut s = base_turn(
+                roster,
+                &[(SpellId::Fester, 1), (SpellId::Firestorm, 1)],
+                4,
+            );
+            s.water = 0;
+            s.graveyards = 0;
+            let c_anc = idx(2, 3);
+            let c_dst = idx(3, 3); // enemy stands here (1 HP left, killed by Fester, no adjacent melee!)
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_anc as usize] = encode_cell(0, u_grunt);
+            s.cells[c_dst as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(c_dst, 2); // 1 HP left -> Fester kills it (c_anc is exhausted!)
+            s.pstate[c_anc as usize] |= ATTACKED | MOVED;
+            let mut spec = TurnSpec::empty();
+            spec.spells.pcb_mode = 1;
+            spec.spells.combat_cards[SpellId::Fester.index()] = 1;
+            spec.targets[c_dst as usize] = TARGET_KILL;
+            spec.moves[c_anc as usize] = 0;
+            assert!(spec.spells.push_cs_terrain_op(TerrainOp::new(
+                TerrainKind::Firestorm,
+                TERRAIN_OP_SPELL,
+                c_dst,
+                c_anc,
+            )));
+            let (s_cs, acts) = realize_combat_with_cspell(&s, &spec)
+                .expect("Case 2: combat-first then reloc fallback must resolve spell-cleared dst");
+            let _ = assert_legal_seq(&s, &acts);
+            assert_eq!(s_cs.terrain_at(c_dst), Some(TerrainKind::Firestorm));
+            assert!(s_cs.piece_at(c_dst).is_none(), "declared enemy kill must be preserved");
+        }
     }
 }
