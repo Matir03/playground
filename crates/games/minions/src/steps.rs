@@ -9980,7 +9980,7 @@ impl StepState {
     /// `finish_combat_for_pcb` / `finish_moves`, reusing thread-local incremental `TurnSat`
     /// caches (`SPELL_SAT_CACHE` / `PURE_SAT_CACHE`) so candidate option checks never construct
     /// fresh CaDiCaL solvers or enumerate Pareto frontiers.
-    fn verify_complete_combat_spec(
+    pub(crate) fn verify_complete_combat_spec(
         &self,
         spec: &TurnSpec,
         for_pcb: bool,
@@ -10176,23 +10176,39 @@ impl StepState {
         // The current witness's own fate for `e` is always completable (the
         // witness itself). It is usually "stay", but an exact-search witness
         // may kill an undecided enemy to open a path.
-        let own = wit.targets[e as usize];
-        let mut out = OptList::new();
-        out.push(own);
-        let mut ws = wit_vec(if same.is_some() { 0 } else { 3 });
-        if let Some(m) = same {
-            m.same |= 1;
-        } else {
-            ws.push(*wit);
-        }
-        // (2026-11-12) the witness's cached end position: options answered by appending actions (`STEPS_INC=1`)
+        let is_last_fate = self.idx + 1 == self.enemies.len();
+        let use_pcb = self.use_pcb();
         let clearable_masks = self.base.terrain_clear_info().clearable_masks;
         let spell_assist = has_spell_combat_assist(&self.base);
         let dp_unsup = has_dp_unsupported_spell_state(&self.base);
         let zero_spell_wit = is_zero_spell_witness(wit);
+        let own = wit.targets[e as usize];
+        let mut own_spec = self.spec;
+        own_spec.targets[e as usize] = own;
+        let own_will_finish_combat = is_last_fate
+            && use_pcb
+            && combat_core_masks(&self.base, &own_spec).0 == 0;
+        let own_needs_pcb_recheck = own_will_finish_combat
+            && (is_pending(wit)
+                || clearable_masks > 1
+                || !zero_spell_wit
+                || has_disp_spells(&self.base)
+                || self.base.has_any_enemy_w5_trigger()
+                || wit.moves.contains(&MOVE_EXILE)
+                || !cells(side_bb(&self.base, 0))
+                    .all(|f| matches!(wit.moves[f as usize], 0 | NO_MOVE)));
+        let mut out = OptList::new();
+        let mut ws = wit_vec(if same.is_some() { 0 } else { 3 });
+        if !own_needs_pcb_recheck {
+            out.push(own);
+            if let Some(m) = same {
+                m.same |= 1;
+            } else {
+                ws.push(*wit);
+            }
+        }
+        // (2026-11-12) the witness's cached end position: options answered by appending actions (`STEPS_INC=1`)
         let disable_inc = clearable_masks > 1 || dp_unsup || !zero_spell_wit;
-        let is_last_fate = self.idx + 1 == self.enemies.len();
-        let use_pcb = self.use_pcb();
         let same_wit_ptr = ptr_eq(wit, &self.witness);
         let ictx_fallback: Option<Cow<'_, MinionsState>> =
             if disable_inc || !inc_on() || is_pending(wit) {
@@ -10220,7 +10236,9 @@ impl StepState {
             tally_add(TALLY_INC + 7, 1);
         }
         lg.mark();
-        lg.add(own, CL_OWN);
+        if !own_needs_pcb_recheck {
+            lg.add(own, CL_OWN);
+        }
         let mut fated_buf = [0u8; NUM_CELLS];
         let fated_slice: &[u8] = if e == self.enemies[self.idx] {
             &self.enemies[..=self.idx]
@@ -10232,7 +10250,7 @@ impl StepState {
         let t_st = self.base.effective_stats_at(e);
         let can_unsummon = self.base.can_enemy_have_unsummon_fate(e);
         for v in [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON] {
-            if v == own || (v == TARGET_UNSUMMON && !can_unsummon) {
+            if (v == own && !own_needs_pcb_recheck) || (v == TARGET_UNSUMMON && !can_unsummon) {
                 continue;
             }
             if v == TARGET_KILL
@@ -10245,20 +10263,37 @@ impl StepState {
                 }
                 continue;
             }
+            let mut spec = self.spec;
+            spec.targets[e as usize] = v;
+            let will_finish_combat = is_last_fate
+                && if use_pcb {
+                    combat_core_masks(&self.base, &spec).0 == 0
+                } else {
+                    self.friends.is_empty()
+                };
             match oracle.map_or(Known::Nothing, |f| f(v)) {
                 Known::Refuted => {
                     lg.add(v, CL_NOGOOD);
                     continue;
                 }
-                Known::Witness(w) => {
+                Known::Witness(w)
+                    if !(use_pcb && will_finish_combat)
+                        || (clearable_masks <= 1
+                            && is_zero_spell_witness(&w)
+                            && !has_disp_spells(&self.base)
+                            && !self.base.has_any_enemy_w5_trigger()
+                            && !w.moves.contains(&MOVE_EXILE)
+                            && cells(side_bb(&self.base, 0))
+                                .all(|f| matches!(w.moves[f as usize], 0 | NO_MOVE))) =>
+                {
                     out.push(v);
                     ws.push(w);
                     lg.add(v, CL_POOL);
                     continue;
                 }
-                Known::Nothing => {}
+                Known::Witness(_) | Known::Nothing => {}
             }
-            if has_ictx {
+            if has_ictx && !(use_pcb && will_finish_combat) {
                 let tried = if let Some(end) = ictx_fallback.as_deref() {
                     if same_wit_ptr {
                         if let Some(nc) = node_ctx.as_deref_mut() {
@@ -10292,14 +10327,6 @@ impl StepState {
                 }
                 tally_add(TALLY_INC + 5, 1);
             }
-            let mut spec = self.spec;
-            spec.targets[e as usize] = v;
-            let will_finish_combat = is_last_fate
-                && if use_pcb {
-                    combat_core_masks(&self.base, &spec).0 == 0
-                } else {
-                    self.friends.is_empty()
-                };
             if will_finish_combat {
                 if lazy_witness() && !t_st.necromancer {
                     match self.fast_check_complete_combat_spec(&spec, use_pcb) {
@@ -11450,7 +11477,10 @@ impl StepState {
             let wit_nc_stay = !use_pcb
                 || !will_finish
                 || (own_ok
+                    && clearable_masks <= 1
+                    && zero_spell_wit
                     && !has_disp_spells(&self.base)
+                    && !self.base.has_any_enemy_w5_trigger()
                     && !wit.moves.contains(&MOVE_EXILE)
                     && cells(non_combat_cand)
                         .all(|f| matches!(wit.moves[f as usize], 0 | NO_MOVE)));
@@ -11480,8 +11510,10 @@ impl StepState {
             if k == MOVE_EXILE {
                 // Theorem 1: for any non-necromancer at a reachable Stage::Moves node,
                 // appending `Exile { at: plan_pos(wit, c) }` always realizes `wit` with `moves[c] = MOVE_EXILE`.
-                if own_ok && !own_needs_pcb_recheck && !(use_pcb && will_finish && !zero_spell_wit)
-                {
+                // Under `use_pcb && will_finish`, always route `MOVE_EXILE` through `will_finish`
+                // (`fast_check_complete_combat_spec` / `pending` -> `verify_complete_combat_spec`)
+                // so terrain/spell/exile schedules cannot diverge from `finish_combat_for_pcb`.
+                if own_ok && !own_needs_pcb_recheck && !(use_pcb && will_finish) {
                     match &mut sm {
                         Some(m) => {
                             m.same |= 1u64 << out.len();
@@ -11610,8 +11642,13 @@ impl StepState {
                 }
                 Known::Witness(w)
                     if !(use_pcb && will_finish)
-                        || cells(non_combat_cand)
-                            .all(|f| matches!(w.moves[f as usize], 0 | NO_MOVE)) =>
+                        || (clearable_masks <= 1
+                            && is_zero_spell_witness(&w)
+                            && !has_disp_spells(&self.base)
+                            && !self.base.has_any_enemy_w5_trigger()
+                            && !w.moves.contains(&MOVE_EXILE)
+                            && cells(non_combat_cand)
+                                .all(|f| matches!(w.moves[f as usize], 0 | NO_MOVE))) =>
                 {
                     out.push(k);
                     ws.push(w);
