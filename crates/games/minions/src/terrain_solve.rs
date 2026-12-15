@@ -6987,6 +6987,9 @@ mod tests {
         // 0 = Accept, 1 = Reject, 2 = Undecided
         let mut cm_full = [[0usize; 3]; 3];
         let mut cm_cleared = [[0usize; 3]; 3];
+        let mut uncapped_u2r_checked_full = 0usize;
+        let mut uncapped_u2r_checked_cleared = 0usize;
+        let mut uncapped_u2r_accepts = 0usize;
         let mut total_queries = 0usize;
         let mut partial_queries = 0usize;
         let mut complete_queries = 0usize;
@@ -7128,6 +7131,24 @@ mod tests {
                     !(oi == 1 && ni == 0),
                     "combat_decide_with_terrain FALSE ACCEPT: Reject -> Accept (complete={is_complete}, board={boards}, old={v_old:?}, new={v_new:?})"
                 );
+                if oi == 2 && ni == 1 {
+                    // Opus `#1213` audit: re-run every `Undecided -> Reject` case through the
+                    // legacy per-mask loop with an uncapped cold-SAT budget (`u64::MAX`) to prove
+                    // 0 `Accept` across `m = 0..15`.
+                    let prev_cap = TEST_COLD_SAT_CAP.with(|c| c.replace(Some(u64::MAX)));
+                    TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(|c| c.set(true));
+                    let v_uncapped = combat_decide_with_terrain(&ctx, &q);
+                    TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(|c| c.set(false));
+                    TEST_COLD_SAT_CAP.with(|c| c.set(prev_cap));
+                    uncapped_u2r_checked_full += 1;
+                    if matches!(v_uncapped, TerrainCombatVerdict::Accept { .. }) {
+                        uncapped_u2r_accepts += 1;
+                    }
+                    assert!(
+                        !matches!(v_uncapped, TerrainCombatVerdict::Accept { .. }),
+                        "Opus #1213 SOUNDNESS VIOLATION: full Undecided->Reject accepted under uncapped legacy loop (board={boards}, complete={is_complete}, v_uncapped={v_uncapped:?})"
+                    );
+                }
 
                 // 2. Compare `combat_decide_with_terrain_cleared_only`
                 let t2 = Instant::now();
@@ -7157,6 +7178,21 @@ mod tests {
                     !(coi == 1 && cni == 0),
                     "cleared_only FALSE ACCEPT: Reject -> Accept (complete={is_complete})"
                 );
+                if coi == 2 && cni == 1 {
+                    let prev_cap = TEST_COLD_SAT_CAP.with(|c| c.replace(Some(u64::MAX)));
+                    TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(|c| c.set(true));
+                    let vc_uncapped = combat_decide_with_terrain_cleared_only(&ctx, &q);
+                    TERRAIN_FORCE_LEGACY_RELAXED_SKIP.with(|c| c.set(false));
+                    TEST_COLD_SAT_CAP.with(|c| c.set(prev_cap));
+                    uncapped_u2r_checked_cleared += 1;
+                    if matches!(vc_uncapped, TerrainCombatVerdict::Accept { .. }) {
+                        uncapped_u2r_accepts += 1;
+                    }
+                    assert!(
+                        !matches!(vc_uncapped, TerrainCombatVerdict::Accept { .. }),
+                        "Opus #1213 SOUNDNESS VIOLATION: cleared_only Undecided->Reject accepted under uncapped legacy loop (board={boards}, complete={is_complete}, vc_uncapped={vc_uncapped:?})"
+                    );
+                }
 
                 total_queries += 2;
                 if is_complete {
@@ -7170,6 +7206,7 @@ mod tests {
         eprintln!(
             "[w31_t1_terrain_relaxed_2k] total={total_queries} (partial={partial_queries}, complete={complete_queries}) | \
              full_cm(A,R,U)={cm_full:?} | cleared_cm(A,R,U)={cm_cleared:?} | \
+             uncapped_u2r_checked=({uncapped_u2r_checked_full}+{uncapped_u2r_checked_cleared}, accepts={uncapped_u2r_accepts}) | \
              old={:.1}ms new={:.1}ms speedup={:.2}x",
             old_ns as f64 / 1e6,
             new_ns as f64 / 1e6,
@@ -7180,5 +7217,6 @@ mod tests {
         assert_eq!(cm_full[1][0], 0, "full Reject->Accept must be 0");
         assert_eq!(cm_cleared[0][1], 0, "cleared Accept->Reject must be 0");
         assert_eq!(cm_cleared[1][0], 0, "cleared Reject->Accept must be 0");
+        assert_eq!(uncapped_u2r_accepts, 0, "uncapped legacy loop on Undecided->Reject must have 0 Accept");
     }
 }
