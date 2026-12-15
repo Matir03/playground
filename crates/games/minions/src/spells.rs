@@ -10,6 +10,7 @@
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::mem::{align_of, size_of};
+use std::ptr::{addr_of_mut, copy_nonoverlapping, write as ptr_write};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
@@ -1498,7 +1499,7 @@ pub struct SpawnGrant {
 /// Hot fields (`unit_durs`, `dmg_hi`, `mana`, `inf_mana`, `mana_drains`, `has_any_dur`,
 /// and turn-local Cat-3 spawn grants) live inline; cold deck/hand fields live behind
 /// `Arc<SpellColdState>`.
-#[derive(Clone, Debug, Eq)]
+#[derive(Debug, Eq)]
 pub struct SpellState {
     /// Per-cell active EOT durations (`8B` each).
     pub unit_durs: [UnitDur; NUM_CELLS],
@@ -1538,32 +1539,108 @@ pub struct SpellState {
     pub cold: Arc<SpellColdState>,
 }
 
+impl Clone for SpellState {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            unit_durs: self.unit_durs,
+            dmg_hi: self.dmg_hi,
+            mana: self.mana,
+            inf_mana: self.inf_mana,
+            mana_drains: self.mana_drains,
+            has_any_dur: self.has_any_dur,
+            turn_spawn_grant: self.turn_spawn_grant,
+            spawn_grants: self.spawn_grants,
+            n_spawn_grants: self.n_spawn_grants,
+            next_grant_order: self.next_grant_order,
+            terrains: self.terrains,
+            blockades: self.blockades,
+            terrain_necro_just_picked: self.terrain_necro_just_picked,
+            repeat_spell: self.repeat_spell,
+            crit_stacks: self.crit_stacks,
+            last_attack_target: self.last_attack_target,
+            force_backed: self.force_backed,
+            cold: Arc::clone(&self.cold),
+        }
+    }
+
+    #[inline]
+    fn clone_from(&mut self, source: &Self) {
+        self.unit_durs = source.unit_durs;
+        self.dmg_hi = source.dmg_hi;
+        self.mana = source.mana;
+        self.inf_mana = source.inf_mana;
+        self.mana_drains = source.mana_drains;
+        self.has_any_dur = source.has_any_dur;
+        self.turn_spawn_grant = source.turn_spawn_grant;
+        let src_n = (source.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+        let dst_n = (self.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+        if src_n > 0 {
+            self.spawn_grants[..src_n].copy_from_slice(&source.spawn_grants[..src_n]);
+        }
+        if dst_n > src_n {
+            self.spawn_grants[src_n..dst_n].fill(SpawnGrant::default());
+        }
+        self.n_spawn_grants = source.n_spawn_grants;
+        self.next_grant_order = source.next_grant_order;
+        self.terrains = source.terrains;
+        self.blockades = source.blockades;
+        self.terrain_necro_just_picked = source.terrain_necro_just_picked;
+        self.repeat_spell = source.repeat_spell;
+        self.crit_stacks = source.crit_stacks;
+        self.last_attack_target = source.last_attack_target;
+        self.force_backed = source.force_backed;
+        if !Arc::ptr_eq(&self.cold, &source.cold) {
+            if let Some(dst_cold) = Arc::get_mut(&mut self.cold) {
+                *dst_cold = (*source.cold).clone();
+            } else {
+                self.cold = Arc::clone(&source.cold);
+            }
+        }
+    }
+}
+
 impl PartialEq for SpellState {
     fn eq(&self, other: &Self) -> bool {
         let n = (self.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
         let m = (other.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
-        self.unit_durs == other.unit_durs
-            && self.dmg_hi == other.dmg_hi
-            && self.mana == other.mana
-            && self.inf_mana == other.inf_mana
-            && self.mana_drains == other.mana_drains
+        self.mana == other.mana
             && self.has_any_dur == other.has_any_dur
-            && self.turn_spawn_grant == other.turn_spawn_grant
+            && self.inf_mana == other.inf_mana
+            && self.repeat_spell == other.repeat_spell
             && self.n_spawn_grants == other.n_spawn_grants
             && self.next_grant_order == other.next_grant_order
-            && self.spawn_grants[..n] == other.spawn_grants[..m]
+            && self.mana_drains == other.mana_drains
+            && self.terrain_necro_just_picked == other.terrain_necro_just_picked
+            && self.turn_spawn_grant == other.turn_spawn_grant
+            && self.force_backed == other.force_backed
             && self.terrains == other.terrains
             && self.blockades == other.blockades
-            && self.terrain_necro_just_picked == other.terrain_necro_just_picked
-            && self.repeat_spell == other.repeat_spell
+            && self.spawn_grants[..n] == other.spawn_grants[..m]
+            && self.dmg_hi == other.dmg_hi
             && self.crit_stacks == other.crit_stacks
             && self.last_attack_target == other.last_attack_target
-            && self.force_backed == other.force_backed
-            && self.cold == other.cold
+            && self.unit_durs == other.unit_durs
+            && (Arc::ptr_eq(&self.cold, &other.cold) || *self.cold == *other.cold)
     }
 }
 
 impl SpellState {
+    /// Allocate a `Box<SpellState>` directly from `self` in one heap copy + `Arc::clone`,
+    /// avoiding a 1.35 KiB stack intermediate copy on `MinionsState::clone()`.
+    #[inline]
+    pub(crate) fn clone_boxed(&self) -> Box<Self> {
+        let mut uninit = Box::<Self>::new_uninit();
+        let dst = uninit.as_mut_ptr();
+        // SAFETY: `dst` is valid, aligned, and non-overlapping with `self`. We bitwise-copy
+        // all fields once and immediately overwrite `cold` via `ptr_write` (which does not
+        // drop the raw copied bytes) with a properly refcounted `Arc::clone(&self.cold)`.
+        unsafe {
+            copy_nonoverlapping(self as *const Self, dst, 1);
+            ptr_write(addr_of_mut!((*dst).cold), Arc::clone(&self.cold));
+            uninit.assume_init()
+        }
+    }
     /// Construct an initial Turn-0 `SpellState` (`W5` start tempo):
     /// - Initializes `deck_counts = full_deck_counts(active_mask)`
     /// - Deals 1 initial card into `hands[0]` (Yellow)
@@ -1740,9 +1817,7 @@ impl SpellState {
         self.last_attack_target[idx] = NO_CELL;
         self.force_backed &= !bit(cell);
         for x in &mut self.last_attack_target {
-            if *x == cell {
-                *x = NO_CELL;
-            }
+            *x = if *x == cell { NO_CELL } else { *x };
         }
     }
 
@@ -3399,7 +3474,9 @@ pub fn is_canonical_noop_cast(
 
 #[cfg(test)]
 mod tests {
+    use std::hint::black_box;
     use std::sync::Arc;
+    use std::time::Instant;
 
     use super::{
         canonicalize_repeat_bounced, determinize_for_mover, encode_rdur_cell,
@@ -4246,6 +4323,101 @@ mod tests {
         assert!(
             w_a.windows(2).any(|pair| pair[0].deck_seed != pair[1].deck_seed),
             "paired worlds must have distinct deck_seeds"
+        );
+    }
+
+    #[test]
+    fn w34_t3_spell_state_clone_and_clone_from_exactness() {
+        let mut s_empty = SpellState::new(FULL_46_SPELL_MASK, true, 0x1111);
+        s_empty.mana = 3;
+        s_empty.terrains = [10, NO_CELL, 22, 33];
+        s_empty.blockades = [bit(5), bit(6)];
+        s_empty.crit_stacks[7] = 2;
+        s_empty.last_attack_target[4] = 9;
+        s_empty.force_backed = bit(9);
+        s_empty.dmg_hi[9] = 17;
+
+        let mut s_rich = SpellState::new(FULL_46_SPELL_MASK, true, 0x2222);
+        s_rich.mana = -2;
+        s_rich.inf_mana = true;
+        s_rich.mana_drains = [1, 2];
+        s_rich.unit_durs[12].ward_bonus = 2;
+        s_rich.unit_durs[12].flags = 0x15;
+        s_rich.unit_durs[55].banners = 1;
+        s_rich.refresh_has_any_dur();
+        assert!(s_rich.has_any_dur);
+        s_rich.turn_spawn_grant = bit(3) | bit(8);
+        assert!(s_rich.push_spawn_grant(12, 1));
+        assert!(s_rich.push_spawn_grant(44, 2));
+        s_rich.repeat_spell = true;
+        s_rich.terrain_necro_just_picked = [true, false];
+        s_rich.cold_mut().hands[0][SpellId::Fester.index()] = 2;
+
+        // 1. `clone_boxed` must produce a 100% bit-exact copy and share `Arc` refcount.
+        let b_empty = s_empty.clone_boxed();
+        assert_eq!(*b_empty, s_empty);
+        assert!(Arc::ptr_eq(&b_empty.cold, &s_empty.cold));
+        let b_rich = s_rich.clone_boxed();
+        assert_eq!(*b_rich, s_rich);
+        assert!(Arc::ptr_eq(&b_rich.cold, &s_rich.cold));
+
+        // 2. `clone_from` rich -> empty -> rich -> empty transitions (shared and unique `cold`).
+        let mut dst = s_empty.clone();
+        dst.clone_from(&s_rich);
+        assert_eq!(dst, s_rich);
+        assert_eq!(dst.unit_durs, s_rich.unit_durs);
+        assert_eq!(dst.spawn_grants, s_rich.spawn_grants);
+
+        // Mutate `dst.cold` uniquely, then `clone_from(&s_empty)` (rich -> empty must clear durs & grants!).
+        dst.cold_mut().hands[0][SpellId::Shield.index()] += 1;
+        dst.clone_from(&s_empty);
+        assert_eq!(dst, s_empty);
+        assert!(!dst.has_any_dur);
+        assert!(dst.unit_durs.iter().all(|d| d.is_empty()));
+        assert_eq!(dst.n_spawn_grants, 0);
+        assert_eq!(dst.spawn_grants[0], SpawnGrant::default());
+        assert_eq!(dst.spawn_grants[1], SpawnGrant::default());
+
+        // Empty -> empty fast path must preserve exact equality (including raw `unit_durs` edits
+        // made without setting `has_any_dur`, preserving 100% lossless semantics).
+        let mut dst2 = s_empty.clone();
+        let mut s_empty2 = s_empty.clone();
+        s_empty2.mana = 7;
+        s_empty2.dmg_hi[15] = 4;
+        s_empty2.unit_durs[33].ward_bonus = 1;
+        dst2.clone_from(&s_empty2);
+        assert_eq!(dst2, s_empty2);
+        assert_eq!(dst2.unit_durs[33].ward_bonus, 1);
+        assert!(Arc::ptr_eq(&dst2.cold, &s_empty2.cold));
+
+        // Microbenchmark: `clone_boxed` & `clone_from` vs naive `Box::new((*sp).clone())`.
+        const N: usize = 50_000;
+        let t0 = Instant::now();
+        for _ in 0..N {
+            let b = Box::new(black_box(&s_empty).clone());
+            black_box(b);
+        }
+        let naive_ns = t0.elapsed().as_nanos();
+        let t1 = Instant::now();
+        for _ in 0..N {
+            let b = black_box(&s_empty).clone_boxed();
+            black_box(b);
+        }
+        let boxed_ns = t1.elapsed().as_nanos();
+        let mut scratch = s_empty.clone();
+        let t2 = Instant::now();
+        for _ in 0..N {
+            scratch.clone_from(black_box(&s_empty));
+            black_box(&scratch);
+        }
+        let cf_ns = t2.elapsed().as_nanos();
+        eprintln!(
+            "[w34_t3_spell_state_clone_bench] N={N}: Box::new(clone)={:.2}ns/op | clone_boxed={:.2}ns/op ({:.2}x) | clone_from={:.2}ns/op ({:.2}x)",
+            naive_ns as f64 / N as f64,
+            boxed_ns as f64 / N as f64,
+            naive_ns as f64 / boxed_ns.max(1) as f64,
+            cf_ns as f64 / N as f64,
+            naive_ns as f64 / cf_ns.max(1) as f64,
         );
     }
 }
