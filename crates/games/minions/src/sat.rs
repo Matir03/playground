@@ -957,7 +957,9 @@ fn with_spell_sat_entry<R>(
                 }
                 let entry = &mut lru[0];
                 if entry.sat.cap_hits > 0 && !entry.sat.is_default_cfg {
-                    entry.sat = TurnSat::new_cached_spells_default(base);
+                    let root_base = entry.sat.base.clone();
+                    entry.sat = TurnSat::new_cached_spells_default(&root_base);
+                    debug_assert_eq!(entry.root_terrains, entry.sat.root_terrains);
                     entry.calls = 0;
                     entry.pareto_uses = 0;
                     SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
@@ -1035,7 +1037,9 @@ fn with_spell_sat_entry<R>(
             };
             let entry = &mut lru[idx];
             if entry.sat.cap_hits > 0 && !entry.sat.is_default_cfg {
-                entry.sat = TurnSat::new_cached_spells_default(base);
+                let root_base = entry.sat.base.clone();
+                entry.sat = TurnSat::new_cached_spells_default(&root_base);
+                debug_assert_eq!(entry.root_terrains, entry.sat.root_terrains);
                 entry.calls = 0;
                 entry.pareto_uses = 0;
                 SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
@@ -1103,7 +1107,9 @@ fn with_spell_sat_entry<R>(
         };
         let entry = &mut lru[idx];
         if entry.sat.cap_hits > 0 && !entry.sat.is_default_cfg {
-            entry.sat = TurnSat::new_cached_spells_default(base);
+            let root_base = entry.sat.base.clone();
+            entry.sat = TurnSat::new_cached_spells_default(&root_base);
+            debug_assert_eq!(entry.root_terrains, entry.sat.root_terrains);
             entry.calls = 0;
             entry.pareto_uses = 0;
             SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
@@ -1154,7 +1160,9 @@ fn with_pure_sat_entry<R>(base: &MinionsState, f: impl FnOnce(&mut TurnSat) -> R
                 }
                 let entry = &mut lru[0];
                 if entry.sat.cap_hits > 0 && !entry.sat.is_default_cfg {
-                    entry.sat = TurnSat::new_cached_pure_default(base);
+                    let root_base = entry.sat.base.clone();
+                    entry.sat = TurnSat::new_cached_pure_default(&root_base);
+                    debug_assert_eq!(entry.root_terrains, entry.sat.root_terrains);
                     entry.calls = 0;
                     SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
                     SAT_DEGRADED_RECYCLES.fetch_add(1, Ordering::Relaxed);
@@ -1204,7 +1212,9 @@ fn with_pure_sat_entry<R>(base: &MinionsState, f: impl FnOnce(&mut TurnSat) -> R
                 }
                 let entry = &mut lru[0];
                 if entry.sat.cap_hits > 0 && !entry.sat.is_default_cfg {
-                    entry.sat = TurnSat::new_cached_pure_default(base);
+                    let root_base = entry.sat.base.clone();
+                    entry.sat = TurnSat::new_cached_pure_default(&root_base);
+                    debug_assert_eq!(entry.root_terrains, entry.sat.root_terrains);
                     entry.calls = 0;
                     SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
                     SAT_DEGRADED_RECYCLES.fetch_add(1, Ordering::Relaxed);
@@ -1236,20 +1246,20 @@ fn with_pure_sat_entry<R>(base: &MinionsState, f: impl FnOnce(&mut TurnSat) -> R
             TERRAIN_PURE_SAT_MISSES.fetch_add(1, Ordering::Relaxed);
             let mut sat = TurnSat::new_cached_pure(base);
             let res = f(&mut sat);
-            if !(sat.cap_hits > 0 && sat.is_default_cfg) {
-                lru_insert_mru(
-                    &mut lru,
-                    cap,
-                    TerrainPureSatEntry {
-                        root_key: rk,
-                        board_no_terrain_hash: bnh,
-                        root_terrains: qt,
-                        calls: 1,
-                        sat,
-                    },
-                    &TERRAIN_PURE_SAT_EVICTS,
-                );
-            }
+            // Keep even if call #1 hit the conflict cap (`is_default_cfg == false`) so call #2
+            // immediately upgrades this entry in-place to default-config `Solver::new()`.
+            lru_insert_mru(
+                &mut lru,
+                cap,
+                TerrainPureSatEntry {
+                    root_key: rk,
+                    board_no_terrain_hash: bnh,
+                    root_terrains: qt,
+                    calls: 1,
+                    sat,
+                },
+                &TERRAIN_PURE_SAT_EVICTS,
+            );
             res
         });
     }
@@ -1265,7 +1275,9 @@ fn with_pure_sat_entry<R>(base: &MinionsState, f: impl FnOnce(&mut TurnSat) -> R
             }
             let entry = &mut lru[0];
             if entry.sat.cap_hits > 0 && !entry.sat.is_default_cfg {
-                entry.sat = TurnSat::new_cached_pure_default(base);
+                let root_base = entry.sat.base.clone();
+                entry.sat = TurnSat::new_cached_pure_default(&root_base);
+                debug_assert_eq!(entry.root_terrains, entry.sat.root_terrains);
                 entry.calls = 0;
                 SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
                 SAT_DEGRADED_RECYCLES.fetch_add(1, Ordering::Relaxed);
@@ -1297,19 +1309,19 @@ fn with_pure_sat_entry<R>(base: &MinionsState, f: impl FnOnce(&mut TurnSat) -> R
         PURE_SAT_MISSES.fetch_add(1, Ordering::Relaxed);
         let mut sat = TurnSat::new_cached_pure(base);
         let res = f(&mut sat);
-        if !(sat.cap_hits > 0 && sat.is_default_cfg) {
-            lru_insert_midpoint(
-                &mut lru,
-                cap,
-                PureSatEntry {
-                    board_no_terrain_hash: bnh,
-                    root_terrains: qt,
-                    calls: 1,
-                    sat,
-                },
-                &PURE_SAT_EVICTS,
-            );
-        }
+        // Keep even if call #1 hit the conflict cap (`is_default_cfg == false`) so call #2
+        // immediately upgrades this entry in-place to default-config `Solver::new()`.
+        lru_insert_midpoint(
+            &mut lru,
+            cap,
+            PureSatEntry {
+                board_no_terrain_hash: bnh,
+                root_terrains: qt,
+                calls: 1,
+                sat,
+            },
+            &PURE_SAT_EVICTS,
+        );
         res
     })
 }
@@ -23238,10 +23250,12 @@ mod w37_t1_sat_tests {
         TEST_DISABLE_CANON_OPTS, TEST_SAT_CONFLICTS_OVERRIDE, TL_CANON_SAT_CALLS,
     };
     use super::{
-        build_combat_spell_plan_with_state, canonicalize_pareto_model, clear_pareto_memo,
-        clear_sat_lru_caches, combat_board_hash, combat_board_no_terrain_hash,
-        enumerate_combat_pareto, spell_sat_complete, tl_sat_long_ring, tl_sat_unknown, verify,
-        DualHasher, Fix, SatResult, ThrottledTimeout, TurnSat, TEST_FORCE_VERIFY_FAILS,
+        board_terrains, build_combat_spell_plan_with_state, canonicalize_pareto_model,
+        clear_pareto_memo, clear_sat_lru_caches, combat_board_hash, combat_board_no_terrain_hash,
+        enumerate_combat_pareto, pure_sat_complete, spell_sat_complete, tl_sat_long_ring,
+        tl_sat_unknown, verify, DualHasher, Fix, SatResult, ThrottledTimeout, TurnSat,
+        PURE_SAT_CACHE, SPELL_SAT_CACHE, TERRAIN_PURE_SAT_CACHE, TERRAIN_SPELL_SAT_CACHE,
+        TEST_FORCE_VERIFY_FAILS,
     };
     #[cfg(feature = "board10")]
     use crate::bitboard::{bit, cells, has};
@@ -23253,13 +23267,14 @@ mod w37_t1_sat_tests {
     use crate::latgen::{load_carryover, CarryoverMeta};
     #[cfg(feature = "board10")]
     use crate::map::{cell_name, dist, parse_cell};
-    use crate::map::{idx, NUM_CELLS};
+    use crate::map::{idx, NO_CELL, NUM_CELLS};
     use crate::spells::{CombatSpellPlan, SpellId, FULL_46_SPELL_MASK};
     use crate::steps::{Stage, StepState, CS_DISP_BASE_CHOICE};
+    use crate::terrain_solve::TerrainSolveGuard;
     #[cfg(feature = "board10")]
     use crate::turn::MOVE_EXILE;
     use crate::turn::{offset_index, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON};
-    use crate::units::{RosterRef, Unit, UnitDef, UnitTable, CAT_SORCERER};
+    use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable, CAT_SORCERER};
 
     #[cfg(feature = "board10")]
     const W1006_T86_HEX: &str = "0202020202020200000002020202020200000000000202020201121300130000020900000000001c0000000000001c1c232c0000000000001c2c1b1c00000000001c002c001c2d001c1d2d2e0000001c00001c1c001c1c1c001c0000001c1c1c1c1c1c1c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b00070000000000000000000000ecffe6fff0ffe6fff4ffe9ff00005600e7050000004108000200020004000400210800000080030c00381080c00100031c000000005c0001010200000000000000000000000000000000000000000000000000000000000000000000000000000000004e0d0e024e0d0e02080201020603400001020201040248020000000000000000000000000000000002010102030242000000000000000000030103010502580000000000000000000001010304026a00010303010603500000000000000000000000000000000000000000000000000000000000000000000000000000000000020901010402600104050102060340410101030105024806000000000000000000000000000000000000000000000000000000000000000000000000000000000108020104014000000f0102000079000200000a0101000079000300ff010c0201ffffffffff3f0000a537039ede9f67d8000000000a0a2a000401040001010202050102010100010200010102060100020202020701010101010201010101020202020002020101010101000000000201000000000000000000000001000000000000000000000000000000000000000000000000000001000000000001000000000000000000000000000000000000000000000000000000010000000000000000000400040101000000000000000102000001010000020000000000000101010000000000000001000000000000000000000000000000000200000100000000000001000000010000000001000000000100010100000000000000000001000000000001000000000000000001000100000002000100000000010000010100000000000000000000010000000000ff2a47ff0000";
@@ -25144,5 +25159,273 @@ mod w37_t1_sat_tests {
         clear_sat_lru_caches();
         clear_pareto_memo();
         clear_direct_dp_memo();
+    }
+
+    /// Wave-40 Opus-3/Carbon-3 D1 regression: when a cached `"unsat"` solver with `cap_hits > 0`
+    /// is upgraded in-place to a default-config `Solver::new()` on a cleared-terrain subset query,
+    /// rebuilding from `entry.sat.base` preserves full superset `root_terrains` parameterization
+    /// (`entry.sat.root_terrains == entry.root_terrains`) across all 6 LRU hit sites
+    /// (`PURE_SAT_CACHE`, `SPELL_SAT_CACHE`, `TERRAIN_PURE_SAT_CACHE`, `TERRAIN_SPELL_SAT_CACHE`,
+    /// both normal and terrain-solve read-through). A subsequent query with the original full
+    /// terrain set hits the upgraded default-config entry and answers soundly.
+    #[test]
+    fn w40_t1_degraded_upgrade_preserves_root_terrains() {
+        let make_board = |with_flood: bool, with_spell: bool| -> MinionsState {
+            let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_spells_wave6(0x40_D1);
+            s.roster = w37_roster();
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.water = 0;
+            s.graveyards = 0;
+            s.side = 0;
+            s.phase = PHASE_ATTACK;
+            // Friendly & enemy Necromancers far away.
+            s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[idx(6, 6) as usize] = encode_cell(1, Unit::NECROMANCER);
+            // Friendly `brute` (Unit(3): atk=2, speed=1, range=1, non-lumbering, non-flying) at
+            // (2, 2), enemy Zombie (def=1) at (4, 2): unique common neighbor is (3, 2).
+            s.cells[idx(2, 2) as usize] = encode_cell(0, Unit(3));
+            s.cells[idx(4, 2) as usize] = encode_cell(1, Unit::ZOMBIE);
+            if let Some(sp) = s.spells.as_deref_mut() {
+                sp.mana = 1;
+                sp.terrains = [NO_CELL; 4];
+                if with_flood {
+                    sp.terrains[TerrainKind::Flood.index()] = idx(3, 2);
+                }
+                sp.blockades = [0; 2];
+                sp.repeat_spell = false;
+                let cold = sp.cold_mut();
+                cold.hands = [[0; 46]; 2];
+                if with_spell {
+                    // Fester is a Cat-1 combat spell (routes through SPELL_SAT_CACHE) but cannot
+                    // target undamaged enemies, so full stays Refuted while cleared is Witness.
+                    cold.hands[0][SpellId::Fester.index()] = 1;
+                }
+            }
+            s
+        };
+        let enemy_cell = idx(4, 2);
+        let fx = [Fix::Fate {
+            cell: enemy_cell,
+            t: TARGET_KILL,
+        }];
+
+        for with_spell in [false, true] {
+            let full = make_board(true, with_spell);
+            let cleared = make_board(false, with_spell);
+            let qt_full = board_terrains(&full);
+            let qt_cleared = board_terrains(&cleared);
+            assert_ne!(qt_full, qt_cleared);
+
+            let run_query = |st: &MinionsState| -> SatResult {
+                if with_spell {
+                    spell_sat_complete(st, &fx)
+                } else {
+                    pure_sat_complete(st, &fx)
+                }
+            };
+
+            // 1. Main cache normal hit + upgrade on cleared subset -> subsequent full query.
+            clear_sat_lru_caches();
+            clear_pareto_memo();
+            let unk0 = tl_sat_unknown();
+            assert!(matches!(run_query(&full), SatResult::Refuted(_)));
+            if with_spell {
+                SPELL_SAT_CACHE.with(|c| {
+                    let mut lru = c.borrow_mut();
+                    assert_eq!(lru.len(), 1);
+                    assert_eq!(lru[0].root_terrains, qt_full);
+                    assert_eq!(lru[0].sat.root_terrains, qt_full);
+                    assert!(!lru[0].sat.is_default_cfg);
+                    lru[0].sat.cap_hits = 1;
+                });
+            } else {
+                PURE_SAT_CACHE.with(|c| {
+                    let mut lru = c.borrow_mut();
+                    assert_eq!(lru.len(), 1);
+                    assert_eq!(lru[0].root_terrains, qt_full);
+                    assert_eq!(lru[0].sat.root_terrains, qt_full);
+                    assert!(!lru[0].sat.is_default_cfg);
+                    lru[0].sat.cap_hits = 1;
+                });
+            }
+            match run_query(&cleared) {
+                SatResult::Witness(spec, order) => {
+                    verify(&cleared, &spec, &order).expect("cleared witness must verify");
+                }
+                SatResult::Refuted(_) => {
+                    panic!("cleared (with_spell={with_spell}) expected Witness, got Refuted");
+                }
+                SatResult::Unknown => {
+                    panic!("cleared (with_spell={with_spell}) expected Witness, got Unknown");
+                }
+            }
+            if with_spell {
+                SPELL_SAT_CACHE.with(|c| {
+                    let lru = c.borrow();
+                    assert_eq!(lru.len(), 1);
+                    assert!(lru[0].sat.is_default_cfg);
+                    assert_eq!(lru[0].root_terrains, qt_full);
+                    assert_eq!(lru[0].sat.root_terrains, qt_full);
+                    assert_eq!(lru[0].calls, 1);
+                });
+            } else {
+                PURE_SAT_CACHE.with(|c| {
+                    let lru = c.borrow();
+                    assert_eq!(lru.len(), 1);
+                    assert!(lru[0].sat.is_default_cfg);
+                    assert_eq!(lru[0].root_terrains, qt_full);
+                    assert_eq!(lru[0].sat.root_terrains, qt_full);
+                    assert_eq!(lru[0].calls, 1);
+                });
+            }
+            assert!(
+                matches!(run_query(&full), SatResult::Refuted(_)),
+                "full query after subset upgrade (main, with_spell={with_spell}) must hit upgraded superset entry and Refute"
+            );
+            if with_spell {
+                SPELL_SAT_CACHE.with(|c| {
+                    let lru = c.borrow();
+                    assert_eq!(lru.len(), 1);
+                    assert_eq!(lru[0].calls, 2);
+                });
+            } else {
+                PURE_SAT_CACHE.with(|c| {
+                    let lru = c.borrow();
+                    assert_eq!(lru.len(), 1);
+                    assert_eq!(lru[0].calls, 2);
+                });
+            }
+            assert_eq!(tl_sat_unknown() - unk0, 0);
+
+            // 2. Main cache read-through hit inside `TerrainSolveGuard` + upgrade on cleared subset.
+            clear_sat_lru_caches();
+            clear_pareto_memo();
+            assert!(matches!(run_query(&full), SatResult::Refuted(_)));
+            if with_spell {
+                SPELL_SAT_CACHE.with(|c| c.borrow_mut()[0].sat.cap_hits = 1);
+            } else {
+                PURE_SAT_CACHE.with(|c| c.borrow_mut()[0].sat.cap_hits = 1);
+            }
+            {
+                let _tg = TerrainSolveGuard::enter();
+                match run_query(&cleared) {
+                    SatResult::Witness(spec, order) => {
+                        verify(&cleared, &spec, &order)
+                            .expect("cleared read-through witness must verify");
+                    }
+                    SatResult::Refuted(_) => {
+                        panic!("read-through cleared (with_spell={with_spell}) expected Witness, got Refuted");
+                    }
+                    SatResult::Unknown => {
+                        panic!("read-through cleared (with_spell={with_spell}) expected Witness, got Unknown");
+                    }
+                }
+                if with_spell {
+                    SPELL_SAT_CACHE.with(|c| {
+                        let lru = c.borrow();
+                        assert_eq!(lru.len(), 1);
+                        assert!(lru[0].sat.is_default_cfg);
+                        assert_eq!(lru[0].root_terrains, qt_full);
+                        assert_eq!(lru[0].sat.root_terrains, qt_full);
+                        assert_eq!(lru[0].calls, 1);
+                    });
+                } else {
+                    PURE_SAT_CACHE.with(|c| {
+                        let lru = c.borrow();
+                        assert_eq!(lru.len(), 1);
+                        assert!(lru[0].sat.is_default_cfg);
+                        assert_eq!(lru[0].root_terrains, qt_full);
+                        assert_eq!(lru[0].sat.root_terrains, qt_full);
+                        assert_eq!(lru[0].calls, 1);
+                    });
+                }
+                assert!(
+                    matches!(run_query(&full), SatResult::Refuted(_)),
+                    "full query inside TerrainSolveGuard after main read-through upgrade (with_spell={with_spell}) must Refute"
+                );
+            }
+            assert!(
+                matches!(run_query(&full), SatResult::Refuted(_)),
+                "full query outside TerrainSolveGuard after main read-through upgrade (with_spell={with_spell}) must Refute"
+            );
+            assert_eq!(tl_sat_unknown() - unk0, 0);
+
+            // 3. Terrain cache hit inside `TerrainSolveGuard` + upgrade on cleared subset.
+            clear_sat_lru_caches();
+            clear_pareto_memo();
+            {
+                let _tg = TerrainSolveGuard::enter();
+                assert!(matches!(run_query(&full), SatResult::Refuted(_)));
+                if with_spell {
+                    TERRAIN_SPELL_SAT_CACHE.with(|c| {
+                        let mut lru = c.borrow_mut();
+                        assert_eq!(lru.len(), 1);
+                        assert_eq!(lru[0].root_terrains, qt_full);
+                        assert_eq!(lru[0].sat.root_terrains, qt_full);
+                        lru[0].sat.cap_hits = 1;
+                    });
+                } else {
+                    TERRAIN_PURE_SAT_CACHE.with(|c| {
+                        let mut lru = c.borrow_mut();
+                        assert_eq!(lru.len(), 1);
+                        assert_eq!(lru[0].root_terrains, qt_full);
+                        assert_eq!(lru[0].sat.root_terrains, qt_full);
+                        lru[0].sat.cap_hits = 1;
+                    });
+                }
+                match run_query(&cleared) {
+                    SatResult::Witness(spec, order) => {
+                        verify(&cleared, &spec, &order)
+                            .expect("terrain-cache cleared witness must verify");
+                    }
+                    SatResult::Refuted(_) => {
+                        panic!("terrain-cache cleared (with_spell={with_spell}) expected Witness, got Refuted");
+                    }
+                    SatResult::Unknown => {
+                        panic!("terrain-cache cleared (with_spell={with_spell}) expected Witness, got Unknown");
+                    }
+                }
+                if with_spell {
+                    TERRAIN_SPELL_SAT_CACHE.with(|c| {
+                        let lru = c.borrow();
+                        assert_eq!(lru.len(), 1);
+                        assert!(lru[0].sat.is_default_cfg);
+                        assert_eq!(lru[0].root_terrains, qt_full);
+                        assert_eq!(lru[0].sat.root_terrains, qt_full);
+                        assert_eq!(lru[0].calls, 1);
+                    });
+                } else {
+                    TERRAIN_PURE_SAT_CACHE.with(|c| {
+                        let lru = c.borrow();
+                        assert_eq!(lru.len(), 1);
+                        assert!(lru[0].sat.is_default_cfg);
+                        assert_eq!(lru[0].root_terrains, qt_full);
+                        assert_eq!(lru[0].sat.root_terrains, qt_full);
+                        assert_eq!(lru[0].calls, 1);
+                    });
+                }
+                assert!(
+                    matches!(run_query(&full), SatResult::Refuted(_)),
+                    "full query in terrain cache after subset upgrade (with_spell={with_spell}) must hit upgraded superset entry and Refute"
+                );
+                if with_spell {
+                    TERRAIN_SPELL_SAT_CACHE.with(|c| {
+                        let lru = c.borrow();
+                        assert_eq!(lru.len(), 1);
+                        assert_eq!(lru[0].calls, 2);
+                    });
+                } else {
+                    TERRAIN_PURE_SAT_CACHE.with(|c| {
+                        let lru = c.borrow();
+                        assert_eq!(lru.len(), 1);
+                        assert_eq!(lru[0].calls, 2);
+                    });
+                }
+            }
+            assert_eq!(tl_sat_unknown() - unk0, 0);
+        }
+        clear_sat_lru_caches();
+        clear_pareto_memo();
     }
 }
