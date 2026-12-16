@@ -10326,13 +10326,22 @@ fn solve_single_type_fp6(
                         (&mc1, &mc0)
                     };
                     let mut other_min = i32::MAX;
+                    let mut other_min_cnt = 0usize;
+                    let mut all_tied_p0_ge = true;
                     let mut p1_j = NO_CELL;
                     for j in (0..ns).rev() {
                         if j != p0_j as usize {
                             let c = other_mc[j];
                             if c < other_min {
                                 other_min = c;
+                                other_min_cnt = 1;
+                                all_tied_p0_ge = p0_mc[j] >= c;
                                 p1_j = j as u8;
+                            } else if c == other_min {
+                                other_min_cnt += 1;
+                                if p0_mc[j] < c {
+                                    all_tied_p0_ge = false;
+                                }
                             }
                         }
                     }
@@ -10340,6 +10349,12 @@ fn solve_single_type_fp6(
                     if p1_j != NO_CELL && other_min != min_mc_all {
                         if !w38_fast_paths_enabled() {
                             p1_j = NO_CELL;
+                        } else if other_min_cnt > 1 && (ns > 56 || !all_tied_p0_ge) {
+                            // When multiple `j` tie at `other_min > min_mc_all`, only candidates
+                            // with `p0_mc[j] >= other_min` sit at zero reduced cost after Pass 0;
+                            // if any tied `j` has `p0_mc[j] < other_min` (or `V > 64` uses heap
+                            // Dijkstra), bail to `MiniMcmf` for exact tie-breaking!
+                            swap_can_interfere = true;
                         } else {
                             let min_sup_1 = if r_cap > 0 && b_cap > 0 {
                                 weights.w_reinf.min(g_cost)
@@ -11514,7 +11529,11 @@ fn solve_single_type_slow(
                                     prev_z = z;
                                     z
                                 };
-                                pzone |= (z & (raw_starts | u.enter_bb)) & !bit(u.pos);
+                                // Exempt `u.pos` ONLY when `u.pos` is in `raw_starts` (so `u.pos`
+                                // is already a step-0 shift start and never needed as an
+                                // intermediate hex filtered by `u_inter_pass = enter_bb & !perm_occ`).
+                                pzone |=
+                                    (z & (raw_starts | u.enter_bb)) & !(raw_starts & bit(u.pos));
                             }
                             if (perm_occ & !pzone) == 0 {
                                 break;
@@ -20142,14 +20161,13 @@ fn solve_single_type_zero_cat3(
     })
 }
 
-/// Core 0-portal solver for a fixed `(necro_final, spawn_grant_mask)`.
-#[allow(clippy::too_many_arguments)]
 #[derive(Clone, Copy)]
 enum SolSlot {
     Ref(u8),
     Owned(u8),
 }
 
+/// Core 0-portal solver for a fixed `(necro_final, spawn_grant_mask)`.
 #[allow(clippy::too_many_arguments)]
 fn solve_zero_portal_fixed(
     ctx: &PcbCtx,
@@ -50304,6 +50322,352 @@ mod tests {
             pin_sup_hits >= 50,
             "expected >= 50 pin superset/LB reuse hits, got {pin_sup_hits}"
         );
+
+        // Part E: Regression tests for Opus-3 audit D1 (`max_sh >= 2` `rel_perm_occ` when pinned
+        // to `pw != u.pos` and `necro_final == u.pos` blocks intermediate shift hex) and D2
+        // (`fp6 nw == 2` Pass-1 tied `other_min` where `p0_mc[j] < other_min` on higher `j`), plus
+        // randomized cache-enabled `necro_final == u.pos` differential checks.
+        {
+            // D1 exact counterexample: unit `u` at `(3,3)` pinned to `pw=(3,2)` (`raw_starts={pw}`),
+            // `c_repo=2`, target `h=(3,4)` on line `pw - u.pos - h` (unique 2-step midpoint `u.pos`).
+            // Query 1 (`necro_final=(1,1)` far away) -> feasible 2-step Shift.
+            // Query 2 (`necro_final=u.pos=(3,3)` in `perm_occ`) -> MUST NOT hit Q1's cache entry!
+            let mut s = make_full46_state(FULL_46_SPELL_MASK, 0, 0, &[(SpellId::Reposition, 2)], 2);
+            s.water = 0;
+            let n0 = idx(1, 1);
+            let n1 = idx(8, 8);
+            let u_pos = idx(3, 3);
+            let pw = idx(3, 2);
+            let target_h = idx(3, 4);
+            // Surround `pw` with enemy/blockade hexes except `u_pos` so `u_pos` is the UNIQUE
+            // midpoint of any 2-step shift from `pw` to `target_h`!
+            let blk = (dilate(bit(pw)) & dilate(bit(target_h))) & !bit(u_pos);
+            s.water |= blk;
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            place(&mut s, 0, Unit::SKELETON, u_pos);
+            let ctx = PcbCtx::new(&s, &s, 0);
+            let ui = ctx
+                .units
+                .iter()
+                .position(|u| !u.is_necro && u.utype == Unit::SKELETON)
+                .unwrap();
+            assert!(has(ctx.units[ui].reach_0, pw));
+            let mut pinned = [NO_CELL; MAX_UNITS];
+            pinned[ui] = pw;
+            let fp = [NO_CELL; MAX_UNITS];
+            let or = [0 as Bb; MAX_UNITS];
+            let cov = CoverMasks::default();
+            let w = MatchWeights::default_fast(2);
+            let s_hexes = [target_h];
+            let s_mask = bit(target_h);
+
+            // Forward order: Q1 (far) then Q2 (`perm_occ` includes `u_pos`), cache ON vs cache OFF.
+            scratch.type_sol_cache.clear();
+            set_type_sol_cache_enabled(true);
+            let q1_cached = solve_single_type(
+                &ctx,
+                Unit::SKELETON,
+                &[ui as u8],
+                &s_hexes,
+                &cov,
+                0,
+                &fp,
+                &or,
+                &pinned,
+                bit(n0) | bit(n1),
+                s_mask,
+                true,
+                &w,
+                &mut scratch.mcmf,
+                &mut scratch.type_sol_cache,
+            );
+            let q2_cached = solve_single_type(
+                &ctx,
+                Unit::SKELETON,
+                &[ui as u8],
+                &s_hexes,
+                &cov,
+                0,
+                &fp,
+                &or,
+                &pinned,
+                bit(u_pos) | bit(n1),
+                s_mask,
+                true,
+                &w,
+                &mut scratch.mcmf,
+                &mut scratch.type_sol_cache,
+            );
+            assert!(q1_cached.is_some(), "D1 Q1 must be feasible via 2-step shift through u.pos");
+            assert!(q2_cached.is_none(), "D1 Q2 must be infeasible when perm_occ blocks u.pos");
+
+            // Reverse order: Q2 (`None`) then Q1 (`Some`), verifying no false-None cache poisoning!
+            scratch.type_sol_cache.clear();
+            let q2_rev = solve_single_type(
+                &ctx,
+                Unit::SKELETON,
+                &[ui as u8],
+                &s_hexes,
+                &cov,
+                0,
+                &fp,
+                &or,
+                &pinned,
+                bit(u_pos) | bit(n1),
+                s_mask,
+                true,
+                &w,
+                &mut scratch.mcmf,
+                &mut scratch.type_sol_cache,
+            );
+            let q1_rev = solve_single_type(
+                &ctx,
+                Unit::SKELETON,
+                &[ui as u8],
+                &s_hexes,
+                &cov,
+                0,
+                &fp,
+                &or,
+                &pinned,
+                bit(n0) | bit(n1),
+                s_mask,
+                true,
+                &w,
+                &mut scratch.mcmf,
+                &mut scratch.type_sol_cache,
+            );
+            assert!(q2_rev.is_none());
+            assert_eq!(q1_rev, q1_cached);
+
+            // D2 exact counterexample: `ns=3`, `!can_raise`, `fn=0` on all targets (`free_fixed`),
+            // buy-only (`reinf=0`), `exact_min_gold`, `u0` can stay at `h0` (`-1`) and walk to `h2` (`0`),
+            // `u1` can shift 1 step (`needs_walk=true` -> cost `1` under `w_repo=0`!) to both `h1` and `h2`!
+            // `mc0 = [-1, MAX, 0]`, `mc1 = [MAX, 1, 1]` -> MCMF picks `u1 -> h1`, fresh `h2`!
+            let mut s2 = make_full46_state(FULL_46_SPELL_MASK, 10, 0, &[(SpellId::Reposition, 1)], 2);
+            s2.water = 0;
+            let n0_2 = idx(1, 1);
+            let n1_2 = idx(8, 8);
+            let h0 = idx(2, 2);
+            let h1 = idx(3, 5);
+            let h2 = idx(3, 3);
+            let u1_pos = idx(5, 4);
+            place(&mut s2, 0, Unit::NECROMANCER, n0_2);
+            place(&mut s2, 1, Unit::NECROMANCER, n1_2);
+            place(&mut s2, 0, Unit::SKELETON, h0);
+            place(&mut s2, 0, Unit::SKELETON, u1_pos);
+            let ctx2 = PcbCtx::new(&s2, &s2, 0);
+            let w_idx2: Vec<u8> = ctx2
+                .units
+                .iter()
+                .enumerate()
+                .filter(|(_, u)| !u.is_necro && u.utype == Unit::SKELETON)
+                .map(|(i, _)| i as u8)
+                .collect();
+            assert_eq!(w_idx2.len(), 2);
+            let mut s_hexes2 = vec![h0, h1, h2];
+            s_hexes2.sort_unstable();
+            let s_mask2 = bit(h0) | bit(h1) | bit(h2);
+            let cov2 = CoverMasks {
+                free_fixed: s_mask2,
+                free_all: s_mask2,
+                ..CoverMasks::default()
+            };
+            let fp2 = [NO_CELL; MAX_UNITS];
+            let or2 = [0 as Bb; MAX_UNITS];
+            let w_gold = MatchWeights::exact_min_gold(1);
+            set_type_sol_cache_enabled(false);
+            set_w38_fast_paths_enabled(true);
+            let got_d2 = solve_single_type(
+                &ctx2,
+                Unit::SKELETON,
+                &w_idx2,
+                &s_hexes2,
+                &cov2,
+                0,
+                &fp2,
+                &or2,
+                &[NO_CELL; MAX_UNITS],
+                bit(n0_2) | bit(n1_2),
+                s_mask2,
+                true,
+                &w_gold,
+                &mut scratch.mcmf,
+                &mut scratch.type_sol_cache,
+            );
+            set_w38_fast_paths_enabled(false);
+            let base_d2 = solve_single_type(
+                &ctx2,
+                Unit::SKELETON,
+                &w_idx2,
+                &s_hexes2,
+                &cov2,
+                0,
+                &fp2,
+                &or2,
+                &[NO_CELL; MAX_UNITS],
+                bit(n0_2) | bit(n1_2),
+                s_mask2,
+                true,
+                &w_gold,
+                &mut scratch.mcmf,
+                &mut scratch.type_sol_cache,
+            );
+            set_w38_fast_paths_enabled(true);
+            let ref_d2 = solve_single_type_ref_3bf4fdb(
+                &ctx2,
+                Unit::SKELETON,
+                &w_idx2,
+                &s_hexes2,
+                &cov2,
+                0,
+                &fp2,
+                &or2,
+                &[NO_CELL; MAX_UNITS],
+                bit(n0_2) | bit(n1_2),
+                s_mask2,
+                true,
+                &w_gold,
+                &mut ref_mcmf,
+            );
+            assert_eq!(got_d2, base_d2, "D2 ON vs OFF mismatch");
+            assert_eq!(got_d2, ref_d2, "D2 vs 3bf4fdb mismatch");
+
+            // Randomized cache-enabled differential oracle varying `necro_final` over friendly
+            // unit hexes (with pins + `c_repo == 2` + `exact_min_gold` tied `other_mc` profiles!).
+            let mut cache_checked = 0usize;
+            for trial in 0..250usize {
+                let mut s3 = make_full46_state(
+                    FULL_46_SPELL_MASK,
+                    rng.gen_range(0..=12u16),
+                    rng.gen_range(0..=2u8),
+                    &[(SpellId::Reposition, rng.gen_range(1..=2u8))],
+                    rng.gen_range(1..=4i8),
+                );
+                s3.water = 0;
+                let n0_3 = idx(1, 1);
+                let n1_3 = idx(8, 8);
+                place(&mut s3, 0, Unit::NECROMANCER, n0_3);
+                place(&mut s3, 1, Unit::NECROMANCER, n1_3);
+                let mut occ3 = bit(n0_3) | bit(n1_3);
+                let nw3 = rng.gen_range(1..=4usize);
+                let mut ucells = Vec::new();
+                for _ in 0..nw3 {
+                    for _ in 0..20 {
+                        let c = idx(rng.gen_range(2..=6), rng.gen_range(2..=6));
+                        if !has(occ3, c) {
+                            place(&mut s3, 0, Unit::SKELETON, c);
+                            occ3 |= bit(c);
+                            ucells.push(c);
+                            break;
+                        }
+                    }
+                }
+                if ucells.is_empty() {
+                    continue;
+                }
+                let ctx3 = PcbCtx::new(&s3, &s3, 0);
+                let w_idx3: Vec<u8> = ctx3
+                    .units
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, u)| !u.is_necro && u.utype == Unit::SKELETON)
+                    .map(|(i, _)| i as u8)
+                    .collect();
+                let mut pin3 = [NO_CELL; MAX_UNITS];
+                if rng.gen_bool(0.7) {
+                    let ui0 = w_idx3[0] as usize;
+                    let rcells: Vec<u8> = cells(ctx3.units[ui0].reach_0).collect();
+                    if !rcells.is_empty() {
+                        pin3[ui0] = rcells[rng.gen_range(0..rcells.len())];
+                    }
+                }
+                let mut s_hexes3 = Vec::new();
+                let mut sm3: Bb = 0;
+                let ns3 = rng.gen_range(1..=4usize);
+                for _ in 0..(ns3 * 5) {
+                    if s_hexes3.len() >= ns3 {
+                        break;
+                    }
+                    let c = idx(rng.gen_range(2..=7), rng.gen_range(2..=7));
+                    if !has(sm3 | bit(n0_3) | bit(n1_3), c) {
+                        sm3 |= bit(c);
+                        s_hexes3.push(c);
+                    }
+                }
+                if s_hexes3.is_empty() {
+                    continue;
+                }
+                s_hexes3.sort_unstable();
+                let cov3 = CoverMasks {
+                    free_fixed: if rng.gen_bool(0.5) { sm3 } else { 0 },
+                    free_all: if rng.gen_bool(0.5) { sm3 } else { 0 },
+                    ..CoverMasks::default()
+                };
+                let fp3 = [NO_CELL; MAX_UNITS];
+                let or3 = [0 as Bb; MAX_UNITS];
+                let weights_list = [
+                    MatchWeights::default_fast(ctx3.budget.c_repo),
+                    MatchWeights::exact_min_gold(ctx3.budget.c_repo),
+                ];
+                scratch.type_sol_cache.clear();
+                for w3 in &weights_list {
+                    // Query with far necro AND with necro standing on EVERY friendly unit's `u.pos`!
+                    let mut perm_list = vec![bit(n0_3) | bit(n1_3)];
+                    for &uc in &ucells {
+                        if !has(sm3, uc) {
+                            perm_list.push(bit(uc) | bit(n1_3));
+                        }
+                    }
+                    for &po in &perm_list {
+                        set_type_sol_cache_enabled(true);
+                        let got_c = solve_single_type(
+                            &ctx3,
+                            Unit::SKELETON,
+                            &w_idx3,
+                            &s_hexes3,
+                            &cov3,
+                            0,
+                            &fp3,
+                            &or3,
+                            &pin3,
+                            po,
+                            sm3,
+                            trial % 2 == 0,
+                            w3,
+                            &mut scratch.mcmf,
+                            &mut scratch.type_sol_cache,
+                        );
+                        set_type_sol_cache_enabled(false);
+                        let got_nc = solve_single_type(
+                            &ctx3,
+                            Unit::SKELETON,
+                            &w_idx3,
+                            &s_hexes3,
+                            &cov3,
+                            0,
+                            &fp3,
+                            &or3,
+                            &pin3,
+                            po,
+                            sm3,
+                            trial % 2 == 0,
+                            w3,
+                            &mut scratch.mcmf,
+                            &mut scratch.type_sol_cache,
+                        );
+                        assert_eq!(
+                            got_c, got_nc,
+                            "D1/D2 cache vs no-cache mismatch trial={trial} po=0x{po:032x}"
+                        );
+                        cache_checked += 1;
+                    }
+                }
+            }
+            set_type_sol_cache_enabled(true);
+            assert!(cache_checked >= 1000, "expected >= 1000 cache_checked, got {cache_checked}");
+        }
     }
 
     /// Wave-38 real late-game `gens23` carryover benchmark (fixed 5 heaviest boards x 80 descents)
