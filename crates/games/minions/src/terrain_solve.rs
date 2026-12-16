@@ -4838,6 +4838,54 @@ fn is_win_or_board_reset(base: &MinionsState, end: &MinionsState) -> bool {
         || end.scores != base.scores
 }
 
+/// Under `win_only` (`enemy_necro_not_stay`), `legal::decide` returns a single winning witness
+/// `spec` that can omit optional `At(c != orig)` movers (`#1623`), omit non-Necromancer
+/// `Fate::Kill | Fate::Unsummon` targets (`legal.rs:8813`, `#1631`), or move a mover that could
+/// legally stay at its origin (`#1630`, `#1631`). Returns `true` whenever another legal completion
+/// on `mc` may exist (treating capped/Undecided static probes as `true`).
+fn win_only_plan_incomplete_reloc(
+    ctx: &TerrainClearCtx,
+    root0: &Root,
+    q: &Query,
+    mc: u8,
+    spec: &TurnSpec,
+    budget: &mut ColdSatBudget,
+) -> bool {
+    // 1. Omitted `DestCommit::At(c != f.cell)` mover left stationary in `spec`.
+    if root0.friends.iter().enumerate().any(|(fi, f)| {
+        matches!(q.dest[fi], DestCommit::At(c) if c != f.cell)
+            && matches!(spec.moves[f.cell as usize], 0 | NO_MOVE)
+    }) {
+        return true;
+    }
+    // 2. Omitted non-Necromancer `Fate::Kill | Fate::Unsummon` target (`legal.rs:8813`).
+    if root0.enemies.iter().enumerate().any(|(ei, e)| {
+        !ctx.base.stats_for(1 - ctx.base.side, e.unit).necromancer
+            && matches!(q.fate[ei], Fate::Kill | Fate::Unsummon)
+            && spec.targets[e.cell as usize] == TARGET_STAY
+    }) {
+        return true;
+    }
+    // 3. Optional `DestCommit::At(c != f.cell)` mover that moved in `spec` (`#1630`):
+    //    pin one mover at a time to its origin; any non-`Reject` (incl. capped/Undecided)
+    //    means a staying completion may exist.
+    for (fi, f) in root0.friends.iter().enumerate() {
+        if matches!(q.dest[fi], DestCommit::At(c) if c != f.cell)
+            && !matches!(spec.moves[f.cell as usize], 0 | NO_MOVE)
+        {
+            let mut q_stay = q.clone();
+            q_stay.dest[fi] = DestCommit::At(f.cell);
+            if !matches!(
+                static_decide_on_mask(ctx, mc, &q_stay, budget),
+                Verdict::Reject(_)
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn try_cleared_masks(
     ctx: &TerrainClearCtx,
     q: &Query,
@@ -4879,14 +4927,6 @@ fn try_cleared_masks(
         ctx.base.stats_for(1 - ctx.base.side, e.unit).necromancer
             && !matches!(q.fate[ei], Fate::Stay)
     });
-    let plan_incomplete_reloc = |spec: &TurnSpec| -> bool {
-        base_incomplete_reloc
-            || (enemy_necro_not_stay
-                && root0.friends.iter().enumerate().any(|(fi, f)| {
-                    matches!(q.dest[fi], DestCommit::At(c) if c != f.cell)
-                        && matches!(spec.moves[f.cell as usize], 0 | NO_MOVE)
-                }))
-    };
     let complete_memo_key =
         if !is_open && budget.cap == u64::MAX && !terrain_legacy_relaxed_skip() {
             let key = CompleteQueryKey::from_query(q);
@@ -5140,10 +5180,15 @@ fn try_cleared_masks(
                         }
                         RelocScheduleVerdict::Impossible => {
                             tried_hint_reloc_mask = m_used;
-                            let root_m = ctx.root_for_mask(m_used & combat_rel);
-                            if plan_incomplete_reloc(&plan.spec)
+                            let mc_used = m_used & combat_rel;
+                            let root_m = ctx.root_for_mask(mc_used);
+                            if base_incomplete_reloc
                                 || root_m.has_combat_spells
                                 || root_m.has_disp_spells
+                                || (enemy_necro_not_stay
+                                    && win_only_plan_incomplete_reloc(
+                                        ctx, &root0, q, mc_used, &plan.spec, budget,
+                                    ))
                             {
                                 saw_undecided = true;
                             }
@@ -5206,15 +5251,21 @@ fn try_cleared_masks(
         }
         if m == tried_hint_reloc_mask && reused_relaxed_for_mc {
             let root_m = ctx.root_for_mask(mc);
-            let spec_incomplete = cached_relaxed_witness
-                .as_ref()
-                .map_or(base_incomplete_reloc, |rplan| {
-                    plan_incomplete_reloc(&rplan.spec)
-                });
-            if spec_incomplete || root_m.has_combat_spells || root_m.has_disp_spells {
+            if !saw_undecided
+                && (base_incomplete_reloc
+                    || root_m.has_combat_spells
+                    || root_m.has_disp_spells
+                    || (enemy_necro_not_stay
+                        && cached_relaxed_witness.as_ref().is_some_and(|rplan| {
+                            win_only_plan_incomplete_reloc(ctx, &root0, q, mc, &rplan.spec, budget)
+                        })))
+            {
                 saw_undecided = true;
             }
             last_reason = Reason::NoPlan("no valid terrain relocation schedule");
+            if budget.hit {
+                break;
+            }
             continue;
         }
         match combat_cache[mc as usize].as_ref().unwrap() {
@@ -5264,17 +5315,26 @@ fn try_cleared_masks(
                     RelocScheduleVerdict::Impossible => {
                         // Static `clear_mask` succeeded, but no valid causal relocation schedule
                         // exists for this particular completion `plan.spec`; whenever another
-                        // legal completion / relocation path may exist (`plan_incomplete_reloc` or
-                        // combat/disp spells), mark undecided rather than hard-rejecting.
+                        // legal completion / relocation path may exist (`base_incomplete_reloc`,
+                        // `win_only_plan_incomplete_reloc`, or combat/disp spells), mark undecided
+                        // rather than hard-rejecting.
                         let root_m = ctx.root_for_mask(mc);
-                        if plan_incomplete_reloc(&plan.spec)
-                            || root_m.has_combat_spells
-                            || root_m.has_disp_spells
+                        if !saw_undecided
+                            && (base_incomplete_reloc
+                                || root_m.has_combat_spells
+                                || root_m.has_disp_spells
+                                || (enemy_necro_not_stay
+                                    && win_only_plan_incomplete_reloc(
+                                        ctx, &root0, q, mc, &plan.spec, budget,
+                                    )))
                         {
                             saw_undecided = true;
                         }
                         reloc_memo.nodes_visited = 0;
                         last_reason = Reason::NoPlan("no valid terrain relocation schedule");
+                        if budget.hit {
+                            break;
+                        }
                     }
                 }
             }
@@ -5995,7 +6055,8 @@ mod tests {
         plan_end_durations_order, realize_combat_with_cspell, relevant_combat_terrain_mask,
         select_terrain_sources_on_state, solve_post_terrain_combat, static_decide_on_mask,
         static_terrain_necessary_reject, stripped_terrains_for_spec, terrain_blocks_wit_combat,
-        verify_actions_legal, ColdSatBudget, EndTerrainStep, PostTerrainCombatResult,
+        verify_actions_legal, win_only_plan_incomplete_reloc, ColdSatBudget, EndTerrainStep,
+        PostTerrainCombatResult,
         RelocScheduleVerdict, TerrainClearCtx, TerrainClearInfo, TerrainCombatVerdict,
         TerrainSolveGuard, MAX_TERRAIN_COLD_SAT_BUILDS, TERRAIN_FORCE_LEGACY_DISP_ORDER,
         TERRAIN_FORCE_LEGACY_RELAXED_SKIP, TEST_COLD_SAT_CAP, TL_SZD_EARLY_UNDECIDED_HITS,
@@ -10428,6 +10489,165 @@ mod tests {
                     TerrainCombatVerdict::Reject(_)
                 ),
                 "B7: win_only omitted DestCommit::At(c != orig) anchor move must NEVER false-Reject"
+            );
+        }
+
+        // --- B7b (`Opus #1630`): `win_only` enemy-Necro kill with >= 2 `DestCommit::At(c != orig)`
+        // movers where a second mover `f -> c` occupies the spawner's sole empty plain neighbor `c`
+        // must NEVER false-`Reject` (since `f` can legally stay at `orig` under `win_only`) ---
+        {
+            let mut s = make_w3_state(WAVE3_SPELL_MASK, &[], 0, 0).with_necros([
+                NECRO_TERRAIN,
+                NECRO_TERRAIN,
+            ]);
+            let mut defs = [UnitDef::EMPTY; 24];
+            defs[0] = UnitDef::new(2, 1, 10, 2, 1, 1, false, false, false, false); // ground killer (blocked by Firestorm)
+            defs[1] = UnitDef::new(2, 1, 1, 2, 1, 1, false, false, false, false); // non-essential mover f (blocked by Firestorm)
+            s.roster = UnitTable::intern(&defs);
+            let killer_u = Unit::slot(0);
+            let mover_u = Unit::slot(1);
+
+            let s_cell = idx(1, 1) as u8;
+            let c = idx(2, 1) as u8;
+            let f_orig = idx(3, 1) as u8;
+            let k_orig = idx(1, 5) as u8;
+            let t = idx(2, 5) as u8;
+            let e_necro = idx(3, 5) as u8;
+            let keep = bit(s_cell) | bit(c) | bit(f_orig) | bit(k_orig) | bit(t) | bit(e_necro);
+            s.water = FULL & !keep;
+            place(&mut s, 0, Unit::NECROMANCER, s_cell);
+            place(&mut s, 0, mover_u, f_orig);
+            place(&mut s, 0, killer_u, k_orig);
+            place(&mut s, 1, Unit::NECROMANCER, e_necro);
+            s.pstate[e_necro as usize] |= EXHAUSTED;
+            set_terrain(&mut s, TerrainKind::Firestorm, t);
+
+            let winning_seq = [
+                MinionsMove::SpawnTerrain {
+                    unit: s_cell,
+                    terrain: TerrainKind::Firestorm.index() as u8,
+                    dst: c,
+                },
+                MinionsMove::Move { from: k_orig, to: t },
+                MinionsMove::Attack {
+                    from: t,
+                    to: e_necro,
+                },
+            ];
+            assert!(verify_actions_legal(&s, &winning_seq));
+
+            let ctx = TerrainClearCtx::new(&s);
+            let root0 = ctx.root_for_mask(0);
+            let mut q = Query {
+                fate: vec![Fate::Kill; root0.enemies.len()],
+                dest: vec![DestCommit::Open; root0.friends.len()],
+            };
+            for (fi, f) in root0.friends.iter().enumerate() {
+                q.dest[fi] = if f.cell == f_orig {
+                    DestCommit::At(c)
+                } else if f.cell == k_orig {
+                    DestCommit::At(t)
+                } else {
+                    DestCommit::At(f.cell)
+                };
+            }
+            // Directly exercise Part 3 (`#1630`, `#1631`): even when `spec` moves BOTH `f -> c`
+            // and `K -> t` (so Part 1 & Part 2 are false), single-pinning `f` at `f_orig` stays
+            // non-`Reject` so `win_only_plan_incomplete_reloc` returns `true`.
+            let mut spec_f_moved = TurnSpec::empty();
+            spec_f_moved.moves[f_orig as usize] = offset_index(f_orig, c).unwrap();
+            spec_f_moved.moves[k_orig as usize] = offset_index(k_orig, t).unwrap();
+            spec_f_moved.targets[e_necro as usize] = TARGET_KILL;
+            let mut bud = ColdSatBudget::unlimited();
+            assert!(
+                win_only_plan_incomplete_reloc(
+                    &ctx,
+                    &root0,
+                    &q,
+                    1u8 << TerrainKind::Firestorm.index(),
+                    &spec_f_moved,
+                    &mut bud,
+                ),
+                "B7b Part 3 (Opus #1630): moving optional f->c must still flag incomplete under single-pin"
+            );
+            assert!(
+                !matches!(
+                    combat_decide_with_terrain(&ctx, &q),
+                    TerrainCombatVerdict::Reject(_)
+                ),
+                "B7b (Opus #1630): win_only with optional moving friend f->c must NEVER false-Reject"
+            );
+        }
+
+        // --- B7c (`Carbon #1631`, `legal.rs:8813`): `win_only` enemy-Necro kill omitting a
+        // non-Necromancer `Fate::Kill` enemy that occupies an immobile spawner's sole empty plain
+        // neighbor must NEVER false-`Reject` ---
+        {
+            let mut s = make_w3_state(WAVE3_SPELL_MASK, &[], 0, 0).with_necros([
+                NECRO_TERRAIN,
+                NECRO_TERRAIN,
+            ]);
+            let mut defs = [UnitDef::EMPTY; 24];
+            defs[0] = UnitDef::new(2, 1, 10, 2, 1, 1, false, false, false, false); // ground killer K (blocked by Firestorm)
+            defs[1] = UnitDef::new(2, 1, 2, 2, 1, 1, false, false, false, false); // stationary attacker a (kills Zombie e1)
+            s.roster = UnitTable::intern(&defs);
+            let killer_u = Unit::slot(0);
+            let atk_u = Unit::slot(1);
+
+            let s_cell = idx(1, 1) as u8;
+            let adj = idx(2, 1) as u8;
+            let a_cell = idx(3, 1) as u8;
+            let k_orig = idx(1, 5) as u8;
+            let t = idx(2, 5) as u8;
+            let e_necro = idx(3, 5) as u8;
+            let keep = bit(s_cell) | bit(adj) | bit(a_cell) | bit(k_orig) | bit(t) | bit(e_necro);
+            s.water = FULL & !keep;
+            place(&mut s, 0, Unit::NECROMANCER, s_cell);
+            place(&mut s, 1, Unit::ZOMBIE, adj);
+            s.pstate[adj as usize] |= EXHAUSTED;
+            place(&mut s, 0, atk_u, a_cell);
+            place(&mut s, 0, killer_u, k_orig);
+            place(&mut s, 1, Unit::NECROMANCER, e_necro);
+            s.pstate[e_necro as usize] |= EXHAUSTED;
+            set_terrain(&mut s, TerrainKind::Firestorm, t);
+
+            let winning_seq = [
+                MinionsMove::Attack {
+                    from: a_cell,
+                    to: adj,
+                },
+                MinionsMove::SpawnTerrain {
+                    unit: s_cell,
+                    terrain: TerrainKind::Firestorm.index() as u8,
+                    dst: adj,
+                },
+                MinionsMove::Move { from: k_orig, to: t },
+                MinionsMove::Attack {
+                    from: t,
+                    to: e_necro,
+                },
+            ];
+            assert!(verify_actions_legal(&s, &winning_seq));
+
+            let ctx = TerrainClearCtx::new(&s);
+            let root0 = ctx.root_for_mask(0);
+            let mut q = Query {
+                fate: vec![Fate::Kill; root0.enemies.len()],
+                dest: vec![DestCommit::Open; root0.friends.len()],
+            };
+            for (fi, f) in root0.friends.iter().enumerate() {
+                q.dest[fi] = if f.cell == k_orig {
+                    DestCommit::At(t)
+                } else {
+                    DestCommit::At(f.cell)
+                };
+            }
+            assert!(
+                !matches!(
+                    combat_decide_with_terrain(&ctx, &q),
+                    TerrainCombatVerdict::Reject(_)
+                ),
+                "B7c (Carbon #1631 / legal.rs:8813): win_only omitted non-Necro Fate::Kill must NEVER false-Reject"
             );
         }
     }
