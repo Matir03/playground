@@ -74,9 +74,9 @@ use crate::game::{
 };
 use crate::lattice::{
     follow_sat_exhausted_count, keep_sink_trunks, keep_sink_trunks_at, necro_kill, noisy_pick,
-    retire_drop_any, CarriedPcbNogoods, CsNodeKey, DropReaper, ExpandReq, Key, Kind, KthMode,
-    Lattice, LatticeEval, Need, PcbNodeKey, Pending, ReachFailDiag, Rooted, RootedParams,
-    SinkTrunks, SpellNodeKey, T2Record, Trunk, Walk, WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE,
+    CarriedPcbNogoods, CsNodeKey, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need,
+    PcbNodeKey, Pending, ReachFailDiag, Rooted, RootedParams, SinkTrunks, SpellNodeKey, T2Record,
+    Trunk, Walk, WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE,
 };
 use crate::lattice_ort::{eval_arb_roster, eval_lview_v2_opt};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
@@ -8898,9 +8898,10 @@ impl Worker<'_> {
                                     }
                                 }
                                 let retired = tasks.swap_remove(i);
-                                if matches!(retired, Task::Search { .. }) {
-                                    retire_drop_any(retired);
-                                }
+                                // Drop retired `Tier1` / `Lattice` / `StepState` directly on the
+                                // owning worker thread so allocations recycle into L2-hot TLS pools
+                                // instead of leaving cross-thread mimalloc arenas uncollected.
+                                drop(retired);
                                 tasks.extend(v);
                                 break;
                             }
@@ -8918,9 +8919,9 @@ impl Worker<'_> {
                         }
                     }
                     let retired = tasks.swap_remove(i);
-                    if matches!(retired, Task::Search { .. }) {
-                        retire_drop_any(retired);
-                    }
+                    // Drop directly on the owning worker thread to keep TLS pools L2-hot and
+                    // avoid cross-thread mimalloc arena retention into Rooted T2.
+                    drop(retired);
                     tasks.extend(v);
                 }
             }
@@ -10496,8 +10497,6 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     let var_buf: Option<Mutex<Vec<VarRec>>> = cfg.var_out.as_ref().map(|_| Mutex::new(Vec::new()));
     let var_buf_ref = var_buf.as_ref();
     let mut drain_started: Option<(Instant, u64)> = None;
-    let reaper = DropReaper::start();
-    let reaper_guard = reaper.install_global();
     let res: Vec<Result<()>> = std::thread::scope(|sc| {
         let mut deep_hs = Vec::new();
         if let Some(d) = dcfg {
@@ -11194,15 +11193,9 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             100.0 * lab as f64 / tot.max(1) as f64,
         );
     }
-    // Drain all background-reaped T1 trees/lattices and flush `GlobalLatReturn` BEFORE Rooted T2
-    // starts so live T1 lattices == 0 and T1 RAM is 100% released before T2 allocates.
-    reaper.drain();
     if cfg.rooted_frac > 0.0 {
         rooted_phase_with(cfg, bid, lview_v2, arb_data, eval, &c, rooted_q, &t1_dir, &t2_dir)?;
     }
-    drop(reaper_guard);
-    reaper.drain();
-    drop(reaper);
     if arb_data {
         fs_write(cfg.out.join("ARB24"), b"")?;
     }

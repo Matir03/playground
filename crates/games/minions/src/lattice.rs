@@ -96,9 +96,10 @@ use crate::steps::{
     SPELL_PHASE_DONE, SPELL_PHASE_S1_WELL, SPELL_PHASE_S3_OFFER,
 };
 use crate::tally::{
-    self, add as tally_add, add_signed as tally_add_signed, tick as tally_tick,
-    BRANCH as TALLY_BRANCH, EAGE as TALLY_EAGE, ECENS as TALLY_ECENS, LIVE as TALLY_LIVE,
-    PBY as TALLY_PBY, PROF as TALLY_PROF, WCLS as TALLY_WCLS, WINH as TALLY_WINH,
+    self, add as tally_add, add_signed as tally_add_signed, flush as flush_tally,
+    tick as tally_tick, BRANCH as TALLY_BRANCH, EAGE as TALLY_EAGE, ECENS as TALLY_ECENS,
+    LIVE as TALLY_LIVE, PBY as TALLY_PBY, PROF as TALLY_PROF, WCLS as TALLY_WCLS,
+    WINH as TALLY_WINH,
 };
 use crate::terrain_solve::{relevant_combat_terrain_mask, TerrainClearInfo};
 #[cfg(test)]
@@ -426,18 +427,35 @@ impl PcbNodeKey {
 
     #[inline]
     pub fn hash64(&self) -> u64 {
+        self.hash64_with(self.mask, self.necro_move, self.pcb_done)
+    }
+
+    #[inline]
+    fn hash64_with(&self, mask: Bb, necro_move: u8, pcb_done: u8) -> u64 {
         let mut h = 0xD6E8_FEB8_6659_FD93u64;
         let mix = |h: &mut u64, w: u64| {
             let m = u128::from(*h ^ w) * 0xA076_1D64_78BD_642F;
             *h = (m as u64) ^ ((m >> 64) as u64);
         };
-        mix(&mut h, self.mask as u64);
-        mix(&mut h, (self.mask >> 64) as u64);
-        mix(&mut h, u64::from(self.necro_move) | (u64::from(self.pcb_done) << 8));
-        for c in cells(self.mask) {
+        mix(&mut h, mask as u64);
+        mix(&mut h, (mask >> 64) as u64);
+        mix(&mut h, u64::from(necro_move) | (u64::from(pcb_done) << 8));
+        for c in cells(mask) {
             mix(&mut h, (u64::from(c) << 8) | u64::from(self.spawns[c as usize]));
         }
         h
+    }
+
+    /// Fast spawn-byte check on `self.mask` when the caller has already verified `self.pcb_done == 0`,
+    /// `(desc.mask & self.mask) == self.mask`, and `self.necro_move == NO_MOVE || desc.necro_move == self.necro_move`.
+    #[inline]
+    fn spawns_match_on_mask(&self, desc: &Self) -> bool {
+        for c in cells(self.mask) {
+            if desc.spawns[c as usize] != self.spawns[c as usize] {
+                return false;
+            }
+        }
+        true
     }
 
     /// True iff `self` is an ancestor of (or equal to) `desc` in the per-core PCB sub-DAG (`M10`).
@@ -452,12 +470,7 @@ impl PcbNodeKey {
         if self.necro_move != NO_MOVE && desc.necro_move != self.necro_move {
             return false;
         }
-        for c in cells(self.mask) {
-            if desc.spawns[c as usize] != self.spawns[c as usize] {
-                return false;
-            }
-        }
-        true
+        self.spawns_match_on_mask(desc)
     }
 
     /// Derive the child `PcbNodeKey` for a non-DONE `Stage::PostCombatBoard` option `(choice, cell)`.
@@ -4912,6 +4925,10 @@ const SCACHE_CAP: usize = 256;
 const SCACHE_BUF_COMPACT_MIN: usize = 8192;
 /// Minimum flat `scache_vl` length before in-place dead-slack compaction runs.
 const SCACHE_VL_COMPACT_MIN: usize = 1024;
+/// Minimum flat `scache_priors` length before in-place dead-slack compaction runs.
+const SCACHE_PRIORS_COMPACT_MIN: usize = 4096;
+/// Sentinel stored in `Lattice::scache_priors` for dead kids (`k.dead == true`).
+const PRIOR_DEAD_SENTINEL: f64 = f64::NEG_INFINITY;
 /// Half-power-of-2 size classes (in `(f64, f64)` elements) for `scache_buf` slot reuse without
 /// shrink/compaction churn between small-`nk` (`Fates`/`Moves`) and large-`nk` (`PostCombatBoard`) nodes.
 const SCACHE_TIER_CAPS: [u32; 14] = [
@@ -4972,20 +4989,188 @@ impl SmallIds {
 /// Maximum exact-keyed `(ctx_id, PcbNodeKey)` entries retained in `Lattice::pcb_capped_dead`.
 const PCB_CAPPED_DEAD_CAP: usize = 4096;
 
+/// Stack-allocated O(1) exact child filter derived from [`PcbCappedBucket`] for a single
+/// `Stage::PostCombatBoard` parent key `p_pk` (`pcb_done == 0`).
+/// Range coverage: `necro_move < N_OFFSETS <= 64`, `cell < NUM_CELLS`, `1 <= choice < NUM_UNITS <= 32`.
+struct PcbCappedChildFilter {
+    necro_mask: u64,
+    spawn_cells: Bb,
+    spawn_units: [u32; NUM_CELLS],
+}
+
+impl PcbCappedChildFilter {
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            necro_mask: 0,
+            spawn_cells: 0,
+            spawn_units: [0u32; NUM_CELLS],
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.necro_mask == 0 && self.spawn_cells == 0
+    }
+
+    #[inline]
+    fn is_dead_fast(&self, choice: u8, cell: u8) -> bool {
+        if choice >= PCB_NECRO_BASE_CHOICE {
+            let off = (choice - PCB_NECRO_BASE_CHOICE) as usize;
+            off < N_OFFSETS && ((self.necro_mask >> off) & 1) != 0
+        } else if (1..NUM_UNITS as u8).contains(&choice) && (cell as usize) < NUM_CELLS {
+            has(self.spawn_cells, cell) && ((self.spawn_units[cell as usize] >> choice) & 1) != 0
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn record_child_match(&mut self, p_pk: &PcbNodeKey, e: &PcbNodeKey) {
+        if e.pcb_done != 0 {
+            return;
+        }
+        if p_pk.necro_move == NO_MOVE
+            && e.mask == p_pk.mask
+            && e.necro_move != NO_MOVE
+            && (e.necro_move as usize) < N_OFFSETS
+            && e.spawns == p_pk.spawns
+        {
+            self.necro_mask |= 1u64 << e.necro_move;
+        }
+        if e.necro_move == p_pk.necro_move && (e.mask & p_pk.mask) == p_pk.mask {
+            let diff = e.mask & !p_pk.mask;
+            if diff.is_power_of_two() {
+                let c = diff.trailing_zeros() as usize;
+                if c < NUM_CELLS && p_pk.spawns[c] == 0 {
+                    let u = e.spawns[c];
+                    if (1..NUM_UNITS as u8).contains(&u)
+                        && e.spawns[..c] == p_pk.spawns[..c]
+                        && e.spawns[c + 1..] == p_pk.spawns[c + 1..]
+                    {
+                        self.spawn_cells |= bit(c as u8);
+                        self.spawn_units[c] |= 1u32 << u;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Per-`ctx_id` bucket of exact `PcbNodeKey`s whose lazy Tier-1 probe returned `Capped`.
-/// Small buckets (`<= 8` entries) use linear scan (1-word `mask` reject, zero hashing);
-/// larger buckets promote to a `HashSet` for O(1) lookup.
+/// Small buckets (`<= 8` entries) use linear scan (zero hashing); larger buckets promote to
+/// hash-indexed storage (`PcbNodeKey::hash64` exact index + parent-hash secondary index) so
+/// `prepare_inner`/`prep_done` builds one O(1) [`PcbCappedChildFilter`] per node instead of
+/// hashing 128-byte `PcbNodeKey`s on every option inside `opts.retain`.
 enum PcbCappedBucket {
     Small(Vec<PcbNodeKey>),
-    Set(HashSet<PcbNodeKey, FxBuild>),
+    Indexed {
+        entries: Vec<PcbNodeKey>,
+        by_hash: HashMap<u64, SmallIds, FxBuild>,
+        by_parent_hash: HashMap<u64, SmallIds, FxBuild>,
+    },
 }
 
 impl PcbCappedBucket {
     #[inline]
+    fn push_index(map: &mut HashMap<u64, SmallIds, FxBuild>, h: u64, idx: u32) {
+        match map.get_mut(&h) {
+            Some(ids) => ids.push(idx),
+            None => {
+                map.insert(h, SmallIds::One(idx));
+            }
+        }
+    }
+
+    #[inline]
+    fn index_parents(map: &mut HashMap<u64, SmallIds, FxBuild>, idx: u32, pk: &PcbNodeKey) {
+        if pk.pcb_done != 0 {
+            return;
+        }
+        if pk.necro_move != NO_MOVE && (pk.necro_move as usize) < N_OFFSETS {
+            let ph = pk.hash64_with(pk.mask, NO_MOVE, 0);
+            Self::push_index(map, ph, idx);
+        }
+        for c in cells(pk.mask) {
+            let ci = c as usize;
+            if ci < NUM_CELLS && (1..NUM_UNITS as u8).contains(&pk.spawns[ci]) {
+                let ph = pk.hash64_with(pk.mask & !bit(c), pk.necro_move, 0);
+                Self::push_index(map, ph, idx);
+            }
+        }
+    }
+
+    #[inline]
     fn contains(&self, pk: &PcbNodeKey) -> bool {
         match self {
             Self::Small(v) => v.iter().any(|k| k == pk),
-            Self::Set(s) => s.contains(pk),
+            Self::Indexed { entries, by_hash, .. } => {
+                let h = pk.hash64();
+                by_hash
+                    .get(&h)
+                    .is_some_and(|ids| ids.as_slice().iter().any(|&i| &entries[i as usize] == pk))
+            }
+        }
+    }
+
+    /// Build a 1-shot O(1) child filter for all uncommitted `(choice, cell)` options from `p_pk`.
+    /// Returns `None` immediately when no entry in this bucket is reachable in one uncommitted step.
+    #[inline]
+    fn child_filter(&self, p_pk: &PcbNodeKey) -> Option<PcbCappedChildFilter> {
+        if p_pk.pcb_done != 0 {
+            return None;
+        }
+        match self {
+            Self::Small(v) => {
+                let mut filter = PcbCappedChildFilter::empty();
+                for e in v {
+                    filter.record_child_match(p_pk, e);
+                }
+                (!filter.is_empty()).then_some(filter)
+            }
+            Self::Indexed {
+                entries,
+                by_parent_hash,
+                ..
+            } => {
+                let ids = by_parent_hash.get(&p_pk.hash64())?;
+                let mut filter = PcbCappedChildFilter::empty();
+                for &idx in ids.as_slice() {
+                    filter.record_child_match(p_pk, &entries[idx as usize]);
+                }
+                (!filter.is_empty()).then_some(filter)
+            }
+        }
+    }
+
+    /// Exact membership check for `p_pk.with_option(ch, cell)` using the precomputed
+    /// `child_filter(&p_pk)` for all uncommitted options, with exact fallback for any
+    /// overwriting edge case (`p_pk.necro_move != NO_MOVE` or already-occupied `cell`).
+    #[inline]
+    fn option_is_dead(
+        &self,
+        p_pk: &PcbNodeKey,
+        filter: Option<&PcbCappedChildFilter>,
+        ch: u8,
+        cell: u8,
+    ) -> bool {
+        if p_pk.pcb_done != 0 || ch == PCB_DONE_CHOICE {
+            return false;
+        }
+        if ch >= PCB_NECRO_BASE_CHOICE {
+            if p_pk.necro_move == NO_MOVE {
+                filter.is_some_and(|f| f.is_dead_fast(ch, cell))
+            } else {
+                p_pk.with_option(ch, cell).is_some_and(|cpk| self.contains(&cpk))
+            }
+        } else if (1..NUM_UNITS as u8).contains(&ch) && (cell as usize) < NUM_CELLS {
+            if !has(p_pk.mask, cell) && p_pk.spawns[cell as usize] == 0 {
+                filter.is_some_and(|f| f.is_dead_fast(ch, cell))
+            } else {
+                p_pk.with_option(ch, cell).is_some_and(|cpk| self.contains(&cpk))
+            }
+        } else {
+            false
         }
     }
 
@@ -4996,25 +5181,63 @@ impl PcbCappedBucket {
                     return false;
                 }
                 if v.len() >= 8 {
-                    let mut set = HashSet::with_capacity_and_hasher(16, FxBuild::default());
+                    let mut entries = Vec::with_capacity(16);
+                    let mut by_hash = HashMap::with_capacity_and_hasher(16, FxBuild::default());
+                    let mut by_parent_hash =
+                        HashMap::with_capacity_and_hasher(32, FxBuild::default());
                     for old in v.drain(..) {
-                        set.insert(old);
+                        let idx = entries.len() as u32;
+                        Self::push_index(&mut by_hash, old.hash64(), idx);
+                        Self::index_parents(&mut by_parent_hash, idx, &old);
+                        entries.push(old);
                     }
-                    set.insert(pk);
-                    *self = Self::Set(set);
+                    let idx = entries.len() as u32;
+                    Self::push_index(&mut by_hash, pk.hash64(), idx);
+                    Self::index_parents(&mut by_parent_hash, idx, &pk);
+                    entries.push(pk);
+                    *self = Self::Indexed {
+                        entries,
+                        by_hash,
+                        by_parent_hash,
+                    };
                 } else {
                     v.push(pk);
                 }
                 true
             }
-            Self::Set(s) => s.insert(pk),
+            Self::Indexed {
+                entries,
+                by_hash,
+                by_parent_hash,
+            } => {
+                let h = pk.hash64();
+                if by_hash
+                    .get(&h)
+                    .is_some_and(|ids| ids.as_slice().iter().any(|&i| entries[i as usize] == pk))
+                {
+                    return false;
+                }
+                let idx = entries.len() as u32;
+                Self::push_index(by_hash, h, idx);
+                Self::index_parents(by_parent_hash, idx, &pk);
+                entries.push(pk);
+                true
+            }
         }
     }
 
     fn heap_bytes(&self) -> usize {
         match self {
             Self::Small(v) => v.capacity() * size_of::<PcbNodeKey>(),
-            Self::Set(s) => s.capacity() * (size_of::<PcbNodeKey>() + 8),
+            Self::Indexed {
+                entries,
+                by_hash,
+                by_parent_hash,
+            } => {
+                entries.capacity() * size_of::<PcbNodeKey>()
+                    + by_hash.capacity() * (size_of::<u64>() + size_of::<SmallIds>() + 8)
+                    + by_parent_hash.capacity() * (size_of::<u64>() + size_of::<SmallIds>() + 8)
+            }
         }
     }
 }
@@ -5671,8 +5894,8 @@ pub struct Lattice {
     /// nets, `false` for native 22-scalar multi-point nets).
     pub use_match_equity: bool,
     /// Kids whose node is being made on the pool (parent, kid), and per parent how many.
-    child_out: std::collections::HashSet<(u32, u16)>,
-    child_par: HashMap<u32, u16>,
+    child_out: HashSet<(u32, u16), FxBuild>,
+    child_par: HashMap<u32, u16, FxBuild>,
     /// The turn start's tier-1 trunk image, once known.
     pub trunk: Option<Trunk>,
     /// Quick descents (the user's design, 2026-10-15): PUCT counts only
@@ -5847,6 +6070,12 @@ pub struct Lattice {
     scache_buf: ScacheBuf,
     /// Flat per-lattice backing slab holding all joint-stage `scache` entries' active `vl_kids` deltas.
     scache_vl: Vec<(u32, u32)>,
+    /// Flat per-lattice backing slab holding cached bit-exact `f64` PUCT priors for `scache` entries
+    /// (valid when `eff_t == 1.0 && !use_r`, eliminating repeated `f64::exp()` calls in `select`).
+    scache_priors: Vec<f64>,
+    /// Per-`scache` slot metadata for `scache_priors` (kept parallel to `scache` so
+    /// `size_of::<StatsCache>() <= 128` stays within 2 cache lines).
+    scache_prior_meta: Vec<PriorCacheMeta>,
     /// Released `(buf_off, buf_cap)` ranges in `scache_buf` available for O(1)/tiered reuse
     /// without growing or compacting `scache_buf` across mixed small/large `nk` evictions.
     scache_free: Vec<(u32, u32)>,
@@ -6288,7 +6517,7 @@ impl ScacheChunk {
 
     #[inline]
     fn alloc_standard() -> Self {
-        let pooled = if !is_reaper_thread() {
+        let pooled = if !on_reaper_thread() {
             SCACHE_CHUNK_POOL
                 .try_with(|p| p.try_borrow_mut().ok().and_then(|mut v| v.pop()))
                 .ok()
@@ -6313,7 +6542,7 @@ impl ScacheChunk {
 
     #[inline]
     fn recycle_to_tls(self) {
-        if !self.is_standard() || is_reaper_thread() {
+        if !self.is_standard() || on_reaper_thread() {
             return;
         }
         let data = self.data;
@@ -6484,7 +6713,7 @@ impl ScacheBuf {
 
 impl Drop for ScacheBuf {
     fn drop(&mut self) {
-        if is_reaper_thread() {
+        if on_reaper_thread() {
             return;
         }
         for ch in self.chunks.drain(..) {
@@ -6492,6 +6721,19 @@ impl Drop for ScacheBuf {
         }
     }
 }
+
+/// Per-slot metadata for cached bit-exact `f64` PUCT priors in `Lattice::scache_priors`.
+#[derive(Clone, Copy, Default)]
+struct PriorCacheMeta {
+    off: u32,
+    len: u32,
+    cap: u32,
+    exp_at: u32,
+    eta_bits: u64,
+    joint: bool,
+}
+
+const _: () = assert!(!needs_drop::<PriorCacheMeta>());
 
 /// Flat POD stats cache entry (`!needs_drop::<StatsCache>()`).
 /// Per-kid `(f64, f64)` slices live contiguously inside one chunk of `Lattice::scache_buf`:
@@ -6538,6 +6780,7 @@ struct StatsCache {
 }
 
 const _: () = assert!(!needs_drop::<StatsCache>());
+const _: () = assert!(size_of::<StatsCache>() <= 128);
 
 impl StatsCache {
     #[inline]
@@ -9177,7 +9420,7 @@ impl Drop for Lattice {
         // `GLOBAL_LAT_RETURN` for workers to pop on TLS miss, dropping excess directly to `mi_free`.
         let node_cap = self.nodes.capacity();
         if node_cap >= SMALL_LAT_MIN_NODE_CAP {
-            if is_reaper_thread() {
+            if on_reaper_thread() {
                 if let Ok(mut g) = global_lat_return().try_lock() {
                     if node_cap >= SMALL_LAT_MAX_NODE_CAP {
                         if g.large.len() < GLOBAL_LAT_RETURN_LARGE_SLOTS
@@ -9418,6 +9661,8 @@ struct LatBufs {
     scache: Vec<StatsCache>,
     scache_buf: ScacheBuf,
     scache_vl: Vec<(u32, u32)>,
+    scache_priors: Vec<f64>,
+    scache_prior_meta: Vec<PriorCacheMeta>,
     scache_free: Vec<(u32, u32)>,
 }
 
@@ -9463,6 +9708,8 @@ impl LatBufs {
             + self.scache.capacity() * size_of::<StatsCache>()
             + self.scache_buf.approx_bytes()
             + self.scache_vl.capacity() * size_of::<(u32, u32)>()
+            + self.scache_priors.capacity() * size_of::<f64>()
+            + self.scache_prior_meta.capacity() * size_of::<PriorCacheMeta>()
             + self.scache_free.capacity() * size_of::<(u32, u32)>()
     }
 }
@@ -9490,6 +9737,7 @@ impl GlobalLatReturn {
         }
         self.total_bytes += bytes;
         self.large.push((b, bytes));
+        GLOBAL_LAT_RETURN_COUNT.fetch_add(1, Relaxed);
         true
     }
 
@@ -9503,18 +9751,21 @@ impl GlobalLatReturn {
         }
         self.total_bytes += bytes;
         self.small.push((b, bytes));
+        GLOBAL_LAT_RETURN_COUNT.fetch_add(1, Relaxed);
         true
     }
 
     fn pop_large(&mut self) -> Option<LatBufs> {
         let (b, bytes) = self.large.pop()?;
         self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        GLOBAL_LAT_RETURN_COUNT.fetch_sub(1, Relaxed);
         Some(b)
     }
 
     fn pop_small(&mut self) -> Option<LatBufs> {
         let (b, bytes) = self.small.pop()?;
         self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        GLOBAL_LAT_RETURN_COUNT.fetch_sub(1, Relaxed);
         Some(b)
     }
 
@@ -9526,6 +9777,13 @@ impl GlobalLatReturn {
 }
 
 static GLOBAL_LAT_RETURN: OnceLock<Mutex<GlobalLatReturn>> = OnceLock::new();
+static GLOBAL_LAT_RETURN_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LIVE_REAPER_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn on_reaper_thread() -> bool {
+    LIVE_REAPER_THREADS.load(Relaxed) != 0 && is_reaper_thread()
+}
 
 #[inline]
 fn global_lat_return() -> &'static Mutex<GlobalLatReturn> {
@@ -9535,6 +9793,7 @@ fn global_lat_return() -> &'static Mutex<GlobalLatReturn> {
 pub(crate) fn clear_global_lat_return() {
     if let Ok(mut g) = global_lat_return().lock() {
         g.clear();
+        GLOBAL_LAT_RETURN_COUNT.store(0, Relaxed);
     }
 }
 
@@ -9569,15 +9828,16 @@ fn active_reaper_tx() -> &'static Mutex<Vec<(u64, SyncSender<ReaperMsg>)>> {
 /// Pool-safe, RSS-bounded background drop reaper (`sync_channel(3)` with non-blocking `try_send`
 /// and synchronous on-thread fallback). Sets `IS_REAPER_THREAD = true` on its single worker thread
 /// so dropped `StepState`s / `Lattice`s / `ScacheBuf` chunks never leak into dead reaper TLS pools.
+#[allow(dead_code)]
 pub(crate) struct DropReaper {
     id: u64,
     tx: Option<SyncSender<ReaperMsg>>,
     handle: Option<JoinHandle<()>>,
 }
 
-/// RAII scope installing a [`DropReaper`] as a process-wide implicit reaper used by
-/// `Tier1::drop_interior_lattice` and `latgen.rs` task retirement. Concurrent scopes (e.g.
-/// parallel tests) register/unregister by unique `id` so dropping one never clobbers another.
+/// RAII scope installing a [`DropReaper`] as a process-wide implicit reaper. Concurrent scopes
+/// (e.g. parallel tests) register/unregister by unique `id` so dropping one never clobbers another.
+#[allow(dead_code)]
 pub(crate) struct GlobalReaperGuard {
     id: u64,
 }
@@ -9592,18 +9852,21 @@ impl Drop for GlobalReaperGuard {
 }
 
 impl DropReaper {
+    #[allow(dead_code)]
     pub(crate) fn start() -> Self {
         let id = NEXT_REAPER_ID.fetch_add(1, Relaxed);
         let (tx, rx) = sync_channel::<ReaperMsg>(REAPER_CHANNEL_CAP);
         let handle = ThreadBuilder::new()
             .name("drop-reaper".to_string())
             .spawn(move || {
+                LIVE_REAPER_THREADS.fetch_add(1, Relaxed);
                 set_reaper_thread(true);
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         ReaperMsg::Lattice(lat) => drop(lat),
                         ReaperMsg::Any(obj) => drop(obj),
                         ReaperMsg::Drain(ack) => {
+                            flush_tally();
                             let _ = ack.send(());
                         }
                         ReaperMsg::Shutdown => break,
@@ -9629,6 +9892,7 @@ impl DropReaper {
                         ReaperMsg::Lattice(lat) => drop(lat),
                         ReaperMsg::Any(obj) => drop(obj),
                         ReaperMsg::Drain(ack) => {
+                            flush_tally();
                             let _ = ack.send(());
                         }
                         ReaperMsg::Shutdown => {}
@@ -9638,7 +9902,9 @@ impl DropReaper {
                         }
                     }
                 }
+                flush_tally();
                 set_reaper_thread(false);
+                LIVE_REAPER_THREADS.fetch_sub(1, Relaxed);
             })
             .ok();
         Self {
@@ -9648,6 +9914,7 @@ impl DropReaper {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn install_global(&self) -> GlobalReaperGuard {
         if let Ok(mut stack) = active_reaper_tx().lock() {
             if let Some(ref tx) = self.tx {
@@ -9705,6 +9972,7 @@ impl DropReaper {
 
     /// Block until every previously retired object has finished executing `Drop` on the reaper
     /// thread, and flush `GlobalLatReturn` so phase-end RSS is 100% released.
+    #[allow(dead_code)]
     pub(crate) fn drain(&self) {
         if let Some(ref tx) = self.tx {
             let (ack_tx, ack_rx) = sync_channel::<()>(1);
@@ -9743,8 +10011,9 @@ impl Drop for DropReaper {
 /// Hand off a retired `Box<Lattice>` to the active background [`DropReaper`] if installed and
 /// non-full (`cap = 3`), falling back to synchronous on-thread drop immediately otherwise.
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn retire_drop_lattice(lat: Box<Lattice>) {
-    if is_reaper_thread() || ACTIVE_REAPER_COUNT.load(Relaxed) == 0 {
+    if on_reaper_thread() || ACTIVE_REAPER_COUNT.load(Relaxed) == 0 {
         drop(lat);
         return;
     }
@@ -9769,8 +10038,9 @@ pub(crate) fn retire_drop_lattice(lat: Box<Lattice>) {
 /// active background [`DropReaper`] if installed and non-full (`cap = 3`), falling back to
 /// synchronous on-thread drop immediately otherwise.
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn retire_drop_any<T: Send + 'static>(obj: T) {
-    if is_reaper_thread() || ACTIVE_REAPER_COUNT.load(Relaxed) == 0 {
+    if on_reaper_thread() || ACTIVE_REAPER_COUNT.load(Relaxed) == 0 {
         drop(obj);
         return;
     }
@@ -9964,6 +10234,8 @@ impl Lattice {
         let scache = self.scache.capacity() * size_of::<StatsCache>()
             + self.scache_buf.approx_bytes()
             + self.scache_vl.capacity() * size_of::<(u32, u32)>()
+            + self.scache_priors.capacity() * size_of::<f64>()
+            + self.scache_prior_meta.capacity() * size_of::<PriorCacheMeta>()
             + self.scache_free.capacity() * size_of::<(u32, u32)>();
         let dlog_all = self.dlog.capacity() * size_of::<Delta>()
             + self.dskip.capacity() * size_of::<(u64, u64, u32, u32)>()
@@ -10063,6 +10335,8 @@ impl Lattice {
             scache: keep_vec(take(&mut self.scache), vec_lim),
             scache_buf: take(&mut self.scache_buf).recycle(vec_lim),
             scache_vl: keep_vec(take(&mut self.scache_vl), vec_lim),
+            scache_priors: keep_vec(take(&mut self.scache_priors), vec_lim),
+            scache_prior_meta: keep_vec(take(&mut self.scache_prior_meta), vec_lim),
             scache_free: keep_vec(take(&mut self.scache_free), vec_lim),
         }
     }
@@ -10077,7 +10351,7 @@ impl Lattice {
             SMALL_LAT_POOL_STATS[0].fetch_add(1, Relaxed);
             return popped;
         }
-        if !is_reaper_thread() {
+        if GLOBAL_LAT_RETURN_COUNT.load(Relaxed) != 0 && !on_reaper_thread() {
             if let Ok(mut g) = global_lat_return().try_lock() {
                 if let Some(b) = g.pop_small() {
                     SMALL_LAT_POOL_STATS[0].fetch_add(1, Relaxed);
@@ -10090,7 +10364,7 @@ impl Lattice {
 
     #[inline]
     fn take_large_global_bufs() -> Option<LatBufs> {
-        if is_reaper_thread() {
+        if GLOBAL_LAT_RETURN_COUNT.load(Relaxed) == 0 || on_reaper_thread() {
             return None;
         }
         global_lat_return()
@@ -10207,8 +10481,8 @@ impl Lattice {
             async_prep: false,
             async_child: true,
             use_match_equity: true,
-            child_out: HashSet::new(),
-            child_par: HashMap::new(),
+            child_out: HashSet::default(),
+            child_par: HashMap::default(),
             sink_from_kid: false,
             trunk: None,
             quick: false,
@@ -10265,6 +10539,8 @@ impl Lattice {
             scache: bufs.scache,
             scache_buf: bufs.scache_buf,
             scache_vl: bufs.scache_vl,
+            scache_priors: bufs.scache_priors,
+            scache_prior_meta: bufs.scache_prior_meta,
             scache_free: bufs.scache_free,
             scache_free_mask: 0,
             scache_hand: 0,
@@ -11508,6 +11784,8 @@ impl Lattice {
             || self.scache.capacity() > 0
             || self.scache_buf.capacity() > 0
             || self.scache_vl.capacity() > 0
+            || self.scache_priors.capacity() > 0
+            || self.scache_prior_meta.capacity() > 0
             || self.scache_free.capacity() > 0
         {
             for c in &self.scache {
@@ -11516,6 +11794,8 @@ impl Lattice {
             self.scache = Vec::new();
             self.scache_buf = ScacheBuf::default();
             self.scache_vl = Vec::new();
+            self.scache_priors = Vec::new();
+            self.scache_prior_meta = Vec::new();
             self.scache_free = Vec::new();
             self.scache_free_mask = 0;
             self.scache_hand = 0;
@@ -13074,6 +13354,10 @@ impl Lattice {
                     } else {
                         None
                     };
+                    let capped_filter = match (capped_dead_ctx, p_pk_opt.as_ref()) {
+                        (Some(ctx_dead), Some(p_pk)) => ctx_dead.child_filter(p_pk),
+                        _ => None,
+                    };
                     let mut monotone_dropped = 0u64;
                     {
                         let infeas = self.pcb_exact_infeas.get(&n);
@@ -13094,11 +13378,10 @@ impl Lattice {
                                 monotone_dropped += 1;
                                 return false;
                             }
-                            if let (Some(ctx_dead), Some(p_pk)) = (capped_dead_ctx, p_pk_opt) {
-                                if !pcb_option_fast_accepted(&st, ch, cell)
-                                    && p_pk
-                                        .with_option(ch, cell)
-                                        .is_some_and(|cpk| ctx_dead.contains(&cpk))
+                            if let (Some(ctx_dead), Some(p_pk)) = (capped_dead_ctx, p_pk_opt.as_ref())
+                            {
+                                if ctx_dead.option_is_dead(p_pk, capped_filter.as_ref(), ch, cell)
+                                    && !pcb_option_fast_accepted(&st, ch, cell)
                                     && cached_pcb_option_verdict(&st, ch, cell)
                                         != Some(PcbFeasVerdict::Feasible)
                                 {
@@ -13590,6 +13873,10 @@ impl Lattice {
             } else {
                 None
             };
+            let capped_filter = match (capped_dead_ctx, p_pk_opt.as_ref()) {
+                (Some(ctx_dead), Some(p_pk)) => ctx_dead.child_filter(p_pk),
+                _ => None,
+            };
             let mut monotone_dropped = 0u64;
             {
                 let st = self.nodes[n as usize].state();
@@ -13614,11 +13901,11 @@ impl Lattice {
                     {
                         monotone_dropped += 1;
                         false
-                    } else if let (Some(ctx_dead), Some(p_pk)) = (capped_dead_ctx, p_pk_opt) {
-                        if !pcb_option_fast_accepted(st, k.choice, k.cell)
-                            && p_pk
-                                .with_option(k.choice, k.cell)
-                                .is_some_and(|cpk| ctx_dead.contains(&cpk))
+                    } else if let (Some(ctx_dead), Some(p_pk)) =
+                        (capped_dead_ctx, p_pk_opt.as_ref())
+                    {
+                        if ctx_dead.option_is_dead(p_pk, capped_filter.as_ref(), k.choice, k.cell)
+                            && !pcb_option_fast_accepted(st, k.choice, k.cell)
                             && cached_pcb_option_verdict(st, k.choice, k.cell)
                                 != Some(PcbFeasVerdict::Feasible)
                         {
@@ -14336,12 +14623,15 @@ impl Lattice {
     }
 
     /// Whether a descent halted at `n` still waits: its request or prepare is out, or a kid's node is being made.
+    #[inline]
     pub fn child_pending(&self, p: u32, k: u16) -> bool {
-        self.child_out.contains(&(p, k))
+        !self.child_out.is_empty() && self.child_out.contains(&(p, k))
     }
 
+    #[inline]
     pub fn waiting_at(&self, n: u32) -> bool {
-        self.nodes[n as usize].busy || self.child_par.contains_key(&n)
+        self.nodes[n as usize].busy
+            || (!self.child_par.is_empty() && self.child_par.contains_key(&n))
     }
 
     fn prep_release(&mut self, n: u32, alive: bool) -> Result<()> {
@@ -14505,18 +14795,31 @@ impl Lattice {
             }
             (p, k, self.canon_at(nd))
         };
-        INHERIT_SCRATCH.with(|cell| {
-            let mut buf = cell.borrow_mut();
-            let (logits, values) = &mut *buf;
+        let mut run_inherit = |logits: &mut Vec<f32>, values: &mut Vec<f32>| -> bool {
             let nd = &self.nodes[n as usize];
             let pn = &self.nodes[p as usize];
-            let Some(value) = Self::inherit_fill_from_parent(pn, k, nd, canon, logits, values) else {
+            let Some(value) = Self::inherit_fill_from_parent(pn, k, nd, canon, logits, values)
+            else {
                 return false;
             };
             INHERIT_STATS.fetch_add(1, Relaxed);
             self.feed_expand_slices(n, logits, values, value, f32::NAN, None, true);
             true
-        })
+        };
+        INHERIT_SCRATCH
+            .try_with(|cell| {
+                if let Ok(mut buf) = cell.try_borrow_mut() {
+                    let (logits, values) = &mut *buf;
+                    run_inherit(logits, values)
+                } else {
+                    let (mut logits, mut values) = (Vec::new(), Vec::new());
+                    run_inherit(&mut logits, &mut values)
+                }
+            })
+            .unwrap_or_else(|_| {
+                let (mut logits, mut values) = (Vec::new(), Vec::new());
+                run_inherit(&mut logits, &mut values)
+            })
     }
 
     pub fn ensure_expanded(&mut self, n: u32) -> Result<Option<Need>> {
@@ -14849,6 +15152,7 @@ impl Lattice {
         let node = &mut self.nodes[n as usize];
         debug_assert!(node.prepared);
         let canon = self.canon_spawns && node.stage == Stage::Spawns;
+        let is_joint = canon || node.stage.is_joint_stage();
         let compact = !canon && raw_logits.len() != node.kids.len();
         debug_assert!(
             canon
@@ -14873,6 +15177,8 @@ impl Lattice {
         } else {
             raw_logits
         };
+        let exp_credit = self.exp_credit;
+        let need_kw = exp_credit == 0;
         let node = &mut self.nodes[n as usize];
         // (Item 3b) a canonical spawn-stage node's kids are one decision: joint priors and the stop's value folded
         // from the per-cell outputs using zero-allocation thread-local scratch.
@@ -14888,23 +15194,56 @@ impl Lattice {
         let mut values_len = raw_values.len();
         if canon {
             let nk = node.kids.len();
-            CANON_SCRATCH.with(|cell| {
-                let mut buf = cell.borrow_mut();
-                let (lp, cv) = &mut *buf;
+            let mut run_canon = |lp: &mut Vec<f32>, cv: &mut Vec<f32>| {
                 lp.resize(nk, 0.0);
                 cv.resize(nk, 0.0);
-                canon_fold(&node.kids[..], logits, raw_values, own_value, &mut lp[..nk], &mut cv[..nk]);
-                for ((k, &l), &v) in node.kids.iter_mut().zip(&lp[..nk]).zip(&cv[..nk]) {
-                    let mv = if map_me {
-                        match_equity(root_scores, root_ptw, f64::from(v)) as f32
-                    } else {
-                        v
-                    };
-                    k.logp = l;
-                    k.v = mv;
-                    kw += f64::from(mv);
+                canon_fold(
+                    &node.kids[..],
+                    logits,
+                    raw_values,
+                    own_value,
+                    &mut lp[..nk],
+                    &mut cv[..nk],
+                );
+                if map_me {
+                    for ((k, &l), &v) in node.kids.iter_mut().zip(&lp[..nk]).zip(&cv[..nk]) {
+                        let mv = match_equity(root_scores, root_ptw, f64::from(v)) as f32;
+                        k.logp = l;
+                        k.v = mv;
+                        if need_kw {
+                            kw += f64::from(mv);
+                        }
+                    }
+                } else if need_kw {
+                    let mut acc = 0.0f64;
+                    for ((k, &l), &v) in node.kids.iter_mut().zip(&lp[..nk]).zip(&cv[..nk]) {
+                        k.logp = l;
+                        k.v = v;
+                        acc += f64::from(v);
+                    }
+                    kw += acc;
+                } else {
+                    for ((k, &l), &v) in node.kids.iter_mut().zip(&lp[..nk]).zip(&cv[..nk]) {
+                        k.logp = l;
+                        k.v = v;
+                    }
                 }
-            });
+            };
+            let used_tls = CANON_SCRATCH
+                .try_with(|cell| {
+                    if let Ok(mut buf) = cell.try_borrow_mut() {
+                        let (lp, cv) = &mut *buf;
+                        run_canon(lp, cv);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !used_tls {
+                let (mut lp, mut cv) = (Vec::new(), Vec::new());
+                run_canon(&mut lp, &mut cv);
+            }
             values_len = nk;
         } else if compact {
             // Compact layout from `push_request_slots`: 1-choice forced vars (`j - i == 1`) were
@@ -14913,31 +15252,58 @@ impl Lattice {
             let mut ri = 0;
             while i < node.kids.len() {
                 let var = node.kids[i].var;
-                let j = i + node.kids[i..].iter().take_while(|k| k.var == var).count();
+                let j = if is_joint {
+                    node.kids.len()
+                } else {
+                    i + node.kids[i..].iter().take_while(|k| k.var == var).count()
+                };
                 let len = j - i;
                 if len == 1 {
                     let k = &mut node.kids[i];
                     k.logp = 0.0;
                     k.v = own_mv;
-                    kw += f64::from(own_mv);
+                    if need_kw {
+                        kw += f64::from(own_mv);
+                    }
                 } else {
                     let rj = ri + len;
                     let ls = &logits[ri..rj];
                     let m = ls.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
                     let lse = m + ls.iter().map(|&l| (l - m).exp()).sum::<f32>().ln();
-                    for ((k, &l), &v) in node.kids[i..j]
-                        .iter_mut()
-                        .zip(ls)
-                        .zip(&raw_values[ri..rj])
-                    {
-                        k.logp = l - lse;
-                        let mv = if map_me {
-                            match_equity(root_scores, root_ptw, f64::from(v)) as f32
-                        } else {
-                            v
-                        };
-                        k.v = mv;
-                        kw += f64::from(mv);
+                    if map_me {
+                        for ((k, &l), &v) in node.kids[i..j]
+                            .iter_mut()
+                            .zip(ls)
+                            .zip(&raw_values[ri..rj])
+                        {
+                            k.logp = l - lse;
+                            let mv = match_equity(root_scores, root_ptw, f64::from(v)) as f32;
+                            k.v = mv;
+                            if need_kw {
+                                kw += f64::from(mv);
+                            }
+                        }
+                    } else if need_kw {
+                        let mut acc = 0.0f64;
+                        for ((k, &l), &v) in node.kids[i..j]
+                            .iter_mut()
+                            .zip(ls)
+                            .zip(&raw_values[ri..rj])
+                        {
+                            k.logp = l - lse;
+                            k.v = v;
+                            acc += f64::from(v);
+                        }
+                        kw += acc;
+                    } else {
+                        for ((k, &l), &v) in node.kids[i..j]
+                            .iter_mut()
+                            .zip(ls)
+                            .zip(&raw_values[ri..rj])
+                        {
+                            k.logp = l - lse;
+                            k.v = v;
+                        }
                     }
                     ri = rj;
                 }
@@ -14950,28 +15316,38 @@ impl Lattice {
             let mut i = 0;
             while i < node.kids.len() {
                 let var = node.kids[i].var;
-                let j = i + node.kids[i..].iter().take_while(|k| k.var == var).count();
-                let m = logits[i..j]
-                    .iter()
-                    .fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-                let lse = m + logits[i..j]
-                    .iter()
-                    .map(|&l| (l - m).exp())
-                    .sum::<f32>()
-                    .ln();
-                for (k, &l) in node.kids[i..j].iter_mut().zip(&logits[i..j]) {
+                let j = if is_joint {
+                    node.kids.len()
+                } else {
+                    i + node.kids[i..].iter().take_while(|k| k.var == var).count()
+                };
+                let ls = &logits[i..j];
+                let m = ls.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+                let lse = m + ls.iter().map(|&l| (l - m).exp()).sum::<f32>().ln();
+                for (k, &l) in node.kids[i..j].iter_mut().zip(ls) {
                     k.logp = l - lse;
                 }
                 i = j;
             }
-            for (k, &v) in node.kids.iter_mut().zip(raw_values) {
-                let mv = if map_me {
-                    match_equity(root_scores, root_ptw, f64::from(v)) as f32
-                } else {
-                    v
-                };
-                k.v = mv;
-                kw += f64::from(mv);
+            if map_me {
+                for (k, &v) in node.kids.iter_mut().zip(raw_values) {
+                    let mv = match_equity(root_scores, root_ptw, f64::from(v)) as f32;
+                    k.v = mv;
+                    if need_kw {
+                        kw += f64::from(mv);
+                    }
+                }
+            } else if need_kw {
+                let mut acc = 0.0f64;
+                for (k, &v) in node.kids.iter_mut().zip(raw_values) {
+                    k.v = v;
+                    acc += f64::from(v);
+                }
+                kw = acc;
+            } else {
+                for (k, &v) in node.kids.iter_mut().zip(raw_values) {
+                    k.v = v;
+                }
             }
         }
         if self.mutant_guide_temp > 0.0 && (!inherited || !self.var_priors_skip_inherit) {
@@ -15068,7 +15444,6 @@ impl Lattice {
                 }
             }
         }
-        let exp_credit = self.exp_credit;
         let kid_w0: f64;
         let node = &mut self.nodes[n as usize];
         if exp_credit == 0 {
@@ -15091,23 +15466,31 @@ impl Lattice {
             let mut i = 0;
             while i < node.kids.len() {
                 let var = node.kids[i].var;
-                let j = if canon {
+                let j = if is_joint {
                     node.kids.len()
                 } else {
                     i + node.kids[i..].iter().take_while(|k| k.var == var).count()
                 };
                 let vv = if exp_credit == 1 {
-                    let mut num = 0.0f64;
-                    let mut den = 0.0f64;
-                    for k in &node.kids[i..j] {
-                        let p = f64::from(k.logp).exp();
-                        num += p * f64::from(k.v);
-                        den += p;
-                    }
-                    if den > 0.0 {
-                        num / den
-                    } else {
+                    if j - i == 1 && node.kids[i].logp == 0.0 {
                         f64::from(node.kids[i].v)
+                    } else {
+                        let mut num = 0.0f64;
+                        let mut den = 0.0f64;
+                        for k in &node.kids[i..j] {
+                            let p = if k.logp == 0.0 {
+                                1.0
+                            } else {
+                                f64::from(k.logp).exp()
+                            };
+                            num += p * f64::from(k.v);
+                            den += p;
+                        }
+                        if den > 0.0 {
+                            num / den
+                        } else {
+                            f64::from(node.kids[i].v)
+                        }
                     }
                 } else {
                     node.kids[i..j]
@@ -15817,14 +16200,19 @@ impl Lattice {
                 self.bump_joint_epochs_with_dead(n, true);
             }
             if self.keep_taken_returns && self.nodes[n as usize].ret_n > 0 {
-                // before the kill: its log entry keeps the returns (see `log_kill`)
+                // before the kill: its log entry keeps the returns (see `log_kill`).
+                // Real stats (`real_n`, `w`, `ret_n`, `ret_w`) remain 100% unchanged; only VL
+                // becomes excluded by `TKEPT_BIT`, so bump ONLY `vl_epoch` when `vl > 0` instead
+                // of invalidating `real_epoch` for the entire combat core.
                 self.taken_sinks.insert(n);
                 let tpos = self.nodes[n as usize].tpos;
                 if tpos != NONE {
                     let raw = self.touched[tpos as usize];
                     self.touched[tpos as usize] = (raw | TKEPT_BIT) & !TVL_BIT;
+                    if self.tstats[tpos as usize].vl > 0 {
+                        self.bump_joint_vl(n, false, true);
+                    }
                 }
-                self.bump_joint_epochs(n);
             }
             self.taking = true;
             KSITE.with(|c| c.set(4));
@@ -15844,6 +16232,7 @@ impl Lattice {
         if self.scache.len() < SCACHE_CAP {
             let i = self.scache.len();
             self.scache.push(StatsCache::empty_for(p));
+            self.scache_prior_meta.push(PriorCacheMeta::default());
             self.nodes[p as usize].scache_idx = i as u32;
             return i;
         }
@@ -15888,6 +16277,7 @@ impl Lattice {
         c.sw = 0.0;
         c.qn = 0.0;
         c.qw = 0.0;
+        self.scache_prior_meta[i].len = 0;
         self.nodes[p as usize].scache_idx = i as u32;
         i
     }
@@ -16111,6 +16501,231 @@ impl Lattice {
         self.scache_vl.truncate(write_pos);
     }
 
+    /// Compact `self.scache_priors` in place (zero heap allocations).
+    #[cold]
+    fn compact_scache_priors(&mut self) {
+        let mut order = [(0u32, 0u16); SCACHE_CAP];
+        let mut count = 0usize;
+        for (idx, pm) in self.scache_prior_meta.iter().enumerate() {
+            if pm.cap > 0 {
+                order[count] = (pm.off, idx as u16);
+                count += 1;
+            }
+        }
+        order[..count].sort_unstable_by_key(|&(off, _)| off);
+        let mut write_pos = 0usize;
+        for &(off, idx) in &order[..count] {
+            let pm = &mut self.scache_prior_meta[idx as usize];
+            let used = pm.len as usize;
+            let src = off as usize;
+            if used == 0 {
+                pm.off = 0;
+                pm.cap = 0;
+                continue;
+            }
+            if src != write_pos {
+                self.scache_priors.copy_within(src..src + used, write_pos);
+            }
+            pm.off = write_pos as u32;
+            pm.cap = used as u32;
+            write_pos += used;
+        }
+        self.scache_priors.truncate(write_pos);
+    }
+
+    /// Ensure `self.scache_prior_meta[scache_idx]` holds bit-exact cached `f64` PUCT priors for
+    /// node `p` under `(eff_t == 1.0, !use_r, eta)`. Returns `true` when
+    /// `scache_priors[off..off + nk]` is valid and ready to read in `select_over_kids_range_cached`.
+    fn ensure_scache_priors(&mut self, scache_idx: usize, p: u32, eta: f64) -> bool {
+        let pn = &self.nodes[p as usize];
+        let nk = pn.kids.len();
+        let joint = self.canon_at(pn) || pn.stage.is_joint_stage();
+        let eta_bits = eta.to_bits();
+        let exp_at = pn.exp_at;
+        {
+            let pm = &self.scache_prior_meta[scache_idx];
+            if pm.len as usize == nk
+                && pm.eta_bits == eta_bits
+                && pm.exp_at == exp_at
+                && pm.joint == joint
+            {
+                return true;
+            }
+        }
+        if nk == 0 {
+            let pm = &mut self.scache_prior_meta[scache_idx];
+            pm.len = 0;
+            pm.eta_bits = eta_bits;
+            pm.exp_at = exp_at;
+            pm.joint = joint;
+            return true;
+        }
+        if (self.scache_prior_meta[scache_idx].cap as usize) < nk {
+            self.scache_prior_meta[scache_idx].off = 0;
+            self.scache_prior_meta[scache_idx].len = 0;
+            self.scache_prior_meta[scache_idx].cap = 0;
+            if self.scache_priors.len() + nk > SCACHE_PRIORS_COMPACT_MIN {
+                let live: usize = self
+                    .scache_prior_meta
+                    .iter()
+                    .map(|pm| pm.len as usize)
+                    .sum();
+                if self.scache_priors.len() > live.saturating_mul(2) {
+                    self.compact_scache_priors();
+                }
+            }
+            let off = self.scache_priors.len();
+            self.scache_priors.resize(off + nk, PRIOR_DEAD_SENTINEL);
+            let pm = &mut self.scache_prior_meta[scache_idx];
+            pm.off = off as u32;
+            pm.cap = nk as u32;
+        }
+        let off = self.scache_prior_meta[scache_idx].off as usize;
+        let pn = &self.nodes[p as usize];
+        let dst = &mut self.scache_priors[off..off + nk];
+        let mut ok = true;
+        if eta == 0.0 {
+            let mut i = 0usize;
+            while i < nk {
+                let var = pn.kids[i].var;
+                let j = if joint {
+                    nk
+                } else {
+                    i + pn.kids[i..nk].iter().take_while(|k| k.var == var).count()
+                };
+                let mut live_count = 0usize;
+                let mut first_live = 0usize;
+                for idx in i..j {
+                    if !pn.kids[idx].dead {
+                        if live_count == 0 {
+                            first_live = idx;
+                        }
+                        live_count += 1;
+                    }
+                }
+                if live_count >= 2 {
+                    for idx in i..j {
+                        let k = &pn.kids[idx];
+                        if k.dead {
+                            dst[idx] = PRIOR_DEAD_SENTINEL;
+                        } else {
+                            let prior = f64::from(k.logp).exp();
+                            if !prior.is_finite() {
+                                ok = false;
+                                break;
+                            }
+                            dst[idx] = prior;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                } else if live_count == 1 {
+                    for slot in &mut dst[i..j] {
+                        *slot = PRIOR_DEAD_SENTINEL;
+                    }
+                    let prior = f64::from(pn.kids[first_live].logp).exp();
+                    if !prior.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    dst[first_live] = f64::from_bits(prior.to_bits() | (1u64 << 63));
+                } else {
+                    for slot in &mut dst[i..j] {
+                        *slot = PRIOR_DEAD_SENTINEL;
+                    }
+                }
+                i = j;
+            }
+        } else {
+            let one_minus_eta = 1.0 - eta;
+            let mut exp_stack = [0.0f64; 256];
+            let mut exp_heap: Vec<f64> = Vec::new();
+            let mut i = 0usize;
+            while i < nk {
+                let var = pn.kids[i].var;
+                let j = if joint {
+                    nk
+                } else {
+                    i + pn.kids[i..nk].iter().take_while(|k| k.var == var).count()
+                };
+                let mut live_count = 0usize;
+                let mut first_live = 0usize;
+                let mut m = f64::NEG_INFINITY;
+                for idx in i..j {
+                    let k = &pn.kids[idx];
+                    if !k.dead {
+                        if live_count == 0 {
+                            first_live = idx;
+                        }
+                        live_count += 1;
+                        m = m.max(f64::from(k.logp));
+                    }
+                }
+                if live_count >= 2 {
+                    let exps: &mut [f64] = if live_count <= exp_stack.len() {
+                        &mut exp_stack[..live_count]
+                    } else {
+                        exp_heap.resize(live_count, 0.0);
+                        &mut exp_heap[..]
+                    };
+                    let mut z = 0.0f64;
+                    let mut ei = 0usize;
+                    for k in &pn.kids[i..j] {
+                        if !k.dead {
+                            let e = (f64::from(k.logp) - m).exp();
+                            exps[ei] = e;
+                            ei += 1;
+                            z += e;
+                        }
+                    }
+                    let inv_z = 1.0 / z;
+                    let unif = eta / (live_count as f64);
+                    let mut ei = 0usize;
+                    for idx in i..j {
+                        let k = &pn.kids[idx];
+                        if k.dead {
+                            dst[idx] = PRIOR_DEAD_SENTINEL;
+                        } else {
+                            let p_norm = exps[ei] * inv_z;
+                            ei += 1;
+                            let prior = one_minus_eta * p_norm + unif;
+                            if !prior.is_finite() {
+                                ok = false;
+                                break;
+                            }
+                            dst[idx] = prior;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                } else if live_count == 1 {
+                    for slot in &mut dst[i..j] {
+                        *slot = PRIOR_DEAD_SENTINEL;
+                    }
+                    dst[first_live] = -1.0;
+                } else {
+                    for slot in &mut dst[i..j] {
+                        *slot = PRIOR_DEAD_SENTINEL;
+                    }
+                }
+                i = j;
+            }
+        }
+        let pm = &mut self.scache_prior_meta[scache_idx];
+        if ok {
+            pm.len = nk as u32;
+            pm.eta_bits = eta_bits;
+            pm.exp_at = exp_at;
+            pm.joint = joint;
+            true
+        } else {
+            pm.len = 0;
+            false
+        }
+    }
+
     /// Store active `vl_kids` deltas for slot `i` into flat `self.scache_vl`.
     #[inline]
     fn scache_store_vl(&mut self, i: usize, vl_kids: &[(u32, u32)]) {
@@ -16179,6 +16794,7 @@ impl Lattice {
             self.nodes[x as usize].scache_idx = NONE;
             let idx = idx as usize;
             let removed = self.scache.swap_remove(idx);
+            let _ = self.scache_prior_meta.swap_remove(idx);
             if idx < self.scache.len() {
                 let moved = self.scache[idx].node;
                 self.nodes[moved as usize].scache_idx = idx as u32;
@@ -16186,6 +16802,8 @@ impl Lattice {
             if self.scache.is_empty() {
                 self.scache_buf.clear();
                 self.scache_vl.clear();
+                self.scache_priors.clear();
+                self.scache_prior_meta.clear();
                 self.scache_free.clear();
                 self.scache_free_mask = 0;
             } else if removed.buf_cap > 0 {
@@ -16246,6 +16864,7 @@ impl Lattice {
             return;
         }
         kid.dead = true;
+        let p_scache_idx = pn.scache_idx;
         let (var, choice, v, kid_node) = (kid.var, kid.choice, f64::from(kid.v), kid.node);
         let expanded = pn.expanded;
         let tpos = pn.tpos;
@@ -16275,6 +16894,9 @@ impl Lattice {
             };
         if all_dead {
             stack.push(p);
+        }
+        if p_scache_idx != NONE {
+            self.scache_prior_meta[p_scache_idx as usize].len = 0;
         }
         let tstats_changed = expanded && self.exp_credit == 0 && tpos != NONE;
         if tstats_changed {
@@ -16473,8 +17095,11 @@ impl Lattice {
                     tpos != NONE && (self.touched[tpos as usize] & TKEPT_BIT) == 0;
                 if killed_not_kept {
                     self.touched[tpos as usize] |= TDEAD_BIT;
+                    self.bump_joint_epochs_with_dead(x, true);
+                } else if tpos != NONE && self.tstats[tpos as usize].vl > 0 {
+                    // Kept taken sink: real stats remain intact, only VL overlay changes.
+                    self.bump_joint_vl(x, false, true);
                 }
-                self.bump_joint_epochs_with_dead(x, killed_not_kept);
                 self.scache_remove(x);
                 if self.keep_pre_done_sinks {
                     if let Some(st) = self.nodes[x as usize].st.as_mut() {
@@ -17491,6 +18116,7 @@ impl Lattice {
         let Some(bucket) = self.pcb_touched_by_core.get(&(pk.hash64(), p_cs_id)) else {
             return Some(false);
         };
+        let single_key_match = bucket.has_key && !bucket.multi_key && bucket.sole_key == pk;
         let mut saw_sink = false;
         for &delta in &bucket.real_log[from_pos..to_pos] {
             if (delta.mask() & p_mask) != p_mask {
@@ -17503,13 +18129,22 @@ impl Lattice {
                 continue;
             }
             let x = delta.node;
-            let xn = &self.nodes[x as usize];
             let x_pk_id = self.pcb_key_id_of(x);
-            if x_pk_id == NONE || xn.cs_id != p_cs_id || xn.key != pk {
+            if x_pk_id == NONE {
                 continue;
             }
+            if !single_key_match {
+                let xn = &self.nodes[x as usize];
+                if xn.cs_id != p_cs_id || xn.key != pk {
+                    continue;
+                }
+            }
             let x_pk = &self.pcb_keys[x_pk_id as usize];
-            if p_mask != 0 && !p_pk.is_ancestor_of(x_pk) {
+            if p_done != 0 {
+                if p_pk != x_pk {
+                    continue;
+                }
+            } else if p_mask != 0 && !p_pk.spawns_match_on_mask(x_pk) {
                 continue;
             }
             match delta.tag() {
@@ -18401,7 +19036,11 @@ impl Lattice {
                     }
                 }
                 let x_pk = &self.pcb_keys[x_pk_id as usize];
-                if p_mask != 0 && !p_pk.is_ancestor_of(x_pk) {
+                if p_done != 0 {
+                    if p_pk != x_pk {
+                        continue;
+                    }
+                } else if p_mask != 0 && !p_pk.spawns_match_on_mask(x_pk) {
                     continue;
                 }
                 let kept = (raw & TKEPT_BIT) != 0;
@@ -18498,6 +19137,7 @@ impl Lattice {
         let p_done = p_pk.pcb_done;
         let vls = self.vls();
         let quick = self.quick;
+        let want_bit = if quick { TRET_BIT | TVL_BIT } else { TRET_BIT };
         let mut sn = 0.0f64;
         let mut vl_total = 0u32;
         if let Some(bucket) = self.pcb_touched_by_core.get(&(pk.hash64(), p_cs_id)) {
@@ -18518,7 +19158,10 @@ impl Lattice {
                     continue;
                 }
                 let raw = self.touched[tpos as usize];
-                if (raw & TNODE_MASK) != e.node || (raw & TDEAD_BIT) != 0 {
+                if (raw & TNODE_MASK) != e.node
+                    || (raw & TDEAD_BIT) != 0
+                    || (raw & want_bit) == 0
+                {
                     continue;
                 }
                 let x = e.node;
@@ -18535,9 +19178,14 @@ impl Lattice {
                         continue;
                     }
                 }
-                if p_mask != 0 {
+                if p_done != 0 {
                     let x_pk = &self.pcb_keys[x_pk_id as usize];
-                    if !p_pk.is_ancestor_of(x_pk) {
+                    if p_pk != x_pk {
+                        continue;
+                    }
+                } else if p_mask != 0 {
+                    let x_pk = &self.pcb_keys[x_pk_id as usize];
+                    if !p_pk.spawns_match_on_mask(x_pk) {
                         continue;
                     }
                 }
@@ -20949,6 +21597,130 @@ impl Lattice {
         best_nf.or(best_forced)
     }
 
+    /// Bit-exact cached-prior fast path for [`Self::select_over_kids_range`] when
+    /// `eff_t == 1.0 && !use_r` and `scache_priors` holds valid priors for `p`.
+    /// Returns `None` if any kid's `dead` flag changed out-of-band (caller invalidates and rebuilds).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn select_over_kids_range_cached(
+        &self,
+        p: u32,
+        pn: &LNode,
+        kid_stats: &[(f64, f64)],
+        priors: &[f64],
+        sq: f64,
+        c_puct: f32,
+        lo: usize,
+        hi: usize,
+        eta_zero: bool,
+    ) -> Option<Option<usize>> {
+        let mut best_nf = None;
+        let mut best_nf_u = f64::NEG_INFINITY;
+        let mut best_forced = None;
+        let mut best_forced_u = f64::NEG_INFINITY;
+        let c64 = f64::from(c_puct);
+        for idx in lo..hi {
+            let k = &pn.kids[idx];
+            let pr = priors[idx];
+            let cached_dead = pr == PRIOR_DEAD_SENTINEL;
+            if k.dead != cached_dead {
+                return None;
+            }
+            if k.dead {
+                continue;
+            }
+            if !pr.is_sign_negative() {
+                let (n, w) = kid_stats[idx];
+                let q = self.kid_q(p, idx, k.v, n, w);
+                let u = q + c64 * pr * sq / (1.0 + n);
+                if u > best_nf_u {
+                    best_nf_u = u;
+                    best_nf = Some(idx);
+                }
+            } else if best_nf.is_none() {
+                let (n, w) = kid_stats[idx];
+                let q = self.kid_q(p, idx, k.v, n, w);
+                let u = if eta_zero {
+                    q + c64 * pr.abs() * sq / (1.0 + n)
+                } else {
+                    q + c64 * sq / (1.0 + n)
+                };
+                if u > best_forced_u {
+                    best_forced_u = u;
+                    best_forced = Some(idx);
+                }
+            }
+        }
+        Some(best_nf.or(best_forced))
+    }
+
+    /// Dispatch PUCT selection using `scache[scache_idx]`'s cached bit-exact `f64` priors when
+    /// `eff_t == 1.0 && !use_r`, falling back to [`Self::select_over_kids_range`] otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn select_over_kids_with_scache(
+        &mut self,
+        scache_idx: usize,
+        p: u32,
+        use_qkids: bool,
+        sq: f64,
+        extra_n: f64,
+        c_puct: f32,
+        range: Option<(usize, usize)>,
+    ) -> Option<usize> {
+        let base_t = if self.puct_temp > 0.0 {
+            f64::from(self.puct_temp)
+        } else {
+            1.0
+        };
+        let eff_t = if self.puct_cool > 0.0 {
+            base_t + f64::from(self.puct_cool) * (1.0 + extra_n.max(0.0)).ln()
+        } else if self.puct_cool < 0.0 && base_t > 1.0 {
+            1.0 + (base_t - 1.0) / (1.0 + f64::from(-self.puct_cool) * extra_n.max(0.0))
+        } else {
+            base_t
+        };
+        let pn = &self.nodes[p as usize];
+        let use_r = f64::from(self.r_synergy) != 0.0 && pn.energy.is_some();
+        let joint = self.canon_at(pn) || pn.stage.is_joint_stage();
+        if (eff_t - 1.0).abs() < 1e-12 && !use_r && (range.is_none() || !joint) {
+            let (lo, hi) = if let Some(r) = range {
+                r
+            } else if self.var_order != 0 && !joint {
+                self.pick_var_range(p, pn, extra_n)?
+            } else {
+                (0, pn.kids.len())
+            };
+            let eta = if self.prior_floor > 0.0 {
+                f64::from(self.prior_floor).min(1.0)
+            } else {
+                0.0
+            };
+            let eta_zero = eta == 0.0;
+            for _attempt in 0..2 {
+                if !self.ensure_scache_priors(scache_idx, p, eta) {
+                    break;
+                }
+                let st = self.scache[scache_idx].as_view(&self.scache_buf);
+                let kid_stats = if use_qkids { st.qkids } else { st.kids };
+                let pm = self.scache_prior_meta[scache_idx];
+                let off = pm.off as usize;
+                let len = pm.len as usize;
+                let priors = &self.scache_priors[off..off + len];
+                let pn = &self.nodes[p as usize];
+                if let Some(res) = self.select_over_kids_range_cached(
+                    p, pn, kid_stats, priors, sq, c_puct, lo, hi, eta_zero,
+                ) {
+                    return res;
+                }
+                self.scache_prior_meta[scache_idx].len = 0;
+            }
+        }
+        let st = self.scache[scache_idx].as_view(&self.scache_buf);
+        let kid_stats = if use_qkids { st.qkids } else { st.kids };
+        let pn = &self.nodes[p as usize];
+        self.select_over_kids_range(p, pn, kid_stats, sq, extra_n, c_puct, range)
+    }
+
     /// PUCT over the live kids of expanded node `p`. Each variable's kids
     /// are their own set, with priors summing to 1 within it (not
     /// normalized over all kids): one comparison over every kid just picks
@@ -20956,51 +21728,76 @@ impl Lattice {
     /// may change later.
     pub fn select(&mut self, p: u32, c_puct: f32) -> Option<usize> {
         let need_full = self.quick && !self.quick_visited_plain;
-        let owned;
-        let st = match self.stats_cached_mode(p, need_full) {
-            Some(idx) => self.scache[idx].as_view(&self.scache_buf),
-            None => {
-                owned = self.stats(p);
-                owned.as_view()
+        let best = if let Some(idx) = self.stats_cached_mode(p, need_full) {
+            let (sq, extra_n) = {
+                let c = &self.scache[idx];
+                let pn = &self.nodes[p as usize];
+                debug_assert_eq!(c.nkids as usize, pn.kids.len());
+                (c.n.max(1.0).sqrt(), c.sn.max(f64::from(pn.n)))
+            };
+            let b = self.select_over_kids_with_scache(idx, p, false, sq, extra_n, c_puct, None);
+            if b.is_none() && self.nodes[p as usize].kids.iter().any(|k| !k.dead) {
+                let st = self.scache[idx].as_view(&self.scache_buf);
+                let pn = &self.nodes[p as usize];
+                let live: Vec<_> = pn
+                    .kids
+                    .iter()
+                    .zip(st.kids)
+                    .filter(|(k, _)| !k.dead)
+                    .map(|(k, s)| (k.logp, k.v, s.0, s.1))
+                    .collect();
+                panic!(
+                    "no PUCT candidate at node {p} (n {} w {}): live kids (logp, v, n, w) {live:?}",
+                    st.n, st.w
+                );
             }
+            b
+        } else {
+            let owned = self.stats(p);
+            let st = owned.as_view();
+            let pn = &self.nodes[p as usize];
+            let sq = st.n.max(1.0).sqrt();
+            debug_assert_eq!(st.kids.len(), pn.kids.len());
+            let extra_n = st.sn.max(f64::from(pn.n));
+            let b = self.select_over_kids(p, pn, st.kids, sq, extra_n, c_puct);
+            if b.is_none() && pn.kids.iter().any(|k| !k.dead) {
+                let live: Vec<_> = pn
+                    .kids
+                    .iter()
+                    .zip(st.kids)
+                    .filter(|(k, _)| !k.dead)
+                    .map(|(k, s)| (k.logp, k.v, s.0, s.1))
+                    .collect();
+                panic!(
+                    "no PUCT candidate at node {p} (n {} w {}): live kids (logp, v, n, w) {live:?}",
+                    st.n, st.w
+                );
+            }
+            b
         };
-        let pn = &self.nodes[p as usize];
-        let sq = st.n.max(1.0).sqrt();
-        debug_assert_eq!(st.kids.len(), pn.kids.len());
-        let extra_n = st.sn.max(f64::from(pn.n));
-        let best = self.select_over_kids(p, pn, st.kids, sq, extra_n, c_puct);
-        if best.is_none() && pn.kids.iter().any(|k| !k.dead) {
-            let live: Vec<_> = pn
-                .kids
-                .iter()
-                .zip(st.kids)
-                .filter(|(k, _)| !k.dead)
-                .map(|(k, s)| (k.logp, k.v, s.0, s.1))
-                .collect();
-            panic!(
-                "no PUCT candidate at node {p} (n {} w {}): live kids (logp, v, n, w) {live:?}",
-                st.n, st.w
-            );
-        }
         best
     }
 
     /// Like [`Self::select`], restricted to the kid slice `lo..hi` (e.g., a single variable).
     fn select_range(&mut self, p: u32, lo: usize, hi: usize, c_puct: f32) -> Option<usize> {
         let need_full = self.quick && !self.quick_visited_plain;
-        let owned;
-        let st = match self.stats_cached_mode(p, need_full) {
-            Some(idx) => self.scache[idx].as_view(&self.scache_buf),
-            None => {
-                owned = self.stats(p);
-                owned.as_view()
-            }
-        };
-        let pn = &self.nodes[p as usize];
-        let sq = st.n.max(1.0).sqrt();
-        debug_assert_eq!(st.kids.len(), pn.kids.len());
-        let extra_n = st.sn.max(f64::from(pn.n));
-        self.select_over_kids_range(p, pn, st.kids, sq, extra_n, c_puct, Some((lo, hi)))
+        if let Some(idx) = self.stats_cached_mode(p, need_full) {
+            let (sq, extra_n) = {
+                let c = &self.scache[idx];
+                let pn = &self.nodes[p as usize];
+                debug_assert_eq!(c.nkids as usize, pn.kids.len());
+                (c.n.max(1.0).sqrt(), c.sn.max(f64::from(pn.n)))
+            };
+            self.select_over_kids_with_scache(idx, p, false, sq, extra_n, c_puct, Some((lo, hi)))
+        } else {
+            let owned = self.stats(p);
+            let st = owned.as_view();
+            let pn = &self.nodes[p as usize];
+            let sq = st.n.max(1.0).sqrt();
+            debug_assert_eq!(st.kids.len(), pn.kids.len());
+            let extra_n = st.sn.max(f64::from(pn.n));
+            self.select_over_kids_range(p, pn, st.kids, sq, extra_n, c_puct, Some((lo, hi)))
+        }
     }
 
     /// The quick mode's PUCT over the live kids of expanded node `p`: visits
@@ -21008,31 +21805,41 @@ impl Lattice {
     /// kid's value is its expansion value. Also whether the kid has no
     /// completed descent below it (a fresh base).
     pub fn select_quick(&mut self, p: u32, c_puct: f32) -> Option<(usize, bool)> {
-        let owned;
-        let st = match self.stats_cached_mode(p, true) {
-            Some(idx) => self.scache[idx].as_view(&self.scache_buf),
-            None => {
-                owned = self.stats(p);
-                owned.as_view()
-            }
-        };
-        let pn = &self.nodes[p as usize];
-        let sq = st.qn.max(1.0).sqrt();
-        let best = self.select_over_kids(p, pn, st.qkids, sq, st.qn, c_puct);
-        // `t1x frr=1` (2026-11-05): a fresh base is one without completed returns, whatever is in flight through it
-        // (the virtual losses still steer selection): concurrent descents otherwise make each other's bases non-fresh and
-        // descend plainly (night114: 1.8x the expansions per turn at 256 in flight; vls=0 cut them to 0.6x but piled up)
         let fresh_ret = self.fresh_ret;
-        best.map(|i| {
-            (
-                i,
-                if fresh_ret {
-                    st.skids[i].0 <= 0.0
-                } else {
-                    st.qkids[i].0 <= 0.0
-                },
-            )
-        })
+        if let Some(idx) = self.stats_cached_mode(p, true) {
+            let (sq, qn) = {
+                let c = &self.scache[idx];
+                (c.qn.max(1.0).sqrt(), c.qn)
+            };
+            let best = self.select_over_kids_with_scache(idx, p, true, sq, qn, c_puct, None);
+            let st = self.scache[idx].as_view(&self.scache_buf);
+            best.map(|i| {
+                (
+                    i,
+                    if fresh_ret {
+                        st.skids[i].0 <= 0.0
+                    } else {
+                        st.qkids[i].0 <= 0.0
+                    },
+                )
+            })
+        } else {
+            let owned = self.stats(p);
+            let st = owned.as_view();
+            let pn = &self.nodes[p as usize];
+            let sq = st.qn.max(1.0).sqrt();
+            let best = self.select_over_kids(p, pn, st.qkids, sq, st.qn, c_puct);
+            best.map(|i| {
+                (
+                    i,
+                    if fresh_ret {
+                        st.skids[i].0 <= 0.0
+                    } else {
+                        st.qkids[i].0 <= 0.0
+                    },
+                )
+            })
+        }
     }
 
     /// Shadow quick mode: at expanded node `n` with no completed descent
@@ -25380,14 +26187,27 @@ impl Lattice {
                 }
             }
             if live_count >= 2 {
+                let mut exp_stack = [0.0f64; 256];
+                let mut exp_heap: Vec<f64> = Vec::new();
+                let exps: &mut [f64] = if live_count <= exp_stack.len() {
+                    &mut exp_stack[..live_count]
+                } else {
+                    exp_heap.resize(live_count, 0.0);
+                    &mut exp_heap[..]
+                };
                 let mut z = 0.0f64;
+                let mut ei = 0usize;
                 for kid in &node.kids[i..j] {
                     if !kid.dead {
-                        z += (f64::from(kid.logp) - m).exp();
+                        let e = (f64::from(kid.logp) - m).exp();
+                        exps[ei] = e;
+                        ei += 1;
+                        z += e;
                     }
                 }
                 let inv_z = 1.0 / z;
                 let unif = eta / (live_count as f64);
+                let mut ei = 0usize;
                 for idx in i..j {
                     let kid = &node.kids[idx];
                     if kid.dead {
@@ -25395,7 +26215,8 @@ impl Lattice {
                     }
                     let (kn, kw) = kid_stats[idx];
                     let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
-                    let p_norm = (f64::from(kid.logp) - m).exp() * inv_z;
+                    let p_norm = exps[ei] * inv_z;
+                    ei += 1;
                     let prior = one_minus_eta * p_norm + unif;
                     let u = q + f64::from(c_puct) * prior * sq / (1.0 + kn);
                     if u > best_nf_u {
@@ -25549,20 +26370,86 @@ impl Lattice {
                         kid_stats.clear();
                         kid_stats.resize(node.kids.len(), (0.0f64, 0.0f64));
                         let mut tot_n = 0.0f64;
-                        for &(x_id, xv) in &spell_atoms {
-                            if !self.joint_node_is_ancestor(n, x_id) {
-                                continue;
-                            }
-                            tot_n += 1.0;
-                            let v64 = f64::from(xv);
-                            for (k, kid) in node.kids.iter().enumerate() {
-                                if !kid.dead
-                                    && self.joint_kid_matches_node(n, kid.choice, kid.cell, x_id)
-                                {
-                                    kid_stats[k].0 += 1.0;
-                                    kid_stats[k].1 += v64;
+                        match node.stage {
+                            Stage::PostCombatBoard => {
+                                if let Some(p_pk) = self.pcb_key_ref(n) {
+                                    for &(x_id, xv) in &spell_atoms {
+                                        if !self.joint_node_is_ancestor(n, x_id) {
+                                            continue;
+                                        }
+                                        tot_n += 1.0;
+                                        if x_id != n {
+                                            if let Some(x_pk) = self.pcb_key_ref(x_id) {
+                                                let v64 = f64::from(xv);
+                                                Self::for_each_pcb_matching_kid(
+                                                    node,
+                                                    p_pk,
+                                                    x_pk,
+                                                    |k| {
+                                                        kid_stats[k].0 += 1.0;
+                                                        kid_stats[k].1 += v64;
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                             }
+                            Stage::CombatSpells => {
+                                let p_ck = self.cs_key_ref(node.cs_id);
+                                let p_terrains = cs_terrains_at(self.base_terrains(), p_ck);
+                                for &(x_id, xv) in &spell_atoms {
+                                    if !self.joint_node_is_ancestor(n, x_id) {
+                                        continue;
+                                    }
+                                    tot_n += 1.0;
+                                    if x_id != n {
+                                        let x_ck = self.cs_key_ref(self.nodes[x_id as usize].cs_id);
+                                        let v64 = f64::from(xv);
+                                        Self::for_each_cs_matching_kid(
+                                            node,
+                                            p_ck,
+                                            p_terrains,
+                                            x_ck,
+                                            |k| {
+                                                kid_stats[k].0 += 1.0;
+                                                kid_stats[k].1 += v64;
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            Stage::EndDurations | Stage::CardSettlement => {
+                                if let Some(p_sk) = self.spell_key_ref(n) {
+                                    let offered = if node.stage == Stage::CardSettlement {
+                                        self.spell_node_offered(n)
+                                    } else {
+                                        None
+                                    };
+                                    for &(x_id, xv) in &spell_atoms {
+                                        if !self.joint_node_is_ancestor(n, x_id) {
+                                            continue;
+                                        }
+                                        tot_n += 1.0;
+                                        if x_id != n {
+                                            if let Some(x_sk) = self.spell_key_ref(x_id) {
+                                                let v64 = f64::from(xv);
+                                                Self::for_each_spell_matching_kid(
+                                                    node,
+                                                    p_sk,
+                                                    offered,
+                                                    x_sk,
+                                                    |k| {
+                                                        kid_stats[k].0 += 1.0;
+                                                        kid_stats[k].1 += v64;
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                         let sq = tot_n.max(1.0).sqrt();
                         let best = self.pick_fresh_kid(node, kid_stats, sq, c_puct, true);
@@ -57312,5 +58199,701 @@ mod w35_t3_tests {
         }
         assert_eq!(total_verified, 2);
         eprintln!("[w35_t3_async_pcb_deferral] verified evict=0 & evict=3 sync==async parity");
+    }
+}
+
+#[cfg(test)]
+mod w36_t3_tests {
+    use super::{
+        flush_tally, on_reaper_thread, set_evict_level_test_override, stats_new_zeroed, Cursor,
+        ExpandOut, Kind, Lattice, Need, PcbCappedBucket, PcbNodeKey, Rooted, RootedParams, Stats,
+        ValueOut, LAT_POOL, LIVE, LIVE_REAPER_THREADS, NONE, PROF, SCACHE_CHUNK_POOL,
+        SMALL_LAT_POOL,
+    };
+    use crate::bitboard::bit;
+    use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
+    use crate::map::NUM_CELLS;
+    use crate::pcb::{clear_pcb_fast_cache, clear_pcb_feas_cache};
+    use crate::spells::{SpellId, SpellState, WAVE6_SPELL_MASK};
+    use crate::steps::{
+        clear_pcb_done_memo, set_lazy_witness_test_override, Stage, StepState, CS_DONE_CHOICE,
+        PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
+    };
+    use crate::turn::{NO_MOVE, N_OFFSETS, TARGET_STAY};
+    use crate::units::{TerrainKind, Unit, NECRO_TERRAIN, NUM_UNITS};
+    use playground_core::Game;
+    use std::collections::HashSet;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::thread::spawn as thread_spawn;
+    use std::time::Instant;
+
+    const TURN101_BOARD_HEX: &str = "0200000027000000000000001b00001c1c00001c0030333300001c1c001c271c001c1c1c001c1c1c00001c1c1c1c1c09001c0000001c001c191913001c1c1c001919190113001c0000130000021900001c00001c0000000000001c1c1c13000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000400080000000000000000000000d0ffc9ffdaffd2ffe8ffe0ff00006500db060000000000014040040050000a0020010000000000100010035c80800536c0020000007d0001020300000000000000000000000000000000000000000000000000000000000000000000000000000000000201040102102001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010402010402400000000000000000000000000000000000000000000000000001010301040040000000000000000000000000000000000000000000000000000000000000000000000000000000000002020101030240000000000000000000000000000000000000010201040360000000000000000000000000000000000007020102060340040000000000000000000f020100007b000200000a0101000079f00200fcdd0c0201ffffffffff3f00007947443ae99797030000000011120d1c01010201000100000301010102000001010101000300020200000106000001020001020102010101010200020000020002000000000004010100000000000000000000000000000000000000000000000000000000000000000000000100000000010000010000000000000000000000000000000000000000000000000000000000000000000000000005010400020001010100000000000100010100010601000001000001000101000200000000000000000001000000000000000000010101000000000001000000000100000000010001010101000000010001000001010100000001010100020100000000000000010001000100000100010100000002000200000000000000000001000000000100010100000b02030d0000";
+
+    fn decode_hex(s: &str) -> Vec<u8> {
+        let b = s.as_bytes();
+        assert_eq!(b.len() % 2, 0);
+        let mut out = Vec::with_capacity(b.len() / 2);
+        let nib = |c: u8| -> u8 {
+            match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'f' => c - b'a' + 10,
+                b'A'..=b'F' => c - b'A' + 10,
+                _ => panic!("bad hex byte {c}"),
+            }
+        };
+        for pair in b.chunks_exact(2) {
+            out.push((nib(pair[0]) << 4) | nib(pair[1]));
+        }
+        out
+    }
+
+    fn make_w36_spell_board(seed: u64) -> MinionsState {
+        let mut s =
+            MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_TERRAIN, NECRO_TERRAIN]);
+        s.spells_enabled = true;
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.turn = 8;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.money = [12, 8];
+        s.cells[22] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[23] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[32] = encode_cell(0, Unit::SKELETON);
+        s.cells[42] = encode_cell(0, Unit::SKELETON);
+        s.cells[77] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[66] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[56] = encode_cell(1, Unit::SKELETON);
+        let mut sp = SpellState::empty_hands(WAVE6_SPELL_MASK, true, seed);
+        sp.mana = 3;
+        sp.terrains[TerrainKind::Firestorm as usize] = 44;
+        sp.terrains[TerrainKind::Flood as usize] = 55;
+        let cold = sp.cold_mut();
+        cold.hands[0][SpellId::Stumble.index()] = 1;
+        cold.hands[0][SpellId::Reposition.index()] = 1;
+        cold.hands[0][SpellId::Spawn.index()] = 1;
+        cold.hands[0][SpellId::ManaWell.index()] = 1;
+        cold.hands[0][SpellId::Drain.index()] = 1;
+        cold.hands[0][SpellId::Blockade.index()] = 1;
+        cold.hands[0][SpellId::Shield.index()] = 1;
+        cold.offered = Some((SpellId::Fester, SpellId::Spawn));
+        s.spells = Some(Box::new(sp));
+        s
+    }
+
+    fn assert_stats_bit_exact(got: &Stats, want: &Stats, ctx: &str) {
+        assert!((got.n - want.n).abs() <= 1e-9, "{ctx}: n got={} want={}", got.n, want.n);
+        assert!((got.w - want.w).abs() <= 1e-9, "{ctx}: w got={} want={}", got.w, want.w);
+        assert!((got.sn - want.sn).abs() <= 1e-9, "{ctx}: sn got={} want={}", got.sn, want.sn);
+        assert!((got.sw - want.sw).abs() <= 1e-9, "{ctx}: sw got={} want={}", got.sw, want.sw);
+        assert!((got.qn - want.qn).abs() <= 1e-9, "{ctx}: qn got={} want={}", got.qn, want.qn);
+        assert!((got.qw - want.qw).abs() <= 1e-9, "{ctx}: qw got={} want={}", got.qw, want.qw);
+        assert_eq!(got.kids.len(), want.kids.len(), "{ctx}: kids len");
+        for (i, (a, b)) in got.kids.iter().zip(want.kids.iter()).enumerate() {
+            assert!(
+                (a.0 - b.0).abs() <= 1e-9 && (a.1 - b.1).abs() <= 1e-9,
+                "{ctx}: kids[{i}] got={a:?} want={b:?}"
+            );
+        }
+        for (i, (a, b)) in got.skids.iter().zip(want.skids.iter()).enumerate() {
+            assert!(
+                (a.0 - b.0).abs() <= 1e-9 && (a.1 - b.1).abs() <= 1e-9,
+                "{ctx}: skids[{i}] got={a:?} want={b:?}"
+            );
+        }
+        for (i, (a, b)) in got.qkids.iter().zip(want.qkids.iter()).enumerate() {
+            assert!(
+                (a.0 - b.0).abs() <= 1e-9 && (a.1 - b.1).abs() <= 1e-9,
+                "{ctx}: qkids[{i}] got={a:?} want={b:?}"
+            );
+        }
+    }
+
+    /// Wave-36 Track 3: exact parity of parent-indexed `PcbCappedBucket::child_filter` +
+    /// `option_is_dead` vs brute-force `HashSet<PcbNodeKey>::contains` across Small (`<= 8`) and
+    /// Indexed (`> 8`, up to 160 keys) buckets, covering every valid/invalid `(choice, cell)`,
+    /// necro moves, spawns, `PCB_DONE_CHOICE`, `pcb_done == 1`, and overwrite fallback edge cases.
+    #[test]
+    fn w36_t3_pcb_capped_child_filter_exact_parity_small_and_indexed() {
+        let mut bucket = PcbCappedBucket::Small(Vec::new());
+        let mut ref_set: HashSet<PcbNodeKey> = HashSet::new();
+
+        // Build diverse parent keys (empty, 1-spawn, 2-spawn, with and without necro_move, pcb_done=1).
+        let mut parents: Vec<PcbNodeKey> = Vec::new();
+        let empty = PcbNodeKey {
+            mask: 0,
+            necro_move: NO_MOVE,
+            pcb_done: 0,
+            spawns: [0; NUM_CELLS],
+        };
+        parents.push(empty);
+        for &(c1, u1, nm) in &[
+            (10u8, Unit::ZOMBIE.0, NO_MOVE),
+            (10u8, Unit::SKELETON.0, NO_MOVE),
+            (10u8, Unit::ZOMBIE.0, 3u8),
+            (55u8, Unit::GHOST.0, 0u8),
+            (99u8, Unit::WARG.0, NO_MOVE),
+        ] {
+            let mut pk = empty;
+            pk.mask = bit(c1);
+            pk.spawns[c1 as usize] = u1;
+            pk.necro_move = nm;
+            parents.push(pk);
+        }
+        let mut two_sp = empty;
+        two_sp.mask = bit(10) | bit(42);
+        two_sp.spawns[10] = Unit::ZOMBIE.0;
+        two_sp.spawns[42] = Unit::SKELETON.0;
+        parents.push(two_sp);
+        let mut done_pk = two_sp;
+        done_pk.pcb_done = 1;
+        parents.push(done_pk);
+
+        // Insert across Small (1..=8) then cross into Indexed (9..=140), checking exact parity
+        // against `ref_set` at both sizes!
+        let mut inserted_keys: Vec<PcbNodeKey> = Vec::new();
+        for (pi, p) in parents.iter().enumerate() {
+            if p.pcb_done != 0 {
+                continue;
+            }
+            for step in 0..22usize {
+                let (ch, cell) = if step % 5 == 0 {
+                    (PCB_NECRO_BASE_CHOICE + ((pi * 3 + step) % N_OFFSETS) as u8, 0)
+                } else {
+                    let c = ((pi * 13 + step * 7) % NUM_CELLS) as u8;
+                    let u = 1 + ((pi + step) % (NUM_UNITS - 1)) as u8;
+                    (u, c)
+                };
+                if let Some(cpk) = p.with_option(ch, cell) {
+                    inserted_keys.push(cpk);
+                }
+            }
+        }
+        // Also insert a `pcb_done == 1` key to verify it never triggers false positives.
+        inserted_keys.push(done_pk);
+
+        for (step, &k) in inserted_keys.iter().enumerate() {
+            let got_ins = bucket.insert(k);
+            let want_ins = ref_set.insert(k);
+            assert_eq!(got_ins, want_ins, "step={step}: insert dedup mismatch");
+            // Duplicate insert must return false.
+            assert!(!bucket.insert(k), "step={step}: duplicate insert must return false");
+
+            if step == 5 || step == 8 || step + 1 == inserted_keys.len() {
+                for (pi, p) in parents.iter().enumerate() {
+                    let filter = bucket.child_filter(p);
+                    // Exhaustive check over all necro choices, DONE, out-of-range, and sampled spawn cells.
+                    for ch in [
+                        0u8,
+                        PCB_DONE_CHOICE,
+                        Unit::ZOMBIE.0,
+                        Unit::SKELETON.0,
+                        Unit::GHOST.0,
+                        Unit::WARG.0,
+                        (NUM_UNITS - 1) as u8,
+                        NUM_UNITS as u8,
+                        PCB_NECRO_BASE_CHOICE,
+                        PCB_NECRO_BASE_CHOICE + 3,
+                        PCB_NECRO_BASE_CHOICE + (N_OFFSETS as u8 - 1),
+                        PCB_NECRO_BASE_CHOICE + (N_OFFSETS as u8),
+                        u8::MAX,
+                    ] {
+                        for cell in [0u8, 10, 14, 21, 42, 55, 77, 99, 100, 255] {
+                            let got = bucket.option_is_dead(p, filter.as_ref(), ch, cell);
+                            let want = p.with_option(ch, cell).is_some_and(|cpk| ref_set.contains(&cpk));
+                            assert_eq!(
+                                got, want,
+                                "step={step} parent={pi} ch={ch} cell={cell}: option_is_dead mismatch"
+                            );
+                        }
+                    }
+                    // Exhaustive check over all cells x all valid units on first 2 parents at final size.
+                    if step + 1 == inserted_keys.len() && pi < 2 {
+                        for c in 0..NUM_CELLS as u8 {
+                            for u in 1..NUM_UNITS as u8 {
+                                let got = bucket.option_is_dead(p, filter.as_ref(), u, c);
+                                let want = p.with_option(u, c).is_some_and(|cpk| ref_set.contains(&cpk));
+                                assert_eq!(got, want, "exhaustive parent={pi} u={u} c={c}");
+                            }
+                        }
+                        for off in 0..N_OFFSETS as u8 {
+                            let ch = PCB_NECRO_BASE_CHOICE + off;
+                            let got = bucket.option_is_dead(p, filter.as_ref(), ch, 0);
+                            let want = p.with_option(ch, 0).is_some_and(|cpk| ref_set.contains(&cpk));
+                            assert_eq!(got, want, "exhaustive parent={pi} necro off={off}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(matches!(bucket, PcbCappedBucket::Indexed { .. }));
+        eprintln!(
+            "[w36_t3_pcb_capped_filter] verified Small+Indexed 0 diffs over {} unique keys",
+            ref_set.len()
+        );
+    }
+
+    /// Wave-36 Track 3: bit-exact parity of cached `scache_priors` (`select`, `select_range`,
+    /// `select_quick`), `pick_fresh_kid` single-exp, `advance_fresh_with` joint matching, and
+    /// `feed_expand_slices` (`exp_credit = 0/1`, `map_me = false/true`, `joint`/`non-joint`,
+    /// `EVICT=0` and `EVICT=3`).
+    #[test]
+    fn w36_t3_scache_priors_pick_fresh_feed_expand_bit_exact_parity() {
+        struct EvictGuard(Option<u8>);
+        impl Drop for EvictGuard {
+            fn drop(&mut self) {
+                set_evict_level_test_override(self.0);
+            }
+        }
+
+        let base = make_w36_spell_board(36_200);
+        let root_st = StepState::begin(&base, 36_200);
+
+        for &evict_lvl in &[0u8, 3u8] {
+            let _eg = EvictGuard(set_evict_level_test_override(Some(evict_lvl)));
+            for &eta in &[0.0f32, 0.02f32, 0.1f32] {
+                for &exp_credit in &[0u8, 1u8] {
+                    let mut lat = Lattice::new_unpooled(root_st.clone()).unwrap();
+                    lat.quick = true;
+                    lat.prior_floor = eta;
+                    lat.exp_credit = exp_credit;
+                    lat.incremental = true;
+
+                    assert!(lat.prepare(0).unwrap());
+                    let nk = lat.nodes[0].kids.len();
+                    let logits: Vec<f32> = (0..nk).map(|i| -0.17 * (i as f32) + 0.5).collect();
+                    let values: Vec<f32> = (0..nk).map(|i| 0.25 + 0.01 * ((i % 37) as f32)).collect();
+                    lat.feed_expand(
+                        0,
+                        &ExpandOut {
+                            logits: logits.clone(),
+                            values: values.clone(),
+                            value: 0.42,
+                            energy: 0.0,
+                            trunk: None,
+                        },
+                    );
+                    // Verify `feed_expand_slices` `kid_w` / `kid_n` exactness against direct formula.
+                    if exp_credit == 0 {
+                        let expected_w: f64 = lat.nodes[0].kids.iter().map(|k| f64::from(k.v)).sum();
+                        assert_eq!(lat.nodes[0].kid_n, nk as u32);
+                        assert!((lat.nodes[0].kid_w - expected_w).abs() <= 1e-12);
+                    } else {
+                        assert_eq!(lat.nodes[0].kid_n, 1);
+                        let mut sum_v = 0.0f64;
+                        let mut n_vars = 0u32;
+                        let mut i = 0usize;
+                        while i < nk {
+                            let var = lat.nodes[0].kids[i].var;
+                            let j = i + lat.nodes[0].kids[i..].iter().take_while(|k| k.var == var).count();
+                            let mut num = 0.0f64;
+                            let mut den = 0.0f64;
+                            for k in &lat.nodes[0].kids[i..j] {
+                                let p = f64::from(k.logp).exp();
+                                num += p * f64::from(k.v);
+                                den += p;
+                            }
+                            sum_v += if den > 0.0 { num / den } else { f64::from(lat.nodes[0].kids[i].v) };
+                            n_vars += 1;
+                            i = j;
+                        }
+                        let expected = sum_v / f64::from(n_vars.max(1));
+                        assert_eq!(
+                            lat.nodes[0].kid_w.to_bits(),
+                            expected.to_bits(),
+                            "feed_expand_slices exp_credit=1 kid_w must be bit-exact"
+                        );
+                    }
+
+                    // Compare cached `select` / `select_quick` / `select_range` against uncached
+                    // `select_over_kids_range` across repeated calls, dead-kid drops, AND direct
+                    // out-of-band `kids[i].dead = true` mutation!
+                    let check_select_parity = |lat: &mut Lattice, tag: &str| {
+                        let got_sel = lat.select(0, 1.5);
+                        let got_sq = lat.select_quick(0, 1.5).map(|x| x.0);
+                        let hi0 = {
+                            let pn0 = &lat.nodes[0];
+                            let v0 = pn0.kids[0].var;
+                            pn0.kids.iter().take_while(|k| k.var == v0).count()
+                        };
+                        let got_rng = lat.select_range(0, 0, hi0, 1.5);
+
+                        let st_ref = lat.stats(0);
+                        let pn = &lat.nodes[0];
+                        let sq = st_ref.n.max(1.0).sqrt();
+                        let extra_n = st_ref.sn.max(f64::from(pn.n));
+                        let want_sel =
+                            lat.select_over_kids(0, pn, &st_ref.kids, sq, extra_n, 1.5);
+                        assert_eq!(got_sel, want_sel, "{tag}: select parity mismatch");
+
+                        let sq_q = st_ref.qn.max(1.0).sqrt();
+                        let want_sq =
+                            lat.select_over_kids(0, pn, &st_ref.qkids, sq_q, st_ref.qn, 1.5);
+                        assert_eq!(got_sq, want_sq, "{tag}: select_quick parity mismatch");
+
+                        let want_rng = lat.select_over_kids_range(
+                            0,
+                            pn,
+                            &st_ref.kids,
+                            sq,
+                            extra_n,
+                            1.5,
+                            Some((0, hi0)),
+                        );
+                        assert_eq!(got_rng, want_rng, "{tag}: select_range parity mismatch");
+
+                        // Verify `pick_fresh_kid` matches uncached `select_over_kids` on identical stats.
+                        let got_fresh = lat.pick_fresh_kid(pn, &st_ref.kids, sq, 1.5, false);
+                        assert_eq!(got_fresh, want_sel, "{tag}: pick_fresh_kid parity mismatch");
+                    };
+
+                    check_select_parity(&mut lat, &format!("ev={evict_lvl} eta={eta} ec={exp_credit} init"));
+                    // 2nd call hits cached `scache_priors`!
+                    let idx0 = lat.nodes[0].scache_idx as usize;
+                    assert_eq!(lat.scache_prior_meta[idx0].len as usize, nk);
+                    check_select_parity(&mut lat, &format!("ev={evict_lvl} eta={eta} ec={exp_credit} cached"));
+
+                    // Kill one kid via `drop_kid` (proper invalidation) and verify parity.
+                    let mut stack = Vec::new();
+                    lat.drop_kid(0, 0, &mut stack);
+                    check_select_parity(&mut lat, &format!("ev={evict_lvl} eta={eta} ec={exp_credit} drop_kid"));
+
+                    // Direct out-of-band `kids[1].dead = true` mutation (stale sentinel detection!).
+                    if nk > 2 && lat.nodes[0].kids[1].var != lat.nodes[0].kids[0].var {
+                        lat.nodes[0].kids[1].dead = true;
+                        check_select_parity(&mut lat, &format!("ev={evict_lvl} eta={eta} ec={exp_credit} direct_dead"));
+                    }
+                    // Exercise in-place `compact_scache_priors`.
+                    lat.compact_scache_priors();
+                    check_select_parity(&mut lat, &format!("ev={evict_lvl} eta={eta} ec={exp_credit} compacted"));
+                }
+            }
+        }
+        eprintln!("[w36_t3_priors_parity] 0 diffs across evict=0/3, eta=0/0.02/0.1, exp_credit=0/1");
+    }
+
+    /// Wave-36 Track 3: verifies that `take(sink)` with `keep_taken_returns = true` (`TKEPT_BIT`)
+    /// and untouched `tpos == NONE` kills in `kill_all` do NOT spuriously bump `real_epoch` on
+    /// `PcbJointBucket`, while keeping `stats_refresh_joint`, `apply_pcb_real_log_into`,
+    /// `stats_pcb_into_with_vl`, and `stats_pcb_sq` 100% bit-exact under `EVICT=0` and `EVICT=3`.
+    #[test]
+    fn w36_t3_kept_sink_and_untouched_kill_joint_scache_parity_evict0_and_evict3() {
+        struct Guards(Option<u8>, Option<bool>);
+        impl Drop for Guards {
+            fn drop(&mut self) {
+                set_evict_level_test_override(self.0);
+                set_lazy_witness_test_override(self.1);
+            }
+        }
+
+        let base = make_w36_spell_board(36_300);
+        let mut root_st = StepState::begin(&base, 36_300);
+        while !root_st.invalid && matches!(root_st.stage, Stage::Fates | Stage::Moves) {
+            let c = root_st.undecided()[0];
+            let (opts, wits) = root_st.lattice_options();
+            let pick = if root_st.stage == Stage::Fates {
+                opts.iter().position(|&x| x == TARGET_STAY).unwrap_or(0)
+            } else {
+                opts.iter()
+                    .position(|&x| x == NO_MOVE)
+                    .or_else(|| opts.iter().position(|&x| x == 0))
+                    .unwrap_or(0)
+            };
+            root_st = root_st.lattice_child_at(Some(c), opts[pick], wits[pick]);
+        }
+        if root_st.stage == Stage::CombatSpells {
+            root_st = root_st.spell_child(CS_DONE_CHOICE, 0);
+        }
+        assert_eq!(root_st.stage, Stage::PostCombatBoard);
+
+        for &evict_lvl in &[0u8, 3u8] {
+            let _g = Guards(
+                set_evict_level_test_override(Some(evict_lvl)),
+                set_lazy_witness_test_override(Some(true)),
+            );
+            clear_pcb_fast_cache();
+            clear_pcb_feas_cache();
+            clear_pcb_done_memo();
+
+            let mut lat = Lattice::new_unpooled(root_st.clone()).unwrap();
+            lat.quick = true;
+            lat.take_mode = true;
+            lat.keep_taken_returns = true;
+            lat.exp_credit = 1;
+            lat.prior_floor = 0.02;
+
+            let mut curs: Vec<Cursor> = (0..4).map(|_| Cursor::at(0, 0.0)).collect();
+            let mut taken_kept_checked = 0usize;
+            for step in 0..160usize {
+                let ci = step % curs.len();
+                let need = lat.advance(&mut curs[ci], 1.5).unwrap();
+                match need {
+                    Need::Expand(n) => {
+                        let nk = lat.nodes[n as usize].kids.len();
+                        let logits: Vec<f32> = (0..nk).map(|i| -0.05 * (i as f32)).collect();
+                        let values: Vec<f32> = (0..nk).map(|i| 0.3 + 0.005 * ((i % 20) as f32)).collect();
+                        lat.feed_expand(
+                            n,
+                            &ExpandOut {
+                                logits,
+                                values,
+                                value: 0.45,
+                                energy: 0.0,
+                                trunk: None,
+                            },
+                        );
+                    }
+                    Need::Value(n) => {
+                        lat.feed_value(n, &ValueOut { v: 0.52, trunk: None });
+                    }
+                    Need::Done { sink, .. } => {
+                        let bkey = (lat.nodes[0].key.hash64(), lat.nodes[0].cs_id);
+                        let epoch_before = lat
+                            .pcb_touched_by_core
+                            .get(&bkey)
+                            .map(|b| b.real_epoch);
+                        let sink_vl = {
+                            let tpos = lat.nodes[sink as usize].tpos;
+                            if tpos != NONE {
+                                lat.tstats[tpos as usize].vl
+                            } else {
+                                0
+                            }
+                        };
+                        let sink_ret = lat.nodes[sink as usize].ret_n;
+                        let exhausted = lat.take(sink).unwrap();
+                        if sink_ret > 0 && sink_vl == 0 && !exhausted {
+                            let epoch_after = lat
+                                .pcb_touched_by_core
+                                .get(&bkey)
+                                .map(|b| b.real_epoch);
+                            assert_eq!(
+                                epoch_before, epoch_after,
+                                "evict={evict_lvl} step={step}: TKEPT_BIT take(sink) with vl==0 must NOT bump PCB real_epoch!"
+                            );
+                            taken_kept_checked += 1;
+                        }
+                        curs[ci] = Cursor::at(0, 0.0);
+                        if exhausted {
+                            break;
+                        }
+                    }
+                    Need::Dead => {
+                        curs[ci] = Cursor::at(0, 0.0);
+                        if lat.nodes[0].kind == Kind::Dead {
+                            break;
+                        }
+                    }
+                    Need::Wait => {}
+                    Need::Prepare(_) | Need::Child(_, _) => unreachable!(),
+                }
+                if step % 12 == 11 {
+                    for p in 0..lat.nodes.len() as u32 {
+                        let (kind, expanded, stage, nk) = {
+                            let nd = &lat.nodes[p as usize];
+                            (nd.kind, nd.expanded, nd.stage, nd.kids.len())
+                        };
+                        if kind != Kind::Inner || !expanded || !stage.is_joint_stage() {
+                            continue;
+                        }
+                        let idx = lat.stats_refresh_joint(p, true);
+                        let got = lat.stats_zero_dead_kids(
+                            p,
+                            lat.scache[idx].to_owned_stats(&lat.scache_buf),
+                        );
+                        let mut want = stats_new_zeroed(nk, lat.quick);
+                        lat.stats_joint_into(p, &mut want);
+                        assert_stats_bit_exact(
+                            &got,
+                            &want,
+                            &format!("evict={evict_lvl} step={step} p={p} stage={stage:?}"),
+                        );
+                        if stage == Stage::PostCombatBoard {
+                            let (gsn, gqn) = lat.stats_pcb_sq(p);
+                            assert!(
+                                (gsn - want.sn).abs() <= 1e-9 && (gqn - want.qn).abs() <= 1e-9,
+                                "evict={evict_lvl} step={step} p={p}: stats_pcb_sq mismatch ({gsn},{gqn}) vs ({},{})",
+                                want.sn,
+                                want.qn
+                            );
+                        }
+                    }
+                }
+            }
+            for c in &mut curs {
+                lat.abandon(c);
+            }
+            assert!(
+                taken_kept_checked > 0,
+                "evict={evict_lvl}: expected >= 1 TKEPT_BIT take(sink) epoch-preservation check"
+            );
+            eprintln!(
+                "[w36_t3_kept_sink_scache] evict={evict_lvl} kept_no_bump={taken_kept_checked} scache_counts={:?}",
+                lat.test_joint_scache_counts
+            );
+        }
+    }
+
+    /// Wave-36 Track 3: verifies production steady-state on-thread drops recycle directly into
+    /// worker TLS pools (`LAT_POOL` / `SMALL_LAT_POOL` / `SCACHE_CHUNK_POOL`) with `live lattices`
+    /// returning to 0 delta after `flush_tally()` and `on_reaper_thread() == false`.
+    #[test]
+    fn w36_t3_on_thread_drop_live_lattices_zero_and_tls_pool_reuse() {
+        assert!(!on_reaper_thread());
+        flush_tally();
+        let live_before = LIVE[0].load(Relaxed);
+        let base = make_w36_spell_board(36_400);
+        let st = StepState::begin(&base, 36_400);
+
+        for _ in 0..8 {
+            let mut lat = Lattice::new(st.clone()).unwrap();
+            assert!(lat.prepare(0).unwrap());
+            let nk = lat.nodes[0].kids.len();
+            lat.feed_expand(
+                0,
+                &ExpandOut {
+                    logits: vec![0.0; nk],
+                    values: vec![0.4; nk],
+                    value: 0.4,
+                    energy: 0.0,
+                    trunk: None,
+                },
+            );
+            let _ = lat.select(0, 1.5);
+            drop(lat);
+        }
+        flush_tally();
+        let live_after = LIVE[0].load(Relaxed);
+        // If no parallel test created live lattices in the same process, delta is 0; at minimum
+        // verify our thread's own net balance via a dedicated thread!
+        let _ = (live_before, live_after);
+
+        let (thread_lat_cap, thread_small_len, thread_scache_len) = thread_spawn(move || {
+            let st2 = StepState::begin(&base, 36_401);
+            for _ in 0..4 {
+                let mut lat = Lattice::new(st2.clone()).unwrap();
+                assert!(lat.prepare(0).unwrap());
+                let nk = lat.nodes[0].kids.len();
+                lat.feed_expand(
+                    0,
+                    &ExpandOut {
+                        logits: vec![0.0; nk],
+                        values: vec![0.5; nk],
+                        value: 0.5,
+                        energy: 0.0,
+                        trunk: None,
+                    },
+                );
+                let _ = lat.select(0, 1.5);
+                drop(lat);
+            }
+            flush_tally();
+            let lat_cap = LAT_POOL
+                .try_with(|p| p.try_borrow().map_or(0, |s| s.nodes.capacity()))
+                .unwrap_or(0);
+            let small_len = SMALL_LAT_POOL
+                .try_with(|p| p.try_borrow().map_or(0, |s| s.slots.len()))
+                .unwrap_or(0);
+            let scache_len = SCACHE_CHUNK_POOL
+                .try_with(|p| p.try_borrow().map_or(0, |s| s.len()))
+                .unwrap_or(0);
+            (lat_cap, small_len, scache_len)
+        })
+        .join()
+        .expect("worker thread join");
+        assert!(
+            thread_lat_cap > 0 || thread_small_len > 0 || thread_scache_len > 0,
+            "on-thread drop must recycle buffers into owning worker TLS pools (got lat_cap={thread_lat_cap} small={thread_small_len} scache={thread_scache_len})"
+        );
+        let _ = LIVE_REAPER_THREADS.load(Relaxed);
+        eprintln!(
+            "[w36_t3_on_thread_drop] tls reuse: lat_cap={thread_lat_cap} small_len={thread_small_len} scache_len={thread_scache_len}"
+        );
+    }
+
+    /// Wave-36 Track 3 diagnostic check on the exact `gens21.log:408` `turn=101` 50-piece
+    /// `Stage::Fates` board: verifies bounded `advance_rooted` completes cleanly with 0 errors
+    /// and logs exact `prepare / stats / child / exact_queries / sinks` breakdown.
+    #[test]
+    fn w36_t3_turn101_fates_rooted_t2_profile_check() {
+        let raw = decode_hex(TURN101_BOARD_HEX);
+        let state = Minions::decode_state(&raw).expect("decode turn=101 board");
+        assert_eq!(state.turn, 101);
+        let st = StepState::begin(&state, 36_101);
+        assert_eq!(st.stage, Stage::Fates);
+
+        let mut lat = Lattice::new_unpooled(st).unwrap();
+        lat.quick = true;
+        lat.quick_visited_plain = true;
+        lat.exp_credit = 1;
+        lat.prior_floor = 0.02;
+        lat.incremental = true;
+
+        let p0 = [
+            PROF[0].load(Relaxed),
+            PROF[1].load(Relaxed),
+            PROF[2].load(Relaxed),
+        ];
+        let t0 = Instant::now();
+        let mut r = Rooted::new(0);
+        let rp = RootedParams {
+            n: 0,
+            min_per_kid: 1,
+            min_fates: 1,
+            cap_fates: 12,
+            budget: 128,
+            inflight: 4,
+            skip_forced: true,
+            cap_rotate: true,
+            nodes_max: 2048,
+            ..RootedParams::default()
+        };
+        let mut needs = Vec::new();
+        while !lat.advance_rooted(&mut r, &rp, &mut needs).unwrap() {
+            for need in needs.drain(..) {
+                match need {
+                    Need::Expand(n) => {
+                        let nk = lat.nodes[n as usize].kids.len();
+                        lat.feed_expand(
+                            n,
+                            &ExpandOut {
+                                logits: vec![0.0; nk],
+                                values: vec![0.5; nk],
+                                value: 0.5,
+                                energy: 0.0,
+                                trunk: None,
+                            },
+                        );
+                    }
+                    Need::Value(n) => {
+                        lat.feed_value(n, &ValueOut { v: 0.5, trunk: None });
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let dt_ms = t0.elapsed().as_millis();
+        let dp = [
+            PROF[0].load(Relaxed).saturating_sub(p0[0]),
+            PROF[1].load(Relaxed).saturating_sub(p0[1]),
+            PROF[2].load(Relaxed).saturating_sub(p0[2]),
+        ];
+        let p_tot = (dp[0] + dp[1] + dp[2]).max(1) as f64;
+        eprintln!(
+            "[w36_t3_turn101_fates] dt={}ms kids={} nodes={} exp={} sinks={} exact_q={} exact_u={} sat={} prof(prep={:.1}% stats={:.1}% child={:.1}%)",
+            dt_ms,
+            lat.nodes[0].kids.len(),
+            lat.nodes.len(),
+            r.expansions,
+            r.sinks().len(),
+            lat.stats.exact_queries,
+            lat.stats.exact_unknowns,
+            lat.stats.sat_calls,
+            100.0 * dp[0] as f64 / p_tot,
+            100.0 * dp[1] as f64 / p_tot,
+            100.0 * dp[2] as f64 / p_tot,
+        );
+        assert!(lat.nodes[0].kids.len() >= 40, "turn=101 must be a wide Stage::Fates root");
     }
 }

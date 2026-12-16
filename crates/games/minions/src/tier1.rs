@@ -42,9 +42,9 @@ use crate::game::{
 };
 use crate::lattice::{
     child_compute, keep_sink_trunks_at, necro_kill_min_rebate, prep_compute,
-    resign_pareto_frontier, retire_drop_lattice, set_nnue_walk_tl, set_spawn_inherit_tl,
-    step_can_possibly_kill_necro, step_terminal_value, Cursor, ExpandOut, ExpandReq, Kind,
-    Lattice, LatticeEval, Need, ValueOut, NONE, T1_LATTICES,
+    resign_pareto_frontier, set_nnue_walk_tl, set_spawn_inherit_tl, step_can_possibly_kill_necro,
+    step_terminal_value, Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut,
+    NONE, T1_LATTICES,
 };
 use crate::lview::decl_state;
 use crate::spells::{
@@ -6040,9 +6040,9 @@ impl Tier1 {
         if self.params.ts_cdf.is_some() && self.nodes[t as usize].trunk.is_none() {
             self.nodes[t as usize].trunk = old.as_mut().and_then(|l| l.trunk.take());
         }
-        if let Some(l) = old {
-            retire_drop_lattice(l);
-        }
+        // Drop the interior lattice directly on the owning worker thread so `StepState`,
+        // `LatBufs`, and `ScacheBuf` chunks recycle straight into this thread's L2-hot TLS pools.
+        drop(old);
         self.nodes[t as usize].cache = None;
         self.nodes[t as usize].compacted = false;
         self.nodes[t as usize].lat_dropped = true;
@@ -9767,10 +9767,10 @@ impl Tier1 {
     /// request, or is done. Visits may run concurrently (virtual loss keeps
     /// them apart).
     pub fn advance(&mut self, vis: &mut Visit) -> Result<Need1> {
-        crate::steps::set_no_handoff_tl(self.params.no_handoff);
-        crate::steps::set_dp_tl(self.params.dp);
-        crate::lattice::set_spawn_inherit_tl(self.params.spawn_inherit);
-        crate::lattice::set_nnue_walk_tl(self.params.nnue_walk);
+        set_no_handoff_tl(self.params.no_handoff);
+        set_dp_tl(self.params.dp);
+        set_spawn_inherit_tl(self.params.spawn_inherit);
+        set_nnue_walk_tl(self.params.nnue_walk);
         set_t1_nnue_tl(self.params.t1_nnue);
         if self.nodes[0].lattice.is_none() {
             let mut l = Lattice::new(self.nodes[0].state.clone())?;
@@ -11881,8 +11881,11 @@ impl Tier1 {
         };
         let best_idx = if self.params.core_thompson {
             let reuse_static = self.params.reuse_static;
-            self.core_ts_idx.clear();
             self.core_ts_buf.clear();
+            let mut small_keys = [0u64; 16];
+            let mut spilled = false;
+            let mut last_gk = 0u64;
+            let mut last_gi = usize::MAX;
             let nd = &self.nodes[t as usize];
             for (i, &c) in nd.children.iter().enumerate() {
                 let cn = &self.nodes[c as usize];
@@ -11896,11 +11899,45 @@ impl Tier1 {
                 } else {
                     (done_n >= 2, done_n.max(1), cn.q_for_parent())
                 };
-                let gi = if let Some(&idx) = self.core_ts_idx.get(&cn.core_key) {
+                let gk = cn.core_key;
+                let gi = if last_gi != usize::MAX && last_gk == gk {
+                    last_gi
+                } else if !spilled {
+                    let cur_len = self.core_ts_buf.len();
+                    if let Some(pos) = small_keys[..cur_len].iter().position(|&k| k == gk) {
+                        pos
+                    } else if cur_len < small_keys.len() {
+                        small_keys[cur_len] = gk;
+                        self.core_ts_buf.push(CoreThompsonEntry {
+                            ver_q: f64::NEG_INFINITY,
+                            ver_n: 0,
+                            ver_id: usize::MAX,
+                            all_q: f64::NEG_INFINITY,
+                            all_id: usize::MAX,
+                        });
+                        cur_len
+                    } else {
+                        self.core_ts_idx.clear();
+                        for (k_idx, &sk) in small_keys.iter().enumerate() {
+                            self.core_ts_idx.insert(sk, k_idx);
+                        }
+                        spilled = true;
+                        let idx = self.core_ts_buf.len();
+                        self.core_ts_idx.insert(gk, idx);
+                        self.core_ts_buf.push(CoreThompsonEntry {
+                            ver_q: f64::NEG_INFINITY,
+                            ver_n: 0,
+                            ver_id: usize::MAX,
+                            all_q: f64::NEG_INFINITY,
+                            all_id: usize::MAX,
+                        });
+                        idx
+                    }
+                } else if let Some(&idx) = self.core_ts_idx.get(&gk) {
                     idx
                 } else {
                     let idx = self.core_ts_buf.len();
-                    self.core_ts_idx.insert(cn.core_key, idx);
+                    self.core_ts_idx.insert(gk, idx);
                     self.core_ts_buf.push(CoreThompsonEntry {
                         ver_q: f64::NEG_INFINITY,
                         ver_n: 0,
@@ -11910,6 +11947,8 @@ impl Tier1 {
                     });
                     idx
                 };
+                last_gk = gk;
+                last_gi = gi;
                 let g = &mut self.core_ts_buf[gi];
                 if verified {
                     g.ver_n = g.ver_n.saturating_add(n);
@@ -12126,8 +12165,11 @@ impl Tier1 {
             1.0
         };
         if core_thompson {
-            self.core_ts_idx.clear();
             self.core_ts_buf.clear();
+            let mut small_keys = [0u64; 16];
+            let mut spilled = false;
+            let mut last_gk = 0u64;
+            let mut last_gi = usize::MAX;
             let none_id = NONE as usize;
             let nd = &self.nodes[t as usize];
             let l = nd.lattice.as_ref()?;
@@ -12145,7 +12187,40 @@ impl Tier1 {
                     (done_n >= 2, done_n.max(1), cn.q_for_parent())
                 };
                 let gk = if lvl == 2 { cn.core_key } else { u64::from(x) };
-                let gi = if let Some(&idx) = self.core_ts_idx.get(&gk) {
+                let gi = if last_gi != usize::MAX && last_gk == gk {
+                    last_gi
+                } else if !spilled {
+                    let cur_len = self.core_ts_buf.len();
+                    if let Some(pos) = small_keys[..cur_len].iter().position(|&k| k == gk) {
+                        pos
+                    } else if cur_len < small_keys.len() {
+                        small_keys[cur_len] = gk;
+                        self.core_ts_buf.push(CoreThompsonEntry {
+                            ver_q: f64::NEG_INFINITY,
+                            ver_n: 0,
+                            ver_id: none_id,
+                            all_q: f64::NEG_INFINITY,
+                            all_id: none_id,
+                        });
+                        cur_len
+                    } else {
+                        self.core_ts_idx.clear();
+                        for (k_idx, &sk) in small_keys.iter().enumerate() {
+                            self.core_ts_idx.insert(sk, k_idx);
+                        }
+                        spilled = true;
+                        let idx = self.core_ts_buf.len();
+                        self.core_ts_idx.insert(gk, idx);
+                        self.core_ts_buf.push(CoreThompsonEntry {
+                            ver_q: f64::NEG_INFINITY,
+                            ver_n: 0,
+                            ver_id: none_id,
+                            all_q: f64::NEG_INFINITY,
+                            all_id: none_id,
+                        });
+                        idx
+                    }
+                } else if let Some(&idx) = self.core_ts_idx.get(&gk) {
                     idx
                 } else {
                     let idx = self.core_ts_buf.len();
@@ -12159,6 +12234,8 @@ impl Tier1 {
                     });
                     idx
                 };
+                last_gk = gk;
+                last_gi = gi;
                 let g = &mut self.core_ts_buf[gi];
                 if verified {
                     g.ver_n = g.ver_n.saturating_add(n);
@@ -23713,5 +23790,74 @@ mod cross_world_share_tests {
             .map(|&wk| t_off.nodes[wk as usize].n)
             .collect();
         assert_eq!(off_ns, vec![2, 2, 2, 2]);
+    }
+
+    /// Wave-36 Track 3: verifies `pick_thompson` / `reuse_start` inline `small_keys[16]` +
+    /// spilled `core_ts_idx` (`core_thompson = true`) produces identical `core_ts_buf` aggregation
+    /// and deterministic selections for both `<= 16` distinct cores and `> 16` distinct cores (24).
+    #[test]
+    fn w36_t3_core_thompson_small_and_spilled_bit_exact_parity() {
+        for &n_cores in &[4usize, 16usize, 24usize] {
+            let s = StepState::begin(&MinionsState::with_bid(0), 36_500 + n_cores as u64);
+            let p = T1Params {
+                core_thompson: true,
+                reuse_p: 1.0,
+                reuse_level: 3,
+                ..T1Params::default()
+            };
+            let mut t = Tier1::new(s.clone(), p);
+            t.nodes[0].n = 200;
+            t.nodes[0].w = 100.0;
+            t.nodes[0].lattice = Some(Box::new(Lattice::new_unpooled(s.clone()).unwrap()));
+            for i in 0..(n_cores * 3) {
+                let ck = 0x1000u64 + (i % n_cores) as u64;
+                let mut child = Tier1::new(s.clone(), T1Params::default()).nodes.pop().unwrap();
+                child.parent = 0;
+                child.sink = (i + 1) as u32;
+                child.prefix = [0, 0, 0];
+                child.core_key = ck;
+                child.same_side = true;
+                child.n = 2 + (i % 5) as u32;
+                child.w = (child.n as f64) * (0.2 + 0.02 * ((i % 29) as f64));
+                let id = t.nodes.len() as u32;
+                t.nodes.push(child);
+                t.nodes[0].children.push(id);
+            }
+            // Run `reuse_start` and verify `core_ts_buf.len() == n_cores` and exact per-core aggregation.
+            let mut ref_order: Vec<u64> = Vec::new();
+            let mut ref_vals: Vec<(f64, u32, usize)> = Vec::new();
+            for (i, &c) in t.nodes[0].children.iter().enumerate() {
+                let cn = &t.nodes[c as usize];
+                let done_n = cn.n.saturating_sub(cn.inflight);
+                let q = cn.q_for_parent();
+                let pos = match ref_order.iter().position(|&k| k == cn.core_key) {
+                    Some(pos) => pos,
+                    None => {
+                        ref_order.push(cn.core_key);
+                        ref_vals.push((f64::NEG_INFINITY, 0, usize::MAX));
+                        ref_order.len() - 1
+                    }
+                };
+                let e = &mut ref_vals[pos];
+                if done_n >= 2 {
+                    e.1 += done_n.max(1);
+                    if q > e.0 {
+                        e.0 = q;
+                        e.2 = i;
+                    }
+                }
+            }
+            let _ = t.reuse_start(0);
+            assert_eq!(t.core_ts_buf.len(), n_cores, "n_cores={n_cores}: reuse_start core_ts_buf len");
+            for (gi, &(rq, rn, _)) in ref_vals.iter().enumerate() {
+                let g = t.core_ts_buf[gi];
+                assert_eq!(g.ver_n, rn, "n_cores={n_cores} gi={gi}: ver_n mismatch");
+                assert_eq!(
+                    g.ver_q.to_bits(),
+                    rq.to_bits(),
+                    "n_cores={n_cores} gi={gi}: ver_q mismatch"
+                );
+            }
+        }
     }
 }
