@@ -7887,6 +7887,13 @@ impl Tier1 {
         if !self.core_pool_active_at(t) {
             return None;
         }
+        if self.params.option_pw_through
+            || self.params.widen_weight != 1.0
+            || self.focus != NONE
+            || self.params.sib_escape_k != 0.0
+        {
+            return self.try_promote_core_pool_at(t);
+        }
         let miss_key = {
             let pool = self.core_pool_ref(t)?;
             if pool.by_core.is_empty() {

@@ -15187,52 +15187,59 @@ impl Lattice {
             (p, k, self.canon_at(nd), nd.stage)
         };
         if p != n && self.value_prior_tau <= 0.0 {
-            let own_v = {
-                let (pn, nd) = self.nodes.get_pair_ref_mut(p as usize, n as usize);
+            let nk = self.nodes[n as usize].kids.len();
+            let mut idx_stack = [0u16; 256];
+            let mut idx_heap: Vec<u16> = Vec::new();
+            let matched_idx: &mut [u16] = if nk <= idx_stack.len() {
+                &mut idx_stack[..nk]
+            } else {
+                idx_heap.resize(nk, 0);
+                &mut idx_heap[..]
+            };
+            // Pass 1 (read-only): validate and record every parent kid index before mutating `nd.kids`,
+            // preserving any pre-expansion quick-chain logps on failed inherit or already-expanded/dead nodes.
+            let (own_v, skip_write) = {
+                let pn = &self.nodes[p as usize];
+                let nd = &self.nodes[n as usize];
                 let pkids = &pn.kids[..];
-                let nkids = &mut nd.kids[..];
+                let nkids = &nd.kids[..];
+                debug_assert!(pkids.len() <= u16::MAX as usize);
                 let mut pi = 0usize;
-                let mut filled = 0usize;
-                let mut ok = true;
                 if stage == Stage::PostCombatBoard {
-                    for kid in nkids.iter_mut() {
+                    for (ki, kid) in nkids.iter().enumerate() {
                         let target = (kid.choice, kid.cell);
                         while pi < pkids.len() && (pkids[pi].choice, pkids[pi].cell) < target {
                             pi += 1;
                         }
-                        let matched = if pi < pkids.len()
+                        let mi = if pi < pkids.len()
                             && pkids[pi].choice == kid.choice
                             && pkids[pi].cell == kid.cell
                         {
-                            let x = &pkids[pi];
+                            let idx = pi;
                             pi += 1;
-                            Some(x)
+                            Some(idx)
                         } else {
                             pkids
                                 .iter()
-                                .find(|x| x.choice == kid.choice && x.cell == kid.cell)
+                                .position(|x| x.choice == kid.choice && x.cell == kid.cell)
                         };
-                        let Some(m) = matched else {
-                            ok = false;
-                            break;
+                        let Some(mi) = mi else {
+                            return false;
                         };
-                        kid.logp = m.logp;
-                        kid.v = m.v;
-                        filled += 1;
+                        matched_idx[ki] = mi as u16;
                     }
                 } else {
                     let mut stop_idx: Option<usize> = None;
-                    for kid in nkids.iter_mut() {
-                        let matched = if canon && canon_is_stop(kid) {
-                            let si = match stop_idx {
+                    for (ki, kid) in nkids.iter().enumerate() {
+                        let mi = if canon && canon_is_stop(kid) {
+                            match stop_idx {
                                 Some(i) => Some(i),
                                 None => {
                                     let found = pkids.iter().position(canon_is_stop);
                                     stop_idx = found;
                                     found
                                 }
-                            };
-                            si.map(|i| &pkids[i])
+                            }
                         } else {
                             if canon && pi < pkids.len() && canon_is_stop(&pkids[pi]) {
                                 pi += 1;
@@ -15246,36 +15253,39 @@ impl Lattice {
                                 && pkids[pi].cell == kid.cell
                                 && pkids[pi].choice == kid.choice
                             {
-                                let x = &pkids[pi];
+                                let idx = pi;
                                 pi += 1;
-                                Some(x)
+                                Some(idx)
                             } else {
-                                pkids.iter().find(|x| {
+                                pkids.iter().position(|x| {
                                     !(canon && canon_is_stop(x))
                                         && x.cell == kid.cell
                                         && x.choice == kid.choice
                                 })
                             }
                         };
-                        let Some(m) = matched else {
-                            ok = false;
-                            break;
+                        let Some(mi) = mi else {
+                            return false;
                         };
-                        kid.logp = m.logp;
-                        kid.v = m.v;
-                        filled += 1;
+                        matched_idx[ki] = mi as u16;
                     }
                 }
-                if !ok {
-                    for kid in &mut nkids[..filled] {
-                        kid.logp = 0.0;
-                        kid.v = 0.0;
-                    }
-                    return false;
-                }
-                pn.kids[k as usize].v
+                (pn.kids[k as usize].v, nd.expanded || nd.kind != Kind::Inner)
             };
             INHERIT_STATS.fetch_add(1, Relaxed);
+            if skip_write {
+                self.nodes[n as usize].busy = false;
+                return true;
+            }
+            {
+                let (pn, nd) = self.nodes.get_pair_ref_mut(p as usize, n as usize);
+                let pkids = &pn.kids[..];
+                for (kid, &mi) in nd.kids[..].iter_mut().zip(matched_idx.iter()) {
+                    let m = &pkids[mi as usize];
+                    kid.logp = m.logp;
+                    kid.v = m.v;
+                }
+            }
             self.feed_expand_inherited_inplace(n, own_v, canon);
             return true;
         }
