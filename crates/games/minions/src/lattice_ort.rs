@@ -32,7 +32,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed,
     Ordering::Release,
 };
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::{scope as thread_scope, spawn, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -78,7 +78,8 @@ use crate::spells::{
     ObservableSpellView, NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS, WAVE2_SPELL_MASK,
 };
 use crate::steps::{
-    Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16, SPARSE_DIM, SPARSE_PLANES,
+    Stage, StepState, TurnBase, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16, SPARSE_DIM,
+    SPARSE_PLANES,
 };
 use crate::turn::MOVE_DEST;
 use crate::units::{
@@ -16162,6 +16163,12 @@ fn arb_base_hash(base: &MinionsState) -> u64 {
 struct ArbBaseLruSlot {
     tag: u64,
     stamp: u64,
+    /// Optional weak handle to the `Arc<TurnBase>` that populated this slot, enabling
+    /// 1-cycle pointer-identity fast-path hits without `arb_base_hash` / `ObservableSpellView`
+    /// hashing or full `ArbBaseId::matches` comparison, while releasing `TurnBase` immediately
+    /// when search drops it (and pinning the `ArcInner` address against ABA reuse until evicted
+    /// or cleared via [`clear_ort_tls_caches`]).
+    base_weak: Option<Weak<TurnBase>>,
     id: ArbBaseId,
     pre: ArbBasePrecomp,
     fp_ns: usize,
@@ -16172,11 +16179,18 @@ struct ArbBaseLruSlot {
     meta: Option<Arc<ArbTurnMeta>>,
 }
 
+const ARB_PTR_HINT_SETS: usize = 64;
+const ARB_FOLDED_META_CAP: usize = 16;
+
+type FoldedMetaKey = (u64, u64, [u32; 2], [NecroSpec; 2]);
+
 /// 64-entry (16-set × 4-way) thread-local LRU persisting `ArbBasePrecomp`, `root_fp`,
 /// and `Arc<ArbTurnMeta>` across `prepare_batch_arb` rounds to avoid redundant
 /// bitboard precomputations and `T0Cache` mutex locks.
 struct ArbBaseLru {
     slots: Vec<Option<ArbBaseLruSlot>>,
+    /// 64-set × 2-way pointer side table `(Arc::as_ptr(base) as usize, slot_idx)` for O(1) hits.
+    ptr_hint: [[(usize, u8); 2]; ARB_PTR_HINT_SETS],
     clock: u64,
 }
 
@@ -16186,11 +16200,81 @@ impl Default for ArbBaseLru {
         for _ in 0..ARB_LRU_CAP {
             slots.push(None);
         }
-        ArbBaseLru { slots, clock: 0 }
+        ArbBaseLru {
+            slots,
+            ptr_hint: [[(0, u8::MAX); 2]; ARB_PTR_HINT_SETS],
+            clock: 0,
+        }
     }
 }
 
 impl ArbBaseLru {
+    #[inline]
+    fn ptr_hint_set(ptr: usize) -> usize {
+        // Fibonacci multiplicative hash over aligned pointer bits: avoids power-of-2 slab
+        // alignment collisions (e.g. 1 KiB / 2 KiB / 4 KiB mimalloc size classes).
+        (((ptr as u64) >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = None;
+        }
+        self.ptr_hint = [[(0, u8::MAX); 2]; ARB_PTR_HINT_SETS];
+        self.clock = 0;
+    }
+
+    /// O(1) pointer-identity lookup against the LRU without hashing or evicting any slot.
+    #[inline]
+    fn lookup_arc_ptr(&mut self, base: &Arc<TurnBase>) -> Option<usize> {
+        let ptr = Arc::as_ptr(base) as usize;
+        let h = Self::ptr_hint_set(ptr);
+        let ways = self.ptr_hint[h];
+        for (w_i, (hptr, hidx)) in ways.into_iter().enumerate() {
+            if hptr == ptr && (hidx as usize) < ARB_LRU_CAP {
+                if let Some(slot) = &mut self.slots[hidx as usize] {
+                    if slot
+                        .base_weak
+                        .as_ref()
+                        .is_some_and(|w| ptr_eq(w.as_ptr(), Arc::as_ptr(base)))
+                    {
+                        self.clock = self.clock.wrapping_add(1);
+                        slot.stamp = self.clock;
+                        if w_i == 1 {
+                            self.ptr_hint[h].swap(0, 1);
+                        }
+                        return Some(hidx as usize);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Fast `Arc<TurnBase>`-aware LRU lookup: checks `ptr_hint` + `Weak::as_ptr == Arc::as_ptr`
+    /// first (skipping `arb_base_hash`, `ObservableSpellView::from_spell_state`, and
+    /// `ArbBaseId::matches` on repeated root/node `Arc`s), falling back to exact content
+    /// lookup/insert on pointer miss.
+    #[inline]
+    fn get_or_insert_arc(&mut self, base: &Arc<TurnBase>) -> (usize, bool) {
+        if let Some(idx) = self.lookup_arc_ptr(base) {
+            return (idx, true);
+        }
+        let (idx, hit) = self.get_or_insert(&base.state);
+        let ptr = Arc::as_ptr(base) as usize;
+        let h = Self::ptr_hint_set(ptr);
+        if let Some(slot) = &mut self.slots[idx] {
+            slot.base_weak = Some(Arc::downgrade(base));
+        }
+        let prev0 = self.ptr_hint[h][0];
+        self.ptr_hint[h][0] = (ptr, idx as u8);
+        if prev0.0 != ptr {
+            self.ptr_hint[h][1] = prev0;
+        }
+        (idx, hit)
+    }
+
     fn get_or_insert(&mut self, base: &MinionsState) -> (usize, bool) {
         let tag = arb_base_hash(base);
         let set_base = (tag as usize & (ARB_LRU_SETS - 1)) * ARB_LRU_WAYS;
@@ -16220,6 +16304,7 @@ impl ArbBaseLru {
         self.slots[victim] = Some(ArbBaseLruSlot {
             tag,
             stamp: clk,
+            base_weak: None,
             id: ArbBaseId::from_state(base),
             pre: precompute_arb_base(base),
             fp_ns: 0,
@@ -16326,6 +16411,14 @@ struct ArbPrepScratch {
     lru: ArbBaseLru,
     root_row_map: HashMap<ArbTurnKey, usize, FastFixedState>,
     val_row_map: HashMap<u128, ValOnlySrc, FastFixedState>,
+    /// Reusable per-round list of live value-only state indices (avoids per-round Vec alloc).
+    live_val_only: Vec<usize>,
+    /// Small 16-entry thread-local cache of folded `Arc<ArbTurnMeta>` keyed by
+    /// `(t0_cache.id, roster_hash64, avail, necros)` — folded `ArbTurnMeta` has `unfolded: None`
+    /// and zero board-dependent fields, eliminating `T0Cache` mutex locks and `Arc::new` churn
+    /// on transient `live_val_only` sinks.
+    folded_meta: [Option<(FoldedMetaKey, Arc<ArbTurnMeta>)>; ARB_FOLDED_META_CAP],
+    folded_meta_next: usize,
 }
 
 impl Default for ArbPrepScratch {
@@ -16334,8 +16427,68 @@ impl Default for ArbPrepScratch {
             lru: ArbBaseLru::default(),
             root_row_map: HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_726f_7734)),
             val_row_map: HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_7661_6c35)),
+            live_val_only: Vec::new(),
+            folded_meta: [const { None }; ARB_FOLDED_META_CAP],
+            folded_meta_next: 0,
         }
     }
+}
+
+impl ArbPrepScratch {
+    fn clear_tls(&mut self) {
+        self.lru.clear();
+        self.root_row_map.clear();
+        self.root_row_map.shrink_to_fit();
+        self.val_row_map.clear();
+        self.val_row_map.shrink_to_fit();
+        self.live_val_only = Vec::new();
+        for slot in &mut self.folded_meta {
+            *slot = None;
+        }
+        self.folded_meta_next = 0;
+    }
+
+    #[inline]
+    fn folded_meta_for(
+        &mut self,
+        base: &MinionsState,
+        t0_cache: &T0Cache,
+    ) -> Result<Arc<ArbTurnMeta>> {
+        let key: FoldedMetaKey = (t0_cache.id, base.roster.hash64, base.avail, base.necros);
+        for entry in self.folded_meta.iter().flatten() {
+            if entry.0 == key {
+                return Ok(Arc::clone(&entry.1));
+            }
+        }
+        let t0 = t0_cache.get_or_eval(
+            base.roster,
+            base.avail[0],
+            base.avail[1],
+            base.necros[0].def,
+            base.necros[1].def,
+        )?;
+        let m = Arc::new(ArbTurnMeta {
+            unfolded: None,
+            t0,
+            roster_hash64: base.roster.hash64,
+            avail: base.avail,
+            necros: base.necros,
+        });
+        let slot = self.folded_meta_next & (ARB_FOLDED_META_CAP - 1);
+        self.folded_meta_next = self.folded_meta_next.wrapping_add(1);
+        self.folded_meta[slot] = Some((key, Arc::clone(&m)));
+        Ok(m)
+    }
+}
+
+/// Release all per-worker `lattice_ort` TLS caches (`ArbBaseLru` including strong `Arc<MinionsState>`
+/// handles, `folded_meta`, and `ARB_PREP_SCRATCH` maps) on worker thread teardown.
+pub(crate) fn clear_ort_tls_caches() {
+    let _ = ARB_PREP_SCRATCH.try_with(|cell| {
+        if let Ok(mut ps) = cell.try_borrow_mut() {
+            ps.clear_tls();
+        }
+    });
 }
 
 /// Resolve one `arb24` value-only state against `t1_val_cache` and the current batch's
@@ -16343,6 +16496,7 @@ impl Default for ArbPrepScratch {
 /// tensor including side-to-move `rspell`/`my_hand`). Returns `Ok(None)` if satisfied by cache
 /// or within-batch dedup, or `Ok(Some((lru_idx, fp, vo_row)))` if a fresh `val_only` T1 row
 /// must be appended.
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_arb_val_only(
     lru: &mut ArbBaseLru,
     val_row_map: &mut HashMap<u128, ValOnlySrc, FastFixedState>,
@@ -16407,18 +16561,18 @@ fn prepare_batch_arb(
     arb.clear();
 
     let mut live_trunk = Vec::new();
-    let mut live_val_only = Vec::new();
+    let mut n_val_only = 0usize;
     for (i, s) in states.iter().enumerate() {
         if !s.is_terminal() {
             if state_trunks.get(i).copied().unwrap_or(true) {
                 live_trunk.push(i);
             } else {
-                live_val_only.push(i);
+                n_val_only += 1;
             }
         }
     }
     let tot_slots: usize = reqs.iter().map(|r| r.slots.len()).sum();
-    let n1_est = live_trunk.len() + live_val_only.len();
+    let n1_est = live_trunk.len() + n_val_only;
     arb.reserve_totals(
         n1_est,
         reqs.len(),
@@ -16445,9 +16599,9 @@ fn prepare_batch_arb(
     let mut hits: Vec<Option<ExpandOut>> = Vec::with_capacity(reqs.len());
     let mut keys: Vec<Option<u128>> = Vec::with_capacity(reqs.len());
     let mut computed = Vec::with_capacity(reqs.len());
-    let mut val_only_plan: Vec<(usize, ValOnlySrc)> = Vec::with_capacity(live_val_only.len());
+    let mut val_only_plan: Vec<(usize, ValOnlySrc)> = Vec::with_capacity(n_val_only);
     let mut val_only_store: Vec<(u128, ValOnlySrc)> =
-        Vec::with_capacity(live_trunk.len() + live_val_only.len());
+        Vec::with_capacity(live_trunk.len() + n_val_only);
     let mut n1_vo_pushed = 0usize;
 
     let turn_key_of = |s: &StepState| -> ArbTurnKey {
@@ -16466,14 +16620,27 @@ fn prepare_batch_arb(
         let ps = &mut *ps;
         ps.root_row_map.clear();
         ps.val_row_map.clear();
+        ps.live_val_only.clear();
+        if n_val_only > 0 {
+            ps.live_val_only.reserve(n_val_only);
+            for (i, s) in states.iter().enumerate() {
+                if !s.is_terminal() && !state_trunks.get(i).copied().unwrap_or(true) {
+                    ps.live_val_only.push(i);
+                }
+            }
+        }
 
         let res = (|| -> Result<()> {
             for (j, &i) in live_trunk.iter().enumerate() {
                 let s = states[i];
-                let (idx, _) = ps.lru.get_or_insert(&s.base);
+                let (idx, _) = ps.lru.get_or_insert_arc(&s.base);
                 let fp = ps.lru.root_fp_at(idx, &s.base, n_scalars);
                 let pub_fp = ps.lru.pub_fp_at(idx, &s.base, n_scalars);
-                let meta = ps.lru.meta_at(idx, &s.base, arb_folded, t0_cache)?;
+                let meta = if arb_folded {
+                    ps.folded_meta_for(&s.base, t0_cache)?
+                } else {
+                    ps.lru.meta_at(idx, &s.base, false, t0_cache)?
+                };
                 arb.push_t1_row(
                     &ps.lru.slot(idx).pre.turn,
                     &meta,
@@ -16490,12 +16657,12 @@ fn prepare_batch_arb(
             for r in reqs {
                 let rk = turn_key_of(r.root);
                 let nk = turn_key_of(r.node);
-                let (node_idx, _) = ps.lru.get_or_insert(&r.node.base);
+                let (node_idx, _) = ps.lru.get_or_insert_arc(&r.node.base);
                 let node_in = arb_node_inputs_with_base(r.node, &ps.lru.slot(node_idx).pre);
                 let root_idx = if rk == nk {
                     node_idx
                 } else {
-                    ps.lru.get_or_insert(&r.root.base).0
+                    ps.lru.get_or_insert_arc(&r.root.base).0
                 };
                 let st = r.node.stage;
                 let kid_count = if arb_folded {
@@ -16557,7 +16724,11 @@ fn prepare_batch_arb(
                     keys.push(key);
                     b.kids_flat.len() - kid_start
                 };
-                let meta = ps.lru.meta_at(root_idx, &r.root.base, arb_folded, t0_cache)?;
+                let meta = if arb_folded {
+                    ps.folded_meta_for(&r.root.base, t0_cache)?
+                } else {
+                    ps.lru.meta_at(root_idx, &r.root.base, false, t0_cache)?
+                };
                 let src = match &r.trunk {
                     Some(t) => {
                         computed.push(None);
@@ -16595,21 +16766,34 @@ fn prepare_batch_arb(
                 arb.push_t2_row(meta, &node_in, &mut b.nscal, n_scalars, arb_compact);
                 b.kids_len.push(kid_count as u32);
             }
-            for &i in &live_val_only {
+            for vo_k in 0..ps.live_val_only.len() {
+                let i = ps.live_val_only[vo_k];
                 let s = states[i];
-                if let Some((idx, _fp)) = resolve_arb_val_only(
-                    &mut ps.lru,
-                    &mut ps.val_row_map,
-                    t1_val_cache,
-                    s,
-                    i,
-                    n_scalars,
-                    &mut n1_vo_pushed,
-                    &mut val_only_plan,
-                    &mut val_only_store,
-                ) {
+                if let Some(idx) = ps.lru.lookup_arc_ptr(&s.base) {
+                    let fp = ps.lru.root_fp_at(idx, &s.base, n_scalars);
+                    T1_VAL_DEDUP[0].fetch_add(1, Relaxed);
+                    if let Some(v) = t1_val_cache.and_then(|c| c.get(fp)) {
+                        T1_VAL_DEDUP[2].fetch_add(1, Relaxed);
+                        val_only_plan.push((i, ValOnlySrc::Cached(v)));
+                        continue;
+                    }
+                    if let Some(&src) = ps.val_row_map.get(&fp) {
+                        T1_VAL_DEDUP[1].fetch_add(1, Relaxed);
+                        val_only_plan.push((i, src));
+                        continue;
+                    }
+                    let vo_row = n1_vo_pushed;
+                    n1_vo_pushed += 1;
+                    let src = ValOnlySrc::ValRow(vo_row);
+                    ps.val_row_map.insert(fp, src);
+                    val_only_plan.push((i, src));
+                    val_only_store.push((fp, src));
                     let pub_fp = ps.lru.pub_fp_at(idx, &s.base, n_scalars);
-                    let meta = ps.lru.meta_at(idx, &s.base, arb_folded, t0_cache)?;
+                    let meta = if arb_folded {
+                        ps.folded_meta_for(&s.base, t0_cache)?
+                    } else {
+                        ps.lru.meta_at(idx, &s.base, false, t0_cache)?
+                    };
                     arb.push_t1_row(
                         &ps.lru.slot(idx).pre.turn,
                         &meta,
@@ -16618,6 +16802,65 @@ fn prepare_batch_arb(
                         n_scalars,
                     );
                     b.n1 += 1;
+                } else {
+                    // Transient value-only sink: precompute directly without hashing `ArbBaseId`
+                    // or evicting hot `reqs` roots from the 64-entry `ArbBaseLru`.
+                    let pre = precompute_arb_base(&s.base);
+                    let fp = arb_root_fp(
+                        s.base.roster.hash64,
+                        s.base.avail,
+                        s.base.necros,
+                        &pre.turn,
+                        n_scalars,
+                    );
+                    T1_VAL_DEDUP[0].fetch_add(1, Relaxed);
+                    if let Some(v) = t1_val_cache.and_then(|c| c.get(fp)) {
+                        T1_VAL_DEDUP[2].fetch_add(1, Relaxed);
+                        val_only_plan.push((i, ValOnlySrc::Cached(v)));
+                        continue;
+                    }
+                    if let Some(&src) = ps.val_row_map.get(&fp) {
+                        T1_VAL_DEDUP[1].fetch_add(1, Relaxed);
+                        val_only_plan.push((i, src));
+                        continue;
+                    }
+                    let vo_row = n1_vo_pushed;
+                    n1_vo_pushed += 1;
+                    let src = ValOnlySrc::ValRow(vo_row);
+                    ps.val_row_map.insert(fp, src);
+                    val_only_plan.push((i, src));
+                    val_only_store.push((fp, src));
+                    let pub_fp = arb_pub_board_fp(
+                        s.base.roster.hash64,
+                        s.base.avail,
+                        s.base.necros,
+                        &pre.turn,
+                        n_scalars,
+                    );
+                    let meta = if arb_folded {
+                        ps.folded_meta_for(&s.base, t0_cache)?
+                    } else {
+                        let t0 = t0_cache.get_or_eval(
+                            s.base.roster,
+                            s.base.avail[0],
+                            s.base.avail[1],
+                            s.base.necros[0].def,
+                            s.base.necros[1].def,
+                        )?;
+                        Arc::new(ArbTurnMeta {
+                            unfolded: Some(Box::new(ArbTurnUnfolded {
+                                rboard: pre.turn.rboard.map(i32::from),
+                                rterr: pre.turn.rterr.map(i32::from),
+                                rdur: pre.turn.rdur,
+                            })),
+                            t0,
+                            roster_hash64: s.base.roster.hash64,
+                            avail: s.base.avail,
+                            necros: s.base.necros,
+                        })
+                    };
+                    arb.push_t1_row(&pre.turn, &meta, pub_fp, &mut b.rscal, n_scalars);
+                    b.n1 += 1;
                 }
             }
             Ok(())
@@ -16625,6 +16868,7 @@ fn prepare_batch_arb(
 
         ps.root_row_map.clear();
         ps.val_row_map.clear();
+        ps.live_val_only.clear();
         res
     })?;
 
@@ -17640,22 +17884,32 @@ fn unpack_kid_lv_f16(
     let k = pairs.len() / 2;
     let mut logits = Vec::with_capacity(k);
     let mut values = Vec::with_capacity(k);
+    if k == 0 {
+        return (logits, values);
+    }
+    let l_out = &mut logits.spare_capacity_mut()[..k];
+    let v_out = &mut values.spare_capacity_mut()[..k];
     if value_prior_tau > 0.0 {
-        for pair in pairs.chunks_exact(2) {
+        for (i, pair) in pairs.chunks_exact(2).enumerate() {
             let v = pair[1].to_f32();
-            values.push(v);
-            logits.push(v / value_prior_tau);
+            v_out[i].write(v);
+            l_out[i].write(v / value_prior_tau);
         }
     } else if prior_temp != 1.0 {
-        for pair in pairs.chunks_exact(2) {
-            logits.push(pair[0].to_f32() / prior_temp);
-            values.push(pair[1].to_f32());
+        for (i, pair) in pairs.chunks_exact(2).enumerate() {
+            l_out[i].write(pair[0].to_f32() / prior_temp);
+            v_out[i].write(pair[1].to_f32());
         }
     } else {
-        for pair in pairs.chunks_exact(2) {
-            logits.push(pair[0].to_f32());
-            values.push(pair[1].to_f32());
+        for (i, pair) in pairs.chunks_exact(2).enumerate() {
+            l_out[i].write(pair[0].to_f32());
+            v_out[i].write(pair[1].to_f32());
         }
+    }
+    // SAFETY: every element in `0..k` was initialized above.
+    unsafe {
+        logits.set_len(k);
+        values.set_len(k);
     }
     (logits, values)
 }
@@ -29220,5 +29474,116 @@ with open(sys.argv[4], "w") as f:
             "CPU ORT Full-46 s50/k104/d20/dur21/flags8 parity OK: dv1={dv1:.3e} max_lp={max_lp:.3e} max_kv={max_kv:.3e} max_nv={max_nv:.3e} max_en={max_en:.3e} max_fp32_eager={max_eager:.3e}"
         );
         let _ = remove_dir_all(&td);
+    }
+}
+
+#[cfg(test)]
+mod w38_t3_ort_tests {
+    use super::{
+        clear_ort_tls_caches, unpack_kid_lv_f16, ArbBaseLru, ARB_PREP_SCRATCH,
+    };
+    use crate::game::MinionsState;
+    use crate::steps::{StepState, TurnBase};
+    use half::f16;
+    use std::hint::black_box;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    #[test]
+    fn w38_t3_arb_base_lru_ptr_fast_path_and_unpack_bench() {
+        let arcs: Vec<Arc<TurnBase>> = (0..8u64)
+            .map(|seed| {
+                let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_spells_wave6(380320 + seed);
+                s.turn = (seed + 1) as u16;
+                StepState::begin(&s, 380320 + seed).base
+            })
+            .collect();
+
+        let mut lru_old = ArbBaseLru::default();
+        let mut lru_new = ArbBaseLru::default();
+        for a in &arcs {
+            let (i0, h0) = lru_old.get_or_insert(&a.state);
+            let (i1, h1) = lru_new.get_or_insert_arc(a);
+            assert_eq!((i0, h0), (i1, h1));
+        }
+
+        let iters = 4000usize;
+        let t0 = Instant::now();
+        let mut acc_old = 0usize;
+        for _ in 0..iters {
+            for a in &arcs {
+                let (idx, hit) = lru_old.get_or_insert(&a.state);
+                assert!(hit);
+                acc_old += idx;
+            }
+        }
+        let old_us = t0.elapsed().as_micros();
+
+        let t1 = Instant::now();
+        let mut acc_new = 0usize;
+        for _ in 0..iters {
+            for a in &arcs {
+                let (idx, hit) = lru_new.get_or_insert_arc(a);
+                assert!(hit);
+                acc_new += idx;
+            }
+        }
+        let new_us = t1.elapsed().as_micros();
+        assert_eq!(acc_old, acc_new);
+        black_box(acc_new);
+
+        // Verify `ArbBaseLru` holds only weak refs (`strong_count == 1`), and `clear_ort_tls_caches`
+        // drops all weak handles in TLS (`weak_count == 0` after clearing `lru_new` too).
+        ARB_PREP_SCRATCH.with(|cell| {
+            let mut ps = cell.borrow_mut();
+            for a in &arcs {
+                let _ = ps.lru.get_or_insert_arc(a);
+            }
+        });
+        for a in &arcs {
+            assert_eq!(Arc::strong_count(a), 1);
+            assert!(Arc::weak_count(a) >= 2);
+        }
+        clear_ort_tls_caches();
+        for a in &arcs {
+            assert_eq!(Arc::strong_count(a), 1);
+            assert_eq!(
+                Arc::weak_count(a),
+                1, // `lru_new` only (TLS dropped!)
+                "TLS cache must release all Weak<TurnBase> handles on clear"
+            );
+        }
+        lru_new.clear();
+        for a in &arcs {
+            assert_eq!(Arc::strong_count(a), 1);
+            assert_eq!(Arc::weak_count(a), 0);
+        }
+
+        // Verify `unpack_kid_lv_f16` bit-exactness across all 3 branches.
+        let pairs: Vec<f16> = (0..128)
+            .map(|i| f16::from_f32((i as f32) * 0.125 - 4.0))
+            .collect();
+        for (tau, temp) in [(0.0f32, 1.0f32), (0.0, 1.5), (0.25, 1.0)] {
+            let (ls, vs) = unpack_kid_lv_f16(&pairs, tau, temp);
+            assert_eq!(ls.len(), 64);
+            assert_eq!(vs.len(), 64);
+            for (i, ch) in pairs.chunks_exact(2).enumerate() {
+                let l0 = ch[0].to_f32();
+                let v0 = ch[1].to_f32();
+                let want_l = if tau > 0.0 {
+                    v0 / tau
+                } else if temp != 1.0 {
+                    l0 / temp
+                } else {
+                    l0
+                };
+                assert_eq!(ls[i].to_bits(), want_l.to_bits());
+                assert_eq!(vs[i].to_bits(), v0.to_bits());
+            }
+        }
+        eprintln!(
+            "[w38_t3_ort_lru] 8 roots x {iters}: content_hash={old_us}us ptr_fast_path={new_us}us ({:.2}x)",
+            old_us as f64 / new_us.max(1) as f64,
+        );
     }
 }
