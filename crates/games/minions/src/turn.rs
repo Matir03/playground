@@ -1512,70 +1512,151 @@ fn strip_emitted_durs(spec: &SpellTurnSpec, emitted: &[bool; MAX_DUR_CASTS]) -> 
 }
 
 /// Try chipping undamaged enemy `target` using a legal non-lethal `Attack`/`AttackSplit(1)`
-/// from a friendly unit in `preferred_chippers` first (so PCB walkers are not frozen by
-/// `ATTACKED`), falling back to `Minions::choose_doom_chips(s, &[target])`.
+/// Select and apply a single non-lethal Keep -> Chip attack onto undamaged enemy `target`,
+/// matching `steps.rs::find_best_keep_chipper_with_deal` (`(tier, deg, deal, from)` priority and
+/// `used_chippers` exclusion) when `absorb_count() == 0`, and delegating to
+/// `Minions::choose_doom_chips(s, &[target])` when `absorb_count() > 0`.
+fn chip_enemy_preferring_ex(
+    s: &mut MinionsState,
+    target: u8,
+    preferred_chippers: Bb,
+    used_chippers: &mut Bb,
+    actions: &mut Vec<MinionsMove>,
+) {
+    let me = s.side;
+    if s.piece_at(target).is_none_or(|(sd, _)| sd == me)
+        || s.damage_on(target) > 0
+        || s.is_force_backed(target)
+    {
+        return;
+    }
+    let est_t = s.effective_stats_at(target);
+    if est_t.necromancer {
+        return;
+    }
+    let rem_hp = est_t.defense.saturating_sub(s.damage_on(target));
+    if rem_hp <= 1 {
+        return;
+    }
+    if s.unit_dur_at(target).absorb_count() == 0 {
+        let rem_crit = s
+            .spells
+            .as_deref()
+            .map_or(0, |sp| sp.crit_stacks[target as usize]);
+        let crit_mult = if rem_crit > 0 { 2u16 } else { 1u16 };
+        let enemies = s.side_bb(1 - me);
+        let all_friends = side_bb(s, me);
+        for skip_used in [true, false] {
+            if !skip_used && *used_chippers == 0 {
+                break;
+            }
+            let cand_bb = if skip_used {
+                all_friends & !*used_chippers
+            } else {
+                all_friends
+            };
+            let mut best: Option<((u8, u8, u16, u8), MinionsMove, MinionsState)> = None;
+            for from in cells(cand_bb) {
+                let Some((_, u)) = s.piece_at(from) else {
+                    continue;
+                };
+                if !s.can_attack_piece(from, u) {
+                    continue;
+                }
+                let fst = s.effective_stats_at(from);
+                if dist(from, target) > u32::from(fst.range) || !s.taunt_allows(from, target) {
+                    continue;
+                }
+                let (deal, mv) = match fst.attack {
+                    Attack::Damage(0) => continue,
+                    Attack::Damage(_) if fst.flurry => {
+                        if crit_mult < rem_hp {
+                            (
+                                crit_mult,
+                                MinionsMove::AttackSplit {
+                                    from,
+                                    to: target,
+                                    dmg: 1,
+                                },
+                            )
+                        } else {
+                            continue;
+                        }
+                    }
+                    Attack::Damage(d) => {
+                        let eff = u16::from(d).saturating_mul(crit_mult);
+                        if eff >= 1 && eff < rem_hp {
+                            (eff, MinionsMove::Attack { from, to: target })
+                        } else {
+                            continue;
+                        }
+                    }
+                    Attack::Unsummon(_) => {
+                        if est_t.persistent && crit_mult < rem_hp {
+                            (crit_mult, MinionsMove::Attack { from, to: target })
+                        } else {
+                            continue;
+                        }
+                    }
+                };
+                let moved = (s.pstate[from as usize] & MOVED) != 0;
+                let in_c = has(preferred_chippers, from);
+                let tier = match (in_c, moved) {
+                    (true, true) => 0u8,
+                    (true, false) => 1u8,
+                    (false, true) => 2u8,
+                    (false, false) => 3u8,
+                };
+                let deg = (cells(enemies & attack_ring(from, fst.range))
+                    .filter(|&e| s.damage_on(e) == 0)
+                    .count())
+                .min(255) as u8;
+                let key = (tier, deg, deal, from);
+                if best.as_ref().is_some_and(|(bk, _, _)| key >= *bk) {
+                    continue;
+                }
+                if Minions::is_legal(s, &mv) {
+                    let probe = Minions::apply(s, &mv);
+                    if probe.piece_at(target).is_some_and(|(sd, _)| sd != me)
+                        && probe.damage_on(target) > 0
+                    {
+                        best = Some((key, mv, probe));
+                    }
+                }
+            }
+            if let Some(((_, _, _, from), mv, probe)) = best {
+                *s = probe;
+                actions.push(mv);
+                *used_chippers |= bit(from);
+                return;
+            }
+        }
+        return;
+    }
+    if let Some(chips) = Minions::choose_doom_chips(s, &[target]) {
+        for cmv in chips {
+            if Minions::is_legal(s, &cmv) {
+                if let MinionsMove::Attack { from, .. } | MinionsMove::AttackSplit { from, .. } =
+                    cmv
+                {
+                    *used_chippers |= bit(from);
+                }
+                s.apply_in_place(&cmv);
+                actions.push(cmv);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn chip_enemy_preferring(
     s: &mut MinionsState,
     target: u8,
     preferred_chippers: Bb,
     actions: &mut Vec<MinionsMove>,
 ) {
-    let me = s.side;
-    if s.piece_at(target).is_none_or(|(sd, _)| sd == me) || s.damage_on(target) > 0 {
-        return;
-    }
-    if preferred_chippers != 0 && s.unit_dur_at(target).absorb_count() == 0 {
-        let est_t = s.effective_stats_at(target);
-        let rem_hp = est_t.defense.saturating_sub(s.damage_on(target));
-        for from in cells(preferred_chippers & side_bb(s, me)) {
-            let Some((_, u)) = s.piece_at(from) else {
-                continue;
-            };
-            if !s.can_attack_piece(from, u) || !s.taunt_allows(from, target) {
-                continue;
-            }
-            let fst = s.effective_stats_at(from);
-            if dist(from, target) > u32::from(fst.range) {
-                continue;
-            }
-            let cand = match fst.attack {
-                Attack::Damage(d) if d > 0 && fst.flurry && rem_hp > 1 => {
-                    Some(MinionsMove::AttackSplit {
-                        from,
-                        to: target,
-                        dmg: 1,
-                    })
-                }
-                Attack::Damage(d) if d > 0 && u16::from(d) < rem_hp => {
-                    Some(MinionsMove::Attack { from, to: target })
-                }
-                Attack::Unsummon(_) if est_t.persistent && rem_hp > 1 => {
-                    Some(MinionsMove::Attack { from, to: target })
-                }
-                _ => None,
-            };
-            if let Some(mv) = cand {
-                if Minions::is_legal(s, &mv) {
-                    let probe = Minions::apply(s, &mv);
-                    if probe.piece_at(target).is_some_and(|(sd, _)| sd != me)
-                        && probe.damage_on(target) > 0
-                    {
-                        *s = probe;
-                        actions.push(mv);
-                        return;
-                    }
-                }
-            }
-        }
-    }
-    if let Some(chips) = Minions::choose_doom_chips(s, &[target]) {
-        for cmv in chips {
-            if Minions::is_legal(s, &cmv) {
-                s.apply_in_place(&cmv);
-                actions.push(cmv);
-            }
-        }
-    }
+    let mut used_chippers: Bb = 0;
+    chip_enemy_preferring_ex(s, target, preferred_chippers, &mut used_chippers, actions);
 }
 
 /// Realize mid-turn `PHASE_ATTACK` surviving-enemy Cat 2a displacements (`spec.spells.disps`)
@@ -1603,6 +1684,7 @@ fn realize_phase_attack_disps_and_doom_chips(
         maybe_hoist_mana_well(s, &spec.spells, out_spells.as_deref_mut(), actions);
         let mut rem_cat2a = spec.spells.cat2a_cards;
         let mut rem_bounced = spec.spells.repeat_bounced_plus1;
+        let mut used_chippers: Bb = 0;
         for (di, &disp) in disps.iter().enumerate() {
             let h1 = disp.src;
             let h2 = disp.dst;
@@ -1647,7 +1729,13 @@ fn realize_phase_attack_disps_and_doom_chips(
             // Keep -> Chip in `PHASE_ATTACK` if enemy is undamaged (`#1618 M3.2`), preferring
             // committed combat chippers so non-combat PCB walkers stay mobile (`B9`).
             if s.damage_on(h1) == 0 {
-                chip_enemy_preferring(s, h1, preferred_chippers, actions);
+                chip_enemy_preferring_ex(
+                    s,
+                    h1,
+                    preferred_chippers,
+                    &mut used_chippers,
+                    actions,
+                );
             }
             if s.piece_at(h1).is_none_or(|(sd, _)| sd == me) || s.damage_on(h1) == 0 {
                 continue;
@@ -3862,10 +3950,195 @@ fn finish_pcb_from_combat_state(
     Ok(acts)
 }
 
+/// Strictly failure-only recovery for [`realize_pcb_turn`]: when the primary combat witness had a
+/// different `ATTACKED` mask / `pstate` than `steps.rs::finish_combat_for_pcb`'s
+/// `enumerate_combat_pareto` witness (e.g. `direct_spell_dp` / `pure_sat` vs `enumerate_combat_pareto`
+/// on a 0-combat-card turn with `Retreat`, or a multi-plan `combat_pareto` where a non-first plan's
+/// `attacked_mask` enabled `Retreat`), iterate every combat-intent-matching plan in
+/// `enumerate_combat_pareto(base, &fixes)` and return the first fully replay-verified turn.
+fn try_pcb_combat_pareto_recovery(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    combat_mask: Bb,
+    committed_combat_dests: Bb,
+) -> Option<Vec<MinionsMove>> {
+    if !base.spells_enabled {
+        return None;
+    }
+    let mut fixes: Vec<Fix> = Vec::new();
+    for e in cells(side_bb(base, 1)) {
+        fixes.push(Fix::Fate {
+            cell: e,
+            t: spec.targets[e as usize],
+        });
+    }
+    for f in cells(side_bb(base, 0)) {
+        let k = if has(combat_mask, f) {
+            match spec.moves[f as usize] {
+                NO_MOVE => 0,
+                k => k,
+            }
+        } else {
+            0
+        };
+        fixes.push(Fix::Move { cell: f, k });
+    }
+    let pareto = enumerate_combat_pareto(base, &fixes);
+    if pareto.is_empty() {
+        return None;
+    }
+
+    let declared_cards = spec.spells.combat_cards;
+    let (combat_rep, combat_bounced, combat_cat2a_casts) = combat_spell_intent(&spec.spells);
+    let declared_dooms = spec.spells.combat_dooms;
+    let cs_ops = spec.spells.cs_terrain_ops_slice();
+    let hoist_well = base.spells_enabled
+        && spec.spells.use_mana_well != 0
+        && !base.side_has_inf_mana(0);
+    let start_post_reset = base.post_reset_same_turn;
+    let start_scores = base.scores;
+
+    let mut fc_verify = *spec;
+    fc_verify.spawns = [0; NUM_CELLS];
+    fc_verify.spells = SpellTurnSpec::EMPTY;
+    fc_verify.spells.pcb_mode = spec.spells.pcb_mode;
+    for &op in cs_ops {
+        let _ = fc_verify.spells.push_cs_terrain_op(op);
+    }
+    if spec.spells.pcb_mode == 1 {
+        for c in 0..NUM_CELLS {
+            if !has(combat_mask, c as u8) {
+                fc_verify.moves[c] = NO_MOVE;
+            }
+        }
+    }
+
+    let mut tried = vec![false; pareto.len()];
+    for pass in 0..4u8 {
+        if pass == 2 && combat_bounced != [0; 2] {
+            continue;
+        }
+        for (pi, p) in pareto.iter().enumerate() {
+            if tried[pi] {
+                continue;
+            }
+            let (p_dooms, p_cat2a) = if pass == 0 {
+                let mut d = 0u8;
+                let mut c2 = 0u8;
+                for mv in p.actions.iter() {
+                    match *mv {
+                        MinionsMove::CastSpell {
+                            spell: SpellId::ImpendingDoom,
+                            ..
+                        } => d = d.saturating_add(1),
+                        MinionsMove::CastSpell { spell, .. }
+                        | MinionsMove::CastSpell2 { spell, .. }
+                            if spell.is_cat2a_disp() =>
+                        {
+                            c2 = c2.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+                (d, c2)
+            } else {
+                (0, 0)
+            };
+            let matches = match pass {
+                0 => {
+                    p.combat_cards == declared_cards
+                        && p.repeat_spent == combat_rep
+                        && p.repeat_bounced_plus1 == combat_bounced
+                        && p_dooms == declared_dooms
+                        && p_cat2a == combat_cat2a_casts
+                }
+                1 => {
+                    p.combat_cards == declared_cards
+                        && p.repeat_spent == combat_rep
+                        && p.repeat_bounced_plus1 == combat_bounced
+                }
+                2 => p.combat_cards == declared_cards && p.repeat_spent == combat_rep,
+                _ => p.combat_cards == declared_cards && p.repeat_spent == 0,
+            };
+            if !matches {
+                continue;
+            }
+            tried[pi] = true;
+            let Some((s_after, combat_acts)) =
+                replay_sat_order(base, &p.actions, Some(&spec.spells))
+            else {
+                continue;
+            };
+            if cs_ops.is_empty() {
+                if verify_pcb_combat_fallback(
+                    base,
+                    &s_after,
+                    &fc_verify,
+                    &[],
+                    &combat_acts,
+                    start_post_reset,
+                    start_scores,
+                ) {
+                    if let Ok(out) = finish_pcb_from_combat_state(
+                        base,
+                        spec,
+                        committed_combat_dests,
+                        s_after,
+                        combat_acts,
+                    ) {
+                        if verify_actions_legal(base, &out) {
+                            return Some(out);
+                        }
+                    }
+                }
+            } else {
+                let mut accept = |s_fin: MinionsState, fin_acts: Vec<MinionsMove>| {
+                    let out = finish_pcb_from_combat_state(
+                        base,
+                        spec,
+                        committed_combat_dests,
+                        s_fin,
+                        fin_acts,
+                    )?;
+                    if !verify_actions_legal(base, &out) {
+                        return Err("pcb pareto recovery trace failed is_legal");
+                    }
+                    Ok(out)
+                };
+                let did_hoist_well = combat_acts.iter().any(|mv| {
+                    matches!(
+                        mv,
+                        MinionsMove::CastSpell {
+                            spell: SpellId::ManaWell,
+                            ..
+                        }
+                    )
+                });
+                if let Some(out) = try_post_combat_ops_and_accept(
+                    base,
+                    &fc_verify,
+                    spec,
+                    cs_ops,
+                    cs_ops,
+                    hoist_well && !did_hoist_well,
+                    s_after,
+                    combat_acts,
+                    start_post_reset,
+                    start_scores,
+                    &mut accept,
+                ) {
+                    return Some(out);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Realize a complete Wave-2/3 `pcb_mode == 1` [`TurnSpec`] from `base` (`M2` + `M3` single source
 /// of truth): runs [`realize_combat_with_cspell`] -> [`finish_pcb_from_combat_state`] on the fast
-/// path, with strictly failure-only recovery via [`try_pcb_combat_cspell_fallback_candidates`] (or
-/// `attack_part_combat_only_no_spell_sat` when `cs_ops.is_empty()`).
+/// path, with strictly failure-only recovery via [`try_pcb_combat_cspell_fallback_candidates`],
+/// [`try_pcb_combat_pareto_recovery`], and `attack_part_combat_only_no_spell_sat`.
 pub fn realize_pcb_turn(
     base: &MinionsState,
     spec: &TurnSpec,
@@ -3914,6 +4187,16 @@ pub fn realize_pcb_turn(
         {
             return Ok(full_acts);
         }
+    }
+
+    // Failure-only combat Pareto recovery (`W39 Track 1`): handles `ATTACKED` / `pstate` witness
+    // drift between `direct_spell_dp`/`pure_sat`/`realize_canonical_into` and
+    // `steps.rs::finish_combat_for_pcb`'s `enumerate_combat_pareto` witness (including multi-plan
+    // `combat_pareto` turns where a non-first plan enabled `Retreat`).
+    if let Some(full_acts) =
+        try_pcb_combat_pareto_recovery(base, spec, combat_mask, committed_combat_dests)
+    {
+        return Ok(full_acts);
     }
 
     // When `cs_ops.is_empty()` and `finish_pcb_from_combat_state` failed (e.g. witness drift
@@ -7184,12 +7467,13 @@ mod w456_combat_turn_tests {
     use std::time::Instant;
 
     use super::{
-        attack_part_combat_only, attack_pass, chip_enemy_preferring,
+        attack_part_combat_only, attack_pass, chip_enemy_preferring, chip_enemy_preferring_ex,
         combat_mask_with_cspell_relocators, finish_pcb_from_combat_state, offset_index, realize,
         realize_combat_with_cspell, realize_pcb_combat_cspell_fallback, realize_pcb_turn,
-        wants_combat_spells, Fidelity, TurnSpec, NO_MOVE, TARGET_KILL, TARGET_UNSUMMON,
+        try_pcb_combat_pareto_recovery, wants_combat_spells, Fidelity, TurnSpec, NO_MOVE,
+        TARGET_KILL, TARGET_UNSUMMON,
     };
-    use crate::bitboard::{bit, cells, has};
+    use crate::bitboard::{bit, cells, has, Bb};
     use crate::direct_spell_dp::MAX_UNITS;
     use crate::game::{
         encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, MOVED, PHASE_ATTACK,
@@ -7201,7 +7485,7 @@ mod w456_combat_turn_tests {
         DurCast, EnemyDisp, SpellId, TerrainOp, FULL_46_SPELL_MASK, MAX_CS_TERRAIN_OPS,
         TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
     };
-    use crate::steps::{combat_core_masks, StepState};
+    use crate::steps::{combat_core_masks, Stage, StepState};
     use crate::terrain_solve::{terrain_op_to_move, verify_actions_legal};
     use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable, NUM_TERRAINS};
     use playground_core::Game;
@@ -9081,5 +9365,326 @@ mod w456_combat_turn_tests {
             }
         }
         eprintln!("[w35_t2_bug4] h2h_2_L48 + h2h_1_L38 + h2h_2_L15 Stage 2a combat-first recovery PASS");
+    }
+
+    const W39_PAIR20_HEX: &str = concat!(
+        "00002d2d2d00000000002e0000002d00002d00131c002d000000000000001c1c250000000b00000b",
+        "2d0000000000000000001c00002d0000000000001c2d1b2d2d00000b0b0b000000000000010b1300",
+        "1c001c00002d1c000000001c1c0000131c0000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "0700090000000000000000000000ddffc8ffd5ffcaffd8ffceff00002c00a9030000000040014090",
+        "00009020002800000000006100040002a05900040002600800000034000000010000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000082040e0082040e",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00020101020402400000000000000000000000000000000000070101010300400000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000101010102014600030b0101040240000103020105034002000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000a0101000079",
+        "080200000a01010000790003004001080201ffffffffff3f0000ac255c0039d6d260000000001616",
+        "220b0101040000010101020100000100010201010000050000000101010101010000010100010102",
+        "01010000000200010200000000000000010000000000000000000000000001000000000000000000",
+        "00000000000000000000000000000000000100000000000000010000000000000000000000000000",
+        "00000000000000000000000000000000000000000701060101010101040102000101000000000101",
+        "03010000010000030000000000010000000000010000000000000000000001000000020000000001",
+        "00000000010001010000000001020100010200000100010001000102000002000000000000000000",
+        "01000000000001000101000101000102000100040001010001000001000000000100020000010000",
+        "ffff19590000",
+    );
+
+    /// Wave-39 Track 1 regression (`H2H-A` `pair=20, turn=44` `error_state_hex` —
+    /// `pcb turn realization failed: no operational witness matches target PcbRealization`):
+    /// 1. Bug A (combat witness `ATTACKED` drift): on a warm `SPELL_SAT_CACHE` thread,
+    ///    `realize_combat_with_cspell` can emit an alternate 0-spell combat witness whose
+    ///    `ATTACKED` mask differs from `steps.rs::finish_combat_for_pcb`'s
+    ///    `enumerate_combat_pareto` witness (`@77` attacked instead of `@87`), causing
+    ///    `finish_pcb_from_combat_state` to reject `Retreat` on `@87 -> @88`.
+    ///    `try_pcb_combat_pareto_recovery` rescues it cleanly via `enumerate_combat_pareto`.
+    /// 2. Bug B (Keep -> Chip selection mismatch before `CombatSpells` displacement):
+    ///    `chip_enemy_preferring_ex` now matches `steps.rs::find_best_keep_chipper_with_deal`'s
+    ///    exact `(tier, deg, deal, from)` priority and `used_chippers` exclusion so `@86`
+    ///    (`deal = 3`) is selected over `@76` (`deal = 7`) before `Stumble(85 -> 95)` and
+    ///    receives `ATTACKED` for `Retreat(86 -> 76)`.
+    /// 3. Both specs verify exact final board, money, spent spells, rotated (`side == 1`) parity,
+    ///    plus a deterministic `StepState -> realize_pcb_turn` parity sweep on `W39_PAIR20_HEX`.
+    #[test]
+    fn w39_t1_pair20_abort_regression() {
+        let s = decode_hex_state(W39_PAIR20_HEX);
+        assert_eq!(s.side, 0);
+        assert_eq!(s.turn, 44);
+        assert_eq!(s.money, [7, 9]);
+
+        // 1. Bug A: combat witness `ATTACKED` drift (`@87` Retreat requires `@87` attacked,
+        //    whereas the divergent witness attacks `@86` from `@77`).
+        let mut spec_a = TurnSpec::empty();
+        spec_a.moves[36] = 19;
+        spec_a.moves[67] = 13;
+        spec_a.moves[68] = 24;
+        spec_a.moves[76] = 25;
+        spec_a.moves[77] = 13;
+        spec_a.moves[78] = 24;
+        spec_a.moves[95] = 19;
+        spec_a.targets[86] = TARGET_KILL;
+        spec_a.targets[96] = TARGET_UNSUMMON;
+        for &(c, u) in &[
+            (19usize, 18u8),
+            (29, 10),
+            (37, 10),
+            (58, 10),
+            (68, 10),
+            (76, 10),
+            (77, 1),
+            (78, 10),
+            (87, 17),
+            (88, 18),
+            (96, 18),
+        ] {
+            spec_a.spawns[c] = u;
+        }
+        spec_a.spells.pcb_mode = 1;
+        spec_a.spells.pcb_cards[CAT3_RETREAT] = 1;
+        spec_a.spells.set_pcb_money_spent(7);
+        spec_a.spells.set_pcb_exiled_mask(64);
+        spec_a.spells.pick_offer = 1;
+
+        let (cm_a, ccd_a) = combat_mask_with_cspell_relocators(&s, &spec_a);
+        // Replay exact divergent warm-cache combat trace (`Attack { from: 77, to: 86 }`) and prove
+        // `finish_pcb_from_combat_state` rejects it with the exact H2H-A error, while
+        // `try_pcb_combat_pareto_recovery` rescues it cleanly!
+        let mut cyc = [0u8; 16];
+        cyc[0] = 68;
+        cyc[1] = 77;
+        let div_acts = vec![
+            MinionsMove::Move { from: 78, to: 87 },
+            MinionsMove::Cycle { cells: cyc, len: 2 },
+            MinionsMove::Attack { from: 77, to: 86 },
+            MinionsMove::Move { from: 67, to: 58 },
+            MinionsMove::Move { from: 76, to: 86 },
+            MinionsMove::Attack { from: 86, to: 96 },
+            MinionsMove::Move { from: 36, to: 37 },
+            MinionsMove::Move { from: 95, to: 96 },
+        ];
+        let s_div = assert_legal_seq(&s, &div_acts);
+        assert_eq!(s_div.pstate[87] & ATTACKED, 0, "divergent witness leaves @87 unattacked");
+        assert_eq!(
+            finish_pcb_from_combat_state(&s, &spec_a, ccd_a, s_div, div_acts),
+            Err("no operational witness matches target PcbRealization"),
+            "Bug A precondition: divergent combat witness must fail with exact H2H-A error"
+        );
+        let rec_a = try_pcb_combat_pareto_recovery(&s, &spec_a, cm_a, ccd_a)
+            .expect("Bug A: try_pcb_combat_pareto_recovery must rescue divergent witness");
+        assert!(verify_actions_legal(&s, &rec_a));
+
+        // 2. Bug B: Keep -> Chip selection priority before `Stumble(85 -> 95)` + `Retreat(86 -> 76)`.
+        let mut spec_b = TurnSpec::empty();
+        spec_b.moves[36] = 13;
+        spec_b.moves[67] = 0;
+        spec_b.moves[68] = 37;
+        spec_b.moves[76] = 19;
+        spec_b.moves[77] = 18;
+        spec_b.moves[78] = 37;
+        spec_b.moves[95] = 13;
+        spec_b.targets[86] = TARGET_UNSUMMON;
+        spec_b.targets[96] = TARGET_KILL;
+        for &(c, u) in &[
+            (27usize, 10u8),
+            (29, 18),
+            (39, 10),
+            (59, 10),
+            (67, 10),
+            (76, 18),
+            (78, 7),
+            (86, 10),
+        ] {
+            spec_b.spawns[c] = u;
+        }
+        spec_b.spells.pcb_mode = 1;
+        spec_b.spells.pcb_cards[CAT3_RETREAT] = 1;
+        spec_b.spells.set_pcb_money_spent(7);
+        spec_b.spells.set_pcb_exiled_mask(64);
+        spec_b.spells.pick_offer = 1;
+        assert!(spec_b.spells.push_disp(EnemyDisp::new(85, 95)));
+        spec_b.spells.cat2a_cards[0] = 1; // Stumble
+
+        // Verify both specs end-to-end (including side-1 rotated parity) and exact board/economy.
+        for (label, spec, expect_stumble) in [
+            ("BugA", &spec_a, false),
+            ("BugB", &spec_b, true),
+        ] {
+            let acts = realize_pcb_turn(&s, spec)
+                .unwrap_or_else(|e| panic!("{label}: realize_pcb_turn failed: {e}"));
+            assert!(verify_actions_legal(&s, &acts), "{label}: illegal moves");
+            let end_s = assert_legal_seq(&s, &acts);
+            assert_eq!(end_s.side, 1, "{label}: turn must finish on side 1");
+            let bought_gold: u16 = acts
+                .iter()
+                .map(|mv| match *mv {
+                    MinionsMove::Buy(u) => u16::from(s.buyable_stats(u).cost),
+                    _ => 0,
+                })
+                .sum();
+            assert_eq!(bought_gold, 7, "{label}: expected 7 gold spent on buys");
+            let end_hand0 = end_s.spells.as_deref().unwrap().cold.hands[0];
+            assert_eq!(
+                end_hand0[SpellId::Retreat.index()],
+                0,
+                "{label}: Retreat must be spent"
+            );
+            if expect_stumble {
+                assert_eq!(
+                    end_hand0[SpellId::Stumble.index()],
+                    0,
+                    "{label}: Stumble must be spent"
+                );
+                assert!(
+                    acts.contains(&MinionsMove::Attack { from: 86, to: 85 }),
+                    "{label}: chip_enemy_preferring_ex must pick @86 (deal=3) over @76 (deal=7)"
+                );
+                assert!(
+                    acts.contains(&MinionsMove::CastSpell2 {
+                        spell: SpellId::Retreat,
+                        target: 86,
+                        target2: 76,
+                    }),
+                    "{label}: @86 must Retreat to @76"
+                );
+            }
+            for c in 0..NUM_CELLS as u8 {
+                if let Some((0, u)) = end_s.piece_at(c) {
+                    if !end_s.stats_for(0, u).necromancer {
+                        assert_eq!(
+                            spec.spawns[c as usize], u.0,
+                            "{label}: final friendly piece mismatch at cell {c}"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        spec.spawns[c as usize], 0,
+                        "{label}: missing expected friendly piece at cell {c}"
+                    );
+                }
+            }
+            // Side-1 rotated parity.
+            let s_rot = s.rotated();
+            let spec_rot = spec.rotated();
+            let acts_rot = realize_pcb_turn(&s_rot, &spec_rot)
+                .unwrap_or_else(|e| panic!("{label} rotated: realize_pcb_turn failed: {e}"));
+            assert!(verify_actions_legal(&s_rot, &acts_rot));
+            let _ = assert_legal_seq(&s_rot, &acts_rot);
+        }
+
+        // 3. Direct `used_chippers` exclusion check on `chip_enemy_preferring_ex` with flurry unit.
+        {
+            let u_flurry = UnitDef::new(3, 1, 3, 5, 1, 1, false, false, false, false)
+                .with_keywords(true, false);
+            let u_alt = UnitDef::new(2, 1, 2, 5, 1, 1, false, false, false, false);
+            let u_tank = UnitDef::new(2, 1, 1, 10, 1, 1, false, false, false, false);
+            let roster = UnitTable::from_slice(&[u_flurry, u_alt, u_tank]);
+            let mut st = base_turn(roster, &[(SpellId::Stumble, 2)], 2);
+            let n0 = idx(0, 0);
+            let n1 = idx(9, 9);
+            let c_f1 = idx(4, 4);
+            let c_f2 = idx(5, 3);
+            let c_e1 = idx(4, 5);
+            let c_e2 = idx(5, 4);
+            st.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            st.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            st.cells[c_f1 as usize] = encode_cell(0, Unit::slot(0)); // flurry (deal=1)
+            st.cells[c_f2 as usize] = encode_cell(0, Unit::slot(1)); // deal=2
+            st.cells[c_e1 as usize] = encode_cell(1, Unit::slot(2));
+            st.cells[c_e2 as usize] = encode_cell(1, Unit::slot(2));
+            let mut used: Bb = 0;
+            let mut acts = Vec::new();
+            chip_enemy_preferring_ex(&mut st, c_e1, bit(c_f1) | bit(c_f2), &mut used, &mut acts);
+            assert!(has(used, c_f1), "first chip should pick flurry unit (deal=1)");
+            chip_enemy_preferring_ex(&mut st, c_e2, bit(c_f1) | bit(c_f2), &mut used, &mut acts);
+            assert!(
+                has(used, c_f2),
+                "second chip must exclude used flurry chipper and pick @c_f2"
+            );
+        }
+
+        // 4. Deterministic fast `StepState -> realize_pcb_turn` parity sweep on `W39_PAIR20_HEX`.
+        let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut completed = 0usize;
+        for trial in 0..1000usize {
+            let det = if trial % 2 == 0 {
+                s.clone()
+            } else {
+                s.determinize_for_mover(next_u64())
+            };
+            let mut st = StepState::begin(&det, next_u64());
+            let start_ply = st.base.state.ply;
+            let mut ok = true;
+            for _ in 0..120 {
+                if st.is_invalid() {
+                    ok = false;
+                    break;
+                }
+                if st.is_terminal() || st.base.state.ply != start_ply {
+                    break;
+                }
+                if st.stage.is_joint_stage() {
+                    let leg = st.spell_options();
+                    if leg.is_empty() {
+                        ok = false;
+                        break;
+                    }
+                    let pick = match st.stage {
+                        Stage::CombatSpells | Stage::PostCombatBoard
+                            if leg.len() > 1 && (next_u64() % 100) < 80 =>
+                        {
+                            let non_done: Vec<(u8, u8)> =
+                                leg.iter().copied().filter(|&(a, _)| a != 0).collect();
+                            if !non_done.is_empty() {
+                                non_done[(next_u64() as usize) % non_done.len()]
+                            } else {
+                                leg[(next_u64() as usize) % leg.len()]
+                            }
+                        }
+                        _ => leg[(next_u64() as usize) % leg.len()],
+                    };
+                    st = st.spell_child(pick.0, pick.1);
+                } else {
+                    let leg = st.options();
+                    if leg.is_empty() {
+                        ok = false;
+                        break;
+                    }
+                    let a = if st.stage == Stage::Fates && leg.len() > 1 && (next_u64() % 100) < 75 {
+                        let non_zero: Vec<u8> = leg.iter().copied().filter(|&x| x != 0).collect();
+                        if !non_zero.is_empty() {
+                            non_zero[(next_u64() as usize) % non_zero.len()]
+                        } else {
+                            leg[(next_u64() as usize) % leg.len()]
+                        }
+                    } else {
+                        leg[(next_u64() as usize) % leg.len()]
+                    };
+                    st = st.child(a);
+                }
+            }
+            if !ok || st.is_invalid() || !(st.is_terminal() || st.base.state.ply != start_ply) {
+                continue;
+            }
+            completed += 1;
+            let spec = *st.done();
+            let acts_det = realize_pcb_turn(&det, &spec)
+                .unwrap_or_else(|e| panic!("PAIR20 sweep trial={trial} DET failed: {e}"));
+            assert!(verify_actions_legal(&det, &acts_det));
+            let acts_real = realize_pcb_turn(&s, &spec)
+                .unwrap_or_else(|e| panic!("PAIR20 sweep trial={trial} REAL failed: {e}"));
+            assert!(verify_actions_legal(&s, &acts_real));
+        }
+        assert!(completed >= 15, "expected >= 15 completed PAIR20 turns, got {completed}");
+        eprintln!(
+            "[w39_t1_pair20] Bug A + Bug B + used_chippers + {completed} PAIR20 sweep turns PASS"
+        );
     }
 }
