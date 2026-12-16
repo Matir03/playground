@@ -7321,39 +7321,101 @@ fn canonicalize_pareto_model(
     plan: &mut CombatSpellPlan,
     plan_end: &mut MinionsState,
     exact_block_out: &mut Option<Vec<i32>>,
-) {
+) -> bool {
+    const CANON_VERIFY_RETRIES: usize = 8;
     let nf = sat.friends.len();
     let ne = sat.enemies.len();
+    // Allocate `retry_act` lazily in reserved slot `canon_assumps[0]` so normal calls
+    // with 0 verify/headroom retries add 0 variables and 0 clauses to the cached solver.
+    let mut retry_act = 0i32;
+    let mut added_retry_block = false;
 
     let mut canon_assumps: Vec<i32> =
-        Vec::with_capacity(world_assumps.len() + fixed_assumps.len() + nf * 2 + 64);
+        Vec::with_capacity(1 + world_assumps.len() + fixed_assumps.len() + nf * 2 + 64);
+    canon_assumps.push(0);
     canon_assumps.extend_from_slice(world_assumps);
     canon_assumps.extend_from_slice(fixed_assumps);
 
-    // Ensure `sat.model_valid` before snapshotting literal truth values (e.g. if
-    // `ensure_mana_ge_lit` added clauses right before calling us, or on a `complete_for_base_with_extra`
-    // path that deactivated `retry_act`).
     let preserve_no_headroom = !plan.needs_bounce_headroom;
+
+    // Solve under `&canon_assumps` with up to `CANON_VERIFY_RETRIES` scoped `retry_act` retries
+    // whenever CaDiCaL returns an unverified cycle/ordering or a headroom-needing bounce ordering
+    // while `preserve_no_headroom == true`, so warm `phases.saved` never gives up where cold passes.
+    macro_rules! solve_verified_canon {
+        () => {{
+            let mut found: Option<(TurnSpec, CombatSpellPlan, MinionsState)> = None;
+            let mut true_unsat = false;
+            for attempt in 0..CANON_VERIFY_RETRIES {
+                let start_idx = usize::from(retry_act == 0);
+                match sat.complete_for_base_with_extra_single(
+                    base,
+                    fixes,
+                    &canon_assumps[start_idx..],
+                ) {
+                    SatResult::Witness(s2, o2) => {
+                        let ok_plan = if verify_witness(base, &s2, &o2) {
+                            if let Some((mut p2, mut p2_end)) =
+                                build_combat_spell_plan_with_state(base, o2)
+                            {
+                                if p2.needs_bounce_headroom {
+                                    let (cp, ce) =
+                                        try_clear_bounce_headroom(base, &s2, p2, p2_end);
+                                    p2 = cp;
+                                    p2_end = ce;
+                                }
+                                if !(preserve_no_headroom && p2.needs_bounce_headroom) {
+                                    Some((p2, p2_end))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((p2, p2_end)) = ok_plan {
+                            found = Some((s2, p2, p2_end));
+                            break;
+                        }
+                        if attempt + 1 >= CANON_VERIFY_RETRIES {
+                            break;
+                        }
+                        if retry_act == 0 {
+                            retry_act = sat.var();
+                            canon_assumps[0] = retry_act;
+                        }
+                        let b = sat.action_model_block_clause(retry_act);
+                        if b.len() <= 1 {
+                            break;
+                        }
+                        sat.clause(&b);
+                        added_retry_block = true;
+                    }
+                    SatResult::Refuted(_) => {
+                        true_unsat = attempt == 0 && !added_retry_block;
+                        break;
+                    }
+                    SatResult::Unknown => {
+                        break;
+                    }
+                }
+            }
+            (found, true_unsat)
+        }};
+    }
+
+    // Ensure `sat.model_valid` matches `(spec, plan, plan_end)` before snapshotting literal truth
+    // values (e.g. after rejected shrinking probes, `ensure_mana_ge_lit` clause additions, or a
+    // `complete_for_base_with_extra` fallback).
     if !sat.model_valid {
-        let SatResult::Witness(s2, o2) =
-            sat.complete_for_base_with_extra_single(base, fixes, &canon_assumps)
-        else {
-            return;
+        let (found, _) = solve_verified_canon!();
+        let Some((s2, p2, p2_end)) = found else {
+            if added_retry_block {
+                sat.clause(&[-retry_act]);
+            }
+            return added_retry_block;
         };
-        if !verify_witness(base, &s2, &o2) {
-            return;
-        }
-        let Some((mut p2, mut p2_end)) = build_combat_spell_plan_with_state(base, o2) else {
-            return;
-        };
-        if p2.needs_bounce_headroom {
-            let (cp, ce) = try_clear_bounce_headroom(base, &s2, p2, p2_end);
-            p2 = cp;
-            p2_end = ce;
-        }
-        if preserve_no_headroom && p2.needs_bounce_headroom {
-            return;
-        }
         *spec = s2;
         *plan = p2;
         *plan_end = p2_end;
@@ -7459,61 +7521,31 @@ fn canonicalize_pareto_model(
                 for &l in lits_slice {
                     canon_assumps.push(-l);
                 }
-                match sat.complete_for_base_with_extra_single(base, fixes, &canon_assumps) {
-                    SatResult::Witness(s2, o2) => {
-                        let accepted = if verify_witness(base, &s2, &o2) {
-                            if let Some((mut p2, mut p2_end)) =
-                                build_combat_spell_plan_with_state(base, o2)
-                            {
-                                if p2.needs_bounce_headroom {
-                                    let (cp, ce) =
-                                        try_clear_bounce_headroom(base, &s2, p2, p2_end);
-                                    p2 = cp;
-                                    p2_end = ce;
-                                }
-                                if !(preserve_no_headroom && p2.needs_bounce_headroom) {
-                                    *spec = s2;
-                                    *plan = p2;
-                                    *plan_end = p2_end;
-                                    mw_val = use_mw != 0 && sat.val(use_mw);
-                                    for (k, &l) in stay_lits.iter().enumerate() {
-                                        stay_vals[k] = sat.val(l);
-                                    }
-                                    for (k, &l) in friend_flat_lits.iter().enumerate() {
-                                        friend_flat_vals[k] = sat.val(l);
-                                    }
-                                    for (k, &l) in multi_att_lits.iter().enumerate() {
-                                        multi_att_vals[k] = sat.val(l);
-                                    }
-                                    for (k, &l) in spell_lits.iter().enumerate() {
-                                        spell_vals[k] = sat.val(l);
-                                    }
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if !accepted {
-                            canon_assumps.truncate(prev_len);
-                        }
-                        accepted
+                let (found, true_unsat) = solve_verified_canon!();
+                if let Some((s2, p2, p2_end)) = found {
+                    *spec = s2;
+                    *plan = p2;
+                    *plan_end = p2_end;
+                    mw_val = use_mw != 0 && sat.val(use_mw);
+                    for (k, &l) in stay_lits.iter().enumerate() {
+                        stay_vals[k] = sat.val(l);
                     }
-                    SatResult::Refuted(_) => {
-                        canon_assumps.truncate(prev_len);
-                        if lits_slice.len() == 1 {
-                            canon_assumps.push(lits_slice[0]);
-                        }
-                        false
+                    for (k, &l) in friend_flat_lits.iter().enumerate() {
+                        friend_flat_vals[k] = sat.val(l);
                     }
-                    SatResult::Unknown => {
-                        canon_assumps.truncate(prev_len);
-                        false
+                    for (k, &l) in multi_att_lits.iter().enumerate() {
+                        multi_att_vals[k] = sat.val(l);
                     }
+                    for (k, &l) in spell_lits.iter().enumerate() {
+                        spell_vals[k] = sat.val(l);
+                    }
+                    true
+                } else {
+                    canon_assumps.truncate(prev_len);
+                    if true_unsat && lits_slice.len() == 1 {
+                        canon_assumps.push(lits_slice[0]);
+                    }
+                    false
                 }
             }
         }};
@@ -7576,6 +7608,10 @@ fn canonicalize_pareto_model(
             *exact_block_out = None;
         }
     }
+    if added_retry_block {
+        sat.clause(&[-retry_act]);
+    }
+    added_retry_block
 }
 
 fn enumerate_combat_pareto_inner(
@@ -7655,12 +7691,16 @@ fn enumerate_combat_pareto_inner(
                 SatResult::Witness(spec, order) if verify_witness(base, &spec, &order) => {
                     Some((spec, order))
                 }
-                _ => match sat.complete_for_base_with_extra(base, fixes, world_assumps) {
-                    SatResult::Witness(spec, order) if verify_witness(base, &spec, &order) => {
-                        Some((spec, order))
+                _ => {
+                    sat.model_valid = false;
+                    match sat.complete_for_base_with_extra(base, fixes, world_assumps) {
+                        SatResult::Witness(spec, order) => {
+                            sat.model_valid = false;
+                            Some((spec, order))
+                        }
+                        _ => None,
                     }
-                    _ => None,
-                },
+                }
             };
             let Some((mut spec, order)) = witness else {
                 return Vec::new();
@@ -7670,7 +7710,7 @@ fn enumerate_combat_pareto_inner(
                 return Vec::new();
             };
             let mut unused_eb = None;
-            canonicalize_pareto_model(
+            let _ = canonicalize_pareto_model(
                 sat,
                 base,
                 fixes,
@@ -7942,23 +7982,27 @@ fn enumerate_combat_pareto_inner(
                     SatResult::Witness(spec, order) if verify_witness(base, &spec, &order) => {
                         Some((spec, order))
                     }
-                    _ => match sat.complete_for_base_with_extra(
-                        base,
-                        fixes,
-                        &zero_assumps[..ta_len + 1],
-                    ) {
-                        SatResult::Witness(spec, order) if verify_witness(base, &spec, &order) => {
-                            Some((spec, order))
+                    _ => {
+                        sat.model_valid = false;
+                        match sat.complete_for_base_with_extra(
+                            base,
+                            fixes,
+                            &zero_assumps[..ta_len + 1],
+                        ) {
+                            SatResult::Witness(spec, order) => {
+                                sat.model_valid = false;
+                                Some((spec, order))
+                            }
+                            _ => None,
                         }
-                        _ => None,
-                    },
+                    }
                 };
             if let Some((mut spec, order)) = zero_wit {
                 if let Some((mut plan, mut plan_end)) =
                     build_combat_spell_plan_with_state(base, order)
                 {
                     let mut unused_eb = None;
-                    canonicalize_pareto_model(
+                    let canon_added = canonicalize_pareto_model(
                         sat,
                         base,
                         fixes,
@@ -7972,7 +8016,7 @@ fn enumerate_combat_pareto_inner(
                         &mut unused_eb,
                     );
                     *out_zero = Some(plan);
-                    return false;
+                    return canon_added;
                 }
             }
         }
@@ -8101,6 +8145,7 @@ fn enumerate_combat_pareto_inner(
             let (mut counts, mut sat_total_m) =
                 read_sat_state(sat, plan.total_mana_no_well() as usize);
             let mut exact_block = plan.needs_bounce_headroom.then(|| exact_model_block(sat));
+            let mut model_matches_plan = true;
 
             // Monotone `(cards, mana)` shrinking before blocking so CaDiCaL never burns
             // `MAX_COMBAT_PARETO` slots on non-minimal supersets or emits phase-dependent
@@ -8123,6 +8168,7 @@ fn enumerate_combat_pareto_inner(
                         }
                         let assumps =
                             build_ub_assumps(sat, &counts, Some(pool), Some(sat_total_m + 1));
+                        model_matches_plan = false;
                         let SatResult::Witness(s2, o2) =
                             sat.complete_for_base_with_extra_single(base, fixes, &assumps)
                         else {
@@ -8149,12 +8195,14 @@ fn enumerate_combat_pareto_inner(
                         spec = s2;
                         sat_total_m = new_m;
                         counts = new_counts;
+                        model_matches_plan = true;
                     }
                 }
             }
             if sat.spell_enc.is_some() && plan.combat_ward_mana > 0 {
                 while sat_total_m > 0 {
                     let assumps = build_ub_assumps(sat, &counts, None, Some(sat_total_m));
+                    model_matches_plan = false;
                     let SatResult::Witness(s2, o2) =
                         sat.complete_for_base_with_extra_single(base, fixes, &assumps)
                     else {
@@ -8180,6 +8228,7 @@ fn enumerate_combat_pareto_inner(
                     spec = s2;
                     sat_total_m = new_m;
                     counts = new_counts;
+                    model_matches_plan = true;
                     if plan.combat_ward_mana == 0 {
                         break;
                     }
@@ -8200,6 +8249,11 @@ fn enumerate_combat_pareto_inner(
             // assumptions (without `act` whenever `!plan.needs_bounce_headroom`) so warm cached
             // `SPELL_SAT_CACHE` (T1) and cold fresh `SPELL_SAT_CACHE` (Rooted T2) ALWAYS emit the
             // exact same `ext0.post_state` entering `Stage::CombatSpells` (`w=1006 turn=86` fix).
+            // Invalidate `sat.model_valid` whenever the last shrinking probe was rejected so
+            // `canonicalize_pareto_model` never reads a stale rejected assignment via `sat.val(...)`.
+            if !model_matches_plan {
+                sat.model_valid = false;
+            }
             {
                 let mut exact_assumps: Vec<i32> = Vec::with_capacity(28);
                 if plan.needs_bounce_headroom {
@@ -8247,7 +8301,7 @@ fn enumerate_combat_pareto_inner(
                 if m_hi_lit != 0 {
                     exact_assumps.push(-m_hi_lit);
                 }
-                canonicalize_pareto_model(
+                let canon_added = canonicalize_pareto_model(
                     sat,
                     base,
                     fixes,
@@ -8260,6 +8314,9 @@ fn enumerate_combat_pareto_inner(
                     &mut plan_end,
                     &mut exact_block,
                 );
+                if canon_added {
+                    added_block = true;
+                }
             }
             let wc_spent = spec.spells.cat2a_cards[3];
             let trap_spent = spec.spells.cat2a_cards[4];
@@ -21757,11 +21814,12 @@ mod w37_t1_sat_tests {
     use rand_chacha::ChaCha8Rng;
 
     #[cfg(feature = "board10")]
-    use super::{tl_sat_long_ring, tl_sat_unknown, verify, SatResult};
+    use super::{tl_sat_long_ring, tl_sat_unknown};
     use super::{
-        build_combat_spell_plan_with_state, clear_pareto_memo, clear_sat_lru_caches,
-        combat_board_hash, combat_board_no_terrain_hash, enumerate_combat_pareto,
-        spell_sat_complete, DualHasher, Fix,
+        build_combat_spell_plan_with_state, canonicalize_pareto_model, clear_pareto_memo,
+        clear_sat_lru_caches, combat_board_hash, combat_board_no_terrain_hash,
+        enumerate_combat_pareto, spell_sat_complete, verify, DualHasher, Fix, SatResult, TurnSat,
+        TEST_FORCE_VERIFY_FAILS,
     };
     #[cfg(feature = "board10")]
     use crate::bitboard::cells;
@@ -22673,6 +22731,231 @@ mod w37_t1_sat_tests {
         );
         assert_eq!(unk, 0, "carryover boards must hit 0 sat_unknown");
         assert_eq!(lr, 0, "carryover boards must hit 0 long_ring");
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+    }
+
+    /// Regression test for Carbon-3/Opus-3 W37-T1 audit fixes (`#1505`, `#1506`):
+    /// 1. Rejected shrinking witness (`model_matches_plan == false`) invalidates `sat.model_valid`
+    ///    so `canonicalize_pareto_model` NEVER snapshots stale `sat.val(...)` or builds an unsound
+    ///    `exact_block` from a rejected probe (including `Repeat` `needs_bounce_headroom` plans!).
+    /// 2. Scoped `retry_act` inside `canonicalize_pareto_model` retries up to 8 times on
+    ///    `!verify_witness` (tested via `TEST_FORCE_VERIFY_FAILS`), preserving exact warm == cold
+    ///    canonical `ext0.post_state.obs_hash()` and complete Pareto frontier discovery.
+    #[test]
+    fn w37_t1_canon_rejected_shrink_and_verify_retry() {
+        struct ForceVerifyGuard;
+        impl Drop for ForceVerifyGuard {
+            fn drop(&mut self) {
+                TEST_FORCE_VERIFY_FAILS.with(|c| c.set(0));
+            }
+        }
+        let _guard = ForceVerifyGuard;
+
+        let roster = w37_roster();
+        let mask = roster.all_buyable_mask();
+        let max_coord = if NUM_CELLS >= 100 { 9u8 } else { 6u8 };
+
+        // Board with 2 enemies (1 high-def kill needing Repeat+Fester or Dismember, 1 Ward(1)
+        // enemy) + Flurry(4) + 2 redundant attackers so shrinking probes, headroom plans,
+        // optional-attacker locks, and multi-attacker thermometer locks are all exercised.
+        let mut s = MinionsState::with_bid(0)
+            .with_roster(roster, [mask, mask])
+            .with_spells_empty_hands(FULL_46_SPELL_MASK, false, 37_1505);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 10;
+        s.spawn_locked = true;
+
+        let n0 = idx(0, 0);
+        let n1 = idx(max_coord, max_coord);
+        let f_flurry = idx(2, 2);
+        let f_extra = idx(3, 2);
+        let e_kill = idx(2, 3);
+        let e_stay = idx(3, 3);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[f_flurry as usize] = encode_cell(0, Unit::slot(3)); // Flurry(4) range=2
+        s.cells[f_extra as usize] = encode_cell(0, Unit::slot(0)); // grunt atk=1 (4+1=5 < 6 => spell required!)
+        s.cells[e_kill as usize] = encode_cell(1, Unit::slot(2)); // tank def=6
+        s.cells[e_stay as usize] = encode_cell(1, Unit::slot(6)); // ward_tank ward=1 def=5
+        if let Some(sp) = s.spells.as_deref_mut() {
+            sp.mana = 3;
+            let h = &mut sp.cold_mut().hands[0];
+            h[SpellId::Fester.index()] = 1;
+            h[SpellId::Dismember.index()] = 1;
+            h[SpellId::Repeat.index()] = 1;
+            h[SpellId::CriticalHit.index()] = 1;
+        }
+        let fixes = vec![
+            Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            },
+            Fix::Fate {
+                cell: e_kill,
+                t: TARGET_KILL,
+            },
+            Fix::Fate {
+                cell: e_stay,
+                t: TARGET_STAY,
+            },
+            Fix::Move { cell: n0, k: 0 },
+            Fix::Move {
+                cell: f_flurry,
+                k: 0,
+            },
+            Fix::Move {
+                cell: f_extra,
+                k: 0,
+            },
+        ];
+
+        // 1. Direct test of Fix 1: deliberately leave `sat` in `SATISFIED` state on a DIFFERENT
+        //    (rejected) assignment, clear `sat.model_valid = false` as Fix 1 enforces, and verify
+        //    `canonicalize_pareto_model` re-solves cleanly under exact counts + produces a verified
+        //    canonical witness with sound `exact_block` and `retry_act` deactivated cleanly.
+        {
+            let mut sat = TurnSat::new_with_spells(&s);
+            let act = sat.var();
+            let SatResult::Witness(mut spec, order) =
+                sat.complete_for_base_with_extra_single(&s, &fixes, &[act])
+            else {
+                panic!("expected initial witness");
+            };
+            assert!(verify(&s, &spec, &order).is_ok());
+            let (mut plan, mut plan_end) =
+                build_combat_spell_plan_with_state(&s, order).expect("plan");
+            let se_fester = sat.spell_enc.as_deref().unwrap().used_cat1[SpellId::Fester.index()]
+                .first()
+                .copied()
+                .unwrap_or(0);
+            // Force a conflicting model in `sat` (e.g. killing `e_stay` instead), then mark
+            // `sat.model_valid = false` (simulating Fix 1 after a rejected shrinking probe).
+            let alt_fixes = vec![
+                Fix::Fate {
+                    cell: n1,
+                    t: TARGET_STAY,
+                },
+                Fix::Fate {
+                    cell: e_kill,
+                    t: TARGET_STAY,
+                },
+                Fix::Fate {
+                    cell: e_stay,
+                    t: TARGET_KILL,
+                },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move {
+                    cell: f_flurry,
+                    k: 0,
+                },
+                Fix::Move {
+                    cell: f_extra,
+                    k: 0,
+                },
+            ];
+            let _ = sat.complete_for_base_with_extra_single(&s, &alt_fixes, &[act]);
+            sat.model_valid = false;
+
+            // Also force 2 verify failures inside `canonicalize_pareto_model` to exercise Fix 2's
+            // scoped `retry_act` retry loop on entry + tier locks!
+            TEST_FORCE_VERIFY_FAILS.with(|c| c.set(2));
+            let mut exact_assumps = Vec::new();
+            if se_fester != 0 {
+                exact_assumps.push(-se_fester);
+            }
+            let mut eb: Option<Vec<i32>> = None;
+            let added = canonicalize_pareto_model(
+                &mut sat,
+                &s,
+                &fixes,
+                &[],
+                &exact_assumps,
+                true,
+                Some(act),
+                &mut spec,
+                &mut plan,
+                &mut plan_end,
+                &mut eb,
+            );
+            assert!(added, "forced verify fails must trigger scoped retry_act blocks");
+            assert_eq!(
+                TEST_FORCE_VERIFY_FAILS.with(|c| c.get()),
+                0,
+                "all forced verify failures must be consumed and retried"
+            );
+            assert!(verify(&s, &spec, &plan.actions).is_ok());
+            assert_eq!(plan_end.damage_on(e_stay), 0, "STAY enemy must remain undamaged");
+            sat.clause(&[-act]);
+        }
+
+        // 2. End-to-end `enumerate_combat_pareto` with forced verify failures during shrinking
+        //    and canonicalization (testing BOTH warm and cold caches!): must recover the exact
+        //    same Pareto frontier & `ext0.post_state.obs_hash()` as clean cold enumeration!
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+        let clean_plans = enumerate_combat_pareto(&s, &fixes);
+        let clean_reps = representative_post_states(&s, &clean_plans);
+        assert!(!clean_reps.is_empty());
+
+        let sig_of = |reps: &[(CombatSpellPlan, MinionsState)]| -> Vec<_> {
+            reps.iter()
+                .map(|(p, end)| {
+                    (
+                        p.combat_cards,
+                        p.repeat_spent,
+                        p.repeat_bounced_plus1,
+                        p.combat_ward_mana,
+                        p.sorcery_mana,
+                        p.needs_bounce_headroom,
+                        p.attacked_mask,
+                        end.obs_hash(),
+                    )
+                })
+                .collect()
+        };
+        let want_sig = sig_of(&clean_reps);
+
+        for forced_fails in [1usize, 2, 3] {
+            clear_sat_lru_caches();
+            clear_pareto_memo();
+            clear_direct_dp_memo();
+            let _ = spell_sat_complete(
+                &s,
+                &[Fix::Fate {
+                    cell: e_stay,
+                    t: TARGET_KILL,
+                }],
+            );
+            TEST_FORCE_VERIFY_FAILS.with(|c| c.set(forced_fails));
+            let got_plans = enumerate_combat_pareto(&s, &fixes);
+            TEST_FORCE_VERIFY_FAILS.with(|c| c.set(0));
+            let got_reps = representative_post_states(&s, &got_plans);
+            assert!(
+                !got_reps.is_empty(),
+                "forced_fails={forced_fails}: must still return verified Pareto plans"
+            );
+            for (_, end) in &got_reps {
+                assert_eq!(end.damage_on(e_stay), 0, "STAY enemy must remain undamaged");
+            }
+            // Re-running on the SAME cached warm solver without forced failures must recover
+            // the exact clean canonical frontier (0 leaked `act` / `retry_act` blocks!).
+            clear_pareto_memo();
+            let after_plans = enumerate_combat_pareto(&s, &fixes);
+            let after_reps = representative_post_states(&s, &after_plans);
+            assert_eq!(
+                sig_of(&after_reps),
+                want_sig,
+                "forced_fails={forced_fails}: subsequent warm call on same solver must match exact clean canonical frontier!"
+            );
+        }
+
         clear_sat_lru_caches();
         clear_pareto_memo();
         clear_direct_dp_memo();
