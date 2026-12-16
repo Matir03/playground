@@ -55,8 +55,8 @@ use crate::direct_spell_dp::{
 use crate::game::{Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MAX_CYCLE, MOVED};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::spells::{
-    canonicalize_repeat_bounced, CombatSpellPlan, SpellId, CAT1_SPELL_MASK, CAT2A_SPELL_MASK,
-    NUM_SPELLS, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
+    canonicalize_repeat_bounced, CombatSpellPlan, SpellId, UnitDur, CAT1_SPELL_MASK,
+    CAT2A_SPELL_MASK, NUM_SPELLS, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
 };
 use crate::steps::{Stage, StepState};
 use crate::terrain_solve::{active_terrain_root_tag, in_terrain_solve};
@@ -64,7 +64,7 @@ use crate::turn::{
     attack_part_combat_only_fast, move_dest_opt, offset_index, TurnSpec, MOVE_DEST, MOVE_EXILE,
     N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
-use crate::units::{Attack, TerrainKind, Unit, NUM_BUYABLE, NUM_TERRAINS};
+use crate::units::{Attack, TerrainKind, Unit, UnitStats, NUM_BUYABLE, NUM_TERRAINS};
 
 /// Count of fresh `TurnSat::new_inner` (CaDiCaL solver) constructions across all threads.
 static SAT_SOLVER_BUILDS: AtomicU64 = AtomicU64::new(0);
@@ -326,6 +326,58 @@ impl Hasher for DualHasher {
     }
 }
 
+#[inline]
+fn hash_spell_durs_and_dmg_hi(
+    h: &mut DualHasher,
+    unit_durs: &[UnitDur; NUM_CELLS],
+    force_backed: Bb,
+    dmg_hi: &[u16; NUM_CELLS],
+) {
+    let mut dur_chunks = unit_durs.chunks_exact(4);
+    for (ci, chunk) in dur_chunks.by_ref().enumerate() {
+        let w0 = u64::from_le_bytes(chunk[0].to_bytes());
+        let w1 = u64::from_le_bytes(chunk[1].to_bytes());
+        let w2 = u64::from_le_bytes(chunk[2].to_bytes());
+        let w3 = u64::from_le_bytes(chunk[3].to_bytes());
+        if (w0 | w1 | w2 | w3) != 0 {
+            let base_i = ci * 4;
+            for (off, w) in [w0, w1, w2, w3].into_iter().enumerate() {
+                if w != 0 {
+                    h.mix(((base_i + off) as u64) | (1u64 << 32));
+                    h.mix(w);
+                }
+            }
+        }
+    }
+    let dur_rem_base = unit_durs.len() - dur_chunks.remainder().len();
+    for (off, d) in dur_chunks.remainder().iter().enumerate() {
+        let w = u64::from_le_bytes(d.to_bytes());
+        if w != 0 {
+            h.mix(((dur_rem_base + off) as u64) | (1u64 << 32));
+            h.mix(w);
+        }
+    }
+    h.mix(force_backed as u64);
+    h.mix((force_backed >> 64) as u64);
+    let mut dmg_chunks = dmg_hi.chunks_exact(4);
+    for (ci, c) in dmg_chunks.by_ref().enumerate() {
+        if (c[0] | c[1] | c[2] | c[3]) != 0 {
+            let base_i = ci * 4;
+            for (off, &d) in c.iter().enumerate() {
+                if d != 0 {
+                    h.mix((u64::from(d) << 16) | ((base_i + off) as u64) | (2u64 << 32));
+                }
+            }
+        }
+    }
+    let dmg_rem_base = dmg_hi.len() - dmg_chunks.remainder().len();
+    for (off, &d) in dmg_chunks.remainder().iter().enumerate() {
+        if d != 0 {
+            h.mix((u64::from(d) << 16) | ((dmg_rem_base + off) as u64) | (2u64 << 32));
+        }
+    }
+}
+
 /// Complete combat-board 128-bit hash EXCLUDING `sp.terrains` (and fields verified 100% unread
 /// by `TurnSat::new_inner` and all `TurnSat` methods via `self.base`: `graveyards`, `avail`,
 /// `turn_spawn_grant`, `scores`, `post_reset_same_turn`, `spawn_locked`, `at_turn_cap()`,
@@ -352,19 +404,7 @@ pub(crate) fn combat_board_no_terrain_hash(base: &MinionsState) -> u128 {
             h.mix((bb >> 64) as u64);
         }
         h.mix(u64::from(sp.has_any_dur));
-        for (i, d) in sp.unit_durs.iter().enumerate() {
-            if !d.is_empty() {
-                h.mix((i as u64) | (1u64 << 32));
-                h.write(&d.to_bytes());
-            }
-        }
-        h.mix(sp.force_backed as u64);
-        h.mix((sp.force_backed >> 64) as u64);
-        for (i, &d) in sp.dmg_hi.iter().enumerate() {
-            if d != 0 {
-                h.mix((u64::from(d) << 16) | (i as u64) | (2u64 << 32));
-            }
-        }
+        hash_spell_durs_and_dmg_hi(&mut h, &sp.unit_durs, sp.force_backed, &sp.dmg_hi);
         h.write(&sp.crit_stacks);
         h.write(&sp.last_attack_target);
         h.mix(sp.cold.active_mask);
@@ -427,19 +467,7 @@ pub(crate) fn combat_board_hash(base: &MinionsState) -> u128 {
             h.mix((bb >> 64) as u64);
         }
         h.mix(u64::from(sp.has_any_dur));
-        for (i, d) in sp.unit_durs.iter().enumerate() {
-            if !d.is_empty() {
-                h.mix((i as u64) | (1u64 << 32));
-                h.write(&d.to_bytes());
-            }
-        }
-        h.mix(sp.force_backed as u64);
-        h.mix((sp.force_backed >> 64) as u64);
-        for (i, &d) in sp.dmg_hi.iter().enumerate() {
-            if d != 0 {
-                h.mix((u64::from(d) << 16) | (i as u64) | (2u64 << 32));
-            }
-        }
+        hash_spell_durs_and_dmg_hi(&mut h, &sp.unit_durs, sp.force_backed, &sp.dmg_hi);
         h.write(&sp.crit_stacks);
         h.write(&sp.last_attack_target);
         h.mix(sp.turn_spawn_grant as u64);
@@ -1025,20 +1053,11 @@ fn with_spell_sat_entry<R>(
     })
 }
 
-/// Reusable bounded-LRU (`PURE_SAT_LRU_CAP`) pure-unit `TurnSat` lookup keyed on
-/// `combat_board_no_terrain_hash(base)` with 4 terrain assumption literals so all
-/// sibling worlds and all `<= 16` clearable-terrain subsets share ONE pure solver.
-/// While `in_terrain_solve()` is active, probes `PURE_SAT_CACHE` read-through on hit and
-/// stores misses in isolated `TERRAIN_PURE_SAT_CACHE` (`TERRAIN_PURE_SAT_LRU_CAP`) tagged with
-/// `active_terrain_root_tag()` so terrain solves never evict turn roots and multi-game terrain
-/// roots stay hot concurrently without wiping.
-pub(crate) fn pure_sat_complete(base: &MinionsState, fixes: &[Fix]) -> SatResult {
-    if let Some(f) = find_enemy_necro_kill_fix(base, fixes) {
-        return SatResult::Refuted(vec![f]);
-    }
+fn with_pure_sat_entry<R>(base: &MinionsState, f: impl FnOnce(&mut TurnSat) -> R) -> R {
     let bnh = combat_board_no_terrain_hash(base);
     let qt = board_terrains(base);
     if in_terrain_solve() {
+        let mut f_opt = Some(f);
         let main_hit = PURE_SAT_CACHE.with(|cell| {
             let mut lru = cell.borrow_mut();
             if let Some(pos) = lru.iter().position(|e| {
@@ -1050,7 +1069,7 @@ pub(crate) fn pure_sat_complete(base: &MinionsState, fixes: &[Fix]) -> SatResult
                 }
                 let entry = &mut lru[0];
                 entry.calls = entry.calls.saturating_add(1);
-                let res = entry.sat.complete_for_base(base, fixes);
+                let res = (f_opt.take().unwrap())(&mut entry.sat);
                 if entry.calls >= SAT_SOLVER_MAX_CALLS {
                     lru.remove(0);
                     SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
@@ -1063,6 +1082,7 @@ pub(crate) fn pure_sat_complete(base: &MinionsState, fixes: &[Fix]) -> SatResult
         if let Some(res) = main_hit {
             return res;
         }
+        let f = f_opt.unwrap();
         let rk = active_terrain_root_tag();
         let cap = terrain_pure_sat_lru_cap();
         return TERRAIN_PURE_SAT_CACHE.with(|cell| {
@@ -1078,7 +1098,7 @@ pub(crate) fn pure_sat_complete(base: &MinionsState, fixes: &[Fix]) -> SatResult
                 }
                 let entry = &mut lru[0];
                 entry.calls = entry.calls.saturating_add(1);
-                let res = entry.sat.complete_for_base(base, fixes);
+                let res = f(&mut entry.sat);
                 if entry.calls >= SAT_SOLVER_MAX_CALLS {
                     lru.remove(0);
                     SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
@@ -1088,7 +1108,7 @@ pub(crate) fn pure_sat_complete(base: &MinionsState, fixes: &[Fix]) -> SatResult
             }
             TERRAIN_PURE_SAT_MISSES.fetch_add(1, Ordering::Relaxed);
             let mut sat = TurnSat::new_cached_pure(base);
-            let res = sat.complete_for_base(base, fixes);
+            let res = f(&mut sat);
             lru_insert_mru(
                 &mut lru,
                 cap,
@@ -1116,7 +1136,7 @@ pub(crate) fn pure_sat_complete(base: &MinionsState, fixes: &[Fix]) -> SatResult
             }
             let entry = &mut lru[0];
             entry.calls = entry.calls.saturating_add(1);
-            let res = entry.sat.complete_for_base(base, fixes);
+            let res = f(&mut entry.sat);
             if entry.calls >= SAT_SOLVER_MAX_CALLS {
                 lru.remove(0);
                 SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
@@ -1126,7 +1146,7 @@ pub(crate) fn pure_sat_complete(base: &MinionsState, fixes: &[Fix]) -> SatResult
         }
         PURE_SAT_MISSES.fetch_add(1, Ordering::Relaxed);
         let mut sat = TurnSat::new_cached_pure(base);
-        let res = sat.complete_for_base(base, fixes);
+        let res = f(&mut sat);
         lru_insert_midpoint(
             &mut lru,
             cap,
@@ -1140,6 +1160,20 @@ pub(crate) fn pure_sat_complete(base: &MinionsState, fixes: &[Fix]) -> SatResult
         );
         res
     })
+}
+
+/// Reusable bounded-LRU (`PURE_SAT_LRU_CAP`) pure-unit `TurnSat` lookup keyed on
+/// `combat_board_no_terrain_hash(base)` with 4 terrain assumption literals so all
+/// sibling worlds and all `<= 16` clearable-terrain subsets share ONE pure solver.
+/// While `in_terrain_solve()` is active, probes `PURE_SAT_CACHE` read-through on hit and
+/// stores misses in isolated `TERRAIN_PURE_SAT_CACHE` (`TERRAIN_PURE_SAT_LRU_CAP`) tagged with
+/// `active_terrain_root_tag()` so terrain solves never evict turn roots and multi-game terrain
+/// roots stay hot concurrently without wiping.
+pub(crate) fn pure_sat_complete(base: &MinionsState, fixes: &[Fix]) -> SatResult {
+    if let Some(f) = find_enemy_necro_kill_fix(base, fixes) {
+        return SatResult::Refuted(vec![f]);
+    }
+    with_pure_sat_entry(base, |sat| sat.complete_for_base(base, fixes))
 }
 
 /// Reusable bounded-LRU (`SPELL_SAT_LRU_CAP`) exact-hand, terrain-parameterized spell-aware
@@ -1995,14 +2029,10 @@ impl TurnSat {
             [NO_CELL; NUM_TERRAINS]
         };
 
-        // Use CaDiCaL `"plain"` (disables incremental inprocessing churn across S2-shared
-        // solvers on crowded 50–89 piece boards: `-28%` faster on `turn=101`, `-11%` on 89-piece
-        // carryover queries, `0` `sat_unknown` regression while `var_false()` prevents `long-ring`s).
-        let solver = if use_legacy_w13_turnsat() {
-            Solver::new()
-        } else {
-            Solver::with_config("plain").unwrap_or_else(|_| Solver::new())
-        };
+        // Default CaDiCaL configuration keeps `compact`/`subsume`/`vivify`/`transred`/`elim`
+        // enabled (reclaiming `+4.0%` CaDiCaL+libc CPU vs `"plain"` and eliminating `sat_unknown`),
+        // while `var_false()` (`-self.var()`) keeps `long-ring = 0` and biases minimal witnesses.
+        let solver = Solver::new();
         let mut t = TurnSat {
             s: solver,
             nv: 0,
@@ -2038,6 +2068,7 @@ impl TurnSat {
             }
         }
         let mut enemy_at = [usize::MAX; NUM_CELLS];
+        let mut enemy_est: Vec<UnitStats> = Vec::new();
         for c in 0..NUM_CELLS as u8 {
             match base.piece_at(c) {
                 Some((0, unit)) => {
@@ -2068,6 +2099,7 @@ impl TurnSat {
                     t.enemy_idx_at[c as usize] = t.enemies.len() as u8;
                     let dur = base.unit_dur_at(c);
                     let est = base.effective_stats_at(c);
+                    enemy_est.push(est);
                     let absorb_cnt = if has_w5 { dur.absorb_count() } else { 0 };
                     let has_undying = has_w5 && dur.has_undying();
                     let sc_cnt = if has_w5 { dur.soul_catcher_count() } else { 0 };
@@ -2249,7 +2281,7 @@ impl TurnSat {
                                 let dd = dist(d, ec);
                                 if dd <= u32::from(st.range) {
                                     n_norm += 1;
-                                    if dd <= b3_max_r && !base.effective_stats_at(ec).necromancer {
+                                    if dd <= b3_max_r && !enemy_est[ei].necromancer {
                                         has_b3_tgt = true;
                                     }
                                 }
@@ -2474,6 +2506,9 @@ impl TurnSat {
 
         // Friends: final cells, paths, sticky constraints, attacks.
         let mut friend_normal_a0: Vec<Vec<(usize, i32)>> = vec![Vec::new(); nf];
+        let mut live_sets: Vec<(u128, u8)> = Vec::new();
+        let mut alts: Vec<i32> = Vec::new();
+        let mut near_buf: Vec<i32> = Vec::new();
         for fi in 0..nf {
             let o = t.friends[fi].cell;
             let st = base.unsticky_stats_at(o);
@@ -2500,7 +2535,7 @@ impl TurnSat {
                             continue;
                         }
                     }
-                    let mut live_sets: Vec<(u128, u8)> = Vec::with_capacity(sets.len());
+                    live_sets.clear();
                     for (em, tm) in sets {
                         let mut ok = true;
                         let mut m = em;
@@ -2544,7 +2579,7 @@ impl TurnSat {
                     // The destination's occupant leaves first.
                     match base.piece_at(d) {
                         Some((0, _)) => {
-                            let v = t.friends.iter().position(|f| f.cell == d).unwrap();
+                            let v = t.friend_idx_at[d as usize] as usize;
                             t.pending_vacate.push((x, fi, v));
                         }
                         Some((_, _)) => {
@@ -2573,8 +2608,9 @@ impl TurnSat {
                     {
                         continue;
                     }
-                    let mut alts = vec![-x];
-                    for (em, tm) in live_sets {
+                    alts.clear();
+                    alts.push(-x);
+                    for &(em, tm) in &live_sets {
                         let rem_t = tm & !common_t;
                         let p = t.var();
                         alts.push(p);
@@ -2601,8 +2637,10 @@ impl TurnSat {
             t.clause(&dvars);
             t.amo(&dvars);
             // Single-literal `final_at(fi, d) <-> (!exiled && dest == d)`.
-            let dest_snap = t.friends[fi].dest.clone();
-            for (d, x) in dest_snap {
+            let n_dest = t.friends[fi].dest.len();
+            t.friends[fi].final_at.reserve(n_dest);
+            for di in 0..n_dest {
+                let (d, x) = t.friends[fi].dest[di];
                 let fv = if exiled == 0 {
                     x
                 } else {
@@ -2639,20 +2677,20 @@ impl TurnSat {
                     if base.is_force_backed(ec) {
                         continue;
                     }
-                    let near: Vec<i32> = t.friends[fi]
-                        .dest
-                        .iter()
-                        .filter(|&&(d, _)| {
-                            (!st.lumbering || d == o)
-                                && d != ec
-                                && dist(d, ec) <= u32::from(st.range)
-                        })
-                        .map(|&(_, v)| v)
-                        .collect();
-                    if near.is_empty() {
+                    near_buf.clear();
+                    near_buf.push(0);
+                    for &(d, v) in &t.friends[fi].dest {
+                        if (!st.lumbering || d == o)
+                            && d != ec
+                            && dist(d, ec) <= u32::from(st.range)
+                        {
+                            near_buf.push(v);
+                        }
+                    }
+                    if near_buf.len() <= 1 {
                         continue;
                     }
-                    let est = base.effective_stats_at(ec);
+                    let est = enemy_est[ei];
                     let a = t.enemies[ei].absorb_cnt as usize;
                     let eff_def1 = est.defense as usize;
                     let two_life = t.enemies[ei].two_life;
@@ -2683,9 +2721,8 @@ impl TurnSat {
                         }
                     }
                     t.friends[fi].att.push((ei, vars));
-                    let mut c = vec![-a0];
-                    c.extend(near);
-                    t.clause(&c);
+                    near_buf[0] = -a0;
+                    t.clause(&near_buf);
                     let (ev_m, ev_a0, ev_r) = (
                         t.friends[fi].ev_move,
                         t.friends[fi].ev_att,
@@ -7254,6 +7291,293 @@ fn enumerate_combat_pareto_fresh_ref(base: &MinionsState, fixes: &[Fix]) -> Vec<
     enumerate_combat_pareto_inner(base, fixes, true)
 }
 
+/// Canonicalize a verified SAT Pareto witness `(spec, plan, plan_end)` inside an explicit
+/// assumption set (`world_assumps + fixed_assumps`) so warm cached solvers (`SPELL_SAT_CACHE` /
+/// `PURE_SAT_CACHE` with arbitrary `phases.saved` history) and cold fresh solvers ALWAYS emit
+/// the exact same canonical `ext0.post_state` (`attacked_mask`, `damage_on`, `unit_durs`,
+/// `mana`, `hands`, `last_attack_target`) and `Stage::CombatSpells` options!
+///
+/// Lexicographic canonicalization tiers (0 SAT calls whenever a predicate is already FALSE in
+/// the current witness snapshot):
+/// 1. `use_mw` (`ManaWell`): prefer FALSE whenever satisfiable.
+/// 2. Fixed `TARGET_STAY` enemies (`popped`, unit `att` thermometer vars highest-first, B3 acts):
+///    1-shot batch FALSE check first; if UNSAT (causal B3-arming or `Undying` `Sticky`/`Taunt`
+///    pop), lexicographically force each literal FALSE in fixed `(ei, fi, level_desc)` order.
+/// 3. Optional attackers `fi = 0..nf`: lexicographically force each friend unattacked whenever
+///    satisfiable (minimizing `attacked_mask` & maximizing ready `Keep -> Chipper` / `Retreat`).
+/// 4. Active spell-cast literals `se.all_spell_cast_lits` (when `canon_spells == true`):
+///    lexicographically force each literal FALSE whenever satisfiable so target/ward/mode choices
+///    are uniquely determined independent of solver history.
+#[allow(clippy::too_many_arguments)]
+fn canonicalize_pareto_model(
+    sat: &mut TurnSat,
+    base: &MinionsState,
+    fixes: &[Fix],
+    world_assumps: &[i32],
+    fixed_assumps: &[i32],
+    canon_spells: bool,
+    act_for_exact_block: Option<i32>,
+    spec: &mut TurnSpec,
+    plan: &mut CombatSpellPlan,
+    plan_end: &mut MinionsState,
+    exact_block_out: &mut Option<Vec<i32>>,
+) {
+    let nf = sat.friends.len();
+    let ne = sat.enemies.len();
+
+    let mut canon_assumps: Vec<i32> =
+        Vec::with_capacity(world_assumps.len() + fixed_assumps.len() + nf * 2 + 64);
+    canon_assumps.extend_from_slice(world_assumps);
+    canon_assumps.extend_from_slice(fixed_assumps);
+
+    // Ensure `sat.model_valid` before snapshotting literal truth values (e.g. if
+    // `ensure_mana_ge_lit` added clauses right before calling us, or on a `complete_for_base_with_extra`
+    // path that deactivated `retry_act`).
+    let preserve_no_headroom = !plan.needs_bounce_headroom;
+    if !sat.model_valid {
+        let SatResult::Witness(s2, o2) =
+            sat.complete_for_base_with_extra_single(base, fixes, &canon_assumps)
+        else {
+            return;
+        };
+        if !verify_witness(base, &s2, &o2) {
+            return;
+        }
+        let Some((mut p2, mut p2_end)) = build_combat_spell_plan_with_state(base, o2) else {
+            return;
+        };
+        if p2.needs_bounce_headroom {
+            let (cp, ce) = try_clear_bounce_headroom(base, &s2, p2, p2_end);
+            p2 = cp;
+            p2_end = ce;
+        }
+        if preserve_no_headroom && p2.needs_bounce_headroom {
+            return;
+        }
+        *spec = s2;
+        *plan = p2;
+        *plan_end = p2_end;
+    }
+
+    let mut is_fixed_stay = vec![false; ne];
+    for &f in fixes {
+        if let Fix::Fate { cell, t } = f {
+            if t == TARGET_STAY {
+                let ei = sat.enemy_idx_at[cell as usize] as usize;
+                if ei < ne {
+                    is_fixed_stay[ei] = true;
+                }
+            }
+        }
+    }
+
+    let use_mw = sat.spell_enc.as_deref().map_or(0, |se| se.use_mw);
+
+    // Collect Tier-2 literals touching fixed `TARGET_STAY` enemies in fixed deterministic order.
+    let mut stay_lits: Vec<i32> = Vec::new();
+    for ei in 0..ne {
+        if !is_fixed_stay[ei] {
+            continue;
+        }
+        if sat.enemies[ei].popped != 0 {
+            stay_lits.push(sat.enemies[ei].popped);
+        }
+        for fi in 0..nf {
+            for &(e_idx, ref vars) in &sat.friends[fi].att {
+                if e_idx == ei {
+                    for &v in vars.iter().rev() {
+                        stay_lits.push(v);
+                    }
+                }
+            }
+        }
+        if let Some(se) = sat.spell_enc.as_deref() {
+            for slot in &se.b3_slots {
+                for a in &slot.acts {
+                    if a.ei == ei && a.var != 0 {
+                        stay_lits.push(a.var);
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect Tier-3 base attack literals (`vars[0]`) per friend `fi = 0..nf`.
+    let mut friend_ranges: Vec<(usize, usize)> = Vec::with_capacity(nf);
+    let mut friend_flat_lits: Vec<i32> = Vec::new();
+    for fi in 0..nf {
+        let start = friend_flat_lits.len();
+        for &(_, ref vars) in &sat.friends[fi].att {
+            if let Some(&v0) = vars.first() {
+                friend_flat_lits.push(v0);
+            }
+        }
+        friend_ranges.push((start, friend_flat_lits.len()));
+    }
+
+    // Collect Tier-3b multi-attacker (`Flurry` / `Unsummon(k > 1)`) thermometer literals
+    // across all targets (highest level down to lowest) so remaining split-attack budget in
+    // `pstate[cell]` is uniquely maximized & identical across warm T1 and cold T2 (preserving
+    // legitimate `Keep -> Chip` -> `CS_DISP` follow-ups like `i3 -> h5` on `w=1006 turn=86`!).
+    let mut multi_att_lits: Vec<i32> = Vec::new();
+    for fi in 0..nf {
+        if !sat.friends[fi].is_multi {
+            continue;
+        }
+        for &(_, ref vars) in &sat.friends[fi].att {
+            for &v in vars.iter().rev() {
+                multi_att_lits.push(v);
+            }
+        }
+    }
+
+    // Collect Tier-4 active spell-cast literals when spell casts are present.
+    let spell_lits: Vec<i32> = if canon_spells {
+        sat.spell_enc
+            .as_deref()
+            .map_or_else(Vec::new, |se| se.all_spell_cast_lits.clone())
+    } else {
+        Vec::new()
+    };
+
+    let mut mw_val = use_mw != 0 && sat.val(use_mw);
+    let mut stay_vals: Vec<bool> = stay_lits.iter().map(|&l| sat.val(l)).collect();
+    let mut friend_flat_vals: Vec<bool> = friend_flat_lits.iter().map(|&l| sat.val(l)).collect();
+    let mut multi_att_vals: Vec<bool> = multi_att_lits.iter().map(|&l| sat.val(l)).collect();
+    let mut spell_vals: Vec<bool> = spell_lits.iter().map(|&l| sat.val(l)).collect();
+
+    macro_rules! try_lock_false {
+        ($lits:expr, $already_false:expr) => {{
+            let lits_slice: &[i32] = $lits;
+            if $already_false {
+                for &l in lits_slice {
+                    canon_assumps.push(-l);
+                }
+                true
+            } else {
+                let prev_len = canon_assumps.len();
+                for &l in lits_slice {
+                    canon_assumps.push(-l);
+                }
+                match sat.complete_for_base_with_extra_single(base, fixes, &canon_assumps) {
+                    SatResult::Witness(s2, o2) => {
+                        let accepted = if verify_witness(base, &s2, &o2) {
+                            if let Some((mut p2, mut p2_end)) =
+                                build_combat_spell_plan_with_state(base, o2)
+                            {
+                                if p2.needs_bounce_headroom {
+                                    let (cp, ce) =
+                                        try_clear_bounce_headroom(base, &s2, p2, p2_end);
+                                    p2 = cp;
+                                    p2_end = ce;
+                                }
+                                if !(preserve_no_headroom && p2.needs_bounce_headroom) {
+                                    *spec = s2;
+                                    *plan = p2;
+                                    *plan_end = p2_end;
+                                    mw_val = use_mw != 0 && sat.val(use_mw);
+                                    for (k, &l) in stay_lits.iter().enumerate() {
+                                        stay_vals[k] = sat.val(l);
+                                    }
+                                    for (k, &l) in friend_flat_lits.iter().enumerate() {
+                                        friend_flat_vals[k] = sat.val(l);
+                                    }
+                                    for (k, &l) in multi_att_lits.iter().enumerate() {
+                                        multi_att_vals[k] = sat.val(l);
+                                    }
+                                    for (k, &l) in spell_lits.iter().enumerate() {
+                                        spell_vals[k] = sat.val(l);
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !accepted {
+                            canon_assumps.truncate(prev_len);
+                        }
+                        accepted
+                    }
+                    SatResult::Refuted(_) => {
+                        canon_assumps.truncate(prev_len);
+                        if lits_slice.len() == 1 {
+                            canon_assumps.push(lits_slice[0]);
+                        }
+                        false
+                    }
+                    SatResult::Unknown => {
+                        canon_assumps.truncate(prev_len);
+                        false
+                    }
+                }
+            }
+        }};
+    }
+
+    // Tier 1: prefer `use_mw == FALSE`.
+    if use_mw != 0 {
+        let _ = try_lock_false!(&[use_mw], !mw_val);
+    }
+
+    // Tier 2: force non-lethal unit/B3 attacks & pops on fixed `TARGET_STAY` enemies FALSE.
+    if !stay_lits.is_empty() {
+        let all_stay_false = stay_vals.iter().all(|&v| !v);
+        if !try_lock_false!(&stay_lits, all_stay_false) {
+            for idx in 0..stay_lits.len() {
+                let l = stay_lits[idx];
+                let _ = try_lock_false!(&[l], !stay_vals[idx]);
+            }
+        }
+    }
+
+    // Tier 3: lexicographically keep each optional attacker `fi = 0..nf` unattacked.
+    for &(start, end) in &friend_ranges {
+        if start == end {
+            continue;
+        }
+        let all_false = friend_flat_vals[start..end].iter().all(|&v| !v);
+        let _ = try_lock_false!(&friend_flat_lits[start..end], all_false);
+    }
+
+    // Tier 3b: minimize multi-attacker (`Flurry` / multi-star) thermometer consumption so
+    // remaining split-attack budget in `pstate[cell]` is uniquely maximized warm == cold.
+    for idx in 0..multi_att_lits.len() {
+        let l = multi_att_lits[idx];
+        let _ = try_lock_false!(&[l], !multi_att_vals[idx]);
+    }
+
+    // Tier 4: lexicographically canonicalize active spell-cast literals.
+    for idx in 0..spell_lits.len() {
+        let l = spell_lits[idx];
+        if l == 0 {
+            continue;
+        }
+        let _ = try_lock_false!(&[l], !spell_vals[idx]);
+    }
+
+    if let Some(act) = act_for_exact_block {
+        if plan.needs_bounce_headroom {
+            let mut b = vec![-act];
+            for (&l, &v) in spell_lits.iter().zip(spell_vals.iter()) {
+                if l != 0 && v {
+                    b.push(-l);
+                }
+            }
+            if use_mw != 0 && mw_val {
+                b.push(-use_mw);
+            }
+            *exact_block_out = Some(b);
+        } else {
+            *exact_block_out = None;
+        }
+    }
+}
+
 fn enumerate_combat_pareto_inner(
     base: &MinionsState,
     fixes: &[Fix],
@@ -7323,17 +7647,44 @@ fn enumerate_combat_pareto_inner(
                 DirectResult::EscalateToSat => {}
             }
         }
-        return match pure_sat_complete(base, fixes) {
-            SatResult::Witness(spec, order) => {
-                if verify(base, &spec, &order).is_ok() {
-                    if let Some(plan) = build_combat_spell_plan(base, order) {
-                        return vec![plan];
-                    }
+        return with_pure_sat_entry(base, |sat| {
+            let (ta_buf, ta_len) = sat.build_terrain_assumps(base);
+            let world_assumps = &ta_buf[..ta_len];
+            let witness = match sat.complete_for_base_with_extra_single(base, fixes, world_assumps)
+            {
+                SatResult::Witness(spec, order) if verify_witness(base, &spec, &order) => {
+                    Some((spec, order))
                 }
-                Vec::new()
-            }
-            SatResult::Refuted(_) | SatResult::Unknown => Vec::new(),
-        };
+                _ => match sat.complete_for_base_with_extra(base, fixes, world_assumps) {
+                    SatResult::Witness(spec, order) if verify_witness(base, &spec, &order) => {
+                        Some((spec, order))
+                    }
+                    _ => None,
+                },
+            };
+            let Some((mut spec, order)) = witness else {
+                return Vec::new();
+            };
+            let Some((mut plan, mut plan_end)) = build_combat_spell_plan_with_state(base, order)
+            else {
+                return Vec::new();
+            };
+            let mut unused_eb = None;
+            canonicalize_pareto_model(
+                sat,
+                base,
+                fixes,
+                world_assumps,
+                &[],
+                false,
+                None,
+                &mut spec,
+                &mut plan,
+                &mut plan_end,
+                &mut unused_eb,
+            );
+            vec![plan]
+        });
     }
 
     // 0c. Deterministic pure-Rust 0-spell direct-DP check on a hand-stripped view (independent of
@@ -7586,14 +7937,42 @@ fn enumerate_combat_pareto_inner(
             let mut zero_assumps = [0i32; NUM_TERRAINS + 1];
             zero_assumps[..ta_len].copy_from_slice(world_assumps);
             zero_assumps[ta_len] = -any_spell_lit;
-            if let SatResult::Witness(spec, order) =
-                sat.complete_for_base_with_extra(base, fixes, &zero_assumps[..ta_len + 1])
-            {
-                if verify(base, &spec, &order).is_ok() {
-                    if let Some(plan) = build_combat_spell_plan(base, order) {
-                        *out_zero = Some(plan);
-                        return false;
+            let zero_wit =
+                match sat.complete_for_base_with_extra_single(base, fixes, &zero_assumps[..ta_len + 1]) {
+                    SatResult::Witness(spec, order) if verify_witness(base, &spec, &order) => {
+                        Some((spec, order))
                     }
+                    _ => match sat.complete_for_base_with_extra(
+                        base,
+                        fixes,
+                        &zero_assumps[..ta_len + 1],
+                    ) {
+                        SatResult::Witness(spec, order) if verify_witness(base, &spec, &order) => {
+                            Some((spec, order))
+                        }
+                        _ => None,
+                    },
+                };
+            if let Some((mut spec, order)) = zero_wit {
+                if let Some((mut plan, mut plan_end)) =
+                    build_combat_spell_plan_with_state(base, order)
+                {
+                    let mut unused_eb = None;
+                    canonicalize_pareto_model(
+                        sat,
+                        base,
+                        fixes,
+                        world_assumps,
+                        &[-any_spell_lit],
+                        false,
+                        None,
+                        &mut spec,
+                        &mut plan,
+                        &mut plan_end,
+                        &mut unused_eb,
+                    );
+                    *out_zero = Some(plan);
+                    return false;
                 }
             }
         }
@@ -7651,9 +8030,6 @@ fn enumerate_combat_pareto_inner(
                 continue;
             };
 
-            let mut wc_spent = spec.spells.cat2a_cards[3];
-            let mut trap_spent = spec.spells.cat2a_cards[4];
-            let mut doom_spent = spec.spells.combat_dooms;
             let read_sat_state = |sat: &TurnSat,
                                   fallback_m: usize|
              -> (([usize; 8], usize, usize, usize, usize), usize) {
@@ -7771,9 +8147,6 @@ fn enumerate_combat_pareto_inner(
                         plan = p2;
                         plan_end = p2_end;
                         spec = s2;
-                        wc_spent = spec.spells.cat2a_cards[3];
-                        trap_spent = spec.spells.cat2a_cards[4];
-                        doom_spent = spec.spells.combat_dooms;
                         sat_total_m = new_m;
                         counts = new_counts;
                     }
@@ -7805,9 +8178,6 @@ fn enumerate_combat_pareto_inner(
                     plan = p2;
                     plan_end = p2_end;
                     spec = s2;
-                    wc_spent = spec.spells.cat2a_cards[3];
-                    trap_spent = spec.spells.cat2a_cards[4];
-                    doom_spent = spec.spells.combat_dooms;
                     sat_total_m = new_m;
                     counts = new_counts;
                     if plan.combat_ward_mana == 0 {
@@ -7817,13 +8187,83 @@ fn enumerate_combat_pareto_inner(
             }
 
             // Canonicalize `needs_bounce_headroom` on any SAT-returned bounce plan BEFORE
-            // building the blocking clause so warm/cold solvers never disagree on topological
-            // ordering of independent spells around `Repeat` bounces (`#866`, `#867`).
+            // model canonicalization & building the blocking clause so warm/cold solvers never
+            // disagree on topological ordering of independent spells around `Repeat` bounces (`#866`, `#867`).
             if plan.needs_bounce_headroom {
-                let (canon_plan, _canon_end) =
+                let (canon_plan, canon_end) =
                     try_clear_bounce_headroom(base, &spec, plan, plan_end);
                 plan = canon_plan;
+                plan_end = canon_end;
             }
+
+            // Canonicalize unit attacks & spell casts inside explicit exact `(counts, sat_total_m)`
+            // assumptions (without `act` whenever `!plan.needs_bounce_headroom`) so warm cached
+            // `SPELL_SAT_CACHE` (T1) and cold fresh `SPELL_SAT_CACHE` (Rooted T2) ALWAYS emit the
+            // exact same `ext0.post_state` entering `Stage::CombatSpells` (`w=1006 turn=86` fix).
+            {
+                let mut exact_assumps: Vec<i32> = Vec::with_capacity(28);
+                if plan.needs_bounce_headroom {
+                    exact_assumps.push(act);
+                }
+                let max_m = sat.spell_enc.as_deref().map_or(0, |se| se.max_mana);
+                let m_lo_lit = if sat_total_m > 0 && sat_total_m <= max_m {
+                    sat.ensure_mana_ge_lit(sat_total_m)
+                } else {
+                    0
+                };
+                let m_hi_lit = if sat_total_m + 1 <= max_m {
+                    sat.ensure_mana_ge_lit(sat_total_m + 1)
+                } else {
+                    0
+                };
+                if let Some(se) = sat.spell_enc.as_deref() {
+                    for s in 0..8usize {
+                        let c = counts.0[s];
+                        if c > 0 && c <= se.used_cat1[s].len() {
+                            exact_assumps.push(se.used_cat1[s][c - 1]);
+                        }
+                        if c < se.used_cat1[s].len() {
+                            exact_assumps.push(-se.used_cat1[s][c]);
+                        }
+                    }
+                    let tail = [
+                        (&se.used_wc, counts.1),
+                        (&se.used_trap, counts.2),
+                        (&se.used_doom, counts.3),
+                        (&se.rep_used, counts.4),
+                    ];
+                    for (lits, c) in tail {
+                        if c > 0 && c <= lits.len() {
+                            exact_assumps.push(lits[c - 1]);
+                        }
+                        if c < lits.len() {
+                            exact_assumps.push(-lits[c]);
+                        }
+                    }
+                }
+                if m_lo_lit != 0 {
+                    exact_assumps.push(m_lo_lit);
+                }
+                if m_hi_lit != 0 {
+                    exact_assumps.push(-m_hi_lit);
+                }
+                canonicalize_pareto_model(
+                    sat,
+                    base,
+                    fixes,
+                    world_assumps,
+                    &exact_assumps,
+                    total_cards_of(&counts) > 0,
+                    Some(act),
+                    &mut spec,
+                    &mut plan,
+                    &mut plan_end,
+                    &mut exact_block,
+                );
+            }
+            let wc_spent = spec.spells.cat2a_cards[3];
+            let trap_spent = spec.spells.cat2a_cards[4];
+            let doom_spent = spec.spells.combat_dooms;
 
             // `#1617 M4.1` + `B6`:
             // - When `needs_bounce_headroom == true`, block ONLY this exact active SAT spell-cast
@@ -18942,9 +19382,6 @@ mod wave26_ref_ea7e68a {
                         plan = p2;
                         plan_end = p2_end;
                         spec = s2;
-                        wc_spent = spec.spells.cat2a_cards[3];
-                        trap_spent = spec.spells.cat2a_cards[4];
-                        doom_spent = spec.spells.combat_dooms;
                         sat_total_m = new_m;
                         counts = new_counts;
                         if plan.combat_ward_mana == 0 {
@@ -21303,6 +21740,941 @@ mod wave30_t1_pareto_tests {
         assert!(shared_hits >= 1_800, "expected >= 1800 shared cache hits, got {shared_hits}");
         assert!(wit_cnt > 100 && ref_cnt > 100);
         clear_sat_lru_caches();
+        clear_direct_dp_memo();
+    }
+}
+
+#[cfg(test)]
+mod w37_t1_sat_tests {
+    use std::hash::{Hash, Hasher};
+    #[cfg(feature = "board10")]
+    use std::path::Path;
+    use std::time::Instant;
+
+    #[cfg(feature = "board10")]
+    use playground_core::Game;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    #[cfg(feature = "board10")]
+    use super::{tl_sat_long_ring, tl_sat_unknown, verify, SatResult};
+    use super::{
+        build_combat_spell_plan_with_state, clear_pareto_memo, clear_sat_lru_caches,
+        combat_board_hash, combat_board_no_terrain_hash, enumerate_combat_pareto,
+        spell_sat_complete, DualHasher, Fix,
+    };
+    #[cfg(feature = "board10")]
+    use crate::bitboard::cells;
+    use crate::direct_spell_dp::clear_direct_dp_memo;
+    #[cfg(feature = "board10")]
+    use crate::game::{Minions, ATTACKED};
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    #[cfg(feature = "board10")]
+    use crate::latgen::{load_carryover, CarryoverMeta};
+    #[cfg(feature = "board10")]
+    use crate::map::{cell_name, dist, parse_cell};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{CombatSpellPlan, SpellId, FULL_46_SPELL_MASK};
+    use crate::steps::{Stage, StepState, CS_DISP_BASE_CHOICE};
+    #[cfg(feature = "board10")]
+    use crate::turn::offset_index;
+    use crate::turn::{TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON};
+    use crate::units::{RosterRef, Unit, UnitDef, UnitTable, CAT_SORCERER};
+
+    #[cfg(feature = "board10")]
+    const W1006_T86_HEX: &str = "0202020202020200000002020202020200000000000202020201121300130000020900000000001c0000000000001c1c232c0000000000001c2c1b1c00000000001c002c001c2d001c1d2d2e0000001c00001c1c001c1c1c001c0000001c1c1c1c1c1c1c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b00070000000000000000000000ecffe6fff0ffe6fff4ffe9ff00005600e7050000004108000200020004000400210800000080030c00381080c00100031c000000005c0001010200000000000000000000000000000000000000000000000000000000000000000000000000000000004e0d0e024e0d0e02080201020603400001020201040248020000000000000000000000000000000002010102030242000000000000000000030103010502580000000000000000000001010304026a00010303010603500000000000000000000000000000000000000000000000000000000000000000000000000000000000020901010402600104050102060340410101030105024806000000000000000000000000000000000000000000000000000000000000000000000000000000000108020104014000000f0102000079000200000a0101000079000300ff010c0201ffffffffff3f0000a537039ede9f67d8000000000a0a2a000401040001010202050102010100010200010102060100020202020701010101010201010101020202020002020101010101000000000201000000000000000000000001000000000000000000000000000000000000000000000000000001000000000001000000000000000000000000000000000000000000000000000000010000000000000000000400040101000000000000000102000001010000020000000000000101010000000000000001000000000000000000000000000000000200000100000000000001000000010000000001000000000100010100000000000000000001000000000001000000000000000001000100000002000100000000010000010100000000000000000000010000000000ff2a47ff0000";
+
+    #[cfg(feature = "board10")]
+    const W1006_T86_COMMITS: &[&str] = &[
+        "spare necromancer i5",
+        "spare zombie d8",
+        "unsummon slot15 j4",
+        "spare zombie g9",
+        "kill zombie h4",
+        "spare slot17 f7",
+        "spare zombie f6",
+        "spare zombie j9",
+        "spare slot15 h5",
+        "spare slot16 e7",
+        "spare zombie h9",
+        "spare zombie c7",
+        "spare zombie j8",
+        "spare zombie j6",
+        "spare skeleton d7",
+        "kill zombie g4",
+        "spare slot15 h6",
+        "kill slot6 i4",
+        "spare zombie g8",
+        "spare zombie f8",
+        "spare zombie f9",
+        "spare zombie j7",
+        "kill zombie g5",
+        "spare zombie d9",
+        "kill zombie j3",
+        "spare zombie j5",
+        "spare zombie c8",
+        "spare zombie i9",
+        "spare zombie e9",
+        "kill slot16 a7",
+        "spare zombie h8",
+        "move slot6 d3a6",
+        "move slot16 j2i3",
+        "hold necromancer f2",
+        "move slot16 h2i2",
+        "hold zombie b2",
+        "hold zombie a0",
+        "hold slot15 g2",
+        "hold zombie e0",
+        "hold zombie f0",
+        "hold zombie c1",
+        "hold zombie e2",
+        "hold zombie d1",
+        "hold zombie c0",
+        "hold zombie g0",
+        "hold zombie c2",
+        "hold zombie f1",
+        "hold zombie d2",
+        "hold zombie b1",
+        "hold zombie b0",
+        "hold zombie d0",
+        "hold zombie a1",
+        "hold zombie e1",
+        "hold zombie c3",
+    ];
+
+    #[cfg(feature = "board10")]
+    fn decode_hex_state(hex: &str) -> MinionsState {
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex byte"))
+            .collect();
+        Minions::decode_state(&bytes).expect("decode state")
+    }
+
+    #[cfg(feature = "board10")]
+    fn w1006_t86_fixes() -> Vec<Fix> {
+        let mut fixes = Vec::with_capacity(W1006_T86_COMMITS.len());
+        for &c in W1006_T86_COMMITS {
+            let parts: Vec<&str> = c.split_whitespace().collect();
+            match parts[0] {
+                "spare" => fixes.push(Fix::Fate {
+                    cell: parse_cell(parts[2]).expect("cell"),
+                    t: TARGET_STAY,
+                }),
+                "kill" => fixes.push(Fix::Fate {
+                    cell: parse_cell(parts[2]).expect("cell"),
+                    t: TARGET_KILL,
+                }),
+                "unsummon" => fixes.push(Fix::Fate {
+                    cell: parse_cell(parts[2]).expect("cell"),
+                    t: TARGET_UNSUMMON,
+                }),
+                "hold" => fixes.push(Fix::Move {
+                    cell: parse_cell(parts[2]).expect("cell"),
+                    k: 0,
+                }),
+                "move" => {
+                    let mv = parts[2];
+                    let src = parse_cell(&mv[0..2]).expect("src");
+                    let dst = parse_cell(&mv[2..4]).expect("dst");
+                    let k = offset_index(src, dst).expect("offset");
+                    fixes.push(Fix::Move { cell: src, k });
+                }
+                other => panic!("unexpected commit: {other}"),
+            }
+        }
+        fixes
+    }
+
+    /// Reconstruct the exact representative post-combat state `ext0.post_state` that
+    /// `steps.rs::finish_combat_for_pcb` selects from `enumerate_combat_pareto(&base, &fixes)`.
+    fn representative_post_states(
+        base: &MinionsState,
+        plans: &[CombatSpellPlan],
+    ) -> Vec<(CombatSpellPlan, MinionsState)> {
+        let mut out: Vec<(CombatSpellPlan, MinionsState)> = Vec::with_capacity(plans.len());
+        for p in plans {
+            let (cp, end) = build_combat_spell_plan_with_state(base, p.actions.to_vec())
+                .expect("valid pareto plan replay");
+            out.push((cp, end));
+        }
+        out.sort_by_key(|(p, end)| {
+            (
+                p.total_net_cards(),
+                p.combat_cards,
+                p.repeat_spent,
+                p.repeat_bounced_plus1,
+                p.combat_ward_mana,
+                p.sorcery_mana,
+                p.needs_bounce_headroom,
+                p.attacked_mask,
+                end.obs_hash(),
+            )
+        });
+        out
+    }
+
+    fn debug_state_diff(label: &str, a: &MinionsState, b: &MinionsState) {
+        eprintln!("=== STATE DIFF ({label}) ===");
+        if a.cells != b.cells {
+            eprintln!("  cells differ!");
+        }
+        if a.pstate != b.pstate {
+            for i in 0..NUM_CELLS {
+                if a.pstate[i] != b.pstate[i] {
+                    eprintln!("  pstate[{i}]: {:#x} vs {:#x}", a.pstate[i], b.pstate[i]);
+                }
+            }
+        }
+        if a.reinforcements != b.reinforcements {
+            eprintln!("  reinforcements differ: {:?} vs {:?}", a.reinforcements, b.reinforcements);
+        }
+        if let (Some(sa), Some(sb)) = (a.spells.as_deref(), b.spells.as_deref()) {
+            if sa.mana != sb.mana {
+                eprintln!("  mana: {} vs {}", sa.mana, sb.mana);
+            }
+            if sa.inf_mana != sb.inf_mana {
+                eprintln!("  inf_mana: {} vs {}", sa.inf_mana, sb.inf_mana);
+            }
+            if sa.cold.hands[0] != sb.cold.hands[0] {
+                eprintln!("  hands[0] differ");
+            }
+            if sa.cold.pub_spent != sb.cold.pub_spent {
+                eprintln!("  pub_spent differ");
+            }
+            if sa.unit_durs != sb.unit_durs {
+                for i in 0..NUM_CELLS {
+                    if sa.unit_durs[i] != sb.unit_durs[i] {
+                        eprintln!("  unit_durs[{i}]: {:?} vs {:?}", sa.unit_durs[i], sb.unit_durs[i]);
+                    }
+                }
+            }
+            if sa.dmg_hi != sb.dmg_hi {
+                for i in 0..NUM_CELLS {
+                    if sa.dmg_hi[i] != sb.dmg_hi[i] {
+                        eprintln!("  dmg_hi[{i}]: {} vs {}", sa.dmg_hi[i], sb.dmg_hi[i]);
+                    }
+                }
+            }
+            if sa.crit_stacks != sb.crit_stacks {
+                for i in 0..NUM_CELLS {
+                    if sa.crit_stacks[i] != sb.crit_stacks[i] {
+                        eprintln!("  crit_stacks[{i}]: {} vs {}", sa.crit_stacks[i], sb.crit_stacks[i]);
+                    }
+                }
+            }
+            if sa.last_attack_target != sb.last_attack_target {
+                for i in 0..NUM_CELLS {
+                    if sa.last_attack_target[i] != sb.last_attack_target[i] {
+                        eprintln!(
+                            "  last_attack_target[{i}]: {} vs {}",
+                            sa.last_attack_target[i], sb.last_attack_target[i]
+                        );
+                    }
+                }
+            }
+            if sa.force_backed != sb.force_backed {
+                eprintln!("  force_backed: {:#x} vs {:#x}", sa.force_backed, sb.force_backed);
+            }
+            if sa.repeat_spell != sb.repeat_spell {
+                eprintln!("  repeat_spell: {} vs {}", sa.repeat_spell, sb.repeat_spell);
+            }
+        }
+    }
+
+    /// Wave 37 Track 1 regression test for `gens22` `unreachable = 6` (`w=1006 turn=86 side=0`):
+    /// verifies that cold `SPELL_SAT_CACHE` (Rooted T2) and aggressively warmed `SPELL_SAT_CACHE`
+    /// (T1 after `kill h5` and 50 sibling fate/move queries) produce bit-identical Pareto plans,
+    /// bit-identical `ext0.post_state` (`obs_hash`, `attacked_mask`, `damage_on`), and bit-identical
+    /// `Stage::CombatSpells` options & `CS_DISP` options!
+    #[cfg(feature = "board10")]
+    #[test]
+    fn w37_t1_w1006_t86_warm_vs_cold_cs_invariance() {
+        let base = decode_hex_state(W1006_T86_HEX);
+        let fixes = w1006_t86_fixes();
+        let mut fate_by_cell = [TARGET_STAY; NUM_CELLS];
+        let mut move_by_cell = [0u8; NUM_CELLS];
+        for &f in &fixes {
+            match f {
+                Fix::Fate { cell, t } => fate_by_cell[cell as usize] = t,
+                Fix::Move { cell, k } => move_by_cell[cell as usize] = k,
+                _ => {}
+            }
+        }
+
+        let warm_h5_and_siblings = |base: &MinionsState, fixes: &[Fix], mode: usize| {
+            let mut rng = ChaCha8Rng::seed_from_u64(0x37_1006 ^ (mode as u64));
+            let enemies: Vec<u8> = cells(base.side_bb(1)).collect();
+            for _ in 0..50 {
+                let mut sib = Vec::new();
+                let k = rng.gen_range(1..=4usize);
+                for _ in 0..k {
+                    let ec = enemies[rng.gen_range(0..enemies.len())];
+                    let t = if rng.gen_bool(0.7) {
+                        TARGET_KILL
+                    } else {
+                        TARGET_STAY
+                    };
+                    sib.push(Fix::Fate { cell: ec, t });
+                }
+                let _ = spell_sat_complete(base, &sib);
+            }
+            // Specifically arm CaDiCaL's saved phase for `att(i3 -> h5)` right before the query,
+            // reproducing the exact T1 sibling query sequence on `w=1006 turn=86`!
+            let h5 = parse_cell("h5").expect("h5");
+            let mut h5_kill = Vec::new();
+            for &f in fixes {
+                if let Fix::Fate { cell, .. } = f {
+                    if cell == h5 {
+                        h5_kill.push(Fix::Fate {
+                            cell,
+                            t: TARGET_KILL,
+                        });
+                    } else {
+                        h5_kill.push(f);
+                    }
+                }
+            }
+            let _ = spell_sat_complete(base, &h5_kill);
+            let _ = spell_sat_complete(base, &[Fix::Fate { cell: h5, t: TARGET_KILL }]);
+            clear_pareto_memo();
+        };
+
+        let walk_to_cs = |warm_mode: Option<usize>| {
+            clear_sat_lru_caches();
+            clear_pareto_memo();
+            clear_direct_dp_memo();
+            if let Some(m) = warm_mode {
+                warm_h5_and_siblings(&base, &fixes, m);
+            }
+            let plans = enumerate_combat_pareto(&base, &fixes);
+            let reps = representative_post_states(&base, &plans);
+            assert_eq!(reps.len(), 2, "w=1006 t86 must have 2 Pareto plans");
+
+            // Also walk full `StepState` from turn start into `Stage::CombatSpells`.
+            clear_pareto_memo();
+            if let Some(m) = warm_mode {
+                warm_h5_and_siblings(&base, &fixes, m + 100);
+            }
+            let mut st = StepState::begin(&base, 0);
+            while matches!(st.stage, Stage::Fates | Stage::Moves) {
+                let want = match st.stage {
+                    Stage::Fates => fate_by_cell[st.enemies[st.idx] as usize],
+                    Stage::Moves => move_by_cell[st.friends[st.idx] as usize],
+                    _ => unreachable!(),
+                };
+                let opts = st.options();
+                assert!(
+                    opts.contains(&want),
+                    "warm={warm_mode:?}: expected option {want} at {:?} idx={}",
+                    st.stage,
+                    st.idx
+                );
+                st = st.child(want);
+            }
+            assert_eq!(st.stage, Stage::CombatSpells);
+            let cs_opts = st.spell_options();
+            let post = st.post().expect("CombatSpells post state").clone();
+            let rep_sig: Vec<_> = reps
+                .iter()
+                .map(|(p, end)| {
+                    (
+                        p.combat_cards,
+                        p.repeat_spent,
+                        p.repeat_bounced_plus1,
+                        p.combat_ward_mana,
+                        p.sorcery_mana,
+                        p.needs_bounce_headroom,
+                        p.attacked_mask,
+                        end.obs_hash(),
+                    )
+                })
+                .collect();
+            (reps, rep_sig, post, cs_opts)
+        };
+
+        let (cold_reps, cold_sig, cold_post, cold_cs_opts) = walk_to_cs(None);
+        let h5 = parse_cell("h5").expect("h5");
+        assert_eq!(
+            cold_post.damage_on(h5),
+            0,
+            "h5 (TARGET_STAY) must have 0 spurious chip damage"
+        );
+        for mode in 0..4usize {
+            let (warm_reps, warm_sig, warm_post, warm_cs_opts) = walk_to_cs(Some(mode));
+            if warm_sig != cold_sig {
+                for (i, ((wp, we), (cp, ce))) in warm_reps.iter().zip(cold_reps.iter()).enumerate() {
+                    if we.obs_hash() != ce.obs_hash() {
+                        eprintln!("plan[{i}] warm acts={:?}", wp.actions);
+                        eprintln!("plan[{i}] cold acts={:?}", cp.actions);
+                        debug_state_diff(&format!("w1006 mode={mode} plan[{i}]"), we, ce);
+                    }
+                }
+            }
+            assert_eq!(
+                warm_sig, cold_sig,
+                "w=1006 t86 mode={mode}: warm vs cold Pareto representative mismatch!"
+            );
+            assert_eq!(
+                warm_post.obs_hash(),
+                cold_post.obs_hash(),
+                "w=1006 t86 mode={mode}: warm vs cold Stage::CombatSpells post_state obs_hash mismatch!"
+            );
+            assert_eq!(
+                warm_cs_opts, cold_cs_opts,
+                "w=1006 t86 mode={mode}: warm vs cold Stage::CombatSpells options mismatch!"
+            );
+        }
+        let cold_disps = cold_cs_opts
+            .iter()
+            .filter(|&&(ch, _)| ch > CS_DISP_BASE_CHOICE)
+            .count();
+        let cold_atk: Vec<String> = cells(cold_post.side_bb(0))
+            .filter(|&c| (cold_post.pstate[c as usize] & ATTACKED) != 0)
+            .map(cell_name)
+            .collect();
+        eprintln!(
+            "[w37_t1_w1006_t86] PASS: cold == warm across 4 warming modes | plans={} cs_opts={} disp_opts={} attacked={:?} post_hash={:#x}",
+            cold_sig.len(),
+            cold_cs_opts.len(),
+            cold_disps,
+            cold_atk,
+            cold_post.obs_hash()
+        );
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+    }
+
+    fn w37_roster() -> RosterRef {
+        let grunt = UnitDef::new(1, 1, 1, 3, 1, 1, false, false, false, false);
+        let brute = UnitDef::new(2, 1, 2, 4, 1, 1, false, false, false, false);
+        let tank = UnitDef::new(3, 1, 1, 6, 1, 1, false, false, false, false);
+        let flurry4 = UnitDef::new(4, 1, 4, 4, 1, 2, false, false, false, false)
+            .with_keywords(true, false);
+        let archer = UnitDef::new(5, 1, 2, 3, 1, 2, false, false, false, false);
+        let ward_tank = UnitDef::new(7, 1, 1, 5, 1, 1, false, false, false, false)
+            .with_ward(true);
+        let pers_wall = UnitDef::new(8, 1, 1, 4, 1, 1, false, false, true, false);
+        UnitTable::from_slice(&[
+            grunt,
+            brute,
+            tank,
+            flurry4,
+            archer,
+            CAT_SORCERER,
+            ward_tank,
+            pers_wall,
+        ])
+    }
+
+    /// Wave 37 Track 1 multi-board fuzz test (Opus-3 Guardrail b):
+    /// across 1,000 crowded spell boards (with `Flurry`, Cat-1 spells, Cat-2a disp spells,
+    /// `Repeat`, `ManaWell`, and W5 `Absorb`/`Undying`/`Sticky`/`Taunt`), warms `SPELL_SAT_CACHE`
+    /// with 50 random sibling queries per board and asserts 100% bit-identical representative
+    /// `ext0.post_state.obs_hash()`, `attacked_mask`, and `CombatSpellPlan` signatures vs a
+    /// fresh cold solver — while measuring `CombatSpells` `CS_DISP` option counts.
+    #[test]
+    fn w37_t1_warm_vs_cold_post_state_fuzz_1000() {
+        let roster = w37_roster();
+        let mask = roster.all_buyable_mask();
+        let mut rng = ChaCha8Rng::seed_from_u64(0x37_01_F00D);
+        let friend_units = [
+            Unit::slot(0), // grunt
+            Unit::slot(1), // brute
+            Unit::slot(3), // flurry4 (Flurry(4) range=2)
+            Unit::slot(4), // archer (dmg=2 range=2)
+            Unit::slot(5), // CAT_SORCERER
+        ];
+        let enemy_units = [
+            Unit::slot(0), // grunt (def=3)
+            Unit::slot(1), // brute (def=4)
+            Unit::slot(2), // tank (def=6)
+            Unit::slot(6), // ward_tank (ward=1 def=5)
+            Unit::slot(7), // pers_wall (persistent def=4)
+        ];
+        let combat_spells = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::CriticalHit,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::WildCard,
+            SpellId::Trap,
+            SpellId::ImpendingDoom,
+            SpellId::Repeat,
+            SpellId::ManaWell,
+        ];
+        let disp_spells = [SpellId::Stumble, SpellId::DoubleStumble, SpellId::ForceBack];
+        let n_boards = 1_000usize;
+        let max_coord = if NUM_CELLS >= 100 { 9u8 } else { 6u8 };
+        let mut nonempty = 0usize;
+        let mut multi_plan = 0usize;
+        let mut w5_boards = 0usize;
+        let mut cs_checked = 0usize;
+        let mut total_cs_disps = 0usize;
+        let t0 = Instant::now();
+
+        for bi in 0..n_boards {
+            let mut s = MinionsState::with_bid(0)
+                .with_roster(roster, [mask, mask])
+                .with_spells_empty_hands(FULL_46_SPELL_MASK, false, 3700 + bi as u64);
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.water = 0;
+            s.side = 0;
+            s.phase = PHASE_ATTACK;
+            s.turn = 10;
+            s.spawn_locked = true;
+
+            let n0 = idx(0, 0);
+            let n1 = idx(max_coord, max_coord);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+
+            let nf_extra = rng.gen_range(4..=7usize);
+            let ne_extra = rng.gen_range(4..=7usize);
+            let mut friends: Vec<u8> = Vec::with_capacity(nf_extra);
+            let mut enemies: Vec<u8> = Vec::with_capacity(ne_extra);
+
+            for _ in 0..64 {
+                if friends.len() >= nf_extra {
+                    break;
+                }
+                let c = idx(rng.gen_range(1..=4), rng.gen_range(1..=3));
+                if s.cells[c as usize] == 0 {
+                    let fu = friend_units[rng.gen_range(0..friend_units.len())];
+                    s.cells[c as usize] = encode_cell(0, fu);
+                    friends.push(c);
+                }
+            }
+            for _ in 0..64 {
+                if enemies.len() >= ne_extra {
+                    break;
+                }
+                let c = idx(rng.gen_range(1..=4), rng.gen_range(3..=5));
+                if s.cells[c as usize] == 0 {
+                    let eu = enemy_units[rng.gen_range(0..enemy_units.len())];
+                    s.cells[c as usize] = encode_cell(1, eu);
+                    enemies.push(c);
+                }
+            }
+            if friends.len() < 2 || enemies.len() < 3 {
+                continue;
+            }
+
+            if let Some(sp) = s.spells.as_deref_mut() {
+                sp.mana = rng.gen_range(-1..=3);
+                let n_sp = rng.gen_range(3..=5usize);
+                for _ in 0..n_sp {
+                    let sid = combat_spells[rng.gen_range(0..combat_spells.len())];
+                    sp.cold_mut().hands[0][sid.index()] =
+                        sp.cold.hands[0][sid.index()].saturating_add(1).min(2);
+                }
+                let dsp = disp_spells[rng.gen_range(0..disp_spells.len())];
+                sp.cold_mut().hands[0][dsp.index()] = 1;
+
+                if bi % 4 == 0 {
+                    w5_boards += 1;
+                    let ec = enemies[0];
+                    let est = s.stats_for(1, s.piece_at(ec).unwrap().1);
+                    let w5_sp = match (bi / 4) % 4 {
+                        0 => SpellId::Absorb,
+                        1 => SpellId::Undying,
+                        2 => SpellId::Sticky,
+                        _ => SpellId::Taunt,
+                    };
+                    if let Some(sp2) = s.spells.as_deref_mut() {
+                        sp2.unit_durs[ec as usize].apply_spell(&est, w5_sp);
+                        sp2.has_any_dur = true;
+                    }
+                }
+            }
+
+            let mut fixes: Vec<Fix> = Vec::with_capacity(enemies.len() + friends.len() + 2);
+            fixes.push(Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            });
+            for (ei, &ec) in enemies.iter().enumerate() {
+                let t = if ei == 0 {
+                    TARGET_KILL
+                } else if ei == 1 {
+                    TARGET_STAY
+                } else if rng.gen_bool(0.22) {
+                    TARGET_KILL
+                } else if rng.gen_bool(0.15) {
+                    TARGET_UNSUMMON
+                } else {
+                    TARGET_STAY
+                };
+                fixes.push(Fix::Fate { cell: ec, t });
+            }
+            fixes.push(Fix::Move { cell: n0, k: 0 });
+            for &fc in &friends {
+                fixes.push(Fix::Move { cell: fc, k: 0 });
+            }
+
+            // Warm `SPELL_SAT_CACHE` / `PURE_SAT_CACHE` with 50 random sibling queries!
+            clear_sat_lru_caches();
+            clear_pareto_memo();
+            clear_direct_dp_memo();
+            for _ in 0..50 {
+                let mut sib: Vec<Fix> = Vec::with_capacity(enemies.len() + 1);
+                for &ec in &enemies {
+                    if rng.gen_bool(0.6) {
+                        let t = match rng.gen_range(0..3u8) {
+                            0 => TARGET_STAY,
+                            1 => TARGET_KILL,
+                            _ => TARGET_UNSUMMON,
+                        };
+                        sib.push(Fix::Fate { cell: ec, t });
+                    }
+                }
+                let _ = spell_sat_complete(&s, &sib);
+            }
+            clear_pareto_memo();
+            let warm_plans = enumerate_combat_pareto(&s, &fixes);
+            let warm_reps = representative_post_states(&s, &warm_plans);
+
+            // Fresh cold solver
+            clear_sat_lru_caches();
+            clear_pareto_memo();
+            clear_direct_dp_memo();
+            let cold_plans = enumerate_combat_pareto(&s, &fixes);
+            let cold_reps = representative_post_states(&s, &cold_plans);
+
+            let sig_of = |reps: &[(CombatSpellPlan, MinionsState)]| -> Vec<_> {
+                reps.iter()
+                    .map(|(p, end)| {
+                        (
+                            p.combat_cards,
+                            p.repeat_spent,
+                            p.repeat_bounced_plus1,
+                            p.combat_ward_mana,
+                            p.sorcery_mana,
+                            p.needs_bounce_headroom,
+                            p.attacked_mask,
+                            end.obs_hash(),
+                        )
+                    })
+                    .collect()
+            };
+            if sig_of(&warm_reps) != sig_of(&cold_reps) {
+                for (i, ((wp, we), (cp, ce))) in warm_reps.iter().zip(cold_reps.iter()).enumerate() {
+                    if we.obs_hash() != ce.obs_hash() {
+                        eprintln!("board {bi} plan[{i}] warm acts={:?}", wp.actions);
+                        eprintln!("board {bi} plan[{i}] cold acts={:?}", cp.actions);
+                        debug_state_diff(&format!("board {bi} plan[{i}]"), we, ce);
+                    }
+                }
+            }
+            assert_eq!(
+                sig_of(&warm_reps),
+                sig_of(&cold_reps),
+                "board {bi}: warm (50 sibling queries) vs cold ext0.post_state / Pareto mismatch!"
+            );
+
+            if !cold_reps.is_empty() {
+                nonempty += 1;
+                if cold_reps.len() >= 2 {
+                    multi_plan += 1;
+                }
+                if cs_checked < 120 {
+                    let mut fate_by_cell = [TARGET_STAY; NUM_CELLS];
+                    for &f in &fixes {
+                        if let Fix::Fate { cell, t } = f {
+                            fate_by_cell[cell as usize] = t;
+                        }
+                    }
+                    let walk = |warm: bool| -> Option<(u128, Vec<(u8, u8)>)> {
+                        clear_sat_lru_caches();
+                        clear_pareto_memo();
+                        clear_direct_dp_memo();
+                        if warm {
+                            for &ec in &enemies {
+                                let _ = spell_sat_complete(
+                                    &s,
+                                    &[Fix::Fate {
+                                        cell: ec,
+                                        t: TARGET_KILL,
+                                    }],
+                                );
+                            }
+                            clear_pareto_memo();
+                        }
+                        let mut st = StepState::begin(&s, 0);
+                        while matches!(st.stage, Stage::Fates | Stage::Moves) {
+                            let want = match st.stage {
+                                Stage::Fates => fate_by_cell[st.enemies[st.idx] as usize],
+                                Stage::Moves => 0u8,
+                                _ => unreachable!(),
+                            };
+                            let opts = st.options();
+                            if !opts.contains(&want) {
+                                return None;
+                            }
+                            st = st.child(want);
+                        }
+                        if st.stage != Stage::CombatSpells {
+                            return None;
+                        }
+                        let post_h = st.post()?.obs_hash();
+                        let opts = st.spell_options();
+                        Some((post_h, opts))
+                    };
+                    if let Some((cold_h, cold_opts)) = walk(false) {
+                        let (warm_h, warm_opts) =
+                            walk(true).expect("warm StepState must also reach CombatSpells");
+                        assert_eq!(
+                            warm_h, cold_h,
+                            "board {bi}: StepState warm vs cold post_state mismatch!"
+                        );
+                        assert_eq!(
+                            warm_opts, cold_opts,
+                            "board {bi}: StepState warm vs cold CombatSpells options mismatch!"
+                        );
+                        total_cs_disps += cold_opts
+                            .iter()
+                            .filter(|&&(ch, _)| ch > CS_DISP_BASE_CHOICE)
+                            .count();
+                        cs_checked += 1;
+                    }
+                }
+            }
+        }
+
+        eprintln!(
+            "[w37_t1_warm_vs_cold_post_state_fuzz_1000] boards={n_boards} nonempty={nonempty} multi_plan={multi_plan} w5={w5_boards} cs_checked={cs_checked} total_cs_disps={total_cs_disps} 0 mismatches in {:.2}s",
+            t0.elapsed().as_secs_f64()
+        );
+        assert!(nonempty >= 200, "expected >= 200 satisfiable boards, got {nonempty}");
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+    }
+
+    /// Verify our chunked `combat_board_hash` and `combat_board_no_terrain_hash` produce the
+    /// exact bit-for-bit same 128-bit hash as the original scalar reference loop, including when
+    /// `has_any_dur` is stale (`false`) with non-empty `unit_durs` or arbitrary `dmg_hi` bytes.
+    #[test]
+    fn w37_t1_combat_board_hash_bit_exact() {
+        let ref_no_terrain = |base: &MinionsState| -> u128 {
+            let mut h = DualHasher::new();
+            h.write(&base.cells);
+            h.write(&base.pstate);
+            h.mix(base.water as u64);
+            h.mix((base.water >> 64) as u64);
+            let flags: u64 = u64::from(base.side)
+                | (u64::from(base.phase) << 4)
+                | (u64::from(base.winner) << 8)
+                | (u64::from(base.spells_enabled) << 12);
+            h.mix(flags);
+            base.necros.hash(&mut h);
+            h.mix(base.roster.hash64);
+            if let Some(sp) = base.spells.as_deref() {
+                h.mix(1);
+                for &bb in &sp.blockades {
+                    h.mix(bb as u64);
+                    h.mix((bb >> 64) as u64);
+                }
+                h.mix(u64::from(sp.has_any_dur));
+                for (i, d) in sp.unit_durs.iter().enumerate() {
+                    if !d.is_empty() {
+                        h.mix((i as u64) | (1u64 << 32));
+                        h.write(&d.to_bytes());
+                    }
+                }
+                h.mix(sp.force_backed as u64);
+                h.mix((sp.force_backed >> 64) as u64);
+                for (i, &d) in sp.dmg_hi.iter().enumerate() {
+                    if d != 0 {
+                        h.mix((u64::from(d) << 16) | (i as u64) | (2u64 << 32));
+                    }
+                }
+                h.write(&sp.crit_stacks);
+                h.write(&sp.last_attack_target);
+                h.mix(sp.cold.active_mask);
+            } else {
+                h.mix(0);
+            }
+            h.finish128()
+        };
+
+        let ref_full = |base: &MinionsState| -> u128 {
+            let mut h = DualHasher::new();
+            h.write(&base.cells);
+            h.write(&base.pstate);
+            h.mix(base.graveyards as u64);
+            h.mix((base.graveyards >> 64) as u64);
+            h.mix(base.water as u64);
+            h.mix((base.water >> 64) as u64);
+            let flags: u64 = u64::from(base.side)
+                | (u64::from(base.phase) << 4)
+                | (u64::from(base.winner) << 8)
+                | (u64::from(base.spells_enabled) << 12)
+                | (u64::from(base.scores[0].saturating_add(1) >= base.points_to_win) << 13)
+                | (u64::from(base.post_reset_same_turn) << 14)
+                | (u64::from(base.spawn_locked) << 15)
+                | (u64::from(base.at_turn_cap()) << 16)
+                | (u64::from(base.necro_pick_pending[0]) << 17)
+                | (u64::from(base.necro_pick_pending[1]) << 18);
+            h.mix(flags);
+            base.necros.hash(&mut h);
+            h.mix(u64::from(base.avail[0]) | (u64::from(base.avail[1]) << 32));
+            h.mix(base.roster.hash64);
+            if let Some(sp) = base.spells.as_deref() {
+                h.mix(1);
+                h.write(&sp.terrains);
+                for &bb in &sp.blockades {
+                    h.mix(bb as u64);
+                    h.mix((bb >> 64) as u64);
+                }
+                h.mix(u64::from(sp.has_any_dur));
+                for (i, d) in sp.unit_durs.iter().enumerate() {
+                    if !d.is_empty() {
+                        h.mix((i as u64) | (1u64 << 32));
+                        h.write(&d.to_bytes());
+                    }
+                }
+                h.mix(sp.force_backed as u64);
+                h.mix((sp.force_backed >> 64) as u64);
+                for (i, &d) in sp.dmg_hi.iter().enumerate() {
+                    if d != 0 {
+                        h.mix((u64::from(d) << 16) | (i as u64) | (2u64 << 32));
+                    }
+                }
+                h.write(&sp.crit_stacks);
+                h.write(&sp.last_attack_target);
+                h.mix(sp.turn_spawn_grant as u64);
+                h.mix((sp.turn_spawn_grant >> 64) as u64);
+                h.mix(sp.cold.active_mask);
+            } else {
+                h.mix(0);
+            }
+            h.finish128()
+        };
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x37_BA5E);
+        for i in 0..200usize {
+            let mut s = MinionsState::with_bid(0).with_spells_empty_hands(
+                FULL_46_SPELL_MASK,
+                false,
+                i as u64,
+            );
+            if let Some(sp) = s.spells.as_deref_mut() {
+                sp.has_any_dur = rng.gen_bool(0.5);
+                let n_durs = rng.gen_range(0..=6usize);
+                for _ in 0..n_durs {
+                    let c = rng.gen_range(0..NUM_CELLS);
+                    sp.unit_durs[c].banners = rng.gen_range(1..=63);
+                    sp.unit_durs[c].def_add = rng.gen_range(0..=8);
+                }
+                let n_dmg = rng.gen_range(0..=6usize);
+                for _ in 0..n_dmg {
+                    let c = rng.gen_range(0..NUM_CELLS);
+                    sp.dmg_hi[c] = rng.gen_range(1..=5);
+                }
+            }
+            assert_eq!(combat_board_hash(&s), ref_full(&s));
+            assert_eq!(combat_board_no_terrain_hash(&s), ref_no_terrain(&s));
+        }
+    }
+
+    /// Benchmark `Solver::new() + var_false()` on the real 89-piece crowded boards from
+    /// `carryover_spells_w6.bin` (if present on disk), checking `sat_unknown == 0` & `long_ring == 0`.
+    #[cfg(feature = "board10")]
+    #[test]
+    fn w37_t1_carryover_89piece_bench() {
+        let path = Path::new(
+            "/home/matir/playground/data/models/minions/board10_spells/carryover_spells_w6.bin",
+        );
+        if !path.exists() {
+            return;
+        }
+        let loaded = load_carryover(
+            path,
+            CarryoverMeta {
+                lview: true,
+                lview_v2: true,
+                t1_final: false,
+                arb_roster: true,
+                spells_v2: true,
+            },
+        )
+        .expect("load carryover");
+        let mut boards: Vec<(usize, MinionsState)> = loaded
+            .games
+            .iter()
+            .filter_map(|g| {
+                let st = Minions::decode_state(&g.state).ok()?;
+                let can = if st.side == 0 { st } else { st.rotated() };
+                let pieces = (can.side_bb(0) | can.side_bb(1)).count_ones() as usize;
+                Some((pieces, can))
+            })
+            .collect();
+        boards.sort_by(|a, b| b.0.cmp(&a.0));
+        let top_n = boards.len().min(16);
+        let max_pieces = boards.first().map_or(0, |b| b.0);
+        let unk0 = tl_sat_unknown();
+        let lr0 = tl_sat_long_ring();
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x37_89_CA7);
+        let mut wit = 0usize;
+        let mut refuted = 0usize;
+        let t0 = Instant::now();
+        for &(_, ref st) in &boards[..top_n] {
+            let fbb = st.side_bb(0);
+            let mut ens: Vec<(u32, u8)> = cells(st.side_bb(1))
+                .map(|ec| (cells(fbb).map(|fc| dist(fc, ec)).min().unwrap_or(99), ec))
+                .collect();
+            ens.sort_unstable();
+            let pool = &ens[..ens.len().min(12)];
+            for trial in 0..10usize {
+                let mut fx = Vec::new();
+                let k = (trial % 5) + 1;
+                for i in 0..k.min(pool.len()) {
+                    let pick = if trial == 0 {
+                        i
+                    } else {
+                        rng.gen_range(0..pool.len())
+                    };
+                    fx.push(Fix::Fate {
+                        cell: pool[pick].1,
+                        t: TARGET_KILL,
+                    });
+                }
+                for &(_, ec) in ens.iter().rev().take(4) {
+                    fx.push(Fix::Fate {
+                        cell: ec,
+                        t: TARGET_STAY,
+                    });
+                }
+                match spell_sat_complete(st, &fx) {
+                    SatResult::Witness(w, order) => {
+                        assert!(verify(st, &w, &order).is_ok());
+                        wit += 1;
+                    }
+                    SatResult::Refuted(_) => refuted += 1,
+                    SatResult::Unknown => panic!("carryover board hit SatResult::Unknown!"),
+                }
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let unk = tl_sat_unknown() - unk0;
+        let lr = tl_sat_long_ring() - lr0;
+        eprintln!(
+            "[w37_t1_carryover_89piece_bench] top={top_n} max_pieces={max_pieces} queries={} wit={wit} ref={refuted} unk={unk} long_ring={lr} wall={elapsed_ms:.1}ms",
+            wit + refuted
+        );
+        assert_eq!(unk, 0, "carryover boards must hit 0 sat_unknown");
+        assert_eq!(lr, 0, "carryover boards must hit 0 long_ring");
+        clear_sat_lru_caches();
+        clear_pareto_memo();
         clear_direct_dp_memo();
     }
 }
