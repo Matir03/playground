@@ -946,7 +946,9 @@ fn with_spell_sat_entry<R>(
                     &mut entry.sat,
                     &mut entry.pareto_uses,
                 );
-                if entry.calls >= SAT_SOLVER_MAX_CALLS {
+                if entry.calls >= SAT_SOLVER_MAX_CALLS
+                    || (entry.sat.cap_hits > 0 && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS)
+                {
                     evict = true;
                 }
                 if evict {
@@ -999,7 +1001,9 @@ fn with_spell_sat_entry<R>(
             let entry = &mut lru[idx];
             entry.calls = entry.calls.saturating_add(1);
             let (res, mut evict) = f(&mut entry.sat, &mut entry.pareto_uses);
-            if entry.calls >= SAT_SOLVER_MAX_CALLS {
+            if entry.calls >= SAT_SOLVER_MAX_CALLS
+                || (entry.sat.cap_hits > 0 && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS)
+            {
                 evict = true;
             }
             if evict {
@@ -1045,7 +1049,9 @@ fn with_spell_sat_entry<R>(
         let entry = &mut lru[idx];
         entry.calls = entry.calls.saturating_add(1);
         let (res, mut evict) = f(&mut entry.sat, &mut entry.pareto_uses);
-        if entry.calls >= SAT_SOLVER_MAX_CALLS {
+        if entry.calls >= SAT_SOLVER_MAX_CALLS
+            || (entry.sat.cap_hits > 0 && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS)
+        {
             evict = true;
         }
         if evict {
@@ -1074,7 +1080,9 @@ fn with_pure_sat_entry<R>(base: &MinionsState, f: impl FnOnce(&mut TurnSat) -> R
                 let entry = &mut lru[0];
                 entry.calls = entry.calls.saturating_add(1);
                 let res = (f_opt.take().unwrap())(&mut entry.sat);
-                if entry.calls >= SAT_SOLVER_MAX_CALLS {
+                if entry.calls >= SAT_SOLVER_MAX_CALLS
+                    || (entry.sat.cap_hits > 0 && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS)
+                {
                     lru.remove(0);
                     SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
                     PURE_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
@@ -1103,7 +1111,9 @@ fn with_pure_sat_entry<R>(base: &MinionsState, f: impl FnOnce(&mut TurnSat) -> R
                 let entry = &mut lru[0];
                 entry.calls = entry.calls.saturating_add(1);
                 let res = f(&mut entry.sat);
-                if entry.calls >= SAT_SOLVER_MAX_CALLS {
+                if entry.calls >= SAT_SOLVER_MAX_CALLS
+                    || (entry.sat.cap_hits > 0 && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS)
+                {
                     lru.remove(0);
                     SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
                     TERRAIN_PURE_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
@@ -1141,7 +1151,9 @@ fn with_pure_sat_entry<R>(base: &MinionsState, f: impl FnOnce(&mut TurnSat) -> R
             let entry = &mut lru[0];
             entry.calls = entry.calls.saturating_add(1);
             let res = f(&mut entry.sat);
-            if entry.calls >= SAT_SOLVER_MAX_CALLS {
+            if entry.calls >= SAT_SOLVER_MAX_CALLS
+                || (entry.sat.cap_hits > 0 && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS)
+            {
                 lru.remove(0);
                 SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
                 PURE_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
@@ -1446,7 +1458,14 @@ pub static SAT_UNKNOWN: AtomicU64 = AtomicU64::new(0);
 pub static SAT_LONG_RING: AtomicU64 = AtomicU64::new(0);
 /// Count of `> MAX_CYCLE` closed friendly permutation rings permanently blocked and retried.
 pub static SAT_LONG_RING_BLOCKED: AtomicU64 = AtomicU64::new(0);
+/// Failure-only fallback solves triggered after a primary `"unsat"` conflict-cap (`None`) hit.
+pub static SAT_FALLBACK_SOLVES: AtomicU64 = AtomicU64::new(0);
 const SAT_LONG_RING_RETRY_MAX: usize = 32;
+/// Conflict-cap multiplier for the failure-only fallback solve (`50k -> 500k` at default cap),
+/// still strictly bounded by the remaining [`sat_secs`] wall-clock timeout.
+const SAT_FALLBACK_CONFLICT_MULT: i32 = 10;
+/// Minimum LRU solver call count before a conflict-cap hit recycles a degraded cached solver.
+const SAT_DEGRADED_RECYCLE_MIN_CALLS: u32 = 32;
 thread_local! {
     static LONG_RING: Cell<bool> = const { Cell::new(false) };
 }
@@ -1455,8 +1474,10 @@ thread_local! {
     static TL_SAT_UNKNOWN: Cell<u64> = const { Cell::new(0) };
     static TL_SAT_LONG_RING: Cell<u64> = const { Cell::new(0) };
     static TL_SAT_LONG_RING_BLOCKED: Cell<u64> = const { Cell::new(0) };
+    static TL_SAT_FALLBACK_SOLVES: Cell<u64> = const { Cell::new(0) };
     static TL_CANON_SAT_CALLS: Cell<u64> = const { Cell::new(0) };
     static TEST_DISABLE_CANON_OPTS: Cell<bool> = const { Cell::new(false) };
+    static TEST_SAT_CONFLICTS_OVERRIDE: Cell<i32> = const { Cell::new(-1) };
 }
 #[cfg(test)]
 pub(crate) fn tl_sat_unknown() -> u64 {
@@ -1470,10 +1491,21 @@ pub(crate) fn tl_sat_long_ring() -> u64 {
 pub(crate) fn tl_sat_long_ring_blocked() -> u64 {
     TL_SAT_LONG_RING_BLOCKED.with(Cell::get)
 }
+#[cfg(all(test, feature = "board10"))]
+pub(crate) fn tl_sat_fallback_solves() -> u64 {
+    TL_SAT_FALLBACK_SOLVES.with(Cell::get)
+}
 
 /// Conflicts per `complete` call before giving up (`SAT_CONFLICTS`, default 50000; 0 = no cap). Uncapped, 10x10 late-game
 /// positions from random openings kept CaDiCaL busy for 25+ minutes per call (2026-11-11).
 pub fn sat_conflicts() -> i32 {
+    #[cfg(test)]
+    {
+        let ov = TEST_SAT_CONFLICTS_OVERRIDE.with(Cell::get);
+        if ov >= 0 {
+            return ov;
+        }
+    }
     static V: OnceLock<i32> = OnceLock::new();
     *V.get_or_init(|| {
         env_var("SAT_CONFLICTS")
@@ -1654,6 +1686,7 @@ struct ThrottledTimeout {
     started: Instant,
     timeout: f32,
     checks: u32,
+    timed_out: bool,
 }
 
 impl ThrottledTimeout {
@@ -1663,6 +1696,7 @@ impl ThrottledTimeout {
             started: Instant::now(),
             timeout,
             checks: 0,
+            timed_out: false,
         }
     }
 }
@@ -1672,12 +1706,18 @@ impl Callbacks for ThrottledTimeout {
     fn started(&mut self) {
         self.started = Instant::now();
         self.checks = 0;
+        self.timed_out = false;
     }
 
     #[inline(always)]
     fn terminate(&mut self) -> bool {
         self.checks = self.checks.wrapping_add(1);
-        (self.checks & 0xFF) == 0 && self.started.elapsed().as_secs_f32() >= self.timeout
+        if (self.checks & 0xFF) == 0 && self.started.elapsed().as_secs_f32() >= self.timeout {
+            self.timed_out = true;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1715,6 +1755,8 @@ pub struct TurnSat {
     /// The `tie` variables of pairs of friends' moves (indices, lower first).
     ties: Vec<(usize, usize, i32)>,
     pub calls: u64,
+    /// Number of primary conflict-cap (`None`) hits observed on this solver instance.
+    cap_hits: u32,
     /// True iff CaDiCaL is currently in `SATISFIED` state and `self.val(...)` is legal.
     /// Cleared on every `self.clause(...)`, on non-SAT `solve_with` results, and on return
     /// from `complete_with_extra` (which may deactivate `retry_act` via `self.clause`).
@@ -2038,6 +2080,15 @@ impl TurnSat {
     }
 
     fn new_inner(base: &MinionsState, use_spells: bool, param_terrains: bool) -> Self {
+        Self::new_inner_with_cfg(base, use_spells, param_terrains, Some("unsat"))
+    }
+
+    fn new_inner_with_cfg(
+        base: &MinionsState,
+        use_spells: bool,
+        param_terrains: bool,
+        solver_cfg: Option<&str>,
+    ) -> Self {
         debug_assert_eq!(base.side, 0);
         SAT_SOLVER_BUILDS.fetch_add(1, Ordering::Relaxed);
         THREAD_SAT_SOLVER_BUILDS.with(|c| c.set(c.get() + 1));
@@ -2118,8 +2169,10 @@ impl TurnSat {
         // keeping all `compact`/`subsume`/`vivify`/`transred`/`elim` inprocessing active (cutting
         // incremental solve/Pareto latency by ~11–20% with `sat_unknown == 0` and `long_ring == 0`),
         // while `var_false()` (`-self.var()`) biases minimal witnesses.
-        let mut solver: Solver<ThrottledTimeout> =
-            Solver::with_config("unsat").unwrap_or_else(|_| Solver::new());
+        let mut solver: Solver<ThrottledTimeout> = match solver_cfg {
+            Some(cfg) => Solver::with_config(cfg).unwrap_or_else(|_| Solver::new()),
+            None => Solver::new(),
+        };
         let secs = sat_secs();
         if secs > 0.0 {
             solver.set_callbacks(Some(ThrottledTimeout::new(secs)));
@@ -2144,6 +2197,7 @@ impl TurnSat {
             n_clauses: 0,
             ties: Vec::new(),
             calls: 0,
+            cap_hits: 0,
             model_valid: false,
             root_terrains,
             terrain_active: [0; NUM_TERRAINS],
@@ -5577,6 +5631,27 @@ impl TurnSat {
                 }
             }
         }
+        // Fallback for movement/exile-only models (no active attacks or spells): block the active
+        // non-stay destinations, exiles, and ties under `-act` so verify-retry does not abort at
+        // `block.len() <= 1`.
+        drop(push_true);
+        if cl.len() <= 1 {
+            for f in &self.friends {
+                if f.exiled != 0 && self.val(f.exiled) {
+                    cl.push(-f.exiled);
+                }
+                for &(c, v) in &f.dest {
+                    if c != f.cell && v != 0 && self.val(v) {
+                        cl.push(-v);
+                    }
+                }
+            }
+            for &(_, _, t) in &self.ties {
+                if t != 0 && self.val(t) {
+                    cl.push(-t);
+                }
+            }
+        }
         cl
     }
 
@@ -5618,7 +5693,7 @@ impl TurnSat {
     /// (which may have cleared terrains relative to `self.base`).
     fn complete_for_base(&mut self, query_base: &MinionsState, fixes: &[Fix]) -> SatResult {
         let (ta_buf, ta_len) = self.build_terrain_assumps(query_base);
-        self.complete_with_extra_inner(Some(query_base), fixes, &ta_buf[..ta_len], true)
+        self.complete_with_extra_inner(Some(query_base), fixes, &ta_buf[..ta_len], true, true, None)
     }
 
     /// A completion of `fixes` plus extra assumption literals `extra`, or a refutation (exact).
@@ -5631,7 +5706,7 @@ impl TurnSat {
     /// this method does NOT preserve CaDiCaL `SATISFIED` state (`self.model_valid` is cleared on
     /// return). Callers that need to inspect `self.val(...)` MUST use `complete_with_extra_single`.
     fn complete_with_extra(&mut self, fixes: &[Fix], extra: &[i32]) -> SatResult {
-        self.complete_with_extra_inner(None, fixes, extra, true)
+        self.complete_with_extra_inner(None, fixes, extra, true, extra.is_empty(), None)
     }
 
     fn complete_for_base_with_extra(
@@ -5640,7 +5715,7 @@ impl TurnSat {
         fixes: &[Fix],
         extra: &[i32],
     ) -> SatResult {
-        self.complete_with_extra_inner(Some(query_base), fixes, extra, true)
+        self.complete_with_extra_inner(Some(query_base), fixes, extra, true, false, None)
     }
 
     /// Single-shot solve of `fixes` plus extra assumption literals `extra` without internal
@@ -5652,7 +5727,7 @@ impl TurnSat {
     /// loop under their own activation literal.
     #[cfg(test)]
     fn complete_with_extra_single(&mut self, fixes: &[Fix], extra: &[i32]) -> SatResult {
-        self.complete_with_extra_inner(None, fixes, extra, false)
+        self.complete_with_extra_inner(None, fixes, extra, false, false, None)
     }
 
     fn complete_for_base_with_extra_single(
@@ -5661,7 +5736,7 @@ impl TurnSat {
         fixes: &[Fix],
         extra: &[i32],
     ) -> SatResult {
-        self.complete_with_extra_inner(Some(query_base), fixes, extra, false)
+        self.complete_with_extra_inner(Some(query_base), fixes, extra, false, false, None)
     }
 
     fn complete_with_extra_inner(
@@ -5670,6 +5745,8 @@ impl TurnSat {
         fixes: &[Fix],
         extra: &[i32],
         verify_retry: bool,
+        allow_fresh_fallback: bool,
+        cap_override: Option<i32>,
     ) -> SatResult {
         debug_assert!(
             self.before_finalized,
@@ -5721,7 +5798,7 @@ impl TurnSat {
                 }
             }
         }
-        let dump_enabled = sat_dump_cfg().is_some();
+        let dump_enabled = cap_override.is_none() && sat_dump_cfg().is_some();
         let t0 = dump_enabled.then(Instant::now);
         let _inflight = if dump_enabled {
             self.watch(fixes)
@@ -5731,8 +5808,15 @@ impl TurnSat {
         let mut retry_act = 0i32;
         let mut verify_failures = 0usize;
         let mut long_ring_retries = 0usize;
+        let mut cap_continued = false;
+        let mut saved_timeout: Option<f32> = None;
+        let base_cap = cap_override.unwrap_or_else(sat_conflicts);
         let result = loop {
-            let cap = sat_conflicts();
+            let cap = if cap_continued {
+                base_cap.saturating_mul(SAT_FALLBACK_CONFLICT_MULT)
+            } else {
+                base_cap
+            };
             if cap > 0 {
                 // per solve call: CaDiCaL resets its limits after each one
                 let _ = self.s.set_limit("conflicts", cap);
@@ -5745,6 +5829,11 @@ impl TurnSat {
                     .chain(extra.iter().copied())
                     .chain(extra_act),
             );
+            if let Some(orig) = saved_timeout.take() {
+                if let Some(cb) = self.s.get_callbacks() {
+                    cb.timeout = orig;
+                }
+            }
             self.model_valid = matches!(res, Some(true));
             match res {
                 Some(true) => {
@@ -5829,6 +5918,72 @@ impl TurnSat {
                     self.calls += 1;
                 }
                 None => {
+                    // (W39-T2) Failure-only fallback on conflict-cap exhaustion (`!timed_out`):
+                    // costs 0 on the 99.999% of calls decided within `base_cap` (`50_000`), while
+                    // rescuing hard/degraded `"unsat"` instances via a fresh isolated default
+                    // `Solver::new()` (`stabilize=1, walk=1`, direct `param_terrains = false`,
+                    // `10x` conflict budget bounded by remaining `ThrottledTimeout`), or a single
+                    // zero-clause continuation solve when internal-var `extra` / `*_single` is active.
+                    let (timed_out, elapsed, orig_timeout) = match self.s.get_callbacks() {
+                        Some(cb) => (cb.timed_out, cb.started.elapsed().as_secs_f32(), cb.timeout),
+                        None => (false, 0.0, 0.0),
+                    };
+                    let rem_secs = if orig_timeout > 0.0 {
+                        (orig_timeout - elapsed).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let has_time = orig_timeout <= 0.0 || rem_secs > 0.05;
+                    if !timed_out
+                        && has_time
+                        && base_cap > 0
+                        && !cap_continued
+                        && cap_override.is_none()
+                    {
+                        self.cap_hits = self.cap_hits.saturating_add(1);
+                        SAT_FALLBACK_SOLVES.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(test)]
+                        TL_SAT_FALLBACK_SOLVES.with(|c| c.set(c.get() + 1));
+                        let fb_cap = base_cap.saturating_mul(SAT_FALLBACK_CONFLICT_MULT);
+                        if allow_fresh_fallback && verify_failures == 0 {
+                            let verify_base = query_base.unwrap_or(&self.base);
+                            let mut fb = TurnSat::new_inner_with_cfg(
+                                verify_base,
+                                self.spell_enc.is_some(),
+                                false,
+                                None,
+                            );
+                            if orig_timeout > 0.0 {
+                                fb.s.set_callbacks(Some(ThrottledTimeout::new(rem_secs)));
+                            }
+                            let fb_res = fb.complete_with_extra_inner(
+                                Some(verify_base),
+                                fixes,
+                                &[],
+                                verify_retry,
+                                false,
+                                Some(fb_cap),
+                            );
+                            if let Some(ts) = t0 {
+                                let outcome = match &fb_res {
+                                    SatResult::Witness(..) => "sat",
+                                    SatResult::Refuted(_) => "unsat",
+                                    SatResult::Unknown => "unknown",
+                                };
+                                self.dump_slow(fixes, ts.elapsed().as_secs_f64(), outcome);
+                            }
+                            break fb_res;
+                        }
+                        cap_continued = true;
+                        if orig_timeout > 0.0 {
+                            saved_timeout = Some(orig_timeout);
+                            if let Some(cb) = self.s.get_callbacks() {
+                                cb.timeout = rem_secs;
+                            }
+                        }
+                        self.calls += 1;
+                        continue;
+                    }
                     SAT_UNKNOWN.fetch_add(1, Ordering::Relaxed);
                     #[cfg(test)]
                     TL_SAT_UNKNOWN.with(|c| c.set(c.get() + 1));
@@ -16284,6 +16439,7 @@ mod wave26_ref_ea7e68a {
                 n_clauses: 0,
                 ties: Vec::new(),
                 calls: 0,
+                cap_hits: 0,
                 model_valid: false,
                 spell_enc: None,
                 #[cfg(test)]
@@ -22852,12 +23008,12 @@ mod wave30_t1_pareto_tests {
 
 #[cfg(test)]
 mod w37_t1_sat_tests {
-    #[cfg(feature = "board10")]
     use std::cell::Cell;
     use std::hash::{Hash, Hasher};
     #[cfg(feature = "board10")]
     use std::path::Path;
-    use std::time::Instant;
+    use std::thread::sleep as thread_sleep;
+    use std::time::{Duration, Instant};
 
     #[cfg(feature = "board10")]
     use playground_core::Game;
@@ -22866,14 +23022,14 @@ mod w37_t1_sat_tests {
 
     #[cfg(feature = "board10")]
     use super::{
-        tl_sat_long_ring, tl_sat_long_ring_blocked, tl_sat_unknown, TEST_DISABLE_CANON_OPTS,
-        TL_CANON_SAT_CALLS,
+        tl_sat_fallback_solves, tl_sat_long_ring_blocked, TEST_DISABLE_CANON_OPTS,
+        TEST_SAT_CONFLICTS_OVERRIDE, TL_CANON_SAT_CALLS,
     };
     use super::{
         build_combat_spell_plan_with_state, canonicalize_pareto_model, clear_pareto_memo,
         clear_sat_lru_caches, combat_board_hash, combat_board_no_terrain_hash,
-        enumerate_combat_pareto, spell_sat_complete, verify, DualHasher, Fix, SatResult, TurnSat,
-        TEST_FORCE_VERIFY_FAILS,
+        enumerate_combat_pareto, spell_sat_complete, tl_sat_long_ring, tl_sat_unknown, verify,
+        DualHasher, Fix, SatResult, ThrottledTimeout, TurnSat, TEST_FORCE_VERIFY_FAILS,
     };
     #[cfg(feature = "board10")]
     use crate::bitboard::{bit, cells, has};
@@ -22889,8 +23045,8 @@ mod w37_t1_sat_tests {
     use crate::spells::{CombatSpellPlan, SpellId, FULL_46_SPELL_MASK};
     use crate::steps::{Stage, StepState, CS_DISP_BASE_CHOICE};
     #[cfg(feature = "board10")]
-    use crate::turn::{offset_index, MOVE_EXILE};
-    use crate::turn::{TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON};
+    use crate::turn::MOVE_EXILE;
+    use crate::turn::{offset_index, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON};
     use crate::units::{RosterRef, Unit, UnitDef, UnitTable, CAT_SORCERER};
 
     #[cfg(feature = "board10")]
@@ -24397,6 +24553,333 @@ mod w37_t1_sat_tests {
         assert!(
             opt_calls * 2 <= ref_calls,
             "expected >= 2x reduction in canonicalization SAT calls: {ref_calls} -> {opt_calls}"
+        );
+
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+    }
+
+    /// Regression test (7x7 & 10x10) for Wave-39 Track 2:
+    /// 1. Long-lived `TurnSat` across sleeps exceeding `ThrottledTimeout`: `Callbacks::started()`
+    ///    resets the clock on every `solve_with` so subsequent solves never hit a stale deadline.
+    /// 2. Movement-only verify-retry fallback in `action_model_block_clause`: when a non-combat
+    ///    model fails `verify_witness`, blocking active non-stay destinations allows retry to find
+    ///    a verified alternative witness with `sat_unknown == 0` instead of aborting at `block.len() <= 1`.
+    #[test]
+    fn w39_t2_timeout_reset_and_move_only_retry() {
+        struct ForceVerifyGuard;
+        impl Drop for ForceVerifyGuard {
+            fn drop(&mut self) {
+                TEST_FORCE_VERIFY_FAILS.with(|c| c.set(0));
+            }
+        }
+        let _guard = ForceVerifyGuard;
+
+        let roster = w37_roster();
+        let mask = roster.all_buyable_mask();
+        let mut s = MinionsState::with_bid(0).with_roster(roster, [mask, mask]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 8;
+        s.spawn_locked = true;
+        let n0 = idx(0, 0);
+        let f1 = idx(2, 2);
+        let n1 = idx(6, 6);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[f1 as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let unk0 = tl_sat_unknown();
+        let lr0 = tl_sat_long_ring();
+
+        // 1. Long-lived solver across a sleep longer than `ThrottledTimeout(0.04)`.
+        let mut sat = TurnSat::new(&s);
+        sat.s.set_callbacks(Some(ThrottledTimeout::new(0.04)));
+        let stays = vec![
+            Fix::Move { cell: n0, k: 0 },
+            Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            },
+        ];
+        assert!(matches!(sat.complete(&stays), SatResult::Witness(..)));
+        thread_sleep(Duration::from_millis(70));
+        for step in 0..3usize {
+            let dest = if step == 0 {
+                f1
+            } else if step == 1 {
+                idx(2, 3)
+            } else {
+                idx(3, 2)
+            };
+            let k = offset_index(f1, dest).expect("move offset");
+            let mut fx = stays.clone();
+            fx.push(Fix::Move { cell: f1, k });
+            match sat.complete(&fx) {
+                SatResult::Witness(spec, order) => {
+                    verify(&s, &spec, &order).expect("post-sleep witness must verify");
+                }
+                SatResult::Refuted(_) => panic!("post-sleep solve #{step} unexpectedly Refuted"),
+                SatResult::Unknown => panic!("post-sleep solve #{step} hit Unknown"),
+            }
+        }
+        assert_eq!(tl_sat_unknown() - unk0, 0);
+        assert_eq!(tl_sat_long_ring() - lr0, 0);
+
+        // 2. Movement-only verify-retry: force `f1` NOT to stay so active non-stay dest exists,
+        //    then inject 1 forced verify failure -> must retry to another valid destination with 0 unknown!
+        let move_only_fixes = vec![
+            Fix::Move { cell: n0, k: 0 },
+            Fix::NotMove { cell: f1, k: 0 },
+            Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            },
+        ];
+        TEST_FORCE_VERIFY_FAILS.with(|c| c.set(1));
+        match sat.complete(&move_only_fixes) {
+            SatResult::Witness(spec, order) => {
+                verify(&s, &spec, &order).expect("movement-only retry witness must verify");
+            }
+            SatResult::Refuted(_) => panic!("movement-only verify-retry unexpectedly Refuted"),
+            SatResult::Unknown => panic!("movement-only verify-retry unexpectedly hit Unknown"),
+        }
+        assert_eq!(TEST_FORCE_VERIFY_FAILS.with(Cell::get), 0);
+        assert_eq!(tl_sat_unknown() - unk0, 0);
+        assert_eq!(tl_sat_long_ring() - lr0, 0);
+    }
+
+    /// Wave-39 Track 2 regression test (`board10`):
+    /// 1. Real `gens24` crowded combat-spell boards (`SLOW_HEX_1` nf=34/ne=39, `SLOW_HEX_5` nf=12/ne=17)
+    ///    at tight conflict caps where primary `"unsat"` hits `res == None` -> isolated fresh
+    ///    default `Solver::new()` fallback resolves cleanly with `sat_unknown == 0` & `long_ring == 0`.
+    /// 2. Continuation fallback on `complete_for_base_with_extra_single` preserves `model_valid == true`
+    ///    on `Witness`, restores custom `ThrottledTimeout.timeout`, and hits `sat_unknown == 0`.
+    /// 3. `TURN101_HEX`, `DENSE_52U_HEX`, and `carryover_spells_w6.bin` all hit `sat_unknown == 0`
+    ///    and `long_ring == 0`.
+    #[cfg(feature = "board10")]
+    #[test]
+    fn w39_t2_sat_unknown_fallback_and_regressions() {
+        struct CapGuard;
+        impl Drop for CapGuard {
+            fn drop(&mut self) {
+                TEST_SAT_CONFLICTS_OVERRIDE.with(|c| c.set(-1));
+            }
+        }
+        let _cap_guard = CapGuard;
+
+        fn decode_hex(hex: &str) -> MinionsState {
+            let b = hex.as_bytes();
+            assert_eq!(b.len() % 2, 0, "odd hex len");
+            let mut out = Vec::with_capacity(b.len() / 2);
+            let mut i = 0;
+            while i < b.len() {
+                let hi = (b[i] as char).to_digit(16).expect("hex hi") as u8;
+                let lo = (b[i + 1] as char).to_digit(16).expect("hex lo") as u8;
+                out.push((hi << 4) | lo);
+                i += 2;
+            }
+            let st = Minions::decode_state(&out).expect("decode state");
+            if st.side == 0 {
+                st
+            } else {
+                st.rotated()
+            }
+        }
+
+        // Real gens24 hard boards captured from StepState scans.
+        const G24_HARD_UNSAT_1: &str = "0000020200020202001000020202020202001000020202021a01001000000202020200101000002a000202020000002a2a1c000002100000302a1c1c00161010002a301b1c1c1c1c1c002a1c1c1c1c1c1c1c1c1c001c1c1c1c1c1c1c1c00001c1c1c1c1c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000800060000000000000000000000f2ffe2fff6ffeeff0200fbff00004c00af05000000004001004a4000240400080000000000000000000410cc11000010600000000058000101020000000000000000000000000000000000000000000000000000000000000000000000000000000000069821020698210205070101040144040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010301040068020304030106034800000000000000000000000000000000000a06010103004007020502020805440000000000000000000000000000000000000000000000000000000000000000000702020105034c000000000000000000000000000000000000000000000000000407020206035e00000a0101000079000300000a010100007900020143070c0201ffffffffff3f0000dc72f85d8bb41f5100000000050505120700060200010101050102010202020101020102080102020102020702000202020102020102020202020202020202000100020000010401000100000000000000000001000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000010000000000000000000101020000000000000000000000000100000000010000000000000000010000000100000000000000000000000000000000000000000000000000000000010000000100000001000002000000000000000000000000000000000000000101000000000001000000000000000000000000000000000000010001000000000000000000000000000000000000254028130000";
+        const G24_HARD_SAT_3: &str = "020202020202022d2d2d0202020202020000221c02020202020200261c1c0202020202022d1b1c1c0202020200002d1c1c1c02020200002d1c1c1c1c020202000c0c020c1c1c020202000002010c1c1c02020000000c0c1c1c1c00000000000c1c1c1c1c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000700000000000000000000000c00060023001c003b003400000036003d0400000000480010840000108200200100000000800303001070e08000000c1c00000000640001010200000100000000000000000000010000000000000000000000000100000000000000000000000000008a7a4c008a7a4c00000000000000000000010201040360000000000000000000000000000000000000000000000000000501010206034082000000000000000001050301060340000000000000000000050a01010401400100020202070470000101030104024004030302020601400000000000000000000000000000000000000000000000000003020201030246010203010204024000000000000000000000000000000000000003020104026000000000000000000000000000000000000000000000000000000a0101000079000300000a010100007900020101070c0201ffffffffff3f00000c50b4c14490b3db000000001b1b101e01000000000001000300000000010000000000000200000000010102000100000001000101010001010000000001000001000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000100000000000000000000000000000000000000000000000000000000000000000007010902010100010301020201010002000101010401010001010102000000010200000000000001000000000000000100000000000101010000000001000100010002000001010000020101000000010201010102000001010001010200000001000100020000000000010000010001020101010000000401000101000000000000000001010102010000005fff1a490000";
+        const G24_HARD_UNSAT_5: &str = "0000000002000000000000000000000000000000000000000200000000000000000202000000000000020219000000000000000018011c222200001c0018002222221c00000002190022221c1c000000000022221b1c00000000000022000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000009000600000000000000000000000d0005000f0007000d00030000000c00b800000000100108000002200841002010000000000000004018610400000000c0010000003400000001000000000000000000000000000000000000000000000000000000000000000000000000000000000006488001c2b000000204020105016803000000000000000000000000000000000000000000000000000203010400608205010101020150000000000000000000000000000000000000000000000000000205020105024400020202020400440007030101040154000503010307034200020202030501422200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000301030104004000020303010503481100000000000000000a0f01010000590002000a0f0101000059000200b6e50c0201ffffffffff3f00007eb1de078c811f850000000006060004060105020001000208020202020202020201020208020202020202080202020101010202020202010201020201020000010000010000000000000000000000000000000000000000000000000000000000000000000000000000000002000000000001000000000000000000000000000000000000000000000000010000000000000001000000000000000002000100010000000000000000000001000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000200000000010100000000000000010000010001010200000000000200000000000000000000000000000000000000000000000000000000000000000000000000000051ff50ff0000";
+        const TURN101_HEX: &str = "0200000027000000000000001b00001c1c00001c0030333300001c1c001c271c001c1c1c001c1c1c00001c1c1c1c1c09001c0000001c001c191913001c1c1c001919190113001c0000130000021900001c00001c0000000000001c1c1c13000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000400080000000000000000000000d0ffc9ffdaffd2ffe8ffe0ff00006500db060000000000014040040050000a0020010000000000100010035c80800536c0020000007d0001020300000000000000000000000000000000000000000000000000000000000000000000000000000000000201040102102001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010402010402400000000000000000000000000000000000000000000000000001010301040040000000000000000000000000000000000000000000000000000000000000000000000000000000000002020101030240000000000000000000000000000000000000010201040360000000000000000000000000000000000007020102060340040000000000000000000f020100007b000200000a0101000079f00200fcdd0c0201ffffffffff3f00007947443ae99797030000000011120d1c01010201000100000301010102000001010101000300020200000106000001020001020102010101010200020000020002000000000004010100000000000000000000000000000000000000000000000000000000000000000000000100000000010000010000000000000000000000000000000000000000000000000000000000000000000000000005010400020001010100000000000100010100010601000001000001000101000200000000000000000001000000000000000000010101000000000001000000000100000000010001010101000000010001000001010100000001010100020100000000000000010001000100000100010100000002000200000000000000000001000000000100010100000b02030d0000";
+        const DENSE_52U_HEX: &str = "00151507072e00002e0007010707002100002c2c071200002100002000000700212100002026002f0000212f00232f2b1b2f2321201c1c001c00002f232e1c002c000000001c23201c00000000000000001c001c001c000000000000001c2f001c1c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005000a0000000000000000000000bdffb5ffb9ffacffacffa1ff00002800790200000044000048004020002001002002000000800002060400000002060410000000006600000002000000000000000000000000000000000000000000000000000000000000000000000000000000000072091b0072091b0000000000000000000000000000000000020103010503400003020102050350000c0301010403420000000000000000000901010104014c0000000000000000000000000000000000010401020503440000000000000000000000000000000000000000000000000000000000000000000003020104017000010703010200420000000000000000000304010103014400010101020301400400000000000000000000000000000000000000000000000000000000000000000000000000000000000a0101000079f00200000a010100007908020080400c0201ffffffffff3f00004d15f000b1fd18d50000000014142b0004010402010002010401010001020000010000000401010000000106020000010101000001000101010000000100010001000000000103000000000000000000000000000000000000000000000000000000000000000000000000000000010001000000000001000000000000000000000000000000000000000000000000000000000000000000000002000200000200000101000100000202010201020201000100010101000000010100000101000001000200000000000100000000000000000001010000000000010001000101010100000001020000000200000101000100010100010200020000000000020000000000000000000000030000000100000300010000000100010001000000000100010101051000000000000040004f28ffff0000";
+
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        let s1 = decode_hex(G24_HARD_UNSAT_1);
+        let fx1: Vec<Fix> = [
+            (67, 0), (90, 1), (47, 2), (78, 0), (87, 0), (56, 0), (68, 0), (79, 0),
+            (39, 0), (76, 0), (57, 0), (59, 0), (99, 0), (95, 0), (74, 0), (85, 0),
+            (96, 0), (66, 0), (92, 0), (49, 0), (97, 0), (89, 0), (69, 0), (98, 0),
+            (83, 0), (86, 0), (82, 0), (88, 0), (65, 0), (70, 1),
+        ]
+        .into_iter()
+        .map(|(cell, t)| Fix::Fate { cell, t })
+        .collect();
+
+        let s3 = decode_hex(G24_HARD_SAT_3);
+        let fx3: Vec<Fix> = [
+            (37, 0), (96, 2), (55, 2), (87, 1), (36, 0), (18, 0),
+            (56, 0), (97, 0), (89, 0), (49, 0), (68, 1), (88, 1),
+        ]
+        .into_iter()
+        .map(|(cell, t)| Fix::Fate { cell, t })
+        .collect();
+
+        let s5 = decode_hex(G24_HARD_UNSAT_5);
+        let fx5: Vec<Fix> = [
+            (84, 0), (75, 0), (92, 1), (82, 1), (55, 0), (76, 0), (56, 0), (73, 1),
+            (64, 1), (66, 0), (54, 1), (63, 1), (83, 1), (74, 1), (59, 0), (85, 0),
+            (65, 1),
+        ]
+        .into_iter()
+        .map(|(cell, t)| Fix::Fate { cell, t })
+        .collect();
+
+        let unk0 = tl_sat_unknown();
+        let lr0 = tl_sat_long_ring();
+        let fb0 = tl_sat_fallback_solves();
+
+        // 1. Tight cap (5000) on real gens24 G24_HARD_UNSAT_1 triggers fresh default fallback -> exact Refuted, 0 unknown!
+        TEST_SAT_CONFLICTS_OVERRIDE.with(|c| c.set(5_000));
+        let r1 = spell_sat_complete(&s1, &fx1);
+        assert!(
+            matches!(r1, SatResult::Refuted(_)),
+            "G24_HARD_UNSAT_1 at cap=5000 must resolve via fresh fallback to Refuted"
+        );
+        let fb1 = tl_sat_fallback_solves();
+        assert!(
+            fb1 > fb0,
+            "G24_HARD_UNSAT_1 at cap=5000 must exercise the fresh fallback path"
+        );
+        assert_eq!(tl_sat_unknown() - unk0, 0);
+        assert_eq!(tl_sat_long_ring() - lr0, 0);
+
+        // 2. Tight cap (2000) on G24_HARD_UNSAT_5 -> resolves cleanly with 0 unknown!
+        TEST_SAT_CONFLICTS_OVERRIDE.with(|c| c.set(2_000));
+        let r5 = spell_sat_complete(&s5, &fx5);
+        assert!(
+            matches!(r5, SatResult::Refuted(_)),
+            "G24_HARD_UNSAT_5 at cap=2000 must resolve via fallback to Refuted"
+        );
+        assert_eq!(tl_sat_unknown() - unk0, 0);
+        assert_eq!(tl_sat_long_ring() - lr0, 0);
+
+        // 3. Continuation fallback on `complete_for_base_with_extra_single` (Pareto / internal-var path):
+        //    must resolve G24_HARD_UNSAT_1 at cap=5000, restore custom timeout, and preserve model_valid on Witness!
+        TEST_SAT_CONFLICTS_OVERRIDE.with(|c| c.set(5_000));
+        let mut sat1 = TurnSat::new_with_spells(&s1);
+        sat1.s.set_callbacks(Some(ThrottledTimeout::new(7.5)));
+        let fb_before_cont = tl_sat_fallback_solves();
+        let r1_single = sat1.complete_for_base_with_extra_single(&s1, &fx1, &[]);
+        assert!(matches!(r1_single, SatResult::Refuted(_)));
+        assert!(
+            tl_sat_fallback_solves() > fb_before_cont,
+            "complete_for_base_with_extra_single at cap=5000 must exercise continuation fallback"
+        );
+        assert_eq!(
+            sat1.s.get_callbacks().map(|cb| cb.timeout),
+            Some(7.5),
+            "continuation fallback must restore original ThrottledTimeout.timeout"
+        );
+
+        let mut sat3 = TurnSat::new_with_spells(&s3);
+        match sat3.complete_for_base_with_extra_single(&s3, &fx3, &[]) {
+            SatResult::Witness(spec, order) => {
+                assert!(sat3.model_valid, "single Witness must preserve model_valid");
+                verify(&s3, &spec, &order).expect("G24_HARD_SAT_3 witness must verify");
+            }
+            SatResult::Refuted(_) => panic!("G24_HARD_SAT_3 unexpectedly Refuted"),
+            SatResult::Unknown => panic!("G24_HARD_SAT_3 unexpectedly hit Unknown"),
+        }
+        assert_eq!(tl_sat_unknown() - unk0, 0);
+        assert_eq!(tl_sat_long_ring() - lr0, 0);
+
+        // 4. Default cap: TURN101_HEX, DENSE_52U_HEX, and carryover_spells_w6.bin -> 0 unknown, 0 long_ring.
+        TEST_SAT_CONFLICTS_OVERRIDE.with(|c| c.set(-1));
+        let mut rng = ChaCha8Rng::seed_from_u64(0x39_02_101);
+        let mut stress_boards = vec![
+            decode_hex(TURN101_HEX),
+            decode_hex(DENSE_52U_HEX),
+            s1,
+            s3,
+            s5,
+        ];
+        let carry_path = Path::new(
+            "/home/matir/playground/data/models/minions/board10_spells/carryover_spells_w6.bin",
+        );
+        if carry_path.exists() {
+            if let Ok(loaded) = load_carryover(
+                carry_path,
+                CarryoverMeta {
+                    lview: true,
+                    lview_v2: true,
+                    t1_final: false,
+                    arb_roster: true,
+                    spells_v2: true,
+                },
+            ) {
+                let mut cb: Vec<(usize, MinionsState)> = loaded
+                    .games
+                    .iter()
+                    .filter_map(|g| {
+                        let st = Minions::decode_state(&g.state).ok()?;
+                        let can = if st.side == 0 { st } else { st.rotated() };
+                        let pieces = (can.side_bb(0) | can.side_bb(1)).count_ones() as usize;
+                        Some((pieces, can))
+                    })
+                    .collect();
+                cb.sort_by(|a, b| b.0.cmp(&a.0));
+                for (_, st) in cb.into_iter().take(6) {
+                    stress_boards.push(st);
+                }
+            }
+        }
+        let mut wit = 0usize;
+        let mut refuted = 0usize;
+        for st in &stress_boards {
+            for _ in 0..8usize {
+                let mut ss = StepState::begin(st, 0);
+                let mut steps = 0usize;
+                while steps < 48 && matches!(ss.stage, Stage::Fates | Stage::Moves) {
+                    let kids = ss.children();
+                    if kids.is_empty() {
+                        break;
+                    }
+                    let pick = kids[rng.gen_range(0..kids.len())];
+                    ss.apply(pick);
+                    steps += 1;
+                }
+            }
+            let fbb = st.side_bb(0);
+            let mut ens: Vec<(u32, u8)> = cells(st.side_bb(1))
+                .map(|ec| (cells(fbb).map(|fc| dist(fc, ec)).min().unwrap_or(99), ec))
+                .collect();
+            ens.sort_unstable();
+            let pool = &ens[..ens.len().min(10)];
+            for trial in 0..6usize {
+                let mut fx = Vec::new();
+                for _ in 0..((trial % 4) + 1).min(pool.len()) {
+                    let ec = pool[rng.gen_range(0..pool.len())].1;
+                    if !fx.iter().any(|f| matches!(*f, Fix::Fate { cell, .. } if cell == ec)) {
+                        fx.push(Fix::Fate {
+                            cell: ec,
+                            t: TARGET_KILL,
+                        });
+                    }
+                }
+                match spell_sat_complete(st, &fx) {
+                    SatResult::Witness(spec, order) => {
+                        verify(st, &spec, &order).expect("stress witness must verify");
+                        wit += 1;
+                    }
+                    SatResult::Refuted(_) => refuted += 1,
+                    SatResult::Unknown => panic!("stress board hit SatResult::Unknown!"),
+                }
+            }
+        }
+        assert_eq!(tl_sat_unknown() - unk0, 0, "must hit 0 sat_unknown");
+        assert_eq!(tl_sat_long_ring() - lr0, 0, "must hit 0 long_ring");
+        eprintln!(
+            "[w39_t2_sat_unknown_fallback_and_regressions] boards={} wit={wit} ref={refuted} fb={} unk=0 long_ring=0",
+            stress_boards.len(),
+            tl_sat_fallback_solves() - fb0,
         );
 
         clear_sat_lru_caches();
