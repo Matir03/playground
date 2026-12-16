@@ -3800,8 +3800,6 @@ fn search_reloc_perm(
         depth_scratch.split_first_mut().unwrap();
 
     let mut phase0_empty_mask: u8 = 0;
-    let is_last_terrain = rem_kinds_mask.count_ones() == 1;
-    let allow_last_dom = is_last_terrain && open_reloc_mask == 0;
 
     // Phase 0 (`advance_first == false`): try relocating EVERY remaining kind in `rem_kinds_mask`
     // BEFORE advancing combat prefix (preserves t=0 anchors and covers all `r! <= 24` causal
@@ -3819,27 +3817,27 @@ fn search_reloc_perm(
             if cands.is_empty() {
                 phase0_empty_mask |= bit_i;
             }
-            // Exact last-terrain dominance (`rem_kinds_mask.count_ones() == 1 && open_reloc_mask == 0`):
-            // a 0-card, 0-mana, non-exhausting `TERRAIN_OP_NATIVE` onto a hex outside `avoid` that
-            // satisfies `!terrain_blocks_wit_combat` strictly dominates all other destinations & Phase 1.
-            let last_dom_idx = if allow_last_dom {
-                cands.as_slice().iter().position(|&(op, _, src)| {
-                    src.op == TERRAIN_OP_NATIVE
-                        && !has(avoid, op.dst)
-                        && !terrain_blocks_wit_combat(s_cur, wit, kind, op.dst)
-                })
-            } else {
-                None
-            };
-            let cand_slice = if let Some(di) = last_dom_idx {
-                &cands.as_slice()[di..=di]
-            } else {
-                cands.as_slice()
-            };
-            for &(op, alt_op, src) in cand_slice {
+            let mut tried_nonblocking_native = false;
+            for &(op, alt_op, src) in cands.as_slice() {
                 let Ok(mv) = terrain_op_to_move(op) else {
                     continue;
                 };
+                // Exact last-terrain non-blocking native dedup: when `next_rem_mask == 0` and
+                // `open_reloc_mask == 0`, two `TERRAIN_OP_NATIVE` destinations that are both
+                // outside `avoid` and `!terrain_blocks_wit_combat` produce identical reachable
+                // sets, greedy steps, and SAT encodings at the leaf (blocking/avoid candidates
+                // and Phase 1 are NEVER pruned).
+                if next_rem_mask == 0
+                    && open_reloc_mask == 0
+                    && src.op == TERRAIN_OP_NATIVE
+                    && !has(avoid, op.dst)
+                    && !terrain_blocks_wit_combat(s_cur, wit, kind, op.dst)
+                {
+                    if tried_nonblocking_native {
+                        continue;
+                    }
+                    tried_nonblocking_native = true;
+                }
                 let s_next = clone_state_into(s_next_slot, s_cur);
                 s_next.apply_in_place(&mv);
                 acts_buf.push(mv);
@@ -3892,9 +3890,6 @@ fn search_reloc_perm(
                     }
                     RelocScheduleVerdict::Impossible => {}
                 }
-            }
-            if last_dom_idx.is_some() {
-                return RelocScheduleVerdict::Impossible;
             }
             // Phase 0b (`t = 0` open-relocator assist preserving `plan_actions`!):
             // When no `t = 0` relocation is legal yet (e.g. a surrounded `NECRO_TERRAIN`) and
@@ -4077,24 +4072,22 @@ fn search_reloc_perm(
             };
             if !cands.is_empty() {
                 let acts_adv_len = acts_buf.len();
-                let p1_dom_idx = if allow_last_dom && patched_open == 0 {
-                    cands.as_slice().iter().position(|&(op, _, src)| {
-                        src.op == TERRAIN_OP_NATIVE
-                            && !has(avoid, op.dst)
-                            && !terrain_blocks_wit_combat(s_branch, &wit_step, kind, op.dst)
-                    })
-                } else {
-                    None
-                };
-                let p1_slice = if let Some(di) = p1_dom_idx {
-                    &cands.as_slice()[di..=di]
-                } else {
-                    cands.as_slice()
-                };
-                for &(op, alt_op, src) in p1_slice {
+                let mut tried_nonblocking_native = false;
+                for &(op, alt_op, src) in cands.as_slice() {
                     let Ok(mv) = terrain_op_to_move(op) else {
                         continue;
                     };
+                    if next_rem_mask == 0
+                        && patched_open == 0
+                        && src.op == TERRAIN_OP_NATIVE
+                        && !has(avoid, op.dst)
+                        && !terrain_blocks_wit_combat(s_branch, &wit_step, kind, op.dst)
+                    {
+                        if tried_nonblocking_native {
+                            continue;
+                        }
+                        tried_nonblocking_native = true;
+                    }
                     let s_next = clone_state_into(s_next_slot, s_branch);
                     s_next.apply_in_place(&mv);
                     acts_buf.push(mv);
@@ -4877,6 +4870,23 @@ fn try_cleared_masks(
     let relaxed_mask = ctx.relaxed_mask;
     let combat_rel = ctx.base_relevant_terrains;
     let is_open = query_has_open(q);
+    let root0 = ctx.root_for_mask(0);
+    let base_incomplete_reloc = is_open
+        || q.dest.iter().any(|d| matches!(d, DestCommit::Exiled))
+        || has_friendly_reloc_spells(&ctx.base)
+        || has_unencoded_midturn_state(&ctx.base);
+    let enemy_necro_not_stay = root0.enemies.iter().enumerate().any(|(ei, e)| {
+        ctx.base.stats_for(1 - ctx.base.side, e.unit).necromancer
+            && !matches!(q.fate[ei], Fate::Stay)
+    });
+    let plan_incomplete_reloc = |spec: &TurnSpec| -> bool {
+        base_incomplete_reloc
+            || (enemy_necro_not_stay
+                && root0.friends.iter().enumerate().any(|(fi, f)| {
+                    matches!(q.dest[fi], DestCommit::At(c) if c != f.cell)
+                        && matches!(spec.moves[f.cell as usize], 0 | NO_MOVE)
+                }))
+    };
     let complete_memo_key =
         if !is_open && budget.cap == u64::MAX && !terrain_legacy_relaxed_skip() {
             let key = CompleteQueryKey::from_query(q);
@@ -5130,6 +5140,13 @@ fn try_cleared_masks(
                         }
                         RelocScheduleVerdict::Impossible => {
                             tried_hint_reloc_mask = m_used;
+                            let root_m = ctx.root_for_mask(m_used & combat_rel);
+                            if plan_incomplete_reloc(&plan.spec)
+                                || root_m.has_combat_spells
+                                || root_m.has_disp_spells
+                            {
+                                saw_undecided = true;
+                            }
                             reloc_memo.seen_states.clear();
                             reloc_memo.nodes_visited = 0;
                         }
@@ -5189,7 +5206,12 @@ fn try_cleared_masks(
         }
         if m == tried_hint_reloc_mask && reused_relaxed_for_mc {
             let root_m = ctx.root_for_mask(mc);
-            if is_open || root_m.has_combat_spells || root_m.has_disp_spells {
+            let spec_incomplete = cached_relaxed_witness
+                .as_ref()
+                .map_or(base_incomplete_reloc, |rplan| {
+                    plan_incomplete_reloc(&rplan.spec)
+                });
+            if spec_incomplete || root_m.has_combat_spells || root_m.has_disp_spells {
                 saw_undecided = true;
             }
             last_reason = Reason::NoPlan("no valid terrain relocation schedule");
@@ -5241,18 +5263,17 @@ fn try_cleared_masks(
                     }
                     RelocScheduleVerdict::Impossible => {
                         // Static `clear_mask` succeeded, but no valid causal relocation schedule
-                        // exists for this particular completion `plan.spec`; whenever `q` has open
-                        // commitments (`query_has_open(q)`) or combat/disp spells are present,
-                        // another completion might exist, so mark undecided rather than hard-rejecting.
+                        // exists for this particular completion `plan.spec`; whenever another
+                        // legal completion / relocation path may exist (`plan_incomplete_reloc` or
+                        // combat/disp spells), mark undecided rather than hard-rejecting.
                         let root_m = ctx.root_for_mask(mc);
-                        let has_exiled = q.dest.iter().any(|d| matches!(d, DestCommit::Exiled));
-                        if is_open
-                            || has_exiled
+                        if plan_incomplete_reloc(&plan.spec)
                             || root_m.has_combat_spells
                             || root_m.has_disp_spells
                         {
                             saw_undecided = true;
                         }
+                        reloc_memo.nodes_visited = 0;
                         last_reason = Reason::NoPlan("no valid terrain relocation schedule");
                     }
                 }
@@ -10344,6 +10365,69 @@ mod tests {
                 stripped_terrains_for_spec(&s_nk, &spec_nk)[TerrainKind::Firestorm.index()],
                 adj_h,
                 "B5: stripped_terrains_for_spec must not strip terrains on enemy-Necro TARGET_KILL"
+            );
+        }
+
+        // --- B7 (`#1623`): `win_only` enemy-Necro kill omitting a `DestCommit::At(c != orig)`
+        // native anchor move must NEVER false-`Reject` ---
+        {
+            let mut s = make_w3_state(WAVE3_SPELL_MASK, &[], 0, 0).with_necros([
+                NECRO_TERRAIN,
+                NECRO_TERRAIN,
+            ]);
+            let mut defs = [UnitDef::EMPTY; 24];
+            defs[0] = UnitDef::new(2, 1, 10, 2, 1, 1, false, false, false, false); // ground killer (atk 10 >= NECRO_TERRAIN def 10)
+            s.roster = UnitTable::intern(&defs);
+            let killer_u = Unit::slot(0);
+
+            let c0 = idx(1, 1) as u8;
+            let c1 = idx(2, 1) as u8;
+            let c2 = idx(3, 1) as u8;
+            let c3 = idx(1, 5) as u8;
+            let c4 = idx(2, 5) as u8;
+            let c5 = idx(3, 5) as u8;
+            let keep = bit(c0) | bit(c1) | bit(c2) | bit(c3) | bit(c4) | bit(c5);
+            s.water = FULL & !keep;
+            place(&mut s, 0, Unit::NECROMANCER, c0);
+            place(&mut s, 0, killer_u, c3);
+            place(&mut s, 1, Unit::NECROMANCER, c5);
+            s.pstate[c5 as usize] |= EXHAUSTED;
+            set_terrain(&mut s, TerrainKind::Firestorm, c4);
+
+            // Prove the legal winning sequence exists:
+            let winning_seq = [
+                MinionsMove::Move { from: c0, to: c1 },
+                MinionsMove::SpawnTerrain {
+                    unit: c1,
+                    terrain: TerrainKind::Firestorm.index() as u8,
+                    dst: c2,
+                },
+                MinionsMove::Move { from: c3, to: c4 },
+                MinionsMove::Attack { from: c4, to: c5 },
+            ];
+            assert!(verify_actions_legal(&s, &winning_seq));
+
+            let ctx = TerrainClearCtx::new(&s);
+            let root0 = ctx.root_for_mask(0);
+            let mut q = Query {
+                fate: vec![Fate::Kill; root0.enemies.len()],
+                dest: vec![DestCommit::Open; root0.friends.len()],
+            };
+            for (fi, f) in root0.friends.iter().enumerate() {
+                q.dest[fi] = if f.cell == c0 {
+                    DestCommit::At(c1)
+                } else if f.cell == c3 {
+                    DestCommit::At(c4)
+                } else {
+                    DestCommit::At(f.cell)
+                };
+            }
+            assert!(
+                !matches!(
+                    combat_decide_with_terrain(&ctx, &q),
+                    TerrainCombatVerdict::Reject(_)
+                ),
+                "B7: win_only omitted DestCommit::At(c != orig) anchor move must NEVER false-Reject"
             );
         }
     }
