@@ -69,6 +69,9 @@ use crate::units::{Attack, TerrainKind, Unit, UnitStats, NUM_BUYABLE, NUM_TERRAI
 /// Count of fresh `TurnSat::new_inner` (CaDiCaL solver) constructions across all threads.
 static SAT_SOLVER_BUILDS: AtomicU64 = AtomicU64::new(0);
 static SAT_SOLVER_RECYCLES: AtomicU64 = AtomicU64::new(0);
+static SAT_DEGRADED_RECYCLES: AtomicU64 = AtomicU64::new(0);
+static SAT_CAP_HITS: AtomicU64 = AtomicU64::new(0);
+static SAT_FALLBACK_NS: AtomicU64 = AtomicU64::new(0);
 static SAT_BUILD_NS: AtomicU64 = AtomicU64::new(0);
 static PURE_SAT_HITS: AtomicU64 = AtomicU64::new(0);
 static PURE_SAT_MISSES: AtomicU64 = AtomicU64::new(0);
@@ -92,6 +95,10 @@ static PARETO_MEMO_STORES: AtomicU64 = AtomicU64::new(0);
 pub struct SatCacheStats {
     pub solver_builds: u64,
     pub recycles: u64,
+    pub degraded_recycles: u64,
+    pub cap_hits: u64,
+    pub fallback_solves: u64,
+    pub fallback_ns: u64,
     pub build_ns: u64,
     pub pure_hits: u64,
     pub pure_misses: u64,
@@ -114,6 +121,10 @@ pub fn sat_cache_stats() -> SatCacheStats {
     SatCacheStats {
         solver_builds: SAT_SOLVER_BUILDS.load(Ordering::Relaxed),
         recycles: SAT_SOLVER_RECYCLES.load(Ordering::Relaxed),
+        degraded_recycles: SAT_DEGRADED_RECYCLES.load(Ordering::Relaxed),
+        cap_hits: SAT_CAP_HITS.load(Ordering::Relaxed),
+        fallback_solves: SAT_FALLBACK_SOLVES.load(Ordering::Relaxed),
+        fallback_ns: SAT_FALLBACK_NS.load(Ordering::Relaxed),
         build_ns: SAT_BUILD_NS.load(Ordering::Relaxed),
         pure_hits: PURE_SAT_HITS.load(Ordering::Relaxed),
         pure_misses: PURE_SAT_MISSES.load(Ordering::Relaxed),
@@ -144,9 +155,13 @@ pub(crate) fn maybe_log_sat_cache_stats() {
     let cap_tp = terrain_pure_sat_lru_cap();
     let cap_ts = terrain_spell_sat_lru_cap();
     eprintln!(
-        "SAT_CACHE_STATS cap=({cap_p},{cap_s},{cap_tp},{cap_ts}) builds={} recycles={} build_ms={:.2} pure=({}/{}/{}) spell=({}/{}/{}) t_pure=({}/{}/{}) t_spell=({}/{}/{}) pareto_dp=({}/{})",
+        "SAT_CACHE_STATS cap=({cap_p},{cap_s},{cap_tp},{cap_ts}) builds={} recycles={} deg_recycles={} cap_hits={} fb_solves={} fb_ms={:.2} build_ms={:.2} pure=({}/{}/{}) spell=({}/{}/{}) t_pure=({}/{}/{}) t_spell=({}/{}/{}) pareto_dp=({}/{})",
         st.solver_builds,
         st.recycles,
+        st.degraded_recycles,
+        st.cap_hits,
+        st.fallback_solves,
+        st.fallback_ns as f64 / 1e6,
         st.build_ns as f64 / 1e6,
         st.pure_hits,
         st.pure_misses,
@@ -941,19 +956,39 @@ fn with_spell_sat_entry<R>(
                     lru[..=pos].rotate_right(1);
                 }
                 let entry = &mut lru[0];
+                if entry.sat.cap_hits > 0 && !entry.sat.is_default_cfg {
+                    entry.sat = TurnSat::new_cached_spells_default(base);
+                    entry.calls = 0;
+                    entry.pareto_uses = 0;
+                    SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                    SAT_DEGRADED_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(test)]
+                    {
+                        TL_SAT_RECYCLES.with(|c| c.set(c.get() + 1));
+                        TL_SAT_DEGRADED_RECYCLES.with(|c| c.set(c.get() + 1));
+                    }
+                }
                 entry.calls = entry.calls.saturating_add(1);
                 let (res, mut evict) = (f_opt.take().expect("closure once"))(
                     &mut entry.sat,
                     &mut entry.pareto_uses,
                 );
-                if entry.calls >= SAT_SOLVER_MAX_CALLS
-                    || (entry.sat.cap_hits > 0 && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS)
-                {
+                let degraded = entry.sat.cap_hits > 0
+                    && entry.sat.is_default_cfg
+                    && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS;
+                if entry.calls >= SAT_SOLVER_MAX_CALLS || degraded {
                     evict = true;
                 }
                 if evict {
                     lru.remove(0);
                     SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(test)]
+                    TL_SAT_RECYCLES.with(|c| c.set(c.get() + 1));
+                    if degraded {
+                        SAT_DEGRADED_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(test)]
+                        TL_SAT_DEGRADED_RECYCLES.with(|c| c.set(c.get() + 1));
+                    }
                     SPELL_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
                 }
                 return Some(res);
@@ -999,16 +1034,36 @@ fn with_spell_sat_entry<R>(
                 )
             };
             let entry = &mut lru[idx];
+            if entry.sat.cap_hits > 0 && !entry.sat.is_default_cfg {
+                entry.sat = TurnSat::new_cached_spells_default(base);
+                entry.calls = 0;
+                entry.pareto_uses = 0;
+                SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                SAT_DEGRADED_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                {
+                    TL_SAT_RECYCLES.with(|c| c.set(c.get() + 1));
+                    TL_SAT_DEGRADED_RECYCLES.with(|c| c.set(c.get() + 1));
+                }
+            }
             entry.calls = entry.calls.saturating_add(1);
             let (res, mut evict) = f(&mut entry.sat, &mut entry.pareto_uses);
-            if entry.calls >= SAT_SOLVER_MAX_CALLS
-                || (entry.sat.cap_hits > 0 && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS)
-            {
+            let degraded = entry.sat.cap_hits > 0
+                && entry.sat.is_default_cfg
+                && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS;
+            if entry.calls >= SAT_SOLVER_MAX_CALLS || degraded {
                 evict = true;
             }
             if evict {
                 lru.remove(idx);
                 SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                TL_SAT_RECYCLES.with(|c| c.set(c.get() + 1));
+                if degraded {
+                    SAT_DEGRADED_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(test)]
+                    TL_SAT_DEGRADED_RECYCLES.with(|c| c.set(c.get() + 1));
+                }
                 TERRAIN_SPELL_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
             }
             res
@@ -1047,16 +1102,36 @@ fn with_spell_sat_entry<R>(
             )
         };
         let entry = &mut lru[idx];
+        if entry.sat.cap_hits > 0 && !entry.sat.is_default_cfg {
+            entry.sat = TurnSat::new_cached_spells_default(base);
+            entry.calls = 0;
+            entry.pareto_uses = 0;
+            SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
+            SAT_DEGRADED_RECYCLES.fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            {
+                TL_SAT_RECYCLES.with(|c| c.set(c.get() + 1));
+                TL_SAT_DEGRADED_RECYCLES.with(|c| c.set(c.get() + 1));
+            }
+        }
         entry.calls = entry.calls.saturating_add(1);
         let (res, mut evict) = f(&mut entry.sat, &mut entry.pareto_uses);
-        if entry.calls >= SAT_SOLVER_MAX_CALLS
-            || (entry.sat.cap_hits > 0 && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS)
-        {
+        let degraded = entry.sat.cap_hits > 0
+            && entry.sat.is_default_cfg
+            && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS;
+        if entry.calls >= SAT_SOLVER_MAX_CALLS || degraded {
             evict = true;
         }
         if evict {
             lru.remove(idx);
             SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            TL_SAT_RECYCLES.with(|c| c.set(c.get() + 1));
+            if degraded {
+                SAT_DEGRADED_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                TL_SAT_DEGRADED_RECYCLES.with(|c| c.set(c.get() + 1));
+            }
             SPELL_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
         }
         res
@@ -1078,13 +1153,32 @@ fn with_pure_sat_entry<R>(base: &MinionsState, f: impl FnOnce(&mut TurnSat) -> R
                     lru[..=pos].rotate_right(1);
                 }
                 let entry = &mut lru[0];
+                if entry.sat.cap_hits > 0 && !entry.sat.is_default_cfg {
+                    entry.sat = TurnSat::new_cached_pure_default(base);
+                    entry.calls = 0;
+                    SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                    SAT_DEGRADED_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(test)]
+                    {
+                        TL_SAT_RECYCLES.with(|c| c.set(c.get() + 1));
+                        TL_SAT_DEGRADED_RECYCLES.with(|c| c.set(c.get() + 1));
+                    }
+                }
                 entry.calls = entry.calls.saturating_add(1);
                 let res = (f_opt.take().unwrap())(&mut entry.sat);
-                if entry.calls >= SAT_SOLVER_MAX_CALLS
-                    || (entry.sat.cap_hits > 0 && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS)
-                {
+                let degraded = entry.sat.cap_hits > 0
+                    && entry.sat.is_default_cfg
+                    && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS;
+                if entry.calls >= SAT_SOLVER_MAX_CALLS || degraded {
                     lru.remove(0);
                     SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(test)]
+                    TL_SAT_RECYCLES.with(|c| c.set(c.get() + 1));
+                    if degraded {
+                        SAT_DEGRADED_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(test)]
+                        TL_SAT_DEGRADED_RECYCLES.with(|c| c.set(c.get() + 1));
+                    }
                     PURE_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
                 }
                 return Some(res);
@@ -1109,13 +1203,32 @@ fn with_pure_sat_entry<R>(base: &MinionsState, f: impl FnOnce(&mut TurnSat) -> R
                     lru[..=pos].rotate_right(1);
                 }
                 let entry = &mut lru[0];
+                if entry.sat.cap_hits > 0 && !entry.sat.is_default_cfg {
+                    entry.sat = TurnSat::new_cached_pure_default(base);
+                    entry.calls = 0;
+                    SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                    SAT_DEGRADED_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(test)]
+                    {
+                        TL_SAT_RECYCLES.with(|c| c.set(c.get() + 1));
+                        TL_SAT_DEGRADED_RECYCLES.with(|c| c.set(c.get() + 1));
+                    }
+                }
                 entry.calls = entry.calls.saturating_add(1);
                 let res = f(&mut entry.sat);
-                if entry.calls >= SAT_SOLVER_MAX_CALLS
-                    || (entry.sat.cap_hits > 0 && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS)
-                {
+                let degraded = entry.sat.cap_hits > 0
+                    && entry.sat.is_default_cfg
+                    && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS;
+                if entry.calls >= SAT_SOLVER_MAX_CALLS || degraded {
                     lru.remove(0);
                     SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(test)]
+                    TL_SAT_RECYCLES.with(|c| c.set(c.get() + 1));
+                    if degraded {
+                        SAT_DEGRADED_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(test)]
+                        TL_SAT_DEGRADED_RECYCLES.with(|c| c.set(c.get() + 1));
+                    }
                     TERRAIN_PURE_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
                 }
                 return res;
@@ -1123,18 +1236,20 @@ fn with_pure_sat_entry<R>(base: &MinionsState, f: impl FnOnce(&mut TurnSat) -> R
             TERRAIN_PURE_SAT_MISSES.fetch_add(1, Ordering::Relaxed);
             let mut sat = TurnSat::new_cached_pure(base);
             let res = f(&mut sat);
-            lru_insert_mru(
-                &mut lru,
-                cap,
-                TerrainPureSatEntry {
-                    root_key: rk,
-                    board_no_terrain_hash: bnh,
-                    root_terrains: qt,
-                    calls: 1,
-                    sat,
-                },
-                &TERRAIN_PURE_SAT_EVICTS,
-            );
+            if !(sat.cap_hits > 0 && sat.is_default_cfg) {
+                lru_insert_mru(
+                    &mut lru,
+                    cap,
+                    TerrainPureSatEntry {
+                        root_key: rk,
+                        board_no_terrain_hash: bnh,
+                        root_terrains: qt,
+                        calls: 1,
+                        sat,
+                    },
+                    &TERRAIN_PURE_SAT_EVICTS,
+                );
+            }
             res
         });
     }
@@ -1149,13 +1264,32 @@ fn with_pure_sat_entry<R>(base: &MinionsState, f: impl FnOnce(&mut TurnSat) -> R
                 lru[..=pos].rotate_right(1);
             }
             let entry = &mut lru[0];
+            if entry.sat.cap_hits > 0 && !entry.sat.is_default_cfg {
+                entry.sat = TurnSat::new_cached_pure_default(base);
+                entry.calls = 0;
+                SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                SAT_DEGRADED_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                {
+                    TL_SAT_RECYCLES.with(|c| c.set(c.get() + 1));
+                    TL_SAT_DEGRADED_RECYCLES.with(|c| c.set(c.get() + 1));
+                }
+            }
             entry.calls = entry.calls.saturating_add(1);
             let res = f(&mut entry.sat);
-            if entry.calls >= SAT_SOLVER_MAX_CALLS
-                || (entry.sat.cap_hits > 0 && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS)
-            {
+            let degraded = entry.sat.cap_hits > 0
+                && entry.sat.is_default_cfg
+                && entry.calls >= SAT_DEGRADED_RECYCLE_MIN_CALLS;
+            if entry.calls >= SAT_SOLVER_MAX_CALLS || degraded {
                 lru.remove(0);
                 SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                TL_SAT_RECYCLES.with(|c| c.set(c.get() + 1));
+                if degraded {
+                    SAT_DEGRADED_RECYCLES.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(test)]
+                    TL_SAT_DEGRADED_RECYCLES.with(|c| c.set(c.get() + 1));
+                }
                 PURE_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
             }
             return res;
@@ -1163,17 +1297,19 @@ fn with_pure_sat_entry<R>(base: &MinionsState, f: impl FnOnce(&mut TurnSat) -> R
         PURE_SAT_MISSES.fetch_add(1, Ordering::Relaxed);
         let mut sat = TurnSat::new_cached_pure(base);
         let res = f(&mut sat);
-        lru_insert_midpoint(
-            &mut lru,
-            cap,
-            PureSatEntry {
-                board_no_terrain_hash: bnh,
-                root_terrains: qt,
-                calls: 1,
-                sat,
-            },
-            &PURE_SAT_EVICTS,
-        );
+        if !(sat.cap_hits > 0 && sat.is_default_cfg) {
+            lru_insert_midpoint(
+                &mut lru,
+                cap,
+                PureSatEntry {
+                    board_no_terrain_hash: bnh,
+                    root_terrains: qt,
+                    calls: 1,
+                    sat,
+                },
+                &PURE_SAT_EVICTS,
+            );
+        }
         res
     })
 }
@@ -1461,11 +1597,14 @@ pub static SAT_LONG_RING_BLOCKED: AtomicU64 = AtomicU64::new(0);
 /// Failure-only fallback solves triggered after a primary `"unsat"` conflict-cap (`None`) hit.
 pub static SAT_FALLBACK_SOLVES: AtomicU64 = AtomicU64::new(0);
 const SAT_LONG_RING_RETRY_MAX: usize = 32;
-/// Conflict-cap multiplier for the failure-only fallback solve (`50k -> 500k` at default cap),
-/// still strictly bounded by the remaining [`sat_secs`] wall-clock timeout.
-const SAT_FALLBACK_CONFLICT_MULT: i32 = 10;
-/// Minimum LRU solver call count before a conflict-cap hit recycles a degraded cached solver.
-const SAT_DEGRADED_RECYCLE_MIN_CALLS: u32 = 32;
+/// Conflict-cap multiplier for the failure-only fallback solve (`50k -> 250k` at default cap),
+/// bounded by `min(rem_secs, SAT_FALLBACK_MAX_SECS)` so no single fallback can stall multi-second.
+const SAT_FALLBACK_CONFLICT_MULT: i32 = 5;
+/// Hard wall-clock cap (seconds) on any single failure-only fallback solve when `SAT_SECS > 0`.
+const SAT_FALLBACK_MAX_SECS: f32 = 1.0;
+/// Minimum LRU call count before a degraded default-config solver is recycled (`"unsat"` solvers
+/// with `cap_hits > 0` upgrade immediately to default-config `Solver::new()` on their next hit).
+const SAT_DEGRADED_RECYCLE_MIN_CALLS: u32 = 2;
 thread_local! {
     static LONG_RING: Cell<bool> = const { Cell::new(false) };
 }
@@ -1475,6 +1614,12 @@ thread_local! {
     static TL_SAT_LONG_RING: Cell<u64> = const { Cell::new(0) };
     static TL_SAT_LONG_RING_BLOCKED: Cell<u64> = const { Cell::new(0) };
     static TL_SAT_FALLBACK_SOLVES: Cell<u64> = const { Cell::new(0) };
+    static TL_SAT_CAP_HITS: Cell<u64> = const { Cell::new(0) };
+    static TL_SAT_FALLBACK_NS: Cell<u64> = const { Cell::new(0) };
+    static TL_SAT_RECYCLES: Cell<u64> = const { Cell::new(0) };
+    static TL_SAT_DEGRADED_RECYCLES: Cell<u64> = const { Cell::new(0) };
+    static TL_SAT_CALLS: Cell<u64> = const { Cell::new(0) };
+    static TL_SAT_SOLVE_NS: Cell<u64> = const { Cell::new(0) };
     static TL_CANON_SAT_CALLS: Cell<u64> = const { Cell::new(0) };
     static TEST_DISABLE_CANON_OPTS: Cell<bool> = const { Cell::new(false) };
     static TEST_SAT_CONFLICTS_OVERRIDE: Cell<i32> = const { Cell::new(-1) };
@@ -1494,6 +1639,18 @@ pub(crate) fn tl_sat_long_ring_blocked() -> u64 {
 #[cfg(all(test, feature = "board10"))]
 pub(crate) fn tl_sat_fallback_solves() -> u64 {
     TL_SAT_FALLBACK_SOLVES.with(Cell::get)
+}
+#[cfg(all(test, feature = "board10"))]
+pub(crate) fn tl_sat_profile_snapshot() -> (u64, u64, u64, u64, u64, u64, u64) {
+    (
+        TL_SAT_CALLS.with(Cell::get),
+        TL_SAT_SOLVE_NS.with(Cell::get),
+        TL_SAT_CAP_HITS.with(Cell::get),
+        TL_SAT_FALLBACK_SOLVES.with(Cell::get),
+        TL_SAT_FALLBACK_NS.with(Cell::get),
+        TL_SAT_RECYCLES.with(Cell::get),
+        TL_SAT_DEGRADED_RECYCLES.with(Cell::get),
+    )
 }
 
 /// Conflicts per `complete` call before giving up (`SAT_CONFLICTS`, default 50000; 0 = no cap). Uncapped, 10x10 late-game
@@ -1757,6 +1914,8 @@ pub struct TurnSat {
     pub calls: u64,
     /// Number of primary conflict-cap (`None`) hits observed on this solver instance.
     cap_hits: u32,
+    /// True when built with CaDiCaL default config (`Solver::new()`), false for `"unsat"`.
+    is_default_cfg: bool,
     /// True iff CaDiCaL is currently in `SATISFIED` state and `self.val(...)` is legal.
     /// Cleared on every `self.clause(...)`, on non-SAT `solve_with` results, and on return
     /// from `complete_with_extra` (which may deactivate `retry_act` via `self.clause`).
@@ -2018,6 +2177,14 @@ impl TurnSat {
         out
     }
 
+    /// Cached pure-unit default-config (`Solver::new()`) solver used when upgrading a capped `"unsat"` entry.
+    fn new_cached_pure_default(base: &MinionsState) -> Self {
+        let t0 = Instant::now();
+        let out = Self::new_inner_with_cfg(base, false, true, None);
+        SAT_BUILD_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        out
+    }
+
     /// Encode the attack phase with Wave 4/5/6 combat spells (`Fester..=UnholyMight`,
     /// `WildCard` dmg/uns, lethal `Trap`, combat `ImpendingDoom`, `Repeat`, `ManaWell`)
     /// plus Wave-5 defender triggers (`Sticky`/`Taunt`/`Absorb`/`Undying`/`SoulCatcher`).
@@ -2033,6 +2200,14 @@ impl TurnSat {
     fn new_cached_spells(base: &MinionsState) -> Self {
         let t0 = Instant::now();
         let out = Self::new_inner(base, true, true);
+        SAT_BUILD_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        out
+    }
+
+    /// Cached exact-hand spell-aware default-config (`Solver::new()`) solver used when upgrading a capped `"unsat"` entry.
+    fn new_cached_spells_default(base: &MinionsState) -> Self {
+        let t0 = Instant::now();
+        let out = Self::new_inner_with_cfg(base, true, true, None);
         SAT_BUILD_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         out
     }
@@ -2198,6 +2373,7 @@ impl TurnSat {
             ties: Vec::new(),
             calls: 0,
             cap_hits: 0,
+            is_default_cfg: solver_cfg.is_none(),
             model_valid: false,
             root_terrains,
             terrain_active: [0; NUM_TERRAINS],
@@ -5809,8 +5985,13 @@ impl TurnSat {
         let mut verify_failures = 0usize;
         let mut long_ring_retries = 0usize;
         let mut cap_continued = false;
+        let mut cap_cont_t0: Option<Instant> = None;
         let mut saved_timeout: Option<f32> = None;
         let base_cap = cap_override.unwrap_or_else(sat_conflicts);
+        #[cfg(test)]
+        let tl_t0 = Instant::now();
+        #[cfg(test)]
+        TL_SAT_CALLS.with(|c| c.set(c.get() + 1));
         let result = loop {
             let cap = if cap_continued {
                 base_cap.saturating_mul(SAT_FALLBACK_CONFLICT_MULT)
@@ -5829,6 +6010,12 @@ impl TurnSat {
                     .chain(extra.iter().copied())
                     .chain(extra_act),
             );
+            if let Some(ft0) = cap_cont_t0.take() {
+                let ns = ft0.elapsed().as_nanos() as u64;
+                SAT_FALLBACK_NS.fetch_add(ns, Ordering::Relaxed);
+                #[cfg(test)]
+                TL_SAT_FALLBACK_NS.with(|c| c.set(c.get() + ns));
+            }
             if let Some(orig) = saved_timeout.take() {
                 if let Some(cb) = self.s.get_callbacks() {
                     cb.timeout = orig;
@@ -5935,17 +6122,31 @@ impl TurnSat {
                     };
                     let has_time = orig_timeout <= 0.0 || rem_secs > 0.05;
                     if !timed_out
+                        && !cap_continued
+                        && cap_override.is_none()
+                    {
+                        self.cap_hits = self.cap_hits.saturating_add(1);
+                        SAT_CAP_HITS.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(test)]
+                        TL_SAT_CAP_HITS.with(|c| c.set(c.get() + 1));
+                    }
+                    if !timed_out
                         && has_time
                         && base_cap > 0
                         && !cap_continued
                         && cap_override.is_none()
                     {
-                        self.cap_hits = self.cap_hits.saturating_add(1);
                         SAT_FALLBACK_SOLVES.fetch_add(1, Ordering::Relaxed);
                         #[cfg(test)]
                         TL_SAT_FALLBACK_SOLVES.with(|c| c.set(c.get() + 1));
                         let fb_cap = base_cap.saturating_mul(SAT_FALLBACK_CONFLICT_MULT);
+                        let fb_secs = if orig_timeout > 0.0 {
+                            rem_secs.min(SAT_FALLBACK_MAX_SECS)
+                        } else {
+                            0.0
+                        };
                         if allow_fresh_fallback && verify_failures == 0 {
+                            let fb_t0 = Instant::now();
                             let verify_base = query_base.unwrap_or(&self.base);
                             let mut fb = TurnSat::new_inner_with_cfg(
                                 verify_base,
@@ -5954,7 +6155,7 @@ impl TurnSat {
                                 None,
                             );
                             if orig_timeout > 0.0 {
-                                fb.s.set_callbacks(Some(ThrottledTimeout::new(rem_secs)));
+                                fb.s.set_callbacks(Some(ThrottledTimeout::new(fb_secs)));
                             }
                             let fb_res = fb.complete_with_extra_inner(
                                 Some(verify_base),
@@ -5964,6 +6165,10 @@ impl TurnSat {
                                 false,
                                 Some(fb_cap),
                             );
+                            let fb_ns = fb_t0.elapsed().as_nanos() as u64;
+                            SAT_FALLBACK_NS.fetch_add(fb_ns, Ordering::Relaxed);
+                            #[cfg(test)]
+                            TL_SAT_FALLBACK_NS.with(|c| c.set(c.get() + fb_ns));
                             if let Some(ts) = t0 {
                                 let outcome = match &fb_res {
                                     SatResult::Witness(..) => "sat",
@@ -5975,10 +6180,11 @@ impl TurnSat {
                             break fb_res;
                         }
                         cap_continued = true;
+                        cap_cont_t0 = Some(Instant::now());
                         if orig_timeout > 0.0 {
                             saved_timeout = Some(orig_timeout);
                             if let Some(cb) = self.s.get_callbacks() {
-                                cb.timeout = rem_secs;
+                                cb.timeout = fb_secs;
                             }
                         }
                         self.calls += 1;
@@ -6028,6 +6234,11 @@ impl TurnSat {
             self.model_valid = false;
         }
         self.assume_buf = assume;
+        #[cfg(test)]
+        {
+            let ns = tl_t0.elapsed().as_nanos() as u64;
+            TL_SAT_SOLVE_NS.with(|c| c.set(c.get() + ns));
+        }
         result
     }
 
@@ -16440,6 +16651,7 @@ mod wave26_ref_ea7e68a {
                 ties: Vec::new(),
                 calls: 0,
                 cap_hits: 0,
+                is_default_cfg: true,
                 model_valid: false,
                 spell_enc: None,
                 #[cfg(test)]
@@ -23022,8 +23234,8 @@ mod w37_t1_sat_tests {
 
     #[cfg(feature = "board10")]
     use super::{
-        tl_sat_fallback_solves, tl_sat_long_ring_blocked, TEST_DISABLE_CANON_OPTS,
-        TEST_SAT_CONFLICTS_OVERRIDE, TL_CANON_SAT_CALLS,
+        tl_sat_fallback_solves, tl_sat_long_ring_blocked, tl_sat_profile_snapshot,
+        TEST_DISABLE_CANON_OPTS, TEST_SAT_CONFLICTS_OVERRIDE, TL_CANON_SAT_CALLS,
     };
     use super::{
         build_combat_spell_plan_with_state, canonicalize_pareto_model, clear_pareto_memo,
@@ -24791,13 +25003,15 @@ mod w37_t1_sat_tests {
         assert_eq!(tl_sat_unknown() - unk0, 0);
         assert_eq!(tl_sat_long_ring() - lr0, 0);
 
-        // 4. Default cap: TURN101_HEX, DENSE_52U_HEX, and carryover_spells_w6.bin -> 0 unknown, 0 long_ring.
+        // 4. Default cap: TURN101_HEX, DENSE_52U_HEX, TURN32_29ZOMBIE_HEX, and carryover_spells_w6.bin -> 0 unknown, 0 long_ring.
+        const TURN32_29ZOMBIE_HEX: &str = "0000000000020000001c000000000202021c1c1c0000000202021c1c1c1c02000002001618001c1c000000161606001c000000001c010606180000001c1c1c0006000000161c1c1c1c1b0600061c00001c1c1c1c00161c1c00001c1c00000000001c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a000700010000000000000000000800fbff11000c001e00160000002000dd020000000040015000080001a000280000000000c000000000070f0e0000003000000000340000000100000000000000000000000000000000000000000000000000000000000000000000000000000000002208a0000680080002010201040250040000000000000000000000000000000000050101040278040000000000000000000000000000000000000000000000000000000000000000000000000000000001010301020056000000000000000000000000000000000000000000000000000101010305024000000000000000000000000000000000000000000000000000010602010503480000000000000000000103030105024000000000000000000003040102040242000000000000000000000000000000000000070101000079000300000a010100007900020100020c0201ffffffffff3f0000ac5fd782eefbb77700000000101008060302060000010100040002020102010201000000030200010102020602010101000001010102020101010101020000000000000000000100000000000000000000000100000000000000000000000000000000000000000000000000010000000000000001000000000000000000010000000000000000000000000000000000000000000000010000000400030102010001010200000100000001010001040000000000000200010000000001000000000000000001000001000000000000010000000000000000000000010100020100000001000000010201000100000001010000000001010001010000000002000000000001000001010001000000010000010000010000010000010000000001000000010000ff084eff0000";
         TEST_SAT_CONFLICTS_OVERRIDE.with(|c| c.set(-1));
         let mut rng = ChaCha8Rng::seed_from_u64(0x39_02_101);
         let mut stress_boards = vec![
             decode_hex(TURN101_HEX),
             decode_hex(DENSE_52U_HEX),
-            s1,
+            decode_hex(TURN32_29ZOMBIE_HEX),
+            s1.clone(),
             s3,
             s5,
         ];
@@ -24880,6 +25094,51 @@ mod w37_t1_sat_tests {
             "[w39_t2_sat_unknown_fallback_and_regressions] boards={} wit={wit} ref={refuted} fb={} unk=0 long_ring=0",
             stress_boards.len(),
             tl_sat_fallback_solves() - fb0,
+        );
+
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // 5. Wave-40 Fix A: verify degraded `"unsat"` solver upgrades immediately to default-config
+        //    `Solver::new()` on call #2 (eliminating the W39 31-call degraded-solver cliff!).
+        let sp0 = tl_sat_profile_snapshot();
+        let unk_a0 = tl_sat_unknown();
+        TEST_SAT_CONFLICTS_OVERRIDE.with(|c| c.set(5_000));
+        for rep in 0..32usize {
+            let mut fx_var = fx1.clone();
+            if rep > 0 {
+                // Slight sibling variation on the same board to exercise cached LRU hits.
+                fx_var.push(Fix::Fate {
+                    cell: 84,
+                    t: if rep % 2 == 0 { TARGET_STAY } else { TARGET_KILL },
+                });
+            }
+            match spell_sat_complete(&s1, &fx_var) {
+                SatResult::Refuted(_) => {}
+                SatResult::Witness(spec, order) => {
+                    verify(&s1, &spec, &order).expect("sibling witness must verify");
+                }
+                SatResult::Unknown => panic!("sibling call #{rep} unexpectedly hit Unknown"),
+            }
+        }
+        TEST_SAT_CONFLICTS_OVERRIDE.with(|c| c.set(-1));
+        let sp1 = tl_sat_profile_snapshot();
+        let cap_hits_32 = sp1.2 - sp0.2;
+        let fb_solves_32 = sp1.3 - sp0.3;
+        let deg_recycles_32 = sp1.6 - sp0.6;
+        assert_eq!(tl_sat_unknown() - unk_a0, 0, "32 sibling queries must hit 0 sat_unknown");
+        assert!(
+            deg_recycles_32 >= 1,
+            "capped unsat solver must upgrade to default-config on call #2 (deg_recycles={deg_recycles_32})"
+        );
+        assert!(
+            cap_hits_32 <= 2 && fb_solves_32 <= 2,
+            "degraded upgrade must prevent 31-call fallback storm (got cap_hits={cap_hits_32}, fb_solves={fb_solves_32})"
+        );
+        eprintln!(
+            "[w40_t1_sat_degraded_upgrade] 32 sibling calls at 5k cap: cap_hits={cap_hits_32} fb_solves={fb_solves_32} deg_recycles={deg_recycles_32} fb_ms={:.2} unk=0",
+            (sp1.4 - sp0.4) as f64 / 1e6,
         );
 
         clear_sat_lru_caches();

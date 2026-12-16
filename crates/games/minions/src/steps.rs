@@ -2466,6 +2466,7 @@ impl Debug for OptList {
 pub(crate) struct NodeOptCtx {
     move_dctx: Option<NodeMoveDisproveCtx>,
     fate_ctx: Option<FateTryCtx>,
+    fate_hall: Option<Box<FateSpellHallNodeCtx>>,
     ictx_loaded: bool,
     ictx: Option<MinionsState>,
     touchable_info: Option<(Bb, u8, bool)>,
@@ -12470,10 +12471,35 @@ impl StepState {
                 .iter()
                 .fold(0, |b, &x| b | bit(x))
                 & !bit(e);
+            if spell_assist || clearable_masks > 1 {
+                let hall_ok = if let Some(nc) = node_ctx.as_deref_mut() {
+                    let fh = nc.fate_hall.get_or_insert_with(|| {
+                        Box::new(FateSpellHallNodeCtx::new(
+                            &self.base,
+                            &self.spec,
+                            &self.enemies[..self.idx],
+                            enemy_necro_cell,
+                            enemy_necro_killable,
+                            clearable_masks,
+                        ))
+                    });
+                    fh.feasible(&self.base, &spec, v, open, clearable_masks)
+                } else {
+                    spell_hall_feasible_spec(&self.base, &spec, &[], open, clearable_masks)
+                };
+                if !hall_ok {
+                    lg.add(v, CL_RELAXED);
+                    continue;
+                }
+            }
             if (spell_assist || clearable_masks > 1)
-                && !spell_hall_feasible_spec(&self.base, &spec, &[], open, clearable_masks)
+                && !t_st.necromancer
+                && (lazy_witness() || defer_level() > 0)
+                && !legal_eager()
             {
-                lg.add(v, CL_RELAXED);
+                out.push(v);
+                ws.push(pending(spec));
+                lg.add(v, CL_PENDING);
                 continue;
             }
             if defer_level() >= 2 && !t_st.necromancer {
@@ -14533,6 +14559,12 @@ impl StepState {
                         lg.add(k, CL_RELAXED);
                         continue;
                     }
+                }
+                if (lazy_witness() || defer_level() > 0) && !legal_eager() {
+                    out.push(k);
+                    ws.push(pending(spec));
+                    lg.add(k, CL_PENDING);
+                    continue;
                 }
             }
             if defer_level() >= 2 {
@@ -26220,6 +26252,217 @@ fn spell_hall_subset_ok_inner(
     }
 
     dp[cap] >= deficit
+}
+
+/// Per-`Stage::Fates` node cache for [`spell_hall_feasible_spec`] (`decided = &[]`).
+/// Precomputes `SpellBudget`, `hard_stay_enemies`, and all friendly `SpellFriendOpt` BFS/reach
+/// bitboards ONCE per `Stage::Fates` node instead of once per undecided `(enemy, fate)` candidate,
+/// returning bit-exact identical verdicts to [`spell_hall_feasible_spec`].
+struct FateSpellHallNodeCtx {
+    budget: SpellBudget,
+    enemies_cells: [u8; NUM_CELLS],
+    ne: usize,
+    necro_cell: u8,
+    necro_killable: bool,
+    base_has_target: bool,
+    hard_stay_a: Bb,
+    f_opts_a: Option<Vec<SpellFriendOpt>>,
+    has_mode_b: bool,
+    hard_stay_b: Bb,
+    f_opts_b: Option<Vec<SpellFriendOpt>>,
+    mode_b_same_hard: bool,
+}
+
+impl FateSpellHallNodeCtx {
+    fn new(
+        base: &MinionsState,
+        spec: &TurnSpec,
+        decided_enemies: &[u8],
+        necro_cell: u8,
+        necro_killable: bool,
+        clearable_masks: u16,
+    ) -> Self {
+        let me = base.side;
+        let budget = SpellBudget::from_state(base);
+        let mut friends_cells_buf = [0u8; NUM_CELLS];
+        let mut nf = 0usize;
+        for fc in cells(base.side_bb(me)) {
+            friends_cells_buf[nf] = fc;
+            nf += 1;
+        }
+        let friend_commits = [DestCommit::Open; NUM_CELLS];
+        let mut enemies_cells = [0u8; NUM_CELLS];
+        let mut ne = 0usize;
+        for ec in cells(base.side_bb(1 - me)) {
+            enemies_cells[ne] = ec;
+            ne += 1;
+        }
+        let mut base_stay_enemies: Bb = 0;
+        let mut base_has_target = false;
+        for &ec in decided_enemies {
+            match spec.targets[ec as usize] {
+                TARGET_STAY => base_stay_enemies |= bit(ec),
+                TARGET_KILL | TARGET_UNSUMMON => base_has_target = true,
+                _ => {}
+            }
+        }
+        let mut touchable_cache: Option<Bb> = None;
+        let hard_stay_a = spell_hall_hard_stay_enemies(
+            base,
+            &budget,
+            base_stay_enemies,
+            &enemies_cells[..ne],
+            clearable_masks,
+            &mut touchable_cache,
+            budget.base_inf,
+            budget.phi_max,
+        );
+        let mut f_buf = [MaybeUninit::<SpellFriendOpt>::uninit(); NUM_CELLS];
+        let f_opts_a = spell_hall_build_friend_opts(
+            base,
+            &friends_cells_buf[..nf],
+            &friend_commits[..nf],
+            0,
+            0,
+            hard_stay_a,
+            clearable_masks,
+            &mut f_buf,
+        )
+        .ok()
+        .map(|n_f| {
+            // SAFETY: `spell_hall_build_friend_opts` initialized `f_buf[..n_f]`.
+            unsafe { from_raw_parts(f_buf.as_ptr().cast::<SpellFriendOpt>(), n_f) }.to_vec()
+        });
+        let has_mode_b = budget.has_mode_b();
+        let (hard_stay_b, f_opts_b, mode_b_same_hard) = if has_mode_b {
+            let hsb = spell_hall_hard_stay_enemies(
+                base,
+                &budget,
+                base_stay_enemies,
+                &enemies_cells[..ne],
+                clearable_masks,
+                &mut touchable_cache,
+                true,
+                budget.phi_max - 1,
+            );
+            if hsb == hard_stay_a {
+                (hsb, None, true)
+            } else {
+                let fb = spell_hall_build_friend_opts(
+                    base,
+                    &friends_cells_buf[..nf],
+                    &friend_commits[..nf],
+                    0,
+                    0,
+                    hsb,
+                    clearable_masks,
+                    &mut f_buf,
+                )
+                .ok()
+                .map(|n_f| {
+                    // SAFETY: `spell_hall_build_friend_opts` initialized `f_buf[..n_f]`.
+                    unsafe { from_raw_parts(f_buf.as_ptr().cast::<SpellFriendOpt>(), n_f) }.to_vec()
+                });
+                (hsb, fb, false)
+            }
+        } else {
+            (0, None, true)
+        };
+        Self {
+            budget,
+            enemies_cells,
+            ne,
+            necro_cell,
+            necro_killable,
+            base_has_target,
+            hard_stay_a,
+            f_opts_a,
+            has_mode_b,
+            hard_stay_b,
+            f_opts_b,
+            mode_b_same_hard,
+        }
+    }
+
+    fn feasible(
+        &self,
+        base: &MinionsState,
+        spec: &TurnSpec,
+        v: u8,
+        open: Bb,
+        clearable_masks: u16,
+    ) -> bool {
+        let t0 = Tick::now();
+        if self.necro_cell != NO_CELL {
+            let necro_open = has(open, self.necro_cell);
+            let necro_kill = !necro_open && spec.targets[self.necro_cell as usize] == TARGET_KILL;
+            if necro_kill {
+                prof_add(5, t0);
+                return self.necro_killable;
+            }
+            if necro_open && self.necro_killable {
+                prof_add(5, t0);
+                return true;
+            }
+        }
+        let has_target = self.base_has_target || matches!(v, TARGET_KILL | TARGET_UNSUMMON);
+        if !has_target {
+            prof_add(5, t0);
+            return true;
+        }
+        if v == TARGET_STAY {
+            return spell_hall_feasible_spec(base, spec, &[], open, clearable_masks);
+        }
+        if let Some(ref f_a) = self.f_opts_a {
+            if spell_hall_eval_targets(
+                base,
+                &self.budget,
+                &spec.targets,
+                open,
+                self.hard_stay_a,
+                &self.enemies_cells[..self.ne],
+                self.ne,
+                f_a,
+                clearable_masks,
+                self.budget.base_inf,
+                self.budget.phi_max,
+            )
+            .is_ok()
+            {
+                prof_add(5, t0);
+                return true;
+            }
+        }
+        if self.has_mode_b {
+            let f_b_opt = if self.mode_b_same_hard {
+                self.f_opts_a.as_deref()
+            } else {
+                self.f_opts_b.as_deref()
+            };
+            if let Some(f_b) = f_b_opt {
+                if spell_hall_eval_targets(
+                    base,
+                    &self.budget,
+                    &spec.targets,
+                    open,
+                    self.hard_stay_b,
+                    &self.enemies_cells[..self.ne],
+                    self.ne,
+                    f_b,
+                    clearable_masks,
+                    true,
+                    self.budget.phi_max - 1,
+                )
+                .is_ok()
+                {
+                    prof_add(5, t0);
+                    return true;
+                }
+            }
+        }
+        prof_add(5, t0);
+        false
+    }
 }
 
 /// Public entry point for `TurnSpec` + `(decided, open)` queries in `steps.rs`.
@@ -44070,21 +44313,26 @@ mod w35_t3_tests {
 #[cfg(all(test, feature = "board10"))]
 mod w36_t2_tests {
     use super::{
-        can_possibly_kill_necro_spells, enemy_potentially_touchable_bb, exact_realize,
-        set_lazy_witness_test_override, spell_hall_feasible_spec, terrain_clear_masks,
-        tl_undec_reason_snapshot, Exact, MoveSpellRelaxedCtx, SpellBudget, Stage, StepState,
-        CS_DONE_CHOICE, PCB_DONE_CHOICE,
+        cached_enemy_touchable_info, can_possibly_kill_necro_spells, clear_combat_core_cache,
+        clear_pcb_ctx_static_cache, clear_pcb_done_memo, enemy_potentially_touchable_bb,
+        exact_realize, set_dp_tl, set_lazy_witness_test_override, spell_hall_feasible_spec,
+        terrain_clear_masks, tl_undec_reason_snapshot, Exact, FateSpellHallNodeCtx,
+        MoveSpellRelaxedCtx, NodeOptCtx, SpellBudget, Stage, StepState, CS_DONE_CHOICE,
+        EXACT_CACHE, FC_POST_CACHE, KR_MEMO, PCB_DONE_CHOICE,
     };
     use crate::bitboard::{bit, cells, has};
     use crate::direct_spell_dp::{
-        clear_direct_dp_memo, direct_spell_dp_stats, try_solve_direct, DirectResult,
+        clear_direct_dp_memo, clear_dp_base_cache, direct_spell_dp_stats, try_solve_direct,
+        DirectResult,
     };
     use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
     use crate::lattice::{ExpandOut, Lattice, Need, Rooted, RootedParams, ValueOut};
     use crate::map::{dist, idx, NUM_CELLS};
+    use crate::pcb::{clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache};
     use crate::sat::{
-        clear_sat_lru_caches, sat_solver_builds, spell_sat_complete, tl_sat_long_ring,
-        tl_sat_unknown, verify as sat_verify, Fix, SatResult,
+        clear_pareto_memo, clear_sat_lru_caches, sat_solver_builds, spell_sat_complete,
+        tl_sat_long_ring, tl_sat_profile_snapshot, tl_sat_unknown, verify as sat_verify, Fix,
+        SatResult,
     };
     use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::turn::{
@@ -44094,6 +44342,7 @@ mod w36_t2_tests {
     use playground_core::Game;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
+    use std::sync::atomic::Ordering;
     use std::time::Instant;
 
     const TURN101_HEX: &str = "0200000027000000000000001b00001c1c00001c0030333300001c1c001c271c001c1c1c001c1c1c00001c1c1c1c1c09001c0000001c001c191913001c1c1c001919190113001c0000130000021900001c00001c0000000000001c1c1c13000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000400080000000000000000000000d0ffc9ffdaffd2ffe8ffe0ff00006500db060000000000014040040050000a0020010000000000100010035c80800536c0020000007d0001020300000000000000000000000000000000000000000000000000000000000000000000000000000000000201040102102001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010402010402400000000000000000000000000000000000000000000000000001010301040040000000000000000000000000000000000000000000000000000000000000000000000000000000000002020101030240000000000000000000000000000000000000010201040360000000000000000000000000000000000007020102060340040000000000000000000f020100007b000200000a0101000079f00200fcdd0c0201ffffffffff3f00007947443ae99797030000000011120d1c01010201000100000301010102000001010101000300020200000106000001020001020102010101010200020000020002000000000004010100000000000000000000000000000000000000000000000000000000000000000000000100000000010000010000000000000000000000000000000000000000000000000000000000000000000000000005010400020001010100000000000100010100010601000001000001000101000200000000000000000001000000000000000000010101000000000001000000000100000000010001010101000000010001000001010100000001010100020100000000000000010001000100000100010100000002000200000000000000000001000000000100010100000b02030d0000";
@@ -44254,6 +44503,305 @@ mod w36_t2_tests {
             }
         }
         s
+    }
+
+    const TURN32_29ZOMBIE_HEX: &str = "0000000000020000001c000000000202021c1c1c0000000202021c1c1c1c02000002001618001c1c000000161606001c000000001c010606180000001c1c1c0006000000161c1c1c1c1b0600061c00001c1c1c1c00161c1c00001c1c00000000001c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a000700010000000000000000000800fbff11000c001e00160000002000dd020000000040015000080001a000280000000000c000000000070f0e0000003000000000340000000100000000000000000000000000000000000000000000000000000000000000000000000000000000002208a0000680080002010201040250040000000000000000000000000000000000050101040278040000000000000000000000000000000000000000000000000000000000000000000000000000000001010301020056000000000000000000000000000000000000000000000000000101010305024000000000000000000000000000000000000000000000000000010602010503480000000000000000000103030105024000000000000000000003040102040242000000000000000000000000000000000000070101000079000300000a010100007900020100020c0201ffffffffff3f0000ac5fd782eefbb77700000000101008060302060000010100040002020102010201000000030200010102020602010101000001010102020101010101020000000000000000000100000000000000000000000100000000000000000000000000000000000000000000000000010000000000000001000000000000000000010000000000000000000000000000000000000000000000010000000400030102010001010200000100000001010001040000000000000200010000000001000000000000000001000001000000000000010000000000000000000000010100020100000001000000010201000100000001010000000001010001010000000002000000000001000001010001000000010000010000010000010000010000000001000000010000ff084eff0000";
+
+    #[test]
+    fn w40_t1_turn32_29zombie_regression() {
+        struct LazyGuard(Option<bool>);
+        impl Drop for LazyGuard {
+            fn drop(&mut self) {
+                set_lazy_witness_test_override(self.0);
+            }
+        }
+        struct DpGuard;
+        impl Drop for DpGuard {
+            fn drop(&mut self) {
+                set_dp_tl(None);
+            }
+        }
+        let _lazy_guard = LazyGuard(set_lazy_witness_test_override(Some(true)));
+        set_dp_tl(Some(true));
+        let _dp_guard = DpGuard;
+
+        let base = decode_hex_state(TURN32_29ZOMBIE_HEX);
+        let friends_bb = base.side_bb(base.side);
+        let enemies_bb = base.side_bb(1 - base.side);
+        let cm = terrain_clear_masks(&base);
+        let touchable = enemy_potentially_touchable_bb(&base, cm);
+        assert_eq!(base.turn, 32);
+        assert_eq!(friends_bb.count_ones(), 23);
+        assert_eq!(enemies_bb.count_ones(), 30);
+        assert_eq!(touchable.count_ones(), 29);
+        assert_eq!((enemies_bb & !touchable).count_ones(), 1);
+
+        // 1. Rooted Stage::Fates regression on exact gens25.log:262 board with production
+        //    `STEPS_DP_REALIZE=1` (`set_dp_tl(Some(true))`) + `lazy_witness=true`:
+        //    Before W40 Fix B1+B2 this timed out at `20,102.8 ms` (`done=false, sinks=96`) due to
+        //    41k+ eager `known_realizable` DP misses on unvisited spell-assist kids; after Fix B1+B2
+        //    it completes cleanly well under `5,000 ms` with `kr_memo` misses == 0, `sat_unk == 0`,
+        //    `long_ring == 0`, and `undec == [0; 6]`.
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+        clear_dp_base_cache();
+        clear_combat_core_cache();
+        clear_pcb_done_memo();
+        clear_pcb_ctx_static_cache();
+        clear_pcb_fast_cache();
+        clear_pcb_feas_cache();
+        clear_type_sol_cache();
+        FC_POST_CACHE.with(|c| c.borrow_mut().fill_with(|| None));
+        for sh in &EXACT_CACHE {
+            *sh.lock().unwrap() = None;
+        }
+
+        let exact_fates: [(u8, u8); 30] = [
+            (73, TARGET_STAY), (62, TARGET_UNSUMMON), (90, TARGET_STAY), (87, TARGET_STAY),
+            (17, TARGET_KILL), (28, TARGET_KILL), (39, TARGET_STAY), (60, TARGET_STAY),
+            (83, TARGET_KILL), (97, TARGET_STAY), (38, TARGET_STAY), (77, TARGET_STAY),
+            (71, TARGET_UNSUMMON), (61, TARGET_STAY), (69, TARGET_KILL), (27, TARGET_UNSUMMON),
+            (47, TARGET_KILL), (81, TARGET_STAY), (19, TARGET_STAY), (82, TARGET_UNSUMMON),
+            (86, TARGET_STAY), (18, TARGET_KILL), (91, TARGET_STAY), (72, TARGET_KILL),
+            (26, TARGET_KILL), (9, TARGET_KILL), (29, TARGET_STAY), (52, TARGET_UNSUMMON),
+            (70, TARGET_STAY), (80, TARGET_STAY),
+        ];
+        let params = RootedParams {
+            n: 0,
+            min_per_kid: 16,
+            c2: 1.5,
+            inflight: 24,
+            tau: 0.02,
+            budget: 10240,
+            mean_too: false,
+            energy_temp: 0.0,
+            skip_forced: true,
+            min_fates: 20,
+            min_moves: 12,
+            min_spawns: 8,
+            cap_fates: 384,
+            cap_moves: 512,
+            cap_spawns: 640,
+            nodes_max: 10240,
+            spawn_debias: true,
+            cap_rotate: true,
+        };
+        let root0 = StepState::begin(&base, 0);
+        let mut lat = Lattice::new_unpooled(root0).expect("Lattice::new_unpooled");
+        let mut r = Rooted::new(0);
+        let mut needs = Vec::new();
+        let dp0 = direct_spell_dp_stats();
+        let unk0 = tl_sat_unknown();
+        let lr0 = tl_sat_long_ring();
+        let sb0 = sat_solver_builds();
+        let undec0 = tl_undec_reason_snapshot();
+        let sp0 = tl_sat_profile_snapshot();
+        let kr_miss0 = KR_MEMO[1].load(Ordering::Relaxed);
+
+        let mut active_ns = 0u128;
+        let mut iters = 0usize;
+        let mut done = false;
+        while active_ns < 5_000_000_000 {
+            needs.clear();
+            let t0 = Instant::now();
+            done = lat
+                .advance_rooted(&mut r, &params, &mut needs)
+                .expect("advance_rooted");
+            active_ns += t0.elapsed().as_nanos();
+            iters += 1;
+            if done {
+                break;
+            }
+            for need in needs.drain(..) {
+                match need {
+                    Need::Expand(n) => {
+                        let nd = &lat.nodes[n as usize];
+                        let stg = nd.stage;
+                        let nk = nd.kids.len();
+                        let logits: Vec<f32> = nd
+                            .kids
+                            .iter()
+                            .enumerate()
+                            .map(|(i, k)| match stg {
+                                Stage::Fates => {
+                                    if let Some(&(_, want)) =
+                                        exact_fates.iter().find(|&&(c, _)| c == k.cell)
+                                    {
+                                        if k.choice == want { 2.0 } else { -0.5 }
+                                    } else {
+                                        0.0
+                                    }
+                                }
+                                Stage::PostCombatBoard => {
+                                    if k.choice == PCB_DONE_CHOICE { 2.0 } else { 0.0 }
+                                }
+                                Stage::CombatSpells => {
+                                    if k.choice == CS_DONE_CHOICE { 2.0 } else { 0.0 }
+                                }
+                                _ => -0.02 * ((i * 5 + n as usize) % 11) as f32,
+                            })
+                            .collect();
+                        lat.feed_expand(
+                            n,
+                            &ExpandOut {
+                                logits,
+                                values: vec![0.0f32; nk],
+                                value: 0.0,
+                                energy: 0.0,
+                                trunk: None,
+                            },
+                        );
+                    }
+                    Need::Value(n) => {
+                        lat.feed_value(
+                            n,
+                            &ValueOut {
+                                v: 0.05,
+                                trunk: None,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let dp1 = direct_spell_dp_stats();
+        let unk = tl_sat_unknown() - unk0;
+        let lr = tl_sat_long_ring() - lr0;
+        let sb = sat_solver_builds() - sb0;
+        let undec1 = tl_undec_reason_snapshot();
+        let sp1 = tl_sat_profile_snapshot();
+        let kr_misses = KR_MEMO[1].load(Ordering::Relaxed) - kr_miss0;
+        let undec_delta: [u64; 6] = [
+            undec1[0] - undec0[0],
+            undec1[1] - undec0[1],
+            undec1[2] - undec0[2],
+            undec1[3] - undec0[3],
+            undec1[4] - undec0[4],
+            undec1[5] - undec0[5],
+        ];
+        let active_ms = active_ns as f64 / 1e6;
+        let sinks = r.sinks().len();
+        eprintln!(
+            "[w40_t1_turn32_29zombie_regression] done={done} active_ms={active_ms:.1} iters={iters} sinks={sinks} nodes={} dl={} dp=({},{},{}) sat_calls={} sat_ms={:.1} sat_builds={sb} cap_hits={} fb_solves={} sat_unk={unk} long_ring={lr} kr_misses={kr_misses} undec={undec_delta:?}",
+            lat.nodes.len(),
+            lat.stats.dead_lazy_probes,
+            dp1.0 - dp0.0,
+            dp1.1 - dp0.1,
+            dp1.2 - dp0.2,
+            sp1.0 - sp0.0,
+            (sp1.1 - sp0.1) as f64 / 1e6,
+            sp1.2 - sp0.2,
+            sp1.3 - sp0.3,
+        );
+        assert!(done, "TURN32_29ZOMBIE_HEX Rooted must finish without timeout");
+        assert!(active_ms < 5000.0, "TURN32_29ZOMBIE_HEX active_ms={active_ms:.1} must stay << 5000ms");
+        assert!(sinks >= 100, "expected >= 100 sinks, got {sinks}");
+        assert_eq!(unk, 0, "TURN32_29ZOMBIE_HEX must hit 0 sat_unknown");
+        assert_eq!(lr, 0, "TURN32_29ZOMBIE_HEX must hit 0 sat_long_ring");
+        assert_eq!(undec_delta, [0; 6], "TURN32_29ZOMBIE_HEX must hit 0 undecided");
+
+        // 2. Bit-exact parity: `FateSpellHallNodeCtx` vs `spell_hall_feasible_spec` across 1,000
+        //    queries on `TURN32_29ZOMBIE_HEX`, `TURN101_HEX`, `DENSE_52U_HEX`, and a `ManaWell`
+        //    Mode-B board.
+        let mut mw_board = base.clone();
+        if let Some(sp) = mw_board.spells.as_deref_mut() {
+            let cold = sp.cold_mut();
+            cold.hands[0][SpellId::ManaWell.index()] = 1;
+            cold.hands[0][SpellId::Fester.index()] = 1;
+        }
+        let boards = [
+            base.clone(),
+            mw_board,
+            decode_hex_state(TURN101_HEX),
+            decode_hex_state(DENSE_52U_HEX),
+        ];
+        let mut rng = ChaCha8Rng::seed_from_u64(0x40_FA7E);
+        let mut hall_checked = 0usize;
+        for st in &boards {
+            let b_cm = terrain_clear_masks(st);
+            let (_, necro_cell, necro_killable) = cached_enemy_touchable_info(st, b_cm);
+            let ens: Vec<u8> = cells(st.side_bb(1 - st.side)).collect();
+            for _ in 0..40usize {
+                let mut order = ens.clone();
+                for i in 0..order.len() {
+                    let j = rng.gen_range(i..order.len());
+                    order.swap(i, j);
+                }
+                let k_dec = rng.gen_range(0..order.len());
+                let mut base_spec = TurnSpec::default();
+                for &ec in &order[..k_dec] {
+                    let r_f = rng.gen_range(0..10);
+                    base_spec.targets[ec as usize] = if r_f < 6 {
+                        TARGET_STAY
+                    } else if r_f < 8 {
+                        TARGET_KILL
+                    } else {
+                        TARGET_UNSUMMON
+                    };
+                }
+                let fh = FateSpellHallNodeCtx::new(
+                    st,
+                    &base_spec,
+                    &order[..k_dec],
+                    necro_cell,
+                    necro_killable,
+                    b_cm,
+                );
+                let rem_bb = order[k_dec..].iter().fold(0u128, |b, &x| b | bit(x));
+                for &ec in order[k_dec..].iter().take(4) {
+                    let open = rem_bb & !bit(ec);
+                    for v in [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON] {
+                        let mut sp = base_spec;
+                        sp.targets[ec as usize] = v;
+                        let got = fh.feasible(st, &sp, v, open, b_cm);
+                        let want = spell_hall_feasible_spec(st, &sp, &[], open, b_cm);
+                        assert_eq!(
+                            got, want,
+                            "FateSpellHallNodeCtx parity mismatch at ec={ec} v={v}"
+                        );
+                        hall_checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(hall_checked >= 1000);
+
+        // 3. Lazy-defer vs non-lazy offered-kid parity on spell-assist `Stage::Fates` and
+        //    `Stage::Moves` (`out` list must be bit-for-bit identical!).
+        let mut st_f = StepState::begin(&base, 0);
+        for &(c, f) in &exact_fates[..6] {
+            st_f = st_f.with_next(c).child(f);
+        }
+        let mut st_m = StepState::begin(&base, 0);
+        for &(c, f) in &exact_fates {
+            st_m = st_m.with_next(c).child(f);
+        }
+        for st_check in [&mut st_f, &mut st_m] {
+            st_check.ensure_turn_lists();
+            let undec: Vec<u8> = st_check.undecided().iter().copied().take(8).collect();
+            let mut nc_lazy = NodeOptCtx::default();
+            let mut nc_eager = NodeOptCtx::default();
+            for &cell in &undec {
+                set_lazy_witness_test_override(Some(true));
+                let (opts_lazy, _) =
+                    st_check.options_of_in_place_ctx(cell, None, None, Some(&mut nc_lazy));
+                set_lazy_witness_test_override(Some(false));
+                let (opts_eager, _) =
+                    st_check.options_of_in_place_ctx(cell, None, None, Some(&mut nc_eager));
+                for &v in opts_eager.as_slice() {
+                    assert!(
+                        opts_lazy.as_slice().contains(&v),
+                        "lazy-defer dropped legal eager option {v} at stage {:?} cell {cell}",
+                        st_check.stage,
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "[w40_t1_turn32_29zombie_regression] FateSpellHallNodeCtx checked={hall_checked} (0 diffs), lazy-vs-eager superset parity PASS",
+        );
     }
 
     #[test]

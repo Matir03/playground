@@ -92,7 +92,10 @@ use crate::lview::{
 use crate::map::{
     generate_random_map, pick_standard_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS, STANDARD_MAPS,
 };
-use crate::sat::{clear_pareto_memo, clear_terrain_sat_caches, maybe_log_sat_cache_stats};
+use crate::sat::{
+    clear_pareto_memo, clear_terrain_sat_caches, maybe_log_sat_cache_stats, sat_cache_stats,
+    SAT_UNKNOWN,
+};
 use crate::spells::{MAX_SPELLS_WAVE, NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS};
 use crate::steps::{
     exact_sat_fallback_count, finish_moves_fail_count, undec_reason_snapshot, Stage, StepState,
@@ -11135,6 +11138,19 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::RELAXED_DP_STATS[1].load(Relaxed),
         crate::steps::RELAXED_DP_STATS[2].load(Relaxed) as f64 * 1e-9
     );
+    {
+        let st = sat_cache_stats();
+        eprintln!(
+            "  sat_fallback: builds={} recycles={} (degraded={}) cap_hits={} fallback_solves={} fallback_ms={:.1} unknown={}",
+            st.solver_builds,
+            st.recycles,
+            st.degraded_recycles,
+            st.cap_hits,
+            st.fallback_solves,
+            st.fallback_ns as f64 / 1e6,
+            SAT_UNKNOWN.load(Relaxed),
+        );
+    }
     eprintln!(
         "  exact-search timeouts handed to SAT: {:?} (calls, witness, refuted, capped); long-ring models {}; nodes ended undecided (no nogood) {}; follow give-ups {} (follow_sat_exhausted {}, dead spawn links swept {}, steps without a kid {})",
         crate::steps::SAT_HANDOFF.iter().map(|x| x.load(Relaxed)).collect::<Vec<_>>(),
@@ -11613,6 +11629,8 @@ fn rooted_phase_with(
         .collect();
     let hist0 = crate::lattice_ort::call_hist_snapshot();
     let cache0 = crate::lattice_ort::t2_cache_snapshot();
+    let sat0 = sat_cache_stats();
+    let sat_unk0 = SAT_UNKNOWN.load(Relaxed);
     crate::lattice_ort::T2_CACHE_ON.store(true, Relaxed);
     eprintln!(
         "  tier-2 phase: {n} nodes queued ({n_groups} turn-start groups), {} searches per worker, n {} (min {} per kid), {}",
@@ -11733,6 +11751,18 @@ fn rooted_phase_with(
         if !cr.is_empty() {
             eprintln!("  tier-2 phase {cr}");
         }
+        let sat1 = sat_cache_stats();
+        let sat_unk1 = SAT_UNKNOWN.load(Relaxed);
+        eprintln!(
+            "  tier-2 phase sat_fallback: builds={} recycles={} (degraded={}) cap_hits={} fallback_solves={} fallback_ms={:.1} unknown={}",
+            sat1.solver_builds.saturating_sub(sat0.solver_builds),
+            sat1.recycles.saturating_sub(sat0.recycles),
+            sat1.degraded_recycles.saturating_sub(sat0.degraded_recycles),
+            sat1.cap_hits.saturating_sub(sat0.cap_hits),
+            sat1.fallback_solves.saturating_sub(sat0.fallback_solves),
+            sat1.fallback_ns.saturating_sub(sat0.fallback_ns) as f64 / 1e6,
+            sat_unk1.saturating_sub(sat_unk0),
+        );
     }
     let a = *c.rooted_ediag.lock().unwrap();
     if a[5] > 0.0 {
