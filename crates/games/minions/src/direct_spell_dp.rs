@@ -33,7 +33,8 @@ use playground_core::Game;
 
 use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::game::{
-    attack_ring, Minions, MinionsMove, MinionsState, ATTACKED, MAX_CYCLE, REACH_BALL,
+    attack_ring, flying_reach_ball, Minions, MinionsMove, MinionsState, ATTACKED, MAX_CYCLE,
+    REACH_BALL,
 };
 use crate::legal::disp_tier2_may_help_spec;
 use crate::map::{dist, NO_CELL, NUM_CELLS};
@@ -195,6 +196,8 @@ impl DpBaseEntry {
         let mut extra_touchable: Bb = 0;
         let spells_on = base.spells_enabled;
         let spells_ref = base.spells.as_deref();
+        let has_any_dur = spells_on && spells_ref.is_some_and(|sp| sp.has_any_dur);
+        let no_tb = clearable_masks <= 1 && !base.has_any_terrain_or_blockade();
 
         for c in cells(my_bb) {
             let Some((_, unit)) = base.piece_at(c) else {
@@ -204,7 +207,11 @@ impl DpBaseEntry {
                 self.exceeded_unit_cap = true;
                 continue;
             }
-            let ust = base.unsticky_stats_at(c);
+            let ust = if has_any_dur {
+                base.unsticky_stats_at(c)
+            } else {
+                base.stats_for(me, unit)
+            };
             let fi = self.nf;
             self.friend_idx[c as usize] = fi as u8;
             let lat = spells_ref.map_or(NO_CELL, |sp| sp.last_attack_target[c as usize]);
@@ -216,6 +223,7 @@ impl DpBaseEntry {
                 speed: ust.speed,
                 range: ust.range,
                 lumbering: ust.lumbering,
+                flying: ust.flying,
                 necro: ust.necromancer,
                 can_move,
                 can_attack,
@@ -230,13 +238,17 @@ impl DpBaseEntry {
             };
             let zero_atk = matches!(ust.attack, Attack::Damage(0));
             if can_attack && !zero_atk && !ust.lumbering && can_move && ust.speed > 0 {
-                let blocked_enter = if clearable_masks <= 1 {
+                let blocked_enter = if no_tb {
+                    if ust.flying { 0 } else { base.water }
+                } else if clearable_masks <= 1 {
                     base.blocked_enter_bb_for_stats(&ust)
                 } else {
                     un_clearable_blocked_bb_for_stats(base, &ust, clearable_masks)
                 };
                 let pass_empty = FULL & !blocked_enter;
-                let (inter_reach_empty, raw_reach_empty) = if ust.speed == 1 {
+                let (inter_reach_empty, raw_reach_empty) = if no_tb && ust.flying {
+                    (0u128, flying_reach_ball(c, ust.speed))
+                } else if ust.speed == 1 {
                     (0u128, bit(c) | (dilate(bit(c)) & pass_empty))
                 } else {
                     let prev = reachable(bit(c), ust.speed - 1, pass_empty);
@@ -265,8 +277,12 @@ impl DpBaseEntry {
                 {
                     let atk_from = if !can_attack || ust.lumbering || !can_move || ust.speed == 0 {
                         bit(c)
+                    } else if no_tb && ust.flying {
+                        flying_reach_ball(c, ust.speed)
                     } else {
-                        let blocked_enter = if clearable_masks <= 1 {
+                        let blocked_enter = if no_tb {
+                            base.water
+                        } else if clearable_masks <= 1 {
                             base.blocked_enter_bb_for_stats(&ust)
                         } else {
                             un_clearable_blocked_bb_for_stats(base, &ust, clearable_masks)
@@ -289,16 +305,30 @@ impl DpBaseEntry {
                 self.exceeded_unit_cap = true;
                 continue;
             }
-            let est = base.effective_stats_at(c);
-            let dur = base.unit_dur_at(c);
+            let (est, absorb, has_undying, soul_catcher, has_taunt, has_sticky, doomed) =
+                if has_any_dur {
+                    let dur = base.unit_dur_at(c);
+                    (
+                        base.effective_stats_at(c),
+                        dur.absorb_count(),
+                        dur.has_undying(),
+                        dur.soul_catcher_count(),
+                        dur.has_taunt(),
+                        dur.has_sticky(),
+                        dur.doom_count() > 0,
+                    )
+                } else {
+                    let Some((_, eu)) = base.piece_at(c) else {
+                        continue;
+                    };
+                    (base.stats_for(1 - me, eu), 0, false, 0, false, false, false)
+                };
             let init_dmg = base.damage_on(c);
             let ei = self.ne;
             self.enemy_idx[c as usize] = ei as u8;
             if est.necromancer {
                 self.enemy_necro_idx = Some(ei);
             }
-            let absorb = dur.absorb_count();
-            let doomed = dur.doom_count() > 0;
             if me == 0
                 && (init_dmg > 0
                     || est.necromancer
@@ -314,10 +344,10 @@ impl DpBaseEntry {
                 persistent: est.persistent,
                 necro: est.necromancer,
                 absorb,
-                has_undying: dur.has_undying(),
-                soul_catcher: dur.soul_catcher_count(),
-                has_taunt: dur.has_taunt(),
-                has_sticky: dur.has_sticky(),
+                has_undying,
+                soul_catcher,
+                has_taunt,
+                has_sticky,
                 doomed,
                 fixed_fate: None,
                 fix_idx: u32::MAX,
@@ -1053,6 +1083,7 @@ struct FriendInfo {
     speed: u8,
     range: u8,
     lumbering: bool,
+    flying: bool,
     necro: bool,
     can_move: bool,
     can_attack: bool,
@@ -1073,6 +1104,7 @@ impl Default for FriendInfo {
             speed: 0,
             range: 0,
             lumbering: false,
+            flying: false,
             necro: false,
             can_move: false,
             can_attack: false,
@@ -1134,6 +1166,9 @@ struct ParsedQuery {
     ne: usize,
     friend_idx: [u8; NUM_CELLS],
     enemy_idx: [u8; NUM_CELLS],
+    fixed_dest_bb: Bb,
+    fixed_stay_bb: Bb,
+    stay_enemies_bb: Bb,
     has_not_fixes: bool,
     has_move_exile: bool,
     all_fates_fixed: bool,
@@ -1152,6 +1187,9 @@ impl ParsedQuery {
             ne: 0,
             friend_idx: [NO_CELL; NUM_CELLS],
             enemy_idx: [NO_CELL; NUM_CELLS],
+            fixed_dest_bb: 0,
+            fixed_stay_bb: 0,
+            stay_enemies_bb: 0,
             has_not_fixes: false,
             has_move_exile: false,
             all_fates_fixed: true,
@@ -1177,6 +1215,9 @@ impl ParsedQuery {
         self.ne = db.ne;
         self.friend_idx = db.friend_idx;
         self.enemy_idx = db.enemy_idx;
+        self.fixed_dest_bb = 0;
+        self.fixed_stay_bb = 0;
+        self.stay_enemies_bb = 0;
         self.has_not_fixes = false;
         self.has_move_exile = false;
         self.all_fates_fixed = true;
@@ -1208,6 +1249,9 @@ impl ParsedQuery {
         self.ne = 0;
         self.friend_idx = [NO_CELL; NUM_CELLS];
         self.enemy_idx = [NO_CELL; NUM_CELLS];
+        self.fixed_dest_bb = 0;
+        self.fixed_stay_bb = 0;
+        self.stay_enemies_bb = 0;
         self.has_not_fixes = false;
         self.has_move_exile = false;
         self.all_fates_fixed = true;
@@ -1217,6 +1261,7 @@ impl ParsedQuery {
         self.dp_base = None;
         let me = base.side;
         let spells_ref = base.spells.as_deref();
+        let has_any_dur = base.spells_enabled && spells_ref.is_some_and(|sp| sp.has_any_dur);
         for c in cells(base.side_bb(me)) {
             let Some((_, unit)) = base.piece_at(c) else {
                 continue;
@@ -1225,7 +1270,11 @@ impl ParsedQuery {
                 self.exceeded_unit_cap = true;
                 continue;
             }
-            let ust = base.unsticky_stats_at(c);
+            let ust = if has_any_dur {
+                base.unsticky_stats_at(c)
+            } else {
+                base.stats_for(me, unit)
+            };
             let fi = self.nf;
             self.friend_idx[c as usize] = fi as u8;
             let lat = spells_ref.map_or(NO_CELL, |sp| sp.last_attack_target[c as usize]);
@@ -1234,6 +1283,7 @@ impl ParsedQuery {
                 speed: ust.speed,
                 range: ust.range,
                 lumbering: ust.lumbering,
+                flying: ust.flying,
                 necro: ust.necromancer,
                 can_move: base.can_move_piece(c),
                 can_attack: base.can_attack_piece(c, unit),
@@ -1253,8 +1303,24 @@ impl ParsedQuery {
                 self.exceeded_unit_cap = true;
                 continue;
             }
-            let est = base.effective_stats_at(c);
-            let dur = base.unit_dur_at(c);
+            let (est, absorb, has_undying, soul_catcher, has_taunt, has_sticky, doomed) =
+                if has_any_dur {
+                    let dur = base.unit_dur_at(c);
+                    (
+                        base.effective_stats_at(c),
+                        dur.absorb_count(),
+                        dur.has_undying(),
+                        dur.soul_catcher_count(),
+                        dur.has_taunt(),
+                        dur.has_sticky(),
+                        dur.doom_count() > 0,
+                    )
+                } else {
+                    let Some((_, eu)) = base.piece_at(c) else {
+                        continue;
+                    };
+                    (base.stats_for(1 - me, eu), 0, false, 0, false, false, false)
+                };
             let ei = self.ne;
             self.enemy_idx[c as usize] = ei as u8;
             if est.necromancer {
@@ -1267,12 +1333,12 @@ impl ParsedQuery {
                 ward: est.ward,
                 persistent: est.persistent,
                 necro: est.necromancer,
-                absorb: dur.absorb_count(),
-                has_undying: dur.has_undying(),
-                soul_catcher: dur.soul_catcher_count(),
-                has_taunt: dur.has_taunt(),
-                has_sticky: dur.has_sticky(),
-                doomed: dur.doom_count() > 0,
+                absorb,
+                has_undying,
+                soul_catcher,
+                has_taunt,
+                has_sticky,
+                doomed,
                 fixed_fate: None,
                 fix_idx: u32::MAX,
             };
@@ -1289,6 +1355,11 @@ impl ParsedQuery {
     }
 
     fn apply_fixes_in_place(&mut self, fixes: &[Fix]) -> Result<(), Vec<Fix>> {
+        let mut n_fates_fixed = 0usize;
+        let mut n_moves_fixed = 0usize;
+        let mut fixed_dest_bb: Bb = 0;
+        let mut fixed_stay_bb: Bb = 0;
+        let mut stay_enemies_bb: Bb = 0;
         for (idx, &f) in fixes.iter().enumerate() {
             match f {
                 Fix::Fate { cell, t } => {
@@ -1306,6 +1377,10 @@ impl ParsedQuery {
                             } else {
                                 e.fixed_fate = Some(t);
                                 e.fix_idx = idx as u32;
+                                n_fates_fixed += 1;
+                                if t == TARGET_STAY {
+                                    stay_enemies_bb |= bit(cell);
+                                }
                             }
                         }
                     }
@@ -1323,13 +1398,22 @@ impl ParsedQuery {
                             } else {
                                 fr.fixed_move = Some(kn);
                                 fr.fix_idx = idx as u32;
+                                n_moves_fixed += 1;
                                 if kn == MOVE_EXILE {
                                     self.has_move_exile = true;
                                     fr.fixed_dest = NO_CELL;
                                 } else if kn == 0 {
                                     fr.fixed_dest = cell;
+                                    let b = bit(cell);
+                                    fixed_dest_bb |= b;
+                                    fixed_stay_bb |= b;
                                 } else if let Some(d) = move_dest_opt(cell as usize, kn) {
-                                    fr.fixed_dest = d as u8;
+                                    let d8 = d as u8;
+                                    fr.fixed_dest = d8;
+                                    fixed_dest_bb |= bit(d8);
+                                    if d8 == cell {
+                                        fixed_stay_bb |= bit(cell);
+                                    }
                                 } else {
                                     return Err(vec![f]);
                                 }
@@ -1389,18 +1473,11 @@ impl ParsedQuery {
             }
         }
 
-        for ei in 0..self.ne {
-            if self.enemies[ei].fixed_fate.is_none() {
-                self.all_fates_fixed = false;
-                break;
-            }
-        }
-        for fi in 0..self.nf {
-            if self.friends[fi].fixed_move.is_none() {
-                self.all_moves_fixed = false;
-                break;
-            }
-        }
+        self.fixed_dest_bb = fixed_dest_bb;
+        self.fixed_stay_bb = fixed_stay_bb;
+        self.stay_enemies_bb = stay_enemies_bb;
+        self.all_fates_fixed = n_fates_fixed == self.ne;
+        self.all_moves_fixed = n_moves_fixed == self.nf;
         Ok(())
     }
 }
@@ -1781,27 +1858,36 @@ fn try_solve_direct_inner_parsed(
 
     // ── Stage 2+3 UNIFIED: First-Class Partial & Complete Exact Solver ───────────────────────
     if !q.has_not_fixes {
-        // Compute targets `T` (fixed `TARGET_UNSUMMON` then fixed `TARGET_KILL`).
+        // Compute targets `T` (fixed `TARGET_UNSUMMON` then fixed `TARGET_KILL`) and `base_e_fate` in 1 pass.
         let mut targets = [TargetInfo::default(); MAX_DIRECT_TARGETS];
+        let mut kill_eis = [0usize; MAX_DIRECT_TARGETS];
         let mut m = 0usize;
+        let mut n_kill = 0usize;
         let mut exceeded_targets = false;
+        let mut base_e_fate = [TARGET_STAY; MAX_UNITS];
         for ei in 0..q.ne {
-            if q.enemies[ei].fixed_fate == Some(TARGET_UNSUMMON) {
-                if m >= MAX_DIRECT_TARGETS {
+            let e = &q.enemies[ei];
+            let fate = e.fixed_fate.unwrap_or(TARGET_STAY);
+            base_e_fate[ei] = fate;
+            if fate == TARGET_UNSUMMON {
+                if m + n_kill >= MAX_DIRECT_TARGETS {
                     exceeded_targets = true;
-                    break;
+                } else {
+                    targets[m] = target_info_from_enemy(e, TARGET_UNSUMMON);
+                    m += 1;
                 }
-                targets[m] = target_info_from_enemy(&q.enemies[ei], TARGET_UNSUMMON);
-                m += 1;
+            } else if fate == TARGET_KILL {
+                if m + n_kill >= MAX_DIRECT_TARGETS {
+                    exceeded_targets = true;
+                } else {
+                    kill_eis[n_kill] = ei;
+                    n_kill += 1;
+                }
             }
         }
         let n_uns = m;
-        for ei in 0..q.ne {
-            if q.enemies[ei].fixed_fate == Some(TARGET_KILL) {
-                if m >= MAX_DIRECT_TARGETS {
-                    exceeded_targets = true;
-                    break;
-                }
+        if !exceeded_targets {
+            for &ei in &kill_eis[..n_kill] {
                 targets[m] = target_info_from_enemy(&q.enemies[ei], TARGET_KILL);
                 m += 1;
             }
@@ -1837,10 +1923,6 @@ fn try_solve_direct_inner_parsed(
             }
 
             // Build witness targets (fixed targets + any open enemy occupied by a fixed mover).
-            let mut base_e_fate = [TARGET_STAY; MAX_UNITS];
-            for ei in 0..q.ne {
-                base_e_fate[ei] = q.enemies[ei].fixed_fate.unwrap_or(TARGET_STAY);
-            }
             let (wit_targets, wit_m, wit_n_uns, wit_e_fate) =
                 if n_extra_open > 0 && m + n_extra_open <= MAX_DIRECT_TARGETS {
                     pack_extra_open_targets(
@@ -2995,20 +3077,11 @@ fn compute_friend_atk_hexes_into(
     atk_hexes: &mut [Bb; MAX_UNITS],
     cat1c_hexes: &mut [Bb; MAX_UNITS],
 ) {
-    let mut fixed_dest_bb: Bb = 0;
-    let mut fixed_stay_bb: Bb = 0;
-    if !ignore_fixed_moves {
-        for fi in 0..q.nf {
-            if let Some(k) = q.friends[fi].fixed_move {
-                if k != MOVE_EXILE && q.friends[fi].fixed_dest != NO_CELL {
-                    fixed_dest_bb |= bit(q.friends[fi].fixed_dest);
-                    if q.friends[fi].fixed_dest == q.friends[fi].cell {
-                        fixed_stay_bb |= bit(q.friends[fi].cell);
-                    }
-                }
-            }
-        }
-    }
+    let (fixed_dest_bb, fixed_stay_bb) = if ignore_fixed_moves {
+        (0u128, 0u128)
+    } else {
+        (q.fixed_dest_bb, q.fixed_stay_bb)
+    };
 
     let owned_dp_base: Option<Rc<DpBaseEntry>> = match q.dp_base.as_deref() {
         Some(db) if db.clearable_masks == clearable_masks => None,
@@ -3018,6 +3091,8 @@ fn compute_friend_atk_hexes_into(
     let dp_base_ref: Option<&DpBaseEntry> = owned_dp_base
         .as_deref()
         .or_else(|| q.dp_base.as_deref().filter(|db| db.clearable_masks == clearable_masks));
+    let no_tb = dp_base_ref.is_none() && clearable_masks <= 1 && !base.has_any_terrain_or_blockade();
+    let water = base.water;
 
     for fi in 0..q.nf {
         let fr = &q.friends[fi];
@@ -3051,7 +3126,8 @@ fn compute_friend_atk_hexes_into(
                     } else {
                         fixed_dest_bb
                     };
-                    let stay_b = if has(excl, fr.cell) { 0 } else { bit(fr.cell) };
+                    let b_cell = bit(fr.cell);
+                    let stay_b = if (excl & b_cell) != 0 { 0 } else { b_cell };
                     if fr.lumbering || !fr.can_move || fr.speed == 0 {
                         stay_b
                     } else if let Some(fr_r) = dp_base_ref
@@ -3066,34 +3142,48 @@ fn compute_friend_atk_hexes_into(
                             fr_r.move_reach_empty & !excl & !stay_enemies_bb
                         } else {
                             let pass = fr_r.pass_empty & !stay_enemies_bb;
-                            reachable(bit(fr.cell), fr.speed, pass)
-                                & !bit(fr.cell)
-                                & !fr_r.blocked_enter
+                            let r_bb = if fr.speed == 2 {
+                                let s1 = dilate(b_cell) & pass;
+                                s1 | (dilate(s1) & pass)
+                            } else {
+                                reachable(b_cell, fr.speed, pass)
+                            };
+                            r_bb & !b_cell & !excl
+                        };
+                        stay_b | moves
+                    } else if no_tb {
+                        let moves = if fr.flying {
+                            flying_reach_ball(fr.cell, fr.speed)
+                                & !b_cell
                                 & !excl
                                 & !stay_enemies_bb
+                        } else if fr.speed == 1 {
+                            dilate(b_cell) & !water & !excl & !stay_enemies_bb
+                        } else {
+                            let pass = FULL & !(water | stay_enemies_bb);
+                            let r_bb = if fr.speed == 2 {
+                                let s1 = dilate(b_cell) & pass;
+                                s1 | (dilate(s1) & pass)
+                            } else {
+                                reachable(b_cell, fr.speed, pass)
+                            };
+                            r_bb & !b_cell & !excl
                         };
                         stay_b | moves
                     } else {
                         let ust = base.unsticky_stats_at(fr.cell);
-                        let (pass, blocked_enter) = if clearable_masks <= 1 {
-                            (
-                                base.passable_bb_for_stats(&ust, stay_enemies_bb),
-                                base.blocked_enter_bb_for_stats(&ust),
-                            )
+                        let blocked_enter = if clearable_masks <= 1 {
+                            base.blocked_enter_bb_for_stats(&ust)
                         } else {
-                            (
-                                un_clearable_passable_bb_for_stats(
-                                    base,
-                                    &ust,
-                                    stay_enemies_bb,
-                                    clearable_masks,
-                                ),
-                                un_clearable_blocked_bb_for_stats(base, &ust, clearable_masks),
-                            )
+                            un_clearable_blocked_bb_for_stats(base, &ust, clearable_masks)
                         };
-                        let moves = reachable(bit(fr.cell), ust.speed, pass)
-                            & !bit(fr.cell)
-                            & !blocked_enter
+                        let pass = if ust.flying {
+                            FULL & !blocked_enter
+                        } else {
+                            FULL & !(stay_enemies_bb | blocked_enter)
+                        };
+                        let moves = reachable(b_cell, ust.speed, pass)
+                            & !b_cell
                             & !excl
                             & !stay_enemies_bb;
                         stay_b | moves
@@ -3178,8 +3268,13 @@ fn stage0c_spell_hall_refute(
         &mut atk_default,
         &mut c1c_default,
     );
+    let b3_arm_default = (prof.k_1c > 0).then(|| compute_hall_b3_arm_tables(base, prof, q, &c1c_default));
 
-    let check_subset_with = |sub_eis: &[usize], atk_h: &[Bb; MAX_UNITS], c1c_h: &[Bb; MAX_UNITS]| -> bool {
+    let check_subset_with = |sub_eis: &[usize],
+                             atk_h: &[Bb; MAX_UNITS],
+                             c1c_h: &[Bb; MAX_UNITS],
+                             b3_arm: Option<&HallB3ArmTables>|
+     -> bool {
         let mode_a = spell_hall_mode_ok(
             base,
             prof,
@@ -3187,6 +3282,7 @@ fn stage0c_spell_hall_refute(
             sub_eis,
             atk_h,
             c1c_h,
+            b3_arm,
             prof.base_inf,
             prof.phi_0,
         );
@@ -3201,6 +3297,7 @@ fn stage0c_spell_hall_refute(
                 sub_eis,
                 atk_h,
                 c1c_h,
+                b3_arm,
                 true,
                 prof.phi_0 - 1,
             );
@@ -3221,13 +3318,14 @@ fn stage0c_spell_hall_refute(
             &mut atk_h,
             &mut c1c_h,
         );
-        check_subset_with(sub_eis, &atk_h, &c1c_h)
+        let b3_arm = (prof.k_1c > 0).then(|| compute_hall_b3_arm_tables(base, prof, q, &c1c_h));
+        check_subset_with(sub_eis, &atk_h, &c1c_h, b3_arm.as_ref())
     };
 
     // 1. Check singletons first (instant 1-target minimal core!).
     let mut failing_sub: Option<Vec<usize>> = None;
     for &ei in &fixed_t[..nt] {
-        if !check_subset_with(&[ei], &atk_default, &c1c_default) {
+        if !check_subset_with(&[ei], &atk_default, &c1c_default, b3_arm_default.as_ref()) {
             failing_sub = Some(vec![ei]);
             break;
         }
@@ -3237,14 +3335,26 @@ fn stage0c_spell_hall_refute(
         if nt <= 4 {
             'pairs: for i in 0..nt {
                 for j in (i + 1)..nt {
-                    if !check_subset_with(&[fixed_t[i], fixed_t[j]], &atk_default, &c1c_default) {
+                    if !check_subset_with(
+                        &[fixed_t[i], fixed_t[j]],
+                        &atk_default,
+                        &c1c_default,
+                        b3_arm_default.as_ref(),
+                    ) {
                         failing_sub = Some(vec![fixed_t[i], fixed_t[j]]);
                         break 'pairs;
                     }
                 }
             }
         }
-        if failing_sub.is_none() && !check_subset_with(&fixed_t[..nt], &atk_default, &c1c_default) {
+        if failing_sub.is_none()
+            && !check_subset_with(
+                &fixed_t[..nt],
+                &atk_default,
+                &c1c_default,
+                b3_arm_default.as_ref(),
+            )
+        {
             failing_sub = Some(fixed_t[..nt].to_vec());
         }
     }
@@ -3286,6 +3396,56 @@ fn stage0c_spell_hall_refute(
     Some(fixes.to_vec())
 }
 
+struct HallB3ArmTables {
+    arm_once: [Bb; MAX_UNITS],
+    arm_twice: [Bb; MAX_UNITS],
+    can_arm_mask: [u64; MAX_UNITS],
+}
+
+fn compute_hall_b3_arm_tables(
+    base: &MinionsState,
+    prof: &CombatSpellProfile,
+    q: &ParsedQuery,
+    cat1c_hexes: &[Bb; MAX_UNITS],
+) -> HallB3ArmTables {
+    let mut arm_once = [0u128; MAX_UNITS];
+    let mut arm_twice = [0u128; MAX_UNITS];
+    let mut can_arm_mask = [0u64; MAX_UNITS];
+    let enemies_bb = base.side_bb(1);
+    for fi in 0..q.nf {
+        let c1c = cat1c_hexes[fi];
+        if c1c == 0 {
+            continue;
+        }
+        let fr = &q.friends[fi];
+        if fr.already_attacked {
+            arm_once[fi] = c1c;
+            continue;
+        }
+        let near_enemies = attack_zone_bb(c1c, fr.range) & enemies_bb;
+        let mut once = 0u128;
+        let mut twice = 0u128;
+        let mut cmask = 0u64;
+        for ec1 in cells(near_enemies) {
+            let ei1 = q.enemy_idx[ec1 as usize] as usize;
+            if ei1 < q.ne && friend_can_arm_b3_on_enemy(prof, q, fi, ei1) {
+                cmask |= 1u64 << ei1;
+                let r1 = attack_ring(ec1, fr.range) & c1c;
+                twice |= once & r1;
+                once |= r1;
+            }
+        }
+        arm_once[fi] = once;
+        arm_twice[fi] = twice;
+        can_arm_mask[fi] = cmask;
+    }
+    HallB3ArmTables {
+        arm_once,
+        arm_twice,
+        can_arm_mask,
+    }
+}
+
 /// Evaluate one `(inf, phi)` mode of the sound extended `SpellHallBound` on enemy subset `sub_eis`.
 #[allow(clippy::too_many_arguments)]
 fn spell_hall_mode_ok(
@@ -3295,6 +3455,7 @@ fn spell_hall_mode_ok(
     sub_eis: &[usize],
     atk_hexes: &[Bb; MAX_UNITS],
     cat1c_hexes: &[Bb; MAX_UNITS],
+    b3_arm: Option<&HallB3ArmTables>,
     inf: bool,
     phi_budget: i32,
 ) -> bool {
@@ -3338,44 +3499,7 @@ fn spell_hall_mode_ok(
     let mut sc1_doom_phi = 0i32;
 
     let rep_extra = usize::from(prof.k_rep);
-
-    // Precompute O(1) per-friend static B3 arming bitboards (`arm_once`, `arm_twice`, `can_arm_mask`)
-    // BEFORE iterating `sub_eis`: turns `O(sub_eis * nf * ne)` `static_b3_arm_hexes` scans into
-    // `O(nf * local_enemies)` with 100% bit-exact equivalence!
-    let mut arm_once = [0u128; MAX_UNITS];
-    let mut arm_twice = [0u128; MAX_UNITS];
-    let mut can_arm_mask = [0u64; MAX_UNITS];
-    let has_b3 = prof.k_1c > 0;
-    if has_b3 {
-        let enemies_bb = base.side_bb(1);
-        for fi in 0..q.nf {
-            let c1c = cat1c_hexes[fi];
-            if c1c == 0 {
-                continue;
-            }
-            let fr = &q.friends[fi];
-            if fr.already_attacked {
-                arm_once[fi] = c1c;
-                continue;
-            }
-            let near_enemies = attack_zone_bb(c1c, fr.range) & enemies_bb;
-            let mut once = 0u128;
-            let mut twice = 0u128;
-            let mut cmask = 0u64;
-            for ec1 in cells(near_enemies) {
-                let ei1 = q.enemy_idx[ec1 as usize] as usize;
-                if ei1 < q.ne && friend_can_arm_b3_on_enemy(prof, q, fi, ei1) {
-                    cmask |= 1u64 << ei1;
-                    let r1 = attack_ring(ec1, fr.range) & !bit(ec1) & c1c;
-                    twice |= once & r1;
-                    once |= r1;
-                }
-            }
-            arm_once[fi] = once;
-            arm_twice[fi] = twice;
-            can_arm_mask[fi] = cmask;
-        }
-    }
+    let has_b3 = b3_arm.is_some();
 
     for &ei in sub_eis {
         let e = &q.enemies[ei];
@@ -3398,7 +3522,7 @@ fn spell_hall_mode_ok(
                 continue;
             }
             let fr = &q.friends[fi];
-            let ring = attack_ring(e.cell, fr.range) & !bit(e.cell);
+            let ring = attack_ring(e.cell, fr.range);
             if (atk_h & ring) != 0 {
                 any_reaches = true;
                 e_atk_mask |= 1u64 << fi;
@@ -3414,24 +3538,27 @@ fn spell_hall_mode_ok(
                     _ => {}
                 }
             }
-            if (c1c & ring) != 0 && ((!fr.necro && !e_non_necro_b3) || (fr.necro && !e_necro_um)) {
-                let armed_h = if fr.already_attacked {
-                    if fr.last_attack_target != e.cell {
-                        c1c
+            if let Some(arm) = b3_arm {
+                if (c1c & ring) != 0
+                    && ((!fr.necro && !e_non_necro_b3) || (fr.necro && !e_necro_um))
+                {
+                    let armed_h = if fr.already_attacked {
+                        if fr.last_attack_target != e.cell {
+                            c1c
+                        } else {
+                            static_b3_arm_hexes(prof, q, fi, c1c, e.cell)
+                        }
+                    } else if (arm.can_arm_mask[fi] & (1u64 << ei)) != 0 {
+                        (arm.arm_once[fi] & !ring) | arm.arm_twice[fi]
                     } else {
-                        static_b3_arm_hexes(prof, q, fi, c1c, e.cell)
-                    }
-                } else if (can_arm_mask[fi] & (1u64 << ei)) != 0 {
-                    (arm_once[fi] & !ring) | arm_twice[fi]
-                } else {
-                    arm_once[fi]
-                };
-                if (armed_h & ring) != 0 {
-                    if !fr.necro {
-                        e_non_necro_b3 = true;
-                    } else if (armed_h & (attack_ring(e.cell, fr.range.min(1)) & !bit(e.cell))) != 0
-                    {
-                        e_necro_um = true;
+                        arm.arm_once[fi]
+                    };
+                    if (armed_h & ring) != 0 {
+                        if !fr.necro {
+                            e_non_necro_b3 = true;
+                        } else if (armed_h & attack_ring(e.cell, fr.range.min(1))) != 0 {
+                            e_necro_um = true;
+                        }
                     }
                 }
             }
@@ -3642,6 +3769,7 @@ fn spell_hall_mode_ok(
     }
 
     // Unit supply & crit bonus pool across `union_atk_mask`.
+    let need_crit_pool = prof.hand_crit > 0;
     let mut d_unit: u16 = 0;
     let mut crit_bonuses = [0u16; 64];
     let mut n_crit = 0usize;
@@ -3674,19 +3802,25 @@ fn spell_hall_mode_ok(
             Attack::Damage(_) if fr.flurry => {
                 let g = u16::from(fr.rem_cap);
                 d_unit = d_unit.saturating_add(g);
-                push_c(g);
+                if need_crit_pool {
+                    push_c(g);
+                }
             }
             Attack::Damage(d) => {
                 let g = u16::from(d);
                 d_unit = d_unit.saturating_add(g);
-                push_c(g);
+                if need_crit_pool {
+                    push_c(g);
+                }
             }
             Attack::Unsummon(_) => {
                 if (pers_atk_mask & (1u64 << fi)) != 0 {
                     let cap = fr.rem_cap;
                     d_unit = d_unit.saturating_add(u16::from(cap));
-                    for _ in 0..cap {
-                        push_c(1);
+                    if need_crit_pool {
+                        for _ in 0..cap {
+                            push_c(1);
+                        }
                     }
                 }
             }
@@ -3700,30 +3834,32 @@ fn spell_hall_mode_ok(
     }
 
     // Cat 1c crit strike bonuses (`Sunder` +2, `Cleave` +1, `IntoTheVoid`/`UnholyMight` vs pers +1).
-    if any_non_necro_b3 {
-        if prof.hand_sunder > 0 {
-            for _ in 0..(usize::from(prof.hand_sunder) + rep_extra).min(4) {
-                push_c(2);
+    if need_crit_pool {
+        if any_non_necro_b3 {
+            if prof.hand_sunder > 0 {
+                for _ in 0..(usize::from(prof.hand_sunder) + rep_extra).min(4) {
+                    push_c(2);
+                }
+            }
+            if prof.hand_cleave > 0 {
+                for _ in 0..(usize::from(prof.hand_cleave) + rep_extra).min(4) {
+                    push_c(1);
+                }
             }
         }
-        if prof.hand_cleave > 0 {
-            for _ in 0..(usize::from(prof.hand_cleave) + rep_extra).min(4) {
+        if any_non_necro_b3_pers && prof.hand_itv > 0 {
+            for _ in 0..(usize::from(prof.hand_itv) + rep_extra).min(4) {
                 push_c(1);
             }
         }
-    }
-    if any_non_necro_b3_pers && prof.hand_itv > 0 {
-        for _ in 0..(usize::from(prof.hand_itv) + rep_extra).min(4) {
-            push_c(1);
+        if any_necro_um_pers && prof.hand_um > 0 {
+            for _ in 0..(usize::from(prof.hand_um) + rep_extra).min(4) {
+                push_c(1);
+            }
         }
-    }
-    if any_necro_um_pers && prof.hand_um > 0 {
-        for _ in 0..(usize::from(prof.hand_um) + rep_extra).min(4) {
-            push_c(1);
+        if n_crit > 1 {
+            crit_bonuses[..n_crit].sort_unstable_by(|a, b| b.cmp(a));
         }
-    }
-    if n_crit > 1 {
-        crit_bonuses[..n_crit].sort_unstable_by(|a, b| b.cmp(a));
     }
 
     // 1D 0-1 + multiple-choice `Phi`-Knapsack DP (`O(|H| * Phi)` on stack).
@@ -3732,16 +3868,15 @@ fn spell_hall_mode_ok(
     let mut dp = [0u16; PHI_CAP + 1];
 
     let apply_item = |dp: &mut [u16; PHI_CAP + 1], cost: i32, gain: u16| {
-        if gain == 0 || cost < 0 {
+        if gain == 0 || cost <= 0 {
             return;
         }
         let c = cost as usize;
         if c > cap {
             return;
         }
-        let prev = *dp;
-        for p in c..=cap {
-            let v = prev[p - c].saturating_add(gain);
+        for p in (c..=cap).rev() {
+            let v = dp[p - c].saturating_add(gain);
             if v > dp[p] {
                 dp[p] = v;
             }
@@ -5105,6 +5240,8 @@ struct CoupledAttacker {
     nsig: u8,
     /// Union of all signatures (for fast suffix upper-bound pruning).
     union_mask: u8,
+    /// Subset of `union_mask` targets where a single strike takes the bounce / unsummon-chip branch.
+    bounce_or_uns_chip_mask: u8,
     is_flurry: bool,
     is_uns: bool,
     dmg: u8,
@@ -5122,6 +5259,7 @@ impl Default for CoupledAttacker {
             sigs: [0; MAX_SIGS],
             nsig: 0,
             union_mask: 0,
+            bounce_or_uns_chip_mask: 0,
             is_flurry: false,
             is_uns: false,
             dmg: 0,
@@ -5227,6 +5365,25 @@ struct B3RelaxInfo {
     /// Union of all single-attack (`!already_attacked && rem_cap == 1`) B3 casters across
     /// targets `0..m`: kept in `coupled` (not degree-1 folded) with 2-way attack vs reserve-for-B3.
     single_b3_casters_mask: u64,
+}
+
+impl B3RelaxInfo {
+    #[inline]
+    fn reset(&mut self, m: usize) {
+        for ti in 0..m {
+            self.non_necro_ok[ti] = false;
+            self.necro_um_ok[ti] = false;
+            self.can_bounce[ti] = false;
+            self.can_chip_uns[ti] = false;
+            self.can_dmg[ti] = false;
+            self.max_nn_b3[ti] = 0;
+            self.max_um[ti] = 0;
+            self.nn_casters_mask[ti] = 0;
+            self.um_casters_mask[ti] = 0;
+        }
+        self.multi_mask = 0;
+        self.single_b3_casters_mask = 0;
+    }
 }
 
 const EMPTY_B3_RELAX: B3RelaxInfo = B3RelaxInfo {
@@ -5369,11 +5526,32 @@ struct ZoneDeg1Extra {
 struct ZoneDispChargeCfg {
     min_stay_eff_ward: u8,
     target_eff_ward: [u8; MAX_DIRECT_TARGETS],
-    target_zone_1cast_bb: [Bb; MAX_DIRECT_TARGETS],
+    target_zone_1cast_excl_bb: [Bb; MAX_DIRECT_TARGETS],
     deg1_z1_union: [Bb; MAX_DIRECT_TARGETS],
     b3_1cast_ok: [bool; MAX_DIRECT_TARGETS],
     static_b3: B3RelaxInfo,
     deg1: ZoneDeg1Extra,
+}
+
+impl ZoneDispChargeCfg {
+    #[inline]
+    fn reset(&mut self, m: usize) {
+        self.min_stay_eff_ward = 0;
+        self.static_b3.reset(m);
+        for ti in 0..m {
+            self.target_eff_ward[ti] = 0;
+            self.target_zone_1cast_excl_bb[ti] = 0;
+            self.deg1_z1_union[ti] = 0;
+            self.b3_1cast_ok[ti] = false;
+            self.deg1.dmg[ti] = 0;
+            self.deg1.bounced[ti] = false;
+            self.deg1.chipped[ti] = false;
+            self.deg1.uns_chip_dmg[ti] = 0;
+            self.deg1.crit_top3[ti] = [0; 3];
+            self.deg1.hits_1cast[ti] = false;
+            self.deg1.fi_mask[ti] = 0;
+        }
+    }
 }
 
 /// Per-leaf static-only strike snapshot computed in `DispRelaxMode::Zone` so each target with
@@ -5419,7 +5597,7 @@ enum UnifiedOutcome {
 
 struct UnifiedSearchCtx<'a> {
     base: &'a MinionsState,
-    prof: CombatSpellProfile,
+    prof: &'a CombatSpellProfile,
     q: &'a ParsedQuery,
     fixes: &'a [Fix],
     e_fate: &'a [u8; MAX_UNITS],
@@ -5427,7 +5605,7 @@ struct UnifiedSearchCtx<'a> {
     atk_hexes: &'a [Bb; MAX_UNITS],
     fi_attack_zone: &'a [Bb; MAX_UNITS],
     static_hit_mask: &'a [u8; MAX_UNITS],
-    targets: [TargetInfo; MAX_DIRECT_TARGETS],
+    targets: &'a [TargetInfo; MAX_DIRECT_TARGETS],
     m: usize,
     n_uns: usize,
     coupled: &'a [CoupledAttacker; MAX_UNITS],
@@ -5438,6 +5616,7 @@ struct UnifiedSearchCtx<'a> {
     rem_total_dmg: &'a [u32; MAX_UNITS + 1],
     max_global_spell_dmg: u32,
     can_bounce_spell: bool,
+    any_doom_star: bool,
     b3_can_bounce_mask: u8,
     b3_can_chip_uns_mask: u8,
     b3_can_dmg_mask: u8,
@@ -5514,17 +5693,17 @@ impl LeafState {
     }
 
     #[inline]
-    fn reset(&mut self, targets: &[TargetInfo; MAX_DIRECT_TARGETS], m: usize) {
-        self.unit_dmg = [0; MAX_DIRECT_TARGETS];
+    fn reset(&mut self, targets: &[TargetInfo; MAX_DIRECT_TARGETS], m: usize, clear_used_single: bool) {
         self.bounced_mask = 0;
-        self.chipped_mask = 0;
         self.static_bounced_mask = 0;
-        self.static_chipped_mask = 0;
-        self.crit_top3 = [[0; 3]; MAX_DIRECT_TARGETS];
-        self.used_single_on_ti = [0; MAX_DIRECT_TARGETS];
         self.n_strikes = 0;
         let mut init_chip = 0u8;
         for ti in 0..m {
+            self.unit_dmg[ti] = 0;
+            self.crit_top3[ti] = [0; 3];
+            if clear_used_single {
+                self.used_single_on_ti[ti] = 0;
+            }
             if targets[ti].init_dmg > 0 {
                 init_chip |= 1u8 << ti;
             }
@@ -5599,24 +5778,45 @@ fn extract_maximal_signatures(
     is_flurry: bool,
     dmg: u8,
 ) -> ([u8; MAX_SIGS], u8, u8) {
+    let mut valid_rings = [0u128; MAX_DIRECT_TARGETS];
+    let mut hit_cells = 0u128;
+    let mut union_mask = 0u8;
+    let mut common = atk_bb;
+
+    for ti in 0..m {
+        if !target_attack_valid(&targets[ti], is_uns, is_flurry, dmg) {
+            continue;
+        }
+        let vr = atk_bb & t_rings[ti];
+        if vr != 0 {
+            valid_rings[ti] = vr;
+            hit_cells |= vr;
+            union_mask |= 1u8 << ti;
+            common &= vr;
+        }
+    }
+    if union_mask == 0 {
+        return ([0; MAX_SIGS], 0, 0);
+    }
+    if common != 0 {
+        let mut sigs = [0u8; MAX_SIGS];
+        sigs[0] = union_mask;
+        return (sigs, 1, union_mask);
+    }
+
     let mut all_masks = [0u8; 32];
     let mut n_all = 0usize;
-    let mut union_mask = 0u8;
-
-    for h in cells(atk_bb) {
+    for h in cells(hit_cells) {
+        let hb = bit(h);
         let mut mask = 0u8;
-        for ti in 0..m {
-            if !has(t_rings[ti], h) {
-                continue;
-            }
-            if target_attack_valid(&targets[ti], is_uns, is_flurry, dmg) {
+        let mut um = union_mask;
+        while um != 0 {
+            let ti = um.trailing_zeros() as usize;
+            um &= um - 1;
+            if (valid_rings[ti] & hb) != 0 {
                 mask |= 1u8 << ti;
             }
         }
-        if mask == 0 {
-            continue;
-        }
-        union_mask |= mask;
         if !all_masks[..n_all].contains(&mask) && n_all < all_masks.len() {
             all_masks[n_all] = mask;
             n_all += 1;
@@ -5734,25 +5934,24 @@ fn solve_unified_exact_with_hint(
     }
     let mut phi_offset_non_inf = 0i32;
     let mut phi_offset_inf = 0i32;
-    let mut stay_enemies_bb: Bb = 0;
-    for ei in 0..q.ne {
-        if try_realize {
+    let mut stay_enemies_bb: Bb = if try_realize {
+        let mut s = 0u128;
+        for ei in 0..q.ne {
             if e_fate[ei] == TARGET_STAY {
-                stay_enemies_bb |= bit(q.enemies[ei].cell);
+                s |= bit(q.enemies[ei].cell);
             }
-        } else if q.enemies[ei].fixed_fate == Some(TARGET_STAY) {
-            // For refutation relaxation (`!try_realize`), NEVER block hexes of open enemies
-            // (`fixed_fate == None`) because a valid completion may kill/unsummon them to clear paths!
-            stay_enemies_bb |= bit(q.enemies[ei].cell);
         }
-    }
+        s
+    } else {
+        // For refutation relaxation (`!try_realize`), NEVER block hexes of open enemies
+        // (`fixed_fate == None`) because a valid completion may kill/unsummon them to clear paths!
+        q.stay_enemies_bb
+    };
 
+    let is_static_targets = matches!(disp_relax, DispRelaxMode::None)
+        || matches!(disp_relax, DispRelaxMode::SingleCard(dr) if dr.is_forceback);
     let mut target_zone_bb = [0u128; MAX_DIRECT_TARGETS];
-    let mut target_zone_1cast_bb = [0u128; MAX_DIRECT_TARGETS];
-    for ti in 0..m {
-        target_zone_bb[ti] = bit(targets[ti].cell);
-        target_zone_1cast_bb[ti] = bit(targets[ti].cell);
-    }
+    let mut target_zone_1cast_excl_bb = [0u128; MAX_DIRECT_TARGETS];
     let mut allow_multi_trap = false;
     let mut zone_wards_opt: Option<(u8, [u8; MAX_DIRECT_TARGETS])> = None;
     let mut consumed_chipper_fi: Option<u8> = None;
@@ -5777,6 +5976,11 @@ fn solve_unified_exact_with_hint(
             stay_enemies_bb &= !bit(dr.h1);
             if try_realize && e_fate[dr.disp_ei] == TARGET_STAY {
                 stay_enemies_bb |= bit(dr.h_prime);
+            }
+            if !dr.is_forceback {
+                for ti in 0..m {
+                    target_zone_bb[ti] = bit(targets[ti].cell);
+                }
             }
             for ti in 0..m {
                 if targets[ti].cell == dr.h1 {
@@ -5811,8 +6015,10 @@ fn solve_unified_exact_with_hint(
             // Vacate all pre-hittable displaceable fixed `TARGET_STAY` enemies (open enemies and
             // fixed targets are already excluded from `stay_enemies_bb`, and NO `h'` is added!).
             stay_enemies_bb &= !*vacate_stay_bb;
-            target_zone_bb = *zone_bb;
-            target_zone_1cast_bb = *zone_1cast_bb;
+            for ti in 0..m {
+                target_zone_bb[ti] = zone_bb[ti];
+                target_zone_1cast_excl_bb[ti] = zone_1cast_bb[ti] & !bit(targets[ti].cell);
+            }
             zone_wards_opt = Some((*min_stay_eff_ward, *target_eff_ward));
             // Multiple non-lethal `Trap`s can hit the same displaced target (`#276` Item 2a).
             allow_multi_trap = true;
@@ -5879,9 +6085,6 @@ fn solve_unified_exact_with_hint(
         };
     }
 
-    let is_static_targets = matches!(disp_relax, DispRelaxMode::None)
-        || matches!(disp_relax, DispRelaxMode::SingleCard(dr) if dr.is_forceback);
-
     UNIFIED_SCRATCH.with(|cell| {
         let mut guard_opt = cell.try_borrow_mut().ok();
         let mut fallback: Option<Box<UnifiedSolveScratch>> = None;
@@ -5918,40 +6121,35 @@ fn solve_unified_exact_with_hint(
 
     let is_zone_mode = zone_wards_opt.is_some();
     if is_zone_mode {
-        *zone_charge_buf = ZoneDispChargeCfg::default();
+        zone_charge_buf.reset(m);
     }
 
-    // Precompute zone attack rings for common ranges `1..=6` so large `target_zone_bb` (`r <= 6`)
-    // never recomputes per-cell `attack_ring` loops once per friendly unit.
+    // Lazily precompute per-range target attack rings + union bitboard for `r < 7`
+    // (for BOTH static targets and disp zones!) so non-reaching friends reject in 1 bitwise AND.
     let mut range_computed = [false; 7];
-    let zone_ring_for = |ti: usize,
-                         rng: u8,
-                         cache: &mut [[Bb; MAX_DIRECT_TARGETS]; 7],
-                         done: &mut [bool; 7]|
-     -> Bb {
-        if is_static_targets {
-            let tc = targets[ti].cell;
-            return attack_ring(tc, rng) & !bit(tc);
-        }
+    let mut range_union = [0u128; 7];
+    let ensure_range = |rng: u8,
+                        cache: &mut [[Bb; MAX_DIRECT_TARGETS]; 7],
+                        unions: &mut [Bb; 7],
+                        done: &mut [bool; 7]| {
         let idx = rng as usize;
-        if idx < 7 {
-            if !done[idx] {
+        if idx < 7 && !done[idx] {
+            let mut u = 0u128;
+            if is_static_targets {
                 for k in 0..m {
-                    let mut ring = 0u128;
-                    for h in cells(target_zone_bb[k]) {
-                        ring |= attack_ring(h, rng) & !bit(h);
-                    }
-                    cache[idx][k] = ring;
+                    let r = attack_ring(targets[k].cell, rng);
+                    cache[idx][k] = r;
+                    u |= r;
                 }
-                done[idx] = true;
+            } else {
+                for k in 0..m {
+                    let r = zone_attack_ring(target_zone_bb[k], rng);
+                    cache[idx][k] = r;
+                    u |= r;
+                }
             }
-            cache[idx][ti]
-        } else {
-            let mut ring = 0u128;
-            for h in cells(target_zone_bb[ti]) {
-                ring |= attack_ring(h, rng) & !bit(h);
-            }
-            ring
+            unions[idx] = u;
+            done[idx] = true;
         }
     };
 
@@ -5978,7 +6176,7 @@ fn solve_unified_exact_with_hint(
                     } => enemy_zone_no_fb_bb[ei],
                 }
             };
-            *b3_relax_buf = B3RelaxInfo::default();
+            b3_relax_buf.reset(m);
             let has_nn_cards = prof.hand_cleave > 0 || prof.hand_sunder > 0 || prof.hand_itv > 0;
             let has_um = prof.hand_um > 0;
             let tot_nn = prof
@@ -5996,6 +6194,7 @@ fn solve_unified_exact_with_hint(
             let mut static_nn_multi = [false; MAX_DIRECT_TARGETS];
             let mut static_um_multi = [false; MAX_DIRECT_TARGETS];
             let mut any_b3_reachable = false;
+            let enemies_bb = base.side_bb(1 - base.side);
 
             for fi in 0..q.nf {
                 let c1c = cat1c_hexes[fi];
@@ -6015,19 +6214,28 @@ fn solve_unified_exact_with_hint(
                         zone_charge_buf.static_b3.multi_mask |= fi_bit;
                     }
                 }
-                // Lazily populate `e_arm_ring[0..q.ne]` ONLY if at least one target is reachable
-                // by `c1c` and needs arming; precompute `(all_arm, dup_arm)` for O(1) exclusion!
+                let b3_rng = if fr.necro { fr.range.min(1) } else { fr.range };
+                let b3_idx = b3_rng as usize;
+                if b3_idx < 7 {
+                    ensure_range(b3_rng, zone_rings_by_range, &mut range_union, &mut range_computed);
+                    if (c1c & range_union[b3_idx]) == 0 {
+                        continue;
+                    }
+                }
+                // Lazily populate `e_arm_ring` ONLY for nearby armable enemies (tracked via `armed_ei_mask`)
+                // and ONLY if at least one target is reachable by `c1c` and needs arming!
                 let mut e_arm_ready = false;
+                let mut armed_ei_mask = 0u64;
                 let mut all_arm = 0u128;
                 let mut dup_arm = 0u128;
-                let b3_rng = if fr.necro { fr.range.min(1) } else { fr.range };
                 for ti in 0..m {
-                    let ring = zone_ring_for(
-                        ti,
-                        b3_rng,
-                        zone_rings_by_range,
-                        &mut range_computed,
-                    );
+                    let ring = if b3_idx < 7 {
+                        zone_rings_by_range[b3_idx][ti]
+                    } else if is_static_targets {
+                        attack_ring(targets[ti].cell, b3_rng)
+                    } else {
+                        zone_attack_ring(target_zone_bb[ti], b3_rng)
+                    };
                     if (c1c & ring) == 0 {
                         continue;
                     }
@@ -6036,35 +6244,47 @@ fn solve_unified_exact_with_hint(
                         c1c
                     } else {
                         if !e_arm_ready {
-                            for ei1 in 0..q.ne {
-                                let can_arm = if fr.already_attacked {
-                                    true
-                                } else {
-                                    friend_can_arm_b3_on_enemy(&prof, q, fi, ei1)
-                                };
-                                let r = if can_arm {
-                                    if is_static_targets {
-                                        let ec1 = q.enemies[ei1].cell;
-                                        attack_ring(ec1, fr.range) & !bit(ec1)
-                                    } else {
-                                        zone_attack_ring(enemy_zone_bb_at(ei1), fr.range)
+                            let c1c_ring = zone_attack_ring(c1c, fr.range);
+                            if is_static_targets {
+                                for ec1 in cells(c1c_ring & enemies_bb) {
+                                    let ei1 = q.enemy_idx[ec1 as usize] as usize;
+                                    if ei1 < q.ne
+                                        && (fr.already_attacked
+                                            || friend_can_arm_b3_on_enemy(&prof, q, fi, ei1))
+                                    {
+                                        let r = attack_ring(ec1, fr.range) & c1c;
+                                        e_arm_ring[ei1] = r;
+                                        armed_ei_mask |= 1u64 << ei1;
+                                        dup_arm |= all_arm & r;
+                                        all_arm |= r;
                                     }
-                                } else {
-                                    0
-                                };
-                                e_arm_ring[ei1] = r;
-                                dup_arm |= all_arm & r;
-                                all_arm |= r;
+                                }
+                            } else {
+                                for ei1 in 0..q.ne {
+                                    let ez = enemy_zone_bb_at(ei1);
+                                    let ez_hit = ez & c1c_ring;
+                                    if ez_hit == 0 {
+                                        continue;
+                                    }
+                                    if fr.already_attacked
+                                        || friend_can_arm_b3_on_enemy(&prof, q, fi, ei1)
+                                    {
+                                        let r = zone_attack_ring(ez_hit, fr.range) & c1c;
+                                        e_arm_ring[ei1] = r;
+                                        armed_ei_mask |= 1u64 << ei1;
+                                        dup_arm |= all_arm & r;
+                                        all_arm |= r;
+                                    }
+                                }
                             }
                             e_arm_ready = true;
                         }
                         let tc_ei = q.enemy_idx[tc as usize];
-                        let arm_bb = if tc_ei != NO_CELL {
+                        if tc_ei != NO_CELL && (armed_ei_mask & (1u64 << tc_ei)) != 0 {
                             (all_arm & !e_arm_ring[tc_ei as usize]) | dup_arm
                         } else {
                             all_arm
-                        };
-                        c1c & arm_bb
+                        }
                     };
                     if (armed_c1c & ring) == 0 {
                         continue;
@@ -6078,14 +6298,15 @@ fn solve_unified_exact_with_hint(
                         um_multi[ti] |= is_multi_caster;
                         any_b3_reachable = true;
                         if is_zone_mode {
-                            if (armed_c1c & (attack_ring(tc, b3_rng) & !bit(tc))) != 0 {
+                            if (armed_c1c & attack_ring(tc, b3_rng)) != 0 {
                                 zone_charge_buf.static_b3.necro_um_ok[ti] = true;
                                 zone_charge_buf.static_b3.um_casters_mask[ti] |= fi_bit;
                                 static_um_multi[ti] |= is_multi_caster;
                             }
                             if !zone_charge_buf.b3_1cast_ok[ti]
+                                && target_zone_1cast_excl_bb[ti] != 0
                                 && (armed_c1c
-                                    & zone_attack_ring(target_zone_1cast_bb[ti] & !bit(tc), b3_rng))
+                                    & zone_attack_ring(target_zone_1cast_excl_bb[ti], b3_rng))
                                     != 0
                             {
                                 zone_charge_buf.b3_1cast_ok[ti] = true;
@@ -6101,18 +6322,16 @@ fn solve_unified_exact_with_hint(
                         nn_multi[ti] |= is_multi_caster;
                         any_b3_reachable = true;
                         if is_zone_mode {
-                            if (armed_c1c & (attack_ring(tc, b3_rng) & !bit(tc))) != 0 {
+                            if (armed_c1c & attack_ring(tc, b3_rng)) != 0 {
                                 zone_charge_buf.static_b3.non_necro_ok[ti] = true;
                                 zone_charge_buf.static_b3.nn_casters_mask[ti] |= fi_bit;
                                 static_nn_casters[ti] = static_nn_casters[ti].saturating_add(1);
                                 static_nn_multi[ti] |= is_multi_caster;
                             }
                             if !zone_charge_buf.b3_1cast_ok[ti]
+                                && target_zone_1cast_excl_bb[ti] != 0
                                 && (armed_c1c
-                                    & zone_attack_ring(
-                                        target_zone_1cast_bb[ti] & !bit(tc),
-                                        b3_rng,
-                                    ))
+                                    & zone_attack_ring(target_zone_1cast_excl_bb[ti], b3_rng))
                                     != 0
                             {
                                 zone_charge_buf.b3_1cast_ok[ti] = true;
@@ -6200,7 +6419,7 @@ fn solve_unified_exact_with_hint(
     }
 
     // Build collapsed attacker graph and fold degree-1 single-attack friends.
-    leaf.reset(&targets, m);
+    leaf.reset(&targets, m, has_b3_relax);
     let mut nc = 0usize;
     let cuts_on = w35_cuts_enabled();
     let single_b3_mask = if cuts_on {
@@ -6223,70 +6442,65 @@ fn solve_unified_exact_with_hint(
             Attack::Damage(v) => (false, fr.flurry, v),
             Attack::Unsummon(_) => (true, false, 1),
         };
+        let r_idx = fr.range as usize;
+        if r_idx < 7 {
+            ensure_range(fr.range, zone_rings_by_range, &mut range_union, &mut range_computed);
+            if (ah & range_union[r_idx]) == 0 {
+                continue;
+            }
+        }
         let is_multi = is_flurry || (is_uns && fr.rem_cap > 1);
 
-        let (sigs, nsig, union_mask) = if is_multi && ah.count_ones() > 1 {
-            if is_static_targets {
+        let (sigs, nsig, union_mask) = if is_multi && (ah & (ah - 1)) != 0 {
+            if r_idx < 7 {
+                extract_maximal_signatures(
+                    ah,
+                    &targets,
+                    &zone_rings_by_range[r_idx],
+                    m,
+                    is_uns,
+                    is_flurry,
+                    dmg,
+                )
+            } else {
                 let mut t_rings = [0u128; MAX_DIRECT_TARGETS];
-                for ti in 0..m {
-                    let tc = targets[ti].cell;
-                    t_rings[ti] = attack_ring(tc, fr.range) & !bit(tc);
+                if is_static_targets {
+                    for ti in 0..m {
+                        t_rings[ti] = attack_ring(targets[ti].cell, fr.range);
+                    }
+                } else {
+                    for ti in 0..m {
+                        t_rings[ti] = zone_attack_ring(target_zone_bb[ti], fr.range);
+                    }
                 }
                 extract_maximal_signatures(ah, &targets, &t_rings, m, is_uns, is_flurry, dmg)
-            } else {
-                let r_idx = fr.range as usize;
-                if r_idx < 7 {
-                    if !range_computed[r_idx] {
-                        for k in 0..m {
-                            let mut ring = 0u128;
-                            for h in cells(target_zone_bb[k]) {
-                                ring |= attack_ring(h, fr.range) & !bit(h);
-                            }
-                            zone_rings_by_range[r_idx][k] = ring;
-                        }
-                        range_computed[r_idx] = true;
-                    }
-                    extract_maximal_signatures(
-                        ah,
-                        &targets,
-                        &zone_rings_by_range[r_idx],
-                        m,
-                        is_uns,
-                        is_flurry,
-                        dmg,
-                    )
-                } else {
-                    let mut t_rings = [0u128; MAX_DIRECT_TARGETS];
-                    for ti in 0..m {
-                        let mut ring = 0u128;
-                        for h in cells(target_zone_bb[ti]) {
-                            ring |= attack_ring(h, fr.range) & !bit(h);
-                        }
-                        t_rings[ti] = ring;
-                    }
-                    extract_maximal_signatures(ah, &targets, &t_rings, m, is_uns, is_flurry, dmg)
-                }
             }
         } else {
             let mut mask = 0u8;
-            if is_static_targets {
+            if r_idx < 7 {
+                let rings = &zone_rings_by_range[r_idx];
+                for ti in 0..m {
+                    if (ah & rings[ti]) != 0
+                        && target_attack_valid(&targets[ti], is_uns, is_flurry, dmg)
+                    {
+                        mask |= 1u8 << ti;
+                    }
+                }
+            } else if is_static_targets {
                 for ti in 0..m {
                     let t = &targets[ti];
-                    if !target_attack_valid(t, is_uns, is_flurry, dmg) {
-                        continue;
-                    }
-                    if (ah & (attack_ring(t.cell, fr.range) & !bit(t.cell))) != 0 {
+                    if (ah & attack_ring(t.cell, fr.range)) != 0
+                        && target_attack_valid(t, is_uns, is_flurry, dmg)
+                    {
                         mask |= 1u8 << ti;
                     }
                 }
             } else {
                 for ti in 0..m {
                     let t = &targets[ti];
-                    if !target_attack_valid(t, is_uns, is_flurry, dmg) {
-                        continue;
-                    }
-                    let ring = zone_ring_for(ti, fr.range, zone_rings_by_range, &mut range_computed);
-                    if (ah & ring) != 0 {
+                    if target_attack_valid(t, is_uns, is_flurry, dmg)
+                        && (ah & zone_attack_ring(target_zone_bb[ti], fr.range)) != 0
+                    {
                         mask |= 1u8 << ti;
                     }
                 }
@@ -6304,17 +6518,17 @@ fn solve_unified_exact_with_hint(
         // under `DispRelaxMode::Zone`, so disp-only degree-1 friends never shadow static coupled
         // attackers!). Cut S5: keep single-attack B3 casters in `coupled`.
         let is_single_b3_caster = (single_b3_mask & (1u64 << fi)) != 0;
-        if union_mask.count_ones() == 1 && !is_single_b3_caster {
+        if (union_mask & (union_mask - 1)) == 0 && !is_single_b3_caster {
             let ti = union_mask.trailing_zeros() as usize;
             let t = &targets[ti];
             let is_zone_disp_only =
-                is_zone_mode && (ah & (attack_ring(t.cell, fr.range) & !bit(t.cell))) == 0;
+                is_zone_mode && (ah & attack_ring(t.cell, fr.range)) == 0;
             if is_zone_disp_only {
                 let zone_deg1 = &mut zone_charge_buf.deg1;
                 zone_deg1.fi_mask[ti] |= 1u64 << fi;
                 if !zone_deg1.hits_1cast[ti]
-                    && (ah & zone_attack_ring(target_zone_1cast_bb[ti] & !bit(t.cell), fr.range))
-                        != 0
+                    && target_zone_1cast_excl_bb[ti] != 0
+                    && (ah & zone_attack_ring(target_zone_1cast_excl_bb[ti], fr.range)) != 0
                 {
                     zone_deg1.hits_1cast[ti] = true;
                 }
@@ -6442,11 +6656,25 @@ fn solve_unified_exact_with_hint(
                 }
             }
         } else {
+            let mut bounce_or_uns_chip_mask = 0u8;
+            let mut um = union_mask;
+            while um != 0 {
+                let ti = um.trailing_zeros() as usize;
+                um &= um - 1;
+                let t = &targets[ti];
+                if (t.fate == TARGET_UNSUMMON
+                    && (!t.sc_uns_via_dmg || (is_uns && !t.persistent)))
+                    || (t.fate == TARGET_KILL && t.doom_star_ok && is_uns)
+                {
+                    bounce_or_uns_chip_mask |= 1u8 << ti;
+                }
+            }
             coupled[nc] = CoupledAttacker {
                 fi: fi as u8,
                 sigs,
                 nsig,
                 union_mask,
+                bounce_or_uns_chip_mask,
                 is_flurry,
                 is_uns,
                 dmg,
@@ -6626,8 +6854,7 @@ fn solve_unified_exact_with_hint(
                 let mut sm = 0u8;
                 if ah != 0 {
                     for ti in 0..m {
-                        let tc = targets[ti].cell;
-                        if (ah & (attack_ring(tc, rng) & !bit(tc))) != 0 {
+                        if (ah & attack_ring(targets[ti].cell, rng)) != 0 {
                             sm |= 1u8 << ti;
                         }
                     }
@@ -6635,19 +6862,21 @@ fn solve_unified_exact_with_hint(
                 static_hit_mask[fi] = sm;
             }
             for ti in 0..m {
-                let z1_excl = target_zone_1cast_bb[ti] & !bit(targets[ti].cell);
+                let z1_excl = target_zone_1cast_excl_bb[ti];
                 let mut u = 0u128;
-                let mut dm = zone_charge_buf.deg1.fi_mask[ti];
-                while dm != 0 {
-                    let fi = dm.trailing_zeros() as usize;
-                    dm &= dm - 1;
-                    u |= fi_attack_zone[fi] & z1_excl;
+                if z1_excl != 0 {
+                    let mut dm = zone_charge_buf.deg1.fi_mask[ti];
+                    while dm != 0 {
+                        let fi = dm.trailing_zeros() as usize;
+                        dm &= dm - 1;
+                        u |= fi_attack_zone[fi] & z1_excl;
+                    }
                 }
                 zone_charge_buf.deg1_z1_union[ti] = u;
             }
             zone_charge_buf.min_stay_eff_ward = min_stay_eff_ward;
             zone_charge_buf.target_eff_ward = target_eff_ward;
-            zone_charge_buf.target_zone_1cast_bb = target_zone_1cast_bb;
+            zone_charge_buf.target_zone_1cast_excl_bb = target_zone_1cast_excl_bb;
 
             let mut sb = 0u8;
             let mut sc = leaf.static_chipped_mask;
@@ -6699,6 +6928,8 @@ fn solve_unified_exact_with_hint(
 
     let can_bounce_spell =
         prof.can_cast_any && prof.phi_0 >= 1 && (prof.hand_unsummon > 0 || prof.hand_wc > 0);
+    let any_doom_star =
+        prof.hand_doom > 0 && (n_uns..m).any(|ti| targets[ti].doom_star_ok);
     let mut b3_can_bounce_mask = 0u8;
     let mut b3_can_chip_uns_mask = 0u8;
     let mut b3_can_dmg_mask = 0u8;
@@ -6752,32 +6983,50 @@ fn solve_unified_exact_with_hint(
     let mut rep_choices = [None; 11];
     let mut n_rep = 1usize;
     if prof.k_rep >= 1 && !prof.repeat_armed {
-        let cands = [
-            (SpellId::Dismember, prof.hand_dismember),
-            (SpellId::CriticalHit, prof.hand_crit),
-            (SpellId::Fester, prof.hand_fester),
-            (SpellId::Unsummon, prof.hand_unsummon),
-            (SpellId::WildCard, prof.hand_wc),
-            (SpellId::Trap, prof.hand_trap),
-        ];
-        for &(sp, cnt) in &cands {
-            if cnt > 0 {
-                rep_choices[n_rep] = Some(sp);
+        let any_dmg_target = n_uns < m || (0..n_uns).any(|ti| targets[ti].sc_uns_via_dmg);
+        let any_uns_or_pers_or_doom = n_uns > 0 || any_persistent_kill || any_doom_star;
+        if any_dmg_target && prof.hand_dismember > 0 {
+            rep_choices[n_rep] = Some(SpellId::Dismember);
+            n_rep += 1;
+        }
+        if any_dmg_target && prof.hand_crit > 0 {
+            rep_choices[n_rep] = Some(SpellId::CriticalHit);
+            n_rep += 1;
+        }
+        if any_dmg_target && prof.hand_fester > 0 {
+            rep_choices[n_rep] = Some(SpellId::Fester);
+            n_rep += 1;
+        }
+        if any_uns_or_pers_or_doom && prof.hand_unsummon > 0 {
+            rep_choices[n_rep] = Some(SpellId::Unsummon);
+            n_rep += 1;
+        }
+        if prof.hand_wc > 0 {
+            rep_choices[n_rep] = Some(SpellId::WildCard);
+            n_rep += 1;
+        }
+        if (any_dmg_target || is_zone_mode) && prof.hand_trap > 0 {
+            rep_choices[n_rep] = Some(SpellId::Trap);
+            n_rep += 1;
+        }
+        if let Some(b3) = b3_relax {
+            let b3_any_nn = (0..m).any(|ti| b3.non_necro_ok[ti]);
+            let b3_any_um = (0..m).any(|ti| b3.necro_um_ok[ti]);
+            if b3_any_nn && prof.hand_sunder > 0 {
+                rep_choices[n_rep] = Some(SpellId::Sunder);
                 n_rep += 1;
             }
-        }
-        if b3_relax.is_some() {
-            let b3_cands = [
-                (SpellId::Sunder, prof.hand_sunder),
-                (SpellId::Cleave, prof.hand_cleave),
-                (SpellId::IntoTheVoid, prof.hand_itv),
-                (SpellId::UnholyMight, prof.hand_um),
-            ];
-            for &(sp, cnt) in &b3_cands {
-                if cnt > 0 {
-                    rep_choices[n_rep] = Some(sp);
-                    n_rep += 1;
-                }
+            if b3_any_nn && prof.hand_cleave > 0 {
+                rep_choices[n_rep] = Some(SpellId::Cleave);
+                n_rep += 1;
+            }
+            if b3_any_nn && prof.hand_itv > 0 {
+                rep_choices[n_rep] = Some(SpellId::IntoTheVoid);
+                n_rep += 1;
+            }
+            if b3_any_um && prof.hand_um > 0 {
+                rep_choices[n_rep] = Some(SpellId::UnholyMight);
+                n_rep += 1;
             }
         }
     }
@@ -6788,7 +7037,7 @@ fn solve_unified_exact_with_hint(
 
     let mut ctx = UnifiedSearchCtx {
         base,
-        prof,
+        prof: &prof,
         q,
         fixes,
         e_fate,
@@ -6796,7 +7045,7 @@ fn solve_unified_exact_with_hint(
         atk_hexes,
         fi_attack_zone,
         static_hit_mask,
-        targets,
+        targets: &targets,
         m,
         n_uns,
         coupled,
@@ -6807,6 +7056,7 @@ fn solve_unified_exact_with_hint(
         rem_total_dmg,
         max_global_spell_dmg,
         can_bounce_spell,
+        any_doom_star,
         b3_can_bounce_mask,
         b3_can_chip_uns_mask,
         b3_can_dmg_mask,
@@ -6885,14 +7135,6 @@ fn dfs_unified<const HAS_B3: bool, const HAS_ZC: bool>(
     } else {
         None
     };
-    let bounced_any = leaf.bounced_mask
-        | ctx.rem_can_uns_mask[idx]
-        | if HAS_ZC { ctx.zc_bounced_mask } else { 0 }
-        | if HAS_B3 { ctx.b3_can_bounce_mask } else { 0 };
-    let chipped_base = leaf.chipped_mask
-        | ctx.rem_can_chip_mask[idx]
-        | if HAS_ZC { ctx.zc_chipped_mask } else { 0 };
-    let chipped_uns_any = chipped_base | if HAS_B3 { ctx.b3_can_chip_uns_mask } else { 0 };
     let chipped_dmg_any =
         leaf.chipped_mask | if HAS_ZC { ctx.zc_chipped_mask } else { 0 } | if HAS_B3 {
             ctx.b3_can_dmg_mask
@@ -6900,68 +7142,98 @@ fn dfs_unified<const HAS_B3: bool, const HAS_ZC: bool>(
             0
         };
     let can_bounce_spell = ctx.can_bounce_spell;
+    let bounced_any = if ctx.n_uns > 0 || ctx.any_doom_star {
+        leaf.bounced_mask
+            | ctx.rem_can_uns_mask[idx]
+            | if HAS_ZC { ctx.zc_bounced_mask } else { 0 }
+            | if HAS_B3 { ctx.b3_can_bounce_mask } else { 0 }
+    } else {
+        0
+    };
 
     let mut total_deficit: u32 = 0;
-    for ti in 0..ctx.n_uns {
-        let bit_ti = 1u8 << ti;
-        let t = ctx.targets[ti];
-        let can_bounce_ok = !t.persistent
-            && ((bounced_any & bit_ti) != 0
-                || (can_bounce_spell && (chipped_uns_any & bit_ti) != 0));
-        if !t.sc_uns_via_dmg {
-            if !can_bounce_ok {
-                return;
+    if ctx.n_uns > 0 {
+        let chipped_uns_any = leaf.chipped_mask
+            | ctx.rem_can_chip_mask[idx]
+            | if HAS_ZC { ctx.zc_chipped_mask } else { 0 }
+            | if HAS_B3 { ctx.b3_can_chip_uns_mask } else { 0 };
+        for ti in 0..ctx.n_uns {
+            let bit_ti = 1u8 << ti;
+            let t = &ctx.targets[ti];
+            let can_bounce_ok = !t.persistent
+                && ((bounced_any & bit_ti) != 0
+                    || (can_bounce_spell && (chipped_uns_any & bit_ti) != 0));
+            if !t.sc_uns_via_dmg {
+                if !can_bounce_ok {
+                    return;
+                }
+            } else {
+                let z_dmg = if HAS_ZC {
+                    zc_deg1_dmg.map_or(0, |d| d[ti])
+                } else {
+                    0
+                };
+                let need = t.need.saturating_sub(leaf.unit_dmg[ti].saturating_add(z_dmg));
+                let can_dmg_ok =
+                    need == 0 || (chipped_dmg_any & bit_ti) != 0 || ctx.rem_max_dmg[idx][ti] > 0;
+                if !can_bounce_ok && !can_dmg_ok {
+                    return;
+                }
+                if !can_bounce_ok {
+                    total_deficit += u32::from(need);
+                }
             }
-        } else {
+        }
+    }
+    if ctx.any_doom_star {
+        let mut doom_exempt = [0u16; MAX_DIRECT_TARGETS];
+        let mut n_doom_ex = 0usize;
+        for ti in ctx.n_uns..ctx.m {
+            let bit_ti = 1u8 << ti;
+            let t = &ctx.targets[ti];
             let z_dmg = if HAS_ZC {
                 zc_deg1_dmg.map_or(0, |d| d[ti])
             } else {
                 0
             };
             let need = t.need.saturating_sub(leaf.unit_dmg[ti].saturating_add(z_dmg));
-            let can_dmg_ok =
-                need == 0 || (chipped_dmg_any & bit_ti) != 0 || ctx.rem_max_dmg[idx][ti] > 0;
-            if !can_bounce_ok && !can_dmg_ok {
-                return;
-            }
-            if !can_bounce_ok {
+            if need > 0 {
+                if (chipped_dmg_any & bit_ti) == 0 && ctx.rem_max_dmg[idx][ti] == 0 {
+                    return;
+                }
+                if t.doom_star_ok && (can_bounce_spell || (bounced_any & bit_ti) != 0) {
+                    doom_exempt[n_doom_ex] = need;
+                    n_doom_ex += 1;
+                }
                 total_deficit += u32::from(need);
             }
         }
-    }
-    let has_doom = ctx.prof.hand_doom > 0;
-    let mut doom_exempt = [0u16; MAX_DIRECT_TARGETS];
-    let mut n_doom_ex = 0usize;
-    for ti in ctx.n_uns..ctx.m {
-        let bit_ti = 1u8 << ti;
-        let t = ctx.targets[ti];
-        let z_dmg = if HAS_ZC {
-            zc_deg1_dmg.map_or(0, |d| d[ti])
-        } else {
-            0
-        };
-        let need = t.need.saturating_sub(leaf.unit_dmg[ti].saturating_add(z_dmg));
-        if need > 0 {
-            if (chipped_dmg_any & bit_ti) == 0 && ctx.rem_max_dmg[idx][ti] == 0 {
-                return;
+        if n_doom_ex == 1 {
+            total_deficit = total_deficit.saturating_sub(u32::from(doom_exempt[0]));
+        } else if n_doom_ex > 1 {
+            doom_exempt[..n_doom_ex].sort_unstable_by(|a, b| b.cmp(a));
+            let take = n_doom_ex.min(usize::from(ctx.prof.hand_doom));
+            for &ex in &doom_exempt[..take] {
+                total_deficit = total_deficit.saturating_sub(u32::from(ex));
             }
-            if has_doom
-                && t.doom_star_ok
-                && (can_bounce_spell || (bounced_any & bit_ti) != 0)
-            {
-                doom_exempt[n_doom_ex] = need;
-                n_doom_ex += 1;
-            }
-            total_deficit += u32::from(need);
         }
-    }
-    if n_doom_ex == 1 {
-        total_deficit = total_deficit.saturating_sub(u32::from(doom_exempt[0]));
-    } else if n_doom_ex > 1 {
-        doom_exempt[..n_doom_ex].sort_unstable_by(|a, b| b.cmp(a));
-        let take = n_doom_ex.min(usize::from(ctx.prof.hand_doom));
-        for &ex in &doom_exempt[..take] {
-            total_deficit = total_deficit.saturating_sub(u32::from(ex));
+    } else {
+        for ti in ctx.n_uns..ctx.m {
+            let bit_ti = 1u8 << ti;
+            let z_dmg = if HAS_ZC {
+                zc_deg1_dmg.map_or(0, |d| d[ti])
+            } else {
+                0
+            };
+            let need = ctx.targets[ti]
+                .need
+                .saturating_sub(leaf.unit_dmg[ti].saturating_add(z_dmg));
+            if need > 0 {
+                if (chipped_dmg_any & bit_ti) == 0 && ctx.rem_max_dmg[idx][ti] == 0 {
+                    return;
+                }
+                total_deficit += u32::from(need);
+            }
         }
     }
     if total_deficit > ctx.rem_total_dmg[idx] + ctx.max_global_spell_dmg {
@@ -6998,16 +7270,13 @@ fn dfs_unified<const HAS_B3: bool, const HAS_ZC: bool>(
         } else {
             0
         };
+        let track_b3_single = HAS_B3 && a.allow_skip_for_b3;
         let mut um = a.union_mask;
         while um != 0 {
             let ti = um.trailing_zeros() as usize;
             um &= um - 1;
             let bit_ti = 1u8 << ti;
-            let t = ctx.targets[ti];
-            let is_bounce_or_uns_chip = (t.fate == TARGET_UNSUMMON
-                && (!t.sc_uns_via_dmg || (a.is_uns && !t.persistent)))
-                || (t.fate == TARGET_KILL && t.doom_star_ok && a.is_uns);
-            if is_bounce_or_uns_chip {
+            if (a.bounce_or_uns_chip_mask & bit_ti) != 0 {
                 let static_hit = HAS_ZC && (a_static_mask & bit_ti) != 0;
                 let skip_uns = if static_hit {
                     ((leaf.static_bounced_mask & bit_ti) != 0)
@@ -7022,12 +7291,16 @@ fn dfs_unified<const HAS_B3: bool, const HAS_ZC: bool>(
                 tried_any = true;
                 let saved_bounced = leaf.bounced_mask;
                 let saved_chipped = leaf.chipped_mask;
-                let saved_static_b = leaf.static_bounced_mask;
-                let saved_static_c = leaf.static_chipped_mask;
+                let saved_static_b = if HAS_ZC { leaf.static_bounced_mask } else { 0 };
+                let saved_static_c = if HAS_ZC { leaf.static_chipped_mask } else { 0 };
                 let saved_dmg = leaf.unit_dmg[ti];
-                let saved_used = leaf.used_single_on_ti[ti];
+                let saved_used = if track_b3_single {
+                    leaf.used_single_on_ti[ti]
+                } else {
+                    0
+                };
                 let saved_n = leaf.n_strikes;
-                if HAS_B3 && a.allow_skip_for_b3 {
+                if track_b3_single {
                     leaf.used_single_on_ti[ti] |= 1u64 << a.fi;
                 }
                 if a.is_uns {
@@ -7074,7 +7347,7 @@ fn dfs_unified<const HAS_B3: bool, const HAS_ZC: bool>(
                     leaf.static_chipped_mask = saved_static_c;
                 }
                 leaf.unit_dmg[ti] = saved_dmg;
-                if HAS_B3 {
+                if track_b3_single {
                     leaf.used_single_on_ti[ti] = saved_used;
                 }
                 leaf.n_strikes = saved_n;
@@ -7085,11 +7358,15 @@ fn dfs_unified<const HAS_B3: bool, const HAS_ZC: bool>(
                 any_kill_branch = true;
                 tried_any = true;
                 let saved_chipped = leaf.chipped_mask;
-                let saved_static_b = leaf.static_bounced_mask;
-                let saved_static_c = leaf.static_chipped_mask;
+                let saved_static_b = if HAS_ZC { leaf.static_bounced_mask } else { 0 };
+                let saved_static_c = if HAS_ZC { leaf.static_chipped_mask } else { 0 };
                 let saved_dmg = leaf.unit_dmg[ti];
                 let saved_top3 = leaf.crit_top3[ti];
-                let saved_used = leaf.used_single_on_ti[ti];
+                let saved_used = if track_b3_single {
+                    leaf.used_single_on_ti[ti]
+                } else {
+                    0
+                };
                 let saved_n = leaf.n_strikes;
                 let amt = if a.is_uns { 1 } else { a.dmg };
                 leaf.chipped_mask |= bit_ti;
@@ -7101,7 +7378,7 @@ fn dfs_unified<const HAS_B3: bool, const HAS_ZC: bool>(
                 }
                 leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(u16::from(amt));
                 push_top3(&mut leaf.crit_top3[ti], u16::from(amt));
-                if HAS_B3 && a.allow_skip_for_b3 {
+                if track_b3_single {
                     leaf.used_single_on_ti[ti] |= 1u64 << a.fi;
                 }
                 if leaf.push_strike(StrikeEntry {
@@ -7123,7 +7400,7 @@ fn dfs_unified<const HAS_B3: bool, const HAS_ZC: bool>(
                 }
                 leaf.unit_dmg[ti] = saved_dmg;
                 leaf.crit_top3[ti] = saved_top3;
-                if HAS_B3 {
+                if track_b3_single {
                     leaf.used_single_on_ti[ti] = saved_used;
                 }
                 leaf.n_strikes = saved_n;
@@ -7132,7 +7409,7 @@ fn dfs_unified<const HAS_B3: bool, const HAS_ZC: bool>(
                 }
             }
         }
-        if !any_kill_branch || !tried_any || (HAS_B3 && a.allow_skip_for_b3) {
+        if !any_kill_branch || !tried_any || track_b3_single {
             dfs_unified::<HAS_B3, HAS_ZC>(ctx, idx + 1, leaf);
         }
     }
@@ -7150,16 +7427,22 @@ fn dfs_flurry_split_sig<const HAS_B3: bool, const HAS_ZC: bool>(
     if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
         return;
     }
-    if ti == ctx.m || rem == 0 {
+    if ti >= ctx.m || rem == 0 {
+        dfs_unified::<HAS_B3, HAS_ZC>(ctx, idx + 1, leaf);
+        return;
+    }
+    let rem_sig = sig >> ti;
+    if rem_sig == 0 {
+        dfs_unified::<HAS_B3, HAS_ZC>(ctx, idx + 1, leaf);
+        return;
+    }
+    let ti = ti + rem_sig.trailing_zeros() as usize;
+    if ti >= ctx.m {
         dfs_unified::<HAS_B3, HAS_ZC>(ctx, idx + 1, leaf);
         return;
     }
     let bit_ti = 1u8 << ti;
-    if (sig & bit_ti) == 0 {
-        dfs_flurry_split_sig::<HAS_B3, HAS_ZC>(ctx, idx, a, sig, ti + 1, rem, leaf);
-        return;
-    }
-    let t = ctx.targets[ti];
+    let t = &ctx.targets[ti];
     let static_hit = HAS_ZC && (ctx.static_hit_mask[a.fi as usize] & bit_ti) != 0;
     if t.fate == TARGET_UNSUMMON && !t.sc_uns_via_dmg {
         let allow_chip = if static_hit {
@@ -7261,16 +7544,22 @@ fn dfs_multi_uns_split_sig<const HAS_B3: bool, const HAS_ZC: bool>(
     if ctx.witness.is_some() || ctx.relaxed_sat || ctx.capped {
         return;
     }
-    if ti == ctx.m || rem == 0 {
+    if ti >= ctx.m || rem == 0 {
+        dfs_unified::<HAS_B3, HAS_ZC>(ctx, idx + 1, leaf);
+        return;
+    }
+    let rem_sig = sig >> ti;
+    if rem_sig == 0 {
+        dfs_unified::<HAS_B3, HAS_ZC>(ctx, idx + 1, leaf);
+        return;
+    }
+    let ti = ti + rem_sig.trailing_zeros() as usize;
+    if ti >= ctx.m {
         dfs_unified::<HAS_B3, HAS_ZC>(ctx, idx + 1, leaf);
         return;
     }
     let bit_ti = 1u8 << ti;
-    if (sig & bit_ti) == 0 {
-        dfs_multi_uns_split_sig::<HAS_B3, HAS_ZC>(ctx, idx, a, sig, ti + 1, rem, leaf);
-        return;
-    }
-    let t = ctx.targets[ti];
+    let t = &ctx.targets[ti];
     let static_hit = HAS_ZC && (ctx.static_hit_mask[a.fi as usize] & bit_ti) != 0;
     if (t.fate == TARGET_UNSUMMON && !t.persistent) || (t.fate == TARGET_KILL && t.doom_star_ok) {
         let allow_bounce = if static_hit {
@@ -7844,14 +8133,34 @@ fn dfs_multi_uns_split_sig_legacy(
     }
 }
 
-/// Union of `attack_ring(h, rng) & !bit(h)` across all hexes `h` in `zone_bb`.
+/// Union of `attack_ring(h, rng) & !bit(h)` across all hexes `h` in `zone_bb` (O(1) bitboard!).
 #[inline]
 fn zone_attack_ring(zone_bb: Bb, rng: u8) -> Bb {
-    let mut ring = 0u128;
-    for h in cells(zone_bb) {
-        ring |= attack_ring(h, rng) & !bit(h);
+    if zone_bb == 0 || rng == 0 {
+        return 0;
     }
-    ring
+    if (zone_bb & (zone_bb - 1)) == 0 {
+        return attack_ring(zone_bb.trailing_zeros() as u8, rng);
+    }
+    let d1 = dilate(zone_bb);
+    if rng == 1 {
+        return d1;
+    }
+    let iso = zone_bb & !d1;
+    let reach = if rng == 2 {
+        d1 | dilate(d1)
+    } else {
+        reachable(zone_bb, rng, FULL)
+    };
+    let mut out = reach & !iso;
+    if iso != 0 {
+        for h in cells(iso) {
+            if (attack_ring(h, rng) & zone_bb) != 0 {
+                out |= bit(h);
+            }
+        }
+    }
+    out
 }
 
 /// Compute static-only (`h1`) AND single-hex 1-cast strike snapshots for `DispRelaxMode::Zone`
@@ -7878,6 +8187,7 @@ fn build_leaf_static_snap(
     };
     let mut hits_1cast = [false; MAX_DIRECT_TARGETS];
     let mut zone_uns_min_chip = [u16::MAX; MAX_DIRECT_TARGETS];
+    let track_multi = ctx.m >= 2 && leaf.n_strikes >= 2;
     let mut fi_targets_mask = [0u8; MAX_UNITS];
     let mut multi_fi_mask = 0u64;
     for ti in 0..ctx.m {
@@ -7895,17 +8205,19 @@ fn build_leaf_static_snap(
     for (si, &st) in leaf.strikes[..leaf.n_strikes].iter().enumerate() {
         let ti = st.ti as usize;
         let fi = st.fi as usize;
-        let bit_ti = 1u8 << ti;
-        let prev_m = fi_targets_mask[fi];
-        let new_m = prev_m | bit_ti;
-        fi_targets_mask[fi] = new_m;
-        if prev_m != 0 && prev_m != new_m {
-            multi_fi_mask |= 1u64 << fi;
+        if track_multi {
+            let bit_ti = 1u8 << ti;
+            let prev_m = fi_targets_mask[fi];
+            let new_m = prev_m | bit_ti;
+            fi_targets_mask[fi] = new_m;
+            if prev_m != 0 && prev_m != new_m {
+                multi_fi_mask |= 1u64 << fi;
+            }
         }
         let static_ok = ((ctx.static_hit_mask[fi] >> ti) & 1) != 0;
         if !static_ok {
             disp_strike_mask[ti] |= 1u128 << si;
-            let z1_excl = zcfg.target_zone_1cast_bb[ti] & !bit(ctx.targets[ti].cell);
+            let z1_excl = zcfg.target_zone_1cast_excl_bb[ti];
             let fi_z1 = ctx.fi_attack_zone[fi] & z1_excl;
             if fi_z1 != 0 {
                 hits_1cast[ti] = true;
@@ -8002,8 +8314,7 @@ fn build_leaf_static_snap(
         if !snap.has_disp_benefit[ti] {
             continue;
         }
-        let tc = ctx.targets[ti].cell;
-        let z1_excl = zcfg.target_zone_1cast_bb[ti] & !bit(tc);
+        let z1_excl = zcfg.target_zone_1cast_excl_bb[ti];
         if z1_excl == 0 {
             continue;
         }
@@ -8026,11 +8337,10 @@ fn build_leaf_static_snap(
         let ti_deg1_mask = zcfg.deg1.fi_mask[ti];
         let b3_only_2plus = b3_disp_only && !zcfg.b3_1cast_ok[ti];
 
-        // Fast O(1) intersection check for KILL targets (`ti >= ctx.n_uns`): when every
-        // disp-only attacker (coupled strikes + degree-1 friends) can hit a common hex in
-        // `z1_excl` simultaneously, the single-hex 1-cast optimum equals the full zone union
-        // without iterating `cells(active_z1)`.
-        if ti >= ctx.n_uns && active_z1 != 0 {
+        // Fast O(1) intersection check: when every disp-only attacker (coupled strikes + degree-1
+        // friends) can hit a common hex in `z1_excl` simultaneously, the single-hex 1-cast optimum
+        // equals the full zone union without iterating `cells(active_z1)`.
+        if active_z1 != 0 {
             let mut common_z1 = z1_excl;
             let mut sm = ti_disp_strikes;
             while sm != 0 && common_z1 != 0 {
@@ -8060,7 +8370,11 @@ fn build_leaf_static_snap(
                     snap.bounced_1cast[ti] = full_bounced;
                     snap.chipped_1cast[ti] = full_chipped;
                     snap.crit_top3_1cast[ti] = full_top3;
-                    snap.uns_min_chip_1cast[ti] = static_min_c;
+                    snap.uns_min_chip_1cast[ti] = if ti < ctx.n_uns {
+                        zone_uns_min_chip[ti]
+                    } else {
+                        static_min_c
+                    };
                 }
                 continue;
             }
@@ -8315,11 +8629,15 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
             }
         }
     }
-    // Fast 0-spell early exit in exact mode (no zone_charge / b3_relax / w5_relax / disp_fee):
-    // if units alone satisfy every target, skip `allocate_spells_exact` and all `(mode, dup_sp)` loops!
+    // Fast 0-spell early exit in exact mode OR 0-disp relaxed B3 mode (no zone_charge, no disp_fee):
+    // if units alone satisfy every target, skip spell allocators and all `(mode, dup_sp)` loops!
     let use_zone_no_b3 = ctx.use_zone_no_b3;
     let use_relaxed_b3 = ctx.use_relaxed_b3;
-    if !use_zone_no_b3 && !use_relaxed_b3 && ctx.phi_offset_non_inf == 0 && ctx.phi_offset_inf == 0 {
+    if !use_zone_no_b3
+        && ctx.zone_charge.is_none()
+        && ctx.phi_offset_non_inf == 0
+        && ctx.phi_offset_inf == 0
+    {
         let mut zero_spell_ok = true;
         for ti in 0..ctx.n_uns {
             if !leaf.is_bounced(ti) {
@@ -8329,7 +8647,8 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
         }
         if zero_spell_ok {
             for ti in ctx.n_uns..ctx.m {
-                if leaf.unit_dmg[ti] < ctx.targets[ti].need {
+                let t = &ctx.targets[ti];
+                if leaf.unit_dmg[ti] < t.need || (use_relaxed_b3 && t.soul_catcher > 0) {
                     zero_spell_ok = false;
                     break;
                 }
@@ -8337,6 +8656,17 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
         }
         if zero_spell_ok {
             if !ctx.try_realize {
+                if use_relaxed_b3 && ctx.capture_b3_hint {
+                    if let Some(slot) = ctx.b3_hint_out.as_mut() {
+                        **slot = Some(B3LeafHint {
+                            strikes: leaf.strikes,
+                            n_strikes: leaf.n_strikes,
+                            plan: [B3TargetPlan::default(); MAX_DIRECT_TARGETS],
+                            use_mw: false,
+                            dup_sp: None,
+                        });
+                    }
+                }
                 ctx.relaxed_sat = true;
                 return;
             }
@@ -8350,7 +8680,7 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
                     &f_dest,
                     &f_exile,
                     ctx.e_fate,
-                    &ctx.targets,
+                    ctx.targets,
                     ctx.m,
                     &leaf.strikes[..leaf.n_strikes],
                     &zero_plan,
@@ -8367,7 +8697,9 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
             return;
         }
         // Units alone failed and no Cat 1a/1b spells can be cast in exact mode -> done!
-        if !ctx.prof.can_cast_any || (ctx.prof.k_1a == 0 && ctx.prof.k_1b == 0) {
+        if !use_relaxed_b3
+            && (!ctx.prof.can_cast_any || (ctx.prof.k_1a == 0 && ctx.prof.k_1b == 0))
+        {
             return;
         }
     }
@@ -8400,7 +8732,7 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
             let (snap, uns_min) = zone_snap_opt.as_ref().expect("zone_snap present");
             let zcfg = ctx.zone_charge.expect("zone_charge present");
             let Some(z_bounds) =
-                compute_zone_no_b3_bounds(&ctx.targets, ctx.m, ctx.n_uns, leaf, inf, snap, zcfg)
+                compute_zone_no_b3_bounds(ctx.targets, ctx.m, ctx.n_uns, leaf, inf, snap, zcfg)
             else {
                 return;
             };
@@ -8408,7 +8740,7 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
                 continue;
             }
             for &dup_sp in &ctx.rep_choices[..ctx.n_rep] {
-                let mut p_eff = ctx.prof;
+                let mut p_eff = *ctx.prof;
                 let phi_eff = match dup_sp {
                     None => base_phi,
                     Some(sp) => {
@@ -8437,11 +8769,11 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
                 let zlc = ZoneLeafCharge {
                     snap,
                     cfg: zcfg,
-                    orig_prof: &ctx.prof,
+                    orig_prof: ctx.prof,
                     can_rep_disp: dup_sp.is_none() && ctx.prof.k_rep > 0,
                 };
                 if allocate_spells_zone_no_b3_with_bounds(
-                    &ctx.targets,
+                    ctx.targets,
                     ctx.m,
                     ctx.n_uns,
                     leaf,
@@ -8469,7 +8801,7 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
                 .map(|(snap, _)| (snap, ctx.zone_charge.expect("zone_charge present")));
             let uns_min = zone_snap_opt.as_ref().map(|(_, u)| u);
             let Some(b3_bounds) =
-                compute_b3_alloc_bounds(&ctx.targets, ctx.m, ctx.n_uns, leaf, inf, z_info)
+                compute_b3_alloc_bounds(ctx.targets, ctx.m, ctx.n_uns, leaf, inf, z_info)
             else {
                 return;
             };
@@ -8479,7 +8811,7 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
                 continue;
             }
             for &dup_sp in &ctx.rep_choices[..ctx.n_rep] {
-                let mut p_eff = ctx.prof;
+                let mut p_eff = *ctx.prof;
                 let phi_eff = match dup_sp {
                     None => base_phi,
                     Some(sp) => {
@@ -8512,13 +8844,13 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
                 let zlc = z_info.map(|(snap, cfg)| ZoneLeafCharge {
                     snap,
                     cfg,
-                    orig_prof: &ctx.prof,
+                    orig_prof: ctx.prof,
                     can_rep_disp: dup_sp.is_none() && ctx.prof.k_rep > 0,
                 });
                 if ctx.capture_b3_hint {
                     let mut plan_buf = [B3TargetPlan::default(); MAX_DIRECT_TARGETS];
                     if allocate_spells_relaxed_with_b3_with_bounds::<true>(
-                        &ctx.targets,
+                        ctx.targets,
                         ctx.m,
                         ctx.n_uns,
                         leaf,
@@ -8545,7 +8877,7 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
                         return;
                     }
                 } else if allocate_spells_relaxed_with_b3_with_bounds::<true>(
-                    &ctx.targets,
+                    ctx.targets,
                     ctx.m,
                     ctx.n_uns,
                     leaf,
@@ -8566,7 +8898,7 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
             continue;
         }
         for &dup_sp in &ctx.rep_choices[..ctx.n_rep] {
-            let mut p_eff = ctx.prof;
+            let mut p_eff = *ctx.prof;
             let phi_eff = match dup_sp {
                 None => base_phi,
                 Some(sp) => {
@@ -8593,7 +8925,7 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
                 continue;
             }
             if let Some(plan) = allocate_spells_exact(
-                &ctx.targets,
+                ctx.targets,
                 ctx.m,
                 ctx.n_uns,
                 leaf,
@@ -8611,7 +8943,7 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
                         != 0
                 });
                 let actual_mw = use_mw && any_spell_spent;
-                let actual_rep = dup_sp.filter(|&sp| plan_exceeds_hand(&plan[..ctx.m], &ctx.prof, sp));
+                let actual_rep = dup_sp.filter(|&sp| plan_exceeds_hand(&plan[..ctx.m], ctx.prof, sp));
 
                 if let Some((f_dest, f_exile)) =
                     assign_concrete_dests(ctx, &leaf.strikes[..leaf.n_strikes])
@@ -8622,7 +8954,7 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
                         &f_dest,
                         &f_exile,
                         ctx.e_fate,
-                        &ctx.targets,
+                        ctx.targets,
                         ctx.m,
                         &leaf.strikes[..leaf.n_strikes],
                         &plan,
@@ -8901,57 +9233,90 @@ fn allocate_spells_exact(
         }
     }
 
-    // Phase 2: Exact branching over `TARGET_KILL` targets (`n_uns..m`).
-    #[allow(clippy::too_many_arguments)]
-    fn rec_kill(
-        targets: &[TargetInfo; MAX_DIRECT_TARGETS],
+    // Phase 2: Exact branching over `TARGET_KILL` targets (`n_uns..m`), register-packed!
+    #[inline(always)]
+    fn pack_exact_rem(f: u8, d: u8, u: u8, wc: u8, tr: u8, cr: u8) -> u64 {
+        u64::from(f)
+            | (u64::from(d) << 8)
+            | (u64::from(u) << 16)
+            | (u64::from(wc) << 24)
+            | (u64::from(tr) << 32)
+            | (u64::from(cr) << 40)
+    }
+
+    struct ExactKillCtx<'a> {
+        targets: &'a [TargetInfo; MAX_DIRECT_TARGETS],
         m: usize,
-        leaf: &LeafState,
+        leaf: &'a LeafState,
         inf: bool,
         allow_multi_trap: bool,
+    }
+
+    let kctx = ExactKillCtx {
+        targets,
+        m,
+        leaf,
+        inf,
+        allow_multi_trap,
+    };
+
+    fn rec_kill(
+        ctx: &ExactKillCtx<'_>,
         ti: usize,
-        rem_f: u8,
-        rem_d: u8,
-        rem_u: u8,
-        rem_wc: u8,
-        rem_tr: u8,
-        rem_cr: u8,
+        rem_p: u64,
         rem_phi: i32,
         plan: &mut [TargetSpellPlan; MAX_DIRECT_TARGETS],
     ) -> bool {
-        if ti == m {
+        if ti == ctx.m {
             return true;
         }
-        let t = &targets[ti];
-        let need = t.need.saturating_sub(leaf.unit_dmg[ti]);
+        let t = &ctx.targets[ti];
+        let need = t.need.saturating_sub(ctx.leaf.unit_dmg[ti]);
         if need == 0 {
             plan[ti] = TargetSpellPlan::default();
-            return rec_kill(
-                targets,
-                m,
-                leaf,
-                inf,
-                allow_multi_trap,
-                ti + 1,
-                rem_f,
-                rem_d,
-                rem_u,
-                rem_wc,
-                rem_tr,
-                rem_cr,
-                rem_phi,
-                plan,
-            );
+            return rec_kill(ctx, ti + 1, rem_p, rem_phi, plan);
         }
-        let [b0, b1, b2] = leaf.crit_top3[ti];
-        let avail_cr = u8::from(b0 > 0) + u8::from(b1 > 0) + u8::from(b2 > 0);
-        if !leaf.is_chipped(ti) && avail_cr == 0 {
+        let rem_f = rem_p as u8;
+        let rem_d = (rem_p >> 8) as u8;
+        let rem_u = (rem_p >> 16) as u8;
+        let rem_wc = (rem_p >> 24) as u8;
+        let rem_tr = (rem_p >> 32) as u8;
+        let rem_cr = (rem_p >> 40) as u8;
+
+        let [b0, b1, b2] = ctx.leaf.crit_top3[ti];
+        let avail_cr = if rem_cr == 0 {
+            0
+        } else {
+            u8::from(b0 > 0) + u8::from(b1 > 0) + u8::from(b2 > 0)
+        };
+        let chipped = ctx.leaf.is_chipped(ti);
+        if !chipped && avail_cr == 0 {
             return false;
         }
         let w = i32::from(t.ward);
-        let c0 = if inf { 1 } else { 1 + w };
-        let c1 = if inf { 1 } else { 2 + w };
+        let c0 = if ctx.inf { 1 } else { 1 + w };
+        let c1 = if ctx.inf { 1 } else { 2 + w };
+        let max_no_tr_no_d = u16::from(if t.persistent { rem_u } else { 0 })
+            + u16::from(rem_f)
+            + u16::from(rem_wc);
+        let max_tr_cap = if ctx.allow_multi_trap {
+            rem_tr
+        } else {
+            rem_tr.min(1)
+        };
+        let max_after_d = max_no_tr_no_d + u16::from(max_tr_cap);
+        let max_1a_dmg = u16::from(rem_d) * 3 + max_after_d;
         let max_cr = avail_cr.min(rem_cr);
+        let max_crit_gain = match max_cr {
+            0 => 0,
+            1 => b0,
+            2 => b0.saturating_add(b1),
+            _ => b0.saturating_add(b1).saturating_add(b2),
+        };
+        if need > max_crit_gain.saturating_add(if chipped { max_1a_dmg } else { 0 }) {
+            return false;
+        }
+        let is_last = ti + 1 == ctx.m;
 
         for cr in 0..=max_cr {
             let cr_cost = i32::from(cr) * c1;
@@ -8971,18 +9336,9 @@ fn allocate_spells_exact(
                     ..TargetSpellPlan::default()
                 };
                 if rec_kill(
-                    targets,
-                    m,
-                    leaf,
-                    inf,
-                    allow_multi_trap,
+                    ctx,
                     ti + 1,
-                    rem_f,
-                    rem_d,
-                    rem_u,
-                    rem_wc,
-                    rem_tr,
-                    rem_cr - cr,
+                    pack_exact_rem(rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr - cr),
                     rem_phi - cr_cost,
                     plan,
                 ) {
@@ -8990,24 +9346,31 @@ fn allocate_spells_exact(
                 }
                 continue;
             }
-            if !leaf.is_chipped(ti) {
+            if !chipped || after_cr > max_1a_dmg {
                 continue;
             }
+            let min_d = after_cr.saturating_sub(max_after_d).div_ceil(3) as u8;
             let max_d = rem_d.min(after_cr.div_ceil(3) as u8);
-            for d in 0..=max_d {
+            for d in min_d..=max_d {
                 let d_cost = i32::from(d) * c1;
                 if cr_cost + d_cost > rem_phi {
                     break;
                 }
                 let after_d = after_cr.saturating_sub(u16::from(d) * 3);
-                let max_tr = if allow_multi_trap {
+                let max_tr = if ctx.allow_multi_trap {
                     rem_tr.min(after_d.min(u16::from(u8::MAX)) as u8)
                 } else if after_d >= 1 && rem_tr > 0 {
                     1u8
                 } else {
                     0u8
                 };
-                for tr in 0..=max_tr {
+                let min_tr_u16 = after_d.saturating_sub(max_no_tr_no_d);
+                if min_tr_u16 > u16::from(max_tr) {
+                    continue;
+                }
+                let min_tr = min_tr_u16 as u8;
+                let tr_hi = if is_last { min_tr } else { max_tr };
+                for tr in min_tr..=tr_hi {
                     let r = after_d.saturating_sub(u16::from(tr)) as u8;
                     let u_use = if t.persistent { rem_u.min(r) } else { 0 };
                     let r1 = r - u_use;
@@ -9034,18 +9397,16 @@ fn allocate_spells_exact(
                         wc_uns: 0,
                     };
                     if rec_kill(
-                        targets,
-                        m,
-                        leaf,
-                        inf,
-                        allow_multi_trap,
+                        ctx,
                         ti + 1,
-                        rem_f - f_use,
-                        rem_d - d,
-                        rem_u - u_use,
-                        rem_wc - wc_use,
-                        rem_tr - tr,
-                        rem_cr - cr,
+                        pack_exact_rem(
+                            rem_f - f_use,
+                            rem_d - d,
+                            rem_u - u_use,
+                            rem_wc - wc_use,
+                            rem_tr - tr,
+                            rem_cr - cr,
+                        ),
                         rem_phi - step_phi,
                         plan,
                     ) {
@@ -9058,18 +9419,9 @@ fn allocate_spells_exact(
     }
 
     if rec_kill(
-        targets,
-        m,
-        leaf,
-        inf,
-        allow_multi_trap,
+        &kctx,
         n_uns,
-        rem_f,
-        rem_d,
-        rem_u,
-        rem_wc,
-        rem_tr,
-        rem_cr,
+        pack_exact_rem(rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr),
         rem_phi,
         &mut plan,
     ) {
@@ -9113,10 +9465,15 @@ fn compute_zone_no_b3_bounds(
     snap: &LeafStaticSnap,
     cfg: &ZoneDispChargeCfg,
 ) -> Option<ZoneNoB3Bounds> {
-    let mut min_phi_t = [0i32; MAX_DIRECT_TARGETS];
-    let mut min_dmg_t = [0u16; MAX_DIRECT_TARGETS];
-    let mut max_crit_t = [0u16; MAX_DIRECT_TARGETS];
-    for j in 0..m {
+    let mut suf_min_phi = [0i32; MAX_DIRECT_TARGETS + 1];
+    let mut suf_min_dmg = [0u32; MAX_DIRECT_TARGETS + 1];
+    let mut suf_max_crit = [0u16; MAX_DIRECT_TARGETS + 1];
+    let mut has_pers_kill_suf = [false; MAX_DIRECT_TARGETS + 1];
+    let mut acc_phi = 0i32;
+    let mut acc_dmg = 0u32;
+    let mut acc_crit = 0u16;
+    let mut acc_pers = false;
+    for j in (0..m).rev() {
         let t = &targets[j];
         let c0 = if inf { 1 } else { 1 + i32::from(t.ward) };
         let has_disp = snap.has_disp_benefit[j];
@@ -9131,7 +9488,9 @@ fn compute_zone_no_b3_bounds(
                     && ((snap.has_1cast_split[j] && snap.bounced_1cast[j])
                         || leaf.is_bounced(j)
                         || cfg.deg1.bounced[j]));
-            min_phi_t[j] = if any_bounced { 0 } else { c0 };
+            if !any_bounced {
+                acc_phi += c0;
+            }
         } else {
             let mut max_u_dmg = snap.unit_dmg[j];
             let mut max_top3_0 = snap.crit_top3[j][0];
@@ -9146,24 +9505,18 @@ fn compute_zone_no_b3_bounds(
                     .max(cfg.deg1.crit_top3[j][0]);
             }
             let min_need = t.need.saturating_sub(max_u_dmg);
-            min_dmg_t[j] = min_need;
-            max_crit_t[j] = max_top3_0;
+            acc_dmg += u32::from(min_need);
+            acc_crit = acc_crit.max(max_top3_0);
             if min_need > 0 {
                 let max_per_cast = 3u16.max(max_top3_0);
-                min_phi_t[j] = i32::from(min_need.div_ceil(max_per_cast)) * c0;
+                acc_phi += i32::from(min_need.div_ceil(max_per_cast)) * c0;
             }
+            acc_pers |= t.persistent;
         }
-    }
-
-    let mut suf_min_phi = [0i32; MAX_DIRECT_TARGETS + 1];
-    let mut suf_min_dmg = [0u32; MAX_DIRECT_TARGETS + 1];
-    let mut suf_max_crit = [0u16; MAX_DIRECT_TARGETS + 1];
-    let mut has_pers_kill_suf = [false; MAX_DIRECT_TARGETS + 1];
-    for j in (0..m).rev() {
-        suf_min_phi[j] = suf_min_phi[j + 1] + min_phi_t[j];
-        suf_min_dmg[j] = suf_min_dmg[j + 1] + u32::from(min_dmg_t[j]);
-        suf_max_crit[j] = suf_max_crit[j + 1].max(max_crit_t[j]);
-        has_pers_kill_suf[j] = has_pers_kill_suf[j + 1] || (j >= n_uns && targets[j].persistent);
+        suf_min_phi[j] = acc_phi;
+        suf_min_dmg[j] = acc_dmg;
+        suf_max_crit[j] = acc_crit;
+        has_pers_kill_suf[j] = acc_pers;
     }
     Some(ZoneNoB3Bounds {
         suf_min_phi,
@@ -9257,21 +9610,33 @@ fn allocate_spells_zone_no_b3_with_bounds(
         has_pers_kill_suf: &bounds.has_pers_kill_suf,
     };
 
-    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn pack_z_rem(f: u8, d: u8, u: u8, wc: u8, tr: u8, cr: u8, disp_k: u8, any_trap_disp: bool) -> u64 {
+        u64::from(f)
+            | (u64::from(d) << 8)
+            | (u64::from(u) << 16)
+            | (u64::from(wc) << 24)
+            | (u64::from(tr) << 32)
+            | (u64::from(cr) << 40)
+            | (u64::from(disp_k) << 48)
+            | (u64::from(any_trap_disp) << 56)
+    }
+
     fn rec_zone_no_b3(
         ctx: &ZoneNoB3Ctx<'_>,
         ti: usize,
-        rem_f: u8,
-        rem_d: u8,
-        rem_u: u8,
-        rem_wc: u8,
-        rem_tr: u8,
-        rem_cr: u8,
+        rem_p: u64,
         rem_phi: i32,
-        disp_k: u8,
         disp_w: i32,
-        any_trap_disp: bool,
     ) -> bool {
+        let rem_f = rem_p as u8;
+        let rem_d = (rem_p >> 8) as u8;
+        let rem_u = (rem_p >> 16) as u8;
+        let rem_wc = (rem_p >> 24) as u8;
+        let rem_tr = (rem_p >> 32) as u8;
+        let rem_cr = (rem_p >> 40) as u8;
+        let disp_k = (rem_p >> 48) as u8;
+        let any_trap_disp = ((rem_p >> 56) as u8) != 0;
         let zc = ctx.zc;
         if ti == ctx.m {
             if disp_k > 0 {
@@ -9373,6 +9738,10 @@ fn allocate_spells_zone_no_b3_with_bounds(
         } else {
             &[0, 2]
         };
+        let max_phi_here = rem_phi - ctx.suf_min_phi[ti + 1];
+        if max_phi_here < 0 {
+            return false;
+        }
 
         if ti < ctx.n_uns {
             for &disp_tier in disp_tiers {
@@ -9411,16 +9780,9 @@ fn allocate_spells_zone_no_b3_with_bounds(
                     if rec_zone_no_b3(
                         ctx,
                         ti + 1,
-                        rem_f,
-                        rem_d,
-                        rem_u,
-                        rem_wc,
-                        rem_tr,
-                        rem_cr,
+                        pack_z_rem(rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr, next_dk, any_trap_disp),
                         rem_phi,
-                        next_dk,
                         next_dw,
-                        any_trap_disp,
                     ) {
                         return true;
                     }
@@ -9431,39 +9793,25 @@ fn allocate_spells_zone_no_b3_with_bounds(
                 }
                 if chipped_ti && t.init_dmg + u_dmg_ti < t.def {
                     if rem_u > 0
-                        && c0 <= rem_phi
+                        && c0 <= max_phi_here
                         && rec_zone_no_b3(
                             ctx,
                             ti + 1,
-                            rem_f,
-                            rem_d,
-                            rem_u - 1,
-                            rem_wc,
-                            rem_tr,
-                            rem_cr,
+                            pack_z_rem(rem_f, rem_d, rem_u - 1, rem_wc, rem_tr, rem_cr, next_dk, any_trap_disp),
                             rem_phi - c0,
-                            next_dk,
                             next_dw,
-                            any_trap_disp,
                         )
                     {
                         return true;
                     }
                     if rem_wc > 0
-                        && c1 <= rem_phi
+                        && c1 <= max_phi_here
                         && rec_zone_no_b3(
                             ctx,
                             ti + 1,
-                            rem_f,
-                            rem_d,
-                            rem_u,
-                            rem_wc - 1,
-                            rem_tr,
-                            rem_cr,
+                            pack_z_rem(rem_f, rem_d, rem_u, rem_wc - 1, rem_tr, rem_cr, next_dk, any_trap_disp),
                             rem_phi - c1,
-                            next_dk,
                             next_dw,
-                            any_trap_disp,
                         )
                     {
                         return true;
@@ -9474,6 +9822,16 @@ fn allocate_spells_zone_no_b3_with_bounds(
         }
 
         // Phase B: `TARGET_KILL` (no B3, no W5 target relax).
+        let max_no_tr_no_d = u16::from(if t.persistent { rem_u } else { 0 })
+            + u16::from(rem_f)
+            + u16::from(rem_wc);
+        let max_tr_cap = if ctx.allow_multi_trap {
+            rem_tr
+        } else {
+            rem_tr.min(1)
+        };
+        let max_after_d = max_no_tr_no_d + u16::from(max_tr_cap);
+        let max_1a_dmg = u16::from(rem_d) * 3 + max_after_d;
         for &disp_tier in disp_tiers {
             let disp_this_ti = disp_tier > 0;
             let req_disps: u8 = if !disp_this_ti {
@@ -9517,16 +9875,9 @@ fn allocate_spells_zone_no_b3_with_bounds(
                 if rec_zone_no_b3(
                     ctx,
                     ti + 1,
-                    rem_f,
-                    rem_d,
-                    rem_u,
-                    rem_wc,
-                    rem_tr,
-                    rem_cr,
+                    pack_z_rem(rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr, next_dk_no_tr, any_trap_disp),
                     rem_phi,
-                    next_dk_no_tr,
                     next_dw_no_tr,
-                    any_trap_disp,
                 ) {
                     return true;
                 }
@@ -9536,14 +9887,27 @@ fn allocate_spells_zone_no_b3_with_bounds(
                 continue;
             }
             let [b0, b1, b2] = u_top3;
-            let avail_cr = u8::from(b0 > 0) + u8::from(b1 > 0) + u8::from(b2 > 0);
+            let avail_cr = if rem_cr == 0 {
+                0
+            } else {
+                u8::from(b0 > 0) + u8::from(b1 > 0) + u8::from(b2 > 0)
+            };
             if !u_chipped && avail_cr == 0 {
                 continue;
             }
             let max_cr = avail_cr.min(rem_cr);
+            let max_crit_gain = match max_cr {
+                0 => 0,
+                1 => b0,
+                2 => b0.saturating_add(b1),
+                _ => b0.saturating_add(b1).saturating_add(b2),
+            };
+            if need > max_crit_gain.saturating_add(if u_chipped { max_1a_dmg } else { 0 }) {
+                continue;
+            }
             for cr in 0..=max_cr {
                 let cr_cost = i32::from(cr) * c1;
-                if cr_cost > rem_phi {
+                if cr_cost > max_phi_here {
                     break;
                 }
                 let gain = match cr {
@@ -9557,28 +9921,22 @@ fn allocate_spells_zone_no_b3_with_bounds(
                     if rec_zone_no_b3(
                         ctx,
                         ti + 1,
-                        rem_f,
-                        rem_d,
-                        rem_u,
-                        rem_wc,
-                        rem_tr,
-                        rem_cr - cr,
+                        pack_z_rem(rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr - cr, next_dk_no_tr, any_trap_disp),
                         rem_phi - cr_cost,
-                        next_dk_no_tr,
                         next_dw_no_tr,
-                        any_trap_disp,
                     ) {
                         return true;
                     }
                     continue;
                 }
-                if !u_chipped {
+                if !u_chipped || after_cr > max_1a_dmg {
                     continue;
                 }
+                let min_d = after_cr.saturating_sub(max_after_d).div_ceil(3) as u8;
                 let max_d = rem_d.min(after_cr.div_ceil(3) as u8);
-                for d in 0..=max_d {
+                for d in min_d..=max_d {
                     let d_cost = i32::from(d) * c1;
-                    if cr_cost + d_cost > rem_phi {
+                    if cr_cost + d_cost > max_phi_here {
                         break;
                     }
                     let after_d = after_cr.saturating_sub(u16::from(d) * 3);
@@ -9589,7 +9947,11 @@ fn allocate_spells_zone_no_b3_with_bounds(
                     } else {
                         0u8
                     };
-                    for tr in 0..=max_tr {
+                    let min_tr_u16 = after_d.saturating_sub(max_no_tr_no_d);
+                    if min_tr_u16 > u16::from(max_tr) {
+                        continue;
+                    }
+                    for tr in (min_tr_u16 as u8)..=max_tr {
                         let r_u16 = after_d.saturating_sub(u16::from(tr));
                         if r_u16 > u16::from(u8::MAX) {
                             continue;
@@ -9607,7 +9969,7 @@ fn allocate_spells_zone_no_b3_with_bounds(
                             + d_cost
                             + i32::from(tr + wc_use) * c1
                             + i32::from(u_use + f_use) * c0;
-                        if step_phi > rem_phi {
+                        if step_phi > max_phi_here {
                             continue;
                         }
                         let rem_req = req_disps.saturating_sub(tr);
@@ -9618,16 +9980,18 @@ fn allocate_spells_zone_no_b3_with_bounds(
                         if rec_zone_no_b3(
                             ctx,
                             ti + 1,
-                            rem_f - f_use,
-                            rem_d - d,
-                            rem_u - u_use,
-                            rem_wc - wc_use,
-                            rem_tr - tr,
-                            rem_cr - cr,
+                            pack_z_rem(
+                                rem_f - f_use,
+                                rem_d - d,
+                                rem_u - u_use,
+                                rem_wc - wc_use,
+                                rem_tr - tr,
+                                rem_cr - cr,
+                                next_dk_tr,
+                                next_trap_disp,
+                            ),
                             rem_phi - step_phi,
-                            next_dk_tr,
                             next_dw_tr,
-                            next_trap_disp,
                         ) {
                             return true;
                         }
@@ -9641,16 +10005,18 @@ fn allocate_spells_zone_no_b3_with_bounds(
     rec_zone_no_b3(
         &ctx,
         0,
-        prof.hand_fester,
-        prof.hand_dismember,
-        prof.hand_unsummon,
-        prof.hand_wc,
-        prof.hand_trap,
-        prof.hand_crit,
+        pack_z_rem(
+            prof.hand_fester,
+            prof.hand_dismember,
+            prof.hand_unsummon,
+            prof.hand_wc,
+            prof.hand_trap,
+            prof.hand_crit,
+            0,
+            false,
+        ),
         rem_phi,
         0,
-        0,
-        false,
     )
 }
 
@@ -9714,11 +10080,12 @@ fn compute_b3_alloc_bounds(
     z_info: Option<(&LeafStaticSnap, &ZoneDispChargeCfg)>,
 ) -> Option<B3AllocBounds> {
     let mut bounds = B3AllocBounds::zeroed();
-    let mut min_phi_t = [0i32; MAX_DIRECT_TARGETS];
-    let mut min_doom_t = [0u8; MAX_DIRECT_TARGETS];
-    let mut min_dmg_t = [0u16; MAX_DIRECT_TARGETS];
-    let mut max_crit_t = [0u16; MAX_DIRECT_TARGETS];
-    for j in 0..m {
+    let mut acc_phi = 0i32;
+    let mut acc_doom = 0u8;
+    let mut acc_dmg = 0u32;
+    let mut acc_crit = 0u16;
+    let mut acc_pers = false;
+    for j in (0..m).rev() {
         let t = &targets[j];
         let c0 = if inf { 1 } else { 1 + i32::from(t.ward) };
         let c1 = if inf { 1 } else { 2 + i32::from(t.ward) };
@@ -9753,8 +10120,11 @@ fn compute_b3_alloc_bounds(
                 } else {
                     t.need <= leaf.unit_dmg[j]
                 };
-            min_phi_t[j] = if any_free_bounce || any_free_dmg { 0 } else { c0 };
-            max_crit_t[j] = 2;
+            if !(any_free_bounce || any_free_dmg) {
+                acc_phi += c0;
+            }
+            acc_crit = acc_crit.max(2);
+            acc_pers |= t.sc_uns_via_dmg && t.persistent;
         } else {
             if t.soul_catcher >= 2 {
                 return None;
@@ -9791,10 +10161,11 @@ fn compute_b3_alloc_bounds(
                     (leaf.unit_dmg[j], leaf.unit_dmg[j], leaf.crit_top3[j][0])
                 };
             let min_need_all = t.need.saturating_sub(max_u_dmg_all);
-            max_crit_t[j] = max_top3_0.max(2);
+            acc_crit = acc_crit.max(max_top3_0.max(2));
+            acc_pers |= t.persistent;
             if t.soul_catcher == 1 {
-                min_doom_t[j] = 1;
-                min_dmg_t[j] = min_need_all;
+                acc_doom = acc_doom.saturating_add(1);
+                acc_dmg += u32::from(min_need_all);
                 let extra = if min_need_all > 0 {
                     i32::from(min_need_all.div_ceil(3u16.max(max_top3_0)))
                 } else if t.need > max_u_dmg_no_origin {
@@ -9802,31 +10173,26 @@ fn compute_b3_alloc_bounds(
                 } else {
                     0
                 };
-                min_phi_t[j] = c1 + extra * c0;
+                acc_phi += c1 + extra * c0;
             } else if t.need <= max_u_dmg_no_origin {
-                min_phi_t[j] = 0;
-                min_dmg_t[j] = 0;
+                // 0 extra phi/dmg needed
             } else if t.doom_star_ok {
-                min_phi_t[j] = c0;
-                min_dmg_t[j] = 0;
+                acc_phi += c0;
             } else {
                 let casts = if min_need_all > 0 {
                     i32::from(min_need_all.div_ceil(3u16.max(max_top3_0)))
                 } else {
                     1
                 };
-                min_phi_t[j] = casts * c0;
-                min_dmg_t[j] = min_need_all;
+                acc_phi += casts * c0;
+                acc_dmg += u32::from(min_need_all);
             }
         }
-    }
-    for j in (0..m).rev() {
-        bounds.suf_min_phi[j] = bounds.suf_min_phi[j + 1] + min_phi_t[j];
-        bounds.suf_min_doom[j] = bounds.suf_min_doom[j + 1].saturating_add(min_doom_t[j]);
-        bounds.suf_min_dmg[j] = bounds.suf_min_dmg[j + 1] + u32::from(min_dmg_t[j]);
-        bounds.suf_max_crit[j] = bounds.suf_max_crit[j + 1].max(max_crit_t[j]);
-        bounds.has_pers_kill_suf[j] = bounds.has_pers_kill_suf[j + 1]
-            || ((j >= n_uns || targets[j].sc_uns_via_dmg) && targets[j].persistent);
+        bounds.suf_min_phi[j] = acc_phi;
+        bounds.suf_min_doom[j] = acc_doom;
+        bounds.suf_min_dmg[j] = acc_dmg;
+        bounds.suf_max_crit[j] = acc_crit;
+        bounds.has_pers_kill_suf[j] = acc_pers;
     }
     Some(bounds)
 }
@@ -9939,28 +10305,75 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
         has_pers_kill_suf: &bounds.has_pers_kill_suf,
     };
 
-    #[allow(clippy::too_many_arguments)]
-    fn rec_target_b3<const PRUNE: bool>(
+    #[inline(always)]
+    fn pack_rem_lo(
+        f: u8,
+        d: u8,
+        u: u8,
+        wc: u8,
+        tr: u8,
+        cr: u8,
+        doom: u8,
+        disp_k: u8,
+    ) -> u64 {
+        u64::from(f)
+            | (u64::from(d) << 8)
+            | (u64::from(u) << 16)
+            | (u64::from(wc) << 24)
+            | (u64::from(tr) << 32)
+            | (u64::from(cr) << 40)
+            | (u64::from(doom) << 48)
+            | (u64::from(disp_k) << 56)
+    }
+
+    #[inline(always)]
+    fn pack_rem_hi(
+        cl: u8,
+        su: u8,
+        itv: u8,
+        um: u8,
+        any_trap_disp: bool,
+        disp_w: i32,
+    ) -> u64 {
+        u64::from(cl)
+            | (u64::from(su) << 8)
+            | (u64::from(itv) << 16)
+            | (u64::from(um) << 24)
+            | (u64::from(any_trap_disp) << 32)
+            | (u64::from(disp_w as u16) << 40)
+    }
+
+    fn rec_target_b3<const PRUNE: bool, const HAS_ZONE: bool, const CAPTURE: bool>(
         ctx: &B3AllocCtx<'_>,
         ti: usize,
-        rem_f: u8,
-        rem_d: u8,
-        rem_u: u8,
-        rem_wc: u8,
-        rem_tr: u8,
-        rem_cr: u8,
-        rem_cl: u8,
-        rem_su: u8,
-        rem_itv: u8,
-        rem_um: u8,
-        rem_doom: u8,
+        rem_lo: u64,
+        rem_hi: u64,
         rem_phi: i32,
-        disp_k: u8,
-        disp_w: i32,
-        any_trap_disp: bool,
         mut plan_out: Option<&mut [B3TargetPlan; MAX_DIRECT_TARGETS]>,
     ) -> bool {
+        let rem_f = rem_lo as u8;
+        let rem_d = (rem_lo >> 8) as u8;
+        let rem_u = (rem_lo >> 16) as u8;
+        let rem_wc = (rem_lo >> 24) as u8;
+        let rem_tr = (rem_lo >> 32) as u8;
+        let rem_cr = (rem_lo >> 40) as u8;
+        let rem_doom = (rem_lo >> 48) as u8;
+        let disp_k = if HAS_ZONE { (rem_lo >> 56) as u8 } else { 0 };
+        let rem_cl = rem_hi as u8;
+        let rem_su = (rem_hi >> 8) as u8;
+        let rem_itv = (rem_hi >> 16) as u8;
+        let rem_um = (rem_hi >> 24) as u8;
+        let any_trap_disp = HAS_ZONE && ((rem_hi >> 32) as u8) != 0;
+        let disp_w = if HAS_ZONE {
+            i32::from((rem_hi >> 40) as u16)
+        } else {
+            0
+        };
+
         if ti == ctx.m {
+            if !HAS_ZONE {
+                return true;
+            }
             let Some(zc) = ctx.zone_charge else {
                 return true;
             };
@@ -10016,7 +10429,7 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
             if rem_phi < need_phi_suf || rem_doom < ctx.suf_min_doom[ti] {
                 return false;
             }
-            if disp_k > 0 {
+            if HAS_ZONE && disp_k > 0 {
                 if let Some(zc) = ctx.zone_charge {
                     if !min_k_disp_phi_ok_fast(
                         zc.orig_prof,
@@ -10056,16 +10469,18 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
         let t = &ctx.targets[ti];
         let b3 = ctx.b3;
         let leaf = ctx.leaf;
-        let zone_charge = ctx.zone_charge;
+        let zone_charge = if HAS_ZONE { ctx.zone_charge } else { None };
         let w = i32::from(t.ward);
         let c0 = if ctx.inf { 1 } else { 1 + w };
         let c1 = if ctx.inf { 1 } else { 2 + w };
-        let ew = match zone_charge {
-            Some(zc) if !ctx.inf => i32::from(zc.cfg.target_eff_ward[ti]),
-            _ => 0,
+        let ew = if HAS_ZONE && !ctx.inf {
+            zone_charge.map_or(0, |zc| i32::from(zc.cfg.target_eff_ward[ti]))
+        } else {
+            0
         };
-        let try_both = zone_charge.is_some_and(|zc| zc.snap.has_disp_benefit[ti]);
-        let disp_tiers: &[u8] = if !try_both {
+        let disp_tiers: &[u8] = if !HAS_ZONE {
+            &[0]
+        } else if !zone_charge.is_some_and(|zc| zc.snap.has_disp_benefit[ti]) {
             &[0]
         } else if zone_charge.is_some_and(|zc| zc.snap.has_1cast_split[ti]) {
             &[0, 1, 2]
@@ -10073,12 +10488,15 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
             &[0, 2]
         };
         let used_single_ti = leaf.used_single_on_ti[ti];
+        let suf_phi_next = if PRUNE { ctx.suf_min_phi[ti + 1] } else { 0 };
+        let is_last = ti + 1 == ctx.m;
 
         // ── Phase A: `TARGET_UNSUMMON` `*`-bounce options (when `!t.persistent`) ──
         if ti < ctx.n_uns {
-            if !t.persistent {
+            let max_phi_a = rem_phi - suf_phi_next;
+            if !t.persistent && max_phi_a >= 0 {
                 for &disp_tier in disp_tiers {
-                    let disp_this_ti = disp_tier > 0;
+                    let disp_this_ti = HAS_ZONE && disp_tier > 0;
                     let (static_nn_ok, needs_b3_origin_chip, req_disps) = if disp_this_ti {
                         let zc = zone_charge.expect("try_both implies zone_charge");
                         let snn = zc.cfg.static_b3.non_necro_ok[ti];
@@ -10109,7 +10527,26 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                         um_cap,
                         nn_pp,
                         um_pp,
-                    ) = if disp_tier == 1 {
+                    ) = if !HAS_ZONE {
+                        let (bn, bu, bnc, buc, npp, upp) = effective_b3_for_ti(
+                            b3,
+                            ti,
+                            used_single_ti,
+                            ctx.tot_nn_eff,
+                            ctx.tot_um_eff,
+                        );
+                        (
+                            leaf.is_bounced(ti),
+                            leaf.is_chipped(ti),
+                            leaf.unit_dmg[ti],
+                            bn,
+                            bu,
+                            bnc,
+                            buc,
+                            npp,
+                            upp,
+                        )
+                    } else if disp_tier == 1 {
                         let zc = zone_charge.expect("disp_tier 1 implies zone_charge");
                         let min_c = zc.snap.uns_min_chip_1cast[ti];
                         let (c, d) = if min_c < u16::MAX {
@@ -10156,7 +10593,8 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                             npp,
                             upp,
                         )
-                    } else if let Some(zc) = zone_charge {
+                    } else {
+                        let zc = zone_charge.expect("HAS_ZONE implies zone_charge");
                         let (bn, bu, bnc, buc, npp, upp) = effective_b3_for_ti(
                             &zc.cfg.static_b3,
                             ti,
@@ -10168,25 +10606,6 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                             zc.snap.bounced[ti],
                             zc.snap.chipped[ti],
                             zc.snap.unit_dmg[ti],
-                            bn,
-                            bu,
-                            bnc,
-                            buc,
-                            npp,
-                            upp,
-                        )
-                    } else {
-                        let (bn, bu, bnc, buc, npp, upp) = effective_b3_for_ti(
-                            b3,
-                            ti,
-                            used_single_ti,
-                            ctx.tot_nn_eff,
-                            ctx.tot_um_eff,
-                        );
-                        (
-                            leaf.is_bounced(ti),
-                            leaf.is_chipped(ti),
-                            leaf.unit_dmg[ti],
                             bn,
                             bu,
                             bnc,
@@ -10216,18 +10635,33 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                         }
                         rphi >= i32::from(enn.saturating_add(eum))
                     };
-                    let next_dk = disp_k + req_disps;
-                    let next_dw = disp_w + i32::from(req_disps) * ew;
+                    let next_dk = if HAS_ZONE { disp_k + req_disps } else { 0 };
+                    let next_dw = if HAS_ZONE {
+                        disp_w + i32::from(req_disps) * ew
+                    } else {
+                        0
+                    };
+                    let lo_same = pack_rem_lo(
+                        rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr, rem_doom, next_dk,
+                    );
+                    let hi_same = pack_rem_hi(
+                        rem_cl, rem_su, rem_itv, rem_um, any_trap_disp, next_dw,
+                    );
 
                     if bounced_ti {
                         if !needs_b3_origin_chip {
-                            if rec_target_b3::<PRUNE>(
-                                ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                                rem_cl, rem_su, rem_itv, rem_um, rem_doom, rem_phi,
-                                next_dk, next_dw, any_trap_disp, plan_out.as_deref_mut(),
+                            if rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                                ctx,
+                                ti + 1,
+                                lo_same,
+                                hi_same,
+                                rem_phi,
+                                if CAPTURE { plan_out.as_deref_mut() } else { None },
                             ) {
-                                if let Some(p) = plan_out {
-                                    p[ti] = B3TargetPlan::default();
+                                if CAPTURE {
+                                    if let Some(p) = plan_out {
+                                        p[ti] = B3TargetPlan::default();
+                                    }
                                 }
                                 return true;
                             }
@@ -10242,12 +10676,15 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                         if static_nn_ok
                             && rem_cl > 0
                             && t.def > 1
-                            && c0 <= rem_phi
+                            && c0 <= max_phi_a
                             && pp_ok(1, 0, rem_cl - 1, rem_su, rem_itv, rem_um, rem_phi - c0)
-                            && rec_target_b3::<PRUNE>(
-                                ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                                rem_cl - 1, rem_su, rem_itv, rem_um, rem_doom, rem_phi - c0,
-                                next_dk, next_dw, any_trap_disp, plan_out.as_deref_mut(),
+                            && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                                ctx,
+                                ti + 1,
+                                lo_same,
+                                pack_rem_hi(rem_cl - 1, rem_su, rem_itv, rem_um, any_trap_disp, next_dw),
+                                rem_phi - c0,
+                                if CAPTURE { plan_out.as_deref_mut() } else { None },
                             )
                         {
                             return true;
@@ -10255,12 +10692,15 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                         if static_nn_ok
                             && rem_su > 0
                             && t.def > 2
-                            && c1 <= rem_phi
+                            && c1 <= max_phi_a
                             && pp_ok(1, 0, rem_cl, rem_su - 1, rem_itv, rem_um, rem_phi - c1)
-                            && rec_target_b3::<PRUNE>(
-                                ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                                rem_cl, rem_su - 1, rem_itv, rem_um, rem_doom, rem_phi - c1,
-                                next_dk, next_dw, any_trap_disp, plan_out.as_deref_mut(),
+                            && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                                ctx,
+                                ti + 1,
+                                lo_same,
+                                pack_rem_hi(rem_cl, rem_su - 1, rem_itv, rem_um, any_trap_disp, next_dw),
+                                rem_phi - c1,
+                                if CAPTURE { plan_out.as_deref_mut() } else { None },
                             )
                         {
                             return true;
@@ -10274,13 +10714,22 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                             if static_nn_ok
                                 && rem_cl > 0
                                 && t.def > 1
-                                && 2 * c0 <= rem_phi
+                                && 2 * c0 <= max_phi_a
                                 && pp_ok(1, 1, rem_cl - 1, rem_su, rem_itv, rem_um - 1, rem_phi - 2 * c0)
-                                && rec_target_b3::<PRUNE>(
-                                    ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                                    rem_cl - 1, rem_su, rem_itv, rem_um - 1, rem_doom,
-                                    rem_phi - 2 * c0, next_dk, next_dw, any_trap_disp,
-                                    plan_out.as_deref_mut(),
+                                && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                                    ctx,
+                                    ti + 1,
+                                    lo_same,
+                                    pack_rem_hi(
+                                        rem_cl - 1,
+                                        rem_su,
+                                        rem_itv,
+                                        rem_um - 1,
+                                        any_trap_disp,
+                                        next_dw,
+                                    ),
+                                    rem_phi - 2 * c0,
+                                    if CAPTURE { plan_out.as_deref_mut() } else { None },
                                 )
                             {
                                 return true;
@@ -10288,13 +10737,22 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                             if static_nn_ok
                                 && rem_su > 0
                                 && t.def > 2
-                                && c0 + c1 <= rem_phi
+                                && c0 + c1 <= max_phi_a
                                 && pp_ok(1, 1, rem_cl, rem_su - 1, rem_itv, rem_um - 1, rem_phi - (c0 + c1))
-                                && rec_target_b3::<PRUNE>(
-                                    ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                                    rem_cl, rem_su - 1, rem_itv, rem_um - 1, rem_doom,
-                                    rem_phi - (c0 + c1), next_dk, next_dw, any_trap_disp,
-                                    plan_out.as_deref_mut(),
+                                && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                                    ctx,
+                                    ti + 1,
+                                    lo_same,
+                                    pack_rem_hi(
+                                        rem_cl,
+                                        rem_su - 1,
+                                        rem_itv,
+                                        rem_um - 1,
+                                        any_trap_disp,
+                                        next_dw,
+                                    ),
+                                    rem_phi - (c0 + c1),
+                                    if CAPTURE { plan_out.as_deref_mut() } else { None },
                                 )
                             {
                                 return true;
@@ -10304,13 +10762,22 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                             if static_nn_ok
                                 && rem_cl > 0
                                 && t.def > 1
-                                && c0 + c1 <= rem_phi
+                                && c0 + c1 <= max_phi_a
                                 && pp_ok(2, 0, rem_cl - 1, rem_su, rem_itv - 1, rem_um, rem_phi - (c0 + c1))
-                                && rec_target_b3::<PRUNE>(
-                                    ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                                    rem_cl - 1, rem_su, rem_itv - 1, rem_um, rem_doom,
-                                    rem_phi - (c0 + c1), next_dk, next_dw, any_trap_disp,
-                                    plan_out.as_deref_mut(),
+                                && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                                    ctx,
+                                    ti + 1,
+                                    lo_same,
+                                    pack_rem_hi(
+                                        rem_cl - 1,
+                                        rem_su,
+                                        rem_itv - 1,
+                                        rem_um,
+                                        any_trap_disp,
+                                        next_dw,
+                                    ),
+                                    rem_phi - (c0 + c1),
+                                    if CAPTURE { plan_out.as_deref_mut() } else { None },
                                 )
                             {
                                 return true;
@@ -10318,13 +10785,22 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                             if static_nn_ok
                                 && rem_su > 0
                                 && t.def > 2
-                                && 2 * c1 <= rem_phi
+                                && 2 * c1 <= max_phi_a
                                 && pp_ok(2, 0, rem_cl, rem_su - 1, rem_itv - 1, rem_um, rem_phi - 2 * c1)
-                                && rec_target_b3::<PRUNE>(
-                                    ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                                    rem_cl, rem_su - 1, rem_itv - 1, rem_um, rem_doom,
-                                    rem_phi - 2 * c1, next_dk, next_dw, any_trap_disp,
-                                    plan_out.as_deref_mut(),
+                                && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                                    ctx,
+                                    ti + 1,
+                                    lo_same,
+                                    pack_rem_hi(
+                                        rem_cl,
+                                        rem_su - 1,
+                                        rem_itv - 1,
+                                        rem_um,
+                                        any_trap_disp,
+                                        next_dw,
+                                    ),
+                                    rem_phi - 2 * c1,
+                                    if CAPTURE { plan_out.as_deref_mut() } else { None },
                                 )
                             {
                                 return true;
@@ -10336,32 +10812,42 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                     if um_ok
                         && rem_um > 0
                         && um_cap > 0
-                        && c0 <= rem_phi
+                        && c0 <= max_phi_a
                         && pp_ok(0, 1, rem_cl, rem_su, rem_itv, rem_um - 1, rem_phi - c0)
-                        && rec_target_b3::<PRUNE>(
-                            ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                            rem_cl, rem_su, rem_itv, rem_um - 1, rem_doom, rem_phi - c0,
-                            next_dk, next_dw, any_trap_disp, plan_out.as_deref_mut(),
+                        && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                            ctx,
+                            ti + 1,
+                            lo_same,
+                            pack_rem_hi(rem_cl, rem_su, rem_itv, rem_um - 1, any_trap_disp, next_dw),
+                            rem_phi - c0,
+                            if CAPTURE { plan_out.as_deref_mut() } else { None },
                         )
                     {
-                        if let Some(p) = plan_out {
-                            p[ti] = B3TargetPlan { um: 1, ..B3TargetPlan::default() };
+                        if CAPTURE {
+                            if let Some(p) = plan_out {
+                                p[ti] = B3TargetPlan { um: 1, ..B3TargetPlan::default() };
+                            }
                         }
                         return true;
                     }
                     if nn_ok
                         && rem_itv > 0
                         && nn_cap > 0
-                        && c1 <= rem_phi
+                        && c1 <= max_phi_a
                         && pp_ok(1, 0, rem_cl, rem_su, rem_itv - 1, rem_um, rem_phi - c1)
-                        && rec_target_b3::<PRUNE>(
-                            ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                            rem_cl, rem_su, rem_itv - 1, rem_um, rem_doom, rem_phi - c1,
-                            next_dk, next_dw, any_trap_disp, plan_out.as_deref_mut(),
+                        && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                            ctx,
+                            ti + 1,
+                            lo_same,
+                            pack_rem_hi(rem_cl, rem_su, rem_itv - 1, rem_um, any_trap_disp, next_dw),
+                            rem_phi - c1,
+                            if CAPTURE { plan_out.as_deref_mut() } else { None },
                         )
                     {
-                        if let Some(p) = plan_out {
-                            p[ti] = B3TargetPlan { itv: 1, ..B3TargetPlan::default() };
+                        if CAPTURE {
+                            if let Some(p) = plan_out {
+                                p[ti] = B3TargetPlan { itv: 1, ..B3TargetPlan::default() };
+                            }
                         }
                         return true;
                     }
@@ -10369,28 +10855,38 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                     // Option B: Already non-lethally chipped -> bounce with `Unsummon` or `WildCard`.
                     if chipped_ti && t.init_dmg + u_dmg_ti < t.def {
                         if rem_u > 0
-                            && c0 <= rem_phi
-                            && rec_target_b3::<PRUNE>(
-                                ctx, ti + 1, rem_f, rem_d, rem_u - 1, rem_wc, rem_tr, rem_cr,
-                                rem_cl, rem_su, rem_itv, rem_um, rem_doom, rem_phi - c0,
-                                next_dk, next_dw, any_trap_disp, plan_out.as_deref_mut(),
+                            && c0 <= max_phi_a
+                            && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                                ctx,
+                                ti + 1,
+                                pack_rem_lo(rem_f, rem_d, rem_u - 1, rem_wc, rem_tr, rem_cr, rem_doom, next_dk),
+                                hi_same,
+                                rem_phi - c0,
+                                if CAPTURE { plan_out.as_deref_mut() } else { None },
                             )
                         {
-                            if let Some(p) = plan_out {
-                                p[ti] = B3TargetPlan { unsummon: 1, ..B3TargetPlan::default() };
+                            if CAPTURE {
+                                if let Some(p) = plan_out {
+                                    p[ti] = B3TargetPlan { unsummon: 1, ..B3TargetPlan::default() };
+                                }
                             }
                             return true;
                         }
                         if rem_wc > 0
-                            && c1 <= rem_phi
-                            && rec_target_b3::<PRUNE>(
-                                ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc - 1, rem_tr, rem_cr,
-                                rem_cl, rem_su, rem_itv, rem_um, rem_doom, rem_phi - c1,
-                                next_dk, next_dw, any_trap_disp, plan_out.as_deref_mut(),
+                            && c1 <= max_phi_a
+                            && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                                ctx,
+                                ti + 1,
+                                pack_rem_lo(rem_f, rem_d, rem_u, rem_wc - 1, rem_tr, rem_cr, rem_doom, next_dk),
+                                hi_same,
+                                rem_phi - c1,
+                                if CAPTURE { plan_out.as_deref_mut() } else { None },
                             )
                         {
-                            if let Some(p) = plan_out {
-                                p[ti] = B3TargetPlan { wc_uns: 1, ..B3TargetPlan::default() };
+                            if CAPTURE {
+                                if let Some(p) = plan_out {
+                                    p[ti] = B3TargetPlan { wc_uns: 1, ..B3TargetPlan::default() };
+                                }
                             }
                             return true;
                         }
@@ -10400,64 +10896,80 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                     if !chipped_ti && nn_ok && nn_cap > 0 {
                         if rem_cl > 0 && t.def > 1 {
                             if rem_u > 0
-                                && 2 * c0 <= rem_phi
+                                && 2 * c0 <= max_phi_a
                                 && pp_ok(1, 0, rem_cl - 1, rem_su, rem_itv, rem_um, rem_phi - 2 * c0)
-                                && rec_target_b3::<PRUNE>(
-                                    ctx, ti + 1, rem_f, rem_d, rem_u - 1, rem_wc, rem_tr, rem_cr,
-                                    rem_cl - 1, rem_su, rem_itv, rem_um, rem_doom,
-                                    rem_phi - 2 * c0, next_dk, next_dw, any_trap_disp,
-                                    plan_out.as_deref_mut(),
+                                && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                                    ctx,
+                                    ti + 1,
+                                    pack_rem_lo(rem_f, rem_d, rem_u - 1, rem_wc, rem_tr, rem_cr, rem_doom, next_dk),
+                                    pack_rem_hi(rem_cl - 1, rem_su, rem_itv, rem_um, any_trap_disp, next_dw),
+                                    rem_phi - 2 * c0,
+                                    if CAPTURE { plan_out.as_deref_mut() } else { None },
                                 )
                             {
-                                if let Some(p) = plan_out {
-                                    p[ti] = B3TargetPlan { cleave: 1, unsummon: 1, ..B3TargetPlan::default() };
+                                if CAPTURE {
+                                    if let Some(p) = plan_out {
+                                        p[ti] = B3TargetPlan { cleave: 1, unsummon: 1, ..B3TargetPlan::default() };
+                                    }
                                 }
                                 return true;
                             }
                             if rem_wc > 0
-                                && c0 + c1 <= rem_phi
+                                && c0 + c1 <= max_phi_a
                                 && pp_ok(1, 0, rem_cl - 1, rem_su, rem_itv, rem_um, rem_phi - (c0 + c1))
-                                && rec_target_b3::<PRUNE>(
-                                    ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc - 1, rem_tr, rem_cr,
-                                    rem_cl - 1, rem_su, rem_itv, rem_um, rem_doom,
-                                    rem_phi - (c0 + c1), next_dk, next_dw, any_trap_disp,
-                                    plan_out.as_deref_mut(),
+                                && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                                    ctx,
+                                    ti + 1,
+                                    pack_rem_lo(rem_f, rem_d, rem_u, rem_wc - 1, rem_tr, rem_cr, rem_doom, next_dk),
+                                    pack_rem_hi(rem_cl - 1, rem_su, rem_itv, rem_um, any_trap_disp, next_dw),
+                                    rem_phi - (c0 + c1),
+                                    if CAPTURE { plan_out.as_deref_mut() } else { None },
                                 )
                             {
-                                if let Some(p) = plan_out {
-                                    p[ti] = B3TargetPlan { cleave: 1, wc_uns: 1, ..B3TargetPlan::default() };
+                                if CAPTURE {
+                                    if let Some(p) = plan_out {
+                                        p[ti] = B3TargetPlan { cleave: 1, wc_uns: 1, ..B3TargetPlan::default() };
+                                    }
                                 }
                                 return true;
                             }
                         }
                         if rem_su > 0 && t.def > 2 {
                             if rem_u > 0
-                                && c1 + c0 <= rem_phi
+                                && c1 + c0 <= max_phi_a
                                 && pp_ok(1, 0, rem_cl, rem_su - 1, rem_itv, rem_um, rem_phi - (c1 + c0))
-                                && rec_target_b3::<PRUNE>(
-                                    ctx, ti + 1, rem_f, rem_d, rem_u - 1, rem_wc, rem_tr, rem_cr,
-                                    rem_cl, rem_su - 1, rem_itv, rem_um, rem_doom,
-                                    rem_phi - (c1 + c0), next_dk, next_dw, any_trap_disp,
-                                    plan_out.as_deref_mut(),
+                                && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                                    ctx,
+                                    ti + 1,
+                                    pack_rem_lo(rem_f, rem_d, rem_u - 1, rem_wc, rem_tr, rem_cr, rem_doom, next_dk),
+                                    pack_rem_hi(rem_cl, rem_su - 1, rem_itv, rem_um, any_trap_disp, next_dw),
+                                    rem_phi - (c1 + c0),
+                                    if CAPTURE { plan_out.as_deref_mut() } else { None },
                                 )
                             {
-                                if let Some(p) = plan_out {
-                                    p[ti] = B3TargetPlan { sunder: 1, unsummon: 1, ..B3TargetPlan::default() };
+                                if CAPTURE {
+                                    if let Some(p) = plan_out {
+                                        p[ti] = B3TargetPlan { sunder: 1, unsummon: 1, ..B3TargetPlan::default() };
+                                    }
                                 }
                                 return true;
                             }
                             if rem_wc > 0
-                                && 2 * c1 <= rem_phi
+                                && 2 * c1 <= max_phi_a
                                 && pp_ok(1, 0, rem_cl, rem_su - 1, rem_itv, rem_um, rem_phi - 2 * c1)
-                                && rec_target_b3::<PRUNE>(
-                                    ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc - 1, rem_tr, rem_cr,
-                                    rem_cl, rem_su - 1, rem_itv, rem_um, rem_doom,
-                                    rem_phi - 2 * c1, next_dk, next_dw, any_trap_disp,
-                                    plan_out.as_deref_mut(),
+                                && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                                    ctx,
+                                    ti + 1,
+                                    pack_rem_lo(rem_f, rem_d, rem_u, rem_wc - 1, rem_tr, rem_cr, rem_doom, next_dk),
+                                    pack_rem_hi(rem_cl, rem_su - 1, rem_itv, rem_um, any_trap_disp, next_dw),
+                                    rem_phi - 2 * c1,
+                                    if CAPTURE { plan_out.as_deref_mut() } else { None },
                                 )
                             {
-                                if let Some(p) = plan_out {
-                                    p[ti] = B3TargetPlan { sunder: 1, wc_uns: 1, ..B3TargetPlan::default() };
+                                if CAPTURE {
+                                    if let Some(p) = plan_out {
+                                        p[ti] = B3TargetPlan { sunder: 1, wc_uns: 1, ..B3TargetPlan::default() };
+                                    }
                                 }
                                 return true;
                             }
@@ -10488,9 +11000,23 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
         } else {
             (rem_doom, rem_phi, false, 0u8)
         };
+        let max_phi_here = rem_phi_eff - suf_phi_next;
+        if max_phi_here < 0 {
+            return false;
+        }
+        let max_no_tr_no_d = u16::from(if t.persistent { rem_u } else { 0 })
+            + u16::from(rem_f)
+            + u16::from(rem_wc);
+        let max_tr_cap = if ctx.allow_multi_trap {
+            rem_tr
+        } else {
+            rem_tr.min(1)
+        };
+        let max_after_d = max_no_tr_no_d + u16::from(max_tr_cap);
+        let max_1a_dmg = u16::from(rem_d) * 3 + max_after_d;
 
         for &disp_tier in disp_tiers {
-            let disp_this_ti = disp_tier > 0;
+            let disp_this_ti = HAS_ZONE && disp_tier > 0;
             let (static_nn_ok, static_um_ok, needs_b3_origin_chip, req_disps) = if disp_this_ti {
                 let zc = zone_charge.expect("try_both implies zone_charge");
                 let snn = zc.cfg.static_b3.non_necro_ok[ti];
@@ -10526,7 +11052,27 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                 bounced_ti,
                 nn_pp,
                 um_pp,
-            ) = if disp_tier == 1 {
+            ) = if !HAS_ZONE {
+                let (bn, bu, bnc, buc, npp, upp) = effective_b3_for_ti(
+                    b3,
+                    ti,
+                    used_single_ti,
+                    ctx.tot_nn_eff,
+                    ctx.tot_um_eff,
+                );
+                (
+                    leaf.unit_dmg[ti],
+                    leaf.is_chipped(ti),
+                    leaf.crit_top3[ti],
+                    bn,
+                    bu,
+                    bnc,
+                    buc,
+                    leaf.is_bounced(ti),
+                    npp,
+                    upp,
+                )
+            } else if disp_tier == 1 {
                 let zc = zone_charge.expect("disp_tier 1 implies zone_charge");
                 let b3_src = if zc.cfg.b3_1cast_ok[ti] {
                     b3
@@ -10579,7 +11125,8 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                     npp,
                     upp,
                 )
-            } else if let Some(zc) = zone_charge {
+            } else {
+                let zc = zone_charge.expect("HAS_ZONE implies zone_charge");
                 let (bn, bu, bnc, buc, npp, upp) = effective_b3_for_ti(
                     &zc.cfg.static_b3,
                     ti,
@@ -10596,26 +11143,6 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                     bnc,
                     buc,
                     zc.snap.bounced[ti],
-                    npp,
-                    upp,
-                )
-            } else {
-                let (bn, bu, bnc, buc, npp, upp) = effective_b3_for_ti(
-                    b3,
-                    ti,
-                    used_single_ti,
-                    ctx.tot_nn_eff,
-                    ctx.tot_um_eff,
-                );
-                (
-                    leaf.unit_dmg[ti],
-                    leaf.is_chipped(ti),
-                    leaf.crit_top3[ti],
-                    bn,
-                    bu,
-                    bnc,
-                    buc,
-                    leaf.is_bounced(ti),
                     npp,
                     upp,
                 )
@@ -10642,18 +11169,30 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                 rphi >= i32::from(enn.saturating_add(eum))
             };
 
-            let next_dk_no_tr = disp_k + req_disps;
-            let next_dw_no_tr = disp_w + i32::from(req_disps) * ew;
+            let next_dk_no_tr = if HAS_ZONE { disp_k + req_disps } else { 0 };
+            let next_dw_no_tr = if HAS_ZONE {
+                disp_w + i32::from(req_disps) * ew
+            } else {
+                0
+            };
             let need = t.need.saturating_sub(u_dmg);
             if need == 0 {
+                let lo_no_tr = pack_rem_lo(
+                    rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr, rem_doom_eff, next_dk_no_tr,
+                );
                 if !needs_b3_origin_chip {
-                    if rec_target_b3::<PRUNE>(
-                        ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                        rem_cl, rem_su, rem_itv, rem_um, rem_doom_eff, rem_phi_eff,
-                        next_dk_no_tr, next_dw_no_tr, any_trap_disp, plan_out.as_deref_mut(),
+                    if rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                        ctx,
+                        ti + 1,
+                        lo_no_tr,
+                        pack_rem_hi(rem_cl, rem_su, rem_itv, rem_um, any_trap_disp, next_dw_no_tr),
+                        rem_phi_eff,
+                        if CAPTURE { plan_out.as_deref_mut() } else { None },
                     ) {
-                        if let Some(p) = plan_out {
-                            p[ti] = B3TargetPlan { doom: sc_doom, ..B3TargetPlan::default() };
+                        if CAPTURE {
+                            if let Some(p) = plan_out {
+                                p[ti] = B3TargetPlan { doom: sc_doom, ..B3TargetPlan::default() };
+                            }
                         }
                         return true;
                     }
@@ -10665,13 +11204,15 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                 if static_nn_ok
                     && rem_cl > 0
                     && nn_cap > 0
-                    && c0 <= rem_phi_eff
+                    && c0 <= max_phi_here
                     && pp_ok(1, 0, rem_cl - 1, rem_su, rem_itv, rem_um, rem_phi_eff - c0)
-                    && rec_target_b3::<PRUNE>(
-                        ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                        rem_cl - 1, rem_su, rem_itv, rem_um, rem_doom_eff,
-                        rem_phi_eff - c0, next_dk_no_tr, next_dw_no_tr, any_trap_disp,
-                        plan_out.as_deref_mut(),
+                    && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                        ctx,
+                        ti + 1,
+                        lo_no_tr,
+                        pack_rem_hi(rem_cl - 1, rem_su, rem_itv, rem_um, any_trap_disp, next_dw_no_tr),
+                        rem_phi_eff - c0,
+                        if CAPTURE { plan_out.as_deref_mut() } else { None },
                     )
                 {
                     return true;
@@ -10679,13 +11220,15 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                 if static_nn_ok
                     && rem_su > 0
                     && nn_cap > 0
-                    && c1 <= rem_phi_eff
+                    && c1 <= max_phi_here
                     && pp_ok(1, 0, rem_cl, rem_su - 1, rem_itv, rem_um, rem_phi_eff - c1)
-                    && rec_target_b3::<PRUNE>(
-                        ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                        rem_cl, rem_su - 1, rem_itv, rem_um, rem_doom_eff,
-                        rem_phi_eff - c1, next_dk_no_tr, next_dw_no_tr, any_trap_disp,
-                        plan_out.as_deref_mut(),
+                    && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                        ctx,
+                        ti + 1,
+                        lo_no_tr,
+                        pack_rem_hi(rem_cl, rem_su - 1, rem_itv, rem_um, any_trap_disp, next_dw_no_tr),
+                        rem_phi_eff - c1,
+                        if CAPTURE { plan_out.as_deref_mut() } else { None },
                     )
                 {
                     return true;
@@ -10694,13 +11237,15 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                     && t.persistent
                     && rem_um > 0
                     && um_cap > 0
-                    && c0 <= rem_phi_eff
+                    && c0 <= max_phi_here
                     && pp_ok(0, 1, rem_cl, rem_su, rem_itv, rem_um - 1, rem_phi_eff - c0)
-                    && rec_target_b3::<PRUNE>(
-                        ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                        rem_cl, rem_su, rem_itv, rem_um - 1, rem_doom_eff,
-                        rem_phi_eff - c0, next_dk_no_tr, next_dw_no_tr, any_trap_disp,
-                        plan_out.as_deref_mut(),
+                    && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                        ctx,
+                        ti + 1,
+                        lo_no_tr,
+                        pack_rem_hi(rem_cl, rem_su, rem_itv, rem_um - 1, any_trap_disp, next_dw_no_tr),
+                        rem_phi_eff - c0,
+                        if CAPTURE { plan_out.as_deref_mut() } else { None },
                     )
                 {
                     return true;
@@ -10709,13 +11254,15 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                     && t.persistent
                     && rem_itv > 0
                     && nn_cap > 0
-                    && c1 <= rem_phi_eff
+                    && c1 <= max_phi_here
                     && pp_ok(1, 0, rem_cl, rem_su, rem_itv - 1, rem_um, rem_phi_eff - c1)
-                    && rec_target_b3::<PRUNE>(
-                        ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                        rem_cl, rem_su, rem_itv - 1, rem_um, rem_doom_eff,
-                        rem_phi_eff - c1, next_dk_no_tr, next_dw_no_tr, any_trap_disp,
-                        plan_out.as_deref_mut(),
+                    && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                        ctx,
+                        ti + 1,
+                        lo_no_tr,
+                        pack_rem_hi(rem_cl, rem_su, rem_itv - 1, rem_um, any_trap_disp, next_dw_no_tr),
+                        rem_phi_eff - c1,
+                        if CAPTURE { plan_out.as_deref_mut() } else { None },
                     )
                 {
                     return true;
@@ -10724,7 +11271,7 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
             }
 
             // Sound `ImpendingDoom + *` shortcut for non-persistent `soul_catcher == 0` `TARGET_KILL`!
-            if allow_doom_star && rem_doom_eff > 0 && c1 <= rem_phi_eff {
+            if allow_doom_star && rem_doom_eff > 0 && c1 <= max_phi_here {
                 let mut chip_opts: [(u8, u8, i32); 2] = [(0, 0, 0); 2];
                 let mut n_chip = 0usize;
                 if needs_b3_origin_chip {
@@ -10753,114 +11300,143 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                 }
                 for &(d_cl, d_su, chip_phi) in &chip_opts[..n_chip] {
                     let doom_cost = chip_phi + c1;
-                    if doom_cost > rem_phi_eff {
+                    if doom_cost > max_phi_here {
                         continue;
                     }
                     let rem_p = rem_phi_eff - doom_cost;
+                    let max_p = max_phi_here - doom_cost;
                     let cl_n = rem_cl - d_cl;
                     let su_n = rem_su - d_su;
                     let doom_n = rem_doom_eff - 1;
                     let nn_chip_u = d_cl.saturating_add(d_su);
                     let nn_left = nn_cap.saturating_sub(nn_chip_u);
+                    let lo_doom = pack_rem_lo(
+                        rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr, doom_n, next_dk_no_tr,
+                    );
                     if bounced_ti
                         && pp_ok(nn_chip_u, 0, cl_n, su_n, rem_itv, rem_um, rem_p)
-                        && rec_target_b3::<PRUNE>(
-                            ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                            cl_n, su_n, rem_itv, rem_um, doom_n, rem_p,
-                            next_dk_no_tr, next_dw_no_tr, any_trap_disp, plan_out.as_deref_mut(),
+                        && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                            ctx,
+                            ti + 1,
+                            lo_doom,
+                            pack_rem_hi(cl_n, su_n, rem_itv, rem_um, any_trap_disp, next_dw_no_tr),
+                            rem_p,
+                            if CAPTURE { plan_out.as_deref_mut() } else { None },
                         )
                     {
-                        if let Some(p) = plan_out {
-                            p[ti] = B3TargetPlan {
-                                cleave: d_cl,
-                                sunder: d_su,
-                                doom: sc_doom + 1,
-                                ..B3TargetPlan::default()
-                            };
+                        if CAPTURE {
+                            if let Some(p) = plan_out {
+                                p[ti] = B3TargetPlan {
+                                    cleave: d_cl,
+                                    sunder: d_su,
+                                    doom: sc_doom + 1,
+                                    ..B3TargetPlan::default()
+                                };
+                            }
                         }
                         return true;
                     }
                     if um_ok
                         && rem_um > 0
                         && um_cap > 0
-                        && c0 <= rem_p
+                        && c0 <= max_p
                         && pp_ok(nn_chip_u, 1, cl_n, su_n, rem_itv, rem_um - 1, rem_p - c0)
-                        && rec_target_b3::<PRUNE>(
-                            ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                            cl_n, su_n, rem_itv, rem_um - 1, doom_n, rem_p - c0,
-                            next_dk_no_tr, next_dw_no_tr, any_trap_disp, plan_out.as_deref_mut(),
+                        && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                            ctx,
+                            ti + 1,
+                            lo_doom,
+                            pack_rem_hi(cl_n, su_n, rem_itv, rem_um - 1, any_trap_disp, next_dw_no_tr),
+                            rem_p - c0,
+                            if CAPTURE { plan_out.as_deref_mut() } else { None },
                         )
                     {
-                        if let Some(p) = plan_out {
-                            p[ti] = B3TargetPlan {
-                                cleave: d_cl,
-                                sunder: d_su,
-                                um: 1,
-                                doom: sc_doom + 1,
-                                ..B3TargetPlan::default()
-                            };
+                        if CAPTURE {
+                            if let Some(p) = plan_out {
+                                p[ti] = B3TargetPlan {
+                                    cleave: d_cl,
+                                    sunder: d_su,
+                                    um: 1,
+                                    doom: sc_doom + 1,
+                                    ..B3TargetPlan::default()
+                                };
+                            }
                         }
                         return true;
                     }
                     if nn_ok
                         && rem_itv > 0
                         && nn_left > 0
-                        && c1 <= rem_p
+                        && c1 <= max_p
                         && pp_ok(nn_chip_u + 1, 0, cl_n, su_n, rem_itv - 1, rem_um, rem_p - c1)
-                        && rec_target_b3::<PRUNE>(
-                            ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                            cl_n, su_n, rem_itv - 1, rem_um, doom_n, rem_p - c1,
-                            next_dk_no_tr, next_dw_no_tr, any_trap_disp, plan_out.as_deref_mut(),
+                        && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                            ctx,
+                            ti + 1,
+                            lo_doom,
+                            pack_rem_hi(cl_n, su_n, rem_itv - 1, rem_um, any_trap_disp, next_dw_no_tr),
+                            rem_p - c1,
+                            if CAPTURE { plan_out.as_deref_mut() } else { None },
                         )
                     {
-                        if let Some(p) = plan_out {
-                            p[ti] = B3TargetPlan {
-                                cleave: d_cl,
-                                sunder: d_su,
-                                itv: 1,
-                                doom: sc_doom + 1,
-                                ..B3TargetPlan::default()
-                            };
+                        if CAPTURE {
+                            if let Some(p) = plan_out {
+                                p[ti] = B3TargetPlan {
+                                    cleave: d_cl,
+                                    sunder: d_su,
+                                    itv: 1,
+                                    doom: sc_doom + 1,
+                                    ..B3TargetPlan::default()
+                                };
+                            }
                         }
                         return true;
                     }
                     if rem_u > 0
-                        && c0 <= rem_p
+                        && c0 <= max_p
                         && pp_ok(nn_chip_u, 0, cl_n, su_n, rem_itv, rem_um, rem_p - c0)
-                        && rec_target_b3::<PRUNE>(
-                            ctx, ti + 1, rem_f, rem_d, rem_u - 1, rem_wc, rem_tr, rem_cr,
-                            cl_n, su_n, rem_itv, rem_um, doom_n, rem_p - c0,
-                            next_dk_no_tr, next_dw_no_tr, any_trap_disp, plan_out.as_deref_mut(),
+                        && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                            ctx,
+                            ti + 1,
+                            pack_rem_lo(rem_f, rem_d, rem_u - 1, rem_wc, rem_tr, rem_cr, doom_n, next_dk_no_tr),
+                            pack_rem_hi(cl_n, su_n, rem_itv, rem_um, any_trap_disp, next_dw_no_tr),
+                            rem_p - c0,
+                            if CAPTURE { plan_out.as_deref_mut() } else { None },
                         )
                     {
-                        if let Some(p) = plan_out {
-                            p[ti] = B3TargetPlan {
-                                cleave: d_cl,
-                                sunder: d_su,
-                                unsummon: 1,
-                                doom: sc_doom + 1,
-                                ..B3TargetPlan::default()
-                            };
+                        if CAPTURE {
+                            if let Some(p) = plan_out {
+                                p[ti] = B3TargetPlan {
+                                    cleave: d_cl,
+                                    sunder: d_su,
+                                    unsummon: 1,
+                                    doom: sc_doom + 1,
+                                    ..B3TargetPlan::default()
+                                };
+                            }
                         }
                         return true;
                     }
                     if rem_wc > 0
-                        && c1 <= rem_p
+                        && c1 <= max_p
                         && pp_ok(nn_chip_u, 0, cl_n, su_n, rem_itv, rem_um, rem_p - c1)
-                        && rec_target_b3::<PRUNE>(
-                            ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc - 1, rem_tr, rem_cr,
-                            cl_n, su_n, rem_itv, rem_um, doom_n, rem_p - c1,
-                            next_dk_no_tr, next_dw_no_tr, any_trap_disp, plan_out.as_deref_mut(),
+                        && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                            ctx,
+                            ti + 1,
+                            pack_rem_lo(rem_f, rem_d, rem_u, rem_wc - 1, rem_tr, rem_cr, doom_n, next_dk_no_tr),
+                            pack_rem_hi(cl_n, su_n, rem_itv, rem_um, any_trap_disp, next_dw_no_tr),
+                            rem_p - c1,
+                            if CAPTURE { plan_out.as_deref_mut() } else { None },
                         )
                     {
-                        if let Some(p) = plan_out {
-                            p[ti] = B3TargetPlan {
-                                cleave: d_cl,
-                                sunder: d_su,
-                                wc_uns: 1,
-                                doom: sc_doom + 1,
-                                ..B3TargetPlan::default()
-                            };
+                        if CAPTURE {
+                            if let Some(p) = plan_out {
+                                p[ti] = B3TargetPlan {
+                                    cleave: d_cl,
+                                    sunder: d_su,
+                                    wc_uns: 1,
+                                    doom: sc_doom + 1,
+                                    ..B3TargetPlan::default()
+                                };
+                            }
                         }
                         return true;
                     }
@@ -10874,7 +11450,7 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
             };
             for su in 0..=max_su {
                 let su_phi = i32::from(su) * c1;
-                if su_phi > rem_phi_eff {
+                if su_phi > max_phi_here {
                     break;
                 }
                 let after_su = need.saturating_sub(u16::from(su) * 2);
@@ -10886,7 +11462,7 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                 };
                 for cl in 0..=max_cl {
                     let cl_phi = su_phi + i32::from(cl) * c0;
-                    if cl_phi > rem_phi_eff {
+                    if cl_phi > max_phi_here {
                         break;
                     }
                     let after_cl = after_su.saturating_sub(u16::from(cl));
@@ -10902,7 +11478,7 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                     };
                     for um in 0..=max_um {
                         let um_phi = cl_phi + i32::from(um) * c0;
-                        if um_phi > rem_phi_eff {
+                        if um_phi > max_phi_here {
                             break;
                         }
                         let after_um = after_cl.saturating_sub(u16::from(um));
@@ -10923,7 +11499,7 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                         };
                         for iv in 0..=max_iv {
                             let b3_phi = um_phi + i32::from(iv) * c1;
-                            if b3_phi > rem_phi_eff {
+                            if b3_phi > max_phi_here {
                                 break;
                             }
                             if needs_b3_origin_chip {
@@ -10937,50 +11513,97 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                             let nn_used = su.saturating_add(cl).saturating_add(iv);
                             let after_b3 = after_um.saturating_sub(u16::from(iv));
                             let rem_phi_b3 = rem_phi_eff - b3_phi;
-                            if !pp_ok(nn_used, um, rem_cl - cl, rem_su - su, rem_itv - iv, rem_um - um, rem_phi_b3) {
+                            let max_phi_b3 = max_phi_here - b3_phi;
+                            let b3_used = (su | cl | um | iv) != 0;
+                            if b3_used
+                                && !pp_ok(
+                                    nn_used,
+                                    um,
+                                    rem_cl - cl,
+                                    rem_su - su,
+                                    rem_itv - iv,
+                                    rem_um - um,
+                                    rem_phi_b3,
+                                )
+                            {
                                 continue;
                             }
                             if after_b3 == 0 {
-                                if rec_target_b3::<PRUNE>(
-                                    ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr, rem_cr,
-                                    rem_cl - cl, rem_su - su, rem_itv - iv, rem_um - um,
-                                    rem_doom_eff, rem_phi_b3, next_dk_no_tr, next_dw_no_tr,
-                                    any_trap_disp, plan_out.as_deref_mut(),
+                                if rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                                    ctx,
+                                    ti + 1,
+                                    pack_rem_lo(
+                                        rem_f,
+                                        rem_d,
+                                        rem_u,
+                                        rem_wc,
+                                        rem_tr,
+                                        rem_cr,
+                                        rem_doom_eff,
+                                        next_dk_no_tr,
+                                    ),
+                                    pack_rem_hi(
+                                        rem_cl - cl,
+                                        rem_su - su,
+                                        rem_itv - iv,
+                                        rem_um - um,
+                                        any_trap_disp,
+                                        next_dw_no_tr,
+                                    ),
+                                    rem_phi_b3,
+                                    if CAPTURE { plan_out.as_deref_mut() } else { None },
                                 ) {
-                                    if let Some(p) = plan_out {
-                                        p[ti] = B3TargetPlan {
-                                            cleave: cl,
-                                            sunder: su,
-                                            itv: iv,
-                                            um,
-                                            doom: sc_doom,
-                                            ..B3TargetPlan::default()
-                                        };
+                                    if CAPTURE {
+                                        if let Some(p) = plan_out {
+                                            p[ti] = B3TargetPlan {
+                                                cleave: cl,
+                                                sunder: su,
+                                                itv: iv,
+                                                um,
+                                                doom: sc_doom,
+                                                ..B3TargetPlan::default()
+                                            };
+                                        }
                                     }
                                     return true;
                                 }
                                 continue;
                             }
 
-                            let mut top3 = u_top3;
-                            for _ in 0..su.min(3) {
-                                push_top3(&mut top3, 2);
-                            }
-                            for _ in 0..cl.saturating_add(um).saturating_add(iv).min(3) {
-                                push_top3(&mut top3, 1);
-                            }
-                            let is_chipped = u_chipped || (su | cl | um | iv) != 0;
-                            let [b0, b1, b2] = top3;
-                            let avail_cr =
-                                u8::from(b0 > 0) + u8::from(b1 > 0) + u8::from(b2 > 0);
-                            if !is_chipped && avail_cr == 0 {
+                            let is_chipped = u_chipped || b3_used;
+                            let ([b0, b1, b2], max_cr) = if rem_cr == 0 {
+                                ([0u16; 3], 0u8)
+                            } else {
+                                let mut top3 = u_top3;
+                                for _ in 0..su.min(3) {
+                                    push_top3(&mut top3, 2);
+                                }
+                                for _ in 0..cl.saturating_add(um).saturating_add(iv).min(3) {
+                                    push_top3(&mut top3, 1);
+                                }
+                                let avail_cr = u8::from(top3[0] > 0)
+                                    + u8::from(top3[1] > 0)
+                                    + u8::from(top3[2] > 0);
+                                (top3, avail_cr.min(rem_cr))
+                            };
+                            if !is_chipped && max_cr == 0 {
                                 continue;
                             }
-                            let max_cr = avail_cr.min(rem_cr);
+                            let max_crit_gain = match max_cr {
+                                0 => 0,
+                                1 => b0,
+                                2 => b0.saturating_add(b1),
+                                _ => b0.saturating_add(b1).saturating_add(b2),
+                            };
+                            if after_b3
+                                > max_crit_gain.saturating_add(if is_chipped { max_1a_dmg } else { 0 })
+                            {
+                                continue;
+                            }
 
                             for cr in 0..=max_cr {
                                 let cr_cost = i32::from(cr) * c1;
-                                if cr_cost > rem_phi_b3 {
+                                if cr_cost > max_phi_b3 {
                                     break;
                                 }
                                 let gain = match cr {
@@ -10991,43 +11614,66 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                                 };
                                 let after_cr = after_b3.saturating_sub(gain);
                                 if after_cr == 0 {
-                                    if pp_ok(
-                                        nn_used,
-                                        um,
-                                        rem_cl - cl,
-                                        rem_su - su,
-                                        rem_itv - iv,
-                                        rem_um - um,
-                                        rem_phi_b3 - cr_cost,
-                                    ) && rec_target_b3::<PRUNE>(
-                                        ctx, ti + 1, rem_f, rem_d, rem_u, rem_wc, rem_tr,
-                                        rem_cr - cr, rem_cl - cl, rem_su - su, rem_itv - iv,
-                                        rem_um - um, rem_doom_eff, rem_phi_b3 - cr_cost,
-                                        next_dk_no_tr, next_dw_no_tr, any_trap_disp,
-                                        plan_out.as_deref_mut(),
-                                    ) {
-                                        if let Some(p) = plan_out {
-                                            p[ti] = B3TargetPlan {
-                                                cleave: cl,
-                                                sunder: su,
-                                                itv: iv,
-                                                um,
-                                                crit: cr,
-                                                doom: sc_doom,
-                                                ..B3TargetPlan::default()
-                                            };
+                                    if (!b3_used
+                                        || pp_ok(
+                                            nn_used,
+                                            um,
+                                            rem_cl - cl,
+                                            rem_su - su,
+                                            rem_itv - iv,
+                                            rem_um - um,
+                                            rem_phi_b3 - cr_cost,
+                                        ))
+                                        && rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
+                                            ctx,
+                                            ti + 1,
+                                            pack_rem_lo(
+                                                rem_f,
+                                                rem_d,
+                                                rem_u,
+                                                rem_wc,
+                                                rem_tr,
+                                                rem_cr - cr,
+                                                rem_doom_eff,
+                                                next_dk_no_tr,
+                                            ),
+                                            pack_rem_hi(
+                                                rem_cl - cl,
+                                                rem_su - su,
+                                                rem_itv - iv,
+                                                rem_um - um,
+                                                any_trap_disp,
+                                                next_dw_no_tr,
+                                            ),
+                                            rem_phi_b3 - cr_cost,
+                                            if CAPTURE { plan_out.as_deref_mut() } else { None },
+                                        )
+                                    {
+                                        if CAPTURE {
+                                            if let Some(p) = plan_out {
+                                                p[ti] = B3TargetPlan {
+                                                    cleave: cl,
+                                                    sunder: su,
+                                                    itv: iv,
+                                                    um,
+                                                    crit: cr,
+                                                    doom: sc_doom,
+                                                    ..B3TargetPlan::default()
+                                                };
+                                            }
                                         }
                                         return true;
                                     }
                                     continue;
                                 }
-                                if !is_chipped {
+                                if !is_chipped || after_cr > max_1a_dmg {
                                     continue;
                                 }
+                                let min_d = after_cr.saturating_sub(max_after_d).div_ceil(3) as u8;
                                 let max_d = rem_d.min(after_cr.div_ceil(3) as u8);
-                                for d in 0..=max_d {
+                                for d in min_d..=max_d {
                                     let d_cost = i32::from(d) * c1;
-                                    if cr_cost + d_cost > rem_phi_b3 {
+                                    if cr_cost + d_cost > max_phi_b3 {
                                         break;
                                     }
                                     let after_d = after_cr.saturating_sub(u16::from(d) * 3);
@@ -11038,7 +11684,13 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                                     } else {
                                         0u8
                                     };
-                                    for tr in 0..=max_tr {
+                                    let min_tr_u16 = after_d.saturating_sub(max_no_tr_no_d);
+                                    if min_tr_u16 > u16::from(max_tr) {
+                                        continue;
+                                    }
+                                    let min_tr = min_tr_u16 as u8;
+                                    let tr_hi = if !HAS_ZONE && is_last { min_tr } else { max_tr };
+                                    for tr in min_tr..=tr_hi {
                                         let r_u16 = after_d.saturating_sub(u16::from(tr));
                                         if r_u16 > u16::from(u8::MAX) {
                                             continue;
@@ -11056,62 +11708,76 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
                                             + d_cost
                                             + i32::from(tr + wc_use) * c1
                                             + i32::from(u_use + f_use) * c0;
-                                        if step_phi > rem_phi_b3 {
+                                        if step_phi > max_phi_b3 {
                                             continue;
                                         }
-                                        if !pp_ok(
-                                            nn_used,
-                                            um,
-                                            rem_cl - cl,
-                                            rem_su - su,
-                                            rem_itv - iv,
-                                            rem_um - um,
-                                            rem_phi_b3 - step_phi,
-                                        ) {
+                                        if b3_used
+                                            && !pp_ok(
+                                                nn_used,
+                                                um,
+                                                rem_cl - cl,
+                                                rem_su - su,
+                                                rem_itv - iv,
+                                                rem_um - um,
+                                                rem_phi_b3 - step_phi,
+                                            )
+                                        {
                                             continue;
                                         }
                                         // Non-lethal `Trap` (`tr > 0`) on `ti` ALREADY paid `Phi`
                                         // and simultaneously displaced `ti` (`#327` Guardrail #2)!
-                                        let rem_req = req_disps.saturating_sub(tr);
-                                        let next_dk_tr = disp_k + rem_req;
-                                        let next_dw_tr = disp_w + i32::from(rem_req) * ew;
-                                        let next_trap_disp = any_trap_disp
-                                            || (tr > 0 && (disp_this_ti || tr >= 2));
-                                        if rec_target_b3::<PRUNE>(
+                                        let (next_dk_tr, next_dw_tr, next_trap_disp) = if HAS_ZONE {
+                                            let rem_req = req_disps.saturating_sub(tr);
+                                            (
+                                                disp_k + rem_req,
+                                                disp_w + i32::from(rem_req) * ew,
+                                                any_trap_disp
+                                                    || (tr > 0 && (disp_this_ti || tr >= 2)),
+                                            )
+                                        } else {
+                                            (0, 0, false)
+                                        };
+                                        if rec_target_b3::<PRUNE, HAS_ZONE, CAPTURE>(
                                             ctx,
                                             ti + 1,
-                                            rem_f - f_use,
-                                            rem_d - d,
-                                            rem_u - u_use,
-                                            rem_wc - wc_use,
-                                            rem_tr - tr,
-                                            rem_cr - cr,
-                                            rem_cl - cl,
-                                            rem_su - su,
-                                            rem_itv - iv,
-                                            rem_um - um,
-                                            rem_doom_eff,
+                                            pack_rem_lo(
+                                                rem_f - f_use,
+                                                rem_d - d,
+                                                rem_u - u_use,
+                                                rem_wc - wc_use,
+                                                rem_tr - tr,
+                                                rem_cr - cr,
+                                                rem_doom_eff,
+                                                next_dk_tr,
+                                            ),
+                                            pack_rem_hi(
+                                                rem_cl - cl,
+                                                rem_su - su,
+                                                rem_itv - iv,
+                                                rem_um - um,
+                                                next_trap_disp,
+                                                next_dw_tr,
+                                            ),
                                             rem_phi_b3 - step_phi,
-                                            next_dk_tr,
-                                            next_dw_tr,
-                                            next_trap_disp,
-                                            plan_out.as_deref_mut(),
+                                            if CAPTURE { plan_out.as_deref_mut() } else { None },
                                         ) {
-                                            if let Some(p) = plan_out {
-                                                p[ti] = B3TargetPlan {
-                                                    cleave: cl,
-                                                    sunder: su,
-                                                    itv: iv,
-                                                    um,
-                                                    fester: f_use,
-                                                    dismember: d,
-                                                    unsummon: u_use,
-                                                    wc_dmg: wc_use,
-                                                    wc_uns: 0,
-                                                    trap: tr,
-                                                    crit: cr,
-                                                    doom: sc_doom,
-                                                };
+                                            if CAPTURE {
+                                                if let Some(p) = plan_out {
+                                                    p[ti] = B3TargetPlan {
+                                                        cleave: cl,
+                                                        sunder: su,
+                                                        itv: iv,
+                                                        um,
+                                                        fester: f_use,
+                                                        dismember: d,
+                                                        unsummon: u_use,
+                                                        wc_dmg: wc_use,
+                                                        wc_uns: 0,
+                                                        trap: tr,
+                                                        crit: cr,
+                                                        doom: sc_doom,
+                                                    };
+                                                }
                                             }
                                             return true;
                                         }
@@ -11126,26 +11792,34 @@ fn allocate_spells_relaxed_with_b3_with_bounds<const PRUNE: bool>(
         false
     }
 
-    rec_target_b3::<PRUNE>(
-        &ctx,
-        0,
+    let init_lo = pack_rem_lo(
         prof.hand_fester,
         prof.hand_dismember,
         prof.hand_unsummon,
         prof.hand_wc,
         prof.hand_trap,
         prof.hand_crit,
+        prof.hand_doom,
+        0,
+    );
+    let init_hi = pack_rem_hi(
         prof.hand_cleave,
         prof.hand_sunder,
         prof.hand_itv,
         prof.hand_um,
-        prof.hand_doom,
-        rem_phi,
-        0,
-        0,
         false,
-        plan_out.as_deref_mut(),
-    )
+        0,
+    );
+    match (zone_charge.is_some(), plan_out.is_some()) {
+        (false, false) => rec_target_b3::<PRUNE, false, false>(&ctx, 0, init_lo, init_hi, rem_phi, None),
+        (false, true) => {
+            rec_target_b3::<PRUNE, false, true>(&ctx, 0, init_lo, init_hi, rem_phi, plan_out.as_deref_mut())
+        }
+        (true, false) => rec_target_b3::<PRUNE, true, false>(&ctx, 0, init_lo, init_hi, rem_phi, None),
+        (true, true) => {
+            rec_target_b3::<PRUNE, true, true>(&ctx, 0, init_lo, init_hi, rem_phi, plan_out.as_deref_mut())
+        }
+    }
 }
 
 /// Concrete topological realization of `(moves/cycles, ManaWell, attacks, Crits, Cat 1a, Repeat, Exile)`
@@ -11847,7 +12521,7 @@ fn try_stage2_disp_witness_with_scratch(
     e_fate: &[u8; MAX_UNITS],
     scratch: &mut Stage2DispScratch,
 ) -> Option<(TurnSpec, Vec<MinionsMove>)> {
-    let mut fixed_dest_bb: Bb = 0;
+    let fixed_dest_bb: Bb = q.fixed_dest_bb;
     let mut committed_mover_dsts: Bb = 0;
     let mut mover_path_blockers: Bb = 0;
     let mut stay_bb: Bb = 0;
@@ -11868,7 +12542,6 @@ fn try_stage2_disp_witness_with_scratch(
         }
         match fr.fixed_move {
             Some(k) if k != MOVE_EXILE && fr.fixed_dest != NO_CELL => {
-                fixed_dest_bb |= bit(fr.fixed_dest);
                 if fr.fixed_dest != fr.cell {
                     committed_mover_dsts |= bit(fr.fixed_dest);
                     mover_path_blockers |= bit(fr.fixed_dest);
@@ -11929,6 +12602,8 @@ fn try_stage2_disp_witness_with_scratch(
         (prio, e.cell)
     });
 
+    let no_tb = !base.has_any_terrain_or_blockade();
+    let water = base.water;
     let max_r = if prof.hand_dstumble > 0 { 2usize } else { 1usize };
     let mut budget = DISP_WITNESS_BUDGET;
     let mw_opts: &[bool] = if prof.has_mode_b {
@@ -11996,7 +12671,12 @@ fn try_stage2_disp_witness_with_scratch(
         }
 
         let est = base.unsticky_stats_at(h1);
-        let enter_bb = FULL & !base.blocked_enter_bb_for_stats(&est);
+        let enter_bb = FULL
+            & !if no_tb {
+                if est.flying { 0 } else { water }
+            } else {
+                base.blocked_enter_bb_for_stats(&est)
+            };
         let mut b_r = (REACH_BALL[h1 as usize][max_r] & !bit(h1))
             & enter_bb
             & !(stay_bb & !bit(h1))
@@ -12240,6 +12920,19 @@ fn try_stage2_disp_witness_with_scratch(
                 };
                 let mut disp_ok = false;
                 for &sp_id in disp_cands {
+                    if !prof.repeat_armed {
+                        let held = match sp_id {
+                            SpellId::ForceBack => prof.hand_forceback,
+                            SpellId::Stumble => prof.hand_stumble,
+                            SpellId::WildCard => prof.hand_wc,
+                            SpellId::Trap => prof.hand_trap,
+                            SpellId::DoubleStumble => prof.hand_dstumble,
+                            _ => 0,
+                        };
+                        if held == 0 {
+                            continue;
+                        }
+                    }
                     let dmv = MinionsMove::CastSpell2 {
                         spell: sp_id,
                         target: h1,
@@ -13213,14 +13906,7 @@ fn build_disp_zone_relax(
     // Hexes permanently occupied for the entire turn (fixed-stay friends, enemy Necro, and
     // non-displaceable fixed `TARGET_STAY` enemies). Never includes open friends, fixed movers,
     // or displaceable/open/target enemies!
-    let mut permanently_occ_bb: Bb = 0;
-    for fi in 0..q.nf {
-        if let Some(k) = q.friends[fi].fixed_move {
-            if k != MOVE_EXILE && q.friends[fi].fixed_dest == q.friends[fi].cell {
-                permanently_occ_bb |= bit(q.friends[fi].cell);
-            }
-        }
-    }
+    let mut permanently_occ_bb: Bb = q.fixed_stay_bb;
 
     let mut target_ei_mask = 0u64;
     for ti in 0..m {
@@ -13242,9 +13928,15 @@ fn build_disp_zone_relax(
     let mut enter_bb_arr = [0u128; MAX_UNITS];
     let mut can_disp_stay = [false; MAX_UNITS];
     let mut can_disp_target = [false; MAX_UNITS];
+    let no_tb = clearable_masks <= 1 && !base.has_any_terrain_or_blockade();
+    let water = base.water;
+    let mut fb_ward_cache: [Option<(([Option<u8>; MAX_DISP_K2 + 1], bool), bool)>; 4] = [None; 4];
+    let mut nofb_ward_cache: [Option<(([Option<u8>; MAX_DISP_K2 + 1], bool), bool)>; 4] = [None; 4];
 
     let enter_for_stats = |st: &UnitStats| -> Bb {
-        let blk = if clearable_masks <= 1 {
+        let blk = if no_tb {
+            if st.flying { 0 } else { water }
+        } else if clearable_masks <= 1 {
             base.blocked_enter_bb_for_stats(st)
         } else {
             un_clearable_blocked_bb_for_stats(base, st, clearable_masks)
@@ -13286,7 +13978,7 @@ fn build_disp_zone_relax(
                             Attack::Unsummon(_) => e.persistent,
                         }
                     };
-                    can_dmg && (atk_base[fi] & (attack_ring(h1, fr.range) & !bit(h1))) != 0
+                    can_dmg && (atk_base[fi] & attack_ring(h1, fr.range)) != 0
                 });
             // B3 (`Cleave`/`Sunder`/`IntoTheVoid`/`UnholyMight`) can also deal the initial
             // non-lethal damage that makes an undamaged enemy eligible for Cat 2a displacement!
@@ -13306,15 +13998,12 @@ fn build_disp_zone_relax(
                         }
                         if fr.necro {
                             let um_dmg = prof.hand_um > 0 && (e.persistent || w5_chip_relax);
-                            um_dmg
-                                && (cat1c_base[fi] & (attack_ring(h1, fr.range.min(1)) & !bit(h1)))
-                                    != 0
+                            um_dmg && (cat1c_base[fi] & attack_ring(h1, fr.range.min(1))) != 0
                         } else {
                             let nn_dmg = prof.hand_cleave > 0
                                 || (prof.hand_sunder > 0 && (e.def > 2 || w5_chip_relax))
                                 || (prof.hand_itv > 0 && (e.persistent || w5_chip_relax));
-                            nn_dmg
-                                && (cat1c_base[fi] & (attack_ring(h1, fr.range) & !bit(h1))) != 0
+                            nn_dmg && (cat1c_base[fi] & attack_ring(h1, fr.range)) != 0
                         }
                     }))
         };
@@ -13345,10 +14034,21 @@ fn build_disp_zone_relax(
         eff_ward_arr[ei] = eff_ward;
 
         if is_fixed_stay {
-            let b_fb = disp_cast_bounds_for_ward(prof, eff_ward, true);
-            let any_fb = b_fb.1
-                || b_fb.0[0].is_some_and(|k1| k1 > 0)
-                || b_fb.0[1..].iter().any(|x| x.is_some());
+            let (b_fb, any_fb) = if (eff_ward as usize) < 4 {
+                *fb_ward_cache[eff_ward as usize].get_or_insert_with(|| {
+                    let b = disp_cast_bounds_for_ward(prof, eff_ward, true);
+                    let any = b.1
+                        || b.0[0].is_some_and(|k1| k1 > 0)
+                        || b.0[1..].iter().any(|x| x.is_some());
+                    (b, any)
+                })
+            } else {
+                let b = disp_cast_bounds_for_ward(prof, eff_ward, true);
+                let any = b.1
+                    || b.0[0].is_some_and(|k1| k1 > 0)
+                    || b.0[1..].iter().any(|x| x.is_some());
+                (b, any)
+            };
             bounds_with_fb[ei] = b_fb;
             can_disp_stay[ei] = any_fb;
             if !any_fb {
@@ -13356,10 +14056,21 @@ fn build_disp_zone_relax(
             }
         }
         if need_target_zone {
-            let b_nofb = disp_cast_bounds_for_ward(prof, eff_ward, false);
-            let any_nofb = b_nofb.1
-                || b_nofb.0[0].is_some_and(|k1| k1 > 0)
-                || b_nofb.0[1..].iter().any(|x| x.is_some());
+            let (b_nofb, any_nofb) = if (eff_ward as usize) < 4 {
+                *nofb_ward_cache[eff_ward as usize].get_or_insert_with(|| {
+                    let b = disp_cast_bounds_for_ward(prof, eff_ward, false);
+                    let any = b.1
+                        || b.0[0].is_some_and(|k1| k1 > 0)
+                        || b.0[1..].iter().any(|x| x.is_some());
+                    (b, any)
+                })
+            } else {
+                let b = disp_cast_bounds_for_ward(prof, eff_ward, false);
+                let any = b.1
+                    || b.0[0].is_some_and(|k1| k1 > 0)
+                    || b.0[1..].iter().any(|x| x.is_some());
+                (b, any)
+            };
             bounds_no_fb[ei] = b_nofb;
             can_disp_target[ei] = any_nofb;
         }
@@ -14369,7 +15080,6 @@ fn try_b3_witness_rec(
     // replacing O(|reach| * ne) and O(src * b3 * ne * ne) `piece_at`/`effective_stats_at` scans!
     #[derive(Clone, Copy, Default)]
     struct LiveEnemySnap {
-        alive: bool,
         def: u16,
         dmg: u16,
         persistent: bool,
@@ -14382,6 +15092,7 @@ fn try_b3_witness_rec(
     let opp_side = 1 - base.side;
     let opp_bb = s_cur.side_bb(opp_side);
     let spells_cur = s_cur.spells.as_deref();
+    let has_any_dur = s_cur.spells_enabled && spells_cur.is_some_and(|sp| sp.has_any_dur);
     let mut live_enemies_bb: Bb = 0;
     let mut live_targets_bb: Bb = 0;
     let mut e_snap = [LiveEnemySnap::default(); MAX_UNITS];
@@ -14395,17 +15106,29 @@ fn try_b3_witness_rec(
         if e_fate[ei] != TARGET_STAY && !q.enemies[ei].necro {
             live_targets_bb |= b;
         }
-        let est = s_cur.effective_stats_at(ec);
-        let dur = s_cur.unit_dur_at(ec);
+        let (est, absorb, has_undying, soul_catcher, doom_count) = if has_any_dur {
+            let dur = s_cur.unit_dur_at(ec);
+            (
+                s_cur.effective_stats_at(ec),
+                dur.absorb_count(),
+                dur.has_undying(),
+                dur.soul_catcher_count(),
+                dur.doom_count(),
+            )
+        } else {
+            let Some((_, eu)) = s_cur.piece_at(ec) else {
+                continue;
+            };
+            (s_cur.stats_for(opp_side, eu), 0, false, 0, 0)
+        };
         e_snap[ei] = LiveEnemySnap {
-            alive: true,
             def: est.defense,
             dmg: s_cur.damage_on(ec),
             persistent: est.persistent,
-            absorb: dur.absorb_count(),
-            has_undying: dur.has_undying(),
-            soul_catcher: dur.soul_catcher_count(),
-            doom_count: dur.doom_count(),
+            absorb,
+            has_undying,
+            soul_catcher,
+            doom_count,
             has_crit: spells_cur.is_some_and(|sp| sp.crit_stacks[ec as usize] > 0),
         };
     }
@@ -14479,6 +15202,9 @@ fn try_b3_witness_rec(
         });
         fi_order[n_ord] = (prio, fi);
         n_ord += 1;
+    }
+    if n_ord == 0 {
+        return None;
     }
     if cuts_on && n_ord > 1 {
         fi_order[..n_ord].sort_by_key(|&(p, fi)| (p, fi));
@@ -14572,23 +15298,19 @@ fn try_b3_witness_rec(
         let cur_lat = spells_cur.map_or(NO_CELL, |sp| sp.last_attack_target[p_now as usize]);
 
         for &src in &src_cands[..n_src] {
-            let src_b3_ring = attack_ring(src, b3_rng_u8) & !bit(src);
-            if (src_b3_ring & live_targets_bb) == 0 {
+            let src_b3_ring = attack_ring(src, b3_rng_u8);
+            let hit_targets = src_b3_ring & live_targets_bb;
+            if hit_targets == 0 {
                 continue;
             }
-            let src_atk_ring = attack_ring(src, fst.range) & !bit(src);
+            let src_atk_ring = attack_ring(src, fst.range);
+            let hit_enemies = src_atk_ring & live_enemies_bb;
             for &b3_sp in &b3_spells[..nb3] {
                 if (b3_sp == SpellId::UnholyMight) != fst.necromancer {
                     continue;
                 }
-                for ei2 in 0..q.ne {
-                    if !e_snap[ei2].alive || e_fate[ei2] == TARGET_STAY || q.enemies[ei2].necro {
-                        continue;
-                    }
-                    let ec2 = q.enemies[ei2].cell;
-                    if !has(src_b3_ring, ec2) {
-                        continue;
-                    }
+                for ec2 in cells(hit_targets) {
+                    let ei2 = q.enemy_idx[ec2 as usize] as usize;
                     let es2 = e_snap[ei2];
                     // Skip `IntoTheVoid`/`UnholyMight` on non-persistent fixed `TARGET_KILL` when it would bounce
                     // (without `Absorb`, and either no `ImpendingDoom` or `SoulCatcher` overrides doom to bounce).
@@ -14623,14 +15345,8 @@ fn try_b3_witness_rec(
                     } else if can_atk {
                         let mut scored: [(u8, usize); MAX_UNITS] = [(0, 0); MAX_UNITS];
                         let mut n_sc = 0usize;
-                        for ei1 in 0..q.ne {
-                            if ei1 == ei2 || !e_snap[ei1].alive {
-                                continue;
-                            }
-                            let ec1 = q.enemies[ei1].cell;
-                            if !has(src_atk_ring, ec1) {
-                                continue;
-                            }
+                        for ec1 in cells(hit_enemies & !bit(ec2)) {
+                            let ei1 = q.enemy_idx[ec1 as usize] as usize;
                             let es1 = e_snap[ei1];
                             let crit_mult1: u16 = if es1.has_crit { 2 } else { 1 };
                             if e_fate[ei1] == TARGET_STAY && !es1.has_undying && es1.absorb == 0 {
@@ -16163,7 +16879,7 @@ mod tests {
         target_info_from_enemy, tl_direct_dp_memo_stats, try_solve_direct,
         try_solve_direct_inner, try_solve_direct_inner_opts, try_solve_direct_static_only,
         try_solve_direct_with_disp, try_stage2_disp_witness, try_stage2_disp_witness_legacy,
-        TL_DISP_ZONE_B3_GATE, TL_DISP_ZONE_RELAXED_SAT,
+        zone_attack_ring, TL_DISP_ZONE_B3_GATE, TL_DISP_ZONE_RELAXED_SAT,
         verify_zone_core_unsat, B3RelaxInfo, CombatSpellProfile, DirectInnerOutcome, DirectResult,
         LeafState, LeafStaticSnap, ParsedQuery, TargetInfo, UnifiedOutcome, ZoneDeg1Extra,
         ZoneDispChargeCfg, ZoneLeafCharge, MAX_DIRECT_TARGETS, MAX_UNITS,
@@ -16176,7 +16892,8 @@ mod tests {
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
     use crate::game::{
-        encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, PHASE_ATTACK, REACH_BALL,
+        attack_ring, encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, PHASE_ATTACK,
+        REACH_BALL,
     };
     use crate::legal::{
         decide as legal_decide, disp_tier2_may_help_spec, query_from as legal_query_from,
@@ -24628,7 +25345,7 @@ mod tests {
                     u8::MAX
                 },
                 target_eff_ward,
-                target_zone_1cast_bb: [0; MAX_DIRECT_TARGETS],
+                target_zone_1cast_excl_bb: [0; MAX_DIRECT_TARGETS],
                 deg1_z1_union: [0; MAX_DIRECT_TARGETS],
                 b3_1cast_ok,
                 static_b3,
@@ -26564,5 +27281,47 @@ mod tests {
             esc_w35 < esc_baseline,
             "W35 Cuts S4-S7 must strictly reduce escalations ({esc_baseline} -> {esc_w35})"
         );
+    }
+
+    #[test]
+    fn wave38_t4_zone_attack_ring_exact_parity() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x3838_7400_A119);
+        let naive = |zone_bb: Bb, rng_u8: u8| -> Bb {
+            let mut ring = 0u128;
+            for h in cells(zone_bb) {
+                ring |= attack_ring(h, rng_u8) & !bit(h);
+            }
+            ring
+        };
+        // Exhaustive empty + single-cell checks across ranges 0..=6.
+        for r in 0..=6u8 {
+            assert_eq!(zone_attack_ring(0, r), 0);
+            for c in 0..NUM_CELLS as u8 {
+                assert_eq!(zone_attack_ring(bit(c), r), naive(bit(c), r));
+            }
+        }
+        // 2,000 random multi-cell bitboards (isolated pairs, clusters, dense zones) x ranges 0..=6.
+        for case in 0..2_000usize {
+            let k = match case % 7 {
+                0 => 2,
+                1 => 3,
+                2 => 4,
+                3 => 8,
+                4 => 16,
+                5 => 32,
+                _ => 64,
+            };
+            let mut z: Bb = 0;
+            for _ in 0..k {
+                z |= bit(rng.gen_range(0..NUM_CELLS as u8));
+            }
+            for r in 0..=6u8 {
+                assert_eq!(
+                    zone_attack_ring(z, r),
+                    naive(z, r),
+                    "zone_attack_ring mismatch at case={case}, r={r}, z={z:#x}"
+                );
+            }
+        }
     }
 }
