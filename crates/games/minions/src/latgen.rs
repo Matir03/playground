@@ -81,7 +81,7 @@ use crate::lattice::{
     ReachFailDiag, Rooted, RootedParams, SinkTrunks, SpellNodeKey, T2Record, Trunk, Walk,
     WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE,
 };
-use crate::lattice_ort::{eval_arb_roster, eval_lview_v2_opt};
+use crate::lattice_ort::{clear_ort_tls_caches, eval_arb_roster, eval_lview_v2_opt};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
 use crate::lview::{
     arb_decl_inputs, arb_node_inputs, arb_turn_inputs, decl_features_ver, decl_state,
@@ -137,6 +137,7 @@ struct WorkerTlsCleanupGuard;
 impl Drop for WorkerTlsCleanupGuard {
     fn drop(&mut self) {
         clear_worker_tls_pools();
+        clear_ort_tls_caches();
         clear_pareto_memo();
         clear_terrain_sat_caches();
         clear_direct_dp_memo();

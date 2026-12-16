@@ -12,11 +12,14 @@
 //! it, normalized over the node's children. Values alternate perspective at
 //! every edge (each edge is a turn); backups are means.
 
+use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::env::{self, var as env_var};
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
+use std::fs::OpenOptions;
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::io::Write;
 use std::mem::{self, size_of, take};
 use std::ops::{Deref, DerefMut, Index, IndexMut, Range};
 use std::ptr::{drop_in_place, eq as ptr_eq, read as ptr_read};
@@ -33,6 +36,7 @@ use rand::{Error as RngError, Rng, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, StandardNormal};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use serde_json::json;
 
 use crate::bitboard::Bb;
 use crate::cdf::Dist;
@@ -46,7 +50,9 @@ use crate::lattice::{
     step_terminal_value, Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut,
     NONE, T1_LATTICES,
 };
+use crate::lattice_ui::board_hex;
 use crate::lview::decl_state;
+use crate::sat::SAT_UNKNOWN;
 use crate::spells::{
     SpellColdState, SpellId, SpellTurnSpec, NUM_SPELLS, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
     TERRAIN_OP_TERRAFORM,
@@ -1866,6 +1872,7 @@ pub fn t1_nnue_on() -> bool {
     *V.get_or_init(|| std::env::var("LATTICE_T1_NNUE_ON").is_ok_and(|v| v == "1"))
 }
 
+#[inline]
 pub fn set_t1_nnue_tl(v: Option<bool>) {
     T1N_TL.with(|c| c.set(v));
 }
@@ -2068,6 +2075,11 @@ struct CorePoolState {
     burst_to_eval: Vec<(u32, u64, (u128, bool))>,
     burst_inflight: Vec<(u32, u64, (u128, bool))>,
     burst_done: HashMap<u64, u32, FixedState>,
+    /// Monotonic generation bumped on every `by_core` / `widen_parked` change.
+    promote_gen: u64,
+    /// Exact state key at the most recent `None` return from `try_promote_core_pool_cached_at`:
+    /// `(visits_done, nd.n, nd.inflight, nd.w.to_bits(), children.len, widening, burst_promoted, root_inflight_0, promote_gen, by_core.len)`.
+    last_promote_miss: Option<(u32, u32, u32, u64, u32, u32, u32, u32, u64, usize)>,
 }
 
 impl CorePoolState {
@@ -2083,6 +2095,8 @@ impl CorePoolState {
             burst_to_eval: Vec::new(),
             burst_inflight: Vec::new(),
             burst_done: HashMap::with_hasher(FixedState::with_seed(0x636f_7265_6275_7273)),
+            promote_gen: 0,
+            last_promote_miss: None,
         }
     }
 }
@@ -7599,6 +7613,8 @@ impl Tier1 {
             pool.widen_parked += 1;
         }
         pool.by_core.entry(cand.core_key).or_default().push(cand);
+        pool.promote_gen = pool.promote_gen.wrapping_add(1);
+        pool.last_promote_miss = None;
         self.stats.core_pool_parked += 1;
         if t > 0 {
             self.stats.core_pool_deep_parked += 1;
@@ -7848,6 +7864,8 @@ impl Tier1 {
         if cand.from_widen {
             pool.widen_parked = pool.widen_parked.saturating_sub(1);
         }
+        pool.promote_gen = pool.promote_gen.wrapping_add(1);
+        pool.last_promote_miss = None;
         if t == 0 && core_emptied {
             self.last_burst_check = (u32::MAX, u32::MAX);
         }
@@ -7858,6 +7876,52 @@ impl Tier1 {
     #[cfg(test)]
     fn core_pool_pop_best(&mut self, core_key: u64) -> Option<CorePoolCand> {
         self.core_pool_pop_best_at(0, core_key)
+    }
+
+    /// Cached hot-path wrapper around [`Self::try_promote_core_pool_at`] for [`Self::advance`]:
+    /// skips the O(children + by_core) HashMap rebuild on repeated consecutive misses while no
+    /// input to promotion (`visits_done`, `nd.n`, `nd.inflight`, `nd.w`, `children.len`,
+    /// `widening`, `burst_promoted`, `root_inflight`, `promote_gen`, `by_core.len`) has changed.
+    #[inline]
+    fn try_promote_core_pool_cached_at(&mut self, t: u32) -> Option<CorePoolCand> {
+        if !self.core_pool_active_at(t) {
+            return None;
+        }
+        let miss_key = {
+            let pool = self.core_pool_ref(t)?;
+            if pool.by_core.is_empty() {
+                return None;
+            }
+            let nd = &self.nodes[t as usize];
+            let key = (
+                self.visits_done,
+                nd.n,
+                nd.inflight,
+                nd.w.to_bits(),
+                nd.children.len() as u32,
+                nd.widening,
+                nd.burst_promoted,
+                if t == 0 { self.root_inflight } else { 0 },
+                pool.promote_gen,
+                pool.by_core.len(),
+            );
+            if pool.last_promote_miss == Some(key) {
+                return None;
+            }
+            key
+        };
+        let res = self.try_promote_core_pool_at(t);
+        if res.is_none() {
+            let pool = if t == 0 {
+                self.core_pool.as_mut()
+            } else {
+                self.deep_core_pools.get_mut(&t)
+            };
+            if let Some(p) = pool {
+                p.last_promote_miss = Some(miss_key);
+            }
+        }
+        res
     }
 
     /// If any Core `C` at tier-1 node `t` has a ready candidate in `CorePool(t)[C]`
@@ -8237,6 +8301,8 @@ impl Tier1 {
                                 from_widen: false,
                                 origin: ORIGIN_BURST,
                             });
+                            pool.promote_gen = pool.promote_gen.wrapping_add(1);
+                            pool.last_promote_miss = None;
                             self.stats.core_pool_parked += 1;
                         } else {
                             pool.sinks.remove(&sink);
@@ -8350,6 +8416,8 @@ impl Tier1 {
                         from_widen: false,
                         origin: ORIGIN_BURST,
                     });
+                    pool.promote_gen = pool.promote_gen.wrapping_add(1);
+                    pool.last_promote_miss = None;
                     self.stats.core_pool_parked += 1;
                 } else {
                     pool.sinks.remove(&sink);
@@ -9763,6 +9831,85 @@ impl Tier1 {
         None
     }
 
+    #[cold]
+    #[inline(never)]
+    fn init_root_lattice(&mut self) -> Result<()> {
+        let mut l = Lattice::new(self.nodes[0].state.clone())?;
+        l.set_root_lattice(true);
+        if !self.root_spell_worlds.is_empty() {
+            l.set_spell_worlds(self.root_spell_worlds.clone(), true);
+        }
+        l.random_order = self.params.random_order;
+        l.quick = self.params.quick;
+        l.value_prior_tau = self.params.t2_value_prior_tau;
+        l.puct_temp = self.params.t2_puct_temp;
+        l.puct_cool = self.params.t2_puct_cool;
+        l.prior_floor = self.params.t2_prior_floor;
+        l.var_order = self.params.t2_var_order;
+        l.combat_split = self.params.combat_split;
+        l.fmut_followup = self.params.fmut_followup;
+        l.mutant_fast_hybrid = self.params.mutant_fast_hybrid;
+        l.r_synergy = self.params.t2_r_synergy;
+        l.exp_credit = self.params.t2_exp_credit;
+        l.ply_dedup = self.params.ply_dedup;
+        l.spawn_inherit_buy_eval = self.params.t2_spawn_buy_eval;
+        l.keep_taken_returns = self.params.t2_keep_taken_returns;
+        l.canon_spawns = self.params.canon_spawns;
+        l.q_mode = self.params.t2_q_mode;
+        l.q_alpha = self.params.t2_q_alpha;
+        l.quick_stages = self.params.quick_stages;
+        l.quick_visited_plain = self.params.quick_visited_plain;
+        l.inhibit_repeats = self.params.t2_inhibit;
+        l.take_mode = self.params.t2_take;
+        l.mutant_guide_temp = self.params.mutant_guide_temp;
+        l.var_priors_skip_inherit = self.params.var_priors_skip_inherit;
+        l.shadow_quick = self.params.shadow_quick;
+        l.vl_scale = self.params.vl_scale;
+        l.fresh_ret = self.params.fresh_ret;
+        l.fresh_div = self.params.fresh_div;
+        l.sink_from_kid = self.params.sink_from_kid;
+        l.async_prep = self.async_lat;
+        l.async_child = self.params.async_child;
+        l.use_match_equity = self.use_match_equity;
+        let root = &mut self.nodes[0];
+        if let Some(v) = l.terminal {
+            root.terminal = Some(v);
+            root.n = 1;
+            root.w = f64::from(v);
+            root.log.push((0, v));
+        }
+        root.lattice = Some(Box::new(l));
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn log_root_stuck_follow(&self, wt: u32, work: u32) {
+        thread_local!(static LAST: Cell<Option<Instant>> = const { Cell::new(None) });
+        if LAST.with(|c| c.get().map_or(true, |t| t.elapsed().as_secs() >= 20)) {
+            LAST.with(|c| c.set(Some(Instant::now())));
+            let l = self.nodes[wt as usize].lattice.as_ref().expect("lattice");
+            let line = json!({
+                "pos": board_hex(&l.start.real_base()),
+                "base": board_hex(&l.start.base),
+                "turn": l.start.base.turn,
+                "work": work,
+                "budget": self.params.widen_budget,
+                "lattice_nodes": l.nodes.len(),
+                "sat_calls": l.stats.sat_calls,
+                "sat_refuted": l.stats.sat_refuted,
+                "sat_unknown": SAT_UNKNOWN.load(AtomicOrdering::Relaxed),
+                "lat_stats": format!("{:?}", l.stats),
+            });
+            eprintln!("root widening stuck over budget in follow mode: {line}");
+            if let Ok(p) = env_var("T1_ROOT_STUCK") {
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        }
+    }
+
     /// Run visit `vis` until it needs the net, waits on another visit's
     /// request, or is done. Visits may run concurrently (virtual loss keeps
     /// them apart).
@@ -9773,51 +9920,7 @@ impl Tier1 {
         set_nnue_walk_tl(self.params.nnue_walk);
         set_t1_nnue_tl(self.params.t1_nnue);
         if self.nodes[0].lattice.is_none() {
-            let mut l = Lattice::new(self.nodes[0].state.clone())?;
-            l.set_root_lattice(true);
-            if !self.root_spell_worlds.is_empty() {
-                l.set_spell_worlds(self.root_spell_worlds.clone(), true);
-            }
-            l.random_order = self.params.random_order;
-            l.quick = self.params.quick;
-            l.value_prior_tau = self.params.t2_value_prior_tau;
-            l.puct_temp = self.params.t2_puct_temp;
-            l.puct_cool = self.params.t2_puct_cool;
-            l.prior_floor = self.params.t2_prior_floor;
-            l.var_order = self.params.t2_var_order;
-            l.combat_split = self.params.combat_split;
-            l.fmut_followup = self.params.fmut_followup;
-            l.mutant_fast_hybrid = self.params.mutant_fast_hybrid;
-            l.r_synergy = self.params.t2_r_synergy;
-            l.exp_credit = self.params.t2_exp_credit;
-            l.ply_dedup = self.params.ply_dedup;
-            l.spawn_inherit_buy_eval = self.params.t2_spawn_buy_eval;
-            l.keep_taken_returns = self.params.t2_keep_taken_returns;
-            l.canon_spawns = self.params.canon_spawns;
-            l.q_mode = self.params.t2_q_mode;
-            l.q_alpha = self.params.t2_q_alpha;
-            l.quick_stages = self.params.quick_stages;
-            l.quick_visited_plain = self.params.quick_visited_plain;
-            l.inhibit_repeats = self.params.t2_inhibit;
-            l.take_mode = self.params.t2_take;
-            l.mutant_guide_temp = self.params.mutant_guide_temp;
-            l.var_priors_skip_inherit = self.params.var_priors_skip_inherit;
-            l.shadow_quick = self.params.shadow_quick;
-            l.vl_scale = self.params.vl_scale;
-            l.fresh_ret = self.params.fresh_ret;
-            l.fresh_div = self.params.fresh_div;
-            l.sink_from_kid = self.params.sink_from_kid;
-            l.async_prep = self.async_lat;
-            l.async_child = self.params.async_child;
-            l.use_match_equity = self.use_match_equity;
-            let root = &mut self.nodes[0];
-            if let Some(v) = l.terminal {
-                root.terminal = Some(v);
-                root.n = 1;
-                root.w = f64::from(v);
-                root.log.push((0, v));
-            }
-            root.lattice = Some(Box::new(l));
+            self.init_root_lattice()?;
         }
         if self.nodes[0].n == 0 {
             if self.root_pending {
@@ -9921,30 +10024,8 @@ impl Tier1 {
                 // so (at most every 20 s per thread) with the position -- the 10x10 match hangs sat here, in a loop of
                 // fast SAT calls. `T1_ROOT_STUCK=<file>` appends the report there too.
                 else if vis.work > self.params.widen_budget && cur.follow {
-                    thread_local!(static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
-                    if LAST.with(|c| c.get().map_or(true, |t| t.elapsed().as_secs() >= 20)) {
-                        LAST.with(|c| c.set(Some(std::time::Instant::now())));
-                        let l = self.nodes[wt as usize].lattice.as_ref().expect("lattice");
-                        let line = serde_json::json!({
-                            "pos": crate::lattice_ui::board_hex(&l.start.real_base()),
-                            "base": crate::lattice_ui::board_hex(&l.start.base),
-                            "turn": l.start.base.turn,
-                            "work": vis.work,
-                            "budget": self.params.widen_budget,
-                            "lattice_nodes": l.nodes.len(),
-                            "sat_calls": l.stats.sat_calls,
-                            "sat_refuted": l.stats.sat_refuted,
-                            "sat_unknown": crate::sat::SAT_UNKNOWN.load(std::sync::atomic::Ordering::Relaxed),
-                            "lat_stats": format!("{:?}", l.stats),
-                        });
-                        eprintln!("root widening stuck over budget in follow mode: {line}");
-                        if let Ok(p) = std::env::var("T1_ROOT_STUCK") {
-                            use std::io::Write;
-                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-                                let _ = writeln!(f, "{line}");
-                            }
-                        }
-                    }
+                    let work = vis.work;
+                    self.log_root_stuck_follow(wt, work);
                 }
             }
             let pre = vis.pre.take();
@@ -10469,7 +10550,7 @@ impl Tier1 {
                 return Ok(need);
             }
             if self.core_pool_active_at(t) {
-                if let Some(cand) = self.try_promote_core_pool_at(t) {
+                if let Some(cand) = self.try_promote_core_pool_cached_at(t) {
                     if !cand.from_widen {
                         self.nodes[t as usize].burst_promoted += 1;
                     }
@@ -20694,6 +20775,7 @@ mod spell_chance_node_tests {
 #[cfg(test)]
 mod cross_world_share_tests {
     use std::sync::Arc;
+    use std::time::Instant;
 
     use anyhow::Result;
     use playground_core::Game;
@@ -23859,5 +23941,103 @@ mod cross_world_share_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn w38_t3_core_pool_promote_miss_gate_parity_and_bench() {
+        let g = MinionsState::with_bid(0);
+        let st = StepState::begin(&g, 380310);
+        let mut params = T1Params::default();
+        params.core_pool = true;
+        params.core_pool_c = 1.0;
+        params.core_pool_revisit_cap = true;
+        let mut t = Tier1::new(st.clone(), params);
+        t.nodes[0].n = 200;
+        // Add 64 children across 8 cores (8 children/core, cap_c = 2 + ceil(1.0*sqrt(8)) = 5 < 8 -> blocked).
+        for i in 0..64u32 {
+            let ck = 100 + u64::from(i % 8);
+            let mut ch = Tier1::new(st.clone(), T1Params::default()).nodes.pop().unwrap();
+            ch.parent = 0;
+            ch.sink = i + 1;
+            ch.core_key = ck;
+            ch.same_side = true;
+            ch.n = 2;
+            ch.w = 1.0;
+            let id = t.nodes.len() as u32;
+            t.nodes.push(ch);
+            t.nodes[0].children.push(id);
+        }
+        // Park 1 candidate in each core (all currently blocked because cnt_c = 8 >= cap_c = 5).
+        for k in 0..8u64 {
+            t.core_pool_park(CorePoolCand {
+                sink: 1000 + k as u32,
+                v0: 0.6,
+                energy: None,
+                prefix: [NONE; 3],
+                core_key: 100 + k,
+                fates_key: 0,
+                core_v2: None,
+                pos_key: (u128::from(k) + 1, false),
+                from_widen: true,
+                origin: ORIGIN_LATTICE,
+            });
+        }
+        assert!(t.try_promote_core_pool_cached_at(0).is_none());
+        assert!(t.core_pool.as_ref().unwrap().last_promote_miss.is_some());
+
+        // Microbench: uncached `try_promote_core_pool_at` vs cached `try_promote_core_pool_cached_at`.
+        let iters = 4000usize;
+        let t0 = Instant::now();
+        let mut misses_old = 0usize;
+        for _ in 0..iters {
+            if t.try_promote_core_pool_at(0).is_none() {
+                misses_old += 1;
+            }
+        }
+        let old_us = t0.elapsed().as_micros();
+
+        let t1 = Instant::now();
+        let mut misses_new = 0usize;
+        for _ in 0..iters {
+            if t.try_promote_core_pool_cached_at(0).is_none() {
+                misses_new += 1;
+            }
+        }
+        let new_us = t1.elapsed().as_micros();
+        assert_eq!(misses_old, iters);
+        assert_eq!(misses_new, iters);
+
+        // Verify invalidation when a brand-new eligible core is parked (`promote_gen` bumps).
+        t.core_pool_park(CorePoolCand {
+            sink: 2000,
+            v0: 0.9,
+            energy: None,
+            prefix: [NONE; 3],
+            core_key: 999,
+            fates_key: 0,
+            core_v2: None,
+            pos_key: (9999, false),
+            from_widen: true,
+            origin: ORIGIN_LATTICE,
+        });
+        let got = t
+            .try_promote_core_pool_cached_at(0)
+            .expect("must promote new core 999");
+        assert_eq!(got.sink, 2000);
+        assert_eq!(got.core_key, 999);
+
+        // Verify invalidation when visits_done rises enough for an existing core to become eligible.
+        assert!(t.try_promote_core_pool_cached_at(0).is_none());
+        let c0 = t.nodes[0].children[0];
+        t.nodes[c0 as usize].n += 100;
+        t.visits_done += 100;
+        let got2 = t
+            .try_promote_core_pool_cached_at(0)
+            .expect("must promote core 100 after revisits");
+        assert_eq!(got2.core_key, 100);
+        eprintln!(
+            "[w38_t3_core_pool_gate] 64 children ({iters}x): uncached={old_us}us gated={new_us}us ({:.2}x)",
+            old_us as f64 / new_us.max(1) as f64,
+        );
     }
 }
