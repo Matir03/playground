@@ -28,7 +28,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::env::{self, var as env_var};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::iter::once;
-use std::mem::{self, align_of, needs_drop, replace, size_of, take, MaybeUninit};
+use std::mem::{align_of, needs_drop, replace, size_of, take, MaybeUninit};
 use std::ops::{Index, IndexMut, Range};
 use std::ptr::{
     copy, copy_nonoverlapping, drop_in_place, null_mut, slice_from_raw_parts_mut, NonNull,
@@ -2916,28 +2916,39 @@ impl NgGroup {
         }
     }
 
+    #[inline]
+    fn find_run(v: &[(u16, u32)], c: u16) -> &[(u16, u32)] {
+        let lo = v.partition_point(|x| x.0 < c);
+        if lo == v.len() || v[lo].0 != c {
+            return &[];
+        }
+        let tail = &v[lo..];
+        let probe = tail.len().min(8);
+        for i in 1..probe {
+            if tail[i].0 != c {
+                return &tail[..i];
+            }
+        }
+        if probe == tail.len() {
+            return tail;
+        }
+        let hi = probe + tail[probe..].partition_point(|x| x.0 == c);
+        &tail[..hi]
+    }
+
     /// Candidate nogoods in a strict-superset group whose committed variables may agree with `g`.
     fn run_for_subset(&self, g: &Key) -> &[(u16, u32)] {
         let has_p1 = (g.mask >> self.p1) & 1 != 0;
         let has_p2 = self.p2 != u8::MAX && (g.mask >> self.p2) & 1 != 0;
         if has_p1 && has_p2 {
             let c = u16::from(g.get(self.p1 as usize)) * 64 + u16::from(g.get(self.p2 as usize));
-            let v = &self.by12;
-            let lo = v.partition_point(|x| x.0 < c);
-            let hi = lo + v[lo..].partition_point(|x| x.0 == c);
-            &v[lo..hi]
+            Self::find_run(&self.by12, c)
         } else if has_p1 {
             let c = u16::from(g.get(self.p1 as usize));
-            let v = &self.by1;
-            let lo = v.partition_point(|x| x.0 < c);
-            let hi = lo + v[lo..].partition_point(|x| x.0 == c);
-            &v[lo..hi]
+            Self::find_run(&self.by1, c)
         } else if has_p2 {
             let c = u16::from(g.get(self.p2 as usize));
-            let v = &self.by2;
-            let lo = v.partition_point(|x| x.0 < c);
-            let hi = lo + v[lo..].partition_point(|x| x.0 == c);
-            &v[lo..hi]
+            Self::find_run(&self.by2, c)
         } else {
             &self.by1
         }
@@ -2948,10 +2959,7 @@ impl NgGroup {
     fn run(&self, xk: &Key) -> &[(u16, u32)] {
         if self.p2 != u8::MAX && xk.mask >> self.p1 & 1 != 0 && xk.mask >> self.p2 & 1 != 0 {
             let c = u16::from(xk.get(self.p1 as usize)) * 64 + u16::from(xk.get(self.p2 as usize));
-            let v = &self.by12;
-            let lo = v.partition_point(|x| x.0 < c);
-            let hi = lo + v[lo..].partition_point(|x| x.0 == c);
-            return &v[lo..hi];
+            return Self::find_run(&self.by12, c);
         }
         let p = if xk.mask >> self.p1 & 1 != 0 {
             self.p1
@@ -2962,9 +2970,7 @@ impl NgGroup {
         };
         let v = if p == self.p1 { &self.by1 } else { &self.by2 };
         let c = u16::from(xk.get(p as usize));
-        let lo = v.partition_point(|x| x.0 < c);
-        let hi = lo + v[lo..].partition_point(|x| x.0 == c);
-        &v[lo..hi]
+        Self::find_run(v, c)
     }
 }
 
@@ -4925,9 +4931,7 @@ const SCACHE_CAP: usize = 256;
 const SCACHE_BUF_COMPACT_MIN: usize = 8192;
 /// Minimum flat `scache_vl` length before in-place dead-slack compaction runs.
 const SCACHE_VL_COMPACT_MIN: usize = 1024;
-/// Minimum flat `scache_priors` length before in-place dead-slack compaction runs.
-const SCACHE_PRIORS_COMPACT_MIN: usize = 4096;
-/// Sentinel stored in `Lattice::scache_priors` for dead kids (`k.dead == true`).
+/// Sentinel stored in `ScacheChunk::priors` for dead kids (`k.dead == true`).
 const PRIOR_DEAD_SENTINEL: f64 = f64::NEG_INFINITY;
 /// Half-power-of-2 size classes (in `(f64, f64)` elements) for `scache_buf` slot reuse without
 /// shrink/compaction churn between small-`nk` (`Fates`/`Moves`) and large-`nk` (`PostCombatBoard`) nodes.
@@ -6070,11 +6074,9 @@ pub struct Lattice {
     scache_buf: ScacheBuf,
     /// Flat per-lattice backing slab holding all joint-stage `scache` entries' active `vl_kids` deltas.
     scache_vl: Vec<(u32, u32)>,
-    /// Flat per-lattice backing slab holding cached bit-exact `f64` PUCT priors for `scache` entries
-    /// (valid when `eff_t == 1.0 && !use_r`, eliminating repeated `f64::exp()` calls in `select`).
-    scache_priors: Vec<f64>,
-    /// Per-`scache` slot metadata for `scache_priors` (kept parallel to `scache` so
-    /// `size_of::<StatsCache>() <= 128` stays within 2 cache lines).
+    /// Per-`scache` slot metadata for cached bit-exact `f64` PUCT priors stored inside
+    /// `ScacheChunk::priors` (kept parallel to `scache` so `size_of::<StatsCache>() <= 128`
+    /// stays within 2 cache lines).
     scache_prior_meta: Vec<PriorCacheMeta>,
     /// Released `(buf_off, buf_cap)` ranges in `scache_buf` available for O(1)/tiered reuse
     /// without growing or compacting `scache_buf` across mixed small/large `nk` evictions.
@@ -6494,16 +6496,20 @@ enum Tag {
 const SCACHE_CHUNK_SHIFT: usize = 11;
 const SCACHE_CHUNK_LEN: usize = 1 << SCACHE_CHUNK_SHIFT;
 const SCACHE_CHUNK_MASK: usize = SCACHE_CHUNK_LEN - 1;
-const SCACHE_CHUNK_POOL_CAP: usize = 16; // 512 KiB max per worker thread
+const SCACHE_CHUNK_POOL_CAP: usize = 16; // <= 768 KiB max per worker thread (data + priors)
 
 thread_local! {
-    /// Bounded per-thread pool of recycled `32 KiB` (`2048`-elem) `ScacheBuf` chunks.
+    /// Bounded per-thread pool of recycled `ScacheBuf` chunks (`32 KiB` data + optional `16 KiB` priors).
     /// Bypassed on the background drop-reaper thread (`is_reaper_thread()`).
-    static SCACHE_CHUNK_POOL: RefCell<Vec<Vec<(f64, f64)>>> = const { RefCell::new(Vec::new()) };
+    static SCACHE_CHUNK_POOL: RefCell<Vec<(Vec<(f64, f64)>, Vec<f64>)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 struct ScacheChunk {
     data: Vec<(f64, f64)>,
+    /// Lazily allocated parallel PUCT prior slab (`SCACHE_CHUNK_LEN` = `16 KiB` for standard
+    /// chunks, or `data.len()` for oversized chunks), addressed via the same `c.buf_off`.
+    priors: Vec<f64>,
     used: usize,
     /// True iff `data[used..]` is still fresh OS/mimalloc zero-initialized memory.
     fresh_zero: bool,
@@ -6512,7 +6518,11 @@ struct ScacheChunk {
 impl ScacheChunk {
     #[inline]
     fn is_standard(&self) -> bool {
-        self.data.len() == SCACHE_CHUNK_LEN && self.data.capacity() == SCACHE_CHUNK_LEN
+        self.data.len() == SCACHE_CHUNK_LEN
+            && self.data.capacity() == SCACHE_CHUNK_LEN
+            && (self.priors.is_empty()
+                || (self.priors.len() == SCACHE_CHUNK_LEN
+                    && self.priors.capacity() == SCACHE_CHUNK_LEN))
     }
 
     #[inline]
@@ -6525,15 +6535,17 @@ impl ScacheChunk {
         } else {
             None
         };
-        if let Some(data) = pooled {
+        if let Some((data, priors)) = pooled {
             Self {
                 data,
+                priors,
                 used: 0,
                 fresh_zero: false,
             }
         } else {
             Self {
                 data: vec![(0.0, 0.0); SCACHE_CHUNK_LEN],
+                priors: Vec::new(),
                 used: 0,
                 fresh_zero: true,
             }
@@ -6545,11 +6557,11 @@ impl ScacheChunk {
         if !self.is_standard() || on_reaper_thread() {
             return;
         }
-        let data = self.data;
+        let pair = (self.data, self.priors);
         let _ = SCACHE_CHUNK_POOL.try_with(|p| {
             if let Ok(mut pool) = p.try_borrow_mut() {
                 if pool.len() < SCACHE_CHUNK_POOL_CAP {
-                    pool.push(data);
+                    pool.push(pair);
                 }
             }
         });
@@ -6589,7 +6601,10 @@ impl ScacheBuf {
             + self
                 .chunks
                 .iter()
-                .map(|c| c.data.capacity() * size_of::<(f64, f64)>())
+                .map(|c| {
+                    c.data.capacity() * size_of::<(f64, f64)>()
+                        + c.priors.capacity() * size_of::<f64>()
+                })
                 .sum::<usize>()
     }
 
@@ -6623,12 +6638,12 @@ impl ScacheBuf {
         }
     }
 
-    /// Recycle this `ScacheBuf` for `LatBufs`: keep up to `lim_bytes` worth of standard `32 KiB`
-    /// chunks inline (always keeping at least 1 standard chunk when `lim_bytes >= 32 KiB` so
+    /// Recycle this `ScacheBuf` for `LatBufs`: keep up to `lim_bytes` worth of standard chunks
+    /// inline (always keeping at least 1 standard chunk when `lim_bytes >= 32 KiB` so
     /// `SMALL_LAT_POOL` never discards a warm chunk), returning extras to TLS `SCACHE_CHUNK_POOL`.
     fn recycle(mut self, lim_bytes: usize) -> Self {
-        let chunk_bytes = SCACHE_CHUNK_LEN * size_of::<(f64, f64)>();
-        let max_keep = lim_bytes / chunk_bytes;
+        let chunk_bytes = SCACHE_CHUNK_LEN * (size_of::<(f64, f64)>() + size_of::<f64>());
+        let max_keep = (lim_bytes / chunk_bytes).max(usize::from(lim_bytes >= 32 << 10));
         let mut keep_chunks = Vec::new();
         for mut ch in self.chunks.drain(..) {
             if ch.is_standard() && keep_chunks.len() < max_keep {
@@ -6653,6 +6668,7 @@ impl ScacheBuf {
             let ci = self.chunks.len();
             self.chunks.push(ScacheChunk {
                 data: vec![(0.0, 0.0); cap],
+                priors: Vec::new(),
                 used: cap,
                 fresh_zero: true,
             });
@@ -6709,6 +6725,36 @@ impl ScacheBuf {
         let eo = (off as usize) & SCACHE_CHUNK_MASK;
         &mut self.chunks[ci].data[eo..eo + len]
     }
+
+    #[inline]
+    fn has_priors(&self, off: u32) -> bool {
+        let ci = (off as usize) >> SCACHE_CHUNK_SHIFT;
+        ci < self.chunks.len() && !self.chunks[ci].priors.is_empty()
+    }
+
+    #[inline]
+    fn priors_slice(&self, off: u32, len: usize) -> &[f64] {
+        if len == 0 {
+            return &[];
+        }
+        let ci = (off as usize) >> SCACHE_CHUNK_SHIFT;
+        let eo = (off as usize) & SCACHE_CHUNK_MASK;
+        &self.chunks[ci].priors[eo..eo + len]
+    }
+
+    #[inline]
+    fn priors_slice_mut(&mut self, off: u32, len: usize) -> &mut [f64] {
+        if len == 0 {
+            return &mut [];
+        }
+        let ci = (off as usize) >> SCACHE_CHUNK_SHIFT;
+        let eo = (off as usize) & SCACHE_CHUNK_MASK;
+        let ch = &mut self.chunks[ci];
+        if ch.priors.is_empty() {
+            ch.priors = vec![0.0; ch.data.len()];
+        }
+        &mut ch.priors[eo..eo + len]
+    }
 }
 
 impl Drop for ScacheBuf {
@@ -6722,15 +6768,25 @@ impl Drop for ScacheBuf {
     }
 }
 
-/// Per-slot metadata for cached bit-exact `f64` PUCT priors in `Lattice::scache_priors`.
+/// Per-slot metadata for cached bit-exact `f64` PUCT priors inside `ScacheChunk::priors`.
+///
+/// Storage convention in `scache_buf.priors_slice(c.buf_off, nk)`:
+/// - Dead kid (`k.dead == true`): `PRIOR_DEAD_SENTINEL` (`f64::NEG_INFINITY`).
+/// - When `joint && eta > 0.0` and `live_count >= 2`: stores raw `e[idx] = (f64::from(k.logp) - m).exp()`;
+///   reader computes `(1.0 - eta) * (e * inv_z) + unif` (bit-exact with `select_over_kids_range`),
+///   allowing incremental dead-kid updates with zero `exp()` calls whenever `m` is unchanged.
+/// - Otherwise: positive `prior` for non-forced live kids, negative sign bit for single-live forced kids.
 #[derive(Clone, Copy, Default)]
 struct PriorCacheMeta {
-    off: u32,
     len: u32,
-    cap: u32,
     exp_at: u32,
     eta_bits: u64,
+    m: f64,
+    inv_z: f64,
+    unif: f64,
+    live_count: u32,
     joint: bool,
+    dirty: bool,
 }
 
 const _: () = assert!(!needs_drop::<PriorCacheMeta>());
@@ -7655,9 +7711,9 @@ thread_local! {
     static INHERIT_SCRATCH: RefCell<(Vec<f32>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
     /// Reusable scratch `(logp, v)` for zero-alloc canonical spawn folding in [`Lattice::feed_expand_slices`].
     static CANON_SCRATCH: RefCell<(Vec<f32>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
-    /// Reusable scratch `(edges, atoms, kid_stats)` for [`Lattice::advance_fresh`].
-    static FRESH_SCRATCH: RefCell<(Vec<(u16, f32)>, Vec<(Key, f32)>, Vec<(f64, f64)>)> =
-        const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    /// Reusable scratch `(edges, atoms, spell_atoms, kid_stats)` for [`Lattice::advance_fresh`].
+    static FRESH_SCRATCH: RefCell<(Vec<(u16, f32)>, Vec<(Key, f32)>, Vec<(u32, f32)>, Vec<(f64, f64)>)> =
+        const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
     /// Reusable parent list scratch for zero-alloc [`Lattice::kill_all`].
     static KILL_PARENTS: RefCell<Vec<(u32, u16)>> = const { RefCell::new(Vec::new()) };
     /// Reusable quick plan scratch for zero-alloc [`Lattice::quick_commit`].
@@ -9446,12 +9502,19 @@ impl Drop for Lattice {
                 }
             } else if node_cap >= SMALL_LAT_MAX_NODE_CAP {
                 let _ = LAT_POOL.try_with(|p| {
-                    if let Ok(mut slot) = p.try_borrow_mut() {
-                        *slot = self.take_recyclable_bufs(
-                            NODE_POOL_BYTES,
-                            ARENA_POOL_BYTES,
-                            LAT_POOL_BYTES,
-                        );
+                    if let Ok(mut pool) = p.try_borrow_mut() {
+                        if pool.slots.len() < LAT_POOL_SLOTS
+                            && pool.total_bytes < LAT_POOL_MAX_BYTES
+                        {
+                            let b = self.take_recyclable_bufs(
+                                NODE_POOL_BYTES,
+                                ARENA_POOL_BYTES,
+                                LAT_POOL_BYTES,
+                            );
+                            if pool.push(b) {
+                                LAT_POOL_STATS[1].fetch_add(1, Relaxed);
+                            }
+                        }
                     }
                 });
             } else {
@@ -9476,6 +9539,10 @@ impl Drop for Lattice {
     }
 }
 
+/// Maximum number of recycled large [`LatBufs`] cached per thread (`K=4` world burst reuse).
+const LAT_POOL_SLOTS: usize = 4;
+/// Hard per-thread RSS cap across all slots in [`LAT_POOL`] (`8 MiB/thread`).
+const LAT_POOL_MAX_BYTES: usize = 8 << 20;
 /// The largest node slab [`LAT_POOL`] keeps.
 const NODE_POOL_BYTES: usize = 2 << 20;
 /// The largest bump arena [`LAT_POOL`] keeps (retains warm chunks without hoarding RSS).
@@ -9576,6 +9643,8 @@ thread_local! {
 /// Hard per-thread RSS cap across all slots in [`SMALL_LAT_POOL`] (`2 MiB/thread`).
 const SMALL_LAT_POOL_MAX_BYTES: usize = 2 << 20;
 
+/// [`LAT_POOL`] telemetry: `[hits, recycles]`.
+pub static LAT_POOL_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// [`SMALL_LAT_POOL`] telemetry: `[hits, recycles]`.
 pub static SMALL_LAT_POOL_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -9661,7 +9730,6 @@ struct LatBufs {
     scache: Vec<StatsCache>,
     scache_buf: ScacheBuf,
     scache_vl: Vec<(u32, u32)>,
-    scache_priors: Vec<f64>,
     scache_prior_meta: Vec<PriorCacheMeta>,
     scache_free: Vec<(u32, u32)>,
 }
@@ -9708,7 +9776,6 @@ impl LatBufs {
             + self.scache.capacity() * size_of::<StatsCache>()
             + self.scache_buf.approx_bytes()
             + self.scache_vl.capacity() * size_of::<(u32, u32)>()
-            + self.scache_priors.capacity() * size_of::<f64>()
             + self.scache_prior_meta.capacity() * size_of::<PriorCacheMeta>()
             + self.scache_free.capacity() * size_of::<(u32, u32)>()
     }
@@ -9874,7 +9941,7 @@ impl DropReaper {
                         ReaperMsg::CheckTlsEmpty(ack) => {
                             let step_len = step_pool_len();
                             let lat_cap = LAT_POOL
-                                .try_with(|p| p.try_borrow().map_or(0, |s| s.nodes.capacity()))
+                                .try_with(|p| p.try_borrow().map_or(0, |s| s.max_node_cap()))
                                 .unwrap_or(0);
                             let small_len = SMALL_LAT_POOL
                                 .try_with(|p| p.try_borrow().map_or(0, |s| s.slots.len()))
@@ -10063,6 +10130,52 @@ pub(crate) fn retire_drop_any<T: Send + 'static>(obj: T) {
 }
 
 #[derive(Default)]
+struct LargeLatPool {
+    slots: Vec<(LatBufs, usize)>,
+    total_bytes: usize,
+}
+
+impl LargeLatPool {
+    #[inline]
+    fn push(&mut self, b: LatBufs) -> bool {
+        if self.slots.len() >= LAT_POOL_SLOTS {
+            return false;
+        }
+        let bytes = b.approx_bytes();
+        if bytes == 0 || self.total_bytes.saturating_add(bytes) > LAT_POOL_MAX_BYTES {
+            return false;
+        }
+        self.total_bytes += bytes;
+        self.slots.push((b, bytes));
+        true
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<LatBufs> {
+        let (b, bytes) = self.slots.pop()?;
+        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        Some(b)
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.slots.shrink_to_fit();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn max_node_cap(&self) -> usize {
+        self.slots
+            .iter()
+            .map(|(b, _)| b.nodes.capacity())
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Default)]
 struct SmallLatPool {
     slots: Vec<(LatBufs, usize)>,
     total_bytes: usize,
@@ -10089,13 +10202,116 @@ impl SmallLatPool {
         self.total_bytes = self.total_bytes.saturating_sub(bytes);
         Some(b)
     }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.slots.shrink_to_fit();
+        self.total_bytes = 0;
+    }
 }
 
 thread_local! {
-    /// (2026-11-16) One spare set of large [`LatBufs`] per thread (the latest dropped large lattice's).
-    static LAT_POOL: RefCell<LatBufs> = RefCell::new(LatBufs::default());
-    /// Bounded panic-proof pool of small interior [`LatBufs`] (`16 <= nodes.cap < 512`, hard cap `1 MiB/thread`).
+    /// Bounded panic-proof pool of up to 4 large [`LatBufs`] per thread (`<= 8 MiB/thread`),
+    /// avoiding 3/4 `mi_free` + regrow bursts on `K=4` world drops.
+    static LAT_POOL: RefCell<LargeLatPool> = RefCell::new(LargeLatPool::default());
+    /// Bounded panic-proof pool of small interior [`LatBufs`] (`16 <= nodes.cap < 512`, hard cap `2 MiB/thread`).
     static SMALL_LAT_POOL: RefCell<SmallLatPool> = RefCell::new(SmallLatPool::default());
+}
+
+#[cfg(feature = "mimalloc")]
+extern "C" {
+    fn mi_collect(force: bool);
+}
+
+/// Force mimalloc to collect retired/abandoned pages and purge free arena memory back to the OS.
+/// No-op when built without the `mimalloc` feature.
+#[inline]
+pub(crate) fn reclaim_mimalloc_heap() {
+    #[cfg(feature = "mimalloc")]
+    // SAFETY: `mi_collect(true)` is a thread-safe C FFI entry point linked by `libmimalloc-sys`.
+    unsafe {
+        mi_collect(true);
+    }
+}
+
+/// Clear all lattice thread-local buffer pools and scratch vectors on the current thread
+/// (used before worker thread exit so allocations are freed on their owning mimalloc theap).
+pub(crate) fn clear_worker_tls_pools() {
+    let _ = LAT_POOL.try_with(|p| {
+        if let Ok(mut pool) = p.try_borrow_mut() {
+            pool.clear();
+        }
+    });
+    let _ = SMALL_LAT_POOL.try_with(|p| {
+        if let Ok(mut pool) = p.try_borrow_mut() {
+            pool.clear();
+        }
+    });
+    let _ = SCACHE_CHUNK_POOL.try_with(|p| {
+        if let Ok(mut pool) = p.try_borrow_mut() {
+            pool.clear();
+            pool.shrink_to_fit();
+        }
+    });
+    let _ = PREP_SCRATCH.try_with(|p| {
+        if let Ok(mut g) = p.try_borrow_mut() {
+            *g = PrepScratch::default();
+        }
+    });
+    let _ = STATS_BUFS.try_with(|p| {
+        if let Ok(mut v) = p.try_borrow_mut() {
+            v.clear();
+            v.shrink_to_fit();
+        }
+    });
+    let _ = VL_TMP.try_with(|p| {
+        if let Ok(mut v) = p.try_borrow_mut() {
+            *v = Vec::new();
+        }
+    });
+    let _ = INHERIT_SCRATCH.try_with(|p| {
+        if let Ok(mut g) = p.try_borrow_mut() {
+            *g = (Vec::new(), Vec::new());
+        }
+    });
+    let _ = CANON_SCRATCH.try_with(|p| {
+        if let Ok(mut g) = p.try_borrow_mut() {
+            *g = (Vec::new(), Vec::new());
+        }
+    });
+    let _ = FRESH_SCRATCH.try_with(|p| {
+        if let Ok(mut g) = p.try_borrow_mut() {
+            *g = Default::default();
+        }
+    });
+    let _ = KILL_PARENTS.try_with(|p| {
+        if let Ok(mut v) = p.try_borrow_mut() {
+            *v = Vec::new();
+        }
+    });
+    let _ = QUICK_PLAN_BUF.try_with(|p| {
+        if let Ok(mut v) = p.try_borrow_mut() {
+            *v = Vec::new();
+        }
+    });
+    let _ = NO_NECRO_KILL.try_with(|p| {
+        if let Ok(mut s) = p.try_borrow_mut() {
+            *s = HashSet::default();
+        }
+    });
+    let _ = PREP_SPARE.try_with(|p| {
+        if let Ok(mut v) = p.try_borrow_mut() {
+            v.clear();
+            v.shrink_to_fit();
+        }
+    });
+    let _ = FIN_SPARE.try_with(|p| {
+        if let Ok(mut v) = p.try_borrow_mut() {
+            v.clear();
+            v.shrink_to_fit();
+        }
+    });
 }
 
 /// Memory accounting categories ([`Lattice::mem`]): node structs, state
@@ -10234,7 +10450,6 @@ impl Lattice {
         let scache = self.scache.capacity() * size_of::<StatsCache>()
             + self.scache_buf.approx_bytes()
             + self.scache_vl.capacity() * size_of::<(u32, u32)>()
-            + self.scache_priors.capacity() * size_of::<f64>()
             + self.scache_prior_meta.capacity() * size_of::<PriorCacheMeta>()
             + self.scache_free.capacity() * size_of::<(u32, u32)>();
         let dlog_all = self.dlog.capacity() * size_of::<Delta>()
@@ -10335,7 +10550,6 @@ impl Lattice {
             scache: keep_vec(take(&mut self.scache), vec_lim),
             scache_buf: take(&mut self.scache_buf).recycle(vec_lim),
             scache_vl: keep_vec(take(&mut self.scache_vl), vec_lim),
-            scache_priors: keep_vec(take(&mut self.scache_priors), vec_lim),
             scache_prior_meta: keep_vec(take(&mut self.scache_prior_meta), vec_lim),
             scache_free: keep_vec(take(&mut self.scache_free), vec_lim),
         }
@@ -10377,16 +10591,17 @@ impl Lattice {
     /// [`StepState::begin`]), reusing this thread's pooled buffers.
     pub fn new(start: StepState) -> Result<Self> {
         let large = LAT_POOL
-            .try_with(|p| p.try_borrow_mut().ok().map(|mut slot| take(&mut *slot)))
+            .try_with(|p| p.try_borrow_mut().ok().and_then(|mut pool| pool.pop()))
             .ok()
-            .flatten()
-            .unwrap_or_default();
-        let bufs = if large.nodes.capacity() > 0 {
-            large
+            .flatten();
+        let bufs = if let Some(b) = large {
+            LAT_POOL_STATS[0].fetch_add(1, Relaxed);
+            b
         } else if let Some(gl) = Self::take_large_global_bufs() {
+            LAT_POOL_STATS[0].fetch_add(1, Relaxed);
             gl
         } else {
-            Self::take_small_pooled_bufs().unwrap_or(large)
+            Self::take_small_pooled_bufs().unwrap_or_default()
         };
         Self::new_with_bufs(start, bufs)
     }
@@ -10539,7 +10754,6 @@ impl Lattice {
             scache: bufs.scache,
             scache_buf: bufs.scache_buf,
             scache_vl: bufs.scache_vl,
-            scache_priors: bufs.scache_priors,
             scache_prior_meta: bufs.scache_prior_meta,
             scache_free: bufs.scache_free,
             scache_free_mask: 0,
@@ -11784,7 +11998,6 @@ impl Lattice {
             || self.scache.capacity() > 0
             || self.scache_buf.capacity() > 0
             || self.scache_vl.capacity() > 0
-            || self.scache_priors.capacity() > 0
             || self.scache_prior_meta.capacity() > 0
             || self.scache_free.capacity() > 0
         {
@@ -11794,7 +12007,6 @@ impl Lattice {
             self.scache = Vec::new();
             self.scache_buf = ScacheBuf::default();
             self.scache_vl = Vec::new();
-            self.scache_priors = Vec::new();
             self.scache_prior_meta = Vec::new();
             self.scache_free = Vec::new();
             self.scache_free_mask = 0;
@@ -13361,35 +13573,46 @@ impl Lattice {
                     let mut monotone_dropped = 0u64;
                     {
                         let infeas = self.pcb_exact_infeas.get(&n);
-                        opts.retain(|&(ch, cell)| {
-                            if old_kids.iter().any(|ok| ok.1 == ch) {
-                                return true;
-                            }
-                            if ch == PCB_DONE_CHOICE {
-                                if done_taken {
-                                    dropped_by_taken = true;
-                                    return false;
+                        if done_taken
+                            || infeas.is_some()
+                            || ng_filter.is_some()
+                            || capped_dead_ctx.is_some()
+                        {
+                            opts.retain(|&(ch, cell)| {
+                                if old_kids.iter().any(|ok| ok.1 == ch) {
+                                    return true;
                                 }
-                                return true;
-                            }
-                            if infeas.is_some_and(|set| set.contains(ch, cell))
-                                || ng_filter.as_ref().is_some_and(|f| f.is_pruned(ch, cell))
-                            {
-                                monotone_dropped += 1;
-                                return false;
-                            }
-                            if let (Some(ctx_dead), Some(p_pk)) = (capped_dead_ctx, p_pk_opt.as_ref())
-                            {
-                                if ctx_dead.option_is_dead(p_pk, capped_filter.as_ref(), ch, cell)
-                                    && !pcb_option_fast_accepted(&st, ch, cell)
-                                    && cached_pcb_option_verdict(&st, ch, cell)
-                                        != Some(PcbFeasVerdict::Feasible)
+                                if ch == PCB_DONE_CHOICE {
+                                    if done_taken {
+                                        dropped_by_taken = true;
+                                        return false;
+                                    }
+                                    return true;
+                                }
+                                if infeas.is_some_and(|set| set.contains(ch, cell))
+                                    || ng_filter.as_ref().is_some_and(|f| f.is_pruned(ch, cell))
                                 {
+                                    monotone_dropped += 1;
                                     return false;
                                 }
-                            }
-                            true
-                        });
+                                if let (Some(ctx_dead), Some(p_pk)) =
+                                    (capped_dead_ctx, p_pk_opt.as_ref())
+                                {
+                                    if ctx_dead.option_is_dead(
+                                        p_pk,
+                                        capped_filter.as_ref(),
+                                        ch,
+                                        cell,
+                                    ) && !pcb_option_fast_accepted(&st, ch, cell)
+                                        && cached_pcb_option_verdict(&st, ch, cell)
+                                            != Some(PcbFeasVerdict::Feasible)
+                                    {
+                                        return false;
+                                    }
+                                }
+                                true
+                            });
+                        }
                     }
                     if monotone_dropped > 0 {
                         PCB_MONOTONE_PRUNED[0].fetch_add(monotone_dropped, Relaxed);
@@ -13397,21 +13620,18 @@ impl Lattice {
                 }
                 let n_kids = opts.len();
                 let arena = &mut self.arena;
-                let mut kids_av = ArenaVec::with_capacity(arena, n_kids);
-                for &(ch, cell) in &opts {
-                    kids_av.push(
-                        arena,
-                        Kid {
-                            var: 0,
-                            choice: ch,
-                            cell,
-                            dead: false,
-                            logp: 0.0,
-                            v: 0.0,
-                            node: NONE,
-                        },
-                    );
-                }
+                let kids_av = ArenaVec::from_iter(
+                    arena,
+                    opts.iter().map(|&(ch, cell)| Kid {
+                        var: 0,
+                        choice: ch,
+                        cell,
+                        dead: false,
+                        logp: 0.0,
+                        v: 0.0,
+                        node: NONE,
+                    }),
+                );
                 let node = &mut self.nodes[n as usize];
                 node.st = Some(st);
                 node.kids = kids_av;
@@ -15160,20 +15380,24 @@ impl Lattice {
                 || (raw_logits.len() == non_forced_kid_count(&node.kids)
                     && raw_values.len() == raw_logits.len())
         );
-        let mut vp_stack = [0.0f32; 256];
+        let mut vp_stack = [MaybeUninit::<f32>::uninit(); 256];
         let mut vp_heap: Vec<f32> = Vec::new();
         let logits: &[f32] = if self.value_prior_tau > 0.0 {
             let tau = self.value_prior_tau;
-            let dst: &mut [f32] = if raw_values.len() <= vp_stack.len() {
-                &mut vp_stack[..raw_values.len()]
+            if raw_values.len() <= vp_stack.len() {
+                for (d, &v) in vp_stack.iter_mut().zip(raw_values.iter()) {
+                    d.write(v / tau);
+                }
+                // SAFETY: `vp_stack[..raw_values.len()]` was just initialized above.
+                unsafe { from_raw_parts(vp_stack.as_ptr().cast::<f32>(), raw_values.len()) }
             } else {
-                vp_heap.resize(raw_values.len(), 0.0);
-                &mut vp_heap[..]
-            };
-            for (d, &v) in dst.iter_mut().zip(raw_values.iter()) {
-                *d = v / tau;
+                vp_heap.clear();
+                vp_heap.reserve(raw_values.len());
+                for &v in raw_values.iter() {
+                    vp_heap.push(v / tau);
+                }
+                &vp_heap[..]
             }
-            dst
         } else {
             raw_logits
         };
@@ -15312,41 +15536,72 @@ impl Lattice {
             debug_assert_eq!(ri, raw_logits.len());
             values_len = node.kids.len();
         } else {
-            // Log-softmax within each variable's offered choices.
+            // Log-softmax within each variable's offered choices, fused with `k.v` writes in one pass.
             let mut i = 0;
-            while i < node.kids.len() {
+            let nk = node.kids.len();
+            let full_vals = raw_values.len() >= nk;
+            while i < nk {
                 let var = node.kids[i].var;
                 let j = if is_joint {
-                    node.kids.len()
+                    nk
                 } else {
                     i + node.kids[i..].iter().take_while(|k| k.var == var).count()
                 };
                 let ls = &logits[i..j];
                 let m = ls.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
                 let lse = m + ls.iter().map(|&l| (l - m).exp()).sum::<f32>().ln();
-                for (k, &l) in node.kids[i..j].iter_mut().zip(ls) {
-                    k.logp = l - lse;
+                if full_vals {
+                    let vs = &raw_values[i..j];
+                    if map_me {
+                        for ((k, &l), &v) in node.kids[i..j].iter_mut().zip(ls).zip(vs) {
+                            k.logp = l - lse;
+                            let mv = match_equity(root_scores, root_ptw, f64::from(v)) as f32;
+                            k.v = mv;
+                            if need_kw {
+                                kw += f64::from(mv);
+                            }
+                        }
+                    } else if need_kw {
+                        let mut acc = 0.0f64;
+                        for ((k, &l), &v) in node.kids[i..j].iter_mut().zip(ls).zip(vs) {
+                            k.logp = l - lse;
+                            k.v = v;
+                            acc += f64::from(v);
+                        }
+                        kw += acc;
+                    } else {
+                        for ((k, &l), &v) in node.kids[i..j].iter_mut().zip(ls).zip(vs) {
+                            k.logp = l - lse;
+                            k.v = v;
+                        }
+                    }
+                } else {
+                    for (k, &l) in node.kids[i..j].iter_mut().zip(ls) {
+                        k.logp = l - lse;
+                    }
                 }
                 i = j;
             }
-            if map_me {
-                for (k, &v) in node.kids.iter_mut().zip(raw_values) {
-                    let mv = match_equity(root_scores, root_ptw, f64::from(v)) as f32;
-                    k.v = mv;
-                    if need_kw {
-                        kw += f64::from(mv);
+            if !full_vals {
+                if map_me {
+                    for (k, &v) in node.kids.iter_mut().zip(raw_values) {
+                        let mv = match_equity(root_scores, root_ptw, f64::from(v)) as f32;
+                        k.v = mv;
+                        if need_kw {
+                            kw += f64::from(mv);
+                        }
                     }
-                }
-            } else if need_kw {
-                let mut acc = 0.0f64;
-                for (k, &v) in node.kids.iter_mut().zip(raw_values) {
-                    k.v = v;
-                    acc += f64::from(v);
-                }
-                kw = acc;
-            } else {
-                for (k, &v) in node.kids.iter_mut().zip(raw_values) {
-                    k.v = v;
+                } else if need_kw {
+                    let mut acc = 0.0f64;
+                    for (k, &v) in node.kids.iter_mut().zip(raw_values) {
+                        k.v = v;
+                        acc += f64::from(v);
+                    }
+                    kw = acc;
+                } else {
+                    for (k, &v) in node.kids.iter_mut().zip(raw_values) {
+                        k.v = v;
+                    }
                 }
             }
         }
@@ -16278,6 +16533,7 @@ impl Lattice {
         c.qn = 0.0;
         c.qw = 0.0;
         self.scache_prior_meta[i].len = 0;
+        self.scache_prior_meta[i].dirty = false;
         self.nodes[p as usize].scache_idx = i as u32;
         i
     }
@@ -16336,14 +16592,19 @@ impl Lattice {
         self.scache_free.clear();
         self.scache_free_mask = 0;
         let mut new_buf = ScacheBuf::default();
-        for c in &mut self.scache {
+        for (idx, c) in self.scache.iter_mut().enumerate() {
+            let pm = &mut self.scache_prior_meta[idx];
             if c.buf_cap == 0 {
+                pm.len = 0;
+                pm.dirty = false;
                 continue;
             }
             let used = c.buf_used();
             if used == 0 {
                 c.buf_off = 0;
                 c.buf_cap = 0;
+                pm.len = 0;
+                pm.dirty = false;
                 continue;
             }
             let nk = c.nkids as usize;
@@ -16356,6 +16617,14 @@ impl Lattice {
             }
             if c.has_qkids && !c.qkids_unzeroed {
                 new_slot[2 * nk..3 * nk].copy_from_slice(&old_slot[2 * nk..3 * nk]);
+            }
+            if pm.len as usize == nk && nk > 0 && self.scache_buf.has_priors(c.buf_off) {
+                let old_priors = self.scache_buf.priors_slice(c.buf_off, nk);
+                let new_priors = new_buf.priors_slice_mut(new_off, nk);
+                new_priors.copy_from_slice(old_priors);
+            } else {
+                pm.len = 0;
+                pm.dirty = false;
             }
             c.buf_off = new_off;
             c.buf_cap = used as u32;
@@ -16394,14 +16663,15 @@ impl Lattice {
             c.qkids_zero = true;
             c.skids_unzeroed = false;
             c.qkids_unzeroed = false;
+            self.scache_prior_meta[i].len = 0;
+            self.scache_prior_meta[i].dirty = false;
             return 0b111;
         }
         let max_reuse = tier_cap.saturating_mul(4).max(128);
         if cur_cap >= need && cur_cap <= max_reuse {
             let c = &mut self.scache[i];
-            let same_layout = c.nkids as usize == nk
-                && c.full_kids == full_kids
-                && c.has_qkids == has_qkids;
+            let same_nk = c.nkids as usize == nk;
+            let same_layout = same_nk && c.full_kids == full_kids && c.has_qkids == has_qkids;
             let mut mask = 0u8;
             if same_layout {
                 if full_kids && c.skids_zero && !c.skids_unzeroed {
@@ -16419,8 +16689,14 @@ impl Lattice {
             c.nkids = nk as u32;
             c.full_kids = full_kids;
             c.has_qkids = has_qkids;
+            if !same_nk {
+                self.scache_prior_meta[i].len = 0;
+                self.scache_prior_meta[i].dirty = false;
+            }
             return mask;
         }
+        self.scache_prior_meta[i].len = 0;
+        self.scache_prior_meta[i].dirty = false;
         if cur_cap > 0 {
             let off = self.scache[i].buf_off;
             let cap = self.scache[i].buf_cap;
@@ -16501,113 +16777,79 @@ impl Lattice {
         self.scache_vl.truncate(write_pos);
     }
 
-    /// Compact `self.scache_priors` in place (zero heap allocations).
-    #[cold]
-    fn compact_scache_priors(&mut self) {
-        let mut order = [(0u32, 0u16); SCACHE_CAP];
-        let mut count = 0usize;
-        for (idx, pm) in self.scache_prior_meta.iter().enumerate() {
-            if pm.cap > 0 {
-                order[count] = (pm.off, idx as u16);
-                count += 1;
-            }
-        }
-        order[..count].sort_unstable_by_key(|&(off, _)| off);
-        let mut write_pos = 0usize;
-        for &(off, idx) in &order[..count] {
-            let pm = &mut self.scache_prior_meta[idx as usize];
-            let used = pm.len as usize;
-            let src = off as usize;
-            if used == 0 {
-                pm.off = 0;
-                pm.cap = 0;
-                continue;
-            }
-            if src != write_pos {
-                self.scache_priors.copy_within(src..src + used, write_pos);
-            }
-            pm.off = write_pos as u32;
-            pm.cap = used as u32;
-            write_pos += used;
-        }
-        self.scache_priors.truncate(write_pos);
-    }
-
     /// Ensure `self.scache_prior_meta[scache_idx]` holds bit-exact cached `f64` PUCT priors for
-    /// node `p` under `(eff_t == 1.0, !use_r, eta)`. Returns `true` when
-    /// `scache_priors[off..off + nk]` is valid and ready to read in `select_over_kids_range_cached`.
+    /// node `p` under `(eff_t == 1.0, !use_r, eta)` inside `ScacheChunk::priors[buf_off..buf_off+nk]`.
+    /// Returns `true` when ready to read in `select_over_kids_range_cached` / `pick_fresh_kid_cached`.
     fn ensure_scache_priors(&mut self, scache_idx: usize, p: u32, eta: f64) -> bool {
         let pn = &self.nodes[p as usize];
         let nk = pn.kids.len();
         let joint = self.canon_at(pn) || pn.stage.is_joint_stage();
         let eta_bits = eta.to_bits();
         let exp_at = pn.exp_at;
-        {
-            let pm = &self.scache_prior_meta[scache_idx];
-            if pm.len as usize == nk
-                && pm.eta_bits == eta_bits
-                && pm.exp_at == exp_at
-                && pm.joint == joint
-            {
-                return true;
-            }
+        let pm_prev = self.scache_prior_meta[scache_idx];
+        let same_hdr = pm_prev.len as usize == nk
+            && pm_prev.eta_bits == eta_bits
+            && pm_prev.exp_at == exp_at
+            && pm_prev.joint == joint;
+        if same_hdr && !pm_prev.dirty {
+            return true;
         }
         if nk == 0 {
             let pm = &mut self.scache_prior_meta[scache_idx];
             pm.len = 0;
-            pm.eta_bits = eta_bits;
             pm.exp_at = exp_at;
+            pm.eta_bits = eta_bits;
+            pm.live_count = 0;
             pm.joint = joint;
+            pm.dirty = false;
             return true;
         }
-        if (self.scache_prior_meta[scache_idx].cap as usize) < nk {
-            self.scache_prior_meta[scache_idx].off = 0;
-            self.scache_prior_meta[scache_idx].len = 0;
-            self.scache_prior_meta[scache_idx].cap = 0;
-            if self.scache_priors.len() + nk > SCACHE_PRIORS_COMPACT_MIN {
-                let live: usize = self
-                    .scache_prior_meta
-                    .iter()
-                    .map(|pm| pm.len as usize)
-                    .sum();
-                if self.scache_priors.len() > live.saturating_mul(2) {
-                    self.compact_scache_priors();
-                }
-            }
-            let off = self.scache_priors.len();
-            self.scache_priors.resize(off + nk, PRIOR_DEAD_SENTINEL);
-            let pm = &mut self.scache_prior_meta[scache_idx];
-            pm.off = off as u32;
-            pm.cap = nk as u32;
-        }
-        let off = self.scache_prior_meta[scache_idx].off as usize;
-        let pn = &self.nodes[p as usize];
-        let dst = &mut self.scache_priors[off..off + nk];
+        let buf_off = self.scache[scache_idx].buf_off;
+        debug_assert!((self.scache[scache_idx].buf_cap as usize) >= nk);
+        let can_patch = same_hdr && pm_prev.dirty && self.scache_buf.has_priors(buf_off);
+        let dst = self.scache_buf.priors_slice_mut(buf_off, nk);
+        let kids = &self.nodes[p as usize].kids[..];
         let mut ok = true;
+        let mut meta_m = 0.0f64;
+        let mut meta_inv_z = 0.0f64;
+        let mut meta_unif = 0.0f64;
+        let mut meta_live_count = 0u32;
+
         if eta == 0.0 {
             let mut i = 0usize;
             while i < nk {
-                let var = pn.kids[i].var;
+                let var = kids[i].var;
                 let j = if joint {
                     nk
                 } else {
-                    i + pn.kids[i..nk].iter().take_while(|k| k.var == var).count()
+                    i + kids[i..nk].iter().take_while(|k| k.var == var).count()
                 };
                 let mut live_count = 0usize;
                 let mut first_live = 0usize;
+                let mut any_changed = !can_patch;
                 for idx in i..j {
-                    if !pn.kids[idx].dead {
+                    let dead = kids[idx].dead;
+                    if can_patch && dead != (dst[idx] == PRIOR_DEAD_SENTINEL) {
+                        any_changed = true;
+                    }
+                    if !dead {
                         if live_count == 0 {
                             first_live = idx;
                         }
                         live_count += 1;
                     }
                 }
+                if !any_changed {
+                    i = j;
+                    continue;
+                }
                 if live_count >= 2 {
                     for idx in i..j {
-                        let k = &pn.kids[idx];
+                        let k = &kids[idx];
                         if k.dead {
                             dst[idx] = PRIOR_DEAD_SENTINEL;
+                        } else if can_patch && dst[idx] != PRIOR_DEAD_SENTINEL {
+                            dst[idx] = dst[idx].abs();
                         } else {
                             let prior = f64::from(k.logp).exp();
                             if !prior.is_finite() {
@@ -16621,13 +16863,18 @@ impl Lattice {
                         break;
                     }
                 } else if live_count == 1 {
+                    let prior = if can_patch && dst[first_live] != PRIOR_DEAD_SENTINEL {
+                        dst[first_live].abs()
+                    } else {
+                        let pr = f64::from(kids[first_live].logp).exp();
+                        if !pr.is_finite() {
+                            ok = false;
+                            break;
+                        }
+                        pr
+                    };
                     for slot in &mut dst[i..j] {
                         *slot = PRIOR_DEAD_SENTINEL;
-                    }
-                    let prior = f64::from(pn.kids[first_live].logp).exp();
-                    if !prior.is_finite() {
-                        ok = false;
-                        break;
                     }
                     dst[first_live] = f64::from_bits(prior.to_bits() | (1u64 << 63));
                 } else {
@@ -16637,23 +16884,94 @@ impl Lattice {
                 }
                 i = j;
             }
+        } else if joint {
+            let one_minus_eta = 1.0 - eta;
+            let mut live_count = 0usize;
+            let mut first_live = 0usize;
+            let mut m = f64::NEG_INFINITY;
+            let mut revived = false;
+            for idx in 0..nk {
+                let k = &kids[idx];
+                if !k.dead {
+                    if can_patch && dst[idx] == PRIOR_DEAD_SENTINEL {
+                        revived = true;
+                    }
+                    if live_count == 0 {
+                        first_live = idx;
+                    }
+                    live_count += 1;
+                    m = m.max(f64::from(k.logp));
+                }
+            }
+            meta_live_count = live_count as u32;
+            if live_count >= 2 {
+                let reuse_raw_e = can_patch && !revived && pm_prev.live_count >= 2 && m == pm_prev.m;
+                let mut z = 0.0f64;
+                if reuse_raw_e {
+                    for idx in 0..nk {
+                        if kids[idx].dead {
+                            dst[idx] = PRIOR_DEAD_SENTINEL;
+                        } else {
+                            z += dst[idx];
+                        }
+                    }
+                } else {
+                    for idx in 0..nk {
+                        let k = &kids[idx];
+                        if k.dead {
+                            dst[idx] = PRIOR_DEAD_SENTINEL;
+                        } else {
+                            let e = (f64::from(k.logp) - m).exp();
+                            dst[idx] = e;
+                            z += e;
+                        }
+                    }
+                }
+                let inv_z = 1.0 / z;
+                let unif = eta / (live_count as f64);
+                if !inv_z.is_finite() || !unif.is_finite() {
+                    ok = false;
+                } else {
+                    for idx in 0..nk {
+                        if !kids[idx].dead {
+                            let prior = one_minus_eta * (dst[idx] * inv_z) + unif;
+                            if !prior.is_finite() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                meta_m = m;
+                meta_inv_z = inv_z;
+                meta_unif = unif;
+            } else if live_count == 1 {
+                for slot in &mut dst[..nk] {
+                    *slot = PRIOR_DEAD_SENTINEL;
+                }
+                dst[first_live] = -1.0;
+            } else {
+                for slot in &mut dst[..nk] {
+                    *slot = PRIOR_DEAD_SENTINEL;
+                }
+            }
         } else {
             let one_minus_eta = 1.0 - eta;
-            let mut exp_stack = [0.0f64; 256];
+            let mut exp_stack = [MaybeUninit::<f64>::uninit(); 256];
             let mut exp_heap: Vec<f64> = Vec::new();
             let mut i = 0usize;
             while i < nk {
-                let var = pn.kids[i].var;
-                let j = if joint {
-                    nk
-                } else {
-                    i + pn.kids[i..nk].iter().take_while(|k| k.var == var).count()
-                };
+                let var = kids[i].var;
+                let j = i + kids[i..nk].iter().take_while(|k| k.var == var).count();
                 let mut live_count = 0usize;
                 let mut first_live = 0usize;
                 let mut m = f64::NEG_INFINITY;
+                let mut any_changed = !can_patch;
                 for idx in i..j {
-                    let k = &pn.kids[idx];
+                    let k = &kids[idx];
+                    if can_patch && k.dead != (dst[idx] == PRIOR_DEAD_SENTINEL) {
+                        any_changed = true;
+                    }
                     if !k.dead {
                         if live_count == 0 {
                             first_live = idx;
@@ -16662,39 +16980,69 @@ impl Lattice {
                         m = m.max(f64::from(k.logp));
                     }
                 }
+                if !any_changed {
+                    i = j;
+                    continue;
+                }
                 if live_count >= 2 {
-                    let exps: &mut [f64] = if live_count <= exp_stack.len() {
-                        &mut exp_stack[..live_count]
-                    } else {
-                        exp_heap.resize(live_count, 0.0);
-                        &mut exp_heap[..]
-                    };
                     let mut z = 0.0f64;
-                    let mut ei = 0usize;
-                    for k in &pn.kids[i..j] {
-                        if !k.dead {
-                            let e = (f64::from(k.logp) - m).exp();
-                            exps[ei] = e;
-                            ei += 1;
-                            z += e;
-                        }
-                    }
-                    let inv_z = 1.0 / z;
-                    let unif = eta / (live_count as f64);
-                    let mut ei = 0usize;
-                    for idx in i..j {
-                        let k = &pn.kids[idx];
-                        if k.dead {
-                            dst[idx] = PRIOR_DEAD_SENTINEL;
-                        } else {
-                            let p_norm = exps[ei] * inv_z;
-                            ei += 1;
-                            let prior = one_minus_eta * p_norm + unif;
-                            if !prior.is_finite() {
-                                ok = false;
-                                break;
+                    if live_count <= exp_stack.len() {
+                        let mut ei = 0usize;
+                        for k in &kids[i..j] {
+                            if !k.dead {
+                                let e = (f64::from(k.logp) - m).exp();
+                                exp_stack[ei].write(e);
+                                ei += 1;
+                                z += e;
                             }
-                            dst[idx] = prior;
+                        }
+                        let inv_z = 1.0 / z;
+                        let unif = eta / (live_count as f64);
+                        let mut ei = 0usize;
+                        for idx in i..j {
+                            let k = &kids[idx];
+                            if k.dead {
+                                dst[idx] = PRIOR_DEAD_SENTINEL;
+                            } else {
+                                // SAFETY: `exp_stack[0..live_count]` was initialized above.
+                                let e = unsafe { exp_stack[ei].assume_init() };
+                                ei += 1;
+                                let p_norm = e * inv_z;
+                                let prior = one_minus_eta * p_norm + unif;
+                                if !prior.is_finite() {
+                                    ok = false;
+                                    break;
+                                }
+                                dst[idx] = prior;
+                            }
+                        }
+                    } else {
+                        exp_heap.clear();
+                        exp_heap.reserve(live_count);
+                        for k in &kids[i..j] {
+                            if !k.dead {
+                                let e = (f64::from(k.logp) - m).exp();
+                                exp_heap.push(e);
+                                z += e;
+                            }
+                        }
+                        let inv_z = 1.0 / z;
+                        let unif = eta / (live_count as f64);
+                        let mut ei = 0usize;
+                        for idx in i..j {
+                            let k = &kids[idx];
+                            if k.dead {
+                                dst[idx] = PRIOR_DEAD_SENTINEL;
+                            } else {
+                                let p_norm = exp_heap[ei] * inv_z;
+                                ei += 1;
+                                let prior = one_minus_eta * p_norm + unif;
+                                if !prior.is_finite() {
+                                    ok = false;
+                                    break;
+                                }
+                                dst[idx] = prior;
+                            }
                         }
                     }
                     if !ok {
@@ -16716,12 +17064,18 @@ impl Lattice {
         let pm = &mut self.scache_prior_meta[scache_idx];
         if ok {
             pm.len = nk as u32;
-            pm.eta_bits = eta_bits;
             pm.exp_at = exp_at;
+            pm.eta_bits = eta_bits;
+            pm.m = meta_m;
+            pm.inv_z = meta_inv_z;
+            pm.unif = meta_unif;
+            pm.live_count = meta_live_count;
             pm.joint = joint;
+            pm.dirty = false;
             true
         } else {
             pm.len = 0;
+            pm.dirty = false;
             false
         }
     }
@@ -16802,7 +17156,6 @@ impl Lattice {
             if self.scache.is_empty() {
                 self.scache_buf.clear();
                 self.scache_vl.clear();
-                self.scache_priors.clear();
                 self.scache_prior_meta.clear();
                 self.scache_free.clear();
                 self.scache_free_mask = 0;
@@ -16896,7 +17249,7 @@ impl Lattice {
             stack.push(p);
         }
         if p_scache_idx != NONE {
-            self.scache_prior_meta[p_scache_idx as usize].len = 0;
+            self.scache_prior_meta[p_scache_idx as usize].dirty = true;
         }
         let tstats_changed = expanded && self.exp_credit == 0 && tpos != NONE;
         if tstats_changed {
@@ -21373,6 +21726,8 @@ impl Lattice {
                 }
             } else {
                 let one_minus_eta = 1.0 - eta;
+                let mut exp_stack = [MaybeUninit::<f64>::uninit(); 256];
+                let mut exp_heap: Vec<f64> = Vec::new();
                 let mut i = lo;
                 while i < hi {
                     let var = pn.kids[i].var;
@@ -21395,41 +21750,65 @@ impl Lattice {
                         }
                     }
                     if live_count >= 2 {
-                        let mut exp_stack = [0.0f64; 256];
-                        let mut exp_heap: Vec<f64> = Vec::new();
-                        let exps: &mut [f64] = if live_count <= exp_stack.len() {
-                            &mut exp_stack[..live_count]
-                        } else {
-                            exp_heap.resize(live_count, 0.0);
-                            &mut exp_heap[..]
-                        };
                         let mut z = 0.0f64;
-                        let mut ei = 0usize;
-                        for k in &pn.kids[i..j] {
-                            if !k.dead {
-                                let e = (f64::from(k.logp) - m).exp();
-                                exps[ei] = e;
+                        if live_count <= exp_stack.len() {
+                            let mut ei = 0usize;
+                            for k in &pn.kids[i..j] {
+                                if !k.dead {
+                                    let e = (f64::from(k.logp) - m).exp();
+                                    exp_stack[ei].write(e);
+                                    ei += 1;
+                                    z += e;
+                                }
+                            }
+                            let inv_z = 1.0 / z;
+                            let unif = eta / (live_count as f64);
+                            let mut ei = 0usize;
+                            for idx in i..j {
+                                let k = &pn.kids[idx];
+                                if k.dead {
+                                    continue;
+                                }
+                                let (n, w) = kid_stats[idx];
+                                let q = self.kid_q(p, idx, k.v, n, w);
+                                // SAFETY: `exp_stack[0..live_count]` was initialized above.
+                                let p_norm = unsafe { exp_stack[ei].assume_init() } * inv_z;
                                 ei += 1;
-                                z += e;
+                                let prior = one_minus_eta * p_norm + unif;
+                                let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
+                                if u > best_nf_u {
+                                    best_nf_u = u;
+                                    best_nf = Some(idx);
+                                }
                             }
-                        }
-                        let inv_z = 1.0 / z;
-                        let unif = eta / (live_count as f64);
-                        let mut ei = 0usize;
-                        for idx in i..j {
-                            let k = &pn.kids[idx];
-                            if k.dead {
-                                continue;
+                        } else {
+                            exp_heap.clear();
+                            exp_heap.reserve(live_count);
+                            for k in &pn.kids[i..j] {
+                                if !k.dead {
+                                    let e = (f64::from(k.logp) - m).exp();
+                                    exp_heap.push(e);
+                                    z += e;
+                                }
                             }
-                            let (n, w) = kid_stats[idx];
-                            let q = self.kid_q(p, idx, k.v, n, w);
-                            let p_norm = exps[ei] * inv_z;
-                            ei += 1;
-                            let prior = one_minus_eta * p_norm + unif;
-                            let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
-                            if u > best_nf_u {
-                                best_nf_u = u;
-                                best_nf = Some(idx);
+                            let inv_z = 1.0 / z;
+                            let unif = eta / (live_count as f64);
+                            let mut ei = 0usize;
+                            for idx in i..j {
+                                let k = &pn.kids[idx];
+                                if k.dead {
+                                    continue;
+                                }
+                                let (n, w) = kid_stats[idx];
+                                let q = self.kid_q(p, idx, k.v, n, w);
+                                let p_norm = exp_heap[ei] * inv_z;
+                                ei += 1;
+                                let prior = one_minus_eta * p_norm + unif;
+                                let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
+                                if u > best_nf_u {
+                                    best_nf_u = u;
+                                    best_nf = Some(idx);
+                                }
                             }
                         }
                     } else if live_count == 1 && best_nf.is_none() {
@@ -21598,8 +21977,8 @@ impl Lattice {
     }
 
     /// Bit-exact cached-prior fast path for [`Self::select_over_kids_range`] when
-    /// `eff_t == 1.0 && !use_r` and `scache_priors` holds valid priors for `p`.
-    /// Returns `None` if any kid's `dead` flag changed out-of-band (caller invalidates and rebuilds).
+    /// `eff_t == 1.0 && !use_r` and `ScacheChunk::priors` holds valid priors for `p`.
+    /// Returns `None` if any kid's `dead` flag changed out-of-band (caller marks dirty and patches).
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn select_over_kids_range_cached(
@@ -21608,46 +21987,131 @@ impl Lattice {
         pn: &LNode,
         kid_stats: &[(f64, f64)],
         priors: &[f64],
+        pm: PriorCacheMeta,
         sq: f64,
         c_puct: f32,
         lo: usize,
         hi: usize,
-        eta_zero: bool,
+        eta: f64,
     ) -> Option<Option<usize>> {
         let mut best_nf = None;
         let mut best_nf_u = f64::NEG_INFINITY;
         let mut best_forced = None;
         let mut best_forced_u = f64::NEG_INFINITY;
         let c64 = f64::from(c_puct);
-        for idx in lo..hi {
-            let k = &pn.kids[idx];
-            let pr = priors[idx];
-            let cached_dead = pr == PRIOR_DEAD_SENTINEL;
-            if k.dead != cached_dead {
-                return None;
-            }
-            if k.dead {
-                continue;
-            }
-            if !pr.is_sign_negative() {
-                let (n, w) = kid_stats[idx];
-                let q = self.kid_q(p, idx, k.v, n, w);
-                let u = q + c64 * pr * sq / (1.0 + n);
-                if u > best_nf_u {
-                    best_nf_u = u;
-                    best_nf = Some(idx);
+        let eta_zero = eta == 0.0;
+        let joint_raw_e = pm.joint && !eta_zero && pm.live_count >= 2;
+        if joint_raw_e {
+            let one_minus_eta = 1.0 - eta;
+            let inv_z = pm.inv_z;
+            let unif = pm.unif;
+            if self.q_mode == 0 {
+                for idx in lo..hi {
+                    let k = &pn.kids[idx];
+                    let pr = priors[idx];
+                    let cached_dead = pr == PRIOR_DEAD_SENTINEL;
+                    if k.dead != cached_dead {
+                        return None;
+                    }
+                    if k.dead {
+                        continue;
+                    }
+                    let (n, w) = kid_stats[idx];
+                    let q = if n > 0.0 { w / n } else { f64::from(k.v) };
+                    let prior = one_minus_eta * (pr * inv_z) + unif;
+                    let u = q + c64 * prior * sq / (1.0 + n);
+                    if u > best_nf_u {
+                        best_nf_u = u;
+                        best_nf = Some(idx);
+                    }
                 }
-            } else if best_nf.is_none() {
-                let (n, w) = kid_stats[idx];
-                let q = self.kid_q(p, idx, k.v, n, w);
-                let u = if eta_zero {
-                    q + c64 * pr.abs() * sq / (1.0 + n)
-                } else {
-                    q + c64 * sq / (1.0 + n)
-                };
-                if u > best_forced_u {
-                    best_forced_u = u;
-                    best_forced = Some(idx);
+            } else {
+                for idx in lo..hi {
+                    let k = &pn.kids[idx];
+                    let pr = priors[idx];
+                    let cached_dead = pr == PRIOR_DEAD_SENTINEL;
+                    if k.dead != cached_dead {
+                        return None;
+                    }
+                    if k.dead {
+                        continue;
+                    }
+                    let (n, w) = kid_stats[idx];
+                    let q = self.kid_q(p, idx, k.v, n, w);
+                    let prior = one_minus_eta * (pr * inv_z) + unif;
+                    let u = q + c64 * prior * sq / (1.0 + n);
+                    if u > best_nf_u {
+                        best_nf_u = u;
+                        best_nf = Some(idx);
+                    }
+                }
+            }
+            return Some(best_nf);
+        }
+        if self.q_mode == 0 {
+            for idx in lo..hi {
+                let k = &pn.kids[idx];
+                let pr = priors[idx];
+                let cached_dead = pr == PRIOR_DEAD_SENTINEL;
+                if k.dead != cached_dead {
+                    return None;
+                }
+                if k.dead {
+                    continue;
+                }
+                if !pr.is_sign_negative() {
+                    let (n, w) = kid_stats[idx];
+                    let q = if n > 0.0 { w / n } else { f64::from(k.v) };
+                    let u = q + c64 * pr * sq / (1.0 + n);
+                    if u > best_nf_u {
+                        best_nf_u = u;
+                        best_nf = Some(idx);
+                    }
+                } else if best_nf.is_none() {
+                    let (n, w) = kid_stats[idx];
+                    let q = if n > 0.0 { w / n } else { f64::from(k.v) };
+                    let u = if eta_zero {
+                        q + c64 * pr.abs() * sq / (1.0 + n)
+                    } else {
+                        q + c64 * sq / (1.0 + n)
+                    };
+                    if u > best_forced_u {
+                        best_forced_u = u;
+                        best_forced = Some(idx);
+                    }
+                }
+            }
+        } else {
+            for idx in lo..hi {
+                let k = &pn.kids[idx];
+                let pr = priors[idx];
+                let cached_dead = pr == PRIOR_DEAD_SENTINEL;
+                if k.dead != cached_dead {
+                    return None;
+                }
+                if k.dead {
+                    continue;
+                }
+                if !pr.is_sign_negative() {
+                    let (n, w) = kid_stats[idx];
+                    let q = self.kid_q(p, idx, k.v, n, w);
+                    let u = q + c64 * pr * sq / (1.0 + n);
+                    if u > best_nf_u {
+                        best_nf_u = u;
+                        best_nf = Some(idx);
+                    }
+                } else if best_nf.is_none() {
+                    let (n, w) = kid_stats[idx];
+                    let q = self.kid_q(p, idx, k.v, n, w);
+                    let u = if eta_zero {
+                        q + c64 * pr.abs() * sq / (1.0 + n)
+                    } else {
+                        q + c64 * sq / (1.0 + n)
+                    };
+                    if u > best_forced_u {
+                        best_forced_u = u;
+                        best_forced = Some(idx);
+                    }
                 }
             }
         }
@@ -21695,24 +22159,22 @@ impl Lattice {
             } else {
                 0.0
             };
-            let eta_zero = eta == 0.0;
             for _attempt in 0..2 {
                 if !self.ensure_scache_priors(scache_idx, p, eta) {
                     break;
                 }
-                let st = self.scache[scache_idx].as_view(&self.scache_buf);
+                let c = &self.scache[scache_idx];
+                let st = c.as_view(&self.scache_buf);
                 let kid_stats = if use_qkids { st.qkids } else { st.kids };
                 let pm = self.scache_prior_meta[scache_idx];
-                let off = pm.off as usize;
-                let len = pm.len as usize;
-                let priors = &self.scache_priors[off..off + len];
+                let priors = self.scache_buf.priors_slice(c.buf_off, pm.len as usize);
                 let pn = &self.nodes[p as usize];
                 if let Some(res) = self.select_over_kids_range_cached(
-                    p, pn, kid_stats, priors, sq, c_puct, lo, hi, eta_zero,
+                    p, pn, kid_stats, priors, pm, sq, c_puct, lo, hi, eta,
                 ) {
                     return res;
                 }
-                self.scache_prior_meta[scache_idx].len = 0;
+                self.scache_prior_meta[scache_idx].dirty = true;
             }
         }
         let st = self.scache[scache_idx].as_view(&self.scache_buf);
@@ -26073,8 +26535,8 @@ impl Lattice {
         root: Option<(u32, &[(u16, f32)])>,
         c_puct: f32,
     ) -> Result<Need> {
-        let (mut edges, mut atoms, mut kid_stats) =
-            FRESH_SCRATCH.with(|c| mem::take(&mut *c.borrow_mut()));
+        let (mut edges, mut atoms, mut spell_atoms, mut kid_stats) =
+            FRESH_SCRATCH.with(|c| take(&mut *c.borrow_mut()));
         let res = self.advance_fresh_with(
             curs,
             i,
@@ -26083,13 +26545,158 @@ impl Lattice {
             c_puct,
             &mut edges,
             &mut atoms,
+            &mut spell_atoms,
             &mut kid_stats,
         );
         edges.clear();
         atoms.clear();
+        spell_atoms.clear();
         kid_stats.clear();
-        FRESH_SCRATCH.with(|c| *c.borrow_mut() = (edges, atoms, kid_stats));
+        FRESH_SCRATCH.with(|c| *c.borrow_mut() = (edges, atoms, spell_atoms, kid_stats));
         res
+    }
+
+    #[inline]
+    fn pick_fresh_kid_from_priors(
+        node: &LNode,
+        kid_stats: &[(f64, f64)],
+        priors: &[f64],
+        pm: PriorCacheMeta,
+        sq: f64,
+        c_puct: f32,
+        eta: f64,
+    ) -> Option<Option<usize>> {
+        let mut best_nf = None;
+        let mut best_nf_u = f64::NEG_INFINITY;
+        let mut best_forced = None;
+        let mut best_forced_u = f64::NEG_INFINITY;
+        let c64 = f64::from(c_puct);
+        let eta_zero = eta == 0.0;
+        let hi = node.kids.len();
+        if pm.joint && !eta_zero && pm.live_count >= 2 {
+            let one_minus_eta = 1.0 - eta;
+            let inv_z = pm.inv_z;
+            let unif = pm.unif;
+            for idx in 0..hi {
+                let kid = &node.kids[idx];
+                let pr = priors[idx];
+                let cached_dead = pr == PRIOR_DEAD_SENTINEL;
+                if kid.dead != cached_dead {
+                    return None;
+                }
+                if kid.dead {
+                    continue;
+                }
+                let (kn, kw) = kid_stats[idx];
+                let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
+                let p_norm = pr * inv_z;
+                let prior = one_minus_eta * p_norm + unif;
+                let u = q + c64 * prior * sq / (1.0 + kn);
+                if u > best_nf_u {
+                    best_nf_u = u;
+                    best_nf = Some(idx);
+                }
+            }
+            return Some(best_nf);
+        }
+        for idx in 0..hi {
+            let kid = &node.kids[idx];
+            let pr = priors[idx];
+            let cached_dead = pr == PRIOR_DEAD_SENTINEL;
+            if kid.dead != cached_dead {
+                return None;
+            }
+            if kid.dead {
+                continue;
+            }
+            if !pr.is_sign_negative() {
+                let (kn, kw) = kid_stats[idx];
+                let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
+                let u = q + c64 * pr * sq / (1.0 + kn);
+                if u > best_nf_u {
+                    best_nf_u = u;
+                    best_nf = Some(idx);
+                }
+            } else if best_nf.is_none() {
+                let (kn, kw) = kid_stats[idx];
+                let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
+                let u = if eta_zero {
+                    q + c64 * pr.abs() * sq / (1.0 + kn)
+                } else {
+                    q + c64 * sq / (1.0 + kn)
+                };
+                if u > best_forced_u {
+                    best_forced_u = u;
+                    best_forced = Some(idx);
+                }
+            }
+        }
+        Some(best_nf.or(best_forced))
+    }
+
+    /// Bit-exact cached-prior PUCT selection for [`Self::advance_fresh_with`].
+    /// Reuses `ScacheChunk::priors` via `ensure_scache_priors` so repeated rooted descents over
+    /// hot tree nodes pay zero `f64::exp()` calls.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn pick_fresh_kid_cached(
+        &mut self,
+        n: u32,
+        kid_stats: &[(f64, f64)],
+        tot_n: f64,
+        sq: f64,
+        c_puct: f32,
+        joint: bool,
+        always_cache: bool,
+    ) -> Option<usize> {
+        let nk = self.nodes[n as usize].kids.len();
+        if nk == 0 {
+            return None;
+        }
+        let existing = self.nodes[n as usize].scache_idx;
+        let scache_idx = if existing != NONE {
+            let idx = existing as usize;
+            if (self.scache[idx].buf_cap as usize) < nk {
+                self.scache_prepare_slot(idx, nk, false, false);
+                self.scache[idx].epoch = self.depoch.wrapping_sub(1);
+                self.scache[idx].joint_epoch = u64::MAX;
+            }
+            self.scache[idx].used = true;
+            Some(idx)
+        } else if always_cache || tot_n > 0.0 || self.scache.len() < SCACHE_CAP {
+            let idx = self.scache_alloc_slot(n);
+            self.scache_prepare_slot(idx, nk, false, false);
+            self.scache[idx].epoch = self.depoch.wrapping_sub(1);
+            self.scache[idx].joint_epoch = u64::MAX;
+            self.scache[idx].used = true;
+            Some(idx)
+        } else {
+            None
+        };
+        if let Some(scache_idx) = scache_idx {
+            let eta = if self.prior_floor > 0.0 {
+                f64::from(self.prior_floor).min(1.0)
+            } else {
+                0.0
+            };
+            for _attempt in 0..2 {
+                if !self.ensure_scache_priors(scache_idx, n, eta) {
+                    break;
+                }
+                let c = &self.scache[scache_idx];
+                let pm = self.scache_prior_meta[scache_idx];
+                let priors = self.scache_buf.priors_slice(c.buf_off, pm.len as usize);
+                let pn = &self.nodes[n as usize];
+                if let Some(res) =
+                    Self::pick_fresh_kid_from_priors(pn, kid_stats, priors, pm, sq, c_puct, eta)
+                {
+                    return res;
+                }
+                self.scache_prior_meta[scache_idx].dirty = true;
+            }
+        }
+        let pn = &self.nodes[n as usize];
+        self.pick_fresh_kid(pn, kid_stats, sq, c_puct, joint)
     }
 
     #[inline]
@@ -26162,6 +26769,8 @@ impl Lattice {
             return best_nf.or(best_forced);
         }
         let one_minus_eta = 1.0 - eta;
+        let mut exp_stack = [MaybeUninit::<f64>::uninit(); 256];
+        let mut exp_heap: Vec<f64> = Vec::new();
         let mut i = 0usize;
         while i < hi {
             let var = node.kids[i].var;
@@ -26187,41 +26796,65 @@ impl Lattice {
                 }
             }
             if live_count >= 2 {
-                let mut exp_stack = [0.0f64; 256];
-                let mut exp_heap: Vec<f64> = Vec::new();
-                let exps: &mut [f64] = if live_count <= exp_stack.len() {
-                    &mut exp_stack[..live_count]
-                } else {
-                    exp_heap.resize(live_count, 0.0);
-                    &mut exp_heap[..]
-                };
                 let mut z = 0.0f64;
-                let mut ei = 0usize;
-                for kid in &node.kids[i..j] {
-                    if !kid.dead {
-                        let e = (f64::from(kid.logp) - m).exp();
-                        exps[ei] = e;
+                if live_count <= exp_stack.len() {
+                    let mut ei = 0usize;
+                    for kid in &node.kids[i..j] {
+                        if !kid.dead {
+                            let e = (f64::from(kid.logp) - m).exp();
+                            exp_stack[ei].write(e);
+                            ei += 1;
+                            z += e;
+                        }
+                    }
+                    let inv_z = 1.0 / z;
+                    let unif = eta / (live_count as f64);
+                    let mut ei = 0usize;
+                    for idx in i..j {
+                        let kid = &node.kids[idx];
+                        if kid.dead {
+                            continue;
+                        }
+                        let (kn, kw) = kid_stats[idx];
+                        let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
+                        // SAFETY: `exp_stack[0..live_count]` was initialized above.
+                        let p_norm = unsafe { exp_stack[ei].assume_init() } * inv_z;
                         ei += 1;
-                        z += e;
+                        let prior = one_minus_eta * p_norm + unif;
+                        let u = q + f64::from(c_puct) * prior * sq / (1.0 + kn);
+                        if u > best_nf_u {
+                            best_nf_u = u;
+                            best_nf = Some(idx);
+                        }
                     }
-                }
-                let inv_z = 1.0 / z;
-                let unif = eta / (live_count as f64);
-                let mut ei = 0usize;
-                for idx in i..j {
-                    let kid = &node.kids[idx];
-                    if kid.dead {
-                        continue;
+                } else {
+                    exp_heap.clear();
+                    exp_heap.reserve(live_count);
+                    for kid in &node.kids[i..j] {
+                        if !kid.dead {
+                            let e = (f64::from(kid.logp) - m).exp();
+                            exp_heap.push(e);
+                            z += e;
+                        }
                     }
-                    let (kn, kw) = kid_stats[idx];
-                    let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
-                    let p_norm = exps[ei] * inv_z;
-                    ei += 1;
-                    let prior = one_minus_eta * p_norm + unif;
-                    let u = q + f64::from(c_puct) * prior * sq / (1.0 + kn);
-                    if u > best_nf_u {
-                        best_nf_u = u;
-                        best_nf = Some(idx);
+                    let inv_z = 1.0 / z;
+                    let unif = eta / (live_count as f64);
+                    let mut ei = 0usize;
+                    for idx in i..j {
+                        let kid = &node.kids[idx];
+                        if kid.dead {
+                            continue;
+                        }
+                        let (kn, kw) = kid_stats[idx];
+                        let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
+                        let p_norm = exp_heap[ei] * inv_z;
+                        ei += 1;
+                        let prior = one_minus_eta * p_norm + unif;
+                        let u = q + f64::from(c_puct) * prior * sq / (1.0 + kn);
+                        if u > best_nf_u {
+                            best_nf_u = u;
+                            best_nf = Some(idx);
+                        }
                     }
                 }
             } else if live_count == 1 && best_nf.is_none() {
@@ -26239,6 +26872,7 @@ impl Lattice {
         best_nf.or(best_forced)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn advance_fresh_with(
         &mut self,
         curs: &mut [Cursor],
@@ -26248,6 +26882,7 @@ impl Lattice {
         c_puct: f32,
         edges: &mut Vec<(u16, f32)>,
         atoms: &mut Vec<(Key, f32)>,
+        spell_atoms: &mut Vec<(u32, f32)>,
         kid_stats: &mut Vec<(f64, f64)>,
     ) -> Result<Need> {
         self.no_evict();
@@ -26268,7 +26903,7 @@ impl Lattice {
         }
         atoms.clear();
         atoms.reserve(done.len() + curs.len());
-        let mut spell_atoms: Vec<(u32, f32)> = Vec::new();
+        spell_atoms.clear();
         if self.start.base.spells_enabled {
             spell_atoms.reserve(done.len() + curs.len());
         }
@@ -26341,7 +26976,8 @@ impl Lattice {
                     }
                 }
                 Kind::Inner if root.is_some_and(|r| r.0 == n) && cur.path.is_empty() => {
-                    let sq = (edges.len() as f64).max(1.0).sqrt();
+                    let tot_n = edges.len() as f64;
+                    let sq = tot_n.max(1.0).sqrt();
                     kid_stats.clear();
                     kid_stats.resize(node.kids.len(), (0.0f64, 0.0f64));
                     for &(ek, ev) in edges.iter() {
@@ -26351,7 +26987,7 @@ impl Lattice {
                         }
                     }
                     let joint = self.canon_at(node) || node.stage.is_joint_stage();
-                    let best = self.pick_fresh_kid(node, kid_stats, sq, c_puct, joint);
+                    let best = self.pick_fresh_kid_cached(n, kid_stats, tot_n, sq, c_puct, joint, true);
                     match best {
                         None => {
                             KSITE.with(|c| c.set(2));
@@ -26373,7 +27009,7 @@ impl Lattice {
                         match node.stage {
                             Stage::PostCombatBoard => {
                                 if let Some(p_pk) = self.pcb_key_ref(n) {
-                                    for &(x_id, xv) in &spell_atoms {
+                                    for &(x_id, xv) in spell_atoms.iter() {
                                         if !self.joint_node_is_ancestor(n, x_id) {
                                             continue;
                                         }
@@ -26398,7 +27034,7 @@ impl Lattice {
                             Stage::CombatSpells => {
                                 let p_ck = self.cs_key_ref(node.cs_id);
                                 let p_terrains = cs_terrains_at(self.base_terrains(), p_ck);
-                                for &(x_id, xv) in &spell_atoms {
+                                for &(x_id, xv) in spell_atoms.iter() {
                                     if !self.joint_node_is_ancestor(n, x_id) {
                                         continue;
                                     }
@@ -26426,7 +27062,7 @@ impl Lattice {
                                     } else {
                                         None
                                     };
-                                    for &(x_id, xv) in &spell_atoms {
+                                    for &(x_id, xv) in spell_atoms.iter() {
                                         if !self.joint_node_is_ancestor(n, x_id) {
                                             continue;
                                         }
@@ -26452,7 +27088,7 @@ impl Lattice {
                             _ => {}
                         }
                         let sq = tot_n.max(1.0).sqrt();
-                        let best = self.pick_fresh_kid(node, kid_stats, sq, c_puct, true);
+                        let best = self.pick_fresh_kid_cached(n, kid_stats, tot_n, sq, c_puct, true, false);
                         match best {
                             None => {
                                 KSITE.with(|c| c.set(2));
@@ -26556,7 +27192,7 @@ impl Lattice {
                         tot_n as f64
                     });
                     let sq = tot.max(1.0).sqrt();
-                    let best = self.pick_fresh_kid(node, kid_stats, sq, c_puct, canon);
+                    let best = self.pick_fresh_kid_cached(n, kid_stats, tot, sq, c_puct, canon, false);
                     match best {
                         None => {
                             KSITE.with(|c| c.set(2));
@@ -55244,8 +55880,8 @@ mod wave31_t5_tests {
             }
         });
         let _ = LAT_POOL.try_with(|p| {
-            if let Ok(mut slot) = p.try_borrow_mut() {
-                *slot = LatBufs::default();
+            if let Ok(mut pool) = p.try_borrow_mut() {
+                pool.clear();
             }
         });
 
@@ -55301,7 +55937,7 @@ mod wave31_t5_tests {
             total_bytes <= SMALL_LAT_POOL_MAX_BYTES && total_bytes < (4 << 20),
             "SMALL_LAT_POOL total_bytes {total_bytes} exceeded cap {SMALL_LAT_POOL_MAX_BYTES}"
         );
-        let large_cap = LAT_POOL.with(|p| p.borrow().nodes.capacity());
+        let large_cap = LAT_POOL.with(|p| p.borrow().max_node_cap());
         assert_eq!(large_cap, 0, "small interior drops must NEVER pollute LAT_POOL");
 
         // Re-acquiring via `new_unpooled` hits `SMALL_LAT_POOL` directly.
@@ -58564,8 +59200,8 @@ mod w36_t3_tests {
                         lat.nodes[0].kids[1].dead = true;
                         check_select_parity(&mut lat, &format!("ev={evict_lvl} eta={eta} ec={exp_credit} direct_dead"));
                     }
-                    // Exercise in-place `compact_scache_priors`.
-                    lat.compact_scache_priors();
+                    // Exercise `compact_scache_buf` (which preserves chunked `priors`).
+                    lat.compact_scache_buf();
                     check_select_parity(&mut lat, &format!("ev={evict_lvl} eta={eta} ec={exp_credit} compacted"));
                 }
             }
@@ -58790,7 +59426,7 @@ mod w36_t3_tests {
             }
             flush_tally();
             let lat_cap = LAT_POOL
-                .try_with(|p| p.try_borrow().map_or(0, |s| s.nodes.capacity()))
+                .try_with(|p| p.try_borrow().map_or(0, |s| s.max_node_cap()))
                 .unwrap_or(0);
             let small_len = SMALL_LAT_POOL
                 .try_with(|p| p.try_borrow().map_or(0, |s| s.slots.len()))
@@ -58895,5 +59531,435 @@ mod w36_t3_tests {
             100.0 * dp[2] as f64 / p_tot,
         );
         assert!(lat.nodes[0].kids.len() >= 40, "turn=101 must be a wide Stage::Fates root");
+    }
+}
+
+#[cfg(test)]
+mod w37_t2_tests {
+    use std::fs::read_to_string;
+    use std::hint::black_box;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::thread::scope;
+    use std::time::Instant;
+
+    use crate::bitboard::bit;
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::lattice::{
+        clear_worker_tls_pools, reclaim_mimalloc_heap, set_evict_level_test_override,
+        ExpandOut, Key, Lattice, NgGroup, StepState, LAT_POOL, LAT_POOL_MAX_BYTES,
+        LAT_POOL_SLOTS, LAT_POOL_STATS, NONE, SCACHE_CHUNK_POOL, SMALL_LAT_POOL,
+    };
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, WAVE6_SPELL_MASK};
+    use crate::steps::{set_lazy_witness_test_override, Stage, CS_DONE_CHOICE};
+    use crate::turn::{NO_MOVE, TARGET_STAY};
+    use crate::units::{TerrainKind, Unit, NECRO_TERRAIN};
+
+    fn make_w37_spell_board(seed: u64) -> MinionsState {
+        let gy = bit(idx(1, 1)) | bit(idx(1, 3)) | bit(idx(2, 1)) | bit(idx(5, 5));
+        let mut s =
+            MinionsState::with_map_and_bid(0, gy, 0).with_necros([NECRO_TERRAIN, NECRO_TERRAIN]);
+        s.spells_enabled = true;
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.money = [14, 14];
+        s.turn = 7;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.cells[idx(0, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(6, 5) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[idx(1, 2) as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[idx(2, 2) as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[idx(2, 3) as usize] = encode_cell(0, Unit::GHOST);
+        s.cells[idx(3, 2) as usize] = encode_cell(0, Unit::WARG);
+        s.cells[idx(3, 4) as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[idx(4, 4) as usize] = encode_cell(1, Unit::SKELETON);
+        s.cells[idx(4, 3) as usize] = encode_cell(1, Unit::GHOST);
+        let mut sp = SpellState::empty_hands(WAVE6_SPELL_MASK, true, seed);
+        sp.mana = 3;
+        sp.terrains[TerrainKind::Firestorm as usize] = idx(4, 2);
+        sp.terrains[TerrainKind::Flood as usize] = idx(5, 3);
+        let cold = sp.cold_mut();
+        cold.hands[0][SpellId::Stumble.index()] = 1;
+        cold.hands[0][SpellId::Reposition.index()] = 1;
+        cold.hands[0][SpellId::Spawn.index()] = 1;
+        s.spells = Some(Box::new(sp));
+        s
+    }
+
+    fn walk_to_pcb(base: &MinionsState, seed: u64) -> StepState {
+        let mut st = StepState::begin(base, seed);
+        while !st.invalid && matches!(st.stage, Stage::Fates | Stage::Moves) {
+            let c = st.undecided()[0];
+            let (opts, wits) = st.lattice_options();
+            let pick = if st.stage == Stage::Fates {
+                opts.iter().position(|&x| x == TARGET_STAY).unwrap_or(0)
+            } else {
+                opts.iter()
+                    .position(|&x| x == NO_MOVE)
+                    .or_else(|| opts.iter().position(|&x| x == 0))
+                    .unwrap_or(0)
+            };
+            st = st.lattice_child_at(Some(c), opts[pick], wits[pick]);
+        }
+        if st.stage == Stage::CombatSpells {
+            st = st.spell_child(CS_DONE_CHOICE, 0);
+        }
+        assert_eq!(st.stage, Stage::PostCombatBoard);
+        st
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_vm_rss_kib() -> Option<usize> {
+        let txt = read_to_string("/proc/self/status").ok()?;
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest.split_whitespace().next()?.parse::<usize>().ok();
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn w37_t2_scache_chunk_priors_incremental_and_pick_fresh_bit_exact_parity() {
+        struct Guards(Option<u8>, Option<bool>);
+        impl Drop for Guards {
+            fn drop(&mut self) {
+                set_evict_level_test_override(self.0);
+                set_lazy_witness_test_override(self.1);
+            }
+        }
+        let base = make_w37_spell_board(37_200);
+        let st_fates = StepState::begin(&base, 37_201);
+        let st_pcb = walk_to_pcb(&base, 37_202);
+
+        for (label, start, is_joint) in [("fates", &st_fates, false), ("pcb", &st_pcb, true)] {
+            for &evict_lvl in &[0u8, 3u8] {
+                let _g = Guards(
+                    set_evict_level_test_override(Some(evict_lvl)),
+                    set_lazy_witness_test_override(Some(true)),
+                );
+                for &eta in &[0.0f32, 0.02f32, 0.10f32] {
+                    let mut lat = Lattice::new_unpooled(start.clone()).unwrap();
+                    lat.incremental = true;
+                    lat.prior_floor = eta;
+                    lat.exp_credit = 1;
+                    assert!(lat.prepare(0).unwrap());
+                    let nk = lat.nodes[0].kids.len();
+                    assert!(nk >= 4, "{label}: expected >= 4 kids, got {nk}");
+                    let logits: Vec<f32> = (0..nk)
+                        .map(|i| -0.17 * ((i % 13) as f32) + if i == 3 { 1.25 } else { 0.0 })
+                        .collect();
+                    let values: Vec<f32> =
+                        (0..nk).map(|i| 0.25 + 0.04 * ((i % 11) as f32)).collect();
+                    lat.feed_expand(
+                        0,
+                        &ExpandOut {
+                            logits,
+                            values,
+                            value: 0.48,
+                            energy: 0.0,
+                            trunk: None,
+                        },
+                    );
+                    let mut kid_stats: Vec<(f64, f64)> = (0..nk)
+                        .map(|i| {
+                            if i % 3 == 0 {
+                                ((i % 5 + 1) as f64, 0.45 * ((i % 5 + 1) as f64))
+                            } else {
+                                (0.0, 0.0)
+                            }
+                        })
+                        .collect();
+
+                    // 1. Exercise `pick_fresh_kid_cached` BEFORE any T1 `stats_cached_mode`!
+                    //    Must match uncached `pick_fresh_kid` bit-exact AND leave T1 stats uncached
+                    //    (`epoch != depoch && joint_epoch == u64::MAX`) so subsequent `select` refreshes cleanly.
+                    let sq = 4.0;
+                    let want_fresh0 =
+                        lat.pick_fresh_kid(&lat.nodes[0], &kid_stats, sq, 1.5, is_joint);
+                    let got_fresh0 =
+                        lat.pick_fresh_kid_cached(0, &kid_stats, 5.0, sq, 1.5, is_joint, true);
+                    assert_eq!(
+                        got_fresh0, want_fresh0,
+                        "{label} ev={evict_lvl} eta={eta}: cold pick_fresh_kid_cached mismatch"
+                    );
+                    let sc_idx = lat.nodes[0].scache_idx as usize;
+                    assert_ne!(lat.nodes[0].scache_idx, NONE);
+                    assert_ne!(lat.scache[sc_idx].epoch, lat.depoch);
+                    assert_eq!(lat.scache[sc_idx].joint_epoch, u64::MAX);
+                    assert!(lat.scache_buf.has_priors(lat.scache[sc_idx].buf_off));
+
+                    // Warm hit on `pick_fresh_kid_cached` with varied `kid_stats`.
+                    kid_stats[0] = (7.0, 3.8);
+                    let want_fresh1 =
+                        lat.pick_fresh_kid(&lat.nodes[0], &kid_stats, sq, 1.5, is_joint);
+                    let got_fresh1 =
+                        lat.pick_fresh_kid_cached(0, &kid_stats, 12.0, sq, 1.5, is_joint, false);
+                    assert_eq!(
+                        got_fresh1, want_fresh1,
+                        "{label} ev={evict_lvl} eta={eta}: warm pick_fresh_kid_cached mismatch"
+                    );
+
+                    // 2. Now run T1 `select` (upgrading the same scache slot) and check parity.
+                    let check_both = |lat: &mut Lattice, ks: &[(f64, f64)], tag: &str| {
+                        let got_sel = lat.select(0, 1.5);
+                        lat.incremental = false;
+                        let st_ref = lat.stats(0);
+                        lat.incremental = true;
+                        let pn = &lat.nodes[0];
+                        let sq_t1 = st_ref.n.max(1.0).sqrt();
+                        let extra_n = st_ref.sn.max(f64::from(pn.n));
+                        let want_sel =
+                            lat.select_over_kids_range(0, pn, &st_ref.kids, sq_t1, extra_n, 1.5, None);
+                        assert_eq!(got_sel, want_sel, "{tag}: select parity mismatch");
+
+                        let want_f = lat.pick_fresh_kid(&lat.nodes[0], ks, 3.5, 1.5, is_joint);
+                        let got_f = lat.pick_fresh_kid_cached(0, ks, 10.0, 3.5, 1.5, is_joint, false);
+                        assert_eq!(got_f, want_f, "{tag}: pick_fresh parity mismatch");
+                    };
+                    check_both(&mut lat, &kid_stats, &format!("{label} ev={evict_lvl} eta={eta} t1"));
+
+                    // 3. Kill non-max kid via `drop_kid` (hits incremental `dirty` patch, 0 exp on joint/eta=0),
+                    //    then kill the max-logp kid (`idx = 3`, triggers `m` change fallback),
+                    //    then kill out-of-band, then `compact_scache_buf`, then kill down to 1 live kid!
+                    let mut stack = Vec::new();
+                    lat.drop_kid(0, 0, &mut stack);
+                    check_both(&mut lat, &kid_stats, &format!("{label} ev={evict_lvl} eta={eta} drop_nonmax"));
+
+                    if is_joint && nk > 4 {
+                        // Kill the argmax-logp kid (`idx = 3`) to exercise `m != pm_prev.m` rebuild!
+                        lat.drop_kid(0, 3, &mut stack);
+                        check_both(&mut lat, &kid_stats, &format!("{label} ev={evict_lvl} eta={eta} drop_max"));
+
+                        // Out-of-band dead mutation.
+                        lat.nodes[0].kids[1].dead = true;
+                        check_both(&mut lat, &kid_stats, &format!("{label} ev={evict_lvl} eta={eta} oob_dead"));
+
+                        // Compact `scache_buf` (must preserve chunked `priors`!).
+                        lat.compact_scache_buf();
+                        check_both(&mut lat, &kid_stats, &format!("{label} ev={evict_lvl} eta={eta} compacted"));
+
+                        // Kill all but 1 kid to verify `live_count == 1` forced transition!
+                        for idx in 2..nk {
+                            if idx != 4 && !lat.nodes[0].kids[idx].dead {
+                                lat.drop_kid(0, idx, &mut stack);
+                            }
+                        }
+                        check_both(&mut lat, &kid_stats, &format!("{label} ev={evict_lvl} eta={eta} single_live"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w37_t2_lat_pool_4slot_bounded_and_mimalloc_reclaim_rss() {
+        let base = make_w37_spell_board(37_210);
+        let start = StepState::begin(&base, 37_211);
+
+        clear_worker_tls_pools();
+        let hits0 = LAT_POOL_STATS[0].load(Relaxed);
+        let rec0 = LAT_POOL_STATS[1].load(Relaxed);
+
+        // Create K=4 large world lattices (`node_cap >= 512`) and drop them in a single burst.
+        let mut burst: Vec<Lattice> = Vec::with_capacity(LAT_POOL_SLOTS + 2);
+        for _ in 0..(LAT_POOL_SLOTS + 2) {
+            let mut lat = Lattice::new_unpooled(start.clone()).unwrap();
+            while lat.nodes.capacity() < 512 {
+                lat.nodes.grow();
+            }
+            assert!(lat.nodes.capacity() >= 512);
+            burst.push(lat);
+        }
+        drop(burst);
+
+        let (slots_n, total_bytes) = LAT_POOL.with(|p| {
+            let pool = p.borrow();
+            (pool.slots.len(), pool.total_bytes)
+        });
+        assert_eq!(
+            slots_n, LAT_POOL_SLOTS,
+            "K=4+ large burst drop must retain {LAT_POOL_SLOTS} slots in LAT_POOL (got {slots_n})"
+        );
+        assert!(
+            total_bytes <= LAT_POOL_MAX_BYTES,
+            "LAT_POOL total_bytes {total_bytes} exceeded cap {LAT_POOL_MAX_BYTES}"
+        );
+        assert!(LAT_POOL_STATS[1].load(Relaxed) >= rec0 + LAT_POOL_SLOTS as u64);
+
+        // Re-acquiring 4 large lattices must hit LAT_POOL 4/4 times (zero regrow!).
+        let mut reused: Vec<Lattice> = Vec::with_capacity(LAT_POOL_SLOTS);
+        for _ in 0..LAT_POOL_SLOTS {
+            let lat = Lattice::new(start.clone()).unwrap();
+            assert!(lat.nodes.capacity() >= 512);
+            reused.push(lat);
+        }
+        assert!(LAT_POOL_STATS[0].load(Relaxed) >= hits0 + LAT_POOL_SLOTS as u64);
+        drop(reused);
+
+        // `clear_worker_tls_pools()` must release all 3 TLS pools cleanly.
+        clear_worker_tls_pools();
+        let (l_len, s_len, sc_len) = (
+            LAT_POOL.with(|p| p.borrow().slots.len()),
+            SMALL_LAT_POOL.with(|p| p.borrow().slots.len()),
+            SCACHE_CHUNK_POOL.with(|p| p.borrow().len()),
+        );
+        assert_eq!((l_len, s_len, sc_len), (0, 0, 0));
+
+        // Scoped multi-thread allocation + `clear_worker_tls_pools()` + `reclaim_mimalloc_heap()` RSS proof.
+        reclaim_mimalloc_heap();
+        #[cfg(target_os = "linux")]
+        let rss_base = read_vm_rss_kib().unwrap_or(0);
+        let peak_kib = scope(|sc| {
+            let hs: Vec<_> = (0..8)
+                .map(|t| {
+                    let st = start.clone();
+                    sc.spawn(move || {
+                        let mut lats = Vec::with_capacity(4);
+                        for _ in 0..4 {
+                            let mut l = Lattice::new(st.clone()).unwrap();
+                            while l.nodes.capacity() < 1024 {
+                                l.nodes.grow();
+                            }
+                            lats.push(l);
+                        }
+                        let mut big: Vec<u64> = vec![t as u64 + 1; 2 << 20]; // 16 MiB/thread = 128 MiB
+                        black_box(&mut big);
+                        #[cfg(target_os = "linux")]
+                        let p = read_vm_rss_kib().unwrap_or(0);
+                        #[cfg(not(target_os = "linux"))]
+                        let p = 0usize;
+                        drop(big);
+                        drop(lats);
+                        clear_worker_tls_pools();
+                        reclaim_mimalloc_heap();
+                        p
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).max().unwrap_or(0)
+        });
+        reclaim_mimalloc_heap();
+        #[cfg(target_os = "linux")]
+        {
+            let rss_after = read_vm_rss_kib().unwrap_or(0);
+            let reclaimed_kib = peak_kib.saturating_sub(rss_after);
+            eprintln!(
+                "[w37_t2_mimalloc_reclaim] base={}MiB peak={}MiB after={}MiB reclaimed={}MiB",
+                rss_base / 1024,
+                peak_kib / 1024,
+                rss_after / 1024,
+                reclaimed_kib / 1024
+            );
+            assert!(
+                reclaimed_kib >= 64 * 1024,
+                "expected >= 64 MiB reclaimed after worker exit + mi_collect(true), got {} MiB (base={} peak={} after={})",
+                reclaimed_kib / 1024,
+                rss_base / 1024,
+                peak_kib / 1024,
+                rss_after / 1024,
+            );
+        }
+    }
+
+    #[test]
+    fn w37_t2_cpu_microbench_priors_ng_and_pool() {
+        let base = make_w37_spell_board(37_220);
+        let st_pcb = walk_to_pcb(&base, 37_221);
+        let mut lat = Lattice::new_unpooled(st_pcb.clone()).unwrap();
+        lat.incremental = true;
+        lat.prior_floor = 0.05;
+        assert!(lat.prepare(0).unwrap());
+        let nk = lat.nodes[0].kids.len();
+        let logits: Vec<f32> = (0..nk).map(|i| -0.05 * ((i % 23) as f32)).collect();
+        let values: Vec<f32> = (0..nk).map(|i| 0.30 + 0.02 * ((i % 17) as f32)).collect();
+        lat.feed_expand(
+            0,
+            &ExpandOut {
+                logits,
+                values,
+                value: 0.45,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        let kid_stats: Vec<(f64, f64)> = (0..nk)
+            .map(|i| ((i % 4) as f64, 0.4 * ((i % 4) as f64)))
+            .collect();
+
+        // 1. `pick_fresh_kid` uncached vs `pick_fresh_kid_cached` (2000 descents on joint PCB node).
+        let iters = 2000usize;
+        let t0 = Instant::now();
+        let mut acc_old = 0usize;
+        for _ in 0..iters {
+            acc_old += lat
+                .pick_fresh_kid(&lat.nodes[0], &kid_stats, 4.0, 1.5, true)
+                .unwrap_or(0);
+        }
+        let uncached_us = t0.elapsed().as_micros();
+
+        let t1 = Instant::now();
+        let mut acc_new = 0usize;
+        for _ in 0..iters {
+            acc_new += lat
+                .pick_fresh_kid_cached(0, &kid_stats, 10.0, 4.0, 1.5, true, true)
+                .unwrap_or(0);
+        }
+        let cached_us = t1.elapsed().as_micros();
+        assert_eq!(acc_old, acc_new, "microbench parity mismatch");
+
+        // 2. Incremental `drop_kid` patch (`dirty = true`) vs full rebuild (`len = 0`) on joint PCB.
+        let sc_idx = lat.nodes[0].scache_idx as usize;
+        let kills = (nk / 2).min(40);
+        let t2 = Instant::now();
+        for k in 0..kills {
+            lat.nodes[0].kids[k].dead = true;
+            lat.scache_prior_meta[sc_idx].len = 0; // simulate old full invalidation
+            assert!(lat.ensure_scache_priors(sc_idx, 0, 0.05));
+        }
+        let full_rebuild_us = t2.elapsed().as_micros();
+        for k in 0..kills {
+            lat.nodes[0].kids[k].dead = false;
+        }
+        lat.scache_prior_meta[sc_idx].len = 0;
+        assert!(lat.ensure_scache_priors(sc_idx, 0, 0.05));
+        let t3 = Instant::now();
+        for k in 0..kills {
+            lat.nodes[0].kids[k].dead = true;
+            lat.scache_prior_meta[sc_idx].dirty = true; // new incremental patch
+            assert!(lat.ensure_scache_priors(sc_idx, 0, 0.05));
+        }
+        let incr_patch_us = t3.elapsed().as_micros();
+
+        // 3. `NgGroup::run` exact parity + speed smoke test.
+        let mut ng = NgGroup::new(0b11);
+        for i in 0..128u32 {
+            let c1 = (i % 16) as u16;
+            let c2 = ((i / 16) % 8) as u16;
+            NgGroup::insert(&mut ng.by1, c1, i);
+            NgGroup::insert(&mut ng.by2, c2, i);
+            NgGroup::insert(&mut ng.by12, c1 * 64 + c2, i);
+        }
+        let mut probe_hit = 0usize;
+        for c1 in 0..20u8 {
+            for c2 in 0..10u8 {
+                let k = Key::default().with(0, c1).with(1, c2);
+                let run = ng.run(&k);
+                let c = u16::from(c1) * 64 + u16::from(c2);
+                let lo = ng.by12.partition_point(|x| x.0 < c);
+                let hi = lo + ng.by12[lo..].partition_point(|x| x.0 == c);
+                assert_eq!(run, &ng.by12[lo..hi], "NgGroup::run parity mismatch");
+                probe_hit += run.len();
+            }
+        }
+        black_box(probe_hit);
+
+        eprintln!(
+            "[w37_t2_microbench] nk={nk} pick_fresh({iters}x): uncached={uncached_us}us cached={cached_us}us ({:.2}x) | drop_kid({kills}x): full_rebuild={full_rebuild_us}us incr_patch={incr_patch_us}us ({:.2}x)",
+            uncached_us as f64 / cached_us.max(1) as f64,
+            full_rebuild_us as f64 / incr_patch_us.max(1) as f64,
+        );
     }
 }

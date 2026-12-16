@@ -66,17 +66,20 @@ use serde_json::{from_slice, json, to_vec, Value};
 
 use crate::bitboard::Bb;
 use crate::cdf::CdfHead;
-use crate::direct_spell_dp::{direct_spell_dp_stats, disp_zone_decline_stats};
+use crate::direct_spell_dp::{
+    clear_direct_dp_memo, direct_spell_dp_stats, disp_zone_decline_stats,
+};
 use crate::game::{
     match_equity_even, match_equity_slope, Minions, MinionsState, BID_MAX, BID_MIN,
     LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3, STATE_BYTES_V5,
     STATE_BYTES_V6, STATE_BYTES_V7,
 };
 use crate::lattice::{
-    follow_sat_exhausted_count, keep_sink_trunks, keep_sink_trunks_at, necro_kill, noisy_pick,
-    CarriedPcbNogoods, CsNodeKey, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need,
-    PcbNodeKey, Pending, ReachFailDiag, Rooted, RootedParams, SinkTrunks, SpellNodeKey, T2Record,
-    Trunk, Walk, WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE,
+    clear_global_lat_return, clear_worker_tls_pools, follow_sat_exhausted_count, keep_sink_trunks,
+    keep_sink_trunks_at, necro_kill, noisy_pick, reclaim_mimalloc_heap, CarriedPcbNogoods,
+    CsNodeKey, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need, PcbNodeKey, Pending,
+    ReachFailDiag, Rooted, RootedParams, SinkTrunks, SpellNodeKey, T2Record, Trunk, Walk,
+    WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE,
 };
 use crate::lattice_ort::{eval_arb_roster, eval_lview_v2_opt};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
@@ -89,7 +92,7 @@ use crate::lview::{
 use crate::map::{
     generate_random_map, pick_standard_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS, STANDARD_MAPS,
 };
-use crate::sat::maybe_log_sat_cache_stats;
+use crate::sat::{clear_pareto_memo, clear_terrain_sat_caches, maybe_log_sat_cache_stats};
 use crate::spells::{MAX_SPELLS_WAVE, NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS};
 use crate::steps::{
     exact_sat_fallback_count, finish_moves_fail_count, undec_reason_snapshot, Stage, StepState,
@@ -124,6 +127,30 @@ fn trim_glibc_heap() {
     unsafe {
         let _ = malloc_trim(0);
     }
+}
+
+/// RAII guard declared FIRST in each scoped worker closure so it runs LAST (after `Worker` and
+/// its `Tier1`/`Lattice` buffers drop), freeing all worker TLS pools on the owning mimalloc theap
+/// and force-collecting its pages before the thread exits.
+struct WorkerTlsCleanupGuard;
+
+impl Drop for WorkerTlsCleanupGuard {
+    fn drop(&mut self) {
+        clear_worker_tls_pools();
+        clear_pareto_memo();
+        clear_terrain_sat_caches();
+        clear_direct_dp_memo();
+        reclaim_mimalloc_heap();
+    }
+}
+
+/// Reclaim global return buffers, abandoned mimalloc segments, and freed glibc heap pages
+/// at phase boundaries (openings -> T1, T1 -> T2 handoff, T2 exit).
+#[inline]
+fn reclaim_phase_handoff_memory() {
+    clear_global_lat_return();
+    reclaim_mimalloc_heap();
+    trim_glibc_heap();
 }
 
 fn latgen_mem_enabled(v: &str) -> bool {
@@ -10331,6 +10358,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     let (t1_dir, t2_dir) = (t1_dir.clone(), t2_dir.clone());
                     let n = n_open / ow + usize::from(w < n_open % ow);
                     sc.spawn(move || {
+                        let _tls_cleanup = WorkerTlsCleanupGuard;
                         let mut wk = make_worker(
                             cfg,
                             bid,
@@ -10348,6 +10376,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 .map(|h| h.join().expect("opening worker"))
                 .collect()
         });
+        reclaim_phase_handoff_memory();
         let mut p = pool.lock().unwrap();
         for r in res {
             p.extend(r?);
@@ -10504,6 +10533,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 let (dc, stop, eval) = (dc.clone(), stop.clone(), eval.clone());
                 let (t1_dir, t2_dir) = (dt1_dir.clone(), dt2_dir.clone());
                 deep_hs.push(sc.spawn(move || {
+                    let _tls_cleanup = WorkerTlsCleanupGuard;
                     let mut guard = WorkerAbortGuard {
                         abort: abort_ref,
                         stop: &stop,
@@ -10529,6 +10559,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 let (c, stop, eval) = (c.clone(), stop.clone(), eval.clone());
                 let (t1_dir, t2_dir) = (t1_dir.clone(), t2_dir.clone());
                 sc.spawn(move || {
+                    let _tls_cleanup = WorkerTlsCleanupGuard;
                     let mut guard = WorkerAbortGuard {
                         abort: abort_ref,
                         stop: &stop,
@@ -10813,6 +10844,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             .map(|h| h.join().expect("worker panicked"))
             .collect()
     });
+    reclaim_phase_handoff_memory();
     for r in res {
         r?;
     }
@@ -11598,6 +11630,7 @@ fn rooted_phase_with(
                 let eval = eval.clone();
                 let rooted_pool = &rooted_pool;
                 sc.spawn(move || {
+                    let _tls_cleanup = WorkerTlsCleanupGuard;
                     // Writer tags after the self-play workers' and openers'.
                     let wid = 1000 + w;
                     let mut wk = make_worker_with(cfg, bid, lview_v2, arb_data, wid, t1_dir, t2_dir, c);
@@ -11654,6 +11687,7 @@ fn rooted_phase_with(
             .map(|h| h.join().expect("tier-2 phase worker panicked"))
             .collect()
     });
+    reclaim_phase_handoff_memory();
     for r in res {
         r?;
     }
