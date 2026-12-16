@@ -73,8 +73,8 @@ use crate::bitboard::{bit, cells, has, reachable, Bb, FULL};
 #[cfg(test)]
 use crate::game::encode_cell;
 use crate::game::{
-    byte_mask, Minions, MinionsMove, MinionsState, ATTACKED, MAX_CYCLE, MOVED, PHASE_ATTACK,
-    PHASE_SPAWN,
+    attack_ring, byte_mask, flying_reach_ball, Minions, MinionsMove, MinionsState, ATTACKED,
+    MAX_CYCLE, MOVED, PHASE_ATTACK, PHASE_SPAWN,
 };
 use crate::legal::query_from as legal_query_from;
 use crate::direct_spell_dp::{
@@ -2577,7 +2577,7 @@ pub(crate) fn combat_fixpoint_step(
                         if dest != f && (fst.lumbering || !s.can_move_piece(f)) {
                             continue;
                         }
-                        let cover = reachable(bit(dest), fst.range, FULL) & !bit(dest);
+                        let cover = attack_ring(dest, fst.range);
                         non_exile_kill_cover |= cover;
                         if matches!(fst.attack, Attack::Unsummon(_)) {
                             non_exile_unsummon_cover |= cover;
@@ -2604,8 +2604,7 @@ pub(crate) fn combat_fixpoint_step(
                         }
                         let mut struck = false;
                         while !round_ended(s) && s.can_attack_piece(cur, u) {
-                            let adj = tgt_bb
-                                & reachable(bit(cur), s.effective_stats_at(cur).range, FULL);
+                            let adj = tgt_bb & attack_ring(cur, s.effective_stats_at(cur).range);
                             let mut best_e = NO_CELL;
                             for cand_bb in [adj & prio_tgt_bb, adj] {
                                 for e in cells(cand_bb) {
@@ -2677,7 +2676,7 @@ pub(crate) fn combat_fixpoint_step(
                                 }
                                 let hit_ring = reachable(cand_tgt_bb, st.range, FULL);
                                 for m in cells(reach_base & hit_ring) {
-                                    for e in cells(cand_tgt_bb & reachable(bit(m), st.range, FULL)) {
+                                    for e in cells(cand_tgt_bb & attack_ring(m, st.range)) {
                                         if s.piece_at(e).is_some()
                                             && can_exile_hit(s, cur, e, spec.targets[e as usize])
                                         {
@@ -2713,7 +2712,7 @@ pub(crate) fn combat_fixpoint_step(
                                     if !s.can_attack_piece(m, u) {
                                         break;
                                     }
-                                    let adj = tgt_bb & reachable(bit(m), st.range, FULL);
+                                    let adj = tgt_bb & attack_ring(m, st.range);
                                     next_e = NO_CELL;
                                     for cand_bb in [adj & prio_tgt_bb, adj] {
                                         for e in cells(cand_bb) {
@@ -2768,6 +2767,9 @@ pub(crate) fn combat_fixpoint_step(
                     continue;
                 }
                 let st = s.effective_stats_at(o);
+                if !has(flying_reach_ball(o, st.speed), d) {
+                    continue;
+                }
                 let pass = s.passable_bb_for_stats(&st, enemy);
                 if !has(reachable(bit(o), st.speed, pass), d) {
                     continue;
@@ -4283,11 +4285,6 @@ pub(crate) fn declared_cycles(
     out
 }
 
-#[inline]
-fn is_enemy(s: &MinionsState, c: u8, me: u8) -> bool {
-    s.piece_at(c).is_some_and(|(sd, _)| sd != me)
-}
-
 /// One attack pass: execute every declared kill/unsummon that the current
 /// position can complete. Returns whether anything fired.
 ///
@@ -4316,26 +4313,25 @@ fn attack_pass(
     // are solved jointly and soundly).
     let enemies = side_bb(s, 1 - me);
     let (mut tgt_buf, mut nt) = ([0u8; NUM_CELLS], 0usize);
+    let (mut kill_buf, mut nk) = ([0u8; NUM_CELLS], 0usize);
     for e in cells(enemies) {
-        if s.is_force_backed(e) {
+        let want_t = spec.targets[e as usize];
+        if want_t == TARGET_STAY || s.is_force_backed(e) {
             continue;
         }
-        if spec.targets[e as usize] == TARGET_UNSUMMON
-            && s.piece_at(e)
-                .is_some_and(|(sd, _)| sd != me && s.can_enemy_have_unsummon_fate(e))
-        {
-            tgt_buf[nt] = e;
-            nt += 1;
+        if want_t == TARGET_UNSUMMON {
+            if s.can_enemy_have_unsummon_fate(e) {
+                tgt_buf[nt] = e;
+                nt += 1;
+            }
+        } else if want_t == TARGET_KILL {
+            kill_buf[nk] = e;
+            nk += 1;
         }
     }
-    for e in cells(enemies) {
-        if s.is_force_backed(e) {
-            continue;
-        }
-        if spec.targets[e as usize] == TARGET_KILL && is_enemy(s, e, me) {
-            tgt_buf[nt] = e;
-            nt += 1;
-        }
+    if nk > 0 {
+        tgt_buf[nt..nt + nk].copy_from_slice(&kill_buf[..nk]);
+        nt += nk;
     }
     let target_cells = &tgt_buf[..nt];
     if target_cells.is_empty() {
@@ -4357,7 +4353,7 @@ fn attack_pass(
                         continue;
                     }
                     let st = s.effective_stats_at(a);
-                    if dist(a, e) > u32::from(st.range) || !s.taunt_allows(a, e) {
+                    if !has(attack_ring(a, st.range), e) || !s.taunt_allows(a, e) {
                         continue;
                     }
                     let cand = match st.attack {
@@ -4411,6 +4407,7 @@ fn attack_pass(
     struct AttackPassScratch {
         attackers: Vec<Attacker>,
         atk_stats: Vec<UnitStats>,
+        atk_rings: Vec<Bb>,
         targets: Vec<Target>,
         reach_pool: Vec<Vec<(usize, u32)>>,
     }
@@ -4428,61 +4425,71 @@ fn attack_pass(
         };
         sc.attackers.clear();
         sc.atk_stats.clear();
+        sc.atk_rings.clear();
         for mut t in sc.targets.drain(..) {
             t.reach.clear();
             sc.reach_pool.push(t.reach);
         }
+        let mut any_atk_ring: Bb = 0;
         for &c in atk_cells {
             let (_, u) = s.piece_at(c).expect("attacker alive");
+            let st = s.effective_stats_at(c);
+            let ring = attack_ring(c, st.range);
+            any_atk_ring |= ring;
             sc.attackers.push(Attacker {
                 cell: c,
                 attacks: s.remaining_attack_capacity(c, u),
             });
-            sc.atk_stats.push(s.effective_stats_at(c));
+            sc.atk_stats.push(st);
+            sc.atk_rings.push(ring);
         }
         for &e in target_cells {
             let want_t = spec.targets[e as usize];
-            let has_sc = s.unit_dur_at(e).soul_catcher_count() > 0;
+            let has_sc = s.spells_enabled && s.unit_dur_at(e).soul_catcher_count() > 0;
             let e_stats = s.effective_stats_at(e);
             let mut reach = sc.reach_pool.pop().unwrap_or_default();
             reach.clear();
             let need = if want_t == TARGET_UNSUMMON && !has_sc && !e_stats.persistent {
-                for (i, &a) in atk_cells.iter().enumerate() {
-                    let st = &sc.atk_stats[i];
-                    if matches!(st.attack, Attack::Unsummon(_))
-                        && dist(a, e) <= u32::from(st.range)
-                        && s.taunt_allows(a, e)
-                    {
-                        reach.push((i, 1u32));
+                if has(any_atk_ring, e) {
+                    for (i, &a) in atk_cells.iter().enumerate() {
+                        let st = &sc.atk_stats[i];
+                        if matches!(st.attack, Attack::Unsummon(_))
+                            && has(sc.atk_rings[i], e)
+                            && s.taunt_allows(a, e)
+                        {
+                            reach.push((i, 1u32));
+                        }
                     }
                 }
                 1
             } else {
                 let need_hp = u32::from(e_stats.defense.saturating_sub(s.damage_on(e)));
-                for (i, &a) in atk_cells.iter().enumerate() {
-                    let st = &sc.atk_stats[i];
-                    if dist(a, e) > u32::from(st.range) || !s.taunt_allows(a, e) {
-                        continue;
-                    }
-                    let d = match st.attack {
-                        Attack::Damage(0) => 0u32,
-                        Attack::Damage(_) if st.flurry => 1u32,
-                        Attack::Unsummon(k) if k > 1 => {
-                            if want_t == TARGET_UNSUMMON && !e_stats.persistent {
-                                need_hp
-                            } else {
-                                u32::from(e_stats.persistent)
+                if has(any_atk_ring, e) {
+                    for (i, &a) in atk_cells.iter().enumerate() {
+                        if !has(sc.atk_rings[i], e) || !s.taunt_allows(a, e) {
+                            continue;
+                        }
+                        let st = &sc.atk_stats[i];
+                        let d = match st.attack {
+                            Attack::Damage(0) => 0u32,
+                            Attack::Damage(_) if st.flurry => 1u32,
+                            Attack::Unsummon(k) if k > 1 => {
+                                if want_t == TARGET_UNSUMMON && !e_stats.persistent {
+                                    need_hp
+                                } else {
+                                    u32::from(e_stats.persistent)
+                                }
                             }
+                            Attack::Unsummon(_)
+                                if want_t == TARGET_UNSUMMON && !e_stats.persistent =>
+                            {
+                                need_hp
+                            }
+                            _ => u32::from(kill_damage_against_cells(s, a, e)),
+                        };
+                        if d > 0 {
+                            reach.push((i, d));
                         }
-                        Attack::Unsummon(_)
-                            if want_t == TARGET_UNSUMMON && !e_stats.persistent =>
-                        {
-                            need_hp
-                        }
-                        _ => u32::from(kill_damage_against_cells(s, a, e)),
-                    };
-                    if d > 0 {
-                        reach.push((i, d));
                     }
                 }
                 need_hp
@@ -4524,7 +4531,7 @@ fn attack_pass(
     });
 
     let opp = 1 - me;
-    let mut grouped = [(0usize, 0u8); NUM_CELLS];
+    let mut grouped = [(0u8, 0u8); NUM_CELLS];
     for (ti, slot) in plan.iter().enumerate() {
         let Some(chosen) = slot else { continue };
         let e = target_cells[ti];
@@ -4538,10 +4545,11 @@ fn attack_pass(
         // attackers (or non-lethal chippers before lethal finishers when `needs_mid_doom`).
         let mut ng = 0usize;
         for &ai in chosen {
-            if let Some(entry) = grouped[..ng].iter_mut().find(|(x, _)| *x == ai) {
+            let ai_u8 = ai as u8;
+            if let Some(entry) = grouped[..ng].iter_mut().find(|(x, _)| *x == ai_u8) {
                 entry.1 += 1;
             } else {
-                grouped[ng] = (ai, 1);
+                grouped[ng] = (ai_u8, 1);
                 ng += 1;
             }
         }
@@ -4550,8 +4558,8 @@ fn attack_pass(
             .defense
             .saturating_sub(s.damage_on(e));
         // Stable zero-alloc insertion sort on tiny `grouped[..ng]` preserving exact tie order.
-        let group_key = |ai: usize| -> (bool, bool) {
-            let from = atk_cells[ai];
+        let group_key = |ai: u8| -> (bool, bool) {
+            let from = atk_cells[ai as usize];
             let st = s.effective_stats_at(from);
             let is_flurry = st.flurry && matches!(st.attack, Attack::Damage(_));
             if needs_mid_doom && s.damage_on(e) == 0 {
@@ -4580,7 +4588,7 @@ fn attack_pass(
             if s.piece_at(e).is_none() {
                 break;
             }
-            let from = atk_cells[ai];
+            let from = atk_cells[ai as usize];
             let Some((_, u)) = s.piece_at(from) else {
                 continue;
             };

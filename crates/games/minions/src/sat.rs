@@ -1408,6 +1408,19 @@ pub static SAT_LONG_RING: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static LONG_RING: Cell<bool> = const { Cell::new(false) };
 }
+#[cfg(test)]
+thread_local! {
+    static TL_SAT_UNKNOWN: Cell<u64> = const { Cell::new(0) };
+    static TL_SAT_LONG_RING: Cell<u64> = const { Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn tl_sat_unknown() -> u64 {
+    TL_SAT_UNKNOWN.with(Cell::get)
+}
+#[cfg(test)]
+pub(crate) fn tl_sat_long_ring() -> u64 {
+    TL_SAT_LONG_RING.with(Cell::get)
+}
 
 /// Conflicts per `complete` call before giving up (`SAT_CONFLICTS`, default 50000; 0 = no cap). Uncapped, 10x10 late-game
 /// positions from random openings kept CaDiCaL busy for 25+ minutes per call (2026-11-11).
@@ -1673,6 +1686,20 @@ impl TurnSat {
     fn var(&mut self) -> i32 {
         self.nv += 1;
         self.nv
+    }
+
+    /// Allocate a boolean variable represented by its negative literal (`-v`).
+    /// Because CaDiCaL defaults to initial decision phase `+1` (TRUE), using `var_false()`
+    /// for optional action literals (kills, moves, exiles, ties, attacks, spell casts) guides
+    /// the solver toward 0-spell, 0-exile, minimal-move, minimal-kill witnesses while keeping
+    /// the CNF 100% logically isomorphic (exact bijection of models and UNSAT cores).
+    #[inline]
+    fn var_false(&mut self) -> i32 {
+        if self.is_legacy_w13() {
+            self.var()
+        } else {
+            -self.var()
+        }
     }
 
     fn clause(&mut self, c: &[i32]) {
@@ -1968,8 +1995,16 @@ impl TurnSat {
             [NO_CELL; NUM_TERRAINS]
         };
 
+        // Use CaDiCaL `"plain"` (disables incremental inprocessing churn across S2-shared
+        // solvers on crowded 50–89 piece boards: `-28%` faster on `turn=101`, `-11%` on 89-piece
+        // carryover queries, `0` `sat_unknown` regression while `var_false()` prevents `long-ring`s).
+        let solver = if use_legacy_w13_turnsat() {
+            Solver::new()
+        } else {
+            Solver::with_config("plain").unwrap_or_else(|_| Solver::new())
+        };
         let mut t = TurnSat {
-            s: Solver::new(),
+            s: solver,
             nv: 0,
             base: base.clone(),
             has_w5,
@@ -2079,6 +2114,7 @@ impl TurnSat {
         }
 
         let enemies_bb = base.side_bb(1);
+        let enemy_necro_bb = base.necro_cell(1).map_or(0, bit);
         let has_tb = base.spells_enabled && base.has_any_terrain_or_blockade();
         let blockades_bb = if base.spells_enabled {
             base.spells.as_deref().map_or(0, |sp| sp.all_blockades())
@@ -2097,7 +2133,7 @@ impl TurnSat {
             let st = base.unsticky_stats_at(o);
             let mut opt_terrains = [(0u8, NO_CELL); NUM_TERRAINS];
             let mut n_opt_terrains = 0usize;
-            let impassable = if any_param_terrain {
+            let base_impassable = if any_param_terrain {
                 for ti in 0..NUM_TERRAINS {
                     let tc = root_terrains[ti];
                     if (tc as usize) < NUM_CELLS && !TerrainKind::ALL[ti].allows(&st) {
@@ -2113,11 +2149,14 @@ impl TurnSat {
             } else {
                 base.water
             };
+            // Enemy Necromancer never leaves the board in `TurnSat`: ground units cannot pass
+            // through it and no unit can land on it.
+            let impassable = base_impassable | if st.flying { 0 } else { enemy_necro_bb };
             let mut cand: Vec<(u8, Vec<(u128, u8)>)> = Vec::new();
             if (base.pstate[o as usize] & (MOVED | ATTACKED | EXHAUSTED)) == 0 {
                 for k in 1..N_OFFSETS {
                     let d = MOVE_DEST[o as usize][k];
-                    if d as usize >= NUM_CELLS || has(impassable, d) {
+                    if d as usize >= NUM_CELLS || has(impassable, d) || has(enemy_necro_bb, d) {
                         continue;
                     }
                     let sets: Vec<(u128, u8)> = if n_opt_terrains > 0 {
@@ -2400,9 +2439,9 @@ impl TurnSat {
             } else {
                 true
             };
-            let kill = if can_kill { t.var() } else { 0 };
+            let kill = if can_kill { t.var_false() } else { 0 };
             let uns = if can_leave && base.can_enemy_have_unsummon_fate(ec) {
-                t.var()
+                t.var_false()
             } else {
                 0
             };
@@ -2411,7 +2450,7 @@ impl TurnSat {
             t.amo(&fs);
             t.enemies[i].fate = [stay, kill, uns];
             if t.enemies[i].two_life {
-                let popped = t.var();
+                let popped = t.var_false();
                 t.enemies[i].popped = popped;
                 let stripped = if uns != 0 {
                     t.or_var(&[popped, uns])
@@ -2439,7 +2478,7 @@ impl TurnSat {
             let o = t.friends[fi].cell;
             let st = base.unsticky_stats_at(o);
             let stay = t.var();
-            let exiled = if !st.necromancer { t.var() } else { 0 };
+            let exiled = if !st.necromancer { t.var_false() } else { 0 };
             t.friends[fi].exiled = exiled;
             t.friends[fi].dest.push((o, stay));
             let cand = take(&mut friend_cands[fi]);
@@ -2450,92 +2489,114 @@ impl TurnSat {
             } else {
                 Vec::new()
             };
+            let adj_sticky_pinned = adj_sticky
+                .iter()
+                .any(|&si| !t.enemies[si].two_life && t.enemies[si].ev_rem == usize::MAX);
             let mut dvars = vec![stay];
-            for (d, sets) in cand {
-                let x = t.var();
-                dvars.push(x);
-                t.friends[fi].dest.push((d, x));
-                let ev_m = t.friends[fi].ev_move;
-                // Wave-5 `Sticky` pin (`#1620 M5.3`): non-Necro must wait for every adjacent
-                // `Sticky` enemy to be stripped (`ev_pop` or `ev_rem`) before moving away.
-                for &si in &adj_sticky {
-                    if t.enemies[si].two_life {
-                        let str_v = t.enemies[si].stripped;
-                        let pop_v = t.enemies[si].popped;
-                        let b_pm = t.b(t.enemies[si].ev_pop, ev_m);
-                        let b_rm = t.b(t.enemies[si].ev_rem, ev_m);
-                        t.clause(&[-x, str_v]);
-                        t.clause(&[-x, -pop_v, b_pm]);
-                        t.clause(&[-x, pop_v, b_rm]);
-                    } else if t.enemies[si].ev_rem == usize::MAX {
-                        t.clause(&[-x]);
-                    } else {
-                        let st_e = t.enemies[si].fate[0];
-                        let b_rm = t.b(t.enemies[si].ev_rem, ev_m);
-                        t.clause(&[-x, -st_e]);
-                        t.clause(&[-x, b_rm]);
+            if !adj_sticky_pinned {
+                for (d, sets) in cand {
+                    if let Some((sd, _)) = base.piece_at(d) {
+                        if sd != 0 && t.enemies[enemy_at[d as usize]].ev_rem == usize::MAX {
+                            continue;
+                        }
                     }
-                }
-                // The destination's occupant leaves first.
-                match base.piece_at(d) {
-                    Some((0, _)) => {
-                        let v = t.friends.iter().position(|f| f.cell == d).unwrap();
-                        t.pending_vacate.push((x, fi, v));
+                    let mut live_sets: Vec<(u128, u8)> = Vec::with_capacity(sets.len());
+                    for (em, tm) in sets {
+                        let mut ok = true;
+                        let mut m = em;
+                        while m != 0 {
+                            let e = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            if t.enemies[e].ev_rem == usize::MAX {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            live_sets.push((em, tm));
+                        }
                     }
-                    Some((_, _)) => {
-                        let e = enemy_at[d as usize];
-                        if t.enemies[e].ev_rem == usize::MAX {
-                            t.clause(&[-x]);
+                    if live_sets.is_empty() {
+                        continue;
+                    }
+                    let x = t.var_false();
+                    dvars.push(x);
+                    t.friends[fi].dest.push((d, x));
+                    let ev_m = t.friends[fi].ev_move;
+                    // Wave-5 `Sticky` pin (`#1620 M5.3`): non-Necro must wait for every adjacent
+                    // `Sticky` enemy to be stripped (`ev_pop` or `ev_rem`) before moving away.
+                    for &si in &adj_sticky {
+                        if t.enemies[si].two_life {
+                            let str_v = t.enemies[si].stripped;
+                            let pop_v = t.enemies[si].popped;
+                            let b_pm = t.b(t.enemies[si].ev_pop, ev_m);
+                            let b_rm = t.b(t.enemies[si].ev_rem, ev_m);
+                            t.clause(&[-x, str_v]);
+                            t.clause(&[-x, -pop_v, b_pm]);
+                            t.clause(&[-x, pop_v, b_rm]);
                         } else {
+                            let st_e = t.enemies[si].fate[0];
+                            let b_rm = t.b(t.enemies[si].ev_rem, ev_m);
+                            t.clause(&[-x, -st_e]);
+                            t.clause(&[-x, b_rm]);
+                        }
+                    }
+                    // The destination's occupant leaves first.
+                    match base.piece_at(d) {
+                        Some((0, _)) => {
+                            let v = t.friends.iter().position(|f| f.cell == d).unwrap();
+                            t.pending_vacate.push((x, fi, v));
+                        }
+                        Some((_, _)) => {
+                            let e = enemy_at[d as usize];
                             let (st_e, ev_r) = (t.enemies[e].fate[0], t.enemies[e].ev_rem);
                             let bb = t.b(ev_r, ev_m);
                             t.clause(&[-x, -st_e]);
                             t.clause(&[-x, bb]);
                         }
+                        None => {}
                     }
-                    None => {}
-                }
-                if sets.iter().any(|&(em, tm)| em == 0 && tm == 0) {
-                    continue;
-                }
-                let common_t: u8 = sets.iter().fold(0x0Fu8, |acc, &(_, tm)| acc & tm);
-                let mut ct = common_t;
-                while ct != 0 {
-                    let ti = ct.trailing_zeros() as usize;
-                    ct &= ct - 1;
-                    let tv = t.terrain_active[ti];
-                    t.clause(&[-x, -tv]);
-                }
-                if sets.iter().any(|&(em, tm)| em == 0 && (tm & !common_t) == 0) {
-                    continue;
-                }
-                let mut alts = vec![-x];
-                for (em, tm) in sets {
-                    let rem_t = tm & !common_t;
-                    let p = t.var();
-                    alts.push(p);
-                    let mut m = em;
-                    while m != 0 {
-                        let e = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        if t.enemies[e].ev_rem == usize::MAX {
-                            t.clause(&[-p]);
-                        } else {
+                    if live_sets.iter().any(|&(em, tm)| em == 0 && tm == 0) {
+                        continue;
+                    }
+                    let common_t: u8 = live_sets.iter().fold(0x0Fu8, |acc, &(_, tm)| acc & tm);
+                    let mut ct = common_t;
+                    while ct != 0 {
+                        let ti = ct.trailing_zeros() as usize;
+                        ct &= ct - 1;
+                        let tv = t.terrain_active[ti];
+                        t.clause(&[-x, -tv]);
+                    }
+                    if live_sets
+                        .iter()
+                        .any(|&(em, tm)| em == 0 && (tm & !common_t) == 0)
+                    {
+                        continue;
+                    }
+                    let mut alts = vec![-x];
+                    for (em, tm) in live_sets {
+                        let rem_t = tm & !common_t;
+                        let p = t.var();
+                        alts.push(p);
+                        let mut m = em;
+                        while m != 0 {
+                            let e = m.trailing_zeros() as usize;
+                            m &= m - 1;
                             let (st_e, ev_r) = (t.enemies[e].fate[0], t.enemies[e].ev_rem);
                             let bb = t.b(ev_r, ev_m);
                             t.clause(&[-p, -st_e]);
                             t.clause(&[-p, bb]);
                         }
+                        let mut tb = rem_t;
+                        while tb != 0 {
+                            let ti = tb.trailing_zeros() as usize;
+                            tb &= tb - 1;
+                            let tv = t.terrain_active[ti];
+                            t.clause(&[-p, -tv]);
+                        }
                     }
-                    let mut tb = rem_t;
-                    while tb != 0 {
-                        let ti = tb.trailing_zeros() as usize;
-                        tb &= tb - 1;
-                        let tv = t.terrain_active[ti];
-                        t.clause(&[-p, -tv]);
-                    }
+                    t.clause(&alts);
                 }
-                t.clause(&alts);
             }
             t.clause(&dvars);
             t.amo(&dvars);
@@ -2608,7 +2669,7 @@ impl TurnSat {
                     };
                     let mut vars = Vec::with_capacity(count);
                     for _ in 0..count {
-                        vars.push(t.var());
+                        vars.push(t.var_false());
                     }
                     for r in 1..count {
                         t.clause(&[-vars[r], vars[r - 1]]);
@@ -2961,7 +3022,7 @@ impl TurnSat {
                         if hand_cat1[sp_id.index()] == 0 {
                             continue;
                         }
-                        let v = t.var();
+                        let v = t.var_false();
                         slot_lits.push(v);
                         pair_lits.push(v);
                         friend_b3_lits[fi].push(v);
@@ -3046,6 +3107,14 @@ impl TurnSat {
         let mut enemy_need1 = vec![0usize; ne];
 
         for ei in 0..ne {
+            if !enemy_reachable[ei]
+                && t.enemies[ei].ev_rem == usize::MAX
+                && t.enemies[ei].ev_abs == usize::MAX
+            {
+                // Irrelevant/untouchable enemy: `fate = [stay, 0, 0]` is already unit-forced to STAY
+                // and no friendly attack or spell can ever target `ei`; omit dead counter vars.
+                continue;
+            }
             let ec = t.enemies[ei].cell;
             let est = base.effective_stats_at(ec);
             let init_dmg = base.damage_on(ec) as usize;
@@ -3069,7 +3138,7 @@ impl TurnSat {
 
             // Combat `ImpendingDoom` variable (if eligible on `ei`).
             let doom = if ev_doom != usize::MAX {
-                let dv = t.var();
+                let dv = t.var_false();
                 per_enemy[ei].doom = dv;
                 spell_cast_lits[SpellId::ImpendingDoom.index()].push((dv, ei));
                 t.clause(&[-dv, -stay]);
@@ -3226,7 +3295,7 @@ impl TurnSat {
                             l1_pre_b1_lits.push(l1_v);
                             enemy_l1_strikes[ei].push((l1_v, ev_l1_s, dw));
                             if can_crit_e {
-                                c1 = t.var();
+                                c1 = t.var_false();
                                 t.clause(&[-c1, l1_v]);
                                 if !allow_stay_pop {
                                     t.clause(&[-c1, -stay]);
@@ -3273,7 +3342,7 @@ impl TurnSat {
                                 l2_pre_b1_lits.push(l2_v);
                                 enemy_l2_strikes[ei].push((l2_v, ev_l2_s, dw));
                                 if can_crit_e {
-                                    c2 = t.var();
+                                    c2 = t.var_false();
                                     t.clause(&[-c2, l2_v]);
                                     t.clause(&[-c2, -stay]);
                                     spell_cast_lits[SpellId::CriticalHit.index()].push((c2, ei));
@@ -3361,7 +3430,7 @@ impl TurnSat {
                 if is_flurry_dmg && !l1_vars_flurry.is_empty() {
                     let l1_any = t.or_var(&l1_vars_flurry);
                     if can_crit_e {
-                        let cf1 = t.var();
+                        let cf1 = t.var_false();
                         crit_flurry_l1 = cf1;
                         t.clause(&[-cf1, l1_any]);
                         spell_cast_lits[SpellId::CriticalHit.index()].push((cf1, ei));
@@ -3418,7 +3487,7 @@ impl TurnSat {
                 }
                 if is_flurry_dmg && can_crit_e && !l2_vars_flurry.is_empty() {
                     let l2_any = t.or_var(&l2_vars_flurry);
-                    let cf2 = t.var();
+                    let cf2 = t.var_false();
                     crit_flurry_l2 = cf2;
                     t.clause(&[-cf2, l2_any]);
                     spell_cast_lits[SpellId::CriticalHit.index()].push((cf2, ei));
@@ -3521,7 +3590,7 @@ impl TurnSat {
                                 slot_l1_ge2.push(l1_v);
                             }
                             if can_crit_e {
-                                let c1 = t.var();
+                                let c1 = t.var_false();
                                 t.clause(&[-c1, l1_v]);
                                 if !allow_stay_pop {
                                     t.clause(&[-c1, -stay]);
@@ -3540,7 +3609,7 @@ impl TurnSat {
                                     slot_l2_ge2.push(l2_v);
                                 }
                                 if can_crit_e {
-                                    let c2 = t.var();
+                                    let c2 = t.var_false();
                                     t.clause(&[-c2, l2_v]);
                                     t.clause(&[-c2, -stay]);
                                     spell_cast_lits[SpellId::CriticalHit.index()].push((c2, ei));
@@ -3750,7 +3819,7 @@ impl TurnSat {
                 let mut add_b1_copies =
                     |t: &mut TurnSat, sp: SpellId, cap: usize, w: usize, out_vec: &mut Vec<i32>| {
                         for k in 0..cap {
-                            let v = t.var();
+                            let v = t.var_false();
                             if k > 0 {
                                 t.clause(&[-v, out_vec[k - 1]]);
                             }
@@ -3800,7 +3869,7 @@ impl TurnSat {
                             &mut per_enemy[ei].unsummon_l1,
                         );
                     } else {
-                        let v = t.var();
+                        let v = t.var_false();
                         t.clause(&[-v, pre_b1_l1_ge1]);
                         if !(two_life && (t.enemies[ei].has_sticky || t.enemies[ei].has_taunt)) {
                             t.clause(&[-v, -stay]);
@@ -3812,7 +3881,7 @@ impl TurnSat {
                     }
                 }
                 if hand_wc > 0 {
-                    let v = t.var();
+                    let v = t.var_false();
                     t.clause(&[-v, pre_b1_l1_ge1]);
                     if !(two_life && (t.enemies[ei].has_sticky || t.enemies[ei].has_taunt)) {
                         t.clause(&[-v, -stay]);
@@ -3854,7 +3923,7 @@ impl TurnSat {
             // Lethal-only `Trap` (`CastSpell(Trap, ei)`): valid iff `!l1_no_trap_ge` and `dmg + 1 >= def`.
             let mut l1_all_dmg = l1_dmg_no_trap;
             if can_b1_l1 && hand_trap > 0 && need1 >= 1 {
-                let tv = t.var();
+                let tv = t.var_false();
                 t.clause(&[-tv, pre_b1_l1_ge1]);
                 t.clause(&[-tv, -l1_no_trap_ge]);
                 if !(two_life && (t.enemies[ei].has_sticky || t.enemies[ei].has_taunt)) {
@@ -3928,7 +3997,7 @@ impl TurnSat {
                                          w: usize,
                                          out_vec: &mut Vec<i32>| {
                         for k in 0..cap {
-                            let v = t.var();
+                            let v = t.var_false();
                             if k > 0 {
                                 t.clause(&[-v, out_vec[k - 1]]);
                             }
@@ -3971,7 +4040,7 @@ impl TurnSat {
                                 &mut per_enemy[ei].unsummon_l2,
                             );
                         } else {
-                            let v = t.var();
+                            let v = t.var_false();
                             t.clause(&[-v, popped]);
                             t.clause(&[-v, pre_b1_l2_ge1]);
                             t.clause(&[-v, -stay]);
@@ -3982,7 +4051,7 @@ impl TurnSat {
                         }
                     }
                     if hand_wc > 0 {
-                        let v = t.var();
+                        let v = t.var_false();
                         t.clause(&[-v, popped]);
                         t.clause(&[-v, pre_b1_l2_ge1]);
                         t.clause(&[-v, -stay]);
@@ -4015,7 +4084,7 @@ impl TurnSat {
                 }
                 let mut l2_all_dmg = l2_dmg_no_trap;
                 if use_spells && !est.necromancer && hand_trap > 0 && base_def2 >= 1 {
-                    let tv = t.var();
+                    let tv = t.var_false();
                     t.clause(&[-tv, popped]);
                     t.clause(&[-tv, pre_b1_l2_ge1]);
                     t.clause(&[-tv, -l2_no_trap_ge]);
@@ -4721,7 +4790,7 @@ impl TurnSat {
             let sum_all_mana: usize = mana_terms.iter().map(|&(_, w)| w).sum();
             let phi_0 = m0 + h0;
             let use_mw = if !base_inf && hand_mw > 0 && !card_terms.is_empty() {
-                t.var()
+                t.var_false()
             } else {
                 0
             };
@@ -4837,7 +4906,7 @@ impl TurnSat {
         if let Some(&(_, _, t)) = self.ties.iter().find(|&&(a, b, _)| a == u && b == v) {
             return t;
         }
-        let t = self.var();
+        let t = self.var_false();
         self.ties.push((u, v, t));
         let (mu, mv) = (self.friends[u].ev_move, self.friends[v].ev_move);
         if self.sparse_before {
@@ -5430,6 +5499,8 @@ impl TurnSat {
                         // (2026-11-12) the model moves a ring of more than MAX_CYCLE units at once: not an action the
                         // engine takes (gen 20 on 10x10 panicked on a ring of 17). Undecided, not a witness.
                         SAT_LONG_RING.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(test)]
+                        TL_SAT_LONG_RING.with(|c| c.set(c.get() + 1));
                         break SatResult::Unknown;
                     }
                     let verify_base = query_base.unwrap_or(&self.base);
@@ -5445,6 +5516,8 @@ impl TurnSat {
                     TEST_VERIFY_RETRY_EVENTS.with(|c| c.set(c.get() + 1));
                     if verify_failures >= SAT_VERIFY_RETRY_MAX {
                         SAT_UNKNOWN.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(test)]
+                        TL_SAT_UNKNOWN.with(|c| c.set(c.get() + 1));
                         self.dump_slow(fixes, t0.elapsed().as_secs_f64(), "unknown");
                         break SatResult::Unknown;
                     }
@@ -5454,6 +5527,8 @@ impl TurnSat {
                     let block = self.action_model_block_clause(retry_act);
                     if block.len() <= 1 {
                         SAT_UNKNOWN.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(test)]
+                        TL_SAT_UNKNOWN.with(|c| c.set(c.get() + 1));
                         self.dump_slow(fixes, t0.elapsed().as_secs_f64(), "unknown");
                         break SatResult::Unknown;
                     }
@@ -5462,6 +5537,8 @@ impl TurnSat {
                 }
                 None => {
                     SAT_UNKNOWN.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(test)]
+                    TL_SAT_UNKNOWN.with(|c| c.set(c.get() + 1));
                     self.dump_slow(fixes, t0.elapsed().as_secs_f64(), "unknown");
                     break SatResult::Unknown;
                 }
@@ -5469,6 +5546,8 @@ impl TurnSat {
                     if verify_failures > 0 {
                         // A temporary retry block was active; never emit a potentially polluted UNSAT core.
                         SAT_UNKNOWN.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(test)]
+                        TL_SAT_UNKNOWN.with(|c| c.set(c.get() + 1));
                         self.dump_slow(fixes, t0.elapsed().as_secs_f64(), "unknown");
                         break SatResult::Unknown;
                     }
