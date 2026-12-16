@@ -65,9 +65,17 @@
 //! - Leaves an unpicked side's `necros_used` bitmask unchanged if a board ends
 //!   before their first turn.
 
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
+    _mm_set1_epi8, _mm_sub_epi8,
+};
 use std::cmp::Ordering;
 use std::fmt::{Display, Formatter, Result as FmtResult};
-use std::ptr::eq as ptr_eq;
+use std::mem::MaybeUninit;
+use std::ptr::{
+    addr_of, addr_of_mut, copy_nonoverlapping, eq as ptr_eq, read as ptr_read, write as ptr_write,
+};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, bail, Result};
@@ -85,9 +93,10 @@ use crate::solver::greedy_move;
 use crate::spells::{
     determinize_for_mover, sample_spell_worlds_for_mover, spell_mask_for_wave, ObservableSpellView,
     SpawnGrant, SpellColdState, SpellId, SpellState, UnitDur, CAT2B_SPELL_MASK, DUR_ATK_MOD,
-    DUR_FROZEN_SYM, DUR_LUMBERING, DUR_PERSISTENT, FULL_46_SPELL_MASK, MAX_SPAWN_GRANTS,
-    NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK, WAVE4_SPELL_MASK,
-    WAVE5_SPELL_MASK, WAVE6_SPELL_MASK, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
+    DUR_FROZEN_SYM, DUR_LUMBERING, DUR_PERSISTENT, DUR_SHACKLE, DUR_WING_CLIP, FULL_46_SPELL_MASK,
+    MAX_SPAWN_GRANTS, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
+    WAVE4_SPELL_MASK, WAVE5_SPELL_MASK, WAVE6_SPELL_MASK, WILD_CARD_MODE_DAMAGE,
+    WILD_CARD_MODE_UNSUMMON,
 };
 use crate::units::{
     Attack, NecroSpec, RosterRef, TerrainKind, Unit, UnitDef, UnitStats, UnitTable,
@@ -117,11 +126,53 @@ pub(crate) static REACH_BALL: [[Bb; 7]; NUM_CELLS] = {
     t
 };
 
+/// Precomputed bitboard of direct hex neighbors of `i` (excluding `i` itself).
+pub(crate) static ADJ_BB: [Bb; NUM_CELLS] = {
+    let mut t = [0 as Bb; NUM_CELLS];
+    let mut i = 0;
+    while i < NUM_CELLS {
+        t[i] = dilate(1u128 << i) & !(1u128 << i);
+        i += 1;
+    }
+    t
+};
+
+/// Six neighbors per cell with missing rim slots padded with `i` itself (guaranteed `< NUM_CELLS`).
+/// Safe for enemy-occupancy checks whenever `i` holds a friendly piece or is empty.
+static NEIGHBORS_SELF_PADDED: [[u8; 6]; NUM_CELLS] = {
+    let mut t = [[0u8; 6]; NUM_CELLS];
+    let mut i = 0;
+    while i < NUM_CELLS {
+        let mut d = 0;
+        while d < 6 {
+            let n = NEIGHBORS[i][d];
+            t[i][d] = if n == NO_CELL { i as u8 } else { n };
+            d += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
+const _: () = {
+    let mut i = 0;
+    while i < NUM_CELLS {
+        let mut d = 0;
+        while d < 6 {
+            assert!((NEIGHBORS_SELF_PADDED[i][d] as usize) < NUM_CELLS);
+            d += 1;
+        }
+        i += 1;
+    }
+};
+
 /// Cells within `r` hex steps of `from`, excluding `from` itself (`O(1)` table lookup for `r <= 6`).
 #[inline]
 pub(crate) fn attack_ring(from: u8, r: u8) -> Bb {
     let idx = r as usize;
-    if idx < 7 {
+    if idx == 1 {
+        ADJ_BB[from as usize]
+    } else if idx < 7 {
         REACH_BALL[from as usize][idx] & !bit(from)
     } else {
         reachable(bit(from), r, FULL) & !bit(from)
@@ -206,15 +257,25 @@ pub const PLANES: usize = 26;
 /// therefore costs its victim tempo but not material, while a **kill** removes
 /// the unit outright. That asymmetry is real and this scoring preserves it.
 pub fn net_worth(state: &MinionsState, side: u8) -> u32 {
-    let mut total = state.money[side as usize] as u32;
-    for &c in state.cells.iter() {
-        if c != 0 && cell_side(c) == side {
-            total += state.stats_for(side, cell_unit(c)).cost as u32;
-        }
+    let mut total = u32::from(state.money[side as usize]);
+    let stats = &state.roster.stats;
+    let necro_cost = u32::from(state.necros[side as usize].def.cost);
+    let mut bb = state.side_bb(side);
+    while bb != 0 {
+        let i = bb.trailing_zeros() as usize;
+        bb &= bb - 1;
+        let u = cell_unit(state.cells[i]).0 as usize;
+        total += if u == 0 {
+            necro_cost
+        } else {
+            u32::from(stats[u].cost)
+        };
     }
-    for (slot, &n) in state.reinforcements[side as usize].iter().enumerate() {
-        if n > 0 {
-            total += n as u32 * state.buyable_stats(BUYABLE[slot]).cost as u32;
+    let reinf = &state.reinforcements[side as usize];
+    for slot in 0..NUM_BUYABLE {
+        let n = reinf[slot];
+        if n != 0 {
+            total += u32::from(n) * u32::from(stats[slot + 1].cost);
         }
     }
     total
@@ -443,7 +504,6 @@ pub(crate) fn byte_mask(cells: &[u8; NUM_CELLS], lo: u8, hi: u8) -> u128 {
     let mut m = 0u128;
     #[cfg(target_arch = "x86_64")]
     let full = {
-        use std::arch::x86_64::*;
         let full = NUM_CELLS / 16 * 16;
         // SAFETY: SSE2 is part of the x86_64 baseline, and every load reads
         // 16 bytes inside `cells` (`k + 16 <= full <= NUM_CELLS`).
@@ -554,158 +614,269 @@ pub struct MinionsState {
     pub spells: Option<Box<SpellState>>,
 }
 
+const fn assert_field_copy<T: Copy>(_: &T) {}
+
+// Compile-time exhaustive proof that every field of `SpellState` except `cold` is `Copy`,
+// and every field of `MinionsState` except `spells` is `Copy` (guards the `copy_nonoverlapping`
+// + `ptr_write` fast paths below against future struct edits).
+const fn _assert_bitwise_clone_layout(s: &MinionsState, sp: &SpellState) {
+    let MinionsState {
+        cells,
+        pstate,
+        money,
+        reinforcements,
+        side,
+        phase,
+        turn,
+        nw_hist,
+        ply,
+        winner,
+        graveyards,
+        water,
+        turn_cap,
+        scores,
+        points_to_win,
+        spawn_locked,
+        post_reset_same_turn,
+        avail,
+        roster,
+        necros,
+        adv_necro_sel,
+        necros_used,
+        necro_pick_pending,
+        spells_enabled,
+        spells: _,
+    } = s;
+    assert_field_copy(cells);
+    assert_field_copy(pstate);
+    assert_field_copy(money);
+    assert_field_copy(reinforcements);
+    assert_field_copy(side);
+    assert_field_copy(phase);
+    assert_field_copy(turn);
+    assert_field_copy(nw_hist);
+    assert_field_copy(ply);
+    assert_field_copy(winner);
+    assert_field_copy(graveyards);
+    assert_field_copy(water);
+    assert_field_copy(turn_cap);
+    assert_field_copy(scores);
+    assert_field_copy(points_to_win);
+    assert_field_copy(spawn_locked);
+    assert_field_copy(post_reset_same_turn);
+    assert_field_copy(avail);
+    assert_field_copy(roster);
+    assert_field_copy(necros);
+    assert_field_copy(adv_necro_sel);
+    assert_field_copy(necros_used);
+    assert_field_copy(necro_pick_pending);
+    assert_field_copy(spells_enabled);
+
+    let SpellState {
+        unit_durs,
+        dmg_hi,
+        mana,
+        inf_mana,
+        mana_drains,
+        has_any_dur,
+        turn_spawn_grant,
+        spawn_grants,
+        n_spawn_grants,
+        next_grant_order,
+        terrains,
+        blockades,
+        terrain_necro_just_picked,
+        repeat_spell,
+        crit_stacks,
+        last_attack_target,
+        force_backed,
+        cold: _,
+    } = sp;
+    assert_field_copy(unit_durs);
+    assert_field_copy(dmg_hi);
+    assert_field_copy(mana);
+    assert_field_copy(inf_mana);
+    assert_field_copy(mana_drains);
+    assert_field_copy(has_any_dur);
+    assert_field_copy(turn_spawn_grant);
+    assert_field_copy(spawn_grants);
+    assert_field_copy(n_spawn_grants);
+    assert_field_copy(next_grant_order);
+    assert_field_copy(terrains);
+    assert_field_copy(blockades);
+    assert_field_copy(terrain_necro_just_picked);
+    assert_field_copy(repeat_spell);
+    assert_field_copy(crit_stacks);
+    assert_field_copy(last_attack_target);
+    assert_field_copy(force_backed);
+}
+
+#[inline]
+fn copy_spell_state_in_place(dst: &mut SpellState, src: &SpellState) {
+    let _ = _assert_bitwise_clone_layout;
+    let new_cold = if Arc::ptr_eq(&dst.cold, &src.cold) {
+        // SAFETY: `dst.cold` is immediately written back via `ptr_write` after the bitwise copy.
+        unsafe { ptr_read(addr_of!(dst.cold)) }
+    } else if let Some(dst_cold) = Arc::get_mut(&mut dst.cold) {
+        *dst_cold = (*src.cold).clone();
+        // SAFETY: `dst.cold` is immediately written back via `ptr_write` after the bitwise copy.
+        unsafe { ptr_read(addr_of!(dst.cold)) }
+    } else {
+        let cloned = Arc::clone(&src.cold);
+        // SAFETY: Read out old `Arc` to drop after overwriting `dst.cold` with `cloned`.
+        let old = unsafe { ptr_read(addr_of!(dst.cold)) };
+        unsafe {
+            copy_nonoverlapping(src as *const SpellState, dst as *mut SpellState, 1);
+            ptr_write(addr_of_mut!(dst.cold), cloned);
+        }
+        drop(old);
+        return;
+    };
+    // SAFETY: `dst` and `src` are disjoint valid references (`&mut` vs `&`). Every field of
+    // `SpellState` except `cold` is `Copy`, and `dst.cold` is immediately restored via `ptr_write`.
+    unsafe {
+        copy_nonoverlapping(src as *const SpellState, dst as *mut SpellState, 1);
+        ptr_write(addr_of_mut!(dst.cold), new_cold);
+    }
+}
+
 impl Clone for MinionsState {
+    #[inline]
     fn clone(&self) -> Self {
-        Self {
-            cells: self.cells,
-            pstate: self.pstate,
-            money: self.money,
-            reinforcements: self.reinforcements,
-            side: self.side,
-            phase: self.phase,
-            turn: self.turn,
-            nw_hist: self.nw_hist,
-            ply: self.ply,
-            winner: self.winner,
-            graveyards: self.graveyards,
-            water: self.water,
-            turn_cap: self.turn_cap,
-            scores: self.scores,
-            points_to_win: self.points_to_win,
-            spawn_locked: self.spawn_locked,
-            post_reset_same_turn: self.post_reset_same_turn,
-            avail: self.avail,
-            roster: self.roster,
-            necros: self.necros,
-            adv_necro_sel: self.adv_necro_sel,
-            necros_used: self.necros_used,
-            necro_pick_pending: self.necro_pick_pending,
-            spells_enabled: self.spells_enabled,
-            spells: self.spells.as_deref().map(SpellState::clone_boxed),
+        let cloned_spells = self.spells.as_deref().map(SpellState::clone_boxed);
+        let mut out = MaybeUninit::<Self>::uninit();
+        let dst = out.as_mut_ptr();
+        // SAFETY: `self` and `dst` are valid, aligned, and non-overlapping. Every field of
+        // `MinionsState` except `spells` is `Copy`; we copy all bytes once and overwrite `spells`
+        // via `ptr_write` (without dropping raw copied bytes).
+        unsafe {
+            copy_nonoverlapping(self as *const Self, dst, 1);
+            ptr_write(addr_of_mut!((*dst).spells), cloned_spells);
+            out.assume_init()
         }
     }
 
+    #[inline]
     fn clone_from(&mut self, source: &Self) {
-        let MinionsState {
-            cells,
-            pstate,
-            money,
-            reinforcements,
-            side,
-            phase,
-            turn,
-            nw_hist,
-            ply,
-            winner,
-            graveyards,
-            water,
-            turn_cap,
-            scores,
-            points_to_win,
-            spawn_locked,
-            post_reset_same_turn,
-            avail,
-            roster,
-            necros,
-            adv_necro_sel,
-            necros_used,
-            necro_pick_pending,
-            spells_enabled,
-            spells,
-        } = source;
-        self.cells = *cells;
-        self.pstate = *pstate;
-        self.money = *money;
-        self.reinforcements = *reinforcements;
-        self.side = *side;
-        self.phase = *phase;
-        self.turn = *turn;
-        self.nw_hist = *nw_hist;
-        self.ply = *ply;
-        self.winner = *winner;
-        self.graveyards = *graveyards;
-        self.water = *water;
-        self.turn_cap = *turn_cap;
-        self.scores = *scores;
-        self.points_to_win = *points_to_win;
-        self.spawn_locked = *spawn_locked;
-        self.post_reset_same_turn = *post_reset_same_turn;
-        self.avail = *avail;
-        self.roster = *roster;
-        self.necros = *necros;
-        self.adv_necro_sel = *adv_necro_sel;
-        self.necros_used = *necros_used;
-        self.necro_pick_pending = *necro_pick_pending;
-        self.spells_enabled = *spells_enabled;
-        match (&mut self.spells, spells) {
-            (Some(dst_box), Some(src_box)) => dst_box.as_mut().clone_from(src_box.as_ref()),
-            (dst, Some(src_box)) => *dst = Some(src_box.clone_boxed()),
-            (dst, None) => *dst = None,
+        let new_spells = match (self.spells.take(), source.spells.as_deref()) {
+            (Some(mut dst_box), Some(src)) => {
+                copy_spell_state_in_place(&mut dst_box, src);
+                Some(dst_box)
+            }
+            (None, Some(src)) => Some(src.clone_boxed()),
+            (old_opt, None) => {
+                drop(old_opt);
+                None
+            }
+        };
+        // SAFETY: `self` and `source` are disjoint valid references; `self.spells` is `None`
+        // (all remaining fields are `Copy`), and `self.spells` is immediately overwritten via `ptr_write`.
+        unsafe {
+            copy_nonoverlapping(source as *const Self, self as *mut Self, 1);
+            ptr_write(addr_of_mut!(self.spells), new_spells);
         }
     }
 }
 
 impl MinionsState {
+    #[cold]
+    #[inline(never)]
+    fn apply_cycle_in_place(&mut self, mv: &MinionsMove) {
+        let cyc = mv.cycle_cells();
+        let n = cyc.len();
+        debug_assert!(n <= MAX_CYCLE);
+        let mut units = [(0u8, 0u8); MAX_CYCLE];
+        for i in 0..n {
+            let c = cyc[i] as usize;
+            units[i] = (self.cells[c], self.pstate[c]);
+        }
+        let mut spell_snap = [(UnitDur::EMPTY, 0u16, 0u8, 0u8); MAX_CYCLE];
+        if let Some(sp) = self.spells.as_deref() {
+            for i in 0..n {
+                let ci = cyc[i] as usize;
+                spell_snap[i] = (
+                    sp.unit_durs[ci],
+                    sp.dmg_hi[ci],
+                    sp.crit_stacks[ci],
+                    sp.last_attack_target[ci],
+                );
+            }
+        }
+        for i in 0..n {
+            let to = cyc[(i + 1) % n] as usize;
+            self.cells[to] = units[i].0;
+            self.pstate[to] = units[i].1 | MOVED;
+        }
+        if let Some(sp) = self.spells.as_deref_mut() {
+            let old_tsg = sp.turn_spawn_grant;
+            for i in 0..n {
+                let from_c = cyc[i];
+                let to_c = cyc[(i + 1) % n];
+                let to = to_c as usize;
+                sp.unit_durs[to] = spell_snap[i].0;
+                sp.dmg_hi[to] = spell_snap[i].1;
+                sp.crit_stacks[to] = spell_snap[i].2;
+                sp.last_attack_target[to] = spell_snap[i].3;
+                if (old_tsg & bit(from_c)) != 0 {
+                    sp.turn_spawn_grant |= bit(to_c);
+                } else {
+                    sp.turn_spawn_grant &= !bit(to_c);
+                }
+            }
+            let ng = (sp.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+            for g in &mut sp.spawn_grants[..ng] {
+                for i in 0..n {
+                    if g.cell == cyc[i] {
+                        g.cell = cyc[(i + 1) % n];
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn consume_spawn_grant_if_needed(&mut self, side_u8: u8, at: u8) {
+        let adj = ADJ_BB[at as usize] & self.side_bb(side_u8);
+        let covered_by_spawner = cells(adj).any(|u| {
+            (self.pstate[u as usize] & EXHAUSTED == 0)
+                && self.has_spawn_at(u, side_u8, cell_unit(self.cells[u as usize]))
+        });
+        if covered_by_spawner {
+            return;
+        }
+        let best_idx = self.spells.as_deref().and_then(|sp| {
+            let mut best: Option<(usize, u8)> = None;
+            for (idx, g) in sp.spawn_grants_slice().iter().enumerate() {
+                let gc = g.cell as usize;
+                if gc < NUM_CELLS
+                    && self.cells[gc] != 0
+                    && cell_side(self.cells[gc]) == side_u8
+                    && (self.pstate[gc] & EXHAUSTED == 0)
+                {
+                    let d = dist(g.cell, at);
+                    if d >= 1
+                        && d <= u32::from(g.reach)
+                        && best.is_none_or(|(_, bo)| g.order > bo)
+                    {
+                        best = Some((idx, g.order));
+                    }
+                }
+            }
+            best.map(|(idx, _)| idx)
+        });
+        if let Some(idx) = best_idx {
+            if let Some(sp) = self.spells.as_deref_mut() {
+                sp.remove_spawn_grant_at(idx);
+            }
+        }
+    }
+
     /// Apply `mv` directly to `self` in place without cloning `MinionsState` or `Box<SpellState>`.
     /// Bit-exact with [`Minions::apply`] by construction (`Minions::apply` delegates here).
     pub fn apply_in_place(&mut self, mv: &MinionsMove) {
         match *mv {
-            MinionsMove::Cycle { .. } => {
-                let cyc = mv.cycle_cells();
-                let n = cyc.len();
-                debug_assert!(n <= MAX_CYCLE);
-                let mut units = [(0u8, 0u8); MAX_CYCLE];
-                for i in 0..n {
-                    let c = cyc[i] as usize;
-                    units[i] = (self.cells[c], self.pstate[c]);
-                }
-                let has_spells = self.spells.is_some();
-                let mut spell_snap = [(UnitDur::EMPTY, 0u16, 0u8, 0u8); MAX_CYCLE];
-                if let Some(sp) = self.spells.as_deref() {
-                    for i in 0..n {
-                        let ci = cyc[i] as usize;
-                        spell_snap[i] = (
-                            sp.unit_durs[ci],
-                            sp.dmg_hi[ci],
-                            sp.crit_stacks[ci],
-                            sp.last_attack_target[ci],
-                        );
-                    }
-                }
-                for i in 0..n {
-                    let to = cyc[(i + 1) % n] as usize;
-                    self.cells[to] = units[i].0;
-                    self.pstate[to] = units[i].1 | MOVED;
-                }
-                if has_spells {
-                    if let Some(sp) = self.spells.as_deref_mut() {
-                        let old_tsg = sp.turn_spawn_grant;
-                        for i in 0..n {
-                            let from_c = cyc[i];
-                            let to_c = cyc[(i + 1) % n];
-                            let to = to_c as usize;
-                            sp.unit_durs[to] = spell_snap[i].0;
-                            sp.dmg_hi[to] = spell_snap[i].1;
-                            sp.crit_stacks[to] = spell_snap[i].2;
-                            sp.last_attack_target[to] = spell_snap[i].3;
-                            if (old_tsg & bit(from_c)) != 0 {
-                                sp.turn_spawn_grant |= bit(to_c);
-                            } else {
-                                sp.turn_spawn_grant &= !bit(to_c);
-                            }
-                        }
-                        let ng = (sp.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
-                        for g in &mut sp.spawn_grants[..ng] {
-                            for i in 0..n {
-                                if g.cell == cyc[i] {
-                                    g.cell = cyc[(i + 1) % n];
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             MinionsMove::Move { from, to } => {
                 self.move_cell_in_place(from, to);
             }
@@ -715,47 +886,18 @@ impl MinionsState {
             }
             MinionsMove::Buy(unit) => {
                 let side = self.side as usize;
-                self.money[side] -= self.buyable_stats(unit).cost;
+                self.money[side] -= u16::from(self.roster.non_necro_def(unit).cost);
                 self.reinforcements[side][unit.reinforcement_slot().unwrap()] += 1;
             }
             MinionsMove::Spawn { unit, at } => {
                 let side_u8 = self.side;
                 let side = side_u8 as usize;
-                // Consume newest (`max order`) single-use spawn grant iff no ready adjacent
-                // friendly unit has native or `SpellId::Spawn`-granted `spawn` (`game.py:7291-7315`).
-                if self.spells_enabled {
-                    let adj = dilate(bit(at)) & self.side_bb(side_u8);
-                    let covered_by_spawner = cells(adj).any(|u| {
-                        (self.pstate[u as usize] & EXHAUSTED == 0)
-                            && self.effective_stats_at(u).spawn
-                    });
-                    if !covered_by_spawner {
-                        let best_idx = self.spells.as_deref().and_then(|sp| {
-                            let mut best: Option<(usize, u8)> = None;
-                            for (idx, g) in sp.spawn_grants_slice().iter().enumerate() {
-                                let gc = g.cell as usize;
-                                if gc < NUM_CELLS
-                                    && self.cells[gc] != 0
-                                    && cell_side(self.cells[gc]) == side_u8
-                                    && (self.pstate[gc] & EXHAUSTED == 0)
-                                {
-                                    let d = dist(g.cell, at);
-                                    if d >= 1
-                                        && d <= u32::from(g.reach)
-                                        && best.is_none_or(|(_, bo)| g.order > bo)
-                                    {
-                                        best = Some((idx, g.order));
-                                    }
-                                }
-                            }
-                            best.map(|(idx, _)| idx)
-                        });
-                        if let Some(idx) = best_idx {
-                            if let Some(sp) = self.spells.as_deref_mut() {
-                                sp.remove_spawn_grant_at(idx);
-                            }
-                        }
-                    }
+                // Consume newest (`max order`) single-use spawn grant iff any grant exists and no
+                // ready adjacent friendly unit has native or `SpellId::Spawn`-granted `spawn`.
+                if self.spells_enabled
+                    && self.spells.as_deref().is_some_and(|sp| sp.n_spawn_grants != 0)
+                {
+                    self.consume_spawn_grant_if_needed(side_u8, at);
                 }
                 self.reinforcements[side][unit.reinforcement_slot().unwrap()] -= 1;
                 self.cells[at as usize] = encode_cell(side_u8, unit);
@@ -770,6 +912,9 @@ impl MinionsState {
                 } else {
                     Minions::end_turn(self);
                 }
+            }
+            MinionsMove::Cycle { .. } => {
+                self.apply_cycle_in_place(mv);
             }
             MinionsMove::Resign => Minions::resign_board(self),
             MinionsMove::Exile { at } => {
@@ -838,9 +983,261 @@ impl MinionsState {
     }
 }
 
+#[inline(always)]
+fn mix_hash_lane(a: &mut u64, b: &mut u64, w: u64) {
+    *a = (*a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
+    *b = (*b ^ w.rotate_left(29))
+        .wrapping_mul(0x4cf5ad432745937f)
+        .rotate_left(27);
+}
+
+#[inline(always)]
+fn fmix64(mut k: u64) -> u64 {
+    k ^= k >> 33;
+    k = k.wrapping_mul(0xff51afd7ed558ccd);
+    k ^= k >> 33;
+    k = k.wrapping_mul(0xc4ceb9fe1a85ec53);
+    k ^ (k >> 33)
+}
+
+#[inline]
+fn mix_spell_counts_46(a: &mut u64, b: &mut u64, arr: &[u8; NUM_SPELLS]) {
+    const _: () = assert!(NUM_SPELLS == 46);
+    mix_hash_lane(
+        a,
+        b,
+        u64::from_le_bytes([arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7]]),
+    );
+    mix_hash_lane(
+        a,
+        b,
+        u64::from_le_bytes([arr[8], arr[9], arr[10], arr[11], arr[12], arr[13], arr[14], arr[15]]),
+    );
+    mix_hash_lane(
+        a,
+        b,
+        u64::from_le_bytes([
+            arr[16], arr[17], arr[18], arr[19], arr[20], arr[21], arr[22], arr[23],
+        ]),
+    );
+    mix_hash_lane(
+        a,
+        b,
+        u64::from_le_bytes([
+            arr[24], arr[25], arr[26], arr[27], arr[28], arr[29], arr[30], arr[31],
+        ]),
+    );
+    mix_hash_lane(
+        a,
+        b,
+        u64::from_le_bytes([
+            arr[32], arr[33], arr[34], arr[35], arr[36], arr[37], arr[38], arr[39],
+        ]),
+    );
+    mix_hash_lane(
+        a,
+        b,
+        u64::from_le_bytes([arr[40], arr[41], arr[42], arr[43], arr[44], arr[45], 0, 0]),
+    );
+}
+
+#[inline]
+fn unit_dur_raw_u64(d: &UnitDur) -> u64 {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `UnitDur` is `#[repr(C)]`, 8 bytes, no padding; unaligned little-endian read
+        // produces the exact same `u64` as `u64::from_le_bytes(d.to_bytes())`.
+        unsafe { (d as *const UnitDur as *const u64).read_unaligned() }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        u64::from_le_bytes(d.to_bytes())
+    }
+}
+
+#[inline]
+fn mix_unit_durs(a: &mut u64, b: &mut u64, unit_durs: &[UnitDur; NUM_CELLS]) {
+    let mut i = 0usize;
+    while i + 4 <= NUM_CELLS {
+        let w0 = unit_dur_raw_u64(&unit_durs[i]);
+        let w1 = unit_dur_raw_u64(&unit_durs[i + 1]);
+        let w2 = unit_dur_raw_u64(&unit_durs[i + 2]);
+        let w3 = unit_dur_raw_u64(&unit_durs[i + 3]);
+        if (w0 | w1 | w2 | w3) != 0 {
+            if w0 != 0 {
+                mix_hash_lane(a, b, w0 ^ ((i as u64).wrapping_mul(0x9e3779b9)));
+            }
+            if w1 != 0 {
+                mix_hash_lane(a, b, w1 ^ (((i + 1) as u64).wrapping_mul(0x9e3779b9)));
+            }
+            if w2 != 0 {
+                mix_hash_lane(a, b, w2 ^ (((i + 2) as u64).wrapping_mul(0x9e3779b9)));
+            }
+            if w3 != 0 {
+                mix_hash_lane(a, b, w3 ^ (((i + 3) as u64).wrapping_mul(0x9e3779b9)));
+            }
+        }
+        i += 4;
+    }
+    while i < NUM_CELLS {
+        let w = unit_dur_raw_u64(&unit_durs[i]);
+        if w != 0 {
+            mix_hash_lane(a, b, w ^ ((i as u64).wrapping_mul(0x9e3779b9)));
+        }
+        i += 1;
+    }
+}
+
+#[inline]
+fn mix_crit_stacks(a: &mut u64, b: &mut u64, crit_stacks: &[u8; NUM_CELLS]) {
+    let mut i = 0usize;
+    while i + 8 <= NUM_CELLS {
+        let chunk = u64::from_le_bytes([
+            crit_stacks[i],
+            crit_stacks[i + 1],
+            crit_stacks[i + 2],
+            crit_stacks[i + 3],
+            crit_stacks[i + 4],
+            crit_stacks[i + 5],
+            crit_stacks[i + 6],
+            crit_stacks[i + 7],
+        ]);
+        if chunk != 0 {
+            for k in 0..8usize {
+                let cs = crit_stacks[i + k];
+                if cs != 0 {
+                    mix_hash_lane(
+                        a,
+                        b,
+                        u64::from(cs) | (((i + k) as u64) << 8) | (0x4352_4954_u64 << 32),
+                    );
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < NUM_CELLS {
+        let cs = crit_stacks[i];
+        if cs != 0 {
+            mix_hash_lane(
+                a,
+                b,
+                u64::from(cs) | ((i as u64) << 8) | (0x4352_4954_u64 << 32),
+            );
+        }
+        i += 1;
+    }
+}
+
+#[inline]
+fn mix_last_attack_target(a: &mut u64, b: &mut u64, last_attack_target: &[u8; NUM_CELLS]) {
+    let mut i = 0usize;
+    while i + 8 <= NUM_CELLS {
+        let chunk = u64::from_le_bytes([
+            last_attack_target[i],
+            last_attack_target[i + 1],
+            last_attack_target[i + 2],
+            last_attack_target[i + 3],
+            last_attack_target[i + 4],
+            last_attack_target[i + 5],
+            last_attack_target[i + 6],
+            last_attack_target[i + 7],
+        ]);
+        if chunk != u64::MAX {
+            for k in 0..8usize {
+                let lat = last_attack_target[i + k];
+                if lat != NO_CELL {
+                    mix_hash_lane(
+                        a,
+                        b,
+                        u64::from(lat) | (((i + k) as u64) << 8) | (0x4C41_5447_u64 << 32),
+                    );
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < NUM_CELLS {
+        let lat = last_attack_target[i];
+        if lat != NO_CELL {
+            mix_hash_lane(
+                a,
+                b,
+                u64::from(lat) | ((i as u64) << 8) | (0x4C41_5447_u64 << 32),
+            );
+        }
+        i += 1;
+    }
+}
+
+#[inline]
+fn mix_dmg_hi(a: &mut u64, b: &mut u64, dmg_hi: &[u16; NUM_CELLS]) {
+    let mut i = 0usize;
+    while i + 4 <= NUM_CELLS {
+        // SAFETY: `i + 4 <= NUM_CELLS` so 4 `u16`s = 8 bytes lie inside `dmg_hi`.
+        let word = unsafe { (dmg_hi.as_ptr().add(i) as *const u64).read_unaligned() };
+        if word != 0 {
+            let d0 = dmg_hi[i];
+            let d1 = dmg_hi[i + 1];
+            let d2 = dmg_hi[i + 2];
+            let d3 = dmg_hi[i + 3];
+            if d0 != 0 {
+                mix_hash_lane(a, b, (u64::from(d0) << 16) | (i as u64) | (1u64 << 48));
+            }
+            if d1 != 0 {
+                mix_hash_lane(a, b, (u64::from(d1) << 16) | ((i + 1) as u64) | (1u64 << 48));
+            }
+            if d2 != 0 {
+                mix_hash_lane(a, b, (u64::from(d2) << 16) | ((i + 2) as u64) | (1u64 << 48));
+            }
+            if d3 != 0 {
+                mix_hash_lane(a, b, (u64::from(d3) << 16) | ((i + 3) as u64) | (1u64 << 48));
+            }
+        }
+        i += 4;
+    }
+    while i < NUM_CELLS {
+        let d = dmg_hi[i];
+        if d != 0 {
+            mix_hash_lane(a, b, (u64::from(d) << 16) | (i as u64) | (1u64 << 48));
+        }
+        i += 1;
+    }
+}
+
+#[inline]
+fn sweep_last_attack_target(arr: &mut [u8; NUM_CELLS], cell: u8) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let full = NUM_CELLS / 16 * 16;
+        // SAFETY: SSE2 is baseline on x86_64; every load reads 16 bytes inside `arr`.
+        unsafe {
+            let vcell = _mm_set1_epi8(cell as i8);
+            let mut any = _mm_set1_epi8(0);
+            let mut k = 0;
+            while k < full {
+                let v = _mm_loadu_si128(arr.as_ptr().add(k) as *const __m128i);
+                any = _mm_or_si128(any, _mm_cmpeq_epi8(v, vcell));
+                k += 16;
+            }
+            if full < NUM_CELLS && NUM_CELLS >= 16 {
+                let v = _mm_loadu_si128(arr.as_ptr().add(NUM_CELLS - 16) as *const __m128i);
+                any = _mm_or_si128(any, _mm_cmpeq_epi8(v, vcell));
+            }
+            if _mm_movemask_epi8(any) == 0 {
+                return;
+            }
+        }
+    }
+    for x in arr.iter_mut() {
+        if *x == cell {
+            *x = NO_CELL;
+        }
+    }
+}
+
 #[inline(never)]
-#[cold]
-fn necro_stats_cold(necro: &NecroSpec) -> UnitStats {
+fn necro_stats_lookup(necro: &NecroSpec) -> UnitStats {
     necro.to_unit_stats()
 }
 
@@ -854,6 +1251,34 @@ fn empty_cell_panic_cold(caller: &str) -> ! {
 #[cold]
 fn apply_unit_dur_cold(dur: UnitDur, st: UnitStats) -> UnitStats {
     dur.apply_to(st)
+}
+
+#[inline(never)]
+#[cold]
+fn check_enemy_neighbors_sticky_cold(sp: &SpellState, nbs: [u8; 6], mut mask: u8) -> bool {
+    while mask != 0 {
+        let k = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let c = nbs[k] as usize;
+        if sp.unit_durs[c].has_sticky() {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline(never)]
+#[cold]
+fn has_staying_sticky_cold(sp: &SpellState, mut adj: Bb) -> bool {
+    while adj != 0 {
+        let c = adj.trailing_zeros() as usize;
+        adj &= adj - 1;
+        let dur = sp.unit_durs[c];
+        if dur.has_sticky() && !dur.has_undying() {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline(never)]
@@ -892,10 +1317,52 @@ impl MinionsState {
     #[inline]
     pub fn stats_for(&self, side: u8, u: Unit) -> UnitStats {
         if u == Unit::NECROMANCER {
-            necro_stats_cold(&self.necros[side as usize])
+            necro_stats_lookup(&self.necros[side as usize])
         } else {
             self.roster.non_necro_stats(u)
         }
+    }
+
+    /// Fast `(speed, flying)` lookup for movement checks when no terrains are active
+    /// (bit-exact with `effective_stats_at(cell)`, avoiding 40B `UnitStats` construction).
+    #[inline]
+    fn effective_speed_flying_at(&self, cell: u8, side: u8, unit: Unit) -> (u8, bool) {
+        let def = self.unit_def_for(side, unit);
+        let mut speed = def.speed;
+        let mut flying = def.is_flying();
+        if self.spells_enabled {
+            if let Some(sp) = self.spells.as_deref() {
+                if sp.has_any_dur {
+                    let flags = sp.unit_durs[cell as usize].flags;
+                    if (flags & DUR_SHACKLE) != 0 {
+                        speed = speed.min(1);
+                    }
+                    if (flags & DUR_WING_CLIP) != 0 {
+                        flying = false;
+                    }
+                    if !def.is_necro()
+                        && speed != 0
+                        && self.has_adjacent_enemy_sticky_for_occupant(sp, cell, side)
+                    {
+                        speed = 0;
+                    }
+                }
+            }
+        }
+        (speed, flying)
+    }
+
+    /// Fast effective `spawn` lookup (no 40B `UnitStats` construction and no sticky-aura scan).
+    #[inline]
+    fn has_spawn_at(&self, cell: u8, side: u8, unit: Unit) -> bool {
+        if self.unit_def_for(side, unit).is_spawn() {
+            return true;
+        }
+        self.spells_enabled
+            && self
+                .spells
+                .as_deref()
+                .is_some_and(|sp| has(sp.turn_spawn_grant, cell))
     }
 
     /// Look up compact 8-byte [`UnitDef`] for `u` belonging to `side` (`0` or `1`).
@@ -927,6 +1394,37 @@ impl MinionsState {
             .map_or(UnitDur::EMPTY, |sp| sp.unit_durs[cell as usize])
     }
 
+    /// Fast branchless-neighbor enemy sticky check when `cell` is known to hold a `side` unit
+    /// or be empty, so rim padding with `cell` itself can never match an enemy (`1 - side`).
+    #[inline]
+    fn has_adjacent_enemy_sticky_for_occupant(&self, sp: &SpellState, cell: u8, side: u8) -> bool {
+        let nbs = NEIGHBORS_SELF_PADDED[cell as usize];
+        let lo = if side == 0 {
+            NUM_UNITS as u8 + 1
+        } else {
+            1
+        };
+        let cells = &self.cells;
+        // SAFETY: `NEIGHBORS_SELF_PADDED` entries are compile-time asserted `< NUM_CELLS`.
+        let m = unsafe {
+            u8::from(cells.get_unchecked(nbs[0] as usize).wrapping_sub(lo) < NUM_UNITS as u8)
+                | (u8::from(cells.get_unchecked(nbs[1] as usize).wrapping_sub(lo) < NUM_UNITS as u8)
+                    << 1)
+                | (u8::from(cells.get_unchecked(nbs[2] as usize).wrapping_sub(lo) < NUM_UNITS as u8)
+                    << 2)
+                | (u8::from(cells.get_unchecked(nbs[3] as usize).wrapping_sub(lo) < NUM_UNITS as u8)
+                    << 3)
+                | (u8::from(cells.get_unchecked(nbs[4] as usize).wrapping_sub(lo) < NUM_UNITS as u8)
+                    << 4)
+                | (u8::from(cells.get_unchecked(nbs[5] as usize).wrapping_sub(lo) < NUM_UNITS as u8)
+                    << 5)
+        };
+        if m == 0 {
+            return false;
+        }
+        check_enemy_neighbors_sticky_cold(sp, nbs, m)
+    }
+
     #[inline]
     fn has_adjacent_enemy_sticky_with(&self, sp: &SpellState, cell: u8, side: u8) -> bool {
         let lo = if side == 0 {
@@ -934,6 +1432,9 @@ impl MinionsState {
         } else {
             1
         };
+        if self.cells[cell as usize].wrapping_sub(lo) >= NUM_UNITS as u8 {
+            return self.has_adjacent_enemy_sticky_for_occupant(sp, cell, side);
+        }
         for &c in &NEIGHBORS[cell as usize] {
             if c != NO_CELL {
                 let raw = self.cells[c as usize];
@@ -1066,18 +1567,17 @@ impl MinionsState {
         let side = cell_side(raw);
         let unit = cell_unit(raw);
         let mut st = self.stats_for(side, unit);
-        if !self.spells_enabled {
-            return st;
-        }
-        if let Some(sp) = self.spells.as_deref() {
-            if sp.has_any_dur {
-                let dur = sp.unit_durs[cell as usize];
-                if !dur.is_empty() {
-                    st = apply_unit_dur_cold(dur, st);
+        if self.spells_enabled {
+            if let Some(sp) = self.spells.as_deref() {
+                if sp.has_any_dur {
+                    let dur = sp.unit_durs[cell as usize];
+                    if !dur.is_empty() {
+                        st = apply_unit_dur_cold(dur, st);
+                    }
                 }
-            }
-            if sp.turn_spawn_grant != 0 && has(sp.turn_spawn_grant, cell) {
-                st.spawn = true;
+                if sp.turn_spawn_grant != 0 && has(sp.turn_spawn_grant, cell) {
+                    st.spawn = true;
+                }
             }
         }
         st
@@ -1088,22 +1588,29 @@ impl MinionsState {
     /// has `Sticky` without strippable `Undying`.
     #[inline]
     pub fn post_fates_move_stats_at(&self, cell: u8, staying_enemies: Bb) -> UnitStats {
-        let mut st = self.unsticky_stats_at(cell);
-        if !self.spells_enabled || st.necromancer {
-            return st;
+        let raw = self.cells[cell as usize];
+        if raw == 0 {
+            empty_cell_panic_cold("post_fates_move_stats_at");
         }
-        let Some(sp) = self.spells.as_deref() else {
-            return st;
-        };
-        if !sp.has_any_dur {
-            return st;
-        }
-        for &c in &NEIGHBORS[cell as usize] {
-            if c != NO_CELL && has(staying_enemies, c) {
-                let dur = sp.unit_durs[c as usize];
-                if dur.has_sticky() && !dur.has_undying() {
-                    st.speed = 0;
-                    break;
+        let side = cell_side(raw);
+        let unit = cell_unit(raw);
+        let mut st = self.stats_for(side, unit);
+        if self.spells_enabled {
+            if let Some(sp) = self.spells.as_deref() {
+                if sp.has_any_dur {
+                    let dur = sp.unit_durs[cell as usize];
+                    if !dur.is_empty() {
+                        st = apply_unit_dur_cold(dur, st);
+                    }
+                    if !st.necromancer && st.speed != 0 {
+                        let adj = ADJ_BB[cell as usize] & staying_enemies;
+                        if adj != 0 && has_staying_sticky_cold(sp, adj) {
+                            st.speed = 0;
+                        }
+                    }
+                }
+                if sp.turn_spawn_grant != 0 && has(sp.turn_spawn_grant, cell) {
+                    st.spawn = true;
                 }
             }
         }
@@ -1122,24 +1629,23 @@ impl MinionsState {
         let side = cell_side(raw);
         let unit = cell_unit(raw);
         let mut st = self.stats_for(side, unit);
-        if !self.spells_enabled {
-            return st;
-        }
-        if let Some(sp) = self.spells.as_deref() {
-            if sp.has_any_dur {
-                let dur = sp.unit_durs[cell as usize];
-                if !dur.is_empty() {
-                    st = apply_unit_dur_cold(dur, st);
+        if self.spells_enabled {
+            if let Some(sp) = self.spells.as_deref() {
+                if sp.has_any_dur {
+                    let dur = sp.unit_durs[cell as usize];
+                    if !dur.is_empty() {
+                        st = apply_unit_dur_cold(dur, st);
+                    }
+                    if !st.necromancer
+                        && st.speed != 0
+                        && self.has_adjacent_enemy_sticky_for_occupant(sp, cell, side)
+                    {
+                        st.speed = 0;
+                    }
                 }
-                if !st.necromancer
-                    && st.speed != 0
-                    && self.has_adjacent_enemy_sticky_with(sp, cell, side)
-                {
-                    st.speed = 0;
+                if sp.turn_spawn_grant != 0 && has(sp.turn_spawn_grant, cell) {
+                    st.spawn = true;
                 }
-            }
-            if sp.turn_spawn_grant != 0 && has(sp.turn_spawn_grant, cell) {
-                st.spawn = true;
             }
         }
         st
@@ -1423,9 +1929,11 @@ impl MinionsState {
             return blocked;
         };
         blocked |= sp.all_blockades();
-        for (i, &cell) in sp.terrains.iter().enumerate() {
-            if (cell as usize) < NUM_CELLS && !TerrainKind::ALL[i].allows(st) {
-                blocked |= bit(cell);
+        if u32::from_ne_bytes(sp.terrains) != u32::MAX {
+            for (i, &cell) in sp.terrains.iter().enumerate() {
+                if (cell as usize) < NUM_CELLS && !TerrainKind::ALL[i].allows(st) {
+                    blocked |= bit(cell);
+                }
             }
         }
         blocked
@@ -1885,56 +2393,85 @@ impl MinionsState {
         ]);
     }
 
+    /// Encode the v5 fixed prefix (`0..STATE_V5_PREFIX_BYTES`, everything before the 192B roster)
+    /// directly at compile-time offsets, optionally zeroing `pstate` and/or `ply`.
+    #[inline]
+    fn encode_v5_prefix_into(&self, out: &mut [u8], zero_pstate: bool, zero_ply: bool) {
+        const OFF_PSTATE: usize = NUM_CELLS;
+        const OFF_MONEY: usize = 2 * NUM_CELLS;
+        const OFF_REINF_LO_0: usize = OFF_MONEY + 4;
+        const OFF_REINF_LO_1: usize = OFF_REINF_LO_0 + LEGACY_NUM_BUYABLE;
+        const OFF_NW_HIST: usize = OFF_REINF_LO_1 + LEGACY_NUM_BUYABLE;
+        const OFF_SIDE: usize = OFF_NW_HIST + 2 * ADJ_WINDOW;
+        const OFF_TURN: usize = OFF_SIDE + 2;
+        const OFF_PLY: usize = OFF_TURN + 2;
+        const OFF_WINNER: usize = OFF_PLY + 4;
+        const OFF_GRAVEYARDS: usize = LEGACY_STATE_BYTES;
+        const OFF_WATER: usize = OFF_GRAVEYARDS + 16;
+        const OFF_TURN_CAP: usize = STATE_BYTES_V2;
+        const OFF_V4_TAIL: usize = STATE_BYTES_V3;
+        const EXTRA_BUYABLE: usize = NUM_BUYABLE - LEGACY_NUM_BUYABLE;
+        const OFF_REINF_HI_0: usize = STATE_BYTES;
+        const OFF_REINF_HI_1: usize = OFF_REINF_HI_0 + EXTRA_BUYABLE;
+        const OFF_AVAIL_0: usize = OFF_REINF_HI_1 + EXTRA_BUYABLE;
+        const OFF_AVAIL_1: usize = OFF_AVAIL_0 + 4;
+        const _: () = {
+            assert!(OFF_PLY == PLY_OFFSET);
+            assert!(OFF_WINNER + 1 == LEGACY_STATE_BYTES);
+            assert!(OFF_WATER + 16 == STATE_BYTES_V2);
+            assert!(OFF_V4_TAIL + 4 == STATE_BYTES);
+            assert!(OFF_AVAIL_1 + 4 == STATE_BYTES_V5 - MAX_ROSTER_SLOTS * 8);
+        };
+
+        out[..NUM_CELLS].copy_from_slice(&self.cells);
+        if zero_pstate {
+            out[OFF_PSTATE..OFF_MONEY].fill(0);
+        } else {
+            out[OFF_PSTATE..OFF_MONEY].copy_from_slice(&self.pstate);
+        }
+        out[OFF_MONEY..OFF_MONEY + 2].copy_from_slice(&self.money[0].to_le_bytes());
+        out[OFF_MONEY + 2..OFF_REINF_LO_0].copy_from_slice(&self.money[1].to_le_bytes());
+        out[OFF_REINF_LO_0..OFF_REINF_LO_1]
+            .copy_from_slice(&self.reinforcements[0][..LEGACY_NUM_BUYABLE]);
+        out[OFF_REINF_LO_1..OFF_NW_HIST]
+            .copy_from_slice(&self.reinforcements[1][..LEGACY_NUM_BUYABLE]);
+        for (i, &v) in self.nw_hist.iter().enumerate() {
+            let o = OFF_NW_HIST + 2 * i;
+            out[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        out[OFF_SIDE] = self.side;
+        out[OFF_SIDE + 1] = self.phase;
+        out[OFF_TURN..OFF_PLY].copy_from_slice(&self.turn.to_le_bytes());
+        let ply = if zero_ply { 0u32 } else { self.ply };
+        out[OFF_PLY..OFF_WINNER].copy_from_slice(&ply.to_le_bytes());
+        out[OFF_WINNER] = self.winner;
+        out[OFF_GRAVEYARDS..OFF_WATER].copy_from_slice(&self.graveyards.to_le_bytes());
+        out[OFF_WATER..OFF_TURN_CAP].copy_from_slice(&self.water.to_le_bytes());
+        out[OFF_TURN_CAP..OFF_V4_TAIL].copy_from_slice(&self.turn_cap.to_le_bytes());
+        let flags = (u8::from(self.spawn_locked) * FLAG_SPAWN_LOCKED)
+            | (u8::from(self.post_reset_same_turn) * FLAG_POST_RESET_SAME_TURN);
+        out[OFF_V4_TAIL] = self.scores[0];
+        out[OFF_V4_TAIL + 1] = self.scores[1];
+        out[OFF_V4_TAIL + 2] = self.points_to_win;
+        out[OFF_V4_TAIL + 3] = flags;
+        out[OFF_REINF_HI_0..OFF_REINF_HI_1]
+            .copy_from_slice(&self.reinforcements[0][LEGACY_NUM_BUYABLE..]);
+        out[OFF_REINF_HI_1..OFF_AVAIL_0]
+            .copy_from_slice(&self.reinforcements[1][LEGACY_NUM_BUYABLE..]);
+        out[OFF_AVAIL_0..OFF_AVAIL_1].copy_from_slice(&self.avail[0].to_le_bytes());
+        out[OFF_AVAIL_1..OFF_AVAIL_1 + 4].copy_from_slice(&self.avail[1].to_le_bytes());
+    }
+
     /// Fixed-size append-only v5 encoding (513B on board10 / 411B on 7x7):
     /// v4 header with raw `0..=52` cells, followed by the extra 20×2 reinforcement
     /// slots, `avail: [u32; 2]`, and `24 × 8B UnitDef` roster slots.
     pub fn encode_v5_into(&self, out: &mut [u8; STATE_BYTES_V5]) {
-        let mut at = 0;
-        let mut put = |b: &[u8]| -> usize {
-            out[at..at + b.len()].copy_from_slice(b);
-            at += b.len();
-            at
-        };
-        put(&self.cells);
-        put(&self.pstate);
-        for m in self.money {
-            put(&m.to_le_bytes());
+        const PREFIX_LEN: usize = STATE_BYTES_V5 - MAX_ROSTER_SLOTS * 8;
+        self.encode_v5_prefix_into(&mut out[..PREFIX_LEN], false, false);
+        for (i, def) in self.roster.slots().iter().enumerate() {
+            let o = PREFIX_LEN + i * 8;
+            out[o..o + 8].copy_from_slice(&def.to_bytes());
         }
-        for side in &self.reinforcements {
-            put(&side[..LEGACY_NUM_BUYABLE]);
-        }
-        for v in self.nw_hist {
-            put(&v.to_le_bytes());
-        }
-        put(&[self.side, self.phase]);
-        put(&self.turn.to_le_bytes());
-        put(&self.ply.to_le_bytes());
-        let off_legacy = put(&[self.winner]);
-        debug_assert_eq!(off_legacy, LEGACY_STATE_BYTES);
-        put(&self.graveyards.to_le_bytes());
-        put(&self.water.to_le_bytes());
-        put(&self.turn_cap.to_le_bytes());
-        let flags = (if self.spawn_locked {
-            FLAG_SPAWN_LOCKED
-        } else {
-            0
-        }) | (if self.post_reset_same_turn {
-            FLAG_POST_RESET_SAME_TURN
-        } else {
-            0
-        });
-        let off_v4 = put(&[self.scores[0], self.scores[1], self.points_to_win, flags]);
-        debug_assert_eq!(off_v4, STATE_BYTES);
-        for side in &self.reinforcements {
-            put(&side[LEGACY_NUM_BUYABLE..]);
-        }
-        for a in self.avail {
-            put(&a.to_le_bytes());
-        }
-        for def in self.roster.slots() {
-            put(&def.to_bytes());
-        }
-        debug_assert_eq!(at, STATE_BYTES_V5);
     }
 
     /// Fixed-size v5 encoded state bytes (uniform stride across classic & arbitrary rosters).
@@ -2103,50 +2640,25 @@ impl MinionsState {
     }
 
     fn hash_v5_lanes(&self, zero_pstate: bool, zero_ply: bool) -> (u64, u64) {
-        let mut buf = [0u8; STATE_V5_WORDS * 8];
-        let mut raw = [0u8; STATE_BYTES_V5];
-        self.encode_v5_into(&mut raw);
-        if zero_pstate {
-            raw[NUM_CELLS..2 * NUM_CELLS].fill(0);
-        }
-        if zero_ply {
-            raw[PLY_OFFSET..PLY_OFFSET + 4].fill(0);
-        }
-        // Hash fixed fields up through avail (excluding the 192B UnitDef tail;
-        // mix the precomputed `roster.hash64` instead for O(1) roster hashing).
-        let prefix_len = STATE_BYTES_V5 - MAX_ROSTER_SLOTS * 8;
-        buf[..prefix_len].copy_from_slice(&raw[..prefix_len]);
+        const PREFIX_LEN: usize = STATE_BYTES_V5 - MAX_ROSTER_SLOTS * 8;
+        const PREFIX_WORDS: usize = PREFIX_LEN.div_ceil(8);
+        let mut buf = [0u8; PREFIX_WORDS * 8];
+        self.encode_v5_prefix_into(&mut buf[..PREFIX_LEN], zero_pstate, zero_ply);
         let (mut a, mut b) = (0x9e3779b97f4a7c15u64, 0x6a09e667f3bcc909u64);
-        let prefix_words = prefix_len.div_ceil(8);
-        for w in buf[..prefix_words * 8].chunks_exact(8) {
+        for w in buf.chunks_exact(8) {
             let w = u64::from_le_bytes(w.try_into().unwrap());
-            a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
-            b = (b ^ w.rotate_left(29))
-                .wrapping_mul(0x4cf5ad432745937f)
-                .rotate_left(27);
+            mix_hash_lane(&mut a, &mut b, w);
         }
-        for w in [self.roster.hash64, STATE_BYTES_V5 as u64] {
-            a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
-            b = (b ^ w.rotate_left(29))
-                .wrapping_mul(0x4cf5ad432745937f)
-                .rotate_left(27);
-        }
+        mix_hash_lane(&mut a, &mut b, self.roster.hash64);
+        mix_hash_lane(&mut a, &mut b, STATE_BYTES_V5 as u64);
         if !self.has_basic_necros() {
             let mut nb = [0u8; 24];
             nb[..10].copy_from_slice(&self.necros[0].to_bytes());
             nb[10..20].copy_from_slice(&self.necros[1].to_bytes());
             for chunk in nb.chunks_exact(8) {
-                let w = u64::from_le_bytes(chunk.try_into().unwrap());
-                a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
-                b = (b ^ w.rotate_left(29))
-                    .wrapping_mul(0x4cf5ad432745937f)
-                    .rotate_left(27);
+                mix_hash_lane(&mut a, &mut b, u64::from_le_bytes(chunk.try_into().unwrap()));
             }
-            let w = STATE_BYTES_V6 as u64;
-            a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
-            b = (b ^ w.rotate_left(29))
-                .wrapping_mul(0x4cf5ad432745937f)
-                .rotate_left(27);
+            mix_hash_lane(&mut a, &mut b, STATE_BYTES_V6 as u64);
         }
         if self.needs_v7_encoding() || self.spells_enabled {
             let mask = self.adv_necro_mask();
@@ -2156,34 +2668,18 @@ impl MinionsState {
                 self.v7_pending_flags(),
                 0,
             ])) ^ ((STATE_BYTES_V7 as u64) << 32);
-            a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
-            b = (b ^ w.rotate_left(29))
-                .wrapping_mul(0x4cf5ad432745937f)
-                .rotate_left(27);
+            mix_hash_lane(&mut a, &mut b, w);
         }
         (a, b)
     }
 
     fn hash_v5(&self, zero_pstate: bool, zero_ply: bool) -> u128 {
-        let fmix = |mut k: u64| {
-            k ^= k >> 33;
-            k = k.wrapping_mul(0xff51afd7ed558ccd);
-            k ^= k >> 33;
-            k = k.wrapping_mul(0xc4ceb9fe1a85ec53);
-            k ^ (k >> 33)
-        };
         let (mut a, mut b) = self.hash_v5_lanes(zero_pstate, zero_ply);
         if self.spells_enabled {
             if let Some(sp) = self.spells.as_deref() {
-                let mix = |a: &mut u64, b: &mut u64, w: u64| {
-                    *a = (*a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
-                    *b = (*b ^ w.rotate_left(29))
-                        .wrapping_mul(0x4cf5ad432745937f)
-                        .rotate_left(27);
-                };
                 let c = &sp.cold;
-                mix(&mut a, &mut b, c.active_mask);
-                mix(&mut a, &mut b, c.deck_seed);
+                mix_hash_lane(&mut a, &mut b, c.active_mask);
+                mix_hash_lane(&mut a, &mut b, c.deck_seed);
                 let (oa, ob) = match c.offered {
                     Some((x, y)) => (x as u8, y as u8),
                     None => (0xFF, 0xFF),
@@ -2198,35 +2694,18 @@ impl MinionsState {
                     c.pub_passed_cnt[1],
                     oa,
                 ]);
-                mix(&mut a, &mut b, hdr);
-                mix(&mut a, &mut b, u64::from(ob));
-                for arr in [
-                    &c.deck_counts,
-                    &c.hands[0],
-                    &c.hands[1],
-                    &c.pub_spent,
-                    &c.passed[0],
-                    &c.passed[1],
-                ] {
-                    let mut pad = [0u8; 48];
-                    pad[..NUM_SPELLS].copy_from_slice(arr);
-                    for chunk in pad.chunks_exact(8) {
-                        mix(&mut a, &mut b, u64::from_le_bytes(chunk.try_into().unwrap()));
-                    }
-                }
-                for (i, d) in sp.unit_durs.iter().enumerate() {
-                    if !d.is_empty() {
-                        mix(
-                            &mut a,
-                            &mut b,
-                            u64::from_le_bytes(d.to_bytes())
-                                ^ ((i as u64).wrapping_mul(0x9e3779b9)),
-                        );
-                    }
-                }
+                mix_hash_lane(&mut a, &mut b, hdr);
+                mix_hash_lane(&mut a, &mut b, u64::from(ob));
+                mix_spell_counts_46(&mut a, &mut b, &c.deck_counts);
+                mix_spell_counts_46(&mut a, &mut b, &c.hands[0]);
+                mix_spell_counts_46(&mut a, &mut b, &c.hands[1]);
+                mix_spell_counts_46(&mut a, &mut b, &c.pub_spent);
+                mix_spell_counts_46(&mut a, &mut b, &c.passed[0]);
+                mix_spell_counts_46(&mut a, &mut b, &c.passed[1]);
+                mix_unit_durs(&mut a, &mut b, &sp.unit_durs);
                 if sp.turn_spawn_grant != 0 {
-                    mix(&mut a, &mut b, (sp.turn_spawn_grant as u64) ^ 0x51A0_0001_u64);
-                    mix(
+                    mix_hash_lane(&mut a, &mut b, (sp.turn_spawn_grant as u64) ^ 0x51A0_0001_u64);
+                    mix_hash_lane(
                         &mut a,
                         &mut b,
                         ((sp.turn_spawn_grant >> 64) as u64) ^ 0x51A0_0002_u64,
@@ -2234,14 +2713,14 @@ impl MinionsState {
                 }
                 let grants = sp.spawn_grants_slice();
                 if !grants.is_empty() {
-                    mix(&mut a, &mut b, (grants.len() as u64) ^ 0x51A0_0003_u64);
+                    mix_hash_lane(&mut a, &mut b, (grants.len() as u64) ^ 0x51A0_0003_u64);
                     for (idx, g) in grants.iter().enumerate() {
                         let w = u64::from(g.cell)
                             | (u64::from(g.reach) << 8)
                             | (u64::from(g.order) << 16)
                             | ((idx as u64) << 24)
                             | (0x51A0_u64 << 48);
-                        mix(&mut a, &mut b, w);
+                        mix_hash_lane(&mut a, &mut b, w);
                     }
                 }
                 if sp.terrains != [NO_CELL; NUM_TERRAINS]
@@ -2257,17 +2736,17 @@ impl MinionsState {
                         0x7E,
                         0x31,
                     ]);
-                    mix(&mut a, &mut b, w);
+                    mix_hash_lane(&mut a, &mut b, w);
                 }
                 if sp.blockades[0] != 0 || sp.blockades[1] != 0 {
-                    mix(&mut a, &mut b, (sp.blockades[0] as u64) ^ 0xB10C_0001_u64);
-                    mix(
+                    mix_hash_lane(&mut a, &mut b, (sp.blockades[0] as u64) ^ 0xB10C_0001_u64);
+                    mix_hash_lane(
                         &mut a,
                         &mut b,
                         ((sp.blockades[0] >> 64) as u64) ^ 0xB10C_0002_u64,
                     );
-                    mix(&mut a, &mut b, (sp.blockades[1] as u64) ^ 0xB10C_0003_u64);
-                    mix(
+                    mix_hash_lane(&mut a, &mut b, (sp.blockades[1] as u64) ^ 0xB10C_0003_u64);
+                    mix_hash_lane(
                         &mut a,
                         &mut b,
                         ((sp.blockades[1] >> 64) as u64) ^ 0xB10C_0004_u64,
@@ -2276,41 +2755,17 @@ impl MinionsState {
                 // `#1617 M1.4`: mix Wave-4 turn-local fields ONLY when non-default so
                 // spell-less and Wave 1-3 hashes stay 100% bit-identical.
                 if sp.repeat_spell {
-                    mix(&mut a, &mut b, 0x5245_5045_4154_0001_u64);
+                    mix_hash_lane(&mut a, &mut b, 0x5245_5045_4154_0001_u64);
                 }
-                for (i, &cs) in sp.crit_stacks.iter().enumerate() {
-                    if cs != 0 {
-                        mix(
-                            &mut a,
-                            &mut b,
-                            u64::from(cs) | ((i as u64) << 8) | (0x4352_4954_u64 << 32),
-                        );
-                    }
-                }
-                for (i, &lat) in sp.last_attack_target.iter().enumerate() {
-                    if lat != NO_CELL {
-                        mix(
-                            &mut a,
-                            &mut b,
-                            u64::from(lat) | ((i as u64) << 8) | (0x4C41_5447_u64 << 32),
-                        );
-                    }
-                }
+                mix_crit_stacks(&mut a, &mut b, &sp.crit_stacks);
+                mix_last_attack_target(&mut a, &mut b, &sp.last_attack_target);
                 // `W4` & `#1618 M1.3`: skip `dmg_hi` and `force_backed` when `zero_pstate == true`
                 // (e.g., `spawn_phase_key`) while hashing them in `key()` and `pos_key()`.
                 if !zero_pstate {
-                    for (i, &d) in sp.dmg_hi.iter().enumerate() {
-                        if d != 0 {
-                            mix(
-                                &mut a,
-                                &mut b,
-                                (u64::from(d) << 16) | (i as u64) | (1u64 << 48),
-                            );
-                        }
-                    }
+                    mix_dmg_hi(&mut a, &mut b, &sp.dmg_hi);
                     if sp.force_backed != 0 {
-                        mix(&mut a, &mut b, (sp.force_backed as u64) ^ 0xF0BC_0001_u64);
-                        mix(
+                        mix_hash_lane(&mut a, &mut b, (sp.force_backed as u64) ^ 0xF0BC_0001_u64);
+                        mix_hash_lane(
                             &mut a,
                             &mut b,
                             ((sp.force_backed >> 64) as u64) ^ 0xF0BC_0002_u64,
@@ -2320,44 +2775,110 @@ impl MinionsState {
             }
         }
         let (a, b) = (
-            fmix(a ^ b.rotate_left(17)),
-            fmix(b ^ STATE_BYTES_V5 as u64),
+            fmix64(a ^ b.rotate_left(17)),
+            fmix64(b ^ STATE_BYTES_V5 as u64),
         );
         ((a as u128) << 64) | b as u128
     }
 
     /// Mover-observable-ONLY 128-bit position hash (`W4`):
     /// ignores `ply` and NEVER reads `hands[opp]`, `passed[opp]`, `deck_counts`, or `deck_seed`.
-    /// Bit-identical to [`Self::pos_key`] when `!spells_enabled`.
+    /// Bit-identical to [`Self::pos_key`] when `!spells_enabled`, and bit-identical to
+    /// [`ObservableSpellView::mix_into_hash`] + `dmg_hi` without materializing the 1.3 KiB view.
     pub fn obs_hash(&self) -> u128 {
         if !self.spells_enabled {
             return self.pos_key();
         }
-        let fmix = |mut k: u64| {
-            k ^= k >> 33;
-            k = k.wrapping_mul(0xff51afd7ed558ccd);
-            k ^= k >> 33;
-            k = k.wrapping_mul(0xc4ceb9fe1a85ec53);
-            k ^ (k >> 33)
-        };
         let (mut a, mut b) = self.hash_v5_lanes(false, true);
-        if let Some(obs) = self.observable_spell_view() {
-            obs.mix_into_hash(&mut a, &mut b);
-        }
         if let Some(sp) = self.spells.as_deref() {
-            for (i, &d) in sp.dmg_hi.iter().enumerate() {
-                if d != 0 {
-                    let w = (u64::from(d) << 16) | (i as u64) | (1u64 << 48);
-                    a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
-                    b = (b ^ w.rotate_left(29))
-                        .wrapping_mul(0x4cf5ad432745937f)
-                        .rotate_left(27);
+            let me = self.side as usize;
+            let opp = 1 - me;
+            let c = &sp.cold;
+            mix_hash_lane(&mut a, &mut b, c.active_mask);
+            let (oa, ob) = match c.offered {
+                Some((x, y)) => (x as u8, y as u8),
+                None => (0xFF, 0xFF),
+            };
+            let hdr = u64::from_le_bytes([
+                u8::from(c.offer_mode),
+                sp.mana as u8,
+                u8::from(sp.inf_mana),
+                sp.mana_drains[me],
+                sp.mana_drains[opp],
+                c.pub_passed_cnt[me],
+                c.pub_passed_cnt[opp],
+                oa,
+            ]);
+            mix_hash_lane(&mut a, &mut b, hdr);
+            let hdr2 = u64::from(ob) | (u64::from(c.hand_size(opp as u8)) << 8);
+            mix_hash_lane(&mut a, &mut b, hdr2);
+
+            mix_spell_counts_46(&mut a, &mut b, &c.hands[me]);
+            mix_spell_counts_46(&mut a, &mut b, &c.pub_spent);
+            mix_spell_counts_46(&mut a, &mut b, &c.passed[me]);
+            mix_unit_durs(&mut a, &mut b, &sp.unit_durs);
+
+            if sp.turn_spawn_grant != 0 {
+                mix_hash_lane(&mut a, &mut b, (sp.turn_spawn_grant as u64) ^ 0x51A0_0001_u64);
+                mix_hash_lane(
+                    &mut a,
+                    &mut b,
+                    ((sp.turn_spawn_grant >> 64) as u64) ^ 0x51A0_0002_u64,
+                );
+            }
+            let grants = sp.spawn_grants_slice();
+            if !grants.is_empty() {
+                mix_hash_lane(&mut a, &mut b, (grants.len() as u64) ^ 0x51A0_0003_u64);
+                for (idx, g) in grants.iter().enumerate() {
+                    let w = u64::from(g.cell)
+                        | (u64::from(g.reach) << 8)
+                        | (u64::from(g.order) << 16)
+                        | ((idx as u64) << 24)
+                        | (0x51A0_u64 << 48);
+                    mix_hash_lane(&mut a, &mut b, w);
                 }
             }
+            let tnp_me = sp.terrain_necro_just_picked[me];
+            let tnp_opp = sp.terrain_necro_just_picked[opp];
+            if sp.terrains != [NO_CELL; NUM_TERRAINS] || tnp_me || tnp_opp {
+                let w = u64::from_le_bytes([
+                    sp.terrains[0],
+                    sp.terrains[1],
+                    sp.terrains[2],
+                    sp.terrains[3],
+                    u8::from(tnp_me),
+                    u8::from(tnp_opp),
+                    0x7E,
+                    0x31,
+                ]);
+                mix_hash_lane(&mut a, &mut b, w);
+            }
+            let blk_me = sp.blockades[me];
+            let blk_opp = sp.blockades[opp];
+            if blk_me != 0 || blk_opp != 0 {
+                mix_hash_lane(&mut a, &mut b, (blk_me as u64) ^ 0xB10C_0001_u64);
+                mix_hash_lane(&mut a, &mut b, ((blk_me >> 64) as u64) ^ 0xB10C_0002_u64);
+                mix_hash_lane(&mut a, &mut b, (blk_opp as u64) ^ 0xB10C_0003_u64);
+                mix_hash_lane(&mut a, &mut b, ((blk_opp >> 64) as u64) ^ 0xB10C_0004_u64);
+            }
+            if sp.repeat_spell {
+                mix_hash_lane(&mut a, &mut b, 0x5245_5045_4154_0001_u64);
+            }
+            mix_crit_stacks(&mut a, &mut b, &sp.crit_stacks);
+            mix_last_attack_target(&mut a, &mut b, &sp.last_attack_target);
+            if sp.force_backed != 0 {
+                mix_hash_lane(&mut a, &mut b, (sp.force_backed as u64) ^ 0xF0BC_0001_u64);
+                mix_hash_lane(
+                    &mut a,
+                    &mut b,
+                    ((sp.force_backed >> 64) as u64) ^ 0xF0BC_0002_u64,
+                );
+            }
+            mix_dmg_hi(&mut a, &mut b, &sp.dmg_hi);
         }
         let (a, b) = (
-            fmix(a ^ b.rotate_left(17)),
-            fmix(b ^ (STATE_BYTES_V7 as u64)),
+            fmix64(a ^ b.rotate_left(17)),
+            fmix64(b ^ (STATE_BYTES_V7 as u64)),
         );
         ((a as u128) << 64) | b as u128
     }
@@ -2742,26 +3263,37 @@ impl MinionsState {
     /// within `1..=g.reach` of active turn-local `LesserSpawn`/`Farspawn` grants
     /// on ready friendly units.
     pub fn spawn_bb(&self, side: u8) -> Bb {
-        let (mut from, mut empty) = (0, 0);
-        for (i, &c) in self.cells.iter().enumerate() {
-            if c == 0 {
-                empty |= bit(i as u8);
-            } else if cell_side(c) == side
-                && self.effective_stats_at(i as u8).spawn
-                && self.pstate[i] & EXHAUSTED == 0
-            {
-                from |= bit(i as u8);
+        let empty = self.empty_bb();
+        if empty == 0 {
+            return 0;
+        }
+        let sp_opt = if self.spells_enabled {
+            self.spells.as_deref()
+        } else {
+            None
+        };
+        let tsg = sp_opt.map_or(0, |sp| sp.turn_spawn_grant);
+        let mut from: Bb = 0;
+        let mut my = self.side_bb(side);
+        while my != 0 {
+            let i = my.trailing_zeros() as usize;
+            my &= my - 1;
+            if (self.pstate[i] & EXHAUSTED) == 0 {
+                let u = cell_unit(self.cells[i]);
+                if self.unit_def_for(side, u).is_spawn() || has(tsg, i as u8) {
+                    from |= 1u128 << i;
+                }
             }
         }
         let mut out = dilate(from) & empty;
-        if self.spells_enabled {
-            if let Some(sp) = self.spells.as_deref() {
+        if let Some(sp) = sp_opt {
+            if sp.n_spawn_grants != 0 {
                 for g in sp.spawn_grants_slice() {
                     let c = g.cell as usize;
                     if c < NUM_CELLS
                         && self.cells[c] != 0
                         && cell_side(self.cells[c]) == side
-                        && self.pstate[c] & EXHAUSTED == 0
+                        && (self.pstate[c] & EXHAUSTED) == 0
                     {
                         let r = (g.reach as usize).min(2);
                         if r > 0 {
@@ -2770,8 +3302,9 @@ impl MinionsState {
                     }
                 }
             }
+            out &= !sp.all_blockades();
         }
-        out & !self.all_blockades()
+        out
     }
 
     /// Whether `unit` may legally be spawned on cell `at` for `side` (hex-filter-only: water,
@@ -2843,19 +3376,41 @@ impl MinionsState {
     /// (2026-11-16) [`Self::move_target_bb`] before the empty-cell mask: the cells the unit's flood fill reaches
     /// (it changes only with the enemies, not when friends move).
     pub fn move_reach_raw(&self, from: u8) -> Bb {
-        let Some((side, _)) = self.piece_at(from) else {
+        let raw = self.cells[from as usize];
+        if raw == 0 {
             return 0;
-        };
+        }
+        let side = cell_side(raw);
+        let unit = cell_unit(raw);
+        if !self.has_any_terrain_or_blockade() {
+            let (speed, flying) = self.effective_speed_flying_at(from, side, unit);
+            if speed == 0 {
+                return bit(from);
+            }
+            if flying {
+                return flying_reach_ball(from, speed);
+            }
+            let pass = FULL & !(self.side_bb(1 - side) | self.water);
+            if speed == 1 {
+                return bit(from) | (ADJ_BB[from as usize] & pass);
+            }
+            return reachable(bit(from), speed, pass);
+        }
         let stats = self.effective_stats_at(from);
         if stats.speed == 0 {
             return bit(from);
         }
-        if stats.flying && !self.has_any_terrain_or_blockade() {
-            return flying_reach_ball(from, stats.speed);
-        }
-        let pass = self.passable_bb_for_stats(&stats, self.side_bb(1 - side));
+        let blocked = self.blocked_enter_bb_for_stats(&stats);
+        let pass = if stats.flying {
+            if blocked == 0 {
+                return flying_reach_ball(from, stats.speed);
+            }
+            FULL & !blocked
+        } else {
+            FULL & !(self.side_bb(1 - side) | blocked)
+        };
         if stats.speed == 1 {
-            return bit(from) | (REACH_BALL[from as usize][1] & pass);
+            return bit(from) | (ADJ_BB[from as usize] & pass);
         }
         reachable(bit(from), stats.speed, pass)
     }
@@ -2866,19 +3421,40 @@ impl MinionsState {
     /// dilations at most.
     #[inline]
     pub fn move_target_bb_in(&self, from: u8, enemies: Bb, empty: Bb) -> Bb {
-        if self.cells[from as usize] == 0 {
+        let raw = self.cells[from as usize];
+        if raw == 0 {
             return 0;
+        }
+        if !self.has_any_terrain_or_blockade() {
+            let (speed, flying) =
+                self.effective_speed_flying_at(from, cell_side(raw), cell_unit(raw));
+            if speed == 0 {
+                return 0;
+            }
+            if flying {
+                return flying_reach_ball(from, speed) & empty;
+            }
+            let pass = FULL & !(enemies | self.water);
+            if speed == 1 {
+                return (ADJ_BB[from as usize] & pass) & empty;
+            }
+            return reachable(bit(from), speed, pass) & empty;
         }
         let stats = self.effective_stats_at(from);
         if stats.speed == 0 {
             return 0;
         }
-        if stats.flying && !self.has_any_terrain_or_blockade() {
-            return flying_reach_ball(from, stats.speed) & empty;
-        }
-        let pass = self.passable_bb_for_stats(&stats, enemies);
+        let blocked = self.blocked_enter_bb_for_stats(&stats);
+        let pass = if stats.flying {
+            if blocked == 0 {
+                return flying_reach_ball(from, stats.speed) & empty;
+            }
+            FULL & !blocked
+        } else {
+            FULL & !(enemies | blocked)
+        };
         if stats.speed == 1 {
-            return (bit(from) | (REACH_BALL[from as usize][1] & pass)) & empty;
+            return (ADJ_BB[from as usize] & pass) & empty;
         }
         reachable(bit(from), stats.speed, pass) & empty
     }
@@ -3011,17 +3587,35 @@ impl MinionsState {
     pub(crate) fn move_cell_in_place(&mut self, from: u8, to: u8) {
         let f = from as usize;
         let t = to as usize;
+        assert!(f < NUM_CELLS && t < NUM_CELLS);
         self.cells[t] = self.cells[f];
         self.pstate[t] = self.pstate[f] | MOVED;
         self.cells[f] = 0;
         self.pstate[f] = 0;
         if let Some(sp) = self.spells.as_deref_mut() {
-            sp.unit_durs[t] = sp.unit_durs[f];
-            sp.unit_durs[f] = UnitDur::EMPTY;
-            sp.dmg_hi[t] = sp.dmg_hi[f];
-            sp.dmg_hi[f] = 0;
-            sp.relocate_cell_spawn_grants(from, to);
-            sp.relocate_cell_combat_state(from, to);
+            let dur_f = sp.unit_durs[f];
+            if !dur_f.is_empty() || !sp.unit_durs[t].is_empty() {
+                sp.unit_durs[t] = dur_f;
+                sp.unit_durs[f] = UnitDur::EMPTY;
+            }
+            let dmg_f = sp.dmg_hi[f];
+            if dmg_f != 0 || sp.dmg_hi[t] != 0 {
+                sp.dmg_hi[t] = dmg_f;
+                sp.dmg_hi[f] = 0;
+            }
+            if sp.turn_spawn_grant != 0 || sp.n_spawn_grants != 0 {
+                sp.relocate_cell_spawn_grants(from, to);
+            }
+            let crit_f = sp.crit_stacks[f];
+            if crit_f != 0 || sp.crit_stacks[t] != 0 {
+                sp.crit_stacks[t] = crit_f;
+                sp.crit_stacks[f] = 0;
+            }
+            let lat_f = sp.last_attack_target[f];
+            if lat_f != NO_CELL || sp.last_attack_target[t] != NO_CELL {
+                sp.last_attack_target[t] = lat_f;
+                sp.last_attack_target[f] = NO_CELL;
+            }
         }
     }
 
@@ -3070,14 +3664,29 @@ impl MinionsState {
     pub(crate) fn clear_cell_spell_state(&mut self, i: u8) {
         if let Some(sp) = self.spells.as_deref_mut() {
             let idx = i as usize;
-            let had_dur = !sp.unit_durs[idx].is_empty();
-            sp.unit_durs[idx] = UnitDur::EMPTY;
-            sp.dmg_hi[idx] = 0;
-            sp.clear_cell_spawn_grants(i);
-            sp.clear_cell_combat_state(i);
-            if had_dur {
+            if !sp.unit_durs[idx].is_empty() {
+                sp.unit_durs[idx] = UnitDur::EMPTY;
                 sp.refresh_has_any_dur();
             }
+            if sp.dmg_hi[idx] != 0 {
+                sp.dmg_hi[idx] = 0;
+            }
+            if sp.turn_spawn_grant != 0 {
+                sp.turn_spawn_grant &= !bit(i);
+            }
+            if sp.n_spawn_grants != 0 {
+                sp.clear_cell_spawn_grants(i);
+            }
+            if sp.crit_stacks[idx] != 0 {
+                sp.crit_stacks[idx] = 0;
+            }
+            if sp.last_attack_target[idx] != NO_CELL {
+                sp.last_attack_target[idx] = NO_CELL;
+            }
+            if sp.force_backed != 0 {
+                sp.force_backed &= !bit(i);
+            }
+            sweep_last_attack_target(&mut sp.last_attack_target, i);
         }
     }
 
@@ -3122,13 +3731,17 @@ impl MinionsState {
     /// 3. `Undying` -> revive in place with 0 damage (`#1620 M2.1`: preserve active-side `pstate` bits 3..=7!) and strip friendly `duration=True` effects via `clear_friendly()`.
     /// 4. Ordinary minion death -> collect rebate and remove from board.
     pub(crate) fn kill_unit_in_place(&mut self, cell: u8, killer: u8) {
-        let Some((def_side, def_unit)) = self.piece_at(cell) else {
+        let idx = cell as usize;
+        let raw = self.cells[idx];
+        if raw == 0 {
             return;
-        };
-        let def_stats = self.unsticky_stats_at(cell);
-        if def_stats.necromancer {
-            self.cells[cell as usize] = 0;
-            self.pstate[cell as usize] = 0;
+        }
+        let def_side = cell_side(raw);
+        let def_unit = cell_unit(raw);
+        let def = self.unit_def_for(def_side, def_unit);
+        if def.is_necro() {
+            self.cells[idx] = 0;
+            self.pstate[idx] = 0;
             self.clear_cell_spell_state(cell);
             self.scores[killer as usize] = self.scores[killer as usize].saturating_add(1);
             if self.scores[killer as usize] >= self.points_to_win {
@@ -3138,11 +3751,13 @@ impl MinionsState {
             }
             return;
         }
-        if self.spells_enabled {
+        if self.spells_enabled
+            && self.spells.as_deref().is_some_and(|sp| sp.has_any_dur)
+        {
             let popped_sc = self
                 .spells
                 .as_deref_mut()
-                .is_some_and(|sp| sp.unit_durs[cell as usize].pop_soul_catcher());
+                .is_some_and(|sp| sp.unit_durs[idx].pop_soul_catcher());
             if popped_sc {
                 if let Some(sp) = self.spells.as_deref_mut() {
                     sp.refresh_has_any_dur();
@@ -3150,8 +3765,8 @@ impl MinionsState {
                 if self.destroy_doomed_leaving_unit(cell) {
                     return;
                 }
-                self.cells[cell as usize] = 0;
-                self.pstate[cell as usize] = 0;
+                self.cells[idx] = 0;
+                self.pstate[idx] = 0;
                 self.clear_cell_spell_state(cell);
                 if let Some(slot) = def_unit.reinforcement_slot() {
                     self.reinforcements[def_side as usize][slot] =
@@ -3162,26 +3777,26 @@ impl MinionsState {
             let has_undying = self
                 .spells
                 .as_deref()
-                .is_some_and(|sp| sp.unit_durs[cell as usize].has_undying());
+                .is_some_and(|sp| sp.unit_durs[idx].has_undying());
             if has_undying {
                 // `#1620 M2.1`: On an active-side piece, `pstate[cell]` bits `3..=7` store
                 // `attack_spent` (Flurry / multi-star), NOT damage! Only touch `pstate` on enemy cells.
                 if def_side != self.side {
                     self.set_damage_on(cell, 0);
                 } else if let Some(sp) = self.spells.as_deref_mut() {
-                    sp.dmg_hi[cell as usize] = 0;
+                    sp.dmg_hi[idx] = 0;
                 }
                 if let Some(sp) = self.spells.as_deref_mut() {
-                    sp.unit_durs[cell as usize].clear_friendly();
+                    sp.unit_durs[idx].clear_friendly();
                     sp.refresh_has_any_dur();
                 }
                 return;
             }
         }
-        self.cells[cell as usize] = 0;
-        self.pstate[cell as usize] = 0;
+        self.cells[idx] = 0;
+        self.pstate[idx] = 0;
         self.clear_cell_spell_state(cell);
-        self.money[def_side as usize] += def_stats.rebate;
+        self.money[def_side as usize] += u16::from(def.rebate);
     }
 
     /// Exile the piece on `at` in place, clearing its cell, turn state, and spell durations.
@@ -3217,50 +3832,51 @@ impl MinionsState {
     #[inline]
     pub fn remaining_attack_capacity(&self, at: u8, unit: Unit) -> u8 {
         let p = self.pstate[at as usize];
-        if p & EXHAUSTED != 0 {
+        if (p & EXHAUSTED) != 0 {
             return 0;
         }
         let raw = self.cells[at as usize];
-        let (side, u) = if raw != 0 {
-            (cell_side(raw), cell_unit(raw))
+        let def = if raw != 0 {
+            self.unit_def_for(cell_side(raw), cell_unit(raw))
         } else {
-            (self.side, unit)
+            self.unit_def_for(self.side, unit)
         };
-        let def = self.unit_def_for(side, u);
-        let lumbering = def.is_lumbering();
-        let flurry = def.is_flurry();
-        let attack = def.attack();
-        if p != 0 {
-            if lumbering && (p & MOVED) != 0 {
-                return 0;
-            }
-            if (p & ATTACKED) != 0 && !flurry && !matches!(attack, Attack::Unsummon(k) if k > 1) {
-                return 0;
-            }
+        let is_multi = def.is_multi_attack();
+        if p != 0
+            && ((def.is_lumbering() && (p & MOVED) != 0)
+                || (!is_multi && (p & ATTACKED) != 0))
+        {
+            return 0;
         }
         if raw != 0 && self.spells_enabled {
             if let Some(sp) = self.spells.as_deref() {
                 if sp.has_any_dur {
-                    let dur = sp.unit_durs[at as usize];
-                    if !dur.is_empty() {
+                    let flags = sp.unit_durs[at as usize].flags;
+                    if (flags & (DUR_LUMBERING | DUR_ATK_MOD | DUR_FROZEN_SYM)) != 0 {
                         return remaining_attack_capacity_with_dur_cold(
-                            dur, p, lumbering, flurry, attack,
+                            sp.unit_durs[at as usize],
+                            p,
+                            def.is_lumbering(),
+                            def.is_flurry(),
+                            def.attack(),
                         );
                     }
                 }
             }
         }
-        match attack {
-            Attack::Damage(0) => 0,
-            Attack::Damage(d) if flurry => d.saturating_sub(damage_of(p)),
-            Attack::Damage(_) => u8::from(p & ATTACKED == 0),
-            Attack::Unsummon(k) => {
+        if is_multi {
+            if def.is_unsummon() {
+                let k = def.unsummon_count();
                 if k > 1 {
                     k.saturating_sub(damage_of(p))
                 } else {
-                    u8::from(p & ATTACKED == 0)
+                    u8::from((p & ATTACKED) == 0)
                 }
+            } else {
+                def.attack_dmg.saturating_sub(damage_of(p))
             }
+        } else {
+            u8::from(def.is_unsummon() || def.attack_dmg != 0)
         }
     }
 
@@ -3758,15 +4374,26 @@ impl Minions {
     /// `CriticalHit` + `last_attack_target`), using effective on-board stats (`effective_stats_at`)
     /// and exact `u16` damage (`dmg_hi`).
     fn resolve_attack(state: &mut MinionsState, from: u8, to: u8, explicit_dmg: Option<u8>) {
-        let (att_side, _) = state.piece_at(from).expect("attacker exists");
-        let (def_side, def_unit) = state.piece_at(to).expect("target exists");
+        let raw_from = state.cells[from as usize];
+        let raw_to = state.cells[to as usize];
+        if raw_from == 0 {
+            empty_cell_panic_cold("resolve_attack(attacker)");
+        }
+        if raw_to == 0 {
+            empty_cell_panic_cold("resolve_attack(target)");
+        }
+        let att_side = cell_side(raw_from);
+        let def_side = cell_side(raw_to);
+        let def_unit = cell_unit(raw_to);
         let att_stats = state.unsticky_stats_at(from);
-        let def_stats = state.unsticky_stats_at(to);
+        let def_defense = state.effective_defense_at(to);
+        let def_persistent = state.effective_persistent_at(to);
 
         let has_crit = if state.spells_enabled {
             if let Some(sp) = state.spells.as_deref_mut() {
-                if sp.crit_stacks[to as usize] > 0 {
-                    sp.crit_stacks[to as usize] -= 1;
+                let cs = &mut sp.crit_stacks[to as usize];
+                if *cs > 0 {
+                    *cs -= 1;
                     true
                 } else {
                     false
@@ -3785,7 +4412,7 @@ impl Minions {
             Attack::Damage(d) if att_stats.flurry => {
                 let spent = damage_of(prev_p);
                 let rem = d.saturating_sub(spent);
-                let tgt_rem_hp = def_stats.defense.saturating_sub(state.damage_on(to));
+                let tgt_rem_hp = def_defense.saturating_sub(state.damage_on(to));
                 let needed = if has_crit {
                     tgt_rem_hp.div_ceil(2)
                 } else {
@@ -3819,7 +4446,7 @@ impl Minions {
                 } else {
                     prev_p | ATTACKED
                 };
-                if def_stats.persistent {
+                if def_persistent {
                     (if has_crit { 2 } else { 1 }, false, next_p)
                 } else {
                     (0, true, next_p)
@@ -3831,27 +4458,18 @@ impl Minions {
         // so lethal/unsummon removals sweep `last_attack_target[from]` back to `NO_CELL`.
         // Gate on Wave-4+ spells (`active_mask & !WAVE3_SPELL_MASK != 0`) so Wave 1-3 mid-turn
         // hashes and V8 wire roundtrips stay 100% bit-identical (`#1617 M1.4`).
+        // Wave 5 `Absorb` (`game.py:7724-7806`): negates damage/unsummon AFTER spending
+        // attacker budget, setting `ATTACKED`, consuming 1 `CriticalHit`, and updating
+        // `last_attack_target`.
         if state.spells_enabled {
             if let Some(sp) = state.spells.as_deref_mut() {
                 if (sp.cold.active_mask & !WAVE3_SPELL_MASK) != 0 {
                     sp.last_attack_target[from as usize] = to;
                 }
-            }
-        }
-
-        // Wave 5 `Absorb` (`game.py:7724-7806`): negates damage/unsummon AFTER spending
-        // attacker budget, setting `ATTACKED`, consuming 1 `CriticalHit`, and updating
-        // `last_attack_target`.
-        if state.spells_enabled {
-            let absorbed = state
-                .spells
-                .as_deref_mut()
-                .is_some_and(|sp| sp.unit_durs[to as usize].pop_absorb());
-            if absorbed {
-                if let Some(sp) = state.spells.as_deref_mut() {
+                if sp.has_any_dur && sp.unit_durs[to as usize].pop_absorb() {
                     sp.refresh_has_any_dur();
+                    return;
                 }
-                return;
             }
         }
 
@@ -3869,7 +4487,7 @@ impl Minions {
         }
 
         let total = state.damage_on(to).saturating_add(damage);
-        if total < def_stats.defense {
+        if total < def_defense {
             state.set_damage_on(to, total);
             return;
         }
@@ -4829,19 +5447,52 @@ impl Minions {
             return;
         };
         sp.dmg_hi = [0; NUM_CELLS];
-        // Expire all durations cast by `side` (`game.py:9595-9599`):
+        // Expire all durations cast by `side` (`game.py:9595-9599`) in a single chunked pass:
         // friendly buffs on `side`'s units, enemy debuffs on `1 - side`'s units.
-        for i in 0..NUM_CELLS {
-            let c = state.cells[i];
-            if c == 0 {
-                sp.unit_durs[i] = UnitDur::EMPTY;
-            } else if cell_side(c) == side {
-                sp.unit_durs[i].clear_friendly();
-            } else {
-                sp.unit_durs[i].clear_enemy();
+        let mut any_dur = false;
+        let mut i = 0usize;
+        while i + 4 <= NUM_CELLS {
+            let w0 = unit_dur_raw_u64(&sp.unit_durs[i]);
+            let w1 = unit_dur_raw_u64(&sp.unit_durs[i + 1]);
+            let w2 = unit_dur_raw_u64(&sp.unit_durs[i + 2]);
+            let w3 = unit_dur_raw_u64(&sp.unit_durs[i + 3]);
+            if (w0 | w1 | w2 | w3) != 0 {
+                for k in 0..4usize {
+                    let idx = i + k;
+                    let d = &mut sp.unit_durs[idx];
+                    if !d.is_empty() {
+                        let c = state.cells[idx];
+                        if c == 0 {
+                            *d = UnitDur::EMPTY;
+                        } else if cell_side(c) == side {
+                            d.clear_friendly();
+                            any_dur |= !d.is_empty();
+                        } else {
+                            d.clear_enemy();
+                            any_dur |= !d.is_empty();
+                        }
+                    }
+                }
             }
+            i += 4;
         }
-        sp.refresh_has_any_dur();
+        while i < NUM_CELLS {
+            let d = &mut sp.unit_durs[i];
+            if !d.is_empty() {
+                let c = state.cells[i];
+                if c == 0 {
+                    *d = UnitDur::EMPTY;
+                } else if cell_side(c) == side {
+                    d.clear_friendly();
+                    any_dur |= !d.is_empty();
+                } else {
+                    d.clear_enemy();
+                    any_dur |= !d.is_empty();
+                }
+            }
+            i += 1;
+        }
+        sp.has_any_dur = any_dur;
         sp.blockades[side as usize] = 0;
         sp.terrain_necro_just_picked[side as usize] = false;
         sp.mana = -(sp.mana_drains[side as usize].min(127) as i8);
@@ -4933,8 +5584,11 @@ impl Minions {
                 }
                 // Auto-collapse identical 1-of-2 offer `(a, a)` if `EndPhase` was played directly.
                 let _ = sp.auto_collapse_identical_offer(side);
-                sp.clear_turn_local_grants();
-                sp.clear_turn_local_combat(true);
+                if sp.n_spawn_grants != 0 || sp.next_grant_order != 0 {
+                    sp.clear_turn_local_grants();
+                } else {
+                    sp.turn_spawn_grant = 0;
+                }
                 sp.terrain_necro_just_picked[side as usize] = false;
             }
         }
@@ -5006,8 +5660,11 @@ impl Minions {
                     c.deck_counts[b.index()] = c.deck_counts[b.index()].saturating_add(1);
                     c.offered = None;
                 }
-                sp.clear_turn_local_grants();
-                sp.clear_turn_local_combat(true);
+                if sp.n_spawn_grants != 0 || sp.next_grant_order != 0 {
+                    sp.clear_turn_local_grants();
+                } else {
+                    sp.turn_spawn_grant = 0;
+                }
                 sp.terrain_necro_just_picked[side as usize] = false;
             }
         }
@@ -5128,16 +5785,29 @@ impl Minions {
             let mut n_cands = 0usize;
             let mut total_strikes = 0usize;
             let mut any_final_chip = false;
-            for from in cells(sim.side_bb(sim.side)) {
-                let Some((_, att_u)) = sim.piece_at(from) else {
-                    continue;
-                };
-                let cap = usize::from(sim.remaining_attack_capacity(from, att_u));
-                if cap == 0 {
+            let in_range = sim.side_bb(sim.side) & attack_ring(target, sim.max_range());
+            for from in cells(in_range) {
+                let p = sim.pstate[from as usize];
+                if (p & EXHAUSTED) != 0 {
                     continue;
                 }
                 let att_st = sim.unsticky_stats_at(from);
                 if dist(from, target) > u32::from(att_st.range) {
+                    continue;
+                }
+                if att_st.lumbering && (p & MOVED) != 0 {
+                    continue;
+                }
+                let cap = match att_st.attack {
+                    Attack::Damage(0) => 0,
+                    Attack::Damage(d) if att_st.flurry => {
+                        usize::from(d.saturating_sub(damage_of(p)))
+                    }
+                    Attack::Damage(_) => usize::from((p & ATTACKED) == 0),
+                    Attack::Unsummon(k) if k > 1 => usize::from(k.saturating_sub(damage_of(p))),
+                    Attack::Unsummon(_) => usize::from((p & ATTACKED) == 0),
+                };
+                if cap == 0 {
                     continue;
                 }
                 if !sim.taunt_allows(from, target) {
@@ -5214,6 +5884,24 @@ impl Minions {
                 && (total_strikes <= usize::from(abs_cnt) || !any_final_chip)
             {
                 return false;
+            }
+            // Fast leaf exit: when `abs_cnt == 0` and `target` is the last unchipped enemy in
+            // `need`, the minimum-priority candidate is guaranteed non-lethal and chips `target`
+            // directly without cloning `MinionsState`.
+            if abs_cnt == 0
+                && need.iter().filter(|&&t| sim.damage_on(t) == 0).count() == 1
+            {
+                let &(_, from, explicit_dmg) = cands[..n_cands].iter().min().unwrap();
+                let mv = match explicit_dmg {
+                    Some(dmg) => MinionsMove::AttackSplit {
+                        from,
+                        to: target,
+                        dmg,
+                    },
+                    None => MinionsMove::Attack { from, to: target },
+                };
+                out.push(mv);
+                return true;
             }
             cands[..n_cands].sort_unstable();
 
@@ -5778,19 +6466,33 @@ impl Game for Minions {
                 {
                     return false;
                 }
-                let Some((s, _)) = state.piece_at(from) else {
+                let raw = state.cells[from as usize];
+                if raw == 0 || cell_side(raw) != state.side || !state.can_move_piece(from) {
                     return false;
-                };
-                if s != state.side || !state.can_move_piece(from) {
-                    return false;
+                }
+                if !state.has_any_terrain_or_blockade() {
+                    let (speed, flying) =
+                        state.effective_speed_flying_at(from, state.side, cell_unit(raw));
+                    let d = dist(from, to);
+                    if d == 0 || d > u32::from(speed) {
+                        return false;
+                    }
+                    if flying {
+                        return true;
+                    }
+                    if has(state.water, to) {
+                        return false;
+                    }
+                    if d == 1 {
+                        return true;
+                    }
+                    let pass = FULL & !(state.side_bb(1 - state.side) | state.water);
+                    return has(reachable(bit(from), speed, pass), to);
                 }
                 let st = state.effective_stats_at(from);
                 let d = dist(from, to);
                 if d == 0 || d > u32::from(st.speed) {
                     return false;
-                }
-                if st.flying && !state.has_any_terrain_or_blockade() {
-                    return true;
                 }
                 let blocked = state.blocked_enter_bb_for_stats(&st);
                 if has(blocked, to) {
@@ -5813,36 +6515,77 @@ impl Game for Minions {
             }
             MinionsMove::Attack { from, to } => {
                 let (from, to) = (*from, *to);
-                state.phase == PHASE_ATTACK
-                    && (from as usize) < NUM_CELLS
-                    && (to as usize) < NUM_CELLS
-                    && (state.pstate[from as usize] & EXHAUSTED) == 0
-                    && matches!(state.piece_at(from), Some((s, u)) if s == state.side
-                        && matches!(state.piece_at(to), Some((es, _)) if es != state.side)
-                        && state.can_attack_piece(from, u)
-                        && dist(from, to) <= u32::from(state.unsticky_stats_at(from).range)
-                        && !state.is_force_backed(to)
-                        && state.taunt_allows(from, to))
+                if state.phase != PHASE_ATTACK
+                    || (from as usize) >= NUM_CELLS
+                    || (to as usize) >= NUM_CELLS
+                    || (state.pstate[from as usize] & EXHAUSTED) != 0
+                {
+                    return false;
+                }
+                let raw_from = state.cells[from as usize];
+                let raw_to = state.cells[to as usize];
+                if raw_from == 0 || raw_to == 0 {
+                    return false;
+                }
+                let s = cell_side(raw_from);
+                if s != state.side || cell_side(raw_to) == s {
+                    return false;
+                }
+                let u = cell_unit(raw_from);
+                let mut range = state.unit_def_for(s, u).range;
+                if state.spells_enabled {
+                    if let Some(sp) = state.spells.as_deref() {
+                        if sp.has_any_dur
+                            && (sp.unit_durs[from as usize].flags & DUR_SHACKLE) != 0
+                        {
+                            range = range.min(1);
+                        }
+                    }
+                }
+                dist(from, to) <= u32::from(range)
+                    && state.can_attack_piece(from, u)
+                    && !state.is_force_backed(to)
+                    && state.taunt_allows(from, to)
             }
             MinionsMove::AttackSplit { from, to, dmg } => {
-                state.phase == PHASE_ATTACK
-                    && (*from as usize) < NUM_CELLS
-                    && (*to as usize) < NUM_CELLS
-                    && *dmg >= 1
-                    && matches!(state.piece_at(*from), Some((s, u)) if s == state.side && {
-                        let st = state.unsticky_stats_at(*from);
-                        st.flurry
-                            && matches!(st.attack, Attack::Damage(_))
-                            && *dmg <= state.remaining_attack_capacity(*from, u)
-                            && matches!(state.piece_at(*to), Some((es, _)) if es != state.side)
-                            && dist(*from, *to) <= u32::from(st.range)
-                            && !state.is_force_backed(*to)
-                            && state.taunt_allows(*from, *to)
-                    })
+                let (from, to, dmg) = (*from, *to, *dmg);
+                if state.phase != PHASE_ATTACK
+                    || (from as usize) >= NUM_CELLS
+                    || (to as usize) >= NUM_CELLS
+                    || dmg < 1
+                {
+                    return false;
+                }
+                let p = state.pstate[from as usize];
+                if (p & EXHAUSTED) != 0 {
+                    return false;
+                }
+                let raw_from = state.cells[from as usize];
+                let raw_to = state.cells[to as usize];
+                if raw_from == 0 || raw_to == 0 {
+                    return false;
+                }
+                let s = cell_side(raw_from);
+                if s != state.side || cell_side(raw_to) == s {
+                    return false;
+                }
+                let st = state.unsticky_stats_at(from);
+                let rem_cap = if !st.flurry || (st.lumbering && (p & MOVED) != 0) {
+                    0
+                } else if let Attack::Damage(d) = st.attack {
+                    d.saturating_sub(damage_of(p))
+                } else {
+                    0
+                };
+                dmg <= rem_cap
+                    && dist(from, to) <= u32::from(st.range)
+                    && !state.is_force_backed(to)
+                    && state.taunt_allows(from, to)
             }
             MinionsMove::Buy(unit) => {
                 state.can_buy(state.side, *unit)
-                    && state.money[state.side as usize] >= state.buyable_stats(*unit).cost
+                    && state.money[state.side as usize]
+                        >= u16::from(state.roster.non_necro_def(*unit).cost)
             }
             MinionsMove::Spawn { unit, at } => {
                 let at = *at;
@@ -5871,23 +6614,25 @@ impl Game for Minions {
                     if c != 0
                         && cell_side(c) == side
                         && (state.pstate[n as usize] & EXHAUSTED) == 0
-                        && state.unsticky_stats_at(n).spawn
+                        && state.has_spawn_at(n, side, cell_unit(c))
                     {
                         return true;
                     }
                 }
                 if state.spells_enabled {
                     if let Some(sp) = state.spells.as_deref() {
-                        for g in sp.spawn_grants_slice() {
-                            let gc = g.cell as usize;
-                            if gc < NUM_CELLS
-                                && state.cells[gc] != 0
-                                && cell_side(state.cells[gc]) == side
-                                && (state.pstate[gc] & EXHAUSTED) == 0
-                            {
-                                let r = (g.reach as usize).min(2);
-                                if r > 0 && has(REACH_BALL[gc][r] & !bit(g.cell), at) {
-                                    return true;
+                        if sp.n_spawn_grants != 0 {
+                            for g in sp.spawn_grants_slice() {
+                                let gc = g.cell as usize;
+                                if gc < NUM_CELLS
+                                    && state.cells[gc] != 0
+                                    && cell_side(state.cells[gc]) == side
+                                    && (state.pstate[gc] & EXHAUSTED) == 0
+                                {
+                                    let r = (g.reach as usize).min(2);
+                                    if r > 0 && has(REACH_BALL[gc][r] & !bit(g.cell), at) {
+                                        return true;
+                                    }
                                 }
                             }
                         }
@@ -9842,21 +10587,23 @@ mod spell_wave1_tests {
 
     use crate::bitboard::{bit, cells, dilate, has, Bb};
     use crate::game::{
-        encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MAX_CYCLE, MOVED,
-        PHASE_ATTACK, PHASE_SETTLE, PHASE_SPAWN, REACH_BALL, SPELL_WIRE_VERSION_V1,
-        SPELL_WIRE_VERSION_V2, STATE_BYTES_V7,
+        cell_side, cell_unit, encode_cell, net_worth, Minions, MinionsMove, MinionsState, ATTACKED,
+        EXHAUSTED, MAX_CYCLE, MOVED, PHASE_ATTACK, PHASE_SETTLE, PHASE_SPAWN, REACH_BALL,
+        SPELL_WIRE_VERSION_V1, SPELL_WIRE_VERSION_V2, STATE_BYTES_V5, STATE_BYTES_V7,
     };
     use crate::map::{dist, idx, rot, DEFAULT_GRAVEYARD_BB, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::spells::{
-        multiset_total, SpawnGrant, SpellId, UnitDur, FULL_46_SPELL_MASK, NUM_SPELLS, WAVE1_SPELLS,
-        WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK, WAVE4_SPELL_MASK, WAVE5_SPELL_MASK,
-        WAVE6_SPELL_MASK, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
+        multiset_total, ObservableSpellView, SpawnGrant, SpellId, UnitDur, FULL_46_SPELL_MASK,
+        NUM_SPELLS, WAVE1_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
+        WAVE4_SPELL_MASK, WAVE5_SPELL_MASK, WAVE6_SPELL_MASK, WILD_CARD_MODE_DAMAGE,
+        WILD_CARD_MODE_UNSUMMON,
     };
     use crate::units::{
-        Attack, TerrainKind, Unit, UnitDef, UnitTable, ADV_NECROS_FULL, ALL_ADV_NECROS_WAVE1_MASK,
-        ALL_ADV_NECROS_WAVE3_MASK, CATALOG_SPELLS_WAVE3, CAT_GARGOYLE, CAT_SORCERER,
-        CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON, CLASSIC_WARG, MAX_ROSTER_SLOTS,
-        NECRO_ARCANE, NECRO_BASIC, NECRO_MANA, NECRO_TERRAIN, NUM_UNITS,
+        Attack, TerrainKind, Unit, UnitDef, UnitStats, UnitTable, ADV_NECROS_FULL,
+        ALL_ADV_NECROS_WAVE1_MASK, ALL_ADV_NECROS_WAVE3_MASK, BUYABLE, CATALOG_SPELLS_WAVE3,
+        CAT_GARGOYLE, CAT_SORCERER, CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON,
+        CLASSIC_WARG, MAX_ROSTER_SLOTS, NECRO_ARCANE, NECRO_BASIC, NECRO_MANA, NECRO_TERRAIN,
+        NUM_UNITS,
     };
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
@@ -13424,6 +14171,508 @@ mod spell_wave1_tests {
             old_ns / reps as f64,
             new_ns / reps as f64,
             old_ns / new_ns.max(1.0)
+        );
+    }
+
+    #[test]
+    fn w38_game_hotspots_diff_and_bench() {
+        let defs = [
+            CLASSIC_SKELETON,
+            CLASSIC_SERPENT,
+            CLASSIC_WARG,
+            CLASSIC_GHOST.with_ward(true),
+            CAT_SORCERER,
+            CAT_GARGOYLE.with_ward(true),
+            UnitDef::new(4, 2, 3, 4, 2, 2, false, false, false, false).with_keywords(true, true),
+        ];
+        let table = UnitTable::from_slice(&defs);
+        let avail = table.all_buyable_mask();
+        let all_durs = [
+            SpellId::Shield,
+            SpellId::Protection,
+            SpellId::Persistent,
+            SpellId::Weaken,
+            SpellId::Nerf,
+            SpellId::RayOfEnfeeblement,
+            SpellId::FreezeRay,
+            SpellId::Lumbering,
+            SpellId::Shackle,
+            SpellId::WingClip,
+            SpellId::Taunt,
+            SpellId::Sticky,
+            SpellId::Absorb,
+            SpellId::Undying,
+            SpellId::SoulCatcher,
+            SpellId::ImpendingDoom,
+        ];
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x38_6A3E_7E57_u64);
+
+        // 1. Differential parity across 600 randomized board10 states (spell-less, has_any_dur=false,
+        //    has_any_dur=true with all durations/auras/terrains/blockades/spawn grants/crit/last_atk).
+        let mut checked_states = 0usize;
+        let mut checked_moves = 0usize;
+        for trial in 0..600usize {
+            let spells_on = (trial % 6) != 0;
+            let want_durs = spells_on && (trial % 3) != 0;
+            let n0 = if trial % 4 == 0 {
+                NECRO_BASIC
+            } else {
+                ADV_NECROS_FULL[rng.gen_range(0..ADV_NECROS_FULL.len())]
+            };
+            let n1 = if trial % 5 == 0 {
+                NECRO_BASIC
+            } else {
+                ADV_NECROS_FULL[rng.gen_range(0..ADV_NECROS_FULL.len())]
+            };
+            let mut s = MinionsState::with_bid(rng.gen_range(-3..=5))
+                .with_roster(table, [avail, avail])
+                .with_necros([n0, n1]);
+            if spells_on {
+                s = s.with_spells(FULL_46_SPELL_MASK, (trial & 1) == 0, 0x9000 + trial as u64);
+            }
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.side = (trial & 1) as u8;
+            s.phase = if trial % 3 == 0 { PHASE_SPAWN } else { PHASE_ATTACK };
+            s.spawn_locked = false;
+            s.turn = rng.gen_range(1..12);
+            s.money = [rng.gen_range(0..=15), rng.gen_range(0..=15)];
+            for sd in 0..2 {
+                for slot in 0..=defs.len() {
+                    s.reinforcements[sd][slot] = rng.gen_range(0..=2);
+                }
+            }
+            // Place both necromancers + 10..16 units.
+            let nc0 = rng.gen_range(0..NUM_CELLS as u8);
+            let mut nc1 = rng.gen_range(0..NUM_CELLS as u8);
+            while nc1 == nc0 {
+                nc1 = rng.gen_range(0..NUM_CELLS as u8);
+            }
+            s.cells[nc0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[nc1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            let n_units = rng.gen_range(10..=16);
+            for _ in 0..n_units {
+                let c = rng.gen_range(0..NUM_CELLS as u8);
+                if s.cells[c as usize] != 0 {
+                    continue;
+                }
+                let sd = rng.gen_range(0..2u8);
+                let u = if rng.gen_range(0..4) == 0 {
+                    Unit::ZOMBIE
+                } else {
+                    Unit::slot(rng.gen_range(0..defs.len() as u8))
+                };
+                s.cells[c as usize] = encode_cell(sd, u);
+                if sd == s.side {
+                    let mut p = 0u8;
+                    if rng.gen_range(0..4) == 0 {
+                        p |= MOVED;
+                    }
+                    if rng.gen_range(0..4) == 0 {
+                        p |= ATTACKED;
+                    }
+                    if rng.gen_range(0..8) == 0 {
+                        p |= EXHAUSTED;
+                    }
+                    if s.unit_def_for(sd, u).is_multi_attack() && (p & ATTACKED) != 0 {
+                        p |= rng.gen_range(1..=2u8) << 3;
+                    }
+                    s.pstate[c as usize] = p;
+                } else if rng.gen_range(0..4) == 0 {
+                    let dmg = rng.gen_range(1..=3u16);
+                    s.set_damage_on(c, dmg);
+                }
+            }
+            if spells_on {
+                let occ: Vec<(u8, UnitStats)> = cells(s.side_bb(0) | s.side_bb(1))
+                    .map(|c| {
+                        let raw = s.cells[c as usize];
+                        (c, s.stats_for(cell_side(raw), cell_unit(raw)))
+                    })
+                    .collect();
+                if let Some(sp) = s.spells.as_deref_mut() {
+                    sp.mana = rng.gen_range(-2..=5);
+                    if rng.gen_range(0..3) == 0 {
+                        let tk = rng.gen_range(0..4);
+                        let tc = rng.gen_range(0..NUM_CELLS as u8);
+                        if s.cells[tc as usize] == 0 {
+                            sp.terrains[tk] = tc;
+                        }
+                    }
+                    if rng.gen_range(0..4) == 0 {
+                        let bc = rng.gen_range(0..NUM_CELLS as u8);
+                        if s.cells[bc as usize] == 0 {
+                            sp.blockades[rng.gen_range(0..2)] |= bit(bc);
+                        }
+                    }
+                    if rng.gen_range(0..4) == 0 && !occ.is_empty() {
+                        let c = occ[rng.gen_range(0..occ.len())].0;
+                        sp.turn_spawn_grant |= bit(c);
+                    }
+                    if rng.gen_range(0..4) == 0 && !occ.is_empty() {
+                        let c = occ[rng.gen_range(0..occ.len())].0;
+                        let _ = sp.push_spawn_grant(c, rng.gen_range(1..=2));
+                    }
+                    if rng.gen_range(0..3) == 0 && !occ.is_empty() {
+                        let c = occ[rng.gen_range(0..occ.len())].0;
+                        sp.crit_stacks[c as usize] = rng.gen_range(1..=2);
+                    }
+                    if rng.gen_range(0..3) == 0 && occ.len() >= 2 {
+                        let f = occ[rng.gen_range(0..occ.len())].0;
+                        let t = occ[rng.gen_range(0..occ.len())].0;
+                        sp.last_attack_target[f as usize] = t;
+                    }
+                    if rng.gen_range(0..4) == 0 && !occ.is_empty() {
+                        let c = occ[rng.gen_range(0..occ.len())].0;
+                        sp.force_backed |= bit(c);
+                    }
+                    if want_durs {
+                        for &(c, base) in &occ {
+                            if rng.gen_range(0..3) == 0 {
+                                for _ in 0..rng.gen_range(1..=3) {
+                                    let dur_sp = all_durs[rng.gen_range(0..all_durs.len())];
+                                    sp.unit_durs[c as usize].apply_spell(&base, dur_sp);
+                                }
+                            }
+                        }
+                        sp.refresh_has_any_dur();
+                    }
+                }
+            }
+            checked_states += 1;
+
+            // Verify `net_worth` against naive scalar reference.
+            for sd in 0..2u8 {
+                let mut ref_nw = u32::from(s.money[sd as usize]);
+                for &c in &s.cells {
+                    if c != 0 && cell_side(c) == sd {
+                        ref_nw += u32::from(s.stats_for(sd, cell_unit(c)).cost);
+                    }
+                }
+                for (slot, &n) in s.reinforcements[sd as usize].iter().enumerate() {
+                    ref_nw += u32::from(n) * u32::from(s.buyable_stats(BUYABLE[slot]).cost);
+                }
+                assert_eq!(net_worth(&s, sd), ref_nw, "net_worth mismatch trial={trial}");
+            }
+
+            // Verify `spawn_bb` against naive scalar reference.
+            for sd in 0..2u8 {
+                let (mut from, mut empty) = (0 as Bb, 0 as Bb);
+                for (i, &c) in s.cells.iter().enumerate() {
+                    if c == 0 {
+                        empty |= bit(i as u8);
+                    } else if cell_side(c) == sd
+                        && s.effective_stats_at(i as u8).spawn
+                        && (s.pstate[i] & EXHAUSTED) == 0
+                    {
+                        from |= bit(i as u8);
+                    }
+                }
+                let mut ref_sp = dilate(from) & empty;
+                if s.spells_enabled {
+                    if let Some(sp) = s.spells.as_deref() {
+                        for g in sp.spawn_grants_slice() {
+                            let gc = g.cell as usize;
+                            if gc < NUM_CELLS
+                                && s.cells[gc] != 0
+                                && cell_side(s.cells[gc]) == sd
+                                && (s.pstate[gc] & EXHAUSTED) == 0
+                            {
+                                let r = (g.reach as usize).min(2);
+                                if r > 0 {
+                                    ref_sp |= (REACH_BALL[gc][r] & !bit(g.cell)) & empty;
+                                }
+                            }
+                        }
+                    }
+                }
+                ref_sp &= !s.all_blockades();
+                assert_eq!(s.spawn_bb(sd), ref_sp, "spawn_bb mismatch trial={trial}");
+            }
+
+            // Verify `obs_hash` vs ObservableSpellView reference, `pos_key`, `key`, `encode_v5_into`, `clone`, `clone_from`.
+            let c1 = s.clone();
+            assert_eq!(c1, s);
+            let mut c2 = MinionsState::default().with_spells(FULL_46_SPELL_MASK, true, 123);
+            c2.clone_from(&s);
+            assert_eq!(c2, s);
+            if spells_on {
+                let (mut a_ref, mut b_ref) = s.hash_v5_lanes(false, true);
+                if let Some(obs) = s.observable_spell_view() {
+                    obs.mix_into_hash(&mut a_ref, &mut b_ref);
+                }
+                if let Some(sp) = s.spells.as_deref() {
+                    for (i, &d) in sp.dmg_hi.iter().enumerate() {
+                        if d != 0 {
+                            let w = (u64::from(d) << 16) | (i as u64) | (1u64 << 48);
+                            a_ref = (a_ref ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
+                            b_ref = (b_ref ^ w.rotate_left(29))
+                                .wrapping_mul(0x4cf5ad432745937f)
+                                .rotate_left(27);
+                        }
+                    }
+                }
+                let fmix = |mut k: u64| {
+                    k ^= k >> 33;
+                    k = k.wrapping_mul(0xff51afd7ed558ccd);
+                    k ^= k >> 33;
+                    k = k.wrapping_mul(0xc4ceb9fe1a85ec53);
+                    k ^ (k >> 33)
+                };
+                let exp_obs = ((fmix(a_ref ^ b_ref.rotate_left(17)) as u128) << 64)
+                    | (fmix(b_ref ^ (STATE_BYTES_V7 as u64)) as u128);
+                assert_eq!(s.obs_hash(), exp_obs, "obs_hash mismatch trial={trial}");
+                assert_eq!(s.pos_key(), exp_obs, "pos_key mismatch trial={trial}");
+                assert_eq!(
+                    ObservableSpellView::from_spell_state(s.spells.as_deref().unwrap(), s.side),
+                    s.observable_spell_view().unwrap()
+                );
+            }
+            let mut v5_buf = [0u8; STATE_BYTES_V5];
+            s.encode_v5_into(&mut v5_buf);
+            assert_eq!(v5_buf.as_slice(), s.encode_state_v5().as_slice());
+            assert_eq!(c1.key(), s.key());
+            assert_eq!(c2.pos_key(), s.pos_key());
+            assert_eq!(c2.spawn_phase_key(), s.spawn_phase_key());
+
+            // Verify `move_reach_raw`, `post_fates_move_stats_at`, `is_legal`, `apply_in_place` on sampled legal moves.
+            let staying_enemies = s.side_bb(1 - s.side);
+            for c in cells(s.side_bb(0) | s.side_bb(1)) {
+                let reach = s.move_reach_raw(c);
+                assert_eq!(
+                    reach & s.empty_bb(),
+                    s.move_target_bb(c),
+                    "move_reach_raw mismatch trial={trial} cell={c}"
+                );
+                let pf = s.post_fates_move_stats_at(c, staying_enemies);
+                let mut ref_pf = s.unsticky_stats_at(c);
+                if s.spells_enabled && !ref_pf.necromancer {
+                    if let Some(sp) = s.spells.as_deref() {
+                        for &nb in &NEIGHBORS[c as usize] {
+                            if nb != NO_CELL && has(staying_enemies, nb) {
+                                let d = sp.unit_durs[nb as usize];
+                                if d.has_sticky() && !d.has_undying() {
+                                    ref_pf.speed = 0;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(pf, ref_pf, "post_fates_move_stats_at mismatch trial={trial} cell={c}");
+            }
+
+            let mvs = Minions::legal_moves(&s);
+            let mut scratch = s.clone();
+            for mv in mvs.iter().take(12) {
+                assert!(Minions::is_legal(&s, mv), "is_legal false on legal move {mv:?}");
+                let via_apply = Minions::apply(&s, mv);
+                scratch.clone_from(&s);
+                scratch.apply_in_place(mv);
+                assert_eq!(scratch, via_apply, "apply_in_place mismatch on {mv:?}");
+                checked_moves += 1;
+            }
+            // Test EndPhase transition too (exercises start_turn_spells / end_turn).
+            if Minions::is_legal(&s, &MinionsMove::EndPhase) {
+                let via_apply = Minions::apply(&s, &MinionsMove::EndPhase);
+                scratch.clone_from(&s);
+                scratch.apply_in_place(&MinionsMove::EndPhase);
+                assert_eq!(scratch, via_apply);
+            }
+        }
+        assert_eq!(checked_states, 600);
+        assert!(checked_moves > 3_000);
+
+        // 2. Microbenchmarks covering ALL targeted game.rs hotspots on realistic board10 spell states.
+        let mut s_nodur = MinionsState::with_bid(0)
+            .with_roster(table, [avail, avail])
+            .with_necros([NECRO_ARCANE, NECRO_MANA])
+            .with_spells(FULL_46_SPELL_MASK, true, 0xB34C_0001);
+        s_nodur.turn = 4;
+        s_nodur.spawn_locked = false;
+        s_nodur.phase = PHASE_ATTACK;
+        // Add a few extra units across the board for realistic midgame density.
+        let extra = [
+            (idx(3, 3), 0u8, Unit::slot(0)),
+            (idx(4, 3), 0u8, Unit::slot(2)),
+            (idx(4, 4), 0u8, Unit::slot(4)),
+            (idx(5, 4), 1u8, Unit::slot(1)),
+            (idx(5, 5), 1u8, Unit::slot(3)),
+            (idx(6, 5), 1u8, Unit::slot(5)),
+        ];
+        for (c, sd, u) in extra {
+            s_nodur.cells[c as usize] = encode_cell(sd, u);
+        }
+        let mut s_dur = s_nodur.clone();
+        if let Some(sp) = s_dur.spells.as_deref_mut() {
+            let st_a = s_nodur.stats_for(0, Unit::slot(0));
+            let st_b = s_nodur.stats_for(1, Unit::slot(1));
+            sp.unit_durs[idx(3, 3) as usize].apply_spell(&st_a, SpellId::Shield);
+            sp.unit_durs[idx(5, 4) as usize].apply_spell(&st_b, SpellId::Sticky);
+            sp.unit_durs[idx(5, 5) as usize].apply_spell(&st_b, SpellId::Absorb);
+            sp.unit_durs[idx(6, 5) as usize].apply_spell(&st_b, SpellId::ImpendingDoom);
+            sp.has_any_dur = true;
+        }
+        let occ: Vec<(u8, Unit)> = cells(s_dur.side_bb(0) | s_dur.side_bb(1))
+            .map(|c| (c, s_dur.piece_at(c).unwrap().1))
+            .collect();
+        let staying_en = s_dur.side_bb(1);
+
+        let mut acc = 0u64;
+        let reps_fast = 40_000usize;
+        let reps_med = 10_000usize;
+
+        let t = Instant::now();
+        for _ in 0..reps_fast {
+            for &(c, _) in &occ {
+                acc = acc.wrapping_add(u64::from(black_box(s_nodur.effective_stats_at(black_box(c))).speed));
+            }
+        }
+        let eff_nodur_ns = t.elapsed().as_nanos() as f64 / (reps_fast * occ.len()) as f64;
+
+        let t = Instant::now();
+        for _ in 0..reps_fast {
+            for &(c, _) in &occ {
+                acc = acc.wrapping_add(u64::from(black_box(s_dur.effective_stats_at(black_box(c))).speed));
+            }
+        }
+        let eff_dur_ns = t.elapsed().as_nanos() as f64 / (reps_fast * occ.len()) as f64;
+
+        let t = Instant::now();
+        for _ in 0..reps_fast {
+            for &(c, _) in &occ {
+                acc = acc.wrapping_add(u64::from(black_box(s_dur.unsticky_stats_at(black_box(c))).defense));
+            }
+        }
+        let unsticky_ns = t.elapsed().as_nanos() as f64 / (reps_fast * occ.len()) as f64;
+
+        let t = Instant::now();
+        for _ in 0..reps_fast {
+            for &(c, _) in &occ {
+                acc = acc.wrapping_add(u64::from(black_box(s_dur.post_fates_move_stats_at(black_box(c), black_box(staying_en))).speed));
+            }
+        }
+        let pf_ns = t.elapsed().as_nanos() as f64 / (reps_fast * occ.len()) as f64;
+
+        let t = Instant::now();
+        for _ in 0..reps_fast {
+            for &(c, u) in &occ {
+                acc = acc.wrapping_add(u64::from(black_box(s_dur.remaining_attack_capacity(black_box(c), black_box(u)))));
+            }
+        }
+        let rem_cap_ns = t.elapsed().as_nanos() as f64 / (reps_fast * occ.len()) as f64;
+
+        let t = Instant::now();
+        for _ in 0..reps_med {
+            let c = black_box(&s_dur).clone();
+            acc = acc.wrapping_add(u64::from(black_box(c.ply)));
+        }
+        let clone_ns = t.elapsed().as_nanos() as f64 / reps_med as f64;
+
+        let mut dst = s_nodur.clone();
+        let t = Instant::now();
+        for _ in 0..reps_med {
+            dst.clone_from(black_box(&s_dur));
+            acc = acc.wrapping_add(u64::from(black_box(dst.ply)));
+        }
+        let clone_from_ns = t.elapsed().as_nanos() as f64 / reps_med as f64;
+
+        let t = Instant::now();
+        for _ in 0..reps_med {
+            acc = acc.wrapping_add(black_box(s_dur.obs_hash()) as u64);
+        }
+        let obs_hash_ns = t.elapsed().as_nanos() as f64 / reps_med as f64;
+
+        let t = Instant::now();
+        for _ in 0..reps_med {
+            acc = acc.wrapping_add(black_box(s_dur.key()) as u64);
+        }
+        let key_ns = t.elapsed().as_nanos() as f64 / reps_med as f64;
+
+        let mut v5 = [0u8; STATE_BYTES_V5];
+        let t = Instant::now();
+        for _ in 0..reps_med {
+            black_box(&s_dur).encode_v5_into(black_box(&mut v5));
+            acc = acc.wrapping_add(u64::from(black_box(v5[STATE_BYTES_V5 - 1])));
+        }
+        let enc_v5_ns = t.elapsed().as_nanos() as f64 / reps_med as f64;
+
+        let t = Instant::now();
+        for _ in 0..reps_fast {
+            acc = acc.wrapping_add(u64::from(black_box(net_worth(black_box(&s_dur), 0))));
+        }
+        let nw_ns = t.elapsed().as_nanos() as f64 / reps_fast as f64;
+
+        let t = Instant::now();
+        for _ in 0..reps_fast {
+            acc = acc.wrapping_add(black_box(s_dur.spawn_bb(0)) as u64);
+        }
+        let spawn_bb_ns = t.elapsed().as_nanos() as f64 / reps_fast as f64;
+
+        let t = Instant::now();
+        for _ in 0..reps_med {
+            for &(c, _) in &occ {
+                acc = acc.wrapping_add(black_box(s_dur.move_reach_raw(black_box(c))) as u64);
+            }
+        }
+        let move_reach_ns = t.elapsed().as_nanos() as f64 / (reps_med * occ.len()) as f64;
+
+        let legal_sample: Vec<MinionsMove> = Minions::legal_moves(&s_dur)
+            .into_iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    MinionsMove::Move { .. }
+                        | MinionsMove::Attack { .. }
+                        | MinionsMove::Buy(_)
+                        | MinionsMove::EndPhase
+                )
+            })
+            .take(16)
+            .collect();
+        let t = Instant::now();
+        for _ in 0..reps_med {
+            for mv in &legal_sample {
+                acc = acc.wrapping_add(u64::from(black_box(Minions::is_legal(black_box(&s_dur), black_box(mv)))));
+            }
+        }
+        let is_legal_ns = t.elapsed().as_nanos() as f64 / (reps_med * legal_sample.len().max(1)) as f64;
+
+        let mut s_turn = s_dur.clone();
+        s_turn.phase = PHASE_SPAWN;
+        let mut s_tmp = s_turn.clone();
+        let t = Instant::now();
+        for _ in 0..reps_med {
+            s_tmp.clone_from(&s_turn);
+            s_tmp.apply_in_place(&MinionsMove::EndPhase);
+            acc = acc.wrapping_add(u64::from(black_box(s_tmp.turn)));
+        }
+        let end_turn_ns = t.elapsed().as_nanos() as f64 / reps_med as f64;
+
+        let mut s_clr = s_dur.clone();
+        let t = Instant::now();
+        for _ in 0..reps_fast {
+            s_clr.clear_cell_spell_state(black_box(idx(4, 4)));
+            acc = acc.wrapping_add(u64::from(black_box(s_clr.ply)));
+        }
+        let clear_spell_ns = t.elapsed().as_nanos() as f64 / reps_fast as f64;
+
+        let doom_targets = [idx(5, 5), idx(6, 5)];
+        let t = Instant::now();
+        for _ in 0..reps_med {
+            let res = black_box(Minions::choose_doom_chips(black_box(&s_dur), black_box(&doom_targets)));
+            acc = acc.wrapping_add(u64::from(res.is_some()));
+        }
+        let doom_ns = t.elapsed().as_nanos() as f64 / reps_med as f64;
+
+        black_box(acc);
+        eprintln!(
+            "[w38_game_bench] eff_nodur={eff_nodur_ns:.2}ns eff_dur={eff_dur_ns:.2}ns unsticky={unsticky_ns:.2}ns \
+             post_fates={pf_ns:.2}ns rem_cap={rem_cap_ns:.2}ns | clone={clone_ns:.1}ns clone_from={clone_from_ns:.1}ns | \
+             obs_hash={obs_hash_ns:.1}ns key={key_ns:.1}ns enc_v5={enc_v5_ns:.1}ns | \
+             nw={nw_ns:.2}ns spawn_bb={spawn_bb_ns:.2}ns move_reach={move_reach_ns:.2}ns is_legal={is_legal_ns:.2}ns | \
+             end_turn={end_turn_ns:.1}ns clear_spell={clear_spell_ns:.2}ns doom_chips={doom_ns:.1}ns"
         );
     }
 }

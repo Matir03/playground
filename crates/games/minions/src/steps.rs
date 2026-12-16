@@ -38,7 +38,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::ptr::{addr_of_mut, drop_in_place, eq as ptr_eq};
 use std::rc::Rc;
-use std::slice::from_raw_parts;
+use std::slice::{from_raw_parts, from_raw_parts_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -118,7 +118,7 @@ use crate::turn::{
     N_MOVE_CHOICES, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{
-    Attack, NecroSpec, TerrainKind, Unit, UnitStats, ADV_NECRO_FULL_NAMES, BUYABLE,
+    Attack, NecroSpec, RosterRef, TerrainKind, Unit, UnitStats, ADV_NECRO_FULL_NAMES, BUYABLE,
     LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, NECRO_BASIC, NUM_TERRAINS, NUM_UNITS,
 };
 use playground_core::Game;
@@ -2070,8 +2070,8 @@ pub(crate) fn can_possibly_kill_necro_spells(base: &MinionsState, necro_cell: us
         return true;
     }
     let me = base.side;
-    let clearable_masks = terrain_clear_masks(base);
     let has_tb = base.has_any_terrain_or_blockade();
+    let mut terrain_mask_opt: Option<UnClearableTerrainMask> = None;
     let mut max_dmg = 0u32;
     for c in cells(base.side_bb(me)) {
         let Some((_, u)) = base.piece_at(c) else {
@@ -2090,8 +2090,14 @@ pub(crate) fn can_possibly_kill_necro_spells(base: &MinionsState, necro_cell: us
         } else if dist(c, e) > u32::from(st.speed) + u32::from(st.range) {
             false
         } else if has_tb || (!st.flying && base.water != 0) {
-            let pass = un_clearable_passable_bb_for_stats(base, &st, 0, clearable_masks);
-            let ends = reachable(bit(c), st.speed, pass);
+            let pass = if has_tb {
+                let tm = terrain_mask_opt
+                    .get_or_insert_with(|| UnClearableTerrainMask::new(base, terrain_clear_masks(base)));
+                tm.passable(&st, 0)
+            } else {
+                FULL & !base.water
+            };
+            let ends = fast_reachable(c, st.speed, pass);
             (ends & attack_ring(e, st.range)) != 0
         } else {
             true
@@ -8248,23 +8254,33 @@ impl StepState {
     /// `verify_moves_on_state`), `pcb_filter_parent_union_reachable_0portal`, and `pcb_feasible_tri`
     /// loops inside `settle_with_mode`. Completely cache-independent for `LATTICE_EVICT` invariance.
     fn pcb_has_at_least_two_o1_plausible(&self, ctx: &PcbCtx) -> bool {
+        static ZERO_U8_UNITS: [u8; NUM_UNITS] = [0; NUM_UNITS];
+        static ZERO_BB_UNITS: [Bb; NUM_UNITS] = [0; NUM_UNITS];
         let necro_move = self.pcb_necro_move();
         let s_mask: Bb = !byte_mask(&self.spec.spawns, 0, 0) & FULL;
-        let mut s_cnt = [0u8; NUM_UNITS];
-        let mut s_bb_by_type = [0 as Bb; NUM_UNITS];
+        let mut s_cnt_buf = MaybeUninit::<[u8; NUM_UNITS]>::uninit();
+        let mut s_bb_buf = MaybeUninit::<[Bb; NUM_UNITS]>::uninit();
         let mut active_s_types: u32 = 0;
-        for c in cells(s_mask) {
-            let code = self.spec.spawns[c as usize];
-            if (code as usize) < NUM_UNITS {
-                s_cnt[code as usize] = s_cnt[code as usize].saturating_add(1);
-                s_bb_by_type[code as usize] |= bit(c);
-                active_s_types |= 1u32 << code;
+        let (s_cnt, s_bb_by_type): (&[u8; NUM_UNITS], &[Bb; NUM_UNITS]) = if s_mask == 0 {
+            (&ZERO_U8_UNITS, &ZERO_BB_UNITS)
+        } else {
+            let sc = s_cnt_buf.write([0u8; NUM_UNITS]);
+            let sb = s_bb_buf.write([0 as Bb; NUM_UNITS]);
+            for c in cells(s_mask) {
+                let code = self.spec.spawns[c as usize];
+                if (code as usize) < NUM_UNITS {
+                    sc[code as usize] = sc[code as usize].saturating_add(1);
+                    sb[code as usize] |= bit(c);
+                    active_s_types |= 1u32 << code;
+                }
             }
-        }
+            (&*sc, &*sb)
+        };
         let parent_filter_on = pcb_parent_filter_enabled();
         let has_portal = ctx.budget.c_portal > 0 && ctx.budget.phi_budget > 0;
         let need_portal_fallback = has_portal && parent_filter_on;
-        let mut cand_0portal = [0 as Bb; NUM_UNITS];
+        let mut cand_0portal_buf = MaybeUninit::<[Bb; NUM_UNITS]>::uninit();
+        let mut cand_0portal_init = false;
         let (done_result, n_plausible_after, occupied, singleton_necro_mask) =
             with_pcb_ctx_static(ctx, |st_ctx| {
                 let mut n_plausible: usize = usize::from(pcb_done_o1_plausible_with_static(
@@ -8272,8 +8288,8 @@ impl StepState {
                     st_ctx,
                     necro_move,
                     &self.spec.spawns,
-                    &s_cnt,
-                    &s_bb_by_type,
+                    s_cnt,
+                    s_bb_by_type,
                     active_s_types,
                 ));
 
@@ -8401,6 +8417,10 @@ impl StepState {
                 let sp_raise_raw = st_ctx.sp_raise_raw;
 
                 let mut at = st_ctx.active_types_mask;
+                if need_portal_fallback && at != 0 {
+                    cand_0portal_buf.write([0 as Bb; NUM_UNITS]);
+                    cand_0portal_init = true;
+                }
                 while at != 0 {
                     let ti = at.trailing_zeros() as usize;
                     at &= at - 1;
@@ -8467,8 +8487,11 @@ impl StepState {
                     let legal_mask =
                         ctx.type_allowed_final_bb[ti] & !occupied & !singleton_necro_mask;
                     cand_bb &= legal_mask;
-                    if need_portal_fallback {
-                        cand_0portal[ti] = cand_bb;
+                    if cand_0portal_init {
+                        // SAFETY: initialized right before `while at != 0` when `cand_0portal_init` is true.
+                        unsafe {
+                            (*cand_0portal_buf.as_mut_ptr())[ti] = cand_bb;
+                        }
                     }
                     n_plausible += cand_bb.count_ones() as usize;
                     if n_plausible >= 2 {
@@ -8484,6 +8507,12 @@ impl StepState {
         let mut n_plausible = n_plausible_after;
         if need_portal_fallback {
             if let Some(pb) = pcb_portal_parent_bounds(ctx, necro_move, &self.spec.spawns) {
+                let cand_0portal: &[Bb; NUM_UNITS] = if cand_0portal_init {
+                    // SAFETY: fully written before reading when `cand_0portal_init` is true.
+                    unsafe { cand_0portal_buf.assume_init_ref() }
+                } else {
+                    &ZERO_BB_UNITS
+                };
                 for ti in 1..NUM_UNITS {
                     let legal_mask =
                         ctx.type_allowed_final_bb[ti] & !occupied & !singleton_necro_mask;
@@ -8507,6 +8536,8 @@ impl StepState {
         lazy_settle: bool,
         precomputed_witness: Option<PcbFastWitness>,
     ) -> (Vec<(u8, u8)>, Option<PcbFastWitness>, bool) {
+        static ZERO_U8_UNITS: [u8; NUM_UNITS] = [0; NUM_UNITS];
+        static ZERO_BB_UNITS: [Bb; NUM_UNITS] = [0; NUM_UNITS];
         let early = limit < usize::MAX;
         let necro_move = self.pcb_necro_move();
         let mut out = if lazy_pcb || early {
@@ -8518,24 +8549,31 @@ impl StepState {
 
         // Hoist board invariants once per `PostCombatBoard` node via SIMD non-zero scan.
         let s_mask: Bb = !byte_mask(&self.spec.spawns, 0, 0) & FULL;
-        let mut s_cnt = [0u8; NUM_UNITS];
-        let mut s_bb_by_type = [0 as Bb; NUM_UNITS];
+        let mut s_cnt_buf = MaybeUninit::<[u8; NUM_UNITS]>::uninit();
+        let mut s_bb_buf = MaybeUninit::<[Bb; NUM_UNITS]>::uninit();
         let mut active_s_types: u32 = 0;
         let mut only_forced_spawns = true;
-        for c in cells(s_mask) {
-            let ci = c as usize;
-            let code = self.spec.spawns[ci];
-            let b = bit(c);
-            if (code as usize) < NUM_UNITS {
-                s_cnt[code as usize] = s_cnt[code as usize].saturating_add(1);
-                s_bb_by_type[code as usize] |= b;
-                active_s_types |= 1u32 << code;
+        let (s_cnt, s_bb_by_type): (&[u8; NUM_UNITS], &[Bb; NUM_UNITS]) = if s_mask == 0 {
+            (&ZERO_U8_UNITS, &ZERO_BB_UNITS)
+        } else {
+            let sc = s_cnt_buf.write([0u8; NUM_UNITS]);
+            let sb = s_bb_buf.write([0 as Bb; NUM_UNITS]);
+            for c in cells(s_mask) {
+                let ci = c as usize;
+                let code = self.spec.spawns[ci];
+                let b = bit(c);
+                if (code as usize) < NUM_UNITS {
+                    sc[code as usize] = sc[code as usize].saturating_add(1);
+                    sb[code as usize] |= b;
+                    active_s_types |= 1u32 << code;
+                }
+                if ctx.forced_spawns[ci] != code {
+                    only_forced_spawns = false;
+                }
             }
-            if ctx.forced_spawns[ci] != code {
-                only_forced_spawns = false;
-            }
-        }
-        let st_ctx = pcb_ctx_static_get(ctx);
+            (&*sc, &*sb)
+        };
+        with_pcb_ctx_static(ctx, |st_ctx| {
         let non_necro_pos_bb = st_ctx.non_necro_pos_bb;
         let w_cnt = &st_ctx.w_cnt;
         let has_blink_t = &st_ctx.has_blink_t;
@@ -8585,11 +8623,11 @@ impl StepState {
 
         let done_plausible = pcb_done_o1_plausible_with_static(
             ctx,
-            &st_ctx,
+            st_ctx,
             necro_move,
             &self.spec.spawns,
-            &s_cnt,
-            &s_bb_by_type,
+            s_cnt,
+            s_bb_by_type,
             active_s_types,
         );
         let mut lazy_done_emitted = false;
@@ -8653,11 +8691,11 @@ impl StepState {
                 if parent_filter_on && raw_valid != 0 && !has_portal {
                     refine_valid_necro_bb_sound(
                         ctx,
-                        &st_ctx,
+                        st_ctx,
                         raw_valid,
                         s_mask,
-                        &s_cnt,
-                        &s_bb_by_type,
+                        s_cnt,
+                        s_bb_by_type,
                         has_portal,
                         only_forced_spawns,
                     )
@@ -8955,7 +8993,8 @@ impl StepState {
         // whenever we can ALREADY prove >= 2 legal options (via O(1) Necro count under `lazy_settle`
         // or O(1) `PCB_FEAS_CACHE` hits on Necro / spawn / `PCB_DONE`)!
         let mut slow_necro_done_bb: Bb = 0;
-        let mut slow_spawn_done_bb = [0 as Bb; NUM_UNITS];
+        let mut slow_spawn_done_buf = MaybeUninit::<[Bb; NUM_UNITS]>::uninit();
+        let mut slow_spawn_done_mask: u32 = 0;
         let mut capped_cands: Vec<(u8, u8)> = Vec::new();
         let mut done_already_checked = false;
         let n_necro_o1: usize = if early && lazy_settle {
@@ -9021,19 +9060,23 @@ impl StepState {
                 }
             }
             let mut next_spawns = self.spec.spawns;
-            for t in 1..NUM_UNITS as u8 {
-                let ti = t as usize;
+            let mut mt = active_cand_types;
+            while mt != 0 {
+                let ti = mt.trailing_zeros() as usize;
+                mt &= mt - 1;
+                let t = ti as u8;
                 let fast_bb = witness_opt.as_ref().map_or(0, |w| w.fast_accept_bb[ti]);
                 let slow_bb = cand_by_type[ti] & !fast_bb;
                 if slow_bb == 0 {
                     continue;
                 }
+                let mut done_t: Bb = 0;
                 for h in cells(slow_bb) {
                     next_spawns[h as usize] = t;
                     if let Some(v) =
                         pcb_feasible_cached_lookup(ctx, necro_move, &next_spawns, false)
                     {
-                        slow_spawn_done_bb[ti] |= bit(h);
+                        done_t |= bit(h);
                         match v {
                             PcbFeasVerdict::Feasible => {
                                 out.push((t, h));
@@ -9048,6 +9091,13 @@ impl StepState {
                         }
                     }
                     next_spawns[h as usize] = 0;
+                }
+                if done_t != 0 {
+                    // SAFETY: entry `ti` is only read when bit `ti` is set in `slow_spawn_done_mask`.
+                    unsafe {
+                        (*slow_spawn_done_buf.as_mut_ptr())[ti] = done_t;
+                    }
+                    slow_spawn_done_mask |= 1u32 << ti;
                 }
             }
             if out.len() + 1 >= limit
@@ -9089,8 +9139,7 @@ impl StepState {
             } else {
                 witness_opt.as_ref()
             };
-            let mut filter_cands = [0 as Bb; NUM_UNITS];
-            let mut need_filter = false;
+            let mut need_filter_mask: u32 = 0;
             let mut m0 = active_cand_0portal;
             while m0 != 0 {
                 let ti = m0.trailing_zeros() as usize;
@@ -9098,11 +9147,17 @@ impl StepState {
                 let cb = cand_0portal[ti];
                 let fast_t = fast_wit_ref.map_or(0, |w| w.fast_accept_bb[ti]);
                 if (cb & !fast_t) != 0 {
-                    filter_cands[ti] = cb;
-                    need_filter = true;
+                    need_filter_mask |= 1u32 << ti;
                 }
             }
-            if need_filter {
+            if need_filter_mask != 0 {
+                let mut filter_cands = [0 as Bb; NUM_UNITS];
+                let mut mf = need_filter_mask;
+                while mf != 0 {
+                    let ti = mf.trailing_zeros() as usize;
+                    mf &= mf - 1;
+                    filter_cands[ti] = cand_0portal[ti];
+                }
                 #[cfg(debug_assertions)]
                 let fast_before: [Bb; NUM_UNITS] = {
                     let mut fb = [0 as Bb; NUM_UNITS];
@@ -9261,8 +9316,11 @@ impl StepState {
         // / `PCB_FAST_CACHE` warmness!
         let total_o1_cands: usize = if early && lazy_settle {
             let mut n_o1 = n_necro_o1;
-            for &cb in &cand_by_type[1..NUM_UNITS] {
-                n_o1 += cb.count_ones() as usize;
+            let mut mt = active_cand_types;
+            while mt != 0 {
+                let ti = mt.trailing_zeros() as usize;
+                mt &= mt - 1;
+                n_o1 += cand_by_type[ti].count_ones() as usize;
             }
             n_o1
         } else {
@@ -9323,10 +9381,19 @@ impl StepState {
         }
 
         let mut next_spawns = self.spec.spawns;
-        for t in 1..NUM_UNITS as u8 {
-            let ti = t as usize;
+        let mut mt = active_cand_types;
+        while mt != 0 {
+            let ti = mt.trailing_zeros() as usize;
+            mt &= mt - 1;
+            let t = ti as u8;
             let fast_bb = witness_opt.as_ref().map_or(0, |w| w.fast_accept_bb[ti]);
-            let slow_bb = cand_by_type[ti] & !fast_bb & !slow_spawn_done_bb[ti];
+            let done_bb = if (slow_spawn_done_mask & (1u32 << ti)) != 0 {
+                // SAFETY: entry `ti` was written when bit `ti` was set in `slow_spawn_done_mask`.
+                unsafe { (*slow_spawn_done_buf.as_ptr())[ti] }
+            } else {
+                0
+            };
+            let slow_bb = cand_by_type[ti] & !fast_bb & !done_bb;
             if slow_bb == 0 {
                 continue;
             }
@@ -9420,6 +9487,7 @@ impl StepState {
         }
         out.sort_unstable();
         (out, witness_opt, false)
+        })
     }
 
     fn spell_options_mode(&self, limit: usize, lazy_pcb: bool) -> Vec<(u8, u8)> {
@@ -9560,6 +9628,54 @@ impl StepState {
                             }
                         };
                         // Pre-PCB relocation of existing active terrains (`2..=5 -> slots 99..=102`).
+                        // Precompute ready anchor adjacency once so we never scan 100 cells per
+                        // terrain kind when no native anchor or terrain card can reach them.
+                        let me = post.side;
+                        let necro_banned = sp.terrain_necro_just_picked[me as usize];
+                        let mut ready_my_bb: Bb = 0;
+                        let mut native_bb = [0 as Bb; NUM_TERRAINS];
+                        for uc in cells(post.side_bb(me)) {
+                            if (post.pstate[uc as usize] & EXHAUSTED) != 0 {
+                                continue;
+                            }
+                            ready_my_bb |= bit(uc);
+                            if let Some((_, u)) = post.piece_at(uc) {
+                                if !(u == Unit::NECROMANCER && necro_banned) {
+                                    let def = post.unit_def_for(me, u);
+                                    for (ti, &kind) in TerrainKind::ALL.iter().enumerate() {
+                                        if def.can_spawn_terrain(kind) {
+                                            native_bb[ti] |= bit(uc);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let has_tf = (active & SpellId::Terraform.bit()) != 0
+                            && ctx.rem_hand[SpellId::Terraform.index()] > 0
+                            && phi_avail >= if ctx.base_inf_mana { 1 } else { 2 };
+                        let ready_my_adj = if ready_my_bb != 0 {
+                            dilate(ready_my_bb)
+                        } else {
+                            0
+                        };
+                        let tf_adj = if has_tf {
+                            let mut ready_opp_bb: Bb = 0;
+                            for uc in cells(post.side_bb(1 - me)) {
+                                if (post.pstate[uc as usize] & EXHAUSTED) == 0 {
+                                    ready_opp_bb |= bit(uc);
+                                }
+                            }
+                            ready_my_adj
+                                | if ready_opp_bb != 0 {
+                                    dilate(ready_opp_bb)
+                                } else {
+                                    0
+                                }
+                        } else {
+                            0
+                        };
+                        let empty_plain_bb = post.empty_bb()
+                            & !(post.water | post.graveyards | post.terrains_bb());
                         for (ti, &tc) in cur_terrains.iter().enumerate() {
                             if tc == NO_CELL
                                 || (tc as usize) >= NUM_CELLS
@@ -9568,11 +9684,27 @@ impl StepState {
                                 continue;
                             }
                             let kind = TerrainKind::ALL[ti];
+                            let match_sp = SpellId::from_terrain_kind(kind);
+                            let has_match = phi_avail >= 1
+                                && (active & match_sp.bit()) != 0
+                                && ctx.rem_hand[match_sp.index()] > 0;
+                            let mut cand_adj = if native_bb[ti] != 0 {
+                                dilate(native_bb[ti])
+                            } else {
+                                0
+                            };
+                            if has_match {
+                                cand_adj |= ready_my_adj;
+                            }
+                            if has_tf {
+                                cand_adj |= tf_adj;
+                            }
+                            let cand_bb = cand_adj & empty_plain_bb;
+                            if cand_bb == 0 {
+                                continue;
+                            }
                             let choice = CS_RELOCATE_BASE_CHOICE + ti as u8;
-                            for h in 0..NUM_CELLS as u8 {
-                                if !post.is_empty_plain(h) {
-                                    continue;
-                                }
+                            for h in cells(cand_bb) {
                                 let pareto: TerrainSourcePareto = select_terrain_sources(
                                     board_for_src,
                                     kind,
@@ -9946,7 +10078,11 @@ impl StepState {
                         && check_card1_phi(0, 0)
                     {
                         let mut terrains_after_norm = post.terrains();
-                        let mut end_places: Vec<TerrainOp> = Vec::new();
+                        let mut end_places_buf =
+                            [TerrainOp::new(TerrainKind::ALL[0], 0, NO_CELL, NO_CELL);
+                                MAX_END_TERRAIN_OPS];
+                        let mut n_end_places = 0usize;
+                        let mut end_places_kind_mask = 0u8;
                         for &op in self.spec.spells.end_terrain_ops_slice() {
                             if op.op == TERRAIN_OP_NORMALIZE {
                                 for t in &mut terrains_after_norm {
@@ -9954,41 +10090,47 @@ impl StepState {
                                         *t = NO_CELL;
                                     }
                                 }
-                            } else {
-                                end_places.push(op);
+                            } else if n_end_places < end_places_buf.len() {
+                                end_places_kind_mask |= 1u8 << op.kind;
+                                end_places_buf[n_end_places] = op;
+                                n_end_places += 1;
                             }
                         }
-                        let mut cur_blockades: Vec<u8> = Vec::new();
+                        let mut cur_blk_buf = [0u8; MAX_DUR_CASTS + 1];
+                        let mut n_cur_blk = 0usize;
                         for dc in durs {
                             if dc.spell_id() == Some(SpellId::Blockade)
                                 && (dc.target as usize) < NUM_CELLS
+                                && n_cur_blk < MAX_DUR_CASTS
                             {
-                                cur_blockades.push(dc.target);
+                                cur_blk_buf[n_cur_blk] = dc.target;
+                                n_cur_blk += 1;
                             }
                         }
-                        let forbidden = post.water | post.graveyards | proj_blk;
-                        for h in 0..NUM_CELLS as u8 {
-                            if post.cells[h as usize] != 0 || has(forbidden, h) {
-                                continue;
+                        let mut static_terr_bb: Bb = 0;
+                        for (ti, &tc) in terrains_after_norm.iter().enumerate() {
+                            if tc != NO_CELL
+                                && (tc as usize) < NUM_CELLS
+                                && (end_places_kind_mask & (1u8 << ti)) == 0
+                            {
+                                static_terr_bb |= bit(tc);
                             }
-                            // Check if `h` is occupied by a terrain not relocated away in `end_places`.
-                            let blocked_by_static_terr = terrains_after_norm
-                                .iter()
-                                .enumerate()
-                                .any(|(ti, &tc)| {
-                                    tc == h && !end_places.iter().any(|op| op.kind == ti as u8)
-                                });
-                            if blocked_by_static_terr {
-                                continue;
-                            }
-                            cur_blockades.push(h);
-                            let topo_ok = end_terrain_topo_sort(
-                                terrains_after_norm,
-                                &end_places,
-                                &cur_blockades,
-                            )
-                            .is_some();
-                            cur_blockades.pop();
+                        }
+                        let cand_bb = post.empty_bb()
+                            & !(post.water | post.graveyards | proj_blk | static_terr_bb);
+                        let end_places = &end_places_buf[..n_end_places];
+                        for h in cells(cand_bb) {
+                            let topo_ok = if n_end_places == 0 {
+                                !cur_blk_buf[..n_cur_blk].contains(&h)
+                            } else {
+                                cur_blk_buf[n_cur_blk] = h;
+                                end_terrain_topo_sort(
+                                    terrains_after_norm,
+                                    end_places,
+                                    &cur_blk_buf[..=n_cur_blk],
+                                )
+                                .is_some()
+                            };
                             if topo_ok {
                                 out.push((END_DUR_BLOCKADE_CHOICE, h));
                                 if early && out.len() >= limit {
@@ -10063,7 +10205,12 @@ impl StepState {
                 if (self.spec.spells.n_end_terrain as usize) < MAX_END_TERRAIN_OPS {
                     let post_terrains = post.terrains();
                     let mut terrains_after_norm = post_terrains;
-                    let mut end_places: Vec<TerrainOp> = Vec::new();
+                    let mut end_places_buf =
+                        [TerrainOp::new(TerrainKind::ALL[0], 0, NO_CELL, NO_CELL);
+                            MAX_END_TERRAIN_OPS + 1];
+                    let mut n_end_places = 0usize;
+                    let mut end_places_kind_mask = 0u8;
+                    let mut end_places_dst_bb: Bb = 0;
                     let mut touched_kinds = 0u8;
                     for &op in self.spec.spells.end_terrain_ops_slice() {
                         touched_kinds |= 1u8 << op.kind;
@@ -10073,16 +10220,24 @@ impl StepState {
                                     *t = NO_CELL;
                                 }
                             }
-                        } else {
-                            end_places.push(op);
+                        } else if n_end_places < MAX_END_TERRAIN_OPS {
+                            end_places_kind_mask |= 1u8 << op.kind;
+                            if (op.dst as usize) < NUM_CELLS {
+                                end_places_dst_bb |= bit(op.dst);
+                            }
+                            end_places_buf[n_end_places] = op;
+                            n_end_places += 1;
                         }
                     }
-                    let mut cur_blockades: Vec<u8> = Vec::new();
+                    let mut cur_blk_buf = [0u8; MAX_DUR_CASTS];
+                    let mut n_cur_blk = 0usize;
                     for dc in durs {
                         if dc.spell_id() == Some(SpellId::Blockade)
                             && (dc.target as usize) < NUM_CELLS
+                            && n_cur_blk < cur_blk_buf.len()
                         {
-                            cur_blockades.push(dc.target);
+                            cur_blk_buf[n_cur_blk] = dc.target;
+                            n_cur_blk += 1;
                         }
                     }
                     // 6a. `EndDurations Normalize` (`23 -> slot 98`).
@@ -10108,37 +10263,103 @@ impl StepState {
                     } else {
                         ctx.phi.phi_no
                     };
+                    // Precompute ready anchor adjacency ONCE so turns without terrain cards or
+                    // native terrain units skip all 4 x 100 cell scans in O(1).
+                    let me = post.side;
+                    let necro_banned = sp.terrain_necro_just_picked[me as usize];
+                    let mut ready_my_bb: Bb = 0;
+                    let mut native_bb = [0 as Bb; NUM_TERRAINS];
+                    for uc in cells(post.side_bb(me)) {
+                        if (post.pstate[uc as usize] & EXHAUSTED) != 0 {
+                            continue;
+                        }
+                        ready_my_bb |= bit(uc);
+                        if let Some((_, u)) = post.piece_at(uc) {
+                            if !(u == Unit::NECROMANCER && necro_banned) {
+                                let def = post.unit_def_for(me, u);
+                                for (ti, &kind) in TerrainKind::ALL.iter().enumerate() {
+                                    if def.can_spawn_terrain(kind) {
+                                        native_bb[ti] |= bit(uc);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let has_tf = (active & SpellId::Terraform.bit()) != 0
+                        && ctx.rem_hand[SpellId::Terraform.index()] > 0
+                        && phi_avail >= if ctx.base_inf_mana { 1 } else { 2 };
+                    let ready_my_adj = if ready_my_bb != 0 {
+                        dilate(ready_my_bb)
+                    } else {
+                        0
+                    };
+                    let tf_adj = if has_tf {
+                        let mut ready_opp_bb: Bb = 0;
+                        for uc in cells(post.side_bb(1 - me)) {
+                            if (post.pstate[uc as usize] & EXHAUSTED) == 0 {
+                                ready_opp_bb |= bit(uc);
+                            }
+                        }
+                        ready_my_adj
+                            | if ready_opp_bb != 0 {
+                                dilate(ready_opp_bb)
+                            } else {
+                                0
+                            }
+                    } else {
+                        0
+                    };
+                    let empty_non_wg =
+                        post.empty_bb() & !(post.water | post.graveyards | end_places_dst_bb);
+                    let mut static_terr_bb: Bb = 0;
+                    for (tj, &tc) in terrains_after_norm.iter().enumerate() {
+                        if tc != NO_CELL
+                            && (tc as usize) < NUM_CELLS
+                            && (end_places_kind_mask & (1u8 << tj)) == 0
+                        {
+                            static_terr_bb |= bit(tc);
+                        }
+                    }
                     // Lazily clone `post` ONLY when prior `end_terrain_ops` modified terrains;
                     // when `n_end_terrain == 0` (common case), borrow `post` directly with 0 clones!
                     let has_end_terr_ops = self.spec.spells.n_end_terrain > 0;
                     let mut post_for_terr_opt: Option<MinionsState> = None;
+                    let cur_blockades = &cur_blk_buf[..n_cur_blk];
                     for (ti, &kind) in TerrainKind::ALL.iter().enumerate() {
                         if (touched_kinds & (1u8 << ti)) != 0 {
                             continue;
                         }
+                        let match_sp = SpellId::from_terrain_kind(kind);
+                        let has_match = phi_avail >= 1
+                            && (active & match_sp.bit()) != 0
+                            && ctx.rem_hand[match_sp.index()] > 0;
+                        let mut cand_adj = if native_bb[ti] != 0 {
+                            dilate(native_bb[ti])
+                        } else {
+                            0
+                        };
+                        if has_match {
+                            cand_adj |= ready_my_adj;
+                        }
+                        if has_tf {
+                            cand_adj |= tf_adj;
+                        }
+                        if cand_adj == 0 {
+                            continue;
+                        }
+                        let self_terr_bb = if terrains_after_norm[ti] != NO_CELL
+                            && (terrains_after_norm[ti] as usize) < NUM_CELLS
+                        {
+                            bit(terrains_after_norm[ti])
+                        } else {
+                            0
+                        };
+                        let cand_bb = cand_adj & empty_non_wg & !static_terr_bb & !self_terr_bb;
+                        if cand_bb == 0 {
+                            continue;
+                        }
                         let choice = END_DUR_TERRAIN_BASE_CHOICE + ti as u8;
-                        for h in 0..NUM_CELLS as u8 {
-                            if post.cells[h as usize] != 0
-                                || has(post.water | post.graveyards, h)
-                                || terrains_after_norm[ti] == h
-                            {
-                                continue;
-                            }
-                            // Allow `h` if plain OR occupied by another terrain that is relocated away in `end_places`.
-                            let other_terr_here = terrains_after_norm
-                                .iter()
-                                .enumerate()
-                                .any(|(tj, &tc)| {
-                                    tj != ti
-                                        && tc == h
-                                        && !end_places.iter().any(|op| op.kind == tj as u8)
-                                });
-                            if other_terr_here {
-                                continue;
-                            }
-                            if end_places.iter().any(|op| op.dst == h) {
-                                continue;
-                            }
+                        for h in cells(cand_bb) {
                             let pareto = if !has_end_terr_ops {
                                 select_terrain_sources(
                                     post,
@@ -10196,15 +10417,18 @@ impl StepState {
                             if !phi_ok {
                                 continue;
                             }
-                            let cand_op = TerrainOp::new(kind, src.op, h, src.anchor);
-                            end_places.push(cand_op);
-                            let topo_ok = end_terrain_topo_sort(
-                                terrains_after_norm,
-                                &end_places,
-                                &cur_blockades,
-                            )
-                            .is_some();
-                            end_places.pop();
+                            let topo_ok = if n_end_places == 0 && n_cur_blk == 0 {
+                                true
+                            } else {
+                                let cand_op = TerrainOp::new(kind, src.op, h, src.anchor);
+                                end_places_buf[n_end_places] = cand_op;
+                                end_terrain_topo_sort(
+                                    terrains_after_norm,
+                                    &end_places_buf[..=n_end_places],
+                                    cur_blockades,
+                                )
+                                .is_some()
+                            };
                             if topo_ok {
                                 out.push((choice, h));
                                 if early && out.len() >= limit {
@@ -11233,30 +11457,46 @@ impl StepState {
         Some(c)
     }
 
-    /// Validate preconditions and compute stack `(ctx, nm_next, spawns_next, p_nm)` for a non-DONE
-    /// `Stage::PostCombatBoard` choice without cloning `StepState`. Returns `None` iff
-    /// `apply_pcb_choice_inner` + `pcb_ctx` presence check would mark the child invalid.
+    /// Validate preconditions and fast-accept status for a non-DONE `Stage::PostCombatBoard`
+    /// choice ONCE without redundant `pcb_ctx`/`pcb_necro_move`/`pcb_fast` lookups or cloning
+    /// `StepState`. Returns `(ctx_arc, nm_next, spawns_opt, p_nm, det_fast_accepted, fast_accepted)`
+    /// where `spawns_opt == None` means `&self.spec.spawns` is unchanged (Necro move, 0B copy!).
     #[inline]
-    fn lazy_pcb_next_spec(
+    fn eval_lazy_pcb_option(
         &self,
         choice: u8,
         cell: u8,
-    ) -> Option<(&Arc<PcbCtx>, u8, [u8; NUM_CELLS], u8)> {
+    ) -> Option<(&Arc<PcbCtx>, u8, Option<[u8; NUM_CELLS]>, u8, bool, bool)> {
         if self.invalid {
             return None;
         }
         let ctx_arc = self.pcb_ctx_arc()?;
         let p_nm = self.pcb_necro_move();
         if (1..NUM_UNITS as u8).contains(&choice) {
-            if (cell as usize) >= NUM_CELLS
-                || (self.spec.spawns[cell as usize] != 0
-                    && self.spec.spawns[cell as usize] != choice)
-            {
+            if (cell as usize) >= NUM_CELLS {
                 return None;
             }
+            let cur = self.spec.spawns[cell as usize];
+            if cur != 0 && cur != choice {
+                return None;
+            }
+            let det_fast = cur == 0
+                && self
+                    .pcb_fast
+                    .as_deref()
+                    .is_some_and(|f| f.accepts_spawn(choice, cell));
+            let fast = det_fast
+                || (cur == 0
+                    && pcb_fast_cache_accepts_spawn(
+                        ctx_arc,
+                        p_nm,
+                        &self.spec.spawns,
+                        choice,
+                        cell,
+                    ));
             let mut spawns_next = self.spec.spawns;
             spawns_next[cell as usize] = choice;
-            Some((ctx_arc, p_nm, spawns_next, p_nm))
+            Some((ctx_arc, p_nm, Some(spawns_next), p_nm, det_fast, fast))
         } else if choice >= PCB_NECRO_BASE_CHOICE
             && ((choice - PCB_NECRO_BASE_CHOICE) as usize) < N_OFFSETS
         {
@@ -11264,7 +11504,22 @@ impl StepState {
             if ctx_arc.necro_orig == NO_CELL || (p_nm != NO_MOVE && p_nm != k) {
                 return None;
             }
-            Some((ctx_arc, k, self.spec.spawns, p_nm))
+            let can_fast = if p_nm == NO_MOVE {
+                let dst = MOVE_DEST[ctx_arc.necro_orig as usize][k as usize];
+                (dst != NO_CELL && self.spec.spawns[dst as usize] == 0).then_some(dst)
+            } else {
+                None
+            };
+            let det_fast = can_fast.is_some_and(|dst| {
+                self.pcb_fast
+                    .as_deref()
+                    .is_some_and(|f| f.accepts_necro_dest(dst))
+            });
+            let fast = det_fast
+                || can_fast.is_some_and(|dst| {
+                    pcb_fast_cache_accepts_necro(ctx_arc, p_nm, &self.spec.spawns, dst)
+                });
+            Some((ctx_arc, k, None, p_nm, det_fast, fast))
         } else {
             None
         }
@@ -11394,26 +11649,24 @@ impl StepState {
         if self.stage != Stage::PostCombatBoard || choice == PCB_DONE_CHOICE || !lazy_witness() {
             return LazyPcbPrecheck::NotApplicable;
         }
-        let det_fast_accepted = !self.invalid
-            && self.is_fast_accepted_pcb_option_det(choice, cell, self.pcb_fast.as_deref());
-        let fast_accepted = det_fast_accepted
-            || (!self.invalid
-                && self.is_fast_accepted_pcb_option(choice, cell, self.pcb_fast.as_deref()));
-        let Some((ctx_arc, nm_next, spawns_next, _)) = self.lazy_pcb_next_spec(choice, cell) else {
+        let Some((ctx_arc, nm_next, spawns_opt, _, det_fast_accepted, fast_accepted)) =
+            self.eval_lazy_pcb_option(choice, cell)
+        else {
             return LazyPcbPrecheck::Dead {
                 exact_infeasible: false,
                 capped: false,
             };
         };
+        let spawns_next: &[u8; NUM_CELLS] = spawns_opt.as_ref().unwrap_or(&self.spec.spawns);
         if fast_accepted {
             let wit =
-                pcb_fast_cache_lookup(ctx_arc, nm_next, &spawns_next).map(|fa| fa.to_witness());
+                pcb_fast_cache_lookup(ctx_arc, nm_next, spawns_next).map(|fa| fa.to_witness());
             return LazyPcbPrecheck::Feasible {
                 wit,
                 fast_accepted: det_fast_accepted,
             };
         }
-        let cached = pcb_feasible_cached_lookup(ctx_arc, nm_next, &spawns_next, false);
+        let cached = pcb_feasible_cached_lookup(ctx_arc, nm_next, spawns_next, false);
         if cached == Some(PcbFeasVerdict::Infeasible) {
             return LazyPcbPrecheck::Dead {
                 exact_infeasible: true,
@@ -11426,7 +11679,7 @@ impl StepState {
                 capped: false,
             };
         }
-        let (verdict, wit) = pcb_partial_witness_lazy_tier1(ctx_arc, nm_next, &spawns_next);
+        let (verdict, wit) = pcb_partial_witness_lazy_tier1(ctx_arc, nm_next, spawns_next);
         if verdict != PcbFeasVerdict::Feasible {
             return LazyPcbPrecheck::Dead {
                 exact_infeasible: verdict == PcbFeasVerdict::Infeasible,
@@ -11447,26 +11700,23 @@ impl StepState {
         if self.stage != Stage::PostCombatBoard || choice == PCB_DONE_CHOICE || !lazy_witness() {
             return LazyPcbJobPlan::NotApplicable;
         }
-        let det_fast_accepted = !self.invalid
-            && self.is_fast_accepted_pcb_option_det(choice, cell, self.pcb_fast.as_deref());
-        let fast_accepted = det_fast_accepted
-            || (!self.invalid
-                && self.is_fast_accepted_pcb_option(choice, cell, self.pcb_fast.as_deref()));
-        let Some((ctx_arc, nm_next, spawns_next, p_nm)) = self.lazy_pcb_next_spec(choice, cell)
+        let Some((ctx_arc, nm_next, spawns_opt, p_nm, det_fast_accepted, fast_accepted)) =
+            self.eval_lazy_pcb_option(choice, cell)
         else {
             return LazyPcbJobPlan::Dead {
                 exact_infeasible: false,
             };
         };
+        let spawns_ref: &[u8; NUM_CELLS] = spawns_opt.as_ref().unwrap_or(&self.spec.spawns);
         if fast_accepted {
             let wit =
-                pcb_fast_cache_lookup(ctx_arc, nm_next, &spawns_next).map(|fa| fa.to_witness());
+                pcb_fast_cache_lookup(ctx_arc, nm_next, spawns_ref).map(|fa| fa.to_witness());
             return LazyPcbJobPlan::FastAccepted {
                 wit,
                 det_fast_accepted,
             };
         }
-        if pcb_feasible_cached_lookup(ctx_arc, nm_next, &spawns_next, false)
+        if pcb_feasible_cached_lookup(ctx_arc, nm_next, spawns_ref, false)
             == Some(PcbFeasVerdict::Infeasible)
         {
             return LazyPcbJobPlan::Dead {
@@ -11476,7 +11726,7 @@ impl StepState {
         LazyPcbJobPlan::NeedsWorkerProbe(LazyPcbWorkerProbe {
             ctx: Arc::clone(ctx_arc),
             nm_next,
-            spawns_next,
+            spawns_next: spawns_opt.unwrap_or(self.spec.spawns),
             p_nm,
         })
     }
@@ -12017,11 +12267,11 @@ impl StepState {
         let dp_unsup = has_dp_unsupported_spell_state(&self.base);
         let zero_spell_wit = is_zero_spell_witness(wit);
         let own = wit.targets[e as usize];
-        let mut own_spec = self.spec;
-        own_spec.targets[e as usize] = own;
-        let own_will_finish_combat = is_last_fate
-            && use_pcb
-            && combat_core_masks_with_turn_base(&self.base, &own_spec).0 == 0;
+        let own_will_finish_combat = is_last_fate && use_pcb && {
+            let mut own_spec = self.spec;
+            own_spec.targets[e as usize] = own;
+            combat_core_masks_with_turn_base(&self.base, &own_spec).0 == 0
+        };
         let own_needs_pcb_recheck = own_will_finish_combat
             && (is_pending(wit)
                 || clearable_masks > 1
@@ -12072,13 +12322,16 @@ impl StepState {
         if !own_needs_pcb_recheck {
             lg.add(own, CL_OWN);
         }
-        let mut fated_buf = [0u8; NUM_CELLS];
+        let mut fated_buf = [MaybeUninit::<u8>::uninit(); NUM_CELLS];
         let fated_slice: &[u8] = if e == self.enemies[self.idx] {
             &self.enemies[..=self.idx]
         } else {
-            fated_buf[..self.idx].copy_from_slice(&self.enemies[..self.idx]);
-            fated_buf[self.idx] = e;
-            &fated_buf[..=self.idx]
+            for (dst, &src) in fated_buf[..self.idx].iter_mut().zip(&self.enemies[..self.idx]) {
+                dst.write(src);
+            }
+            fated_buf[self.idx].write(e);
+            // SAFETY: `fated_buf[..=self.idx]` were all initialized right above.
+            unsafe { from_raw_parts(fated_buf.as_ptr().cast::<u8>(), self.idx + 1) }
         };
         let t_st = self.base.effective_stats_at(e);
         let can_unsummon = self.base.can_enemy_have_unsummon_fate(e);
@@ -12116,11 +12369,14 @@ impl StepState {
                 }
                 continue;
             }
-            let mut spec = self.spec;
-            spec.targets[e as usize] = v;
+            let mut spec_opt: Option<TurnSpec> = None;
             let will_finish_combat = is_last_fate
                 && if use_pcb {
-                    combat_core_masks_with_turn_base(&self.base, &spec).0 == 0
+                    let mut sp = self.spec;
+                    sp.targets[e as usize] = v;
+                    let fin = combat_core_masks_with_turn_base(&self.base, &sp).0 == 0;
+                    spec_opt = Some(sp);
+                    fin
                 } else {
                     self.friends.is_empty()
                 };
@@ -12179,6 +12435,11 @@ impl StepState {
                 }
                 tally_add(TALLY_INC + 5, 1);
             }
+            let spec = spec_opt.unwrap_or_else(|| {
+                let mut sp = self.spec;
+                sp.targets[e as usize] = v;
+                sp
+            });
             if will_finish_combat {
                 if lazy_witness() && !t_st.necromancer {
                     match self.fast_check_complete_combat_spec(&spec, use_pcb) {
@@ -12700,7 +12961,7 @@ struct CombatCoreBoardKey {
     staying_enemies: Bb,
     removal: Bb,
     water: Bb,
-    roster_hash64: u64,
+    roster: Option<RosterRef>,
     necros: [NecroSpec; 2],
     side: u8,
     spells_enabled: bool,
@@ -12738,7 +12999,7 @@ impl CombatCoreBoardKey {
             staying_enemies: 0,
             removal: 0,
             water: 0,
-            roster_hash64: 0,
+            roster: None,
             necros: [NECRO_BASIC; 2],
             side: 0,
             spells_enabled: false,
@@ -12767,7 +13028,7 @@ impl CombatCoreBoardKey {
             || self.side != base.side
             || self.spells_enabled != base.spells_enabled
             || self.water != base.water
-            || self.roster_hash64 != base.roster.hash64
+            || !self.roster.is_some_and(|r| ptr_eq(r, base.roster))
             || self.necros != base.necros
         {
             return false;
@@ -12814,7 +13075,7 @@ impl CombatCoreBoardKey {
         self.staying_enemies = staying_enemies;
         self.removal = removal;
         self.water = base.water;
-        self.roster_hash64 = base.roster.hash64;
+        self.roster = Some(base.roster);
         self.necros = base.necros;
         self.side = base.side;
         self.spells_enabled = base.spells_enabled;
@@ -13606,7 +13867,7 @@ impl StepState {
         node_ctx: Option<&mut NodeOptCtx>,
     ) -> (OptList, Vec<TurnSpec>) {
         let mut lg = CandLogLocal::begin();
-        let _ = self.base.piece_at(c).expect("friend");
+        let (_, u) = self.base.piece_at(c).expect("friend");
         let enemies = side_bb(&self.base, 1);
         // (2026-11-15) by SIMD byte compares over the target array (a loop over the enemies before)
         let staying_enemies: Bb = byte_mask(&self.spec.targets, TARGET_STAY, TARGET_STAY) & enemies;
@@ -13648,16 +13909,18 @@ impl StepState {
         };
         let combat = usize::from(reach & atk_zone == 0);
         tally_add(TALLY_COMBAT + combat, 1);
-        let (_, u) = self.base.piece_at(c).expect("move unit");
         let last = self.idx + 1 == self.friends.len();
         // The decided units with this one: the same for every candidate.
-        let mut dec_buf = [0u8; NUM_CELLS];
+        let mut dec_buf = [MaybeUninit::<u8>::uninit(); NUM_CELLS];
         let dec: &[u8] = if c == self.friends[self.idx] {
             &self.friends[..=self.idx]
         } else {
-            dec_buf[..self.idx].copy_from_slice(&self.friends[..self.idx]);
-            dec_buf[self.idx] = c;
-            &dec_buf[..=self.idx]
+            for (dst, &src) in dec_buf[..self.idx].iter_mut().zip(&self.friends[..self.idx]) {
+                dst.write(src);
+            }
+            dec_buf[self.idx].write(c);
+            // SAFETY: `dec_buf[..=self.idx]` were all initialized right above.
+            unsafe { from_raw_parts(dec_buf.as_ptr().cast::<u8>(), self.idx + 1) }
         };
         // (2026-11-15) at most one option per reachable hex: stack OptList (zero heap alloc for `out`);
         // when `sm.is_some()` nearly all witnesses go via `SAME_WIT`/`EDITS`, so avoid reserving `cap * 300` bytes.
@@ -13747,11 +14010,7 @@ impl StepState {
                         f |= bit(d as u8);
                     }
                 }
-                for x in 0..NUM_CELLS {
-                    if wit.spawns[x] != 0 {
-                        f |= bit(x as u8);
-                    }
-                }
+                f |= !byte_mask(&wit.spawns, 0, 0) & FULL;
                 f
             })
             .filter(|&f| !has(f, c));
@@ -13838,6 +14097,10 @@ impl StepState {
         } else {
             (0, 0, 0, false)
         };
+        let mut wit_static_pcb_ok: Option<bool> = None;
+        let mut wit_moved_friends_bb: Bb = 0;
+        let mut wit_moved_computed = false;
+        let mut base_has_enemy_w5: Option<bool> = None;
         lg.mark();
         while km != 0 {
             let k = km.trailing_zeros() as u8;
@@ -13910,15 +14173,29 @@ impl StepState {
             //   or defer lazily as `pending` with 0 `finish_moves_fail`), and
             // - when `k` directly collides with an already-committed destination (`self.claimed`
             //   for `k == 0`, or `blocked` for `k != 0 && k != MOVE_EXILE`).
-            let wit_nc_stay = !use_pcb
-                || !will_finish
-                || (own_ok
-                    && clearable_masks <= 1
-                    && zero_spell_wit
-                    && !self.base.has_any_enemy_w5_trigger()
-                    && !wit.moves.contains(&MOVE_EXILE)
-                    && cells(non_combat_cand)
-                        .all(|f| matches!(wit.moves[f as usize], 0 | NO_MOVE)));
+            let wit_nc_stay = if !use_pcb || !will_finish {
+                true
+            } else {
+                let static_ok = *wit_static_pcb_ok.get_or_insert_with(|| {
+                    own_ok
+                        && clearable_masks <= 1
+                        && zero_spell_wit
+                        && !*base_has_enemy_w5
+                            .get_or_insert_with(|| self.base.has_any_enemy_w5_trigger())
+                        && (byte_mask(&wit.moves, MOVE_EXILE, MOVE_EXILE) & FULL) == 0
+                });
+                if !static_ok {
+                    false
+                } else {
+                    if !wit_moved_computed {
+                        wit_moved_computed = true;
+                        wit_moved_friends_bb = pcb_all_friends
+                            & !byte_mask(&wit.moves, 0, 0)
+                            & !byte_mask(&wit.moves, NO_MOVE, NO_MOVE);
+                    }
+                    (non_combat_cand & wit_moved_friends_bb) == 0
+                }
+            };
             let own_needs_pcb_recheck = use_pcb && will_finish && !wit_nc_stay;
             let own_blocked = if k == MOVE_EXILE {
                 false
@@ -14080,10 +14357,13 @@ impl StepState {
                     if !(use_pcb && will_finish)
                         || (clearable_masks <= 1
                             && is_zero_spell_witness(&w)
-                            && !self.base.has_any_enemy_w5_trigger()
-                            && !w.moves.contains(&MOVE_EXILE)
-                            && cells(non_combat_cand)
-                                .all(|f| matches!(w.moves[f as usize], 0 | NO_MOVE))) =>
+                            && !*base_has_enemy_w5
+                                .get_or_insert_with(|| self.base.has_any_enemy_w5_trigger())
+                            && (byte_mask(&w.moves, MOVE_EXILE, MOVE_EXILE) & FULL) == 0
+                            && (non_combat_cand
+                                & !byte_mask(&w.moves, 0, 0)
+                                & !byte_mask(&w.moves, NO_MOVE, NO_MOVE))
+                                == 0) =>
                 {
                     out.push(k);
                     ws.push(w);
@@ -15420,15 +15700,11 @@ fn hash_board_only_into(base: &MinionsState, h: &mut impl Hasher) {
         sp.blockades.hash(h);
         sp.terrain_necro_just_picked.hash(h);
         sp.repeat_spell.hash(h);
-        for (i, &cs) in sp.crit_stacks.iter().enumerate() {
-            if cs != 0 {
-                (i as u8, cs).hash(h);
-            }
+        for c in cells(!byte_mask(&sp.crit_stacks, 0, 0) & FULL) {
+            (c, sp.crit_stacks[c as usize]).hash(h);
         }
-        for (i, &lat) in sp.last_attack_target.iter().enumerate() {
-            if lat != NO_CELL {
-                (i as u8, lat).hash(h);
-            }
+        for c in cells(!byte_mask(&sp.last_attack_target, NO_CELL, NO_CELL) & FULL) {
+            (c, sp.last_attack_target[c as usize]).hash(h);
         }
         sp.force_backed.hash(h);
     } else {
@@ -15441,16 +15717,14 @@ fn hash_board_only_into(base: &MinionsState, h: &mut impl Hasher) {
 pub(crate) fn exact_key(base: &MinionsState, spec: &TurnSpec) -> u64 {
     let mut h = key_hasher();
     hash_board_only_into(base, &mut h);
-    for c in 0..NUM_CELLS as u8 {
-        if base.piece_at(c).is_some_and(|(sd, _)| sd == 0) {
-            let k = spec.moves[c as usize];
-            let d = if k == NO_MOVE || k == 0 {
-                c
-            } else {
-                move_dest_opt(c as usize, k).map_or(NO_CELL, |x| x as u8)
-            };
-            d.hash(&mut h);
-        }
+    for c in cells(side_bb(base, 0)) {
+        let k = spec.moves[c as usize];
+        let d = if k == NO_MOVE || k == 0 {
+            c
+        } else {
+            move_dest_opt(c as usize, k).map_or(NO_CELL, |x| x as u8)
+        };
+        d.hash(&mut h);
     }
     spec.targets.hash(&mut h);
     h.finish()
@@ -16965,6 +17239,7 @@ fn with_pcb_ctx_static<R>(ctx: &PcbCtx, f: impl FnOnce(&PcbCtxStatic) -> R) -> R
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn pcb_ctx_static_get(ctx: &PcbCtx) -> PcbCtxStatic {
     with_pcb_ctx_static(ctx, |st| *st)
@@ -19709,6 +19984,8 @@ thread_local! {
         Cell::new(HashSet::default());
     static DP_WIN_FAILED: Cell<HashSet<(u32, u64, u64), KeyBuildPair>> =
         Cell::new(HashSet::default());
+    static DP_SCRATCH: Cell<Vec<MinionsState>> = const { Cell::new(Vec::new()) };
+    static DP_STACK_BUF: Cell<Vec<(u8, u32, u64, u32)>> = const { Cell::new(Vec::new()) };
 }
 
 /// Default node cap for [`dp_realize_log_bounded`] and [`dp_decide_log`] (matches `dp_win_log`
@@ -19881,7 +20158,7 @@ fn dp_realize_outcome_bounded(
             let mut spec2 = *spec;
             for c in cells(noncombat_exiles) {
                 let mv = MinionsMove::Exile { at: c };
-                base2 = Minions::apply(&base2, &mv);
+                base2.apply_in_place(&mv);
                 log.push(mv);
                 spec2.moves[c as usize] = NO_MOVE;
             }
@@ -19929,6 +20206,7 @@ fn dp_realize_outcome_bounded(
     let mut fu = [Unit::ZOMBIE; 64];
     let mut fu_dmg = [0u8; 64];
     let mut fu_range = [0u8; 64];
+    let mut fu_st = [MaybeUninit::<UnitStats>::uninit(); 64];
     let mut combat_exile_mask: u64 = 0;
     let mut multi_mask: u64 = 0;
     let mut is_flurry_mask: u64 = 0;
@@ -19974,6 +20252,7 @@ fn dp_realize_outcome_bounded(
             fd[nf] = d;
             fu[nf] = unit;
             fu_range[nf] = st.range;
+            fu_st[nf].write(st);
             fu_dmg[nf] = match st.attack {
                 Attack::Damage(_) if st.flurry => base.remaining_attack_capacity(c, unit),
                 Attack::Damage(dmg) => dmg,
@@ -20005,6 +20284,7 @@ fn dp_realize_outcome_bounded(
         fd[nf] = NO_CELL;
         fu[nf] = unit;
         fu_range[nf] = st.range;
+        fu_st[nf].write(st);
         fu_dmg[nf] = match st.attack {
             Attack::Damage(_) if st.flurry => base.remaining_attack_capacity(c, unit),
             Attack::Damage(dmg) => dmg,
@@ -20049,7 +20329,8 @@ fn dp_realize_outcome_bounded(
         let mut mask = 0u64;
         let mut total = 0u32;
         for i in 0..nf {
-            let ust = base.effective_stats_at(fo[i]);
+            // SAFETY: `fu_st[0..nf]` was written for every attacker pushed above.
+            let ust = unsafe { fu_st[i].assume_init_ref() };
             let can_hit = if combat_exile_mask & (1u64 << i) != 0 {
                 (ex_reach_relaxed[i] & attack_ring(t, ust.range)) != 0
             } else {
@@ -20096,6 +20377,9 @@ fn dp_realize_outcome_bounded(
         start_post_reset: bool,
         use_memo: bool,
         use_ex_memo: bool,
+        orig_want: [u8; NUM_CELLS],
+        want: [u8; NUM_CELLS],
+        ex_at: [u8; 64],
         failed: HashSet<(u32, u64), KeyBuildPair>,
         failed_ex: HashSet<(u32, u64, u64), KeyBuildPair>,
         nodes: u32,
@@ -20120,6 +20404,12 @@ fn dp_realize_outcome_bounded(
                 self.scratch.push(s);
             }
         }
+        #[inline]
+        fn restore_want(&mut self, moved: Bb) {
+            for o in cells(moved) {
+                self.want[o as usize] = self.orig_want[o as usize];
+            }
+        }
     }
     #[inline]
     fn dp_round_ended(dp: &Dp, s: &MinionsState) -> bool {
@@ -20128,13 +20418,7 @@ fn dp_realize_outcome_bounded(
             || s.scores != dp.start_scores
     }
     #[inline]
-    fn exile_relay_bb_except(
-        dp: &Dp,
-        dead: u32,
-        used: u64,
-        ex_at: &[u8; 64],
-        skip_i: usize,
-    ) -> Bb {
+    fn exile_relay_bb_except(dp: &Dp, dead: u32, used: u64, skip_i: usize) -> Bb {
         let mut rem = dp.combat_exile_mask & !used;
         if skip_i < 64 {
             rem &= !(1u64 << skip_i);
@@ -20146,7 +20430,7 @@ fn dp_realize_outcome_bounded(
         while rem != 0 {
             let i = rem.trailing_zeros() as usize;
             rem &= rem - 1;
-            if ex_at[i] != NO_CELL {
+            if dp.ex_at[i] != NO_CELL {
                 continue;
             }
             let mut tring: Bb = 0;
@@ -20162,13 +20446,12 @@ fn dp_realize_outcome_bounded(
         bb
     }
     #[inline]
-    fn exile_relay_bb(dp: &Dp, dead: u32, used: u64, ex_at: &[u8; 64]) -> Bb {
-        exile_relay_bb_except(dp, dead, used, ex_at, usize::MAX)
+    fn exile_relay_bb(dp: &Dp, dead: u32, used: u64) -> Bb {
+        exile_relay_bb_except(dp, dead, used, usize::MAX)
     }
     #[inline]
-    fn can_move_reach(s: &MinionsState, o: u8, d: u8, _u: Unit, enemy: Bb) -> bool {
+    fn can_move_reach_with_tb(s: &MinionsState, o: u8, d: u8, enemy: Bb, no_tb: bool) -> bool {
         let st = s.effective_stats_at(o);
-        let no_tb = !s.has_any_terrain_or_blockade();
         if no_tb && st.flying && (st.speed as usize) < REACH_BALL[0].len() {
             has(REACH_BALL[o as usize][st.speed as usize], d)
         } else if no_tb && st.speed == 1 {
@@ -20179,10 +20462,10 @@ fn dp_realize_outcome_bounded(
         }
     }
     #[inline]
-    fn attacker_pos(dp: &Dp, pending: Bb, ex_at: &[u8; 64], i: usize) -> u8 {
+    fn attacker_pos(dp: &Dp, pending: Bb, i: usize) -> u8 {
         if dp.combat_exile_mask & (1u64 << i) != 0 {
-            if ex_at[i] != NO_CELL {
-                ex_at[i]
+            if dp.ex_at[i] != NO_CELL {
+                dp.ex_at[i]
             } else {
                 dp.fo[i]
             }
@@ -20193,14 +20476,7 @@ fn dp_realize_outcome_bounded(
         }
     }
     #[inline]
-    fn live_dmg(
-        dp: &Dp,
-        s: &MinionsState,
-        pending: Bb,
-        ex_at: &[u8; 64],
-        i: usize,
-        is_unsummon: bool,
-    ) -> u32 {
+    fn live_dmg(dp: &Dp, s: &MinionsState, pending: Bb, i: usize, is_unsummon: bool) -> u32 {
         if dp.multi_mask & (1u64 << i) == 0 {
             if is_unsummon {
                 1
@@ -20208,7 +20484,7 @@ fn dp_realize_outcome_bounded(
                 u32::from(dp.fu_dmg[i])
             }
         } else {
-            let pos = attacker_pos(dp, pending, ex_at, i);
+            let pos = attacker_pos(dp, pending, i);
             let cap = s.remaining_attack_capacity(pos, dp.fu[i]);
             if cap == 0 {
                 0
@@ -20387,14 +20663,7 @@ fn dp_realize_outcome_bounded(
             }
         }
     }
-    fn state_sig(
-        dp: &Dp,
-        s: &MinionsState,
-        pending: Bb,
-        ex_at: &[u8; 64],
-        dead: u32,
-        used: u64,
-    ) -> u64 {
+    fn state_sig(dp: &Dp, s: &MinionsState, pending: Bb, dead: u32, used: u64) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for ti in 0..dp.nt {
             if dead & (1u32 << ti) == 0 {
@@ -20409,9 +20678,9 @@ fn dp_realize_outcome_bounded(
         while mm != 0 {
             let i = mm.trailing_zeros() as usize;
             mm &= mm - 1;
-            let pos = attacker_pos(dp, pending, ex_at, i);
+            let pos = attacker_pos(dp, pending, i);
             let cap = u64::from(s.remaining_attack_capacity(pos, dp.fu[i]));
-            let ex = u64::from(ex_at[i]);
+            let ex = u64::from(dp.ex_at[i]);
             h ^= 0x0200_0000 | (u64::from(i as u8) << 16) | (ex << 8) | cap;
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
@@ -20430,21 +20699,25 @@ fn dp_realize_outcome_bounded(
         reserved: Bb,
         log: &mut Vec<MinionsMove>,
     ) {
+        if *pending == 0 {
+            return;
+        }
+        let enemy = side_bb(s, 1);
+        let no_tb = !s.has_any_terrain_or_blockade();
         while *pending != 0 {
             let mut moved = false;
-            let enemy = side_bb(s, 1);
             for o in cells(*pending) {
                 let d = want[o as usize];
                 if has(reserved, d) {
                     continue;
                 }
-                let Some((sd, u)) = s.piece_at(o) else {
+                let Some((sd, _)) = s.piece_at(o) else {
                     continue;
                 };
-                if sd != 0 || !s.can_move_piece(o) || s.piece_at(d).is_some() {
+                if sd != 0 || !s.can_move_piece(o) || s.cells[d as usize] != 0 {
                     continue;
                 }
-                if !can_move_reach(s, o, d, u, enemy) {
+                if !can_move_reach_with_tb(s, o, d, enemy, no_tb) {
                     continue;
                 }
                 let mv = MinionsMove::Move { from: o, to: d };
@@ -20475,9 +20748,7 @@ fn dp_realize_outcome_bounded(
     fn exec_group_finish(
         dp: &mut Dp,
         mut s2: MinionsState,
-        want: [u8; NUM_CELLS],
         pending: Bb,
-        next_ex_at: [u8; 64],
         next_dead: u32,
         mut next_used: u64,
         ti: usize,
@@ -20524,9 +20795,7 @@ fn dp_realize_outcome_bounded(
             log.truncate(gmark);
             return None;
         }
-        if let Some(r) = go(
-            dp, s2, want, pending, next_ex_at, next_dead, next_used, log,
-        ) {
+        if let Some(r) = go(dp, s2, pending, next_dead, next_used, log) {
             return Some(r);
         }
         log.truncate(gmark);
@@ -20536,9 +20805,7 @@ fn dp_realize_outcome_bounded(
     fn exec_group_exiles(
         dp: &mut Dp,
         s: &MinionsState,
-        want: [u8; NUM_CELLS],
         pending: Bb,
-        ex_at: [u8; 64],
         dead: u32,
         used: u64,
         ti: usize,
@@ -20555,18 +20822,7 @@ fn dp_realize_outcome_bounded(
         let next_dead = dead | (1u32 << ti);
         if pick_idx >= picks.len() {
             let s_next = dp.take_cloned(s);
-            return exec_group_finish(
-                dp,
-                s_next,
-                want,
-                pending,
-                ex_at,
-                next_dead,
-                used,
-                ti,
-                picks,
-                log,
-            );
+            return exec_group_finish(dp, s_next, pending, next_dead, used, ti, picks, log);
         }
         let (i_u8, a, spend) = picks[pick_idx];
         let i = i_u8 as usize;
@@ -20575,9 +20831,10 @@ fn dp_realize_outcome_bounded(
         let is_unsummon = dp.unsummon_mask & (1u32 << ti) != 0;
         let is_multi = dp.multi_mask & (1u64 << i) != 0;
         let is_flurry = dp.is_flurry_mask & (1u64 << i) != 0;
-        let (cands, n_cands) = if ex_at[i] != NO_CELL {
+        let prev_ex = dp.ex_at[i];
+        let (cands, n_cands) = if prev_ex != NO_CELL {
             let mut arr = [0u8; 32];
-            arr[0] = ex_at[i];
+            arr[0] = prev_ex;
             (arr, 1)
         } else if is_multi {
             let rem_cap = s.remaining_attack_capacity(orig, dp.fu[i]);
@@ -20629,7 +20886,7 @@ fn dp_realize_outcome_bounded(
             }
             let hmark = log.len();
             let mut s2 = dp.take_cloned(s);
-            if ex_at[i] == NO_CELL && h != orig {
+            if prev_ex == NO_CELL && h != orig {
                 let mv = MinionsMove::Move { from: orig, to: h };
                 s2.apply_in_place(&mv);
                 log.push(mv);
@@ -20670,23 +20927,20 @@ fn dp_realize_outcome_bounded(
             } else {
                 false
             };
-            let mut next_ex_at = ex_at;
             let mut next_used = used;
             if keep_on_hex {
-                next_ex_at[i] = h;
+                dp.ex_at[i] = h;
             } else {
                 let ex_mv = MinionsMove::Exile { at: h };
                 s2.apply_in_place(&ex_mv);
                 log.push(ex_mv);
-                next_ex_at[i] = NO_CELL;
+                dp.ex_at[i] = NO_CELL;
                 next_used |= 1u64 << i;
             }
             if let Some(r) = exec_group_exiles(
                 dp,
                 &s2,
-                want,
                 pending,
-                next_ex_at,
                 dead,
                 next_used,
                 ti,
@@ -20698,6 +20952,7 @@ fn dp_realize_outcome_bounded(
                 dp.put_scratch(s2);
                 return Some(r);
             }
+            dp.ex_at[i] = prev_ex;
             dp.put_scratch(s2);
             log.truncate(hmark);
         }
@@ -20707,9 +20962,8 @@ fn dp_realize_outcome_bounded(
     fn exec_group(
         dp: &mut Dp,
         s: &MinionsState,
-        want: [u8; NUM_CELLS],
         pending: Bb,
-        ex_at: [u8; 64],
+        reserved: Bb,
         dead: u32,
         used: u64,
         ti: usize,
@@ -20719,37 +20973,23 @@ fn dp_realize_outcome_bounded(
         let next_dead = dead | (1u32 << ti);
         if dp.combat_exile_mask == 0 {
             let s_next = dp.take_cloned(s);
-            return exec_group_finish(
-                dp,
-                s_next,
-                want,
-                pending,
-                ex_at,
-                next_dead,
-                used,
-                ti,
-                picks,
-                log,
-            );
+            return exec_group_finish(dp, s_next, pending, next_dead, used, ti, picks, log);
         }
-        let mut contested: Bb = exile_relay_bb(dp, dead, used, &ex_at);
+        let mut contested: Bb = reserved;
         for o in cells(pending) {
-            let d = want[o as usize];
+            let d = dp.want[o as usize];
             if d != NO_CELL {
                 contested |= bit(d);
             }
         }
-        exec_group_exiles(
-            dp, s, want, pending, ex_at, dead, used, ti, picks, 0, contested, log,
-        )
+        exec_group_exiles(dp, s, pending, dead, used, ti, picks, 0, contested, log)
     }
     #[allow(clippy::too_many_arguments)]
     fn alloc_ov(
         dp: &mut Dp,
         s: &MinionsState,
-        want: [u8; NUM_CELLS],
         pending: Bb,
-        ex_at: [u8; 64],
+        reserved: Bb,
         dead: u32,
         used: u64,
         ti: usize,
@@ -20757,7 +20997,7 @@ fn dp_realize_outcome_bounded(
         ov_suffix: &[u16],
         k: usize,
         rem: u32,
-        picks: &mut [(u8, u8, u8); 64],
+        picks: &mut [MaybeUninit<(u8, u8, u8)>; 64],
         n_picks: usize,
         log: &mut Vec<MinionsMove>,
     ) -> Option<MinionsState> {
@@ -20765,18 +21005,9 @@ fn dp_realize_outcome_bounded(
             return None;
         }
         if rem == 0 {
-            return exec_group(
-                dp,
-                s,
-                want,
-                pending,
-                ex_at,
-                dead,
-                used,
-                ti,
-                &picks[..n_picks],
-                log,
-            );
+            // SAFETY: `picks[..n_picks]` were all written before recursing.
+            let picks_slice = unsafe { from_raw_parts(picks.as_ptr().cast::<(u8, u8, u8)>(), n_picks) };
+            return exec_group(dp, s, pending, reserved, dead, used, ti, picks_slice, log);
         }
         if k == ov.len() || u32::from(ov_suffix[k]) < rem {
             return None;
@@ -20786,7 +21017,7 @@ fn dp_realize_outcome_bounded(
         let min_s = rem.saturating_sub(u32::from(ov_suffix[k + 1])) as u8;
         for sp in (min_s..=max_s).rev() {
             let next_n = if sp > 0 {
-                picks[n_picks] = (i, a, sp);
+                picks[n_picks].write((i, a, sp));
                 n_picks + 1
             } else {
                 n_picks
@@ -20794,9 +21025,8 @@ fn dp_realize_outcome_bounded(
             let r = alloc_ov(
                 dp,
                 s,
-                want,
                 pending,
-                ex_at,
+                reserved,
                 dead,
                 used,
                 ti,
@@ -20818,9 +21048,7 @@ fn dp_realize_outcome_bounded(
     fn go(
         dp: &mut Dp,
         mut s: MinionsState,
-        mut want: [u8; NUM_CELLS],
         mut pending: Bb,
-        ex_at: [u8; 64],
         dead: u32,
         used: u64,
         log: &mut Vec<MinionsMove>,
@@ -20836,29 +21064,32 @@ fn dp_realize_outcome_bounded(
             return None;
         }
         let mark = log.len();
+        let pending_before = pending;
         let reserved = if dp.combat_exile_mask != 0 {
-            exile_relay_bb(dp, dead, used, &ex_at)
+            exile_relay_bb(dp, dead, used)
         } else {
             0
         };
-        close(&mut s, &mut want, &mut pending, reserved, log);
+        close(&mut s, &mut dp.want, &mut pending, reserved, log);
         if dp_round_ended(dp, &s) {
             return Some(s);
         }
         let all_dead = dead == (1u32 << dp.nt) - 1;
-        let dsig = if dp.use_ex_memo && !all_dead {
-            state_sig(dp, &s, pending, &ex_at, dead, used)
-        } else {
-            0
-        };
+        let mut dsig_opt: Option<u64> = None;
         if !all_dead && dp.use_memo {
             if dp.use_ex_memo {
-                if dp.failed_ex.contains(&(dead, used, dsig)) {
-                    dp.put_scratch(s);
-                    log.truncate(mark);
-                    return None;
+                if !dp.failed_ex.is_empty() {
+                    let dsig = state_sig(dp, &s, pending, dead, used);
+                    dsig_opt = Some(dsig);
+                    if dp.failed_ex.contains(&(dead, used, dsig)) {
+                        dp.restore_want(pending_before & !pending);
+                        dp.put_scratch(s);
+                        log.truncate(mark);
+                        return None;
+                    }
                 }
             } else if dp.failed.contains(&(dead, used)) {
+                dp.restore_want(pending_before & !pending);
                 dp.put_scratch(s);
                 log.truncate(mark);
                 return None;
@@ -20870,8 +21101,8 @@ fn dp_realize_outcome_bounded(
                 while rem_ex != 0 {
                     let i = rem_ex.trailing_zeros() as usize;
                     rem_ex &= rem_ex - 1;
-                    let c = if ex_at[i] != NO_CELL {
-                        ex_at[i]
+                    let c = if dp.ex_at[i] != NO_CELL {
+                        dp.ex_at[i]
                     } else {
                         dp.fo[i]
                     };
@@ -20881,7 +21112,7 @@ fn dp_realize_outcome_bounded(
                         log.push(mv);
                     }
                 }
-                close(&mut s, &mut want, &mut pending, 0, log);
+                close(&mut s, &mut dp.want, &mut pending, 0, log);
             }
             if pending == 0 {
                 if s.phase == PHASE_ATTACK && !s.spawn_locked {
@@ -20897,6 +21128,7 @@ fn dp_realize_outcome_bounded(
                 s.apply_in_place(&MinionsMove::EndPhase);
                 return Some(s);
             }
+            dp.restore_want(pending_before & !pending);
             dp.put_scratch(s);
             log.truncate(mark);
             return None;
@@ -20918,7 +21150,7 @@ fn dp_realize_outcome_bounded(
                 }
             }
             for o in cells(pending) {
-                let d = want[o as usize];
+                let d = dp.want[o as usize];
                 if d != NO_CELL {
                     pending_dests |= bit(d);
                     unblock_bb |= bit(d);
@@ -20926,7 +21158,7 @@ fn dp_realize_outcome_bounded(
                         let st = s.effective_stats_at(o);
                         if !st.flying && st.speed >= 2 {
                             let spd = u32::from(st.speed);
-                            for t in cells(alive_targets_bb) {
+                            for t in cells(alive_targets_bb & !unblock_bb) {
                                 if dist(o, t) + dist(t, d) <= spd {
                                     unblock_bb |= bit(t);
                                 }
@@ -20959,15 +21191,15 @@ fn dp_realize_outcome_bounded(
                     m &= m - 1;
                     if dp.combat_exile_mask & (1u64 << i) != 0 {
                         uses_pending_or_exile = true;
-                        if ex_at[i] != NO_CELL
-                            && !has(attack_ring(ex_at[i], dp.fu_range[i]), dp.tg[ti])
+                        if dp.ex_at[i] != NO_CELL
+                            && !has(attack_ring(dp.ex_at[i], dp.fu_range[i]), dp.tg[ti])
                         {
                             continue;
                         }
                     } else if has(pending, dp.fo[i]) {
                         uses_pending_or_exile = true;
                     }
-                    let d = live_dmg(dp, &s, pending, &ex_at, i, is_unsummon);
+                    let d = live_dmg(dp, &s, pending, i, is_unsummon);
                     if d > 0 {
                         total_all += d;
                         na_all += 1;
@@ -20976,11 +21208,14 @@ fn dp_realize_outcome_bounded(
                 if total_all < need {
                     if dp.use_memo {
                         if dp.use_ex_memo {
+                            let dsig = dsig_opt
+                                .unwrap_or_else(|| state_sig(dp, &s, pending, dead, used));
                             dp.failed_ex.insert((dead, used, dsig));
                         } else {
                             dp.failed.insert((dead, used));
                         }
                     }
+                    dp.restore_want(pending_before & !pending);
                     dp.put_scratch(s);
                     log.truncate(mark);
                     return None;
@@ -20999,7 +21234,9 @@ fn dp_realize_outcome_bounded(
         } else {
             (0, dp.nt)
         };
-        let mut picks_buf = [(0u8, 0u8, 0u8); 64];
+        let mut picks_buf = [MaybeUninit::<(u8, u8, u8)>::uninit(); 64];
+        let mut av_buf = [MaybeUninit::<(u8, u8, u16)>::uninit(); 64];
+        let mut suffix_buf = [MaybeUninit::<u16>::uninit(); 65];
         for ti in ti_start..ti_end {
             if dp.out {
                 break;
@@ -21011,7 +21248,6 @@ fn dp_realize_outcome_bounded(
             let is_unsummon = dp.unsummon_mask & (1u32 << ti) != 0;
             let need = rem_need_of(dp, &s, ti);
             // available attackers: unused non-exiled at final hex + unused combat exiles able to strike `t`
-            let mut av = [(0u8, 0u8, 0u16); 64];
             let mut na = 0;
             let mut total = 0u32;
             let mut ov_mask = 0u64;
@@ -21021,8 +21257,8 @@ fn dp_realize_outcome_bounded(
                 m &= m - 1;
                 let is_multi = dp.multi_mask & (1u64 << i) != 0;
                 let atk_hex = if dp.combat_exile_mask & (1u64 << i) != 0 {
-                    if ex_at[i] != NO_CELL {
-                        let h = ex_at[i];
+                    if dp.ex_at[i] != NO_CELL {
+                        let h = dp.ex_at[i];
                         if !has(attack_ring(h, dp.fu_range[i]), t) || !s.can_attack_piece(h, dp.fu[i]) {
                             continue;
                         }
@@ -21044,7 +21280,7 @@ fn dp_realize_outcome_bounded(
                     }
                     dp.fd[i]
                 };
-                let d = live_dmg(dp, &s, pending, &ex_at, i, is_unsummon);
+                let d = live_dmg(dp, &s, pending, i, is_unsummon);
                 if d == 0 {
                     continue;
                 }
@@ -21072,15 +21308,17 @@ fn dp_realize_outcome_bounded(
                         ov_mask |= 1u64 << i;
                     }
                 }
-                av[na] = (i as u8, atk_hex, d as u16);
+                av_buf[na].write((i as u8, atk_hex, d as u16));
                 na += 1;
                 total += d;
             }
             if total < need {
                 continue;
             }
+            // SAFETY: `av_buf[..na]` were all initialized above.
+            let av: &mut [(u8, u8, u16)] =
+                unsafe { from_raw_parts_mut(av_buf.as_mut_ptr().cast::<(u8, u8, u16)>(), na) };
             if ov_mask == 0 {
-                let av = &mut av[..na];
                 if na == 2 {
                     if av[0].2 < av[1].2 {
                         av.swap(0, 1);
@@ -21088,10 +21326,14 @@ fn dp_realize_outcome_bounded(
                 } else if na > 2 {
                     av.sort_by_key(|&(_, _, d)| Reverse(d));
                 }
-                let mut suffix = [0u16; 65];
+                suffix_buf[na].write(0);
                 for j in (0..na).rev() {
-                    suffix[j] = suffix[j + 1] + av[j].2;
+                    // SAFETY: `suffix_buf[j + 1]` was initialized in the previous iteration.
+                    let next_s = unsafe { suffix_buf[j + 1].assume_init() };
+                    suffix_buf[j].write(next_s + av[j].2);
                 }
+                // SAFETY: `suffix_buf[..=na]` were all initialized above.
+                let suffix = unsafe { from_raw_parts(suffix_buf.as_ptr().cast::<u16>(), na + 1) };
                 let stack_base = dp.stack_buf.len();
                 dp.stack_buf.push((0, 0, 0, u32::MAX));
                 while dp.stack_buf.len() > stack_base {
@@ -21107,22 +21349,17 @@ fn dp_realize_outcome_bounded(
                         let mut np = 0usize;
                         for &(i, a, _) in av.iter() {
                             if g & (1u64 << i) != 0 {
-                                picks_buf[np] = (i, a, u8::MAX);
+                                picks_buf[np].write((i, a, u8::MAX));
                                 np += 1;
                             }
                         }
-                        if let Some(r) = exec_group(
-                            dp,
-                            &s,
-                            want,
-                            pending,
-                            ex_at,
-                            dead,
-                            used,
-                            ti,
-                            &picks_buf[..np],
-                            log,
-                        ) {
+                        // SAFETY: `picks_buf[..np]` were all written above.
+                        let picks_slice = unsafe {
+                            from_raw_parts(picks_buf.as_ptr().cast::<(u8, u8, u8)>(), np)
+                        };
+                        if let Some(r) =
+                            exec_group(dp, &s, pending, reserved, dead, used, ti, picks_slice, log)
+                        {
                             dp.stack_buf.truncate(stack_base);
                             return Some(r);
                         }
@@ -21147,7 +21384,7 @@ fn dp_realize_outcome_bounded(
                 let mut ov = [(0u8, 0u8, 0u16); 64];
                 let mut n_non = 0usize;
                 let mut n_ov = 0usize;
-                for &entry in &av[..na] {
+                for &entry in av.iter() {
                     if ov_mask & (1u64 << entry.0) != 0 {
                         ov[n_ov] = entry;
                         n_ov += 1;
@@ -21188,22 +21425,17 @@ fn dp_realize_outcome_bounded(
                         let mut np = 0usize;
                         for &(i, a, _) in non_ov.iter() {
                             if g & (1u64 << i) != 0 {
-                                picks_buf[np] = (i, a, u8::MAX);
+                                picks_buf[np].write((i, a, u8::MAX));
                                 np += 1;
                             }
                         }
-                        if let Some(r) = exec_group(
-                            dp,
-                            &s,
-                            want,
-                            pending,
-                            ex_at,
-                            dead,
-                            used,
-                            ti,
-                            &picks_buf[..np],
-                            log,
-                        ) {
+                        // SAFETY: `picks_buf[..np]` were all written above.
+                        let picks_slice = unsafe {
+                            from_raw_parts(picks_buf.as_ptr().cast::<(u8, u8, u8)>(), np)
+                        };
+                        if let Some(r) =
+                            exec_group(dp, &s, pending, reserved, dead, used, ti, picks_slice, log)
+                        {
                             dp.stack_buf.truncate(stack_base);
                             return Some(r);
                         }
@@ -21217,23 +21449,26 @@ fn dp_realize_outcome_bounded(
                         let mut np = 0usize;
                         for &(i, a, _) in non_ov.iter() {
                             if g & (1u64 << i) != 0 {
-                                picks_buf[np] = (i, a, u8::MAX);
+                                picks_buf[np].write((i, a, u8::MAX));
                                 np += 1;
                             }
                         }
                         if n_ov == 1 {
-                            picks_buf[np] = (ov[0].0, ov[0].1, rem as u8);
+                            picks_buf[np].write((ov[0].0, ov[0].1, rem as u8));
                             np += 1;
+                            // SAFETY: `picks_buf[..np]` were all written above.
+                            let picks_slice = unsafe {
+                                from_raw_parts(picks_buf.as_ptr().cast::<(u8, u8, u8)>(), np)
+                            };
                             if let Some(r) = exec_group(
                                 dp,
                                 &s,
-                                want,
                                 pending,
-                                ex_at,
+                                reserved,
                                 dead,
                                 used,
                                 ti,
-                                &picks_buf[..np],
+                                picks_slice,
                                 log,
                             ) {
                                 dp.stack_buf.truncate(stack_base);
@@ -21242,9 +21477,8 @@ fn dp_realize_outcome_bounded(
                         } else if let Some(r) = alloc_ov(
                             dp,
                             &s,
-                            want,
                             pending,
-                            ex_at,
+                            reserved,
                             dead,
                             used,
                             ti,
@@ -21284,30 +21518,21 @@ fn dp_realize_outcome_bounded(
                 rem_ex &= rem_ex - 1;
                 let orig = dp.fo[i];
                 let u = dp.fu[i];
-                if ex_at[i] != NO_CELL {
+                if dp.ex_at[i] != NO_CELL {
                     // Already moved & attacked on `ex_at[i]`: allow early exile to vacate `ex_at[i]`.
-                    let h = ex_at[i];
+                    let h = dp.ex_at[i];
                     if s.can_exile_piece(h) {
                         let emark = log.len();
                         let emv = MinionsMove::Exile { at: h };
                         let mut s2 = dp.take_cloned(&s);
                         s2.apply_in_place(&emv);
                         log.push(emv);
-                        let mut next_ex_at = ex_at;
-                        next_ex_at[i] = NO_CELL;
-                        if let Some(r) = go(
-                            dp,
-                            s2,
-                            want,
-                            pending,
-                            next_ex_at,
-                            dead,
-                            used | (1u64 << i),
-                            log,
-                        ) {
+                        dp.ex_at[i] = NO_CELL;
+                        if let Some(r) = go(dp, s2, pending, dead, used | (1u64 << i), log) {
                             dp.put_scratch(s);
                             return Some(r);
                         }
+                        dp.ex_at[i] = h;
                         log.truncate(emark);
                     }
                     continue;
@@ -21315,7 +21540,7 @@ fn dp_realize_outcome_bounded(
                 if pending == 0 && rem_ex_count <= 1 {
                     continue;
                 }
-                let dmg = live_dmg(dp, &s, pending, &ex_at, i, false);
+                let dmg = live_dmg(dp, &s, pending, i, false);
                 // Leading blow on an alive kill target (damaging it, then immediately exiling to free `orig` and `h`).
                 for ti in 0..dp.nt {
                     if dp.out || dead & (1u32 << ti) != 0 || dp.unsummon_mask & (1u32 << ti) != 0 {
@@ -21354,23 +21579,14 @@ fn dp_realize_outcome_bounded(
                     let emv = MinionsMove::Exile { at: h };
                     s2.apply_in_place(&emv);
                     log.push(emv);
-                    if let Some(r) = go(
-                        dp,
-                        s2,
-                        want,
-                        pending,
-                        ex_at,
-                        dead,
-                        used | (1u64 << i),
-                        log,
-                    ) {
+                    if let Some(r) = go(dp, s2, pending, dead, used | (1u64 << i), log) {
                         dp.put_scratch(s);
                         return Some(r);
                     }
                     log.truncate(emark);
                 }
                 // Early non-attack exile to free `orig` for a pending mover or another combat exile.
-                let other_ex_relay = exile_relay_bb_except(dp, dead, used, &ex_at, i);
+                let other_ex_relay = exile_relay_bb_except(dp, dead, used, i);
                 if !dp.out
                     && has(pending_dests | other_ex_relay, orig)
                     && s.can_exile_piece(orig)
@@ -21380,16 +21596,7 @@ fn dp_realize_outcome_bounded(
                     let mut s2 = dp.take_cloned(&s);
                     s2.apply_in_place(&emv);
                     log.push(emv);
-                    if let Some(r) = go(
-                        dp,
-                        s2,
-                        want,
-                        pending,
-                        ex_at,
-                        dead,
-                        used | (1u64 << i),
-                        log,
-                    ) {
+                    if let Some(r) = go(dp, s2, pending, dead, used | (1u64 << i), log) {
                         dp.put_scratch(s);
                         return Some(r);
                     }
@@ -21414,21 +21621,22 @@ fn dp_realize_outcome_bounded(
                 }
                 let need_move_origs = live_atk_origs | reserved | pending_dests;
                 let enemy = side_bb(&s, 1);
+                let no_tb = !s.has_any_terrain_or_blockade();
                 for o in cells(pending) {
                     if dp.out {
                         break;
                     }
-                    let d = want[o as usize];
+                    let d = dp.want[o as usize];
                     if d == NO_CELL || !has(reserved, d) || !has(need_move_origs, o) {
                         continue;
                     }
-                    let Some((sd, u)) = s.piece_at(o) else {
+                    let Some((sd, _)) = s.piece_at(o) else {
                         continue;
                     };
-                    if sd != 0 || !s.can_move_piece(o) || s.piece_at(d).is_some() {
+                    if sd != 0 || !s.can_move_piece(o) || s.cells[d as usize] != 0 {
                         continue;
                     }
-                    if !can_move_reach(&s, o, d, u, enemy) {
+                    if !can_move_reach_with_tb(&s, o, d, enemy, no_tb) {
                         continue;
                     }
                     let dmark = log.len();
@@ -21437,24 +21645,26 @@ fn dp_realize_outcome_bounded(
                     s2.move_cell_in_place(o, d);
                     s2.ply += 1;
                     log.push(mv);
-                    let mut want2 = want;
-                    want2[o as usize] = NO_CELL;
+                    dp.want[o as usize] = NO_CELL;
                     let pending2 = pending & !bit(o);
-                    if let Some(r) = go(dp, s2, want2, pending2, ex_at, dead, used, log) {
+                    if let Some(r) = go(dp, s2, pending2, dead, used, log) {
                         dp.put_scratch(s);
                         return Some(r);
                     }
+                    dp.want[o as usize] = dp.orig_want[o as usize];
                     log.truncate(dmark);
                 }
             }
         }
         if dp.use_memo && !dp.out {
             if dp.use_ex_memo {
+                let dsig = dsig_opt.unwrap_or_else(|| state_sig(dp, &s, pending, dead, used));
                 dp.failed_ex.insert((dead, used, dsig));
             } else {
                 dp.failed.insert((dead, used));
             }
         }
+        dp.restore_want(pending_before & !pending);
         dp.put_scratch(s);
         log.truncate(mark);
         None
@@ -21464,6 +21674,9 @@ fn dp_realize_outcome_bounded(
     // Keep `can_prove_impossible` strictly gated on `combat_exiles == 0` (Option A, #1516):
     // 100% sound with zero risk of false `Impossible` on multi-attacker/cycle/exile-chain edge cases.
     let can_prove_impossible = combat_exiles == 0;
+    let scratch = DP_SCRATCH.with(Cell::take);
+    let mut stack_buf = DP_STACK_BUF.with(Cell::take);
+    stack_buf.clear();
     let mut dp = Dp {
         fo,
         fd,
@@ -21486,6 +21699,9 @@ fn dp_realize_outcome_bounded(
         start_post_reset: base.post_reset_same_turn,
         use_memo,
         use_ex_memo,
+        orig_want: want,
+        want,
+        ex_at: [NO_CELL; 64],
         failed: if use_memo && !use_ex_memo {
             DP_FAILED.with(take_set)
         } else {
@@ -21499,17 +21715,26 @@ fn dp_realize_outcome_bounded(
         nodes: 0,
         max: max_nodes,
         out: false,
-        scratch: Vec::new(),
-        stack_buf: Vec::with_capacity(64),
+        scratch,
+        stack_buf,
     };
     let mark = log.len();
-    let r = go(&mut dp, base.clone(), want, pending, [NO_CELL; 64], 0, 0, log);
+    let s0 = dp.take_cloned(base);
+    let r = go(&mut dp, s0, pending, 0, 0, log);
     if use_memo {
         if !use_ex_memo {
             DP_FAILED.with(|c| give_back(c, take(&mut dp.failed), 4096));
         } else {
             DP_FAILED_EX.with(|c| give_back(c, take(&mut dp.failed_ex), 4096));
         }
+    }
+    if dp.scratch.len() > 16 {
+        dp.scratch.truncate(16);
+    }
+    DP_SCRATCH.with(|c| c.set(take(&mut dp.scratch)));
+    if dp.stack_buf.capacity() <= 1024 {
+        dp.stack_buf.clear();
+        DP_STACK_BUF.with(|c| c.set(take(&mut dp.stack_buf)));
     }
     DP_STATS[0].fetch_add(1, Ordering::Relaxed);
     DP_STATS[1].fetch_add(u64::from(dp.nodes), Ordering::Relaxed);
@@ -23574,17 +23799,99 @@ impl SpellBudget {
         }
 
         let cap = phi as usize;
-        const NEG: i8 = -1;
-        let mut dp = [[NEG; SPELL_HALL_PHI_CAP + 1]; HALL_MAX_DISP_K2 + 1];
-        dp[0][0] = 0;
 
-        // 0-1 knapsack for 1-hex displacement hand copies (`ForceBack`, `Stumble`, `WildCard`, `Trap`).
+        // Fast exact O(1) greedy path when `c_ds == 0` (no `DoubleStumble` in hand):
+        // every 1-hex displacement cast has identical value +1, so taking cheapest-cost items
+        // ascending until `rem` is exhausted is mathematically 100% identical to the 2D DP.
         let k1_kinds: [(u8, i32, i32); 4] = [
             (c_fb, 0, 1),
             (c_st, 0, 0),
             (c_wc, 1, 0),
             (c_tr, 1, 0),
         ];
+        if c_ds == 0 {
+            let mut items = [(0usize, 0u8); 6];
+            let mut ni = 0usize;
+            for &(cnt, bc, cant) in &k1_kinds {
+                if cnt == 0 {
+                    continue;
+                }
+                let cost = Self::cost_hand(inf, bc, cant, w).max(0) as usize;
+                if cost <= cap {
+                    items[ni] = (cost, cnt);
+                    ni += 1;
+                }
+            }
+            if self.repeat_armed {
+                let mut best_c = usize::MAX;
+                for &(cnt, bc, _) in &k1_kinds {
+                    if cnt != 0 {
+                        let c = Self::cost_armed(inf, bc, w).max(0) as usize;
+                        if c < best_c {
+                            best_c = c;
+                        }
+                    }
+                }
+                if best_c <= cap {
+                    items[ni] = (best_c, 1);
+                    ni += 1;
+                }
+            }
+            if self.hand_rep > 0 {
+                let mut best_c = usize::MAX;
+                for &(cnt, bc, cant) in &k1_kinds {
+                    if cnt != 0 {
+                        let c = Self::cost_repeat(inf, bc, cant, w).max(0) as usize;
+                        if c < best_c {
+                            best_c = c;
+                        }
+                    }
+                }
+                if best_c <= cap {
+                    items[ni] = (best_c, self.hand_rep);
+                    ni += 1;
+                }
+            }
+            // Insertion sort `<= 6` items by ascending cost.
+            for i in 1..ni {
+                let key = items[i];
+                let mut j = i;
+                while j > 0 && items[j - 1].0 > key.0 {
+                    items[j] = items[j - 1];
+                    j -= 1;
+                }
+                items[j] = key;
+            }
+            let mut rem = cap;
+            let mut total: i8 = 0;
+            for &(cost, cnt) in &items[..ni] {
+                if cost == 0 {
+                    for _ in 0..cnt {
+                        total = total.saturating_add(1);
+                    }
+                } else {
+                    let take = (rem / cost).min(cnt as usize);
+                    if take == 0 {
+                        break;
+                    }
+                    rem -= take * cost;
+                    for _ in 0..take {
+                        total = total.saturating_add(1);
+                    }
+                }
+            }
+            out.bounds[0] = Some(total as u8);
+            return out;
+        }
+
+        const NEG: i8 = -1;
+        let mut dp = [[NEG; SPELL_HALL_PHI_CAP + 1]; HALL_MAX_DISP_K2 + 1];
+        dp[0][0] = 0;
+        let mut hi_p: usize = 0;
+        let mut max_k2: usize = 0;
+
+        // 0-1 knapsack for 1-hex displacement hand copies (`ForceBack`, `Stumble`, `WildCard`, `Trap`).
+        // Before `DoubleStumble` is processed, ONLY `k2 == 0` has reachable entries!
         for &(cnt, bc, cant) in &k1_kinds {
             if cnt == 0 {
                 continue;
@@ -23593,14 +23900,23 @@ impl SpellBudget {
             if cost > cap {
                 continue;
             }
-            for _ in 0..cnt {
-                for k2 in 0..=HALL_MAX_DISP_K2 {
-                    for p in (cost..=cap).rev() {
-                        let prev_v = dp[k2][p - cost];
+            if cost == 0 {
+                for _ in 0..cnt {
+                    for p in 0..=hi_p {
+                        if dp[0][p] >= 0 {
+                            dp[0][p] = dp[0][p].saturating_add(1);
+                        }
+                    }
+                }
+            } else {
+                for _ in 0..cnt {
+                    hi_p = (hi_p + cost).min(cap);
+                    for p in (cost..=hi_p).rev() {
+                        let prev_v = dp[0][p - cost];
                         if prev_v >= 0 {
                             let cand = prev_v.saturating_add(1);
-                            if cand > dp[k2][p] {
-                                dp[k2][p] = cand;
+                            if cand > dp[0][p] {
+                                dp[0][p] = cand;
                             }
                         }
                     }
@@ -23609,21 +23925,24 @@ impl SpellBudget {
         }
 
         // 0-1 knapsack for 2-hex `DoubleStumble` hand copies.
-        if c_ds > 0 {
+        {
             let cost = Self::cost_hand(inf, 1, 0, w).max(0) as usize;
             if cost <= cap {
                 for _ in 0..c_ds {
-                    for p in (cost..=cap).rev() {
-                        if dp[HALL_MAX_DISP_K2][p - cost] >= 0 {
+                    hi_p = (hi_p + cost).min(cap);
+                    let next_k2 = (max_k2 + 1).min(HALL_MAX_DISP_K2);
+                    for p in (cost..=hi_p).rev() {
+                        if max_k2 == HALL_MAX_DISP_K2 && dp[HALL_MAX_DISP_K2][p - cost] >= 0 {
                             out.overflow_k2 = true;
                         }
-                        for k2 in (1..=HALL_MAX_DISP_K2).rev() {
+                        for k2 in (1..=next_k2).rev() {
                             let prev_v = dp[k2 - 1][p - cost];
                             if prev_v > dp[k2][p] {
                                 dp[k2][p] = prev_v;
                             }
                         }
                     }
+                    max_k2 = next_k2;
                 }
             }
         }
@@ -23645,7 +23964,7 @@ impl SpellBudget {
                     best_k1_cost = Some(best_k1_cost.map_or(c, |cur| cur.min(c)));
                 }
             }
-            let ds_cost: Option<usize> = if c_ds > 0 {
+            let ds_cost: Option<usize> = {
                 let raw = if is_armed {
                     Self::cost_armed(inf, 1, w)
                 } else {
@@ -23653,16 +23972,20 @@ impl SpellBudget {
                 };
                 let c = raw.max(0) as usize;
                 (c <= cap).then_some(c)
-            } else {
-                None
             };
             if best_k1_cost.is_none() && ds_cost.is_none() {
                 return;
             }
             let prev = dp;
+            let prev_hi = hi_p;
+            let prev_k2 = max_k2;
             if let Some(c1) = best_k1_cost {
-                for k2 in 0..=HALL_MAX_DISP_K2 {
-                    for p in c1..=cap {
+                let end_p = (prev_hi + c1).min(cap);
+                if end_p > hi_p {
+                    hi_p = end_p;
+                }
+                for k2 in 0..=prev_k2 {
+                    for p in c1..=end_p {
                         let pv = prev[k2][p - c1];
                         if pv >= 0 {
                             let cand = pv.saturating_add(1);
@@ -23674,11 +23997,17 @@ impl SpellBudget {
                 }
             }
             if let Some(c2) = ds_cost {
-                for p in c2..=cap {
-                    if prev[HALL_MAX_DISP_K2][p - c2] >= 0 {
+                let end_p = (prev_hi + c2).min(cap);
+                if end_p > hi_p {
+                    hi_p = end_p;
+                }
+                let next_k2 = (prev_k2 + 1).min(HALL_MAX_DISP_K2);
+                max_k2 = next_k2;
+                for p in c2..=end_p {
+                    if prev_k2 == HALL_MAX_DISP_K2 && prev[HALL_MAX_DISP_K2][p - c2] >= 0 {
                         out.overflow_k2 = true;
                     }
-                    for k2 in 1..=HALL_MAX_DISP_K2 {
+                    for k2 in 1..=next_k2 {
                         let pv = prev[k2 - 1][p - c2];
                         if pv > dp[k2][p] {
                             dp[k2][p] = pv;
@@ -23698,9 +24027,9 @@ impl SpellBudget {
         if out.overflow_k2 {
             return out;
         }
-        for k2 in 0..=HALL_MAX_DISP_K2 {
+        for k2 in 0..=max_k2 {
             let mut best = NEG;
-            for p in 0..=cap {
+            for p in 0..=hi_p {
                 if dp[k2][p] > best {
                     best = dp[k2][p];
                 }
@@ -24517,6 +24846,27 @@ fn spell_hall_hard_stay_enemies(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
+fn fast_reachable(fc: u8, speed: u8, pass: Bb) -> Bb {
+    let start = bit(fc);
+    if speed == 1 {
+        start | (dilate(start) & pass)
+    } else if speed == 2 {
+        let s1 = dilate(start) & pass;
+        start | s1 | (dilate(s1) & pass)
+    } else if (speed as usize) < REACH_BALL[0].len() {
+        let ball = REACH_BALL[fc as usize][speed as usize];
+        if (ball & !start & !pass) == 0 {
+            ball
+        } else {
+            reachable(start, speed, pass)
+        }
+    } else {
+        reachable(start, speed, pass)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spell_hall_build_friend_opts(
     base: &MinionsState,
     friends_cells: &[u8],
@@ -24546,11 +24896,7 @@ fn spell_hall_build_friend_opts(
                     return Err(SpellHallReject::MoverUnreachable(fi));
                 }
                 let pass = terrain_mask.passable(&st, hard_stay_enemies);
-                let reach_all = if st.speed == 1 {
-                    bit(fc) | (dilate(bit(fc)) & pass)
-                } else {
-                    reachable(bit(fc), st.speed, pass)
-                };
+                let reach_all = fast_reachable(fc, st.speed, pass);
                 if !has(reach_all, d) {
                     return Err(SpellHallReject::MoverUnreachable(fi));
                 }
@@ -24583,11 +24929,7 @@ fn spell_hall_build_friend_opts(
                         stay_b
                     } else {
                         let pass = terrain_mask.passable(&st, hard_stay_enemies);
-                        let reach_all = if st.speed == 1 {
-                            bit(fc) | (dilate(bit(fc)) & pass)
-                        } else {
-                            reachable(bit(fc), st.speed, pass)
-                        };
+                        let reach_all = fast_reachable(fc, st.speed, pass);
                         let moves = reach_all & !bit(fc) & !excl & !hard_stay_enemies;
                         stay_b | moves
                     }
@@ -24813,46 +25155,51 @@ fn spell_hall_eval_post_targets(
             }
         }
     }
-    // 5d. Connected components (targets sharing an attacker)
-    for (i, slot) in parent.iter_mut().enumerate().take(m) {
-        *slot = i;
-    }
-    let find = |p: &mut [usize; NUM_CELLS], mut x: usize| -> usize {
-        while p[x] != x {
-            p[x] = p[p[x]];
-            x = p[x];
+    // 5d. Connected components (targets sharing an attacker).
+    // When `m == 3`, any proper component with `sz >= 2` has `sz == 2`, which was already
+    // verified in 5c above; similarly when `m == 4`, `sz == 2` was already verified in 5c.
+    if m >= 4 {
+        let min_comp_sz = if m == 4 { 3 } else { 2 };
+        for (i, slot) in parent.iter_mut().enumerate().take(m) {
+            *slot = i;
         }
-        x
-    };
-    for i in 0..m {
-        let mi = t_opts[dmg_idx[i]].attacker_mask;
-        if mi == 0 {
-            continue;
-        }
-        for j in (i + 1)..m {
-            if (mi & t_opts[dmg_idx[j]].attacker_mask) != 0 {
-                let ri = find(parent, i);
-                let rj = find(parent, j);
-                if ri != rj {
-                    parent[rj] = ri;
+        let find = |p: &mut [usize; NUM_CELLS], mut x: usize| -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        };
+        for i in 0..m {
+            let mi = t_opts[dmg_idx[i]].attacker_mask;
+            if mi == 0 {
+                continue;
+            }
+            for j in (i + 1)..m {
+                if (mi & t_opts[dmg_idx[j]].attacker_mask) != 0 {
+                    let ri = find(parent, i);
+                    let rj = find(parent, j);
+                    if ri != rj {
+                        parent[rj] = ri;
+                    }
                 }
             }
         }
-    }
-    for i in 0..m {
-        if find(parent, i) != i {
-            continue;
-        }
-        let mut sz = 0usize;
-        for j in 0..m {
-            if find(parent, j) == i {
-                subset_buf[sz] = dmg_idx[j];
-                sz += 1;
+        for i in 0..m {
+            if find(parent, i) != i {
+                continue;
             }
-        }
-        if sz >= 2 && sz < m {
-            if !spell_hall_subset_ok(t_opts, &subset_buf[..sz], friends, budget, inf, phi_rem) {
-                return Err(SpellHallReject::Deficiency(subset_bb(&subset_buf[..sz])));
+            let mut sz = 0usize;
+            for j in 0..m {
+                if find(parent, j) == i {
+                    subset_buf[sz] = dmg_idx[j];
+                    sz += 1;
+                }
+            }
+            if sz >= min_comp_sz && sz < m {
+                if !spell_hall_subset_ok(t_opts, &subset_buf[..sz], friends, budget, inf, phi_rem) {
+                    return Err(SpellHallReject::Deficiency(subset_bb(&subset_buf[..sz])));
+                }
             }
         }
     }
@@ -24935,10 +25282,14 @@ fn spell_hall_eval_targets(
             let sc_cnt = dur.soul_catcher_count();
             let pre_doomed = dur.doom_count() > 0;
             let has_undying = dur.has_undying();
-            let base_st = base.stats_for(1 - me, eu);
-            let mut dur2 = dur;
-            dur2.clear_friendly();
-            let st2 = dur2.apply_to(base_st);
+            let st2 = if has_undying {
+                let base_st = base.stats_for(1 - me, eu);
+                let mut dur2 = dur;
+                dur2.clear_friendly();
+                dur2.apply_to(base_st)
+            } else {
+                est
+            };
             let banner_rem_ok = base
                 .banner_count_at(ec as usize)
                 .saturating_sub(absorb_cnt)
@@ -24969,8 +25320,22 @@ fn spell_hall_eval_targets(
             let mut base_necro_um = false;
             let mut base_attacker_mask = 0u64;
             if !force_backed {
+                let mut r_cache = [0 as Bb; 7];
+                let mut r_valid = 1u8; // r=0 -> 0
+                let mut get_ring = |r: u8| -> Bb {
+                    let ri = r as usize;
+                    if ri < 7 {
+                        if (r_valid & (1u8 << ri)) == 0 {
+                            r_cache[ri] = attack_ring(ec, r);
+                            r_valid |= 1u8 << ri;
+                        }
+                        r_cache[ri]
+                    } else {
+                        attack_ring(ec, r)
+                    }
+                };
                 for (fi_idx, f) in friends.iter().enumerate() {
-                    let ring = attack_ring(ec, f.range);
+                    let ring = get_ring(f.range);
                     if (f.ends & ring) != 0 {
                         any_reaches_base = true;
                         if fi_idx < 64 {
@@ -25008,7 +25373,7 @@ fn spell_hall_eval_targets(
                         if can_lat {
                             if !f.is_necro {
                                 base_non_necro_b3 = true;
-                            } else if (f.cat1c_ends & attack_ring(ec, f.range.min(1))) != 0 {
+                            } else if (f.cat1c_ends & get_ring(f.range.min(1))) != 0 {
                                 base_necro_um = true;
                             }
                         }
@@ -25443,7 +25808,7 @@ fn spell_hall_subset_ok_inner(
     let hand_crit = budget.hand_cat1[SpellId::CriticalHit.index()] as usize;
     let need_crits = free_crits > 0 || (budget.can_cast_any && hand_crit > 0);
     let mut d_unit: u16 = 0;
-    let mut crit_bonuses = [0u16; 64];
+    let mut crit_buf = [MaybeUninit::<u16>::uninit(); 64];
     let mut n_crit = 0usize;
 
     let mut fm = union_atk_mask;
@@ -25456,16 +25821,16 @@ fn spell_hall_subset_ok_inner(
             Attack::Damage(_) if f.is_flurry => {
                 let g = u16::from(f.strike_cap);
                 d_unit = d_unit.saturating_add(g);
-                if need_crits && g > 0 && n_crit < crit_bonuses.len() {
-                    crit_bonuses[n_crit] = g;
+                if need_crits && g > 0 && n_crit < crit_buf.len() {
+                    crit_buf[n_crit].write(g);
                     n_crit += 1;
                 }
             }
             Attack::Damage(d) => {
                 let g = u16::from(d);
                 d_unit = d_unit.saturating_add(g);
-                if need_crits && g > 0 && n_crit < crit_bonuses.len() {
-                    crit_bonuses[n_crit] = g;
+                if need_crits && g > 0 && n_crit < crit_buf.len() {
+                    crit_buf[n_crit].write(g);
                     n_crit += 1;
                 }
             }
@@ -25476,8 +25841,8 @@ fn spell_hall_subset_ok_inner(
                     // `#135` A3: each `Attack::Unsummon(k)` strike vs Persistent consumes 1 crit for `+1` dmg.
                     if need_crits {
                         for _ in 0..cap {
-                            if n_crit < crit_bonuses.len() {
-                                crit_bonuses[n_crit] = 1;
+                            if n_crit < crit_buf.len() {
+                                crit_buf[n_crit].write(1);
                                 n_crit += 1;
                             }
                         }
@@ -25495,10 +25860,10 @@ fn spell_hall_subset_ok_inner(
 
     // Add Cat 1c crit strike bonuses (`Sunder`: +2, `Cleave`: +1, `#135` A3 `IntoTheVoid`/`UnholyMight` vs Persistent: +1).
     let mut free_crit_bonus = 0u16;
-    if need_crits {
+    let crit_bonuses: &[u16] = if need_crits {
         let mut push_crit = |g: u16| {
-            if g > 0 && n_crit < crit_bonuses.len() {
-                crit_bonuses[n_crit] = g;
+            if g > 0 && n_crit < crit_buf.len() {
+                crit_buf[n_crit].write(g);
                 n_crit += 1;
             }
         };
@@ -25536,42 +25901,29 @@ fn spell_hall_subset_ok_inner(
                 }
             }
         }
+        // SAFETY: `crit_buf[..n_crit]` were all written above.
+        let slice = unsafe { from_raw_parts_mut(crit_buf.as_mut_ptr().cast::<u16>(), n_crit) };
         if n_crit > 1 {
-            crit_bonuses[..n_crit].sort_unstable_by(|a, b| b.cmp(a));
+            slice.sort_unstable_by(|a, b| b.cmp(a));
         }
 
         // Free pre-existing `crit_stacks` on `S`.
-        for &g in crit_bonuses[..n_crit].iter().take(free_crits) {
+        for &g in slice.iter().take(free_crits) {
             free_crit_bonus = free_crit_bonus.saturating_add(g);
         }
         if d_unit.saturating_add(free_crit_bonus) >= need {
             return true;
         }
-    }
+        &*slice
+    } else {
+        &[]
+    };
     if !budget.can_cast_any || phi_rem < 0 {
         return false;
     }
 
-    let deficit = need.saturating_sub(d_unit.saturating_add(free_crit_bonus));
+    let mut deficit = need.saturating_sub(d_unit.saturating_add(free_crit_bonus));
     let cap = (phi_rem as usize).min(SPELL_HALL_PHI_CAP);
-    let mut dp = [0u16; SPELL_HALL_PHI_CAP + 1];
-
-    let apply_item = |dp: &mut [u16; SPELL_HALL_PHI_CAP + 1], cost: i32, gain: u16| -> bool {
-        if gain == 0 || cost < 0 {
-            return false;
-        }
-        let c = cost as usize;
-        if c > cap {
-            return false;
-        }
-        for p in (c..=cap).rev() {
-            let v = dp[p - c].saturating_add(gain);
-            if v > dp[p] {
-                dp[p] = v;
-            }
-        }
-        dp[cap] >= deficit
-    };
 
     let w_all = i32::from(w_min);
     let w_pers = i32::from(w_min_pers);
@@ -25579,66 +25931,207 @@ fn spell_hall_subset_ok_inner(
     let w_b3_p = i32::from(w_min_non_necro_b3_pers);
     let w_um_p = i32::from(w_min_necro_um_pers);
 
-    // 2. Hand spell copies (0-1 knapsack items, in-place backwards update with early exit).
+    // 2. Collect affordable hand spell copies with O(1) 0-cost reduction + O(1) total-cost/gain
+    //    fast-accept & fast-reject before touching the knapsack DP array.
+    let mut items = [(0usize, 0u16, 0u8); 10];
+    let mut n_items = 0usize;
+    let mut sum_c: usize = 0;
+    let mut sum_g: u16 = 0;
+    let mut push_hand = |cost: i32, gain: u16, cnt: u8, record_item: bool| -> bool {
+        if cnt == 0 || gain == 0 || cost < 0 {
+            return false;
+        }
+        let c = cost as usize;
+        if c == 0 {
+            deficit = deficit.saturating_sub(gain.saturating_mul(u16::from(cnt)));
+            return deficit == 0;
+        }
+        if c > cap {
+            return false;
+        }
+        sum_c = sum_c.saturating_add(c.saturating_mul(usize::from(cnt)));
+        sum_g = sum_g.saturating_add(gain.saturating_mul(u16::from(cnt)));
+        if record_item {
+            items[n_items] = (c, gain, cnt);
+            n_items += 1;
+        }
+        false
+    };
+
     if any_chippable {
-        for _ in 0..budget.hand_cat1[SpellId::Dismember.index()] {
-            if apply_item(&mut dp, SpellBudget::cost_hand(inf, 1, 0, w_all), 3) {
-                return true;
-            }
+        if push_hand(
+            SpellBudget::cost_hand(inf, 1, 0, w_all),
+            3,
+            budget.hand_cat1[SpellId::Dismember.index()],
+            true,
+        ) {
+            return true;
         }
-        for _ in 0..budget.hand_cat1[SpellId::Fester.index()] {
-            if apply_item(&mut dp, SpellBudget::cost_hand(inf, 0, 0, w_all), 1) {
-                return true;
-            }
+        if push_hand(
+            SpellBudget::cost_hand(inf, 0, 0, w_all),
+            1,
+            budget.hand_cat1[SpellId::Fester.index()],
+            true,
+        ) {
+            return true;
         }
-        for _ in 0..budget.hand_cat2a[3] {
-            if apply_item(&mut dp, SpellBudget::cost_hand(inf, 1, 0, w_all), 1) {
-                return true;
-            }
+        if push_hand(
+            SpellBudget::cost_hand(inf, 1, 0, w_all),
+            1,
+            budget.hand_cat2a[3],
+            true,
+        ) {
+            return true;
         }
-        for _ in 0..budget.hand_cat2a[4].saturating_sub(u8::from(consume_one_trap)) {
-            if apply_item(&mut dp, SpellBudget::cost_hand(inf, 1, 0, w_all), 1) {
-                return true;
-            }
+        if push_hand(
+            SpellBudget::cost_hand(inf, 1, 0, w_all),
+            1,
+            budget.hand_cat2a[4].saturating_sub(u8::from(consume_one_trap)),
+            true,
+        ) {
+            return true;
         }
-        if any_pers {
-            for _ in 0..budget.hand_cat1[SpellId::Unsummon.index()] {
-                if apply_item(&mut dp, SpellBudget::cost_hand(inf, 0, 0, w_pers), 1) {
+        if any_pers
+            && push_hand(
+                SpellBudget::cost_hand(inf, 0, 0, w_pers),
+                1,
+                budget.hand_cat1[SpellId::Unsummon.index()],
+                true,
+            )
+        {
+            return true;
+        }
+    }
+    if any_non_necro_b3 {
+        if push_hand(
+            SpellBudget::cost_hand(inf, 1, 0, w_b3),
+            2,
+            budget.hand_cat1[SpellId::Sunder.index()],
+            true,
+        ) {
+            return true;
+        }
+        if push_hand(
+            SpellBudget::cost_hand(inf, 0, 0, w_b3),
+            1,
+            budget.hand_cat1[SpellId::Cleave.index()],
+            true,
+        ) {
+            return true;
+        }
+    }
+    if any_non_necro_b3_pers
+        && push_hand(
+            SpellBudget::cost_hand(inf, 1, 0, w_b3_p),
+            1,
+            budget.hand_cat1[SpellId::IntoTheVoid.index()],
+            true,
+        )
+    {
+        return true;
+    }
+    if any_necro_um_pers
+        && push_hand(
+            SpellBudget::cost_hand(inf, 0, 0, w_um_p),
+            1,
+            budget.hand_cat1[SpellId::UnholyMight.index()],
+            true,
+        )
+    {
+        return true;
+    }
+    let crit_hand_cost = if hand_crit > 0 {
+        let c = SpellBudget::cost_hand(inf, 1, 0, w_all);
+        for i in 0..hand_crit {
+            if let Some(&g) = crit_bonuses.get(free_crits + i) {
+                if push_hand(c, g, 1, false) {
                     return true;
                 }
             }
         }
+        c
+    } else {
+        -1
+    };
+
+    // O(1) exact fast-accept when every affordable hand copy fits in `cap` simultaneously.
+    if sum_c <= cap && sum_g >= deficit {
+        return true;
     }
-    if any_non_necro_b3 {
-        for _ in 0..budget.hand_cat1[SpellId::Sunder.index()] {
-            if apply_item(&mut dp, SpellBudget::cost_hand(inf, 1, 0, w_b3), 2) {
+    let has_armed = budget.repeat_armed && !consume_repeat_armed;
+    let n_rep = usize::from(budget.hand_rep);
+    if !has_armed && n_rep == 0 {
+        if sum_g < deficit || sum_c <= cap {
+            return false;
+        }
+    } else {
+        // O(1) exact upper bound on total gain across hand copies + all repeat slots.
+        let mut max_rep_g: u16 = 0;
+        if any_chippable {
+            if budget.hand_cat1[SpellId::Dismember.index()] > 0 {
+                max_rep_g = max_rep_g.max(3);
+            } else if budget.hand_cat1[SpellId::Fester.index()] > 0
+                || budget.hand_cat2a[3] > 0
+                || budget.hand_cat2a[4] > 0
+                || (any_pers && budget.hand_cat1[SpellId::Unsummon.index()] > 0)
+            {
+                max_rep_g = max_rep_g.max(1);
+            }
+        }
+        if any_non_necro_b3 {
+            if budget.hand_cat1[SpellId::Sunder.index()] > 0 {
+                max_rep_g = max_rep_g.max(2);
+            } else if budget.hand_cat1[SpellId::Cleave.index()] > 0 {
+                max_rep_g = max_rep_g.max(1);
+            }
+        }
+        if (any_non_necro_b3_pers && budget.hand_cat1[SpellId::IntoTheVoid.index()] > 0)
+            || (any_necro_um_pers && budget.hand_cat1[SpellId::UnholyMight.index()] > 0)
+        {
+            max_rep_g = max_rep_g.max(1);
+        }
+        if hand_crit > 0 {
+            if let Some(&cg) = crit_bonuses.get(free_crits) {
+                max_rep_g = max_rep_g.max(cg);
+            }
+        }
+        let max_rep_total = max_rep_g.saturating_mul((usize::from(has_armed) + n_rep) as u16);
+        if sum_g.saturating_add(max_rep_total) < deficit {
+            return false;
+        }
+    }
+
+    let mut dp = [0u16; SPELL_HALL_PHI_CAP + 1];
+    for &(c, gain, cnt) in &items[..n_items] {
+        for _ in 0..cnt {
+            for p in (c..=cap).rev() {
+                let v = dp[p - c].saturating_add(gain);
+                if v > dp[p] {
+                    dp[p] = v;
+                }
+            }
+            if dp[cap] >= deficit {
                 return true;
             }
         }
-        for _ in 0..budget.hand_cat1[SpellId::Cleave.index()] {
-            if apply_item(&mut dp, SpellBudget::cost_hand(inf, 0, 0, w_b3), 1) {
-                return true;
-            }
-        }
     }
-    if any_non_necro_b3_pers {
-        for _ in 0..budget.hand_cat1[SpellId::IntoTheVoid.index()] {
-            if apply_item(&mut dp, SpellBudget::cost_hand(inf, 1, 0, w_b3_p), 1) {
-                return true;
-            }
-        }
-    }
-    if any_necro_um_pers {
-        for _ in 0..budget.hand_cat1[SpellId::UnholyMight.index()] {
-            if apply_item(&mut dp, SpellBudget::cost_hand(inf, 0, 0, w_um_p), 1) {
-                return true;
-            }
-        }
-    }
-    for i in 0..hand_crit {
-        if let Some(&g) = crit_bonuses[..n_crit].get(free_crits + i) {
-            if apply_item(&mut dp, SpellBudget::cost_hand(inf, 1, 0, w_all), g) {
-                return true;
+    if hand_crit > 0 && crit_hand_cost > 0 {
+        let c = crit_hand_cost as usize;
+        if c <= cap {
+            for i in 0..hand_crit {
+                if let Some(&g) = crit_bonuses.get(free_crits + i) {
+                    if g > 0 {
+                        for p in (c..=cap).rev() {
+                            let v = dp[p - c].saturating_add(g);
+                            if v > dp[p] {
+                                dp[p] = v;
+                            }
+                        }
+                        if dp[cap] >= deficit {
+                            return true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -25647,6 +26140,9 @@ fn spell_hall_subset_ok_inner(
     }
 
     // 3. Multiple-choice items for `repeat_armed` and `hand_rep` (`#135` A1 EXACT!).
+    if !has_armed && n_rep == 0 {
+        return false;
+    }
     let apply_repeat_slot =
         |dp: &mut [u16; SPELL_HALL_PHI_CAP + 1], is_armed: bool, crit_gain: u16| {
             let prev = *dp;
@@ -25706,20 +26202,17 @@ fn spell_hall_subset_ok_inner(
             }
         };
 
-    if budget.repeat_armed && !consume_repeat_armed {
-        let cg = crit_bonuses[..n_crit].get(free_crits).copied().unwrap_or(0);
+    if has_armed {
+        let cg = crit_bonuses.get(free_crits).copied().unwrap_or(0);
         apply_repeat_slot(&mut dp, true, cg);
         if dp[cap] >= deficit {
             return true;
         }
     }
-    for r in 0..usize::from(budget.hand_rep) {
+    for r in 0..n_rep {
         // Bouncing `CriticalHit` via hand `Repeat` is dominated by casting the hand copy alone
         // unless >= 2 crit strikes are used, so slot `r` uses `crit_bonuses[free_crits + 1 + r]`.
-        let cg = crit_bonuses[..n_crit]
-            .get(free_crits + 1 + r)
-            .copied()
-            .unwrap_or(0);
+        let cg = crit_bonuses.get(free_crits + 1 + r).copied().unwrap_or(0);
         apply_repeat_slot(&mut dp, false, cg);
         if dp[cap] >= deficit {
             return true;
@@ -25740,18 +26233,18 @@ pub(crate) fn spell_hall_feasible_spec(
     let t0 = Tick::now();
     let me = base.side;
     let budget = SpellBudget::from_state(base);
-    let mut friends_cells = [0u8; NUM_CELLS];
-    let mut friend_commits = [DestCommit::Open; NUM_CELLS];
+    let mut friends_cells_buf = [MaybeUninit::<u8>::uninit(); NUM_CELLS];
+    let mut friend_commits_buf = [MaybeUninit::<DestCommit>::uninit(); NUM_CELLS];
     let mut nf = 0usize;
     let mut decided_bb: Bb = 0;
     for &f in decided {
         decided_bb |= bit(f);
     }
     for fc in cells(base.side_bb(me)) {
-        friends_cells[nf] = fc;
-        if has(decided_bb, fc) {
+        friends_cells_buf[nf].write(fc);
+        let commit = if has(decided_bb, fc) {
             let k = spec.moves[fc as usize];
-            friend_commits[nf] = if k == MOVE_EXILE {
+            if k == MOVE_EXILE {
                 DestCommit::Exiled
             } else if k == NO_MOVE || k == 0 {
                 DestCommit::At(fc)
@@ -25760,24 +26253,36 @@ pub(crate) fn spell_hall_feasible_spec(
             } else {
                 prof_add(5, t0);
                 return false;
-            };
-        }
+            }
+        } else {
+            DestCommit::Open
+        };
+        friend_commits_buf[nf].write(commit);
         nf += 1;
     }
-    let mut enemies_cells = [0u8; NUM_CELLS];
+    let mut enemies_cells_buf = [MaybeUninit::<u8>::uninit(); NUM_CELLS];
     let mut ne = 0usize;
     for ec in cells(base.side_bb(1 - me)) {
-        enemies_cells[ne] = ec;
+        enemies_cells_buf[ne].write(ec);
         ne += 1;
     }
+    // SAFETY: `friends_cells_buf[..nf]`, `friend_commits_buf[..nf]`, `enemies_cells_buf[..ne]`
+    // were all written above.
+    let (friends_cells, friend_commits, enemies_cells) = unsafe {
+        (
+            from_raw_parts(friends_cells_buf.as_ptr().cast::<u8>(), nf),
+            from_raw_parts(friend_commits_buf.as_ptr().cast::<DestCommit>(), nf),
+            from_raw_parts(enemies_cells_buf.as_ptr().cast::<u8>(), ne),
+        )
+    };
     let ok = spell_hall_check_core(
         base,
         &budget,
         &spec.targets,
         open,
-        &friends_cells[..nf],
-        &friend_commits[..nf],
-        &enemies_cells[..ne],
+        friends_cells,
+        friend_commits,
+        enemies_cells,
         clearable_masks,
     )
     .is_ok();
@@ -26321,10 +26826,12 @@ struct MoveSpellModeCache {
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn fold_friend_base_reach(
+fn fold_friend_base_reach_rings(
     f: &SpellFriendOpt,
     fi_idx: usize,
     ec: u8,
+    ring: Bb,
+    ring_um: Bb,
     n_total_enemies: usize,
     est_defense: u16,
     est_persistent: bool,
@@ -26339,7 +26846,6 @@ fn fold_friend_base_reach(
     base_necro_um: &mut bool,
     base_attacker_mask: &mut u64,
 ) {
-    let ring = attack_ring(ec, f.range);
     if (f.ends & ring) != 0 {
         *any_reaches_base = true;
         if fi_idx < 64 {
@@ -26376,11 +26882,59 @@ fn fold_friend_base_reach(
         if can_lat {
             if !f.is_necro {
                 *base_non_necro_b3 = true;
-            } else if (f.cat1c_ends & attack_ring(ec, f.range.min(1))) != 0 {
+            } else if (f.cat1c_ends & ring_um) != 0 {
                 *base_necro_um = true;
             }
         }
     }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fold_friend_base_reach(
+    f: &SpellFriendOpt,
+    fi_idx: usize,
+    ec: u8,
+    n_total_enemies: usize,
+    est_defense: u16,
+    est_persistent: bool,
+    two_life: bool,
+    st2_defense: u16,
+    any_reaches_base: &mut bool,
+    any_dmg_reaches_base: &mut bool,
+    any_nonlethal_dmg_reaches_base: &mut bool,
+    any_star_unit_base: &mut bool,
+    base_strikes: &mut u32,
+    base_non_necro_b3: &mut bool,
+    base_necro_um: &mut bool,
+    base_attacker_mask: &mut u64,
+) {
+    let ring = attack_ring(ec, f.range);
+    let ring_um = if f.is_necro {
+        attack_ring(ec, f.range.min(1))
+    } else {
+        0
+    };
+    fold_friend_base_reach_rings(
+        f,
+        fi_idx,
+        ec,
+        ring,
+        ring_um,
+        n_total_enemies,
+        est_defense,
+        est_persistent,
+        two_life,
+        st2_defense,
+        any_reaches_base,
+        any_dmg_reaches_base,
+        any_nonlethal_dmg_reaches_base,
+        any_star_unit_base,
+        base_strikes,
+        base_non_necro_b3,
+        base_necro_um,
+        base_attacker_mask,
+    );
 }
 
 #[inline]
@@ -26487,11 +27041,7 @@ impl MoveSpellModeCache {
             if fc == c {
                 if can_move && st.speed > 0 {
                     let pass = terrain_mask.passable(&st, hard_stay_enemies);
-                    c_reach_all = if st.speed == 1 {
-                        bit(fc) | (dilate(bit(fc)) & pass)
-                    } else {
-                        reachable(bit(fc), st.speed, pass)
-                    };
+                    c_reach_all = fast_reachable(fc, st.speed, pass);
                 }
                 continue;
             }
@@ -26526,11 +27076,7 @@ impl MoveSpellModeCache {
                     stay_b
                 } else {
                     let pass = terrain_mask.passable(&st, hard_stay_enemies);
-                    let reach_all = if st.speed == 1 {
-                        bit(fc) | (dilate(bit(fc)) & pass)
-                    } else {
-                        reachable(bit(fc), st.speed, pass)
-                    };
+                    let reach_all = fast_reachable(fc, st.speed, pass);
                     stay_b | (reach_all & !bit(fc) & !excl & !hard_stay_enemies)
                 }
             };
@@ -26594,7 +27140,7 @@ impl MoveSpellModeCache {
         }
 
         let n_total_enemies = enemies_cells.len();
-        let mut targets = Vec::new();
+        let mut targets = Vec::with_capacity(n_total_enemies.min(8));
         let mut all_fixed_non_necro_bb: Bb = 0;
         let mut uncond_infeasible = false;
 
@@ -26629,10 +27175,14 @@ impl MoveSpellModeCache {
             let sc_cnt = dur.soul_catcher_count();
             let pre_doomed = dur.doom_count() > 0;
             let has_undying = dur.has_undying();
-            let base_st = base.stats_for(1 - me, eu);
-            let mut dur2 = dur;
-            dur2.clear_friendly();
-            let st2 = dur2.apply_to(base_st);
+            let st2 = if has_undying {
+                let base_st = base.stats_for(1 - me, eu);
+                let mut dur2 = dur;
+                dur2.clear_friendly();
+                dur2.apply_to(base_st)
+            } else {
+                est
+            };
             let banner_rem_ok = base
                 .banner_count_at(ec as usize)
                 .saturating_sub(absorb_cnt)
@@ -26719,11 +27269,33 @@ impl MoveSpellModeCache {
                 oth_zone_attacker_mask: 0,
             };
             if !force_backed {
+                let mut r_cache = [0 as Bb; 7];
+                let mut r_valid = 1u8;
+                let mut get_ring = |r: u8| -> Bb {
+                    let ri = r as usize;
+                    if ri < 7 {
+                        if (r_valid & (1u8 << ri)) == 0 {
+                            r_cache[ri] = attack_ring(ec, r);
+                            r_valid |= 1u8 << ri;
+                        }
+                        r_cache[ri]
+                    } else {
+                        attack_ring(ec, r)
+                    }
+                };
                 for (fi_idx, f) in others.iter().enumerate() {
-                    fold_friend_base_reach(
+                    let ring = get_ring(f.range);
+                    let ring_um = if f.is_necro {
+                        get_ring(f.range.min(1))
+                    } else {
+                        0
+                    };
+                    fold_friend_base_reach_rings(
                         f,
                         fi_idx,
                         ec,
+                        ring,
+                        ring_um,
                         n_total_enemies,
                         tp.est_defense,
                         tp.est_persistent,
@@ -44589,6 +45161,913 @@ mod w37_t3_tests {
         let sp_tb = uncached_ms / tb_ms.max(1e-6);
         eprintln!(
             "[w37_t3_combat_core_masks_diff] pairs={total_pairs} inc_checks={total_inc_checks} 0 mismatches | uncached={uncached_ms:.2}ms vs state_cached={state_ms:.2}ms ({sp_state:.2}x) vs tb_cached={tb_ms:.2}ms ({sp_tb:.2}x)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod w38_t4_tests {
+    use super::{
+        fast_reachable, spell_hall_subset_ok_inner, HallDispBounds, SpellBudget, SpellFriendOpt,
+        SpellTargetOpt, Stage, StepState, END_DUR_TERRAIN_BASE_CHOICE, HALL_MAX_DISP_K2,
+        SPELL_HALL_PHI_CAP,
+    };
+    use crate::bitboard::{bit, reachable, Bb, FULL};
+    use crate::game::{encode_cell, MinionsState, EXHAUSTED, PHASE_ATTACK};
+    use crate::map::{NO_CELL, NUM_CELLS};
+    use crate::spells::{PhiEval, SpellId, SpellState, TerrainOp, FULL_46_SPELL_MASK};
+    use crate::terrain_solve::{end_terrain_topo_sort, select_terrain_sources};
+    use crate::turn::TurnSpec;
+    use crate::units::{Attack, TerrainKind, Unit, BUYABLE, NECRO_BASIC, NUM_TERRAINS};
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+    use std::hint::black_box;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    fn disp_cast_bounds_ref(
+        b: &SpellBudget,
+        ward: u8,
+        inf: bool,
+        phi: i32,
+        include_force_back: bool,
+    ) -> HallDispBounds {
+        let mut out = HallDispBounds::empty();
+        if !b.can_cast_any || phi < 0 {
+            return out;
+        }
+        let c_st = b.hand_cat2a[0];
+        let c_ds = b.hand_cat2a[1];
+        let c_fb = if include_force_back { b.hand_cat2a[2] } else { 0 };
+        let c_wc = b.hand_cat2a[3];
+        let c_tr = b.hand_cat2a[4];
+        if (c_st | c_ds | c_fb | c_wc | c_tr) == 0 {
+            return out;
+        }
+        let w = i32::from(ward);
+        let pure_kinds: [(u8, i32, i32); 4] = [
+            (c_fb, 0, 1),
+            (c_st, 0, 0),
+            (c_ds, 1, 0),
+            (c_wc, 1, 0),
+        ];
+        let mut min_pure = i32::MAX;
+        for &(cnt, bc, cant) in &pure_kinds {
+            if cnt == 0 {
+                continue;
+            }
+            min_pure = min_pure.min(SpellBudget::cost_hand(inf, bc, cant, w));
+            if b.repeat_armed {
+                min_pure = min_pure.min(SpellBudget::cost_armed(inf, bc, w));
+            }
+        }
+        if min_pure <= phi {
+            out.min_pure_phi = min_pure;
+        }
+        if c_tr > 0 {
+            let ch = SpellBudget::cost_hand(inf, 1, 0, w);
+            if ch <= phi {
+                out.min_trap_hand_phi = ch;
+            }
+            if b.repeat_armed {
+                let ca = SpellBudget::cost_armed(inf, 1, w);
+                if ca <= phi {
+                    out.min_trap_armed_phi = ca;
+                }
+            }
+        }
+        if out.min_pure_phi == i32::MAX
+            && out.min_trap_hand_phi == i32::MAX
+            && out.min_trap_armed_phi == i32::MAX
+        {
+            return out;
+        }
+        out.any_cast = true;
+        let extra_rep = u8::from(b.repeat_armed).saturating_add(b.hand_rep);
+        if (phi as usize) > SPELL_HALL_PHI_CAP {
+            let max_k1 = c_fb
+                .saturating_add(c_st)
+                .saturating_add(c_wc)
+                .saturating_add(c_tr)
+                .saturating_add(extra_rep);
+            let max_k2 = if c_ds > 0 { c_ds.saturating_add(extra_rep) } else { 0 };
+            if (max_k2 as usize) > HALL_MAX_DISP_K2 {
+                out.overflow_k2 = true;
+                return out;
+            }
+            for k2 in 0..=(max_k2 as usize) {
+                out.bounds[k2] = Some(max_k1);
+            }
+            return out;
+        }
+        let cap = phi as usize;
+        const NEG: i8 = -1;
+        let mut dp = [[NEG; SPELL_HALL_PHI_CAP + 1]; HALL_MAX_DISP_K2 + 1];
+        dp[0][0] = 0;
+        let k1_kinds: [(u8, i32, i32); 4] = [
+            (c_fb, 0, 1),
+            (c_st, 0, 0),
+            (c_wc, 1, 0),
+            (c_tr, 1, 0),
+        ];
+        for &(cnt, bc, cant) in &k1_kinds {
+            if cnt == 0 {
+                continue;
+            }
+            let cost = SpellBudget::cost_hand(inf, bc, cant, w).max(0) as usize;
+            if cost > cap {
+                continue;
+            }
+            for _ in 0..cnt {
+                for k2 in 0..=HALL_MAX_DISP_K2 {
+                    for p in (cost..=cap).rev() {
+                        let prev_v = dp[k2][p - cost];
+                        if prev_v >= 0 {
+                            let cand = prev_v.saturating_add(1);
+                            if cand > dp[k2][p] {
+                                dp[k2][p] = cand;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if c_ds > 0 {
+            let cost = SpellBudget::cost_hand(inf, 1, 0, w).max(0) as usize;
+            if cost <= cap {
+                for _ in 0..c_ds {
+                    for p in (cost..=cap).rev() {
+                        if dp[HALL_MAX_DISP_K2][p - cost] >= 0 {
+                            out.overflow_k2 = true;
+                        }
+                        for k2 in (1..=HALL_MAX_DISP_K2).rev() {
+                            let prev_v = dp[k2 - 1][p - cost];
+                            if prev_v > dp[k2][p] {
+                                dp[k2][p] = prev_v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut apply_rep = |is_armed: bool| {
+            let mut best_k1: Option<usize> = None;
+            for &(cnt, bc, cant) in &k1_kinds {
+                if cnt == 0 {
+                    continue;
+                }
+                let raw = if is_armed {
+                    SpellBudget::cost_armed(inf, bc, w)
+                } else {
+                    SpellBudget::cost_repeat(inf, bc, cant, w)
+                };
+                let c = raw.max(0) as usize;
+                if c <= cap {
+                    best_k1 = Some(best_k1.map_or(c, |cur| cur.min(c)));
+                }
+            }
+            let ds_c: Option<usize> = if c_ds > 0 {
+                let raw = if is_armed {
+                    SpellBudget::cost_armed(inf, 1, w)
+                } else {
+                    SpellBudget::cost_repeat(inf, 1, 0, w)
+                };
+                let c = raw.max(0) as usize;
+                (c <= cap).then_some(c)
+            } else {
+                None
+            };
+            if best_k1.is_none() && ds_c.is_none() {
+                return;
+            }
+            let prev = dp;
+            if let Some(c1) = best_k1 {
+                for k2 in 0..=HALL_MAX_DISP_K2 {
+                    for p in c1..=cap {
+                        let pv = prev[k2][p - c1];
+                        if pv >= 0 {
+                            let cand = pv.saturating_add(1);
+                            if cand > dp[k2][p] {
+                                dp[k2][p] = cand;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(c2) = ds_c {
+                for p in c2..=cap {
+                    if prev[HALL_MAX_DISP_K2][p - c2] >= 0 {
+                        out.overflow_k2 = true;
+                    }
+                    for k2 in 1..=HALL_MAX_DISP_K2 {
+                        let pv = prev[k2 - 1][p - c2];
+                        if pv > dp[k2][p] {
+                            dp[k2][p] = pv;
+                        }
+                    }
+                }
+            }
+        };
+        if b.repeat_armed {
+            apply_rep(true);
+        }
+        for _ in 0..b.hand_rep {
+            apply_rep(false);
+        }
+        if out.overflow_k2 {
+            return out;
+        }
+        for k2 in 0..=HALL_MAX_DISP_K2 {
+            let mut best = NEG;
+            for p in 0..=cap {
+                if dp[k2][p] > best {
+                    best = dp[k2][p];
+                }
+            }
+            if best >= 0 {
+                out.bounds[k2] = Some(best as u8);
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spell_hall_subset_ok_inner_ref(
+        t_opts: &[SpellTargetOpt],
+        subset: &[usize],
+        friends: &[SpellFriendOpt],
+        budget: &SpellBudget,
+        inf: bool,
+        phi_rem: i32,
+        use_zone: bool,
+        need_discount: u16,
+        consume_one_trap: bool,
+        consume_repeat_armed: bool,
+    ) -> bool {
+        let mut need: u16 = 0;
+        let mut w_min: u8 = u8::MAX;
+        let mut any_chippable = false;
+        let mut any_pers = false;
+        let mut w_min_pers: u8 = u8::MAX;
+        let mut any_non_necro_b3 = false;
+        let mut w_min_non_necro_b3: u8 = u8::MAX;
+        let mut any_non_necro_b3_pers = false;
+        let mut w_min_non_necro_b3_pers: u8 = u8::MAX;
+        let mut any_necro_um_pers = false;
+        let mut w_min_necro_um_pers: u8 = u8::MAX;
+        let mut free_crits: usize = 0;
+        let mut union_atk_mask: u64 = 0;
+        let mut pers_atk_mask: u64 = 0;
+        for &ti in subset {
+            let t = &t_opts[ti];
+            let atk_m = if use_zone { t.attacker_mask } else { t.base_attacker_mask };
+            let nn_b3 = if use_zone { t.any_non_necro_b3_reaches_zone } else { t.base_non_necro_b3 };
+            let n_um = if use_zone { t.any_necro_um_reaches_zone } else { t.base_necro_um };
+            need = need.saturating_add(t.req_dmg);
+            w_min = w_min.min(t.eff_min_ward);
+            any_chippable |= t.can_chip_dmg;
+            let is_pers = t.pers1 || (t.two_life && t.pers2);
+            if is_pers {
+                any_pers = true;
+                w_min_pers = w_min_pers.min(t.eff_min_ward);
+                pers_atk_mask |= atk_m;
+            }
+            if nn_b3 {
+                any_non_necro_b3 = true;
+                w_min_non_necro_b3 = w_min_non_necro_b3.min(t.eff_min_ward);
+                if is_pers {
+                    any_non_necro_b3_pers = true;
+                    w_min_non_necro_b3_pers = w_min_non_necro_b3_pers.min(t.eff_min_ward);
+                }
+            }
+            if n_um && is_pers {
+                any_necro_um_pers = true;
+                w_min_necro_um_pers = w_min_necro_um_pers.min(t.eff_min_ward);
+            }
+            free_crits += usize::from(t.crit_stacks);
+            union_atk_mask |= atk_m;
+        }
+        need = need.saturating_sub(need_discount);
+        let hand_crit = budget.hand_cat1[SpellId::CriticalHit.index()] as usize;
+        let mut d_unit: u16 = 0;
+        let mut crit_bonuses = [0u16; 64];
+        let mut n_crit = 0usize;
+        let mut fm = union_atk_mask;
+        while fm != 0 {
+            let fi = fm.trailing_zeros() as usize;
+            fm &= fm - 1;
+            let f = &friends[fi];
+            match f.attack {
+                Attack::Damage(0) => {}
+                Attack::Damage(_) if f.is_flurry => {
+                    let g = u16::from(f.strike_cap);
+                    d_unit = d_unit.saturating_add(g);
+                    if g > 0 && n_crit < crit_bonuses.len() {
+                        crit_bonuses[n_crit] = g;
+                        n_crit += 1;
+                    }
+                }
+                Attack::Damage(d) => {
+                    let g = u16::from(d);
+                    d_unit = d_unit.saturating_add(g);
+                    if g > 0 && n_crit < crit_bonuses.len() {
+                        crit_bonuses[n_crit] = g;
+                        n_crit += 1;
+                    }
+                }
+                Attack::Unsummon(_) => {
+                    if (pers_atk_mask & (1u64 << fi)) != 0 {
+                        let cap = f.strike_cap;
+                        d_unit = d_unit.saturating_add(u16::from(cap));
+                        for _ in 0..cap {
+                            if n_crit < crit_bonuses.len() {
+                                crit_bonuses[n_crit] = 1;
+                                n_crit += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if d_unit >= need {
+            return true;
+        }
+        if !budget.can_cast_any && free_crits == 0 {
+            return false;
+        }
+        let mut push_crit = |g: u16| {
+            if g > 0 && n_crit < crit_bonuses.len() {
+                crit_bonuses[n_crit] = g;
+                n_crit += 1;
+            }
+        };
+        let rep_extra = usize::from(budget.hand_rep)
+            + usize::from(budget.repeat_armed && !consume_repeat_armed);
+        if budget.can_cast_any {
+            if any_non_necro_b3 {
+                let hs = budget.hand_cat1[SpellId::Sunder.index()] as usize;
+                if hs > 0 {
+                    for _ in 0..(hs + rep_extra).min(4) {
+                        push_crit(2);
+                    }
+                }
+                let hc = budget.hand_cat1[SpellId::Cleave.index()] as usize;
+                if hc > 0 {
+                    for _ in 0..(hc + rep_extra).min(4) {
+                        push_crit(1);
+                    }
+                }
+            }
+            if any_non_necro_b3_pers {
+                let hiv = budget.hand_cat1[SpellId::IntoTheVoid.index()] as usize;
+                if hiv > 0 {
+                    for _ in 0..(hiv + rep_extra).min(4) {
+                        push_crit(1);
+                    }
+                }
+            }
+            if any_necro_um_pers {
+                let hum = budget.hand_cat1[SpellId::UnholyMight.index()] as usize;
+                if hum > 0 {
+                    for _ in 0..(hum + rep_extra).min(4) {
+                        push_crit(1);
+                    }
+                }
+            }
+        }
+        crit_bonuses[..n_crit].sort_unstable_by(|a, b| b.cmp(a));
+        let mut free_crit_bonus = 0u16;
+        for &g in crit_bonuses[..n_crit].iter().take(free_crits) {
+            free_crit_bonus = free_crit_bonus.saturating_add(g);
+        }
+        if d_unit.saturating_add(free_crit_bonus) >= need {
+            return true;
+        }
+        if !budget.can_cast_any || phi_rem < 0 {
+            return false;
+        }
+        let deficit = need.saturating_sub(d_unit.saturating_add(free_crit_bonus));
+        let cap = (phi_rem as usize).min(SPELL_HALL_PHI_CAP);
+        let mut dp = [0u16; SPELL_HALL_PHI_CAP + 1];
+        let apply_item = |dp: &mut [u16; SPELL_HALL_PHI_CAP + 1], cost: i32, gain: u16| -> bool {
+            if gain == 0 || cost < 0 {
+                return false;
+            }
+            let c = cost as usize;
+            if c > cap {
+                return false;
+            }
+            for p in (c..=cap).rev() {
+                let v = dp[p - c].saturating_add(gain);
+                if v > dp[p] {
+                    dp[p] = v;
+                }
+            }
+            dp[cap] >= deficit
+        };
+        let w_all = i32::from(w_min);
+        let w_pers = i32::from(w_min_pers);
+        let w_b3 = i32::from(w_min_non_necro_b3);
+        let w_b3_p = i32::from(w_min_non_necro_b3_pers);
+        let w_um_p = i32::from(w_min_necro_um_pers);
+        if any_chippable {
+            for _ in 0..budget.hand_cat1[SpellId::Dismember.index()] {
+                if apply_item(&mut dp, SpellBudget::cost_hand(inf, 1, 0, w_all), 3) {
+                    return true;
+                }
+            }
+            for _ in 0..budget.hand_cat1[SpellId::Fester.index()] {
+                if apply_item(&mut dp, SpellBudget::cost_hand(inf, 0, 0, w_all), 1) {
+                    return true;
+                }
+            }
+            for _ in 0..budget.hand_cat2a[3] {
+                if apply_item(&mut dp, SpellBudget::cost_hand(inf, 1, 0, w_all), 1) {
+                    return true;
+                }
+            }
+            for _ in 0..budget.hand_cat2a[4].saturating_sub(u8::from(consume_one_trap)) {
+                if apply_item(&mut dp, SpellBudget::cost_hand(inf, 1, 0, w_all), 1) {
+                    return true;
+                }
+            }
+            if any_pers {
+                for _ in 0..budget.hand_cat1[SpellId::Unsummon.index()] {
+                    if apply_item(&mut dp, SpellBudget::cost_hand(inf, 0, 0, w_pers), 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if any_non_necro_b3 {
+            for _ in 0..budget.hand_cat1[SpellId::Sunder.index()] {
+                if apply_item(&mut dp, SpellBudget::cost_hand(inf, 1, 0, w_b3), 2) {
+                    return true;
+                }
+            }
+            for _ in 0..budget.hand_cat1[SpellId::Cleave.index()] {
+                if apply_item(&mut dp, SpellBudget::cost_hand(inf, 0, 0, w_b3), 1) {
+                    return true;
+                }
+            }
+        }
+        if any_non_necro_b3_pers {
+            for _ in 0..budget.hand_cat1[SpellId::IntoTheVoid.index()] {
+                if apply_item(&mut dp, SpellBudget::cost_hand(inf, 1, 0, w_b3_p), 1) {
+                    return true;
+                }
+            }
+        }
+        if any_necro_um_pers {
+            for _ in 0..budget.hand_cat1[SpellId::UnholyMight.index()] {
+                if apply_item(&mut dp, SpellBudget::cost_hand(inf, 0, 0, w_um_p), 1) {
+                    return true;
+                }
+            }
+        }
+        for i in 0..hand_crit {
+            if let Some(&g) = crit_bonuses[..n_crit].get(free_crits + i) {
+                if apply_item(&mut dp, SpellBudget::cost_hand(inf, 1, 0, w_all), g) {
+                    return true;
+                }
+            }
+        }
+        if dp[cap] >= deficit {
+            return true;
+        }
+        let apply_repeat_slot =
+            |dp: &mut [u16; SPELL_HALL_PHI_CAP + 1], is_armed: bool, crit_gain: u16| {
+                let prev = *dp;
+                let mut try_opt = |base_cost: i32, w: i32, gain: u16| {
+                    if gain == 0 {
+                        return;
+                    }
+                    let cost = if is_armed {
+                        SpellBudget::cost_armed(inf, base_cost, w)
+                    } else {
+                        SpellBudget::cost_repeat(inf, base_cost, 0, w)
+                    };
+                    if cost < 0 {
+                        return;
+                    }
+                    let c = cost as usize;
+                    if c > cap {
+                        return;
+                    }
+                    for p in c..=cap {
+                        let v = prev[p - c].saturating_add(gain);
+                        if v > dp[p] {
+                            dp[p] = v;
+                        }
+                    }
+                };
+                if any_chippable {
+                    if budget.hand_cat1[SpellId::Dismember.index()] > 0 {
+                        try_opt(1, w_all, 3);
+                    }
+                    if budget.hand_cat1[SpellId::Fester.index()] > 0 {
+                        try_opt(0, w_all, 1);
+                    }
+                    if budget.hand_cat2a[3] > 0 || budget.hand_cat2a[4] > 0 {
+                        try_opt(1, w_all, 1);
+                    }
+                    if any_pers && budget.hand_cat1[SpellId::Unsummon.index()] > 0 {
+                        try_opt(0, w_pers, 1);
+                    }
+                }
+                if any_non_necro_b3 {
+                    if budget.hand_cat1[SpellId::Sunder.index()] > 0 {
+                        try_opt(1, w_b3, 2);
+                    }
+                    if budget.hand_cat1[SpellId::Cleave.index()] > 0 {
+                        try_opt(0, w_b3, 1);
+                    }
+                }
+                if any_non_necro_b3_pers && budget.hand_cat1[SpellId::IntoTheVoid.index()] > 0 {
+                    try_opt(1, w_b3_p, 1);
+                }
+                if any_necro_um_pers && budget.hand_cat1[SpellId::UnholyMight.index()] > 0 {
+                    try_opt(0, w_um_p, 1);
+                }
+                if hand_crit > 0 && crit_gain > 0 {
+                    try_opt(1, w_all, crit_gain);
+                }
+            };
+        if budget.repeat_armed && !consume_repeat_armed {
+            let cg = crit_bonuses[..n_crit].get(free_crits).copied().unwrap_or(0);
+            apply_repeat_slot(&mut dp, true, cg);
+            if dp[cap] >= deficit {
+                return true;
+            }
+        }
+        for r in 0..usize::from(budget.hand_rep) {
+            let cg = crit_bonuses[..n_crit]
+                .get(free_crits + 1 + r)
+                .copied()
+                .unwrap_or(0);
+            apply_repeat_slot(&mut dp, false, cg);
+            if dp[cap] >= deficit {
+                return true;
+            }
+        }
+        dp[cap] >= deficit
+    }
+
+    #[test]
+    fn w38_t4_steps_diff_and_bench() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x38_0004_57E9);
+
+        // 1. `SpellBudget::disp_cast_bounds`: 10,000 randomized differential + bench
+        const N_DISP: usize = 10_000;
+        let mut disp_cases = Vec::with_capacity(N_DISP);
+        for _ in 0..N_DISP {
+            let mut b = SpellBudget::default();
+            b.can_cast_any = rng.gen_bool(0.95);
+            b.repeat_armed = rng.gen_bool(0.25);
+            b.hand_rep = rng.gen_range(0..=2);
+            let has_ds = rng.gen_bool(0.30);
+            b.hand_cat2a = [
+                rng.gen_range(0..=3),
+                if has_ds { rng.gen_range(1..=4) } else { 0 },
+                rng.gen_range(0..=3),
+                rng.gen_range(0..=2),
+                rng.gen_range(0..=2),
+            ];
+            let ward = rng.gen_range(0..=3u8);
+            let inf = rng.gen_bool(0.15);
+            let phi = rng.gen_range(-1..=34i32);
+            let inc_fb = rng.gen_bool(0.4);
+            disp_cases.push((b, ward, inf, phi, inc_fb));
+        }
+        for (idx, &(ref b, ward, inf, phi, inc_fb)) in disp_cases.iter().enumerate() {
+            let got = b.disp_cast_bounds(ward, inf, phi, inc_fb);
+            let want = disp_cast_bounds_ref(b, ward, inf, phi, inc_fb);
+            assert_eq!(got.bounds, want.bounds, "disp bounds mismatch at {idx}");
+            assert_eq!(got.overflow_k2, want.overflow_k2, "disp overflow mismatch at {idx}");
+            assert_eq!(got.any_cast, want.any_cast, "disp any_cast mismatch at {idx}");
+            assert_eq!(got.min_pure_phi, want.min_pure_phi, "disp min_pure mismatch at {idx}");
+            assert_eq!(got.min_trap_hand_phi, want.min_trap_hand_phi, "disp trap_h mismatch at {idx}");
+            assert_eq!(got.min_trap_armed_phi, want.min_trap_armed_phi, "disp trap_a mismatch at {idx}");
+        }
+        let t0 = Instant::now();
+        let mut acc_ref = 0usize;
+        for &(ref b, ward, inf, phi, inc_fb) in &disp_cases {
+            let r = disp_cast_bounds_ref(black_box(b), ward, inf, phi, inc_fb);
+            acc_ref += usize::from(r.any_cast) + usize::from(r.bounds[0].unwrap_or(0));
+        }
+        let disp_ref_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = Instant::now();
+        let mut acc_opt = 0usize;
+        for &(ref b, ward, inf, phi, inc_fb) in &disp_cases {
+            let r = black_box(b).disp_cast_bounds(ward, inf, phi, inc_fb);
+            acc_opt += usize::from(r.any_cast) + usize::from(r.bounds[0].unwrap_or(0));
+        }
+        let disp_opt_ms = t1.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(acc_ref, acc_opt);
+
+        // 2. `spell_hall_subset_ok_inner`: 5,000 randomized differential + bench
+        const N_HALL: usize = 5_000;
+        let mut hall_cases = Vec::with_capacity(N_HALL);
+        for _ in 0..N_HALL {
+            let mut b = SpellBudget::default();
+            b.can_cast_any = rng.gen_bool(0.95);
+            b.repeat_armed = rng.gen_bool(0.3);
+            b.hand_rep = rng.gen_range(0..=2);
+            for &sid in &[
+                SpellId::Dismember,
+                SpellId::Fester,
+                SpellId::Unsummon,
+                SpellId::Sunder,
+                SpellId::Cleave,
+                SpellId::IntoTheVoid,
+                SpellId::UnholyMight,
+                SpellId::CriticalHit,
+            ] {
+                b.hand_cat1[sid.index()] = if rng.gen_bool(0.4) {
+                    rng.gen_range(1..=3)
+                } else {
+                    0
+                };
+            }
+            b.hand_cat2a[3] = rng.gen_range(0..=2);
+            b.hand_cat2a[4] = rng.gen_range(0..=2);
+            let nf = rng.gen_range(1..=6usize);
+            let mut friends = Vec::with_capacity(nf);
+            for _ in 0..nf {
+                let atk = match rng.gen_range(0..4u8) {
+                    0 => Attack::Damage(rng.gen_range(1..=4)),
+                    1 => Attack::Damage(1),
+                    2 => Attack::Unsummon(rng.gen_range(1..=2)),
+                    _ => Attack::Damage(2),
+                };
+                friends.push(SpellFriendOpt {
+                    ends: 1,
+                    cat1c_ends: 1,
+                    range: 1,
+                    is_necro: rng.gen_bool(0.2),
+                    is_flurry: rng.gen_bool(0.2),
+                    already_attacked: false,
+                    last_attack_target: NO_CELL,
+                    attack: atk,
+                    strike_cap: rng.gen_range(1..=3),
+                });
+            }
+            let nt = rng.gen_range(1..=4usize);
+            let mut t_opts = Vec::with_capacity(nt);
+            for ti in 0..nt {
+                let am = rng.gen_range(0..(1u64 << nf));
+                t_opts.push(SpellTargetOpt {
+                    enemy_idx: ti,
+                    two_life: rng.gen_bool(0.15),
+                    pers1: rng.gen_bool(0.25),
+                    pers2: rng.gen_bool(0.15),
+                    eff_min_ward: rng.gen_range(0..=2),
+                    crit_stacks: rng.gen_range(0..=2),
+                    can_chip_dmg: rng.gen_bool(0.85),
+                    base_non_necro_b3: rng.gen_bool(0.5),
+                    base_necro_um: rng.gen_bool(0.25),
+                    any_non_necro_b3_reaches_zone: rng.gen_bool(0.6),
+                    any_necro_um_reaches_zone: rng.gen_bool(0.3),
+                    in_t_dmg: true,
+                    req_dmg: rng.gen_range(2..=14),
+                    base_attacker_mask: am,
+                    attacker_mask: am | rng.gen_range(0..(1u64 << nf)),
+                    disp_adds_reach: rng.gen_bool(0.3),
+                    min_pure_disp_phi: 1,
+                    min_trap_hand_phi: 2,
+                    min_trap_armed_phi: 1,
+                });
+            }
+            let subset: Vec<usize> = (0..nt).collect();
+            let inf = rng.gen_bool(0.15);
+            let phi_rem = rng.gen_range(-1..=14i32);
+            let use_zone = rng.gen_bool(0.5);
+            let disc = rng.gen_range(0..=1u16);
+            let c_trap = rng.gen_bool(0.2);
+            let c_rep = rng.gen_bool(0.2);
+            hall_cases.push((t_opts, subset, friends, b, inf, phi_rem, use_zone, disc, c_trap, c_rep));
+        }
+        for (idx, (t_opts, subset, friends, b, inf, phi_rem, use_zone, disc, c_trap, c_rep)) in
+            hall_cases.iter().enumerate()
+        {
+            let got = spell_hall_subset_ok_inner(
+                t_opts, subset, friends, b, *inf, *phi_rem, *use_zone, *disc, *c_trap, *c_rep,
+            );
+            let want = spell_hall_subset_ok_inner_ref(
+                t_opts, subset, friends, b, *inf, *phi_rem, *use_zone, *disc, *c_trap, *c_rep,
+            );
+            assert_eq!(got, want, "spell_hall_subset_ok_inner mismatch at {idx}");
+        }
+        let t2 = Instant::now();
+        let mut h_ref = 0usize;
+        for (t_opts, subset, friends, b, inf, phi_rem, use_zone, disc, c_trap, c_rep) in &hall_cases {
+            if spell_hall_subset_ok_inner_ref(
+                black_box(t_opts),
+                subset,
+                friends,
+                b,
+                *inf,
+                *phi_rem,
+                *use_zone,
+                *disc,
+                *c_trap,
+                *c_rep,
+            ) {
+                h_ref += 1;
+            }
+        }
+        let hall_ref_ms = t2.elapsed().as_secs_f64() * 1e3;
+        let t3 = Instant::now();
+        let mut h_opt = 0usize;
+        for (t_opts, subset, friends, b, inf, phi_rem, use_zone, disc, c_trap, c_rep) in &hall_cases {
+            if spell_hall_subset_ok_inner(
+                black_box(t_opts),
+                subset,
+                friends,
+                b,
+                *inf,
+                *phi_rem,
+                *use_zone,
+                *disc,
+                *c_trap,
+                *c_rep,
+            ) {
+                h_opt += 1;
+            }
+        }
+        let hall_opt_ms = t3.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(h_ref, h_opt);
+
+        // 3. `fast_reachable` vs `reachable`: 4,000 randomized checks
+        for _ in 0..4_000 {
+            let fc = rng.gen_range(0..NUM_CELLS as u8);
+            let speed = rng.gen_range(1..=4u8);
+            let pass: Bb = if rng.gen_bool(0.35) {
+                FULL
+            } else {
+                let lo = rng.gen::<u64>();
+                let hi = rng.gen::<u64>();
+                ((u128::from(hi) << 64) | u128::from(lo)) & FULL
+            };
+            assert_eq!(
+                fast_reachable(fc, speed, pass),
+                reachable(bit(fc), speed, pass),
+                "fast_reachable mismatch fc={fc} speed={speed}"
+            );
+        }
+
+        // 4. `EndDurations` terrain/blockade option enumeration parity vs brute-force 0..100 scan
+        let mut end_dur_checked = 0usize;
+        for _ in 0..200 {
+            let mut st =
+                MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+            st.cells.fill(0);
+            st.pstate.fill(0);
+            st.phase = PHASE_ATTACK;
+            st.side = 0;
+            st.turn = 8;
+            st.spells_enabled = true;
+            let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 777);
+            sp.mana = rng.gen_range(0..=6);
+            sp.inf_mana = rng.gen_bool(0.2);
+            {
+                let cold = sp.cold_mut();
+                for &sid in &[
+                    SpellId::from_terrain_kind(TerrainKind::ALL[0]),
+                    SpellId::from_terrain_kind(TerrainKind::ALL[1]),
+                    SpellId::from_terrain_kind(TerrainKind::ALL[2]),
+                    SpellId::from_terrain_kind(TerrainKind::ALL[3]),
+                    SpellId::Terraform,
+                    SpellId::Blockade,
+                    SpellId::Normalize,
+                ] {
+                    if rng.gen_bool(0.3) {
+                        cold.hands[0][sid.index()] = rng.gen_range(1..=2);
+                    }
+                }
+            }
+            let mut occ: Bb = st.water | st.graveyards;
+            let pick_cell = |rng: &mut ChaCha8Rng, occ: &mut Bb| -> u8 {
+                loop {
+                    let c = rng.gen_range(0..NUM_CELLS as u8);
+                    if (*occ & bit(c)) == 0 {
+                        *occ |= bit(c);
+                        return c;
+                    }
+                }
+            };
+            let nf = rng.gen_range(1..=5);
+            for i in 0..nf {
+                let c = pick_cell(&mut rng, &mut occ);
+                let u = if i == 0 {
+                    Unit::NECROMANCER
+                } else {
+                    BUYABLE[rng.gen_range(0..BUYABLE.len())]
+                };
+                st.cells[c as usize] = encode_cell(0, u);
+                if rng.gen_bool(0.35) {
+                    st.pstate[c as usize] |= EXHAUSTED;
+                }
+            }
+            let ne = rng.gen_range(1..=4);
+            for i in 0..ne {
+                let c = pick_cell(&mut rng, &mut occ);
+                let u = if i == 0 {
+                    Unit::NECROMANCER
+                } else {
+                    BUYABLE[rng.gen_range(0..BUYABLE.len())]
+                };
+                st.cells[c as usize] = encode_cell(1, u);
+                if rng.gen_bool(0.35) {
+                    st.pstate[c as usize] |= EXHAUSTED;
+                }
+            }
+            for ti in 0..NUM_TERRAINS {
+                if rng.gen_bool(0.25) {
+                    sp.terrains[ti] = pick_cell(&mut rng, &mut occ);
+                }
+            }
+            st.spells = Some(Box::new(sp));
+            let mut step = StepState::begin_canonical_lazy(
+                st.clone(),
+                false,
+                None,
+                99,
+                TurnSpec::empty(),
+                0,
+            );
+            step.set_post(Some(Arc::new(st.clone())));
+            step.stage = Stage::EndDurations;
+            let opts = step.spell_options();
+            let ctx = step.eval_spell_ctx(&st, &step.spec.spells, false, 0).expect("ctx");
+            let phi_avail = if ctx.phi.can_use_well {
+                ctx.phi.phi_no.max(ctx.phi.phi_well)
+            } else {
+                ctx.phi.phi_no
+            };
+            let post_terrains = st.terrains();
+            let mut want_terr_opts: Vec<(u8, u8)> = Vec::new();
+            for (ti, &kind) in TerrainKind::ALL.iter().enumerate() {
+                let choice = END_DUR_TERRAIN_BASE_CHOICE + ti as u8;
+                for h in 0..NUM_CELLS as u8 {
+                    if st.cells[h as usize] != 0
+                        || ((st.water | st.graveyards) & bit(h)) != 0
+                        || post_terrains[ti] == h
+                        || post_terrains.iter().enumerate().any(|(tj, &tc)| tj != ti && tc == h)
+                    {
+                        continue;
+                    }
+                    let pareto = select_terrain_sources(
+                        &st,
+                        kind,
+                        h,
+                        &ctx.rem_hand,
+                        phi_avail,
+                        ctx.base_inf_mana,
+                        ctx.phi.can_use_well,
+                    );
+                    let Some(src) = pareto.primary else {
+                        continue;
+                    };
+                    let add_c = i32::from(src.cards);
+                    let add_m = i32::from(src.raw_mana);
+                    let next_phi = PhiEval::compute_with_repeat(
+                        ctx.base_m0,
+                        ctx.h0,
+                        ctx.base_inf_mana,
+                        ctx.rem_hand[SpellId::ManaWell.index()],
+                        ctx.count_s + add_c,
+                        ctx.cantrips_k,
+                        ctx.total_cost_c + add_m,
+                        ctx.has_repeat,
+                        ctx.mw_bounced,
+                        ctx.delta_after_no_well + add_c + add_m,
+                        ctx.delta_after_with_well + add_c,
+                    );
+                    if !next_phi.is_legal(ctx.count_s + add_c) {
+                        continue;
+                    }
+                    let op = TerrainOp::new(kind, src.op, h, src.anchor);
+                    if end_terrain_topo_sort(post_terrains, &[op], &[]).is_some() {
+                        want_terr_opts.push((choice, h));
+                    }
+                }
+            }
+            let got_terr_opts: Vec<(u8, u8)> = opts
+                .into_iter()
+                .filter(|&(ch, _)| {
+                    ch >= END_DUR_TERRAIN_BASE_CHOICE
+                        && ch < END_DUR_TERRAIN_BASE_CHOICE + NUM_TERRAINS as u8
+                })
+                .collect();
+            assert_eq!(got_terr_opts, want_terr_opts, "EndDurations terrain options delta");
+            end_dur_checked += 1;
+        }
+
+        eprintln!(
+            "[w38_t4_steps_diff_and_bench] disp_cast_bounds(10k): ref={disp_ref_ms:.2}ms vs opt={disp_opt_ms:.2}ms ({:.2}x, 0 diffs) | spell_hall_subset(5k): ref={hall_ref_ms:.2}ms vs opt={hall_opt_ms:.2}ms ({:.2}x, 0 diffs) | fast_reachable(4k): 0 diffs | EndDurations_terrain(200): {end_dur_checked} boards 0 option deltas",
+            disp_ref_ms / disp_opt_ms.max(1e-6),
+            hall_ref_ms / hall_opt_ms.max(1e-6),
         );
     }
 }
