@@ -106,7 +106,7 @@ use crate::tally::{
 };
 use crate::terrain_solve::{
     apply_end_durations_and_settlement, clear_mask_state, combat_decide_with_terrain,
-    combat_decide_with_terrain_cleared_only, end_terrain_topo_sort, in_terrain_solve,
+    combat_decide_with_terrain_cleared_only_with_hint, end_terrain_topo_sort, in_terrain_solve,
     relevant_combat_terrain_mask, select_terrain_sources, verify_actions_legal, TerrainClearCtx,
     TerrainClearInfo, TerrainCombatVerdict, TerrainSolveGuard, TerrainSourcePareto,
 };
@@ -2227,10 +2227,25 @@ fn decide_with_terrain_cleared_only_cached(
     fated: &[u8],
     moved: &[u8],
 ) -> TerrainCombatVerdict {
+    decide_with_terrain_cleared_only_cached_with_hint(base, bk, oh, spec, fated, moved, None)
+}
+
+/// Like [`decide_with_terrain_cleared_only_cached`], forwarding an optional pre-computed
+/// `s_relaxed` witness `(spec, actions)` so `try_cleared_masks` can immediately verify its minimal
+/// blocking mask without discarding the SAT witness or re-probing `s_relaxed`.
+fn decide_with_terrain_cleared_only_cached_with_hint(
+    base: &MinionsState,
+    bk: u128,
+    oh: u128,
+    spec: &TurnSpec,
+    fated: &[u8],
+    moved: &[u8],
+    relaxed_hint: Option<(&TurnSpec, &[MinionsMove])>,
+) -> TerrainCombatVerdict {
     let ctx = terrain_ctx_for(base, bk, oh);
     let root0 = ctx.root_for_mask(0);
     let q = query_from(&root0, spec, fated, moved);
-    combat_decide_with_terrain_cleared_only(&ctx, &q)
+    combat_decide_with_terrain_cleared_only_with_hint(&ctx, &q, relaxed_hint)
 }
 
 /// Unified combat feasibility check routing through `combat_decide_with_terrain` whenever `base`
@@ -6279,6 +6294,7 @@ impl StepState {
                 let mut mask0_refuted_sound = false;
                 let mut mask0_static_zero_disp_refuted = false;
                 let mut norm_mana_may_rescue = false;
+                let mut relaxed_wit_hint: Option<(TurnSpec, Vec<MinionsMove>)> = None;
                 if spell_assist {
                     let enemy_necro_kill_cell = self.enemies[..n_fated].iter().copied().find(|&e| {
                         self.spec.targets[e as usize] == TARGET_KILL
@@ -6310,6 +6326,8 @@ impl StepState {
                             return None;
                         }
                         undec_bucket = 5;
+                    } else if has_sat_unencoded_midturn_state(&self.base) {
+                        undec_bucket = 2;
                     } else {
                         let mut fixes: Vec<Fix> = Vec::new();
                         for &e in &self.enemies[..n_fated] {
@@ -6484,8 +6502,10 @@ impl StepState {
                                         } else {
                                             (SatResult::Unknown, false)
                                         };
-                                        if let SatResult::Refuted(core_relaxed) = res_rel {
-                                            if rel_disp_ex || relaxed_disp_clear {
+                                        match res_rel {
+                                            SatResult::Refuted(core_relaxed)
+                                                if rel_disp_ex || relaxed_disp_clear =>
+                                            {
                                                 // Only project a smaller core when `relaxed_disp_clear`
                                                 // holds; when `!relaxed_disp_clear` and `rel_disp_ex`
                                                 // justified the refute on full `fixes`, skip core
@@ -6511,6 +6531,12 @@ impl StepState {
                                                 tally_add(TALLY_LAZY + 2, 1);
                                                 return None;
                                             }
+                                            SatResult::Witness(w_rel, order_rel)
+                                                if norm_mana_gain == 0 && rel_clearable > 0 =>
+                                            {
+                                                relaxed_wit_hint = Some((w_rel, order_rel));
+                                            }
+                                            _ => {}
                                         }
                                     }
                                     if rel_clearable > 0 {
@@ -6586,13 +6612,16 @@ impl StepState {
                         let terrain_fallback = if mask0_refuted_sound {
                             let bk = self.base.base_key();
                             let oh = self.base.obs_hash();
-                            match decide_with_terrain_cleared_only_cached(
+                            match decide_with_terrain_cleared_only_cached_with_hint(
                                 &self.base,
                                 bk,
                                 oh,
                                 &self.spec,
                                 &self.enemies[..n_fated],
                                 moved,
+                                relaxed_wit_hint
+                                    .as_ref()
+                                    .map(|(w, o)| (w, o.as_slice())),
                             ) {
                                 TerrainCombatVerdict::Accept { mut plan, .. } => {
                                     let mut w = plan.spec;
@@ -12143,7 +12172,7 @@ impl StepState {
         });
         let mut sat_refuted = false;
         let mut sat_disp_exhausted = false;
-        if !enemy_necro_kill {
+        if !enemy_necro_kill && !has_sat_unencoded_midturn_state(&self.base) {
             let mut fixes: Vec<Fix> =
                 Vec::with_capacity((enemies_bb | friends_bb).count_ones() as usize);
             for e in cells(enemies_bb) {
@@ -12623,7 +12652,11 @@ impl StepState {
                             _ => {}
                         }
                     }
-                    if !handled && spell_assist && !(t_st.necromancer && v == TARGET_KILL) {
+                    if !handled
+                        && spell_assist
+                        && !(t_st.necromancer && v == TARGET_KILL)
+                        && !has_sat_unencoded_midturn_state(&self.base)
+                    {
                         let mut fixes: Vec<Fix> = Vec::with_capacity(fated_slice.len());
                         for &fe in fated_slice {
                             fixes.push(Fix::Fate {
@@ -15989,7 +16022,7 @@ fn exact_complete(base: &MinionsState, spec: &TurnSpec) -> Option<Vec<MinionsMov
             }
             fixes.push(Fix::Fate { cell: e, t });
         }
-        if !enemy_necro_kill {
+        if !enemy_necro_kill && !has_sat_unencoded_midturn_state(base) {
             spell_sat_attempted = true;
             for f in cells(side_bb(base, 0)) {
                 let k = match norm.moves[f as usize] {
@@ -16127,7 +16160,9 @@ fn sat_complete_fallback(base: &MinionsState, sp: &TurnSpec) -> Option<Vec<Minio
             DirectResult::Refuted(_) | DirectResult::EscalateToSat => {}
         }
     }
-    let sat_res = if has_spells {
+    let sat_res = if has_sat_unencoded_midturn_state(base) {
+        SatResult::Unknown
+    } else if has_spells {
         spell_combat_complete_with_disp(base, &fixes).0
     } else {
         pure_sat_complete(base, &fixes)
@@ -44315,10 +44350,11 @@ mod w36_t2_tests {
     use super::{
         cached_enemy_touchable_info, can_possibly_kill_necro_spells, clear_combat_core_cache,
         clear_pcb_ctx_static_cache, clear_pcb_done_memo, enemy_potentially_touchable_bb,
-        exact_realize, set_dp_tl, set_lazy_witness_test_override, spell_hall_feasible_spec,
-        terrain_clear_masks, tl_undec_reason_snapshot, Exact, FateSpellHallNodeCtx,
-        MoveSpellRelaxedCtx, NodeOptCtx, SpellBudget, Stage, StepState, CS_DONE_CHOICE,
-        EXACT_CACHE, FC_POST_CACHE, KR_MEMO, PCB_DONE_CHOICE,
+        exact_realize, has_sat_unencoded_midturn_state, set_dp_tl,
+        set_lazy_witness_test_override, spell_hall_feasible_spec, terrain_clear_masks,
+        tl_undec_reason_snapshot, Exact, FateSpellHallNodeCtx, MoveSpellRelaxedCtx, NodeOptCtx,
+        SpellBudget, Stage, StepState, CS_DONE_CHOICE, EXACT_CACHE, FC_POST_CACHE, KR_MEMO,
+        PCB_DONE_CHOICE,
     };
     use crate::bitboard::{bit, cells, has};
     use crate::direct_spell_dp::{
@@ -44327,12 +44363,17 @@ mod w36_t2_tests {
     };
     use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
     use crate::lattice::{ExpandOut, Lattice, Need, Rooted, RootedParams, ValueOut};
+    use crate::legal::{DestCommit, Fate, Query};
     use crate::map::{dist, idx, NUM_CELLS};
     use crate::pcb::{clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache};
     use crate::sat::{
-        clear_pareto_memo, clear_sat_lru_caches, sat_solver_builds, spell_sat_complete,
-        tl_sat_long_ring, tl_sat_profile_snapshot, tl_sat_unknown, verify as sat_verify, Fix,
-        SatResult,
+        clear_pareto_memo, clear_sat_lru_caches, has_combat_spells, has_disp_spells,
+        sat_solver_builds, spell_sat_complete, tl_sat_long_ring, tl_sat_profile_snapshot,
+        tl_sat_unknown, tl_sat_unknown_split, verify as sat_verify, Fix, SatResult,
+    };
+    use crate::terrain_solve::{
+        clear_mask_state, combat_decide_with_terrain, relevant_combat_terrain_mask,
+        verify_actions_legal, TerrainClearCtx, TerrainCombatVerdict,
     };
     use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::turn::{
@@ -44503,6 +44544,356 @@ mod w36_t2_tests {
             }
         }
         s
+    }
+
+    const TURN41_4TERRAIN_HEX: &str = "00002600260000000000001c0c0c000000000c1c00000026260c2626261c0000020026262600261c000000261b001c26001c002600002626260000001c0c0c0c2626001c261c0000020c001c00000c00000c00000000010c00000c000000000c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000600070000000000000000000000dfffd3ffe3ffd7ffe2ffd3ff000029006f0300000000080842008010002004010100000000e00103000207000e04000c7800000000340000000100000000000000000000000000000000000000000000000000000000000000000000000000000000002a8800022a880002000000000000000002030102040240000000000000000000010103010402400000000000000000000000000000000000000000000000000000000000000000000000000000000000010c01010402500000000000000000000000000000000000000000000000000000020101030270000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000104010307044000000a0101000079f00200000a010100007900030080010c0201ffffffffff3f00007f4818d1ee1e12d80000000014152d08020002010102000103010101000100000000010103010101010001040101010002010101000001020102010001000202010000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000010000000000000000000000040005010100020002010100010000020200000104000001000100040000000100000001000000000000000000000000000000000000010000000000010000020100020101000000010101000101000100000101010001000000000102000200000000000300000100010100000000000100000001010001000100000000000001010000000001020100014501010000000000000060554c4d0000";
+
+    #[test]
+    fn w41_t1_turn41_4terrain_regression() {
+        struct LazyGuard(Option<bool>);
+        impl Drop for LazyGuard {
+            fn drop(&mut self) {
+                set_lazy_witness_test_override(self.0);
+            }
+        }
+        struct DpGuard;
+        impl Drop for DpGuard {
+            fn drop(&mut self) {
+                set_dp_tl(None);
+            }
+        }
+        let _lazy_guard = LazyGuard(set_lazy_witness_test_override(Some(true)));
+        set_dp_tl(Some(true));
+        let _dp_guard = DpGuard;
+
+        let base = decode_hex_state(TURN41_4TERRAIN_HEX);
+        let friends_bb = base.side_bb(base.side);
+        let enemies_bb = base.side_bb(1 - base.side);
+        let cm = terrain_clear_masks(&base);
+        let touchable = enemy_potentially_touchable_bb(&base, cm);
+        eprintln!(
+            "[w41] turn={} side={} phase={:?} friends={} enemies={} touchable={} cm={:#06x} rel_cm={:#04x} has_combat_sp={} has_disp_sp={}",
+            base.turn,
+            base.side,
+            base.phase,
+            friends_bb.count_ones(),
+            enemies_bb.count_ones(),
+            touchable.count_ones(),
+            cm,
+            relevant_combat_terrain_mask(&base),
+            has_combat_spells(&base),
+            has_disp_spells(&base),
+        );
+        if let Some(sp) = base.spells.as_deref() {
+            let hand = &sp.cold.hands[base.side as usize];
+            let held: Vec<(SpellId, u8)> = SpellId::ALL
+                .iter()
+                .copied()
+                .filter_map(|id| {
+                    let c = hand[id.index()];
+                    (c > 0).then_some((id, c))
+                })
+                .collect();
+            eprintln!(
+                "[w41] mana={} terrains={:?} held={:?}",
+                sp.mana, sp.terrains, held
+            );
+        }
+        eprintln!("{}", base.render());
+
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+        clear_dp_base_cache();
+        clear_combat_core_cache();
+        clear_pcb_done_memo();
+        clear_pcb_ctx_static_cache();
+        clear_pcb_fast_cache();
+        clear_pcb_feas_cache();
+        clear_type_sol_cache();
+        FC_POST_CACHE.with(|c| c.borrow_mut().fill_with(|| None));
+        for sh in &EXACT_CACHE {
+            *sh.lock().unwrap() = None;
+        }
+
+        let params = RootedParams {
+            n: 0,
+            min_per_kid: 16,
+            c2: 1.5,
+            inflight: 24,
+            tau: 0.02,
+            budget: 10240,
+            mean_too: false,
+            energy_temp: 0.0,
+            skip_forced: true,
+            min_fates: 20,
+            min_moves: 12,
+            min_spawns: 8,
+            cap_fates: 384,
+            cap_moves: 512,
+            cap_spawns: 640,
+            nodes_max: 10240,
+            spawn_debias: true,
+            cap_rotate: true,
+        };
+        for &(mode, bias_kind) in &[("uniform", 0u8), ("dmin_bias", 1u8), ("kill_heavy", 2u8)] {
+            clear_sat_lru_caches();
+            clear_pareto_memo();
+            clear_direct_dp_memo();
+            clear_dp_base_cache();
+            clear_combat_core_cache();
+            clear_pcb_done_memo();
+            clear_pcb_ctx_static_cache();
+            clear_pcb_fast_cache();
+            clear_pcb_feas_cache();
+            clear_type_sol_cache();
+            FC_POST_CACHE.with(|c| c.borrow_mut().fill_with(|| None));
+            for sh in &EXACT_CACHE {
+                *sh.lock().unwrap() = None;
+            }
+            let root0 = StepState::begin(&base, 0);
+            let mut lat = Lattice::new_unpooled(root0).expect("Lattice::new_unpooled");
+            let mut r = Rooted::new(0);
+            let mut needs = Vec::new();
+            let dp0 = direct_spell_dp_stats();
+            let unk0 = tl_sat_unknown();
+            let (unk_cause0, unk_caller0) = tl_sat_unknown_split();
+            let lr0 = tl_sat_long_ring();
+            let sb0 = sat_solver_builds();
+            let undec0 = tl_undec_reason_snapshot();
+            let sp0 = tl_sat_profile_snapshot();
+            let kr_miss0 = KR_MEMO[1].load(Ordering::Relaxed);
+
+            let mut active_ns = 0u128;
+            let mut iters = 0usize;
+            let mut done = false;
+            while active_ns < 20_500_000_000 {
+                needs.clear();
+                let t0 = Instant::now();
+                done = lat
+                    .advance_rooted(&mut r, &params, &mut needs)
+                    .expect("advance_rooted");
+                active_ns += t0.elapsed().as_nanos();
+                iters += 1;
+                if done {
+                    break;
+                }
+                for need in needs.drain(..) {
+                    match need {
+                        Need::Expand(n) => {
+                            let nd = &lat.nodes[n as usize];
+                            let stg = nd.stage;
+                            let nk = nd.kids.len();
+                            let logits: Vec<f32> = nd
+                                .kids
+                                .iter()
+                                .enumerate()
+                                .map(|(i, k)| match stg {
+                                    Stage::Fates if bias_kind == 1 => {
+                                        let dmin = cells(friends_bb)
+                                            .map(|fc| dist(fc, k.cell))
+                                            .min()
+                                            .unwrap_or(99);
+                                        if k.choice == TARGET_KILL {
+                                            if dmin <= 2 { 2.5 } else if dmin == 3 { 1.0 } else { -2.0 }
+                                        } else if k.choice == TARGET_UNSUMMON {
+                                            if dmin <= 3 { 0.5 } else { -2.0 }
+                                        } else if dmin <= 2 {
+                                            0.5
+                                        } else {
+                                            2.5
+                                        }
+                                    }
+                                    Stage::Fates if bias_kind == 2 => {
+                                        if k.choice == TARGET_KILL { 2.5 } else if k.choice == TARGET_UNSUMMON { 1.0 } else { -0.5 }
+                                    }
+                                    Stage::PostCombatBoard => {
+                                        if k.choice == PCB_DONE_CHOICE { 2.0 } else { 0.0 }
+                                    }
+                                    Stage::CombatSpells => {
+                                        if k.choice == CS_DONE_CHOICE { 2.0 } else { 0.0 }
+                                    }
+                                    _ => -0.02 * ((i * 5 + n as usize) % 11) as f32,
+                                })
+                                .collect();
+                            lat.feed_expand(
+                                n,
+                                &ExpandOut {
+                                    logits,
+                                    values: vec![0.0f32; nk],
+                                    value: 0.0,
+                                    energy: 0.0,
+                                    trunk: None,
+                                },
+                            );
+                        }
+                        Need::Value(n) => {
+                            lat.feed_value(
+                                n,
+                                &ValueOut {
+                                    v: 0.05,
+                                    trunk: None,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let dp1 = direct_spell_dp_stats();
+            let unk = tl_sat_unknown() - unk0;
+            let (unk_cause1, unk_caller1) = tl_sat_unknown_split();
+            let lr = tl_sat_long_ring() - lr0;
+            let sb = sat_solver_builds() - sb0;
+            let undec1 = tl_undec_reason_snapshot();
+            let sp1 = tl_sat_profile_snapshot();
+            let kr_misses = KR_MEMO[1].load(Ordering::Relaxed) - kr_miss0;
+            let undec_delta: [u64; 6] = [
+                undec1[0] - undec0[0],
+                undec1[1] - undec0[1],
+                undec1[2] - undec0[2],
+                undec1[3] - undec0[3],
+                undec1[4] - undec0[4],
+                undec1[5] - undec0[5],
+            ];
+            let active_ms = active_ns as f64 / 1e6;
+            let sinks = r.sinks().len();
+            eprintln!(
+                "[w41:{mode}] done={done} active_ms={active_ms:.1} iters={iters} sinks={sinks} nodes={} dl={} dp=({},{},{}) sat_calls={} sat_ms={:.1} sat_builds={sb} cap_hits={} fb_solves={} sat_unk={unk} long_ring={lr} kr_misses={kr_misses} undec={undec_delta:?}",
+                lat.nodes.len(),
+                lat.stats.dead_lazy_probes,
+                dp1.0 - dp0.0,
+                dp1.1 - dp0.1,
+                dp1.2 - dp0.2,
+                sp1.0 - sp0.0,
+                (sp1.1 - sp0.1) as f64 / 1e6,
+                sp1.2 - sp0.2,
+                sp1.3 - sp0.3,
+            );
+            assert!(done, "w41 turn=41 ({mode}) must complete without timeout");
+            assert!(
+                sinks >= 50,
+                "w41 turn=41 ({mode}) must produce healthy sinks (got {sinks})"
+            );
+            assert!(
+                active_ms < 5_000.0,
+                "w41 turn=41 ({mode}) active_ms={active_ms:.1}ms exceeded 5000ms budget"
+            );
+            assert_eq!(unk, 0, "w41 turn=41 ({mode}) sat_unknown must be 0");
+            assert_eq!(
+                unk_cause1, unk_cause0,
+                "w41 turn=41 ({mode}) sat_unknown cause split must be unchanged"
+            );
+            assert_eq!(
+                unk_caller1, unk_caller0,
+                "w41 turn=41 ({mode}) sat_unknown caller split must be unchanged"
+            );
+            assert_eq!(lr, 0, "w41 turn=41 ({mode}) long_ring must be 0");
+            assert_eq!(sp1.2 - sp0.2, 0, "w41 turn=41 ({mode}) cap_hits must be 0");
+            assert_eq!(sp1.3 - sp0.3, 0, "w41 turn=41 ({mode}) fb_solves must be 0");
+            assert_eq!(undec_delta[4], 0, "w41 turn=41 ({mode}) undec sat_unknown must be 0");
+        }
+
+        // Randomized 4-terrain soundness & parity sweep on exact `TURN41_4TERRAIN_HEX`:
+        // every `Accept` verifies step-by-step via `verify_actions_legal`; every `Reject`
+        // must have 0 witness on `clear_mask_state(&base, 0x0f)`.
+        let ctx = TerrainClearCtx::new(&base);
+        let root0 = ctx.root_for_mask(0);
+        let s_all_cleared = clear_mask_state(&base, 0x0f);
+        let mut rng = ChaCha8Rng::seed_from_u64(0x41_41_41);
+        let mut n_acc = 0usize;
+        let mut n_rej = 0usize;
+        let mut n_und = 0usize;
+        let unk_p0 = tl_sat_unknown();
+        for _ in 0..80 {
+            let mut fate = vec![Fate::Open; root0.enemies.len()];
+            for (ei, e) in root0.enemies.iter().enumerate() {
+                if rng.gen_bool(0.35) {
+                    let near = cells(friends_bb).any(|fc| dist(fc, e.cell) <= 2);
+                    fate[ei] = if near && rng.gen_bool(0.35) {
+                        Fate::Kill
+                    } else {
+                        Fate::Stay
+                    };
+                }
+            }
+            let dest = vec![DestCommit::Open; root0.friends.len()];
+            let q = Query { fate, dest };
+            match combat_decide_with_terrain(&ctx, &q) {
+                TerrainCombatVerdict::Accept {
+                    mask,
+                    plan,
+                    schedule,
+                } => {
+                    assert!(
+                        verify_actions_legal(&base, &plan.actions),
+                        "w41 4-terrain Accept plan must be step-by-step legal (mask={mask:#04x})"
+                    );
+                    if let Some(sched) = schedule {
+                        assert_eq!(sched.mask, mask);
+                        assert!(verify_actions_legal(&base, &sched.actions));
+                    }
+                    n_acc += 1;
+                }
+                TerrainCombatVerdict::Reject(_) => {
+                    let mut fixes = Vec::new();
+                    for (ei, e) in root0.enemies.iter().enumerate() {
+                        match q.fate[ei] {
+                            Fate::Stay => fixes.push(Fix::Fate {
+                                cell: e.cell,
+                                t: TARGET_STAY,
+                            }),
+                            Fate::Kill => fixes.push(Fix::Fate {
+                                cell: e.cell,
+                                t: TARGET_KILL,
+                            }),
+                            Fate::Unsummon => fixes.push(Fix::Fate {
+                                cell: e.cell,
+                                t: TARGET_UNSUMMON,
+                            }),
+                            Fate::Open => {}
+                        }
+                    }
+                    assert!(
+                        !matches!(
+                            spell_sat_complete(&s_all_cleared, &fixes),
+                            SatResult::Witness(_, _)
+                        ),
+                        "w41 4-terrain Reject contradicted by relaxed SAT witness"
+                    );
+                    n_rej += 1;
+                }
+                TerrainCombatVerdict::Undecided(_) => {
+                    n_und += 1;
+                }
+            }
+        }
+        assert_eq!(
+            tl_sat_unknown() - unk_p0,
+            0,
+            "w41 parity sweep sat_unknown must be 0"
+        );
+        assert!(n_acc + n_rej + n_und == 80 && n_acc > 0);
+        eprintln!("[w41:parity_sweep] checked=80 acc={n_acc} rej={n_rej} undec={n_und} sat_unk=0");
+
+        // Unencoded mid-turn state (`repeat_spell = true`) MUST guard before TurnSat so
+        // `resolve_witness_with_end` and `verify_complete_combat_spec` emit `sat_unknown == 0`.
+        let mut s_mid = base.clone();
+        if let Some(sp) = s_mid.spells.as_deref_mut() {
+            sp.repeat_spell = true;
+        }
+        assert!(has_sat_unencoded_midturn_state(&s_mid));
+        let unk_m0 = tl_sat_unknown();
+        let mut st_mid = StepState::begin(&s_mid, 0);
+        let _ = st_mid.resolve_witness_with_end();
+        st_mid.stage = Stage::Moves;
+        st_mid.idx = st_mid.friends.len();
+        let _ = st_mid.verify_complete_combat_spec(&st_mid.spec, false);
+        assert_eq!(
+            tl_sat_unknown() - unk_m0,
+            0,
+            "unencoded mid-turn state must emit 0 sat_unknown"
+        );
     }
 
     const TURN32_29ZOMBIE_HEX: &str = "0000000000020000001c000000000202021c1c1c0000000202021c1c1c1c02000002001618001c1c000000161606001c000000001c010606180000001c1c1c0006000000161c1c1c1c1b0600061c00001c1c1c1c00161c1c00001c1c00000000001c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a000700010000000000000000000800fbff11000c001e00160000002000dd020000000040015000080001a000280000000000c000000000070f0e0000003000000000340000000100000000000000000000000000000000000000000000000000000000000000000000000000000000002208a0000680080002010201040250040000000000000000000000000000000000050101040278040000000000000000000000000000000000000000000000000000000000000000000000000000000001010301020056000000000000000000000000000000000000000000000000000101010305024000000000000000000000000000000000000000000000000000010602010503480000000000000000000103030105024000000000000000000003040102040242000000000000000000000000000000000000070101000079000300000a010100007900020100020c0201ffffffffff3f0000ac5fd782eefbb77700000000101008060302060000010100040002020102010201000000030200010102020602010101000001010102020101010101020000000000000000000100000000000000000000000100000000000000000000000000000000000000000000000000010000000000000001000000000000000000010000000000000000000000000000000000000000000000010000000400030102010001010200000100000001010001040000000000000200010000000001000000000000000001000001000000000000010000000000000000000000010100020100000001000000010201000100000001010000000001010001010000000002000000000001000001010001000000010000010000010000010000010000000001000000010000ff084eff0000";

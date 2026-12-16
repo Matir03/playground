@@ -114,6 +114,10 @@ pub struct SatCacheStats {
     pub terrain_spell_evicts: u64,
     pub pareto_direct_witnesses: u64,
     pub pareto_direct_refutes: u64,
+    /// `SAT_UNKNOWN` breakdown by cause: `[timed_out, cap_exhausted, verify_max, block_empty, unsat_after_verify]`.
+    pub unknown_by_cause: [u64; 5],
+    /// `SAT_UNKNOWN` breakdown by caller: `[complete, pareto_zero, pareto_loop, canon]`.
+    pub unknown_by_caller: [u64; 4],
 }
 
 /// Snapshot process-wide SAT LRU and direct-DP Pareto fast-exit counters.
@@ -140,6 +144,19 @@ pub fn sat_cache_stats() -> SatCacheStats {
         terrain_spell_evicts: TERRAIN_SPELL_SAT_EVICTS.load(Ordering::Relaxed),
         pareto_direct_witnesses: PARETO_DIRECT_WITNESSES.load(Ordering::Relaxed),
         pareto_direct_refutes: PARETO_DIRECT_REFUTES.load(Ordering::Relaxed),
+        unknown_by_cause: [
+            SAT_UNKNOWN_BY_CAUSE[0].load(Ordering::Relaxed),
+            SAT_UNKNOWN_BY_CAUSE[1].load(Ordering::Relaxed),
+            SAT_UNKNOWN_BY_CAUSE[2].load(Ordering::Relaxed),
+            SAT_UNKNOWN_BY_CAUSE[3].load(Ordering::Relaxed),
+            SAT_UNKNOWN_BY_CAUSE[4].load(Ordering::Relaxed),
+        ],
+        unknown_by_caller: [
+            SAT_UNKNOWN_BY_CALLER[0].load(Ordering::Relaxed),
+            SAT_UNKNOWN_BY_CALLER[1].load(Ordering::Relaxed),
+            SAT_UNKNOWN_BY_CALLER[2].load(Ordering::Relaxed),
+            SAT_UNKNOWN_BY_CALLER[3].load(Ordering::Relaxed),
+        ],
     }
 }
 
@@ -457,6 +474,14 @@ fn terrains_subset(query: [u8; NUM_TERRAINS], encoded: [u8; NUM_TERRAINS]) -> bo
 /// `at_turn_cap()`, `necros`, `avail`, `roster.hash64`), while excluding private hands, deck,
 /// offered spells, and mana so all `K` sibling worlds share one pure solver!
 pub(crate) fn combat_board_hash(base: &MinionsState) -> u128 {
+    combat_board_hash_with_terrains(base, None)
+}
+
+/// Like [`combat_board_hash`], optionally overriding `sp.terrains` without cloning `MinionsState`.
+pub(crate) fn combat_board_hash_with_terrains(
+    base: &MinionsState,
+    terrains_override: Option<[u8; NUM_TERRAINS]>,
+) -> u128 {
     let mut h = DualHasher::new();
     h.write(&base.cells);
     h.write(&base.pstate);
@@ -480,7 +505,8 @@ pub(crate) fn combat_board_hash(base: &MinionsState) -> u128 {
     h.mix(base.roster.hash64);
     if let Some(sp) = base.spells.as_deref() {
         h.mix(1);
-        h.write(&sp.terrains);
+        let terrains = terrains_override.unwrap_or(sp.terrains);
+        h.write(&terrains);
         for &bb in &sp.blockades {
             h.mix(bb as u64);
             h.mix((bb >> 64) as u64);
@@ -1599,8 +1625,42 @@ pub fn sat_secs() -> f32 {
     })
 }
 
-/// (2026-11-11) Calls that hit the conflict cap (unknown), process-wide.
+/// (2026-11-11) Calls that hit `SatResult::Unknown`, process-wide.
 pub static SAT_UNKNOWN: AtomicU64 = AtomicU64::new(0);
+/// Per-cause breakdown of `SAT_UNKNOWN`:
+/// `[0 = timed_out, 1 = cap_exhausted, 2 = verify_max, 3 = block_empty, 4 = unsat_after_verify]`.
+pub static SAT_UNKNOWN_BY_CAUSE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Per-caller breakdown of `SAT_UNKNOWN`:
+/// `[0 = complete, 1 = pareto_zero, 2 = pareto_loop, 3 = canon]`.
+pub static SAT_UNKNOWN_BY_CALLER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+const SAT_UNK_CAUSE_TIMED_OUT: usize = 0;
+const SAT_UNK_CAUSE_CAP_EXHAUSTED: usize = 1;
+const SAT_UNK_CAUSE_VERIFY_MAX: usize = 2;
+const SAT_UNK_CAUSE_BLOCK_EMPTY: usize = 3;
+const SAT_UNK_CAUSE_UNSAT_AFTER_VERIFY: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum SatCaller {
+    Complete = 0,
+    ParetoZero = 1,
+    ParetoLoop = 2,
+    Canon = 3,
+}
+
+#[inline]
+fn record_sat_unknown(cause: usize, caller: SatCaller) {
+    SAT_UNKNOWN.fetch_add(1, Ordering::Relaxed);
+    SAT_UNKNOWN_BY_CAUSE[cause].fetch_add(1, Ordering::Relaxed);
+    SAT_UNKNOWN_BY_CALLER[caller as usize].fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    {
+        TL_SAT_UNKNOWN.with(|c| c.set(c.get() + 1));
+        TL_SAT_UNKNOWN_BY_CAUSE.with(|a| a[cause].set(a[cause].get() + 1));
+        TL_SAT_UNKNOWN_BY_CALLER.with(|a| a[caller as usize].set(a[caller as usize].get() + 1));
+    }
+}
 /// `complete` models dropped for a simultaneous ring longer than [`MAX_CYCLE`] after exhausting
 /// permanent ring-blocking retries (returned as `Unknown`).
 pub static SAT_LONG_RING: AtomicU64 = AtomicU64::new(0);
@@ -1623,6 +1683,8 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     static TL_SAT_UNKNOWN: Cell<u64> = const { Cell::new(0) };
+    static TL_SAT_UNKNOWN_BY_CAUSE: [Cell<u64>; 5] = const { [const { Cell::new(0) }; 5] };
+    static TL_SAT_UNKNOWN_BY_CALLER: [Cell<u64>; 4] = const { [const { Cell::new(0) }; 4] };
     static TL_SAT_LONG_RING: Cell<u64> = const { Cell::new(0) };
     static TL_SAT_LONG_RING_BLOCKED: Cell<u64> = const { Cell::new(0) };
     static TL_SAT_FALLBACK_SOLVES: Cell<u64> = const { Cell::new(0) };
@@ -1639,6 +1701,13 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn tl_sat_unknown() -> u64 {
     TL_SAT_UNKNOWN.with(Cell::get)
+}
+#[cfg(test)]
+pub(crate) fn tl_sat_unknown_split() -> ([u64; 5], [u64; 4]) {
+    let cause = TL_SAT_UNKNOWN_BY_CAUSE
+        .with(|a| [a[0].get(), a[1].get(), a[2].get(), a[3].get(), a[4].get()]);
+    let caller = TL_SAT_UNKNOWN_BY_CALLER.with(|a| [a[0].get(), a[1].get(), a[2].get(), a[3].get()]);
+    (cause, caller)
 }
 #[cfg(test)]
 pub(crate) fn tl_sat_long_ring() -> u64 {
@@ -5881,7 +5950,15 @@ impl TurnSat {
     /// (which may have cleared terrains relative to `self.base`).
     fn complete_for_base(&mut self, query_base: &MinionsState, fixes: &[Fix]) -> SatResult {
         let (ta_buf, ta_len) = self.build_terrain_assumps(query_base);
-        self.complete_with_extra_inner(Some(query_base), fixes, &ta_buf[..ta_len], true, true, None)
+        self.complete_with_extra_inner(
+            Some(query_base),
+            fixes,
+            &ta_buf[..ta_len],
+            true,
+            true,
+            None,
+            SatCaller::Complete,
+        )
     }
 
     /// A completion of `fixes` plus extra assumption literals `extra`, or a refutation (exact).
@@ -5894,7 +5971,15 @@ impl TurnSat {
     /// this method does NOT preserve CaDiCaL `SATISFIED` state (`self.model_valid` is cleared on
     /// return). Callers that need to inspect `self.val(...)` MUST use `complete_with_extra_single`.
     fn complete_with_extra(&mut self, fixes: &[Fix], extra: &[i32]) -> SatResult {
-        self.complete_with_extra_inner(None, fixes, extra, true, extra.is_empty(), None)
+        self.complete_with_extra_inner(
+            None,
+            fixes,
+            extra,
+            true,
+            extra.is_empty(),
+            None,
+            SatCaller::Complete,
+        )
     }
 
     fn complete_for_base_with_extra(
@@ -5902,8 +5987,9 @@ impl TurnSat {
         query_base: &MinionsState,
         fixes: &[Fix],
         extra: &[i32],
+        caller: SatCaller,
     ) -> SatResult {
-        self.complete_with_extra_inner(Some(query_base), fixes, extra, true, false, None)
+        self.complete_with_extra_inner(Some(query_base), fixes, extra, true, false, None, caller)
     }
 
     /// Single-shot solve of `fixes` plus extra assumption literals `extra` without internal
@@ -5915,18 +6001,38 @@ impl TurnSat {
     /// loop under their own activation literal.
     #[cfg(test)]
     fn complete_with_extra_single(&mut self, fixes: &[Fix], extra: &[i32]) -> SatResult {
-        self.complete_with_extra_inner(None, fixes, extra, false, false, None)
+        self.complete_with_extra_inner(None, fixes, extra, false, false, None, SatCaller::Complete)
     }
 
+    #[cfg(test)]
     fn complete_for_base_with_extra_single(
         &mut self,
         query_base: &MinionsState,
         fixes: &[Fix],
         extra: &[i32],
     ) -> SatResult {
-        self.complete_with_extra_inner(Some(query_base), fixes, extra, false, false, None)
+        self.complete_with_extra_inner(
+            Some(query_base),
+            fixes,
+            extra,
+            false,
+            false,
+            None,
+            SatCaller::Complete,
+        )
     }
 
+    fn complete_for_base_with_extra_single_tagged(
+        &mut self,
+        query_base: &MinionsState,
+        fixes: &[Fix],
+        extra: &[i32],
+        caller: SatCaller,
+    ) -> SatResult {
+        self.complete_with_extra_inner(Some(query_base), fixes, extra, false, false, None, caller)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn complete_with_extra_inner(
         &mut self,
         query_base: Option<&MinionsState>,
@@ -5935,6 +6041,7 @@ impl TurnSat {
         verify_retry: bool,
         allow_fresh_fallback: bool,
         cap_override: Option<i32>,
+        caller: SatCaller,
     ) -> SatResult {
         debug_assert!(
             self.before_finalized,
@@ -6092,9 +6199,7 @@ impl TurnSat {
                     #[cfg(test)]
                     TEST_VERIFY_RETRY_EVENTS.with(|c| c.set(c.get() + 1));
                     if verify_failures >= SAT_VERIFY_RETRY_MAX {
-                        SAT_UNKNOWN.fetch_add(1, Ordering::Relaxed);
-                        #[cfg(test)]
-                        TL_SAT_UNKNOWN.with(|c| c.set(c.get() + 1));
+                        record_sat_unknown(SAT_UNK_CAUSE_VERIFY_MAX, caller);
                         if let Some(ts) = t0 {
                             self.dump_slow(fixes, ts.elapsed().as_secs_f64(), "unknown");
                         }
@@ -6105,9 +6210,7 @@ impl TurnSat {
                     }
                     let block = self.action_model_block_clause(retry_act);
                     if block.len() <= 1 {
-                        SAT_UNKNOWN.fetch_add(1, Ordering::Relaxed);
-                        #[cfg(test)]
-                        TL_SAT_UNKNOWN.with(|c| c.set(c.get() + 1));
+                        record_sat_unknown(SAT_UNK_CAUSE_BLOCK_EMPTY, caller);
                         if let Some(ts) = t0 {
                             self.dump_slow(fixes, ts.elapsed().as_secs_f64(), "unknown");
                         }
@@ -6176,6 +6279,7 @@ impl TurnSat {
                                 verify_retry,
                                 false,
                                 Some(fb_cap),
+                                caller,
                             );
                             let fb_ns = fb_t0.elapsed().as_nanos() as u64;
                             SAT_FALLBACK_NS.fetch_add(fb_ns, Ordering::Relaxed);
@@ -6202,9 +6306,14 @@ impl TurnSat {
                         self.calls += 1;
                         continue;
                     }
-                    SAT_UNKNOWN.fetch_add(1, Ordering::Relaxed);
-                    #[cfg(test)]
-                    TL_SAT_UNKNOWN.with(|c| c.set(c.get() + 1));
+                    record_sat_unknown(
+                        if timed_out {
+                            SAT_UNK_CAUSE_TIMED_OUT
+                        } else {
+                            SAT_UNK_CAUSE_CAP_EXHAUSTED
+                        },
+                        caller,
+                    );
                     if let Some(ts) = t0 {
                         self.dump_slow(fixes, ts.elapsed().as_secs_f64(), "unknown");
                     }
@@ -6213,9 +6322,7 @@ impl TurnSat {
                 Some(false) => {
                     if verify_failures > 0 {
                         // A temporary retry block was active; never emit a potentially polluted UNSAT core.
-                        SAT_UNKNOWN.fetch_add(1, Ordering::Relaxed);
-                        #[cfg(test)]
-                        TL_SAT_UNKNOWN.with(|c| c.set(c.get() + 1));
+                        record_sat_unknown(SAT_UNK_CAUSE_UNSAT_AFTER_VERIFY, caller);
                         if let Some(ts) = t0 {
                             self.dump_slow(fixes, ts.elapsed().as_secs_f64(), "unknown");
                         }
@@ -8105,10 +8212,11 @@ fn canonicalize_pareto_model_ex(
                 let start_idx = usize::from(retry_act == 0);
                 #[cfg(test)]
                 TL_CANON_SAT_CALLS.with(|c| c.set(c.get() + 1));
-                match sat.complete_for_base_with_extra_single(
+                match sat.complete_for_base_with_extra_single_tagged(
                     base,
                     fixes,
                     &canon_assumps[start_idx..],
+                    SatCaller::Canon,
                 ) {
                     SatResult::Witness(s2, o2) => {
                         let ok_plan = if verify_witness(base, &s2, &o2) {
@@ -9045,14 +9153,23 @@ fn enumerate_combat_pareto_inner(
         return with_pure_sat_entry(base, |sat| {
             let (ta_buf, ta_len) = sat.build_terrain_assumps(base);
             let world_assumps = &ta_buf[..ta_len];
-            let witness = match sat.complete_for_base_with_extra_single(base, fixes, world_assumps)
-            {
+            let witness = match sat.complete_for_base_with_extra_single_tagged(
+                base,
+                fixes,
+                world_assumps,
+                SatCaller::ParetoZero,
+            ) {
                 SatResult::Witness(spec, order) if verify_witness(base, &spec, &order) => {
                     Some((spec, order))
                 }
-                _ => {
+                SatResult::Witness(..) => {
                     sat.model_valid = false;
-                    match sat.complete_for_base_with_extra(base, fixes, world_assumps) {
+                    match sat.complete_for_base_with_extra(
+                        base,
+                        fixes,
+                        world_assumps,
+                        SatCaller::ParetoZero,
+                    ) {
                         SatResult::Witness(spec, order) => {
                             sat.model_valid = false;
                             Some((spec, order))
@@ -9060,6 +9177,7 @@ fn enumerate_combat_pareto_inner(
                         _ => None,
                     }
                 }
+                SatResult::Refuted(_) | SatResult::Unknown => None,
             };
             let Some((mut spec, order)) = witness else {
                 return Vec::new();
@@ -9336,26 +9454,32 @@ fn enumerate_combat_pareto_inner(
             let mut zero_assumps = [0i32; NUM_TERRAINS + 1];
             zero_assumps[..ta_len].copy_from_slice(world_assumps);
             zero_assumps[ta_len] = -any_spell_lit;
-            let zero_wit =
-                match sat.complete_for_base_with_extra_single(base, fixes, &zero_assumps[..ta_len + 1]) {
-                    SatResult::Witness(spec, order) if verify_witness(base, &spec, &order) => {
-                        Some((spec, order))
-                    }
-                    _ => {
-                        sat.model_valid = false;
-                        match sat.complete_for_base_with_extra(
-                            base,
-                            fixes,
-                            &zero_assumps[..ta_len + 1],
-                        ) {
-                            SatResult::Witness(spec, order) => {
-                                sat.model_valid = false;
-                                Some((spec, order))
-                            }
-                            _ => None,
+            let zero_wit = match sat.complete_for_base_with_extra_single_tagged(
+                base,
+                fixes,
+                &zero_assumps[..ta_len + 1],
+                SatCaller::ParetoZero,
+            ) {
+                SatResult::Witness(spec, order) if verify_witness(base, &spec, &order) => {
+                    Some((spec, order))
+                }
+                SatResult::Witness(..) => {
+                    sat.model_valid = false;
+                    match sat.complete_for_base_with_extra(
+                        base,
+                        fixes,
+                        &zero_assumps[..ta_len + 1],
+                        SatCaller::ParetoZero,
+                    ) {
+                        SatResult::Witness(spec, order) => {
+                            sat.model_valid = false;
+                            Some((spec, order))
                         }
+                        _ => None,
                     }
-                };
+                }
+                SatResult::Refuted(_) | SatResult::Unknown => None,
+            };
             if let Some((mut spec, order)) = zero_wit {
                 if let Some((mut plan, mut plan_end)) =
                     build_combat_spell_plan_with_state(base, order)
@@ -9393,8 +9517,12 @@ fn enumerate_combat_pareto_inner(
             // Use the single-shot non-mutating solve path so CaDiCaL stays in `SATISFIED` state
             // for `sat.val(...)` reads below, and handle verify-retries directly under `act`
             // (avoiding nested `retry_act` deactivation SIGABRT and preserving the 16-retry budget).
-            let (mut spec, order) =
-                match sat.complete_for_base_with_extra_single(base, fixes, main_assumps) {
+            let (mut spec, order) = match sat.complete_for_base_with_extra_single_tagged(
+                base,
+                fixes,
+                main_assumps,
+                SatCaller::ParetoLoop,
+            ) {
                     SatResult::Witness(spec, order) => (spec, order),
                     SatResult::Refuted(_) | SatResult::Unknown => break,
                 };
@@ -9532,8 +9660,13 @@ fn enumerate_combat_pareto_inner(
                         let assumps =
                             build_ub_assumps(sat, &counts, Some(pool), Some(sat_total_m + 1));
                         model_matches_plan = false;
-                        let SatResult::Witness(s2, o2) =
-                            sat.complete_for_base_with_extra_single(base, fixes, &assumps)
+                        let SatResult::Witness(s2, o2) = sat
+                            .complete_for_base_with_extra_single_tagged(
+                                base,
+                                fixes,
+                                &assumps,
+                                SatCaller::ParetoLoop,
+                            )
                         else {
                             break;
                         };
@@ -9570,8 +9703,13 @@ fn enumerate_combat_pareto_inner(
                     }
                     let assumps = build_ub_assumps(sat, &counts, None, Some(sat_total_m));
                     model_matches_plan = false;
-                    let SatResult::Witness(s2, o2) =
-                        sat.complete_for_base_with_extra_single(base, fixes, &assumps)
+                    let SatResult::Witness(s2, o2) = sat
+                        .complete_for_base_with_extra_single_tagged(
+                            base,
+                            fixes,
+                            &assumps,
+                            SatCaller::ParetoLoop,
+                        )
                     else {
                         break;
                     };
@@ -23252,10 +23390,12 @@ mod w37_t1_sat_tests {
     use super::{
         board_terrains, build_combat_spell_plan_with_state, canonicalize_pareto_model,
         clear_pareto_memo, clear_sat_lru_caches, combat_board_hash, combat_board_no_terrain_hash,
-        enumerate_combat_pareto, pure_sat_complete, spell_sat_complete, tl_sat_long_ring,
-        tl_sat_unknown, verify, DualHasher, Fix, SatResult, ThrottledTimeout, TurnSat,
-        PURE_SAT_CACHE, SPELL_SAT_CACHE, TERRAIN_PURE_SAT_CACHE, TERRAIN_SPELL_SAT_CACHE,
-        TEST_FORCE_VERIFY_FAILS,
+        enumerate_combat_pareto, pure_sat_complete, record_sat_unknown, sat_cache_stats,
+        spell_sat_complete, tl_sat_long_ring, tl_sat_unknown, tl_sat_unknown_split, verify,
+        DualHasher, Fix, SatCaller, SatResult, ThrottledTimeout, TurnSat, PURE_SAT_CACHE,
+        SAT_UNK_CAUSE_BLOCK_EMPTY, SAT_UNK_CAUSE_CAP_EXHAUSTED, SAT_UNK_CAUSE_TIMED_OUT,
+        SAT_UNK_CAUSE_UNSAT_AFTER_VERIFY, SAT_UNK_CAUSE_VERIFY_MAX, SPELL_SAT_CACHE,
+        TERRAIN_PURE_SAT_CACHE, TERRAIN_SPELL_SAT_CACHE, TEST_FORCE_VERIFY_FAILS,
     };
     #[cfg(feature = "board10")]
     use crate::bitboard::{bit, cells, has};
@@ -23268,13 +23408,13 @@ mod w37_t1_sat_tests {
     #[cfg(feature = "board10")]
     use crate::map::{cell_name, dist, parse_cell};
     use crate::map::{idx, NO_CELL, NUM_CELLS};
-    use crate::spells::{CombatSpellPlan, SpellId, FULL_46_SPELL_MASK};
+    use crate::spells::{CombatSpellPlan, SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{Stage, StepState, CS_DISP_BASE_CHOICE};
     use crate::terrain_solve::TerrainSolveGuard;
     #[cfg(feature = "board10")]
     use crate::turn::MOVE_EXILE;
     use crate::turn::{offset_index, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON};
-    use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable, CAT_SORCERER};
+    use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable, CAT_SORCERER, NECRO_BASIC};
 
     #[cfg(feature = "board10")]
     const W1006_T86_HEX: &str = "0202020202020200000002020202020200000000000202020201121300130000020900000000001c0000000000001c1c232c0000000000001c2c1b1c00000000001c002c001c2d001c1d2d2e0000001c00001c1c001c1c1c001c0000001c1c1c1c1c1c1c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b00070000000000000000000000ecffe6fff0ffe6fff4ffe9ff00005600e7050000004108000200020004000400210800000080030c00381080c00100031c000000005c0001010200000000000000000000000000000000000000000000000000000000000000000000000000000000004e0d0e024e0d0e02080201020603400001020201040248020000000000000000000000000000000002010102030242000000000000000000030103010502580000000000000000000001010304026a00010303010603500000000000000000000000000000000000000000000000000000000000000000000000000000000000020901010402600104050102060340410101030105024806000000000000000000000000000000000000000000000000000000000000000000000000000000000108020104014000000f0102000079000200000a0101000079000300ff010c0201ffffffffff3f0000a537039ede9f67d8000000000a0a2a000401040001010202050102010100010200010102060100020202020701010101010201010101020202020002020101010101000000000201000000000000000000000001000000000000000000000000000000000000000000000000000001000000000001000000000000000000000000000000000000000000000000000000010000000000000000000400040101000000000000000102000001010000020000000000000101010000000000000001000000000000000000000000000000000200000100000000000001000000010000000001000000000100010100000000000000000001000000000001000000000000000001000100000002000100000000010000010100000000000000000000010000000000ff2a47ff0000";
@@ -25424,6 +25564,91 @@ mod w37_t1_sat_tests {
                 }
             }
             assert_eq!(tl_sat_unknown() - unk0, 0);
+        }
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+    }
+
+    #[test]
+    fn w41_sat_unknown_split_telemetry_and_pareto_refute_no_double_sat() {
+        // 1. Verify exact cause + caller split telemetry in `record_sat_unknown` / `tl_sat_unknown_split`.
+        let unk0 = tl_sat_unknown();
+        let (c0, k0) = tl_sat_unknown_split();
+        record_sat_unknown(SAT_UNK_CAUSE_TIMED_OUT, SatCaller::Complete);
+        record_sat_unknown(SAT_UNK_CAUSE_CAP_EXHAUSTED, SatCaller::ParetoZero);
+        record_sat_unknown(SAT_UNK_CAUSE_VERIFY_MAX, SatCaller::ParetoLoop);
+        record_sat_unknown(SAT_UNK_CAUSE_BLOCK_EMPTY, SatCaller::Canon);
+        record_sat_unknown(SAT_UNK_CAUSE_UNSAT_AFTER_VERIFY, SatCaller::Complete);
+        let unk1 = tl_sat_unknown();
+        let (c1, k1) = tl_sat_unknown_split();
+        assert_eq!(unk1 - unk0, 5);
+        for i in 0..5 {
+            assert_eq!(c1[i] - c0[i], 1, "cause bucket {i} must increment by 1");
+        }
+        assert_eq!(k1[SatCaller::Complete as usize] - k0[SatCaller::Complete as usize], 2);
+        assert_eq!(k1[SatCaller::ParetoZero as usize] - k0[SatCaller::ParetoZero as usize], 1);
+        assert_eq!(k1[SatCaller::ParetoLoop as usize] - k0[SatCaller::ParetoLoop as usize], 1);
+        assert_eq!(k1[SatCaller::Canon as usize] - k0[SatCaller::Canon as usize], 1);
+        let stats = sat_cache_stats();
+        assert!(stats.unknown_by_cause.iter().sum::<u64>() >= 5);
+        assert!(stats.unknown_by_caller.iter().sum::<u64>() >= 5);
+
+        // 2. Verify `enumerate_combat_pareto` does NOT double-solve on 0-spell `Refuted`:
+        //    an impossible kill with a 1-dmg Warg + Fester against a full-HP Skeleton must
+        //    issue at most 1 SAT call for the 0-spell check (never retrying on `Refuted`).
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.phase = PHASE_ATTACK;
+        s.side = 0;
+        s.turn = 4;
+        s.spells_enabled = true;
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 41);
+        sp.mana = 2;
+        sp.cold_mut().hands[0][SpellId::Fester.index()] = 1;
+        s.spells = Some(Box::new(sp));
+        let fnec = idx(0, 0) as u8;
+        let enec = idx(4, 4) as u8;
+        let f1 = idx(1, 1) as u8;
+        let e1 = idx(1, 2) as u8;
+        s.cells[fnec as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[enec as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[f1 as usize] = encode_cell(0, Unit::WARG);
+        s.cells[e1 as usize] = encode_cell(1, Unit::SKELETON);
+        let fixes = [
+            Fix::Move { cell: fnec, k: 0 },
+            Fix::Move { cell: f1, k: 0 },
+            Fix::Fate {
+                cell: enec,
+                t: TARGET_STAY,
+            },
+            Fix::Fate {
+                cell: e1,
+                t: TARGET_KILL,
+            },
+        ];
+        let unk_before = tl_sat_unknown();
+        #[cfg(feature = "board10")]
+        let sp_before = tl_sat_profile_snapshot();
+        let out = enumerate_combat_pareto(&s, &fixes);
+        assert!(
+            out.iter()
+                .any(|p| p.combat_cards.iter().copied().sum::<u8>() > 0)
+                || out.is_empty(),
+            "0-spell Warg cannot solo-kill Skeleton"
+        );
+        assert_eq!(tl_sat_unknown() - unk_before, 0);
+        // Must not double-invoke SAT on the 0-spell Refuted check (1 call for 0-spell + at most 1 for Pareto loop).
+        #[cfg(feature = "board10")]
+        {
+            let sp_after = tl_sat_profile_snapshot();
+            assert!(
+                sp_after.0 - sp_before.0 <= 2,
+                "expected <= 2 SAT calls in enumerate_combat_pareto, got {}",
+                sp_after.0 - sp_before.0
+            );
         }
         clear_sat_lru_caches();
         clear_pareto_memo();

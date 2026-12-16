@@ -11140,15 +11140,25 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     );
     {
         let st = sat_cache_stats();
+        let unk = SAT_UNKNOWN.load(Relaxed);
         eprintln!(
-            "  sat_fallback: builds={} recycles={} (degraded={}) cap_hits={} fallback_solves={} fallback_ms={:.1} unknown={}",
+            "  sat_fallback: builds={} recycles={} (degraded={}) cap_hits={} fallback_solves={} fallback_ms={:.1} unknown={} (to={} cap={} vmax={} blk={} uav={} | cmp={} p0={} pl={} can={})",
             st.solver_builds,
             st.recycles,
             st.degraded_recycles,
             st.cap_hits,
             st.fallback_solves,
             st.fallback_ns as f64 / 1e6,
-            SAT_UNKNOWN.load(Relaxed),
+            unk,
+            st.unknown_by_cause[0],
+            st.unknown_by_cause[1],
+            st.unknown_by_cause[2],
+            st.unknown_by_cause[3],
+            st.unknown_by_cause[4],
+            st.unknown_by_caller[0],
+            st.unknown_by_caller[1],
+            st.unknown_by_caller[2],
+            st.unknown_by_caller[3],
         );
     }
     eprintln!(
@@ -11754,7 +11764,7 @@ fn rooted_phase_with(
         let sat1 = sat_cache_stats();
         let sat_unk1 = SAT_UNKNOWN.load(Relaxed);
         eprintln!(
-            "  tier-2 phase sat_fallback: builds={} recycles={} (degraded={}) cap_hits={} fallback_solves={} fallback_ms={:.1} unknown={}",
+            "  tier-2 phase sat_fallback: builds={} recycles={} (degraded={}) cap_hits={} fallback_solves={} fallback_ms={:.1} unknown={} (to={} cap={} vmax={} blk={} uav={} | cmp={} p0={} pl={} can={})",
             sat1.solver_builds.saturating_sub(sat0.solver_builds),
             sat1.recycles.saturating_sub(sat0.recycles),
             sat1.degraded_recycles.saturating_sub(sat0.degraded_recycles),
@@ -11762,6 +11772,15 @@ fn rooted_phase_with(
             sat1.fallback_solves.saturating_sub(sat0.fallback_solves),
             sat1.fallback_ns.saturating_sub(sat0.fallback_ns) as f64 / 1e6,
             sat_unk1.saturating_sub(sat_unk0),
+            sat1.unknown_by_cause[0].saturating_sub(sat0.unknown_by_cause[0]),
+            sat1.unknown_by_cause[1].saturating_sub(sat0.unknown_by_cause[1]),
+            sat1.unknown_by_cause[2].saturating_sub(sat0.unknown_by_cause[2]),
+            sat1.unknown_by_cause[3].saturating_sub(sat0.unknown_by_cause[3]),
+            sat1.unknown_by_cause[4].saturating_sub(sat0.unknown_by_cause[4]),
+            sat1.unknown_by_caller[0].saturating_sub(sat0.unknown_by_caller[0]),
+            sat1.unknown_by_caller[1].saturating_sub(sat0.unknown_by_caller[1]),
+            sat1.unknown_by_caller[2].saturating_sub(sat0.unknown_by_caller[2]),
+            sat1.unknown_by_caller[3].saturating_sub(sat0.unknown_by_caller[3]),
         );
     }
     let a = *c.rooted_ediag.lock().unwrap();
