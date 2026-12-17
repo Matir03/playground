@@ -95,10 +95,10 @@ use crate::sat::{
     SatResult,
 };
 use crate::spells::{
-    canonicalize_repeat_bounced, compat_offer_pick_idx, init_offer_alive, is_canonical_noop_cast,
-    multiset_total, CombatSpellPlan, DurCast, EnemyDisp, PhiEval, SpellColdState, SpellId,
-    SpellState, SpellTurnSpec, TerrainOp, UnitDur, CAT2A_SPELL_MASK, CAT3_SPELL_MASK,
-    MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS, MAX_END_TERRAIN_OPS, MAX_ENEMY_DISPS,
+    canonicalize_repeat_bounced, compat_offer_pick_idx, determinize_for_mover, init_offer_alive,
+    is_canonical_noop_cast, multiset_total, CombatSpellPlan, DurCast, EnemyDisp, PhiEval,
+    SpellColdState, SpellId, SpellState, SpellTurnSpec, TerrainOp, UnitDur, CAT2A_SPELL_MASK,
+    CAT3_SPELL_MASK, MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS, MAX_END_TERRAIN_OPS, MAX_ENEMY_DISPS,
     MAX_VOLUNTARY_DISCARDS, NUM_SPELLS, OFFER_MASK_A, OFFER_MASK_B, OFFER_MASK_BOTH,
     OFFER_MASK_NONE, TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
     TERRAIN_OP_TERRAFORM,
@@ -3027,6 +3027,10 @@ pub(crate) struct PreDoneSpellSink {
     pub(crate) base: Arc<TurnBase>,
     pub(crate) hook_f2: Bb,
     pub(crate) parent_flipped: bool,
+    /// Pre-offer-draw canonical `Arc<SpellColdState>` (`offered == None`, pre-reshuffle,
+    /// rotated into the post-turn canonical frame where side 0 = next mover, side 1 = previous
+    /// mover) captured right before `draw_offer()` in `start_turn_spells` (`W44-G1`).
+    pub(crate) pre_offer: Option<Arc<SpellColdState>>,
 }
 
 /// One turn under construction.
@@ -4165,6 +4169,72 @@ impl StepState {
     #[inline]
     pub fn clear_pre_done(&mut self) {
         self.pre_done = None;
+    }
+
+    /// O(1) `Arc::clone` of the pre-offer-draw canonical `SpellColdState` captured right before
+    /// `draw_offer()` at turn end (`W44-G1`), if present.
+    #[inline]
+    pub(crate) fn pre_offer_cold(&self) -> Option<Arc<SpellColdState>> {
+        self.pre_done
+            .as_deref()
+            .and_then(|pd| pd.pre_offer.as_ref().map(Arc::clone))
+    }
+
+    /// Determinize this root `StepState` in-place for the canonical root mover (`side = 0`),
+    /// eliminating any hidden opponent hand / passed / deck-order leakage (`W44-G5`).
+    pub(crate) fn determinize_root_for_mover(&mut self, seed: u64) {
+        if !self.base.spells_enabled {
+            return;
+        }
+        let det_base = self.base.state.determinize_for_mover(seed);
+        let done = *self.done();
+        let flipped = self.flipped;
+        let salt = self.salt;
+        let root_turn = self.root_turn;
+        *self = StepState::begin_canonical(det_base, flipped, None, salt, done, root_turn);
+    }
+
+    /// Sample one PW chance child state from `self`'s canonical post-turn board + `pre_offer`
+    /// (`offered == None`, pre-reshuffle `Arc<SpellColdState>`, `W44-G1`):
+    /// - `determinize_mover == Some(1)` (`RootWorld`, Ply 1): runs `determinize_for_mover` for
+    ///   Hero (`side = 1`) from exact unseen pool `U`, then calls `draw_offer()` for Opponent (`side = 0`).
+    /// - `determinize_mover == Some(0)` (`MergedWorld`, `chance_merge` at Hero turn start): runs
+    ///   `determinize_for_mover` for Hero (`side = 0`) from exact unseen pool `U'`, then calls `draw_offer()`.
+    /// - `determinize_mover == None` (`OfferDraw`, Ply >= 2): preserves the branch's hidden state,
+    ///   sets fresh `deck_seed = seed`, and calls `draw_offer()` with exact reshuffle semantics.
+    pub(crate) fn sample_pw_chance_child(
+        &self,
+        pre_offer: &Arc<SpellColdState>,
+        determinize_mover: Option<u8>,
+        seed: u64,
+        lazy: bool,
+    ) -> StepState {
+        let mut s = self.base.state.clone();
+        if let Some(sp) = s.spells.as_deref_mut() {
+            sp.cold = Arc::clone(pre_offer);
+            if let Some(hero_mover) = determinize_mover {
+                let mut det_sp = determinize_for_mover(sp, hero_mover, seed);
+                let c = det_sp.cold_mut();
+                debug_assert!(c.offered.is_none());
+                if c.offer_mode {
+                    c.offered = c.draw_offer();
+                }
+                *sp = det_sp;
+            } else {
+                let c = sp.cold_mut();
+                debug_assert!(c.offered.is_none());
+                c.deck_seed = seed;
+                if c.offer_mode {
+                    c.offered = c.draw_offer();
+                }
+            }
+        }
+        let done = *self.done();
+        if lazy {
+            StepState::begin_canonical_lazy(s, self.flipped, None, self.salt, done, self.root_turn)
+        } else {
+            StepState::begin_canonical(s, self.flipped, None, self.salt, done, self.root_turn)
+        }
     }
 
     /// Realize this completed spell sink against a paired PIMC world `world` (`SpellColdState`),
@@ -12811,16 +12881,6 @@ impl StepState {
                     .cs_state()
                     .map_or(0, |cs| cs.hook_f2_eligible);
                 let post = self.take_post().expect("spell phase state");
-                let pre_done = if post.spells_enabled && post.winner == 0 {
-                    Some(Arc::new(PreDoneSpellSink {
-                        post: Arc::clone(&post),
-                        base: Arc::clone(&self.base),
-                        hook_f2,
-                        parent_flipped: self.flipped,
-                    }))
-                } else {
-                    None
-                };
                 let mut s = (*post).clone();
                 if s.spells_enabled && s.winner == 0 {
                     apply_spell_turn_spec(
@@ -12831,7 +12891,25 @@ impl StepState {
                         None,
                     );
                 }
-                let next = Minions::apply(&s, &MinionsMove::EndPhase);
+                let (next, pre_offer_unrot) = Minions::apply_end_phase_capturing_pre_offer(&s);
+                let pre_offer = pre_offer_unrot.map(|c| {
+                    if next.side == 1 {
+                        Arc::new(c.rotated())
+                    } else {
+                        c
+                    }
+                });
+                let pre_done = if post.spells_enabled && post.winner == 0 {
+                    Some(Arc::new(PreDoneSpellSink {
+                        post: Arc::clone(&post),
+                        base: Arc::clone(&self.base),
+                        hook_f2,
+                        parent_flipped: self.flipped,
+                        pre_offer,
+                    }))
+                } else {
+                    None
+                };
                 self.next_turn(next, lazy_next);
                 self.pre_done = pre_done;
                 true

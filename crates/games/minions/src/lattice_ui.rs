@@ -55,7 +55,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::{scope as thread_scope, spawn as thread_spawn};
+use std::thread::spawn as thread_spawn;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Result};
@@ -100,7 +100,7 @@ use crate::stepsp::LatticePlay;
 use crate::tier1::{
     ORIGIN_BURST, ORIGIN_MUTANT, ORIGIN_RESIGN, ORIGIN_RESET_LETHAL, ORIGIN_REUSE,
 };
-use crate::tier1::{edge_v, origin_str, SpecialTurn, T1Node, T1Params, Tier1};
+use crate::tier1::{edge_v, origin_str, ChanceKind, SpecialTurn, T1Node, T1Params, Tier1};
 use crate::tree_save::{board_of, hex, unhex};
 use crate::turn::TurnSpec;
 use crate::units::{
@@ -342,12 +342,6 @@ fn budget() -> Result<Budget> {
 }
 const KEEP: usize = 8;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum DetActionKey {
-    Spec(Vec<u8>),
-    Special(bool, Vec<u8>),
-}
-
 pub struct Search {
     pub id: u64,
     pub n1: u32,
@@ -483,218 +477,60 @@ fn run_search_with_eval(
 
     if let Some(end) = direct_kill {
         s.kill = Some(end);
-    } else if real.spells_enabled && use_det && k > 1 {
-        let n_each = if b.secs > 0.0 {
-            n1
-        } else {
-            (n1 / k as u32).max(1)
-        };
-        let worlds_real: Vec<MinionsState> = (0..k)
-            .map(|i| {
-                let det_seed =
-                    salt ^ ((i as u64).wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                real.determinize_for_mover(det_seed)
+    } else if real.spells_enabled && use_det && (k > 1 || params.c_ch1 > 0.0) {
+        // Unified single-tree Tier-1 PW chance search (`W44-G5`), replacing K parallel trees.
+        let det_seed = salt ^ 0x9E37_79B9_7F4A_7C15;
+        let det_real = real.determinize_for_mover(det_seed);
+        let st = StepState::begin(&det_real, det_seed);
+        let mut pw_params = params.clone();
+        if pw_params.c_ch1 == 0.0 {
+            pw_params.c_ch1 = 1.5;
+            pw_params.alpha_ch1 = 0.5;
+            pw_params.c_ch = 1.0;
+            pw_params.alpha_ch = 0.5;
+        }
+        pw_params.spells_det_k = 1;
+        let mut t = Tier1::new(st.clone(), pw_params.clone());
+        let mut shown = Instant::now();
+        if publish_live {
+            *LIVE.lock().unwrap() = Some(live_json(&t, &s, 0, true, t0, b));
+        }
+        let mut done = t.run_until_cb(eval, n1, inflight, deadline, &mut |t, started| {
+            if publish_live && shown.elapsed().as_millis() >= 150 {
+                shown = Instant::now();
+                *LIVE.lock().unwrap() = Some(live_json(t, &s, started, true, t0, b));
+            }
+        })?;
+        if t.best_child().is_none() {
+            let mut p_fb = pw_params.clone();
+            p_fb.no_handoff = Some(false);
+            t = Tier1::new(st, p_fb);
+            t.run_inflight(eval, n1, inflight)?;
+            done = t.visits_done;
+        }
+        let picked = t.best_child();
+        let mut root_kids: Vec<(u32, f64, u32)> = t.nodes[0]
+            .children
+            .iter()
+            .copied()
+            .map(|c| {
+                let cn = &t.nodes[c as usize];
+                (c, cn.q_for_parent(), cn.n)
             })
             .collect();
-        let run_world = |i: usize| -> Result<Tier1> {
-            let det_seed = salt ^ ((i as u64).wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            let st = StepState::begin(&worlds_real[i], det_seed);
-            let mut t = Tier1::new(st.clone(), params.clone());
-            if i == 0 && publish_live {
-                let mut shown = Instant::now();
-                *LIVE.lock().unwrap() = Some(live_json(&t, &s, 0, true, t0, b));
-                let _ = t.run_until_cb(eval, n_each, inflight, deadline, &mut |t, started| {
-                    if shown.elapsed().as_millis() >= 150 {
-                        shown = Instant::now();
-                        *LIVE.lock().unwrap() = Some(live_json(t, &s, started, true, t0, b));
-                    }
-                })?;
-            } else {
-                let _ = t.run_until(eval, n_each, inflight, deadline)?;
-            }
-            if t.best_child().is_none() {
-                let mut p_fb = params.clone();
-                p_fb.no_handoff = Some(false);
-                t = Tier1::new(st, p_fb);
-                let _ = t.run_inflight(eval, n_each, inflight)?;
-            }
-            Ok(t)
-        };
-
-        let mut trees: Vec<Tier1> = thread_scope(|sc| -> Result<Vec<Tier1>> {
-            let handles: Vec<_> = (1..k)
-                .map(|i| {
-                    let run = &run_world;
-                    sc.spawn(move || run(i))
-                })
-                .collect();
-            let mut out = Vec::with_capacity(k);
-            out.push(run_world(0)?);
-            for h in handles {
-                out.push(
-                    h.join()
-                        .map_err(|_| anyhow!("spells determinization worker panicked"))??,
-                );
-            }
-            Ok(out)
-        })?;
-
-        let mut agg_map: HashMap<DetActionKey, usize> = HashMap::new();
-        let mut cands: Vec<(
-            DetActionKey,
-            u64,
-            usize,
-            Vec<Option<(u32, f64)>>,
-            TurnSpec,
-            Option<SpecialTurn>,
-        )> = Vec::new();
-        for (wi, tt) in trees.iter().enumerate() {
-            for &c in &tt.nodes[0].children {
-                let nd = &tt.nodes[c as usize];
-                let key = match &nd.special_turn {
-                    Some(SpecialTurn::NecroReset(acts)) => {
-                        DetActionKey::Special(false, format!("{acts:?}").into_bytes())
-                    }
-                    Some(SpecialTurn::Resign(acts)) => {
-                        DetActionKey::Special(true, format!("{acts:?}").into_bytes())
-                    }
-                    None => DetActionKey::Spec(nd.state.done().as_bytes().to_vec()),
-                };
-                let idx = if let Some(&existing) = agg_map.get(&key) {
-                    existing
-                } else {
-                    let new_idx = cands.len();
-                    agg_map.insert(key.clone(), new_idx);
-                    cands.push((
-                        key,
-                        0,
-                        0,
-                        vec![None; k],
-                        *nd.state.done(),
-                        nd.special_turn.clone(),
-                    ));
-                    new_idx
-                };
-                let entry = &mut cands[idx];
-                entry.1 += u64::from(nd.n);
-                if entry.3[wi].is_none() {
-                    entry.2 += 1;
-                }
-                entry.3[wi] = Some((nd.n, nd.q_for_parent()));
-            }
-        }
-
-        // Complete missing `(candidate, world_i)` pairs across top candidates in one batched eval
-        // so every candidate's score is an unbiased unweighted mean over all `k` worlds.
-        cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
-        cands.truncate(32);
-
-        let mut missing_steps: Vec<StepState> = Vec::new();
-        let mut missing_meta: Vec<(usize, usize, bool)> = Vec::new();
-        for (ci, cand) in cands.iter_mut().enumerate() {
-            for (wi, slot) in cand.3.iter_mut().enumerate() {
-                if slot.is_some() {
-                    continue;
-                }
-                let det_w = &worlds_real[wi];
-                if let Ok(acts) = spec_turn_actions(det_w, &cand.4, cand.5.as_ref()) {
-                    let mut next_w = det_w.clone();
-                    for mv in &acts {
-                        next_w = Minions::apply(&next_w, mv);
-                    }
-                    if Minions::outcome(&next_w).is_terminal() {
-                        let mover_win = if next_w.winner == 0 {
-                            0.5
-                        } else if (next_w.winner - 1) == det_w.side {
-                            1.0
-                        } else {
-                            0.0
-                        };
-                        *slot = Some((0, mover_win));
-                    } else {
-                        let same_side = next_w.side == det_w.side;
-                        missing_steps.push(StepState::begin(&next_w, 0));
-                        missing_meta.push((ci, wi, same_side));
-                    }
-                }
-            }
-        }
-        if !missing_steps.is_empty() {
-            let refs: Vec<&StepState> = missing_steps.iter().collect();
-            let trunks = vec![false; refs.len()];
-            let (_, outs) = eval.submit_with_trunks(&[], &refs, &trunks)?.wait()?;
-            ensure!(
-                outs.len() == missing_meta.len(),
-                "evaluator returned {} values for {} missing PIMC worlds",
-                outs.len(),
-                missing_meta.len()
-            );
-            for ((ci, wi, same_side), out) in missing_meta.into_iter().zip(outs.into_iter()) {
-                let q_i = if same_side {
-                    f64::from(out.v)
-                } else {
-                    1.0 - f64::from(out.v)
-                };
-                cands[ci].3[wi] = Some((0, q_i));
-            }
-        }
-
-        let cand_mean_q = |per_w: &[Option<(u32, f64)>]| -> f64 {
-            let sum: f64 = per_w.iter().map(|w| w.map_or(0.5, |(_, q)| q)).sum();
-            sum / k as f64
-        };
-        let scored: Vec<(usize, f64)> = cands
-            .iter()
-            .enumerate()
-            .map(|(ci, cand)| (ci, cand_mean_q(&cand.3)))
-            .collect();
-
-        let mut sorted_scored = scored;
-        sorted_scored.sort_by(|&(ia, ma), &(ib, mb)| {
-            mb.total_cmp(&ma)
-                .then_with(|| cands[ib].1.cmp(&cands[ia].1))
+        root_kids.sort_by(|&(ca, qa, na), &(cb, qb, nb)| {
+            qb.total_cmp(&qa)
+                .then_with(|| (Some(cb) == picked).cmp(&(Some(ca) == picked)))
+                .then_with(|| nb.cmp(&na))
         });
-
-        let picked_idx: Option<usize> = if params.pick_lcb_c > 0.0 {
-            let c_lcb = f64::from(params.pick_lcb_c);
-            let min_n = u64::from(params.pick_lcb_min_n.max(1));
-            let lcb = |ci: usize, mq: f64| -> f64 {
-                mq - c_lcb / (cands[ci].1.max(1) as f64).sqrt()
-            };
-            sorted_scored
-                .iter()
-                .copied()
-                .filter(|&(ci, _)| cands[ci].1 >= min_n)
-                .max_by(|&(ia, ma), &(ib, mb)| {
-                    lcb(ia, ma)
-                        .total_cmp(&lcb(ib, mb))
-                        .then_with(|| cands[ia].1.cmp(&cands[ib].1))
-                })
-                .or_else(|| {
-                    sorted_scored.iter().copied().max_by(|&(ia, ma), &(ib, mb)| {
-                        lcb(ia, ma)
-                            .total_cmp(&lcb(ib, mb))
-                            .then_with(|| cands[ia].1.cmp(&cands[ib].1))
-                    })
-                })
-                .map(|(ci, _)| ci)
-        } else {
-            sorted_scored.first().map(|&(ci, _)| ci)
-        };
-        let picked_key = picked_idx.map(|ci| cands[ci].0.clone());
-
-        let mean_v = trees.iter().map(Tier1::root_value).sum::<f64>() / k as f64;
-        let total_done: u32 = trees
-            .iter()
-            .map(|tt| tt.visits_done)
-            .fold(0u32, u32::saturating_add);
-
-        let det_cands: Vec<Value> = sorted_scored
+        let det_cands: Vec<Value> = root_kids
             .iter()
             .take(12)
-            .map(|&(ci, mean_q)| {
-                let (key, tot_n, worlds, _, spec, special) = &cands[ci];
-                let acts = spec_turn_actions(real, spec, special.as_ref()).ok();
+            .map(|&(c, q_val, cn_n)| {
+                let cn = &t.nodes[c as usize];
+                let spec = *cn.state.done();
+                let special = cn.special_turn.clone();
+                let acts = spec_turn_actions(real, &spec, special.as_ref()).ok();
                 let lbl = acts
                     .as_ref()
                     .map_or_else(|| "?".to_string(), |a| format_actions_label(real, a));
@@ -705,48 +541,38 @@ fn run_search_with_eval(
                     }
                     board_hex(&cur)
                 });
+                let worlds = if cn.is_chance {
+                    if cn.chance_kind == ChanceKind::MergeProxy && cn.canon_chance != NONE {
+                        t.nodes[cn.canon_chance as usize].children.len()
+                    } else {
+                        cn.children.len()
+                    }
+                } else {
+                    1
+                };
                 json!({
                     "label": lbl,
-                    "n": tot_n,
-                    "q": mean_q,
+                    "n": cn_n,
+                    "q": q_val,
                     "worlds": worlds,
-                    "chosen": picked_key.as_ref() == Some(key),
+                    "chosen": Some(c) == picked,
                     "board": post_hex,
                 })
             })
             .collect();
-
-        let tree0 = trees.remove(0);
-        let chosen_in_0 = picked_key
-            .as_ref()
-            .and_then(|pk| {
-                tree0.nodes[0].children.iter().copied().find(|&c| {
-                    let nd = &tree0.nodes[c as usize];
-                    let k0 = match &nd.special_turn {
-                        Some(SpecialTurn::NecroReset(acts)) => {
-                            DetActionKey::Special(false, format!("{acts:?}").into_bytes())
-                        }
-                        Some(SpecialTurn::Resign(acts)) => {
-                            DetActionKey::Special(true, format!("{acts:?}").into_bytes())
-                        }
-                        None => DetActionKey::Spec(nd.state.done().as_bytes().to_vec()),
-                    };
-                    &k0 == pk
-                })
-            })
-            .or_else(|| tree0.best_child());
-
-        if let Some(ci) = picked_idx {
-            s.det_chosen = Some((cands[ci].4, cands[ci].5.clone()));
+        if let Some(cid) = picked {
+            let cn = &t.nodes[cid as usize];
+            s.det_chosen = Some((*cn.state.done(), cn.special_turn.clone()));
         }
-        s.det_value = Some(mean_v);
+        s.det_value = Some(t.root_value());
         s.det_candidates = Some(det_cands);
-        s.n1 = total_done;
-        s.chosen = chosen_in_0;
+        s.params = pw_params;
+        s.n1 = done;
+        s.chosen = picked;
         if publish_live {
-            *LIVE.lock().unwrap() = Some(live_json(&tree0, &s, total_done, false, t0, b));
+            *LIVE.lock().unwrap() = Some(live_json(&t, &s, done, false, t0, b));
         }
-        s.t = Some(tree0);
+        s.t = Some(t);
     } else {
         let search_real = if real.spells_enabled && use_det {
             let det_seed = salt ^ 0x9E37_79B9_7F4A_7C15;
@@ -1043,7 +869,11 @@ fn live_json(
     kids.sort_by_key(|&(_, c)| Reverse(t.nodes[c as usize].n));
     let label = |c: u32| {
         let ch = &t.nodes[c as usize];
-        turn_label_node(&t.nodes[ch.parent as usize].state, ch)
+        if ch.parent == NONE {
+            format!("chance:{}", ch.chance_kind.as_str())
+        } else {
+            turn_label_node(&t.nodes[ch.parent as usize].state, ch)
+        }
     };
     let children: Vec<Value> = kids
         .iter()
@@ -1058,10 +888,13 @@ fn live_json(
                 "prior": pri.get(i),
                 "found": ch.found,
                 "found_visit": ch.found_visit,
-                "found_at": ch.log.first().map(|e| t.parent_visit_index(c, e.0)),
-                "last_at": ch.log.last().map(|e| t.parent_visit_index(c, e.0)),
+                "found_at": ch.log.first().map(|e| t.parent_visit_index_under(0, e.0)),
+                "last_at": ch.log.last().map(|e| t.parent_visit_index_under(0, e.0)),
                 "origin": origin_str(ch.origin),
                 "same_side": ch.same_side,
+                "is_chance": ch.is_chance,
+                "chance_kind": ch.chance_kind.as_str(),
+                "merged": matches!(ch.chance_kind, ChanceKind::MergeProxy | ChanceKind::MergedWorld),
             })
         })
         .collect();
@@ -2369,10 +2202,16 @@ fn t1_node_opts(s: &Search, tn: u32, k: u32, reveal: bool) -> Result<Value> {
         .nodes
         .get(tn as usize)
         .ok_or_else(|| anyhow!("no tier-1 node {tn}"))?;
-    let pri = t.priors(tn);
-    let lat = nd.lattice.as_ref();
+    let eff_tn = if nd.chance_kind == ChanceKind::MergeProxy && nd.canon_chance != NONE {
+        nd.canon_chance
+    } else {
+        tn
+    };
+    let eff_nd = &t.nodes[eff_tn as usize];
+    let pri = t.priors(eff_tn);
+    let lat = eff_nd.lattice.as_ref();
     let found_by = |c: u32| t.nodes[c as usize].log.first().is_some_and(|e| e.0 <= k);
-    let mut kids: Vec<Value> = nd
+    let mut kids: Vec<Value> = eff_nd
         .children
         .iter()
         .enumerate()
@@ -2380,13 +2219,26 @@ fn t1_node_opts(s: &Search, tn: u32, k: u32, reveal: bool) -> Result<Value> {
         .map(|(i, &c)| {
             let ch = &t.nodes[c as usize];
             let (n, w) = t.visits_upto(c, k);
-            let at = |g: u32| t.parent_visit_index(c, g);
+            let at = |g: u32| t.parent_visit_index_under(eff_tn, g);
             let sv = lat
                 .and_then(|l| (ch.sink != NONE).then(|| l.nodes.get(ch.sink as usize)).flatten())
                 .and_then(|sn| sn.value);
+            let ch_merged = matches!(
+                ch.chance_kind,
+                ChanceKind::MergeProxy | ChanceKind::MergedWorld
+            );
+            let ch_expanded = if ch.chance_kind == ChanceKind::MergeProxy && ch.canon_chance != NONE
+            {
+                t.nodes[ch.canon_chance as usize]
+                    .children
+                    .iter()
+                    .any(|&g| found_by(g))
+            } else {
+                ch.children.iter().any(|&g| found_by(g))
+            };
             json!({
                 "t": c,
-                "label": turn_label_node(&nd.state, ch),
+                "label": turn_label_node(&eff_nd.state, ch),
                 "n": n,
                 // (2026-11-10, user) the value the search backs up and selects by (the power mean under bp=p, else
                 // the mean); a snapshot before the search's end (k) has only the mean
@@ -2399,21 +2251,28 @@ fn t1_node_opts(s: &Search, tn: u32, k: u32, reveal: bool) -> Result<Value> {
                 "last_at": at(ch.log[n as usize - 1].0),
                 "sv": sv,
                 "terminal": ch.terminal.is_some() || ch.state.is_terminal(),
-                "expanded": ch.children.iter().any(|&g| found_by(g)),
+                "expanded": ch_expanded,
                 "origin": origin_str(ch.origin),
                 "same_side": ch.same_side,
+                "is_chance": ch.is_chance,
+                "chance_kind": ch.chance_kind.as_str(),
+                "merged": ch_merged,
                 "board": board_hex(&ch.state.real_base()),
             })
         })
         .collect();
     kids.sort_by(|a, b| b["n"].as_u64().cmp(&a["n"].as_u64()));
-    let (n, w) = t.visits_upto(tn, k);
-    let rb = nd.state.real_base();
+    let (n, w) = t.visits_upto(eff_tn, k);
+    let rb = eff_nd.state.real_base();
+    let is_merged = matches!(
+        nd.chance_kind,
+        ChanceKind::MergeProxy | ChanceKind::MergedWorld
+    );
     Ok(json!({
         "t": tn,
         "board_n": N,
         "n": n,
-        "q": (n > 0).then(|| if n < nd.n { w / f64::from(n) } else { nd.q() }),
+        "q": (n > 0).then(|| if n < eff_nd.n { w / f64::from(n) } else { eff_nd.q() }),
         "mean": (n > 0).then(|| w / f64::from(n)),
         "side": rb.side,
         "turn": rb.turn,
@@ -2427,9 +2286,12 @@ fn t1_node_opts(s: &Search, tn: u32, k: u32, reveal: bool) -> Result<Value> {
         "spells_enabled": rb.spells_enabled,
         "spells_wave": state_spells_wave(&rb),
         "spells_det_k": s.det_k,
+        "is_chance": nd.is_chance,
+        "chance_kind": nd.chance_kind.as_str(),
+        "merged": is_merged,
         "spells": spell_state_json(&rb, reveal),
         "board": board_hex(&rb),
-        "terminal": nd.terminal,
+        "terminal": eff_nd.terminal,
         "chosen": (tn == 0).then_some(s.chosen).flatten(),
         "lattice": lat.map(|l| json!({
             "nodes": l.nodes.len(),
@@ -2437,7 +2299,7 @@ fn t1_node_opts(s: &Search, tn: u32, k: u32, reveal: bool) -> Result<Value> {
             "sinks": l.stats.sinks,
             "descents": l.stats.descents,
             "taken": l.stats.taken,
-            "dead": cached_refuted_dead(s, tn, l),
+            "dead": cached_refuted_dead(s, eff_tn, l),
         })),
         "stats": tier1_stats_json(t),
         "children": kids,
@@ -5039,7 +4901,7 @@ mod spell_ui_tests {
     use crate::spells::{
         SpellId, SpellState, FULL_46_SPELL_MASK, MAX_SPELLS_WAVE, NUM_SPELLS, SPELL_META,
     };
-    use crate::tier1::T1Params;
+    use crate::tier1::{ChanceKind, T1Params};
     use crate::tree_save::{hex, unhex};
     use crate::units::{
         TerrainKind, Unit, NECRO_CATALOG_WAVE3, NECRO_MANA, NECRO_TERRAIN, NUM_TERRAINS,
@@ -5778,5 +5640,51 @@ mod spell_ui_tests {
             pieces.iter().any(|p| p["cell"] == json!(spawn_dst) && p["unit_id"] == json!(1)),
             "Zombie must be spawned at LesserSpawn destination (4,5)"
         );
+    }
+
+    #[test]
+    fn w44_lattice_ui_unified_pw_chance_search_and_metadata() {
+        let s = MinionsState::with_bid(0).with_spells_wave(6, 0x4408_0001);
+        let mut params = T1Params::default();
+        params.pw_c = 1.5;
+        params.pw_alpha = 0.5;
+        params.c_ch1 = 1.5;
+        params.alpha_ch1 = 0.5;
+        params.c_ch = 1.0;
+        params.alpha_ch = 0.5;
+        params.chance_merge = true;
+        let b = Budget {
+            n1: 32,
+            secs: 0.0,
+            inflight: 4,
+        };
+        let search =
+            run_search_with_eval(&DummyEval, &s, b, params, 4, true, false).expect("pw ui search");
+        let t1 = search.t.as_ref().expect("unified Tier1 present");
+        assert!(!t1.nodes[0].children.is_empty());
+        let root_v = t1_node_opts(&search, 0, u32::MAX, false).expect("root t1_node_opts");
+        assert_eq!(root_v["is_chance"], json!(false));
+        assert_eq!(root_v["chance_kind"], json!("none"));
+        assert_eq!(root_v["merged"], json!(false));
+        let kids = root_v["children"].as_array().unwrap();
+        assert!(!kids.is_empty());
+        assert_eq!(kids[0]["is_chance"], json!(true));
+        assert_eq!(kids[0]["chance_kind"], json!("root_world"));
+        assert_eq!(kids[0]["merged"], json!(false));
+
+        // Inspect a RootWorld child node via `t1_node_opts` (and any MergeProxy node if created).
+        let c0 = kids[0]["t"].as_u64().unwrap() as u32;
+        let c0_v = t1_node_opts(&search, c0, u32::MAX, false).expect("chance child opts");
+        assert_eq!(c0_v["is_chance"], json!(true));
+        assert_eq!(c0_v["chance_kind"], json!("root_world"));
+        for (idx, nd) in t1.nodes.iter().enumerate() {
+            if nd.chance_kind == ChanceKind::MergeProxy {
+                let pv = t1_node_opts(&search, idx as u32, u32::MAX, false)
+                    .expect("merge proxy t1_node_opts");
+                assert_eq!(pv["is_chance"], json!(true));
+                assert_eq!(pv["chance_kind"], json!("merge_proxy"));
+                assert_eq!(pv["merged"], json!(true));
+            }
+        }
     }
 }

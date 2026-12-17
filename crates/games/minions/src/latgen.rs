@@ -4627,7 +4627,7 @@ impl Worker<'_> {
     fn t1_params(&self) -> T1Params {
         let mut p = self.cfg.t1.clone();
         p.fv2_root_energy = true;
-        p.spells_det_k = if self.cfg.spells_wave >= 1 {
+        p.spells_det_k = if self.cfg.spells_wave >= 1 && p.c_ch1 == 0.0 {
             self.cfg.spells_det_k.max(1)
         } else {
             1
@@ -4696,8 +4696,9 @@ impl Worker<'_> {
         let (real_state, mut s, root_worlds) = if s.base.spells_enabled {
             let real = s.real_base();
             let det_seed: u64 = self.rng.gen();
+            let use_pw_chance = self.cfg.t1.c_ch1 > 0.0;
             let k = self.cfg.spells_det_k.max(1);
-            if k > 1 {
+            if !use_pw_chance && k > 1 {
                 let canon = real.canonical();
                 let worlds = canon.sample_spell_worlds(k, det_seed);
                 let det_canon = canon.with_spell_cold(&worlds[0]);

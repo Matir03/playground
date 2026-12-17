@@ -12298,7 +12298,7 @@ impl Lattice {
         self.texp_seq.shrink_to_fit();
         self.tstats.shrink_to_fit();
         if self.keep_pre_done_sinks {
-            for nd in &mut self.nodes {
+            for nd in self.nodes.iter_mut().skip(1) {
                 if !nd.busy && nd.kind == Kind::Sink {
                     if let Some(st) = nd.st.as_mut() {
                         st.clear_pre_done();
@@ -16716,6 +16716,47 @@ impl Lattice {
             ws.push(sink_st.realize_for_spell_world(world, true));
         }
         Some(ws)
+    }
+
+    /// Non-mutating peek of `pre_offer_cold()` on sink `n` (without rebuilding evicted states).
+    #[inline]
+    pub(crate) fn sink_pre_offer_peek(&self, n: u32) -> Option<Arc<SpellColdState>> {
+        self.nodes
+            .get(n as usize)
+            .and_then(|nd| nd.st.as_deref())
+            .and_then(StepState::pre_offer_cold)
+    }
+
+    /// Extract the pre-offer-draw canonical `Arc<SpellColdState>` for sink `n` (rebuilding `n`
+    /// from its parent chain if `compact_cold` previously cleared `pre_done`), then clear
+    /// `pre_done` on sink `n` once taken (`W44-G1`).
+    pub(crate) fn take_sink_pre_offer(&mut self, n: u32) -> Option<Arc<SpellColdState>> {
+        self.ensure_state(n);
+        if let Some(po) = self.nodes[n as usize].state().pre_offer_cold() {
+            self.nodes[n as usize].state_mut().clear_pre_done();
+            return Some(po);
+        }
+        // Rare path: `compact_cold` cleared `pre_done` on an un-taken sink (`n > 0`) that is now
+        // being promoted; replay from its parent chain once to recover exact `pre_offer`.
+        if n > 0
+            && self.nodes[n as usize].kind == Kind::Sink
+            && !self.nodes[n as usize].parents.is_empty()
+            && self.nodes[n as usize].state().base.spells_enabled
+            && self.nodes[n as usize]
+                .state()
+                .base
+                .state
+                .spells
+                .as_deref()
+                .is_some_and(|sp| sp.cold.offer_mode)
+        {
+            self.evict_state(n);
+            self.ensure_state(n);
+            let po = self.nodes[n as usize].state().pre_offer_cold();
+            self.nodes[n as usize].state_mut().clear_pre_done();
+            return po;
+        }
+        None
     }
 
     /// Take cached paired `K`-world `(states, child_vals, child_trunks)` for sink `n` when

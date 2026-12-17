@@ -2783,6 +2783,16 @@ impl MinionsState {
     /// Bit-identical to [`Self::pos_key`] when `!spells_enabled`, and bit-identical to
     /// [`ObservableSpellView::mix_into_hash`] + `dmg_hi` without materializing the 1.3 KiB view.
     pub fn obs_hash(&self) -> u128 {
+        self.obs_hash_inner(true)
+    }
+
+    /// Mover-observable-ONLY 128-bit position hash with `offered` masked to `None` (`W44-G3`
+    /// canonical pre-offer-draw merge key for `chance_merge`).
+    pub fn obs_hash_no_offer(&self) -> u128 {
+        self.obs_hash_inner(false)
+    }
+
+    fn obs_hash_inner(&self, include_offer: bool) -> u128 {
         if !self.spells_enabled {
             return self.pos_key();
         }
@@ -2792,9 +2802,13 @@ impl MinionsState {
             let opp = 1 - me;
             let c = &sp.cold;
             mix_hash_lane(&mut a, &mut b, c.active_mask);
-            let (oa, ob) = match c.offered {
-                Some((x, y)) => (x as u8, y as u8),
-                None => (0xFF, 0xFF),
+            let (oa, ob) = if include_offer {
+                match c.offered {
+                    Some((x, y)) => (x as u8, y as u8),
+                    None => (0xFF, 0xFF),
+                }
+            } else {
+                (0xFF, 0xFF)
             };
             let hdr = u64::from_le_bytes([
                 u8::from(c.offer_mode),
@@ -3059,6 +3073,69 @@ impl MinionsState {
             && self.necro_pick_pending == other.necro_pick_pending
             && self.spells_enabled == other.spells_enabled
             && self.spells == other.spells
+    }
+
+    /// Exact full public-field equality guard at the pre-offer-draw boundary (`W44-G3`):
+    /// verifies every non-spell field (including `necros_used`, `adv_necro_sel`, `turn_cap`,
+    /// `necro_pick_pending`, `nw_hist`, `avail`, `roster`, `necros`) and every mover-observable
+    /// spell field, deliberately ignoring `offered`, `hands[opp]`, `passed[opp]`, `deck_counts`,
+    /// and `deck_seed`.
+    pub fn same_public_pre_offer(&self, other: &Self) -> bool {
+        if self.cells != other.cells
+            || self.pstate != other.pstate
+            || self.money != other.money
+            || self.reinforcements != other.reinforcements
+            || self.nw_hist != other.nw_hist
+            || self.side != other.side
+            || self.phase != other.phase
+            || self.turn != other.turn
+            || self.winner != other.winner
+            || self.graveyards != other.graveyards
+            || self.water != other.water
+            || self.turn_cap != other.turn_cap
+            || self.scores != other.scores
+            || self.points_to_win != other.points_to_win
+            || self.spawn_locked != other.spawn_locked
+            || self.post_reset_same_turn != other.post_reset_same_turn
+            || self.avail != other.avail
+            || self.roster != other.roster
+            || self.necros != other.necros
+            || self.adv_necro_sel != other.adv_necro_sel
+            || self.necros_used != other.necros_used
+            || self.necro_pick_pending != other.necro_pick_pending
+            || self.spells_enabled != other.spells_enabled
+        {
+            return false;
+        }
+        match (self.spells.as_deref(), other.spells.as_deref()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                let me = self.side as usize;
+                let opp = 1 - me;
+                a.cold.active_mask == b.cold.active_mask
+                    && a.cold.offer_mode == b.cold.offer_mode
+                    && a.cold.hands[me] == b.cold.hands[me]
+                    && a.cold.hand_size(opp as u8) == b.cold.hand_size(opp as u8)
+                    && a.cold.pub_spent == b.cold.pub_spent
+                    && a.cold.passed[me] == b.cold.passed[me]
+                    && a.cold.pub_passed_cnt == b.cold.pub_passed_cnt
+                    && a.mana == b.mana
+                    && a.inf_mana == b.inf_mana
+                    && a.mana_drains == b.mana_drains
+                    && a.unit_durs == b.unit_durs
+                    && a.dmg_hi == b.dmg_hi
+                    && a.turn_spawn_grant == b.turn_spawn_grant
+                    && a.spawn_grants_slice() == b.spawn_grants_slice()
+                    && a.terrains == b.terrains
+                    && a.terrain_necro_just_picked == b.terrain_necro_just_picked
+                    && a.blockades == b.blockades
+                    && a.repeat_spell == b.repeat_spell
+                    && a.crit_stacks == b.crit_stacks
+                    && a.last_attack_target == b.last_attack_target
+                    && a.force_backed == b.force_backed
+            }
+            _ => false,
+        }
     }
 
     pub fn canonical(&self) -> Self {
@@ -5430,7 +5507,12 @@ impl Minions {
 
     /// Start-of-turn spell transition for `side` (expire `side`'s durations, apply `mana_drains`,
     /// and draw playable 1-of-2 offer or direct card).
-    fn start_turn_spells(state: &mut MinionsState, side: u8, replay_draw: Option<SpellId>) {
+    fn start_turn_spells_inner(
+        state: &mut MinionsState,
+        side: u8,
+        replay_draw: Option<SpellId>,
+        pre_offer_out: Option<&mut Option<Arc<SpellColdState>>>,
+    ) {
         if !state.spells_enabled {
             return;
         }
@@ -5502,6 +5584,11 @@ impl Minions {
             return;
         }
         let offer_mode = sp.cold.offer_mode;
+        if let Some(slot) = pre_offer_out {
+            if offer_mode && sp.cold.offered.is_none() {
+                *slot = Some(Arc::clone(&sp.cold));
+            }
+        }
         let c = sp.cold_mut();
         if offer_mode {
             c.offered = c.draw_offer();
@@ -5557,6 +5644,15 @@ impl Minions {
         replay_debt_discards: Option<&[SpellId]>,
         replay_next_draw: Option<SpellId>,
     ) -> Result<()> {
+        Self::end_turn_inner(state, replay_debt_discards, replay_next_draw, None)
+    }
+
+    fn end_turn_inner(
+        state: &mut MinionsState,
+        replay_debt_discards: Option<&[SpellId]>,
+        replay_next_draw: Option<SpellId>,
+        pre_offer_out: Option<&mut Option<Arc<SpellColdState>>>,
+    ) -> Result<()> {
         let side = state.side;
         Self::resolve_end_turn_doom(state, side);
         if state.spells_enabled {
@@ -5611,8 +5707,27 @@ impl Minions {
                     state.reinforcements[opp as usize][0].saturating_add(ez);
             }
         }
-        Self::start_turn_spells(state, opp, replay_next_draw);
+        Self::start_turn_spells_inner(state, opp, replay_next_draw, pre_offer_out);
         Ok(())
+    }
+
+    /// Apply `MinionsMove::EndPhase` on a clone of `state`, returning `(next_state, pre_offer)`
+    /// where `pre_offer` is the O(1) `Arc::clone` of the pre-offer-draw `SpellColdState`
+    /// (unrotated frame, `offered == None`, pre-reshuffle) captured right before `draw_offer()`
+    /// in `start_turn_spells` (`W44-G1`).
+    pub fn apply_end_phase_capturing_pre_offer(
+        state: &MinionsState,
+    ) -> (MinionsState, Option<Arc<SpellColdState>>) {
+        let mut next = state.clone();
+        let mut pre_offer = None;
+        if next.phase == PHASE_ATTACK && !next.spawn_locked {
+            next.phase = PHASE_SPAWN;
+        } else {
+            Self::end_turn_inner(&mut next, None, None, Some(&mut pre_offer))
+                .expect("non-replay end_turn cannot fail");
+        }
+        next.ply += 1;
+        (next, pre_offer)
     }
 
     /// End-of-turn sequence: clear per-turn piece state, settle residual mana debt,
@@ -5629,6 +5744,15 @@ impl Minions {
         state: &mut MinionsState,
         replay_debt_discards: Option<&[SpellId]>,
         replay_next_draw: Option<SpellId>,
+    ) -> Result<()> {
+        Self::resign_board_inner(state, replay_debt_discards, replay_next_draw, None)
+    }
+
+    fn resign_board_inner(
+        state: &mut MinionsState,
+        replay_debt_discards: Option<&[SpellId]>,
+        replay_next_draw: Option<SpellId>,
+        pre_offer_out: Option<&mut Option<Arc<SpellColdState>>>,
     ) -> Result<()> {
         let side = state.side;
         Self::resolve_end_turn_doom(state, side);
@@ -5685,8 +5809,22 @@ impl Minions {
                     state.reinforcements[opp as usize][0].saturating_add(ez);
             }
         }
-        Self::start_turn_spells(state, opp, replay_next_draw);
+        Self::start_turn_spells_inner(state, opp, replay_next_draw, pre_offer_out);
         Ok(())
+    }
+
+    /// Apply `MinionsMove::Resign` on a clone of `state`, returning `(next_state, pre_offer)`
+    /// where `pre_offer` is the pre-offer-draw `Arc<SpellColdState>` captured right before
+    /// `draw_offer()` in `start_turn_spells` (`W44-G1`).
+    pub fn apply_resign_capturing_pre_offer(
+        state: &MinionsState,
+    ) -> (MinionsState, Option<Arc<SpellColdState>>) {
+        let mut next = state.clone();
+        let mut pre_offer = None;
+        Self::resign_board_inner(&mut next, None, None, Some(&mut pre_offer))
+            .expect("non-replay resign_board cannot fail");
+        next.ply += 1;
+        (next, pre_offer)
     }
 
     /// Resign the current board: resolves EOT doom, settles residual mana debt, returns unpicked

@@ -12,10 +12,21 @@ cd /home/matir/playground
 D=${D:-data/models/minions/board10_spells}
 S7=${S7:-scripts/minions/lattice537}
 BIN=${BIN:-$D/bin/minions-engine.spells}
-VP=${VP:-pw=12/0.5:vprior=100:}
 SPELLS_WAVE=${SPELLS_WAVE:-6}
 SPELLS_RULES_TAG=${SPELLS_RULES_TAG:-w43}
 SPELLS_DET_K=${SPELLS_DET_K:-${SPELL_DETS_EVAL:-4}}
+SPELLS_C_CH1=${SPELLS_C_CH1:-1.5}
+SPELLS_ALPHA_CH1=${SPELLS_ALPHA_CH1:-0.5}
+SPELLS_C_CH=${SPELLS_C_CH:-1.0}
+SPELLS_ALPHA_CH=${SPELLS_ALPHA_CH:-0.5}
+SPELLS_CHANCE_MERGE=${SPELLS_CHANCE_MERGE:-0}
+if [ -z "${VP:-}" ]; then
+  if [ "$SPELLS_C_CH1" != 0 ] && [ "$SPELLS_C_CH1" != "0.0" ]; then
+    VP="pw=12/0.5:t1x=cch1=${SPELLS_C_CH1}+ach1=${SPELLS_ALPHA_CH1}+cch=${SPELLS_C_CH}+ach=${SPELLS_ALPHA_CH}+chm=${SPELLS_CHANCE_MERGE}:vprior=100:"
+  else
+    VP="pw=12/0.5:vprior=100:"
+  fi
+fi
 OOM_ADJ=${OOM_ADJ:-300}
 export TMPDIR="${TMPDIR:-$D/tmp}"
 

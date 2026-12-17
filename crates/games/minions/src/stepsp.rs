@@ -1822,6 +1822,9 @@ pub fn parse_t1x_pairs(spec: &str) -> Result<Vec<(String, f32)>> {
 
 /// Apply parsed `t1x=` `(key, value)` overrides to [`T1Params`].
 pub fn apply_t1x(params: &mut T1Params, t1x: &[(String, f32)]) -> Result<()> {
+    let has_pw_chance_key = t1x.iter().any(|(k, _)| {
+        matches!(k.as_str(), "cch1" | "cch" | "ach1" | "ach2" | "chm")
+    });
     for (k, v) in t1x {
         match k.as_str() {
             "wopt" => params.widen_option = *v != 0.0,
@@ -1866,7 +1869,13 @@ pub fn apply_t1x(params: &mut T1Params, t1x: &[(String, f32)]) -> Result<()> {
             "async" => params.async_eval = *v != 0.0,
             "cb" => params.cb_rows = *v as usize,
             "ap" => params.async_prep = *v as usize,
-            "ach" => params.async_child = *v != 0.0,
+            "ach" => {
+                if has_pw_chance_key || (*v > 0.0 && *v < 1.0) {
+                    params.alpha_ch = *v;
+                } else {
+                    params.async_child = *v != 0.0;
+                }
+            }
             "wake" => params.wake = *v != 0.0,
             "c2" => params.c2 = *v,
             "t2vp" => params.t2_value_prior_tau = *v,
@@ -1976,6 +1985,11 @@ pub fn apply_t1x(params: &mut T1Params, t1x: &[(String, f32)]) -> Result<()> {
             "bsmc" => params.ts_min_children = *v as u32,
             "bsmw" => params.ts_max_widening = *v as u32,
             "cws" => params.cross_world_share = *v != 0.0,
+            "cch1" => params.c_ch1 = *v,
+            "ach1" => params.alpha_ch1 = *v,
+            "cch" => params.c_ch = *v,
+            "ach2" => params.alpha_ch = *v,
+            "chm" => params.chance_merge = *v != 0.0,
             _ => bail!("t1x: unknown key {k}"),
         }
     }
@@ -2077,8 +2091,9 @@ fn lattice_turn_spells_det(
     let k = match_spells_det_k().max(1);
     let dl = (lp.secs > 0.0).then(|| t0 + Duration::from_secs_f64(lp.secs));
     let det_seed = salt ^ 0x9E37_79B9_7F4A_7C15;
+    let use_pw_chance = lp.params.c_ch1 > 0.0;
 
-    let (det_real, worlds) = if k > 1 {
+    let (det_real, worlds) = if !use_pw_chance && k > 1 {
         let canon = real.canonical();
         let ws = canon.sample_spell_worlds(k, det_seed);
         let det_canon = canon.with_spell_cold(&ws[0]);
@@ -2093,7 +2108,7 @@ fn lattice_turn_spells_det(
     };
     let st = StepState::begin(&det_real, det_seed);
     let mut params = lp.params.clone();
-    params.spells_det_k = k;
+    params.spells_det_k = if use_pw_chance { 1 } else { k };
 
     let mut t = Tier1::new(st.clone(), params.clone());
     if !worlds.is_empty() {
@@ -2145,12 +2160,19 @@ fn lattice_turn_spells_det(
     let log = match_logging().then(|| {
         let root0 = &t.nodes[0];
         json!({
-            "spells_det_k": k,
+            "spells_det_k": if use_pw_chance { 0 } else { k },
+            "c_ch1": lp.params.c_ch1,
+            "c_ch": lp.params.c_ch,
+            "chance_merge": lp.params.chance_merge,
             "visits": root0.n,
             "kids": root0.children.len(),
             "value": t.root_value(),
             "secs": t0.elapsed().as_secs_f64(),
-            "played": format!("spells_det_k={k} turn={}", root0.state.base.turn),
+            "played": if use_pw_chance {
+                format!("pw_ch1={} turn={}", lp.params.c_ch1, root0.state.base.turn)
+            } else {
+                format!("spells_det_k={k} turn={}", root0.state.base.turn)
+            },
         })
     });
     ensure!(
@@ -4274,6 +4296,28 @@ mod tests {
         assert!(!p.cross_world_share);
         apply_t1x_spec(&mut p, "cws=1").unwrap();
         assert!(p.cross_world_share);
+
+        // Wave 44 PW chance keys (`cch1`, `ach1`, `cch`, `ach`/`ach2`, `chm`) + legacy `ap=1+ach=0`.
+        assert_eq!(p_def.c_ch1, 0.0);
+        assert_eq!(p_def.alpha_ch1, 0.5);
+        assert_eq!(p_def.c_ch, 0.0);
+        assert_eq!(p_def.alpha_ch, 0.5);
+        assert!(!p_def.chance_merge);
+        apply_t1x_spec(&mut p, "cch1=1.5+ach1=0.55+cch=1.0+ach=0.45+chm=1").unwrap();
+        assert!((p.c_ch1 - 1.5).abs() < 1e-6);
+        assert!((p.alpha_ch1 - 0.55).abs() < 1e-6);
+        assert!((p.c_ch - 1.0).abs() < 1e-6);
+        assert!((p.alpha_ch - 0.45).abs() < 1e-6);
+        assert!(p.chance_merge);
+        assert!(p.async_child);
+        apply_t1x_spec(&mut p, "ach2=0.6+chm=0").unwrap();
+        assert!((p.alpha_ch - 0.6).abs() < 1e-6);
+        assert!(!p.chance_merge);
+        // Legacy `ap=1+ach=0` still toggles `async_child`.
+        let mut p_leg = T1Params::default();
+        apply_t1x_spec(&mut p_leg, "ap=1+ach=0").unwrap();
+        assert!(!p_leg.async_child);
+        assert_eq!(p_leg.alpha_ch, 0.5);
     }
 
     #[test]
