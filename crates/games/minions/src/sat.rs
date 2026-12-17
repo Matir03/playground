@@ -2557,6 +2557,8 @@ impl TurnSat {
         };
         let any_param_terrain = param_terrains && t.terrain_active.iter().any(|&v| v != 0);
         let mut friend_cands: Vec<Vec<(u8, Vec<(u128, u8)>)>> = Vec::with_capacity(nf);
+        let mut friend_rem_cap: Vec<usize> = Vec::with_capacity(nf);
+        let mut friend_already_attacked: Vec<bool> = Vec::with_capacity(nf);
         let mut friend_can_atk_any = vec![false; nf];
         let mut friend_reaches_w5 = vec![false; nf];
         let mut enemy_reachable = vec![false; ne];
@@ -2564,7 +2566,12 @@ impl TurnSat {
 
         for fi in 0..nf {
             let o = t.friends[fi].cell;
+            let unit = t.friends[fi].unit;
             let st = base.unsticky_stats_at(o);
+            let rem_cap = base.remaining_attack_capacity(o, unit) as usize;
+            let already_attacked = (base.pstate[o as usize] & ATTACKED) != 0;
+            friend_rem_cap.push(rem_cap);
+            friend_already_attacked.push(already_attacked);
             let mut opt_terrains = [(0u8, NO_CELL); NUM_TERRAINS];
             let mut n_opt_terrains = 0usize;
             let base_impassable = if any_param_terrain {
@@ -2621,7 +2628,7 @@ impl TurnSat {
                     }
                 }
             }
-            if !matches!(st.attack, Attack::Damage(0)) {
+            if rem_cap > 0 {
                 let atk_positions =
                     |f_cand: &[(u8, Vec<(u128, u8)>)], ec: u8, max_r: u32| -> bool {
                         if o != ec && dist(o, ec) <= max_r {
@@ -2652,7 +2659,8 @@ impl TurnSat {
                         }
                     }
                 }
-                // Check if `fi` can reach >= 2 enemies from a single operating hex (necessary for B3).
+                // Check if `fi` can reach >= 2 enemies from a single operating hex (necessary for B3),
+                // or >= 1 non-`last_attack_target` B3 enemy when already armed via `ATTACKED`.
                 if use_spells
                     && friend_can_atk_any[fi]
                     && !any_friend_b3_pair
@@ -2672,9 +2680,14 @@ impl TurnSat {
                         } else {
                             u32::from(st.range)
                         };
+                        let base_lat = base
+                            .spells
+                            .as_deref()
+                            .map_or(NO_CELL, |sp| sp.last_attack_target[o as usize]);
                         let check_hex = |d: u8| -> bool {
                             let mut n_norm = 0usize;
                             let mut has_b3_tgt = false;
+                            let mut has_pre_armed_b3 = false;
                             for ei in 0..ne {
                                 let ec = t.enemies[ei].cell;
                                 if base.is_force_backed(ec) || d == ec {
@@ -2685,15 +2698,66 @@ impl TurnSat {
                                     n_norm += 1;
                                     if dd <= b3_max_r && !enemy_est[ei].necromancer {
                                         has_b3_tgt = true;
+                                        if already_attacked && d == o && ec != base_lat {
+                                            has_pre_armed_b3 = true;
+                                        }
                                     }
                                 }
                             }
-                            n_norm >= 2 && has_b3_tgt
+                            has_pre_armed_b3 || (n_norm >= 2 && has_b3_tgt)
                         };
                         if check_hex(o)
                             || (!st.lumbering && cand.iter().any(|&(d, _)| check_hex(d)))
                         {
                             any_friend_b3_pair = true;
+                        }
+                    }
+                }
+            } else if already_attacked
+                && !matches!(st.attack, Attack::Damage(0))
+                && use_spells
+                && total_b3_cap > 0
+            {
+                // Mid-combat friend with `ATTACKED` and 0 remaining normal attack capacity can
+                // still cast B3 spells from its stationary cell `o` (including ping-pong back to
+                // `base_lat` if another B3 target `ec != base_lat` is in range).
+                let has_b3_for_fi = if st.necromancer {
+                    hand_cat1[SpellId::UnholyMight.index()] > 0
+                } else {
+                    (hand_cat1[SpellId::Cleave.index()]
+                        | hand_cat1[SpellId::Sunder.index()]
+                        | hand_cat1[SpellId::IntoTheVoid.index()])
+                        > 0
+                };
+                if has_b3_for_fi {
+                    let b3_max_r = if st.necromancer {
+                        u32::from(st.range.min(1))
+                    } else {
+                        u32::from(st.range)
+                    };
+                    let base_lat = base
+                        .spells
+                        .as_deref()
+                        .map_or(NO_CELL, |sp| sp.last_attack_target[o as usize]);
+                    let has_first_b3 = (0..ne).any(|ei| {
+                        let ec = t.enemies[ei].cell;
+                        !enemy_est[ei].necromancer
+                            && !base.is_force_backed(ec)
+                            && o != ec
+                            && ec != base_lat
+                            && dist(o, ec) <= b3_max_r
+                    });
+                    if has_first_b3 {
+                        any_friend_b3_pair = true;
+                        for ei in 0..ne {
+                            let ec = t.enemies[ei].cell;
+                            if !enemy_est[ei].necromancer
+                                && !base.is_force_backed(ec)
+                                && o != ec
+                                && dist(o, ec) <= b3_max_r
+                            {
+                                enemy_reachable[ei] = true;
+                            }
                         }
                     }
                 }
@@ -3061,19 +3125,10 @@ impl TurnSat {
                 _ => 0,
             };
             let is_multi = t.friends[fi].is_multi;
-            let budget = if is_flurry_dmg {
-                match st.attack {
-                    Attack::Damage(d) => d as usize,
-                    _ => 0,
-                }
-            } else if multi_stars > 0 {
-                multi_stars
-            } else {
-                1
-            };
+            let budget = friend_rem_cap[fi];
             let mut first_avars = Vec::new();
             let mut att_terms: Vec<(i32, usize)> = Vec::new();
-            if !matches!(st.attack, Attack::Damage(0)) && t.friends[fi].ev_att != usize::MAX {
+            if budget > 0 && t.friends[fi].ev_att != usize::MAX {
                 for ei in 0..ne {
                     let ec = t.enemies[ei].cell;
                     if base.is_force_backed(ec) {
@@ -3103,7 +3158,7 @@ impl TurnSat {
                         let l1_stars = if est.persistent { eff_def1 } else { 1 };
                         let l2_stars = if l2_pers[ei] { l2_def[ei] } else { 1 };
                         let cap_e = a + l1_stars + if two_life { l2_stars } else { 0 };
-                        multi_stars.min(cap_e.max(1))
+                        budget.min(cap_e.max(1))
                     } else {
                         1
                     };
@@ -3274,8 +3329,9 @@ impl TurnSat {
         // Classic fast path: zero overhead when `!has_w5 && !use_spells`.
         if !extended {
             for ei in 0..ne {
-                let est = base.effective_stats_at(t.enemies[ei].cell);
-                let def = est.defense as usize;
+                let ec = t.enemies[ei].cell;
+                let est = base.effective_stats_at(ec);
+                let def = (est.defense as usize).saturating_sub(base.damage_on(ec) as usize);
                 let persistent = est.persistent;
                 let [stay, kill, uns] = t.enemies[ei].fate;
                 let mut dmg: Vec<(i32, usize)> = Vec::new();
@@ -3313,7 +3369,11 @@ impl TurnSat {
                     t.clause(&[-stay, -a0]);
                 }
                 let max_dmg: usize = dmg.iter().map(|&(_, w)| w).sum();
-                let ge = if base.spells_enabled && max_dmg < def {
+                let ge = if def == 0 {
+                    let tr = t.var();
+                    t.clause(&[tr]);
+                    tr
+                } else if base.spells_enabled && max_dmg < def {
                     let f = t.var();
                     t.clause(&[-f]);
                     f
@@ -3420,7 +3480,7 @@ impl TurnSat {
             let mut acts = Vec::new();
             let mut slot_lits = Vec::new();
             for fi in 0..nf {
-                if t.friends[fi].ev_att_last == usize::MAX {
+                if t.friends[fi].ev_att_last == usize::MAX && !friend_already_attacked[fi] {
                     continue;
                 }
                 let fc = t.friends[fi].cell;
@@ -3472,11 +3532,14 @@ impl TurnSat {
                         rc.push(-v);
                         rc.extend_from_slice(&near);
                         t.clause(&rc);
-                        // Source must have normal-attacked before `ev`, and exile after `ev`.
-                        let hna = friend_has_normal[fi];
-                        t.clause(&[-v, hna]);
-                        let b_ab = t.b(t.friends[fi].ev_att_last, ev);
-                        t.clause(&[-v, b_ab]);
+                        // Source must have normal-attacked before `ev` (unless already `ATTACKED`
+                        // in `base`), and exile after `ev`.
+                        if !friend_already_attacked[fi] {
+                            let hna = friend_has_normal[fi];
+                            t.clause(&[-v, hna]);
+                            let b_ab = t.b(t.friends[fi].ev_att_last, ev);
+                            t.clause(&[-v, b_ab]);
+                        }
                         if t.friends[fi].exiled != 0 {
                             let ex = t.friends[fi].exiled;
                             let b_be = t.b(ev, t.friends[fi].ev_exile);
@@ -4290,6 +4353,14 @@ impl TurnSat {
                         let pre_lethal = t.counter_at_least_fwd(&l1_pre_doom_dmg, eff_def1);
                         t.clause(&[-doom, -pre_lethal]);
                     }
+                } else {
+                    // `init_dmg > 0`: `ImpendingDoom` is already legal at turn start, so order
+                    // `ev_doom` strictly before every Life-1 damage strike on `ei` so no strike
+                    // kills/pops `ei` before `ImpendingDoom` is cast.
+                    for &(v, ev_v, _) in &enemy_l1_strikes[ei] {
+                        let b_dv = t.b(ev_doom, ev_v);
+                        t.clause(&[-doom, -v, b_dv]);
+                    }
                 }
                 for &(bv, ev_b) in &l1_bounce_evs {
                     let b_db = t.b(ev_doom, ev_b);
@@ -4720,10 +4791,12 @@ impl TurnSat {
                     }
                 } else {
                     // `sc_cnt == 1 && has_undying && doom != 0`:
-                    // `popped <-> (doom && l1_ge)`.
+                    // `popped <-> (doom && l1_ge)`; a Life-1 bounce (`l1_b`) clears doom before
+                    // `SoulCatcher` pops and bounces the enemy instead of reviving on Life 2.
                     t.clause(&[-popped, doom]);
                     t.clause(&[-popped, l1_ge]);
                     t.clause(&[-doom, -l1_ge, popped]);
+                    t.clause(&[-popped, -l1_b]);
                     t.clause(&[-stay, -l1_ge]);
                     t.clause(&[-stay, -l1_b]);
                     t.clause(&[-stay, -l2_ge]);
@@ -4753,6 +4826,7 @@ impl TurnSat {
         if n_b3_slots > 0 {
             let legacy = use_legacy_w13_turnsat();
             let mut b3_alive: Vec<Vec<i32>> = vec![vec![0; ne]; n_b3_slots];
+            let mut b3_l1_alive: Vec<Vec<i32>> = vec![vec![0; ne]; n_b3_slots];
             for m in 0..n_b3_slots {
                 let ev_m = b3_slots[m].ev;
                 for ej in 0..ne {
@@ -4760,12 +4834,67 @@ impl TurnSat {
                     if !any_m {
                         continue;
                     }
+                    let stay_ej = t.enemies[ej].fate[0];
+                    let two_life_ej = t.enemies[ej].two_life;
+                    // For `two_life` (`Undying`) enemies, guard Life-1 B3 strikes (`act.l1`)
+                    // against Life-1 already having popped before `ev_m` (otherwise `model_for`
+                    // skips the L1-tagged strike under `l1_already_popped`, breaking B3 chaining).
+                    if !legacy && two_life_ej {
+                        let any_l1_m = b3_slots[m]
+                            .acts
+                            .iter()
+                            .any(|act| act.ei == ej && act.l1 != 0);
+                        if any_l1_m {
+                            let l1_av = t.var();
+                            for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
+                                if ev_b >= b3_ev_base {
+                                    if ev_b < ev_m {
+                                        t.clause(&[-l1_av, -bv]);
+                                    }
+                                } else {
+                                    let b_mb = t.b(ev_m, ev_b);
+                                    t.clause(&[-l1_av, -bv, b_mb]);
+                                }
+                            }
+                            let need_ej = enemy_need1[ej];
+                            if need_ej == 0 {
+                                t.clause(&[-l1_av]);
+                            } else {
+                                let max_possible: usize = enemy_l1_strikes[ej]
+                                    .iter()
+                                    .filter(|&&(_, ev_v, _)| {
+                                        if ev_v >= b3_ev_base {
+                                            ev_v < ev_m
+                                        } else {
+                                            ev_v != ev_m
+                                        }
+                                    })
+                                    .map(|&(_, _, w)| w)
+                                    .sum();
+                                if max_possible >= need_ej {
+                                    let mut pre_terms: Vec<(i32, usize)> = Vec::new();
+                                    for &(v, ev_v, w) in &enemy_l1_strikes[ej] {
+                                        if ev_v >= b3_ev_base {
+                                            if ev_v < ev_m {
+                                                pre_terms.push((v, w));
+                                            }
+                                        } else if ev_v != ev_m {
+                                            let not_mv = -t.b(ev_m, ev_v);
+                                            let pv = t.and2(v, not_mv);
+                                            pre_terms.push((pv, w));
+                                        }
+                                    }
+                                    let pre_pop = t.counter_at_least_fwd(&pre_terms, need_ej);
+                                    t.clause(&[-l1_av, -pre_pop]);
+                                }
+                            }
+                            b3_l1_alive[m][ej] = l1_av;
+                        }
+                    }
                     // Enemy with neither kill nor unsummon fate can never leave play (`stay_ej` forced true).
                     if !legacy && t.enemies[ej].fate[1] == 0 && t.enemies[ej].fate[2] == 0 {
                         continue;
                     }
-                    let stay_ej = t.enemies[ej].fate[0];
-                    let two_life_ej = t.enemies[ej].two_life;
                     let alive_v = t.var();
                     if !two_life_ej {
                         for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
@@ -4872,6 +5001,14 @@ impl TurnSat {
             let mut b3_live_sfe: Vec<Vec<Vec<i32>>> = vec![vec![vec![0; ne]; nf]; n_b3_slots];
             if !legacy {
                 for m in 0..n_b3_slots {
+                    for act in &b3_slots[m].acts {
+                        if act.l1 != 0 {
+                            let l1_av = b3_l1_alive[m][act.ei];
+                            if l1_av != 0 {
+                                t.clause(&[-act.l1, l1_av]);
+                            }
+                        }
+                    }
                     for fi in 0..nf {
                         for ej in 0..ne {
                             let pv = b3_sfe[m][fi][ej];
@@ -4897,30 +5034,45 @@ impl TurnSat {
                 let is_multi_w5 =
                     t.friends[fi].ev_att_sub[0] != t.friends[fi].ev_att_sub[3];
                 let f_sub = t.friends[fi].ev_att_sub;
-                // Collect active strike literals `sub_hit[ej][k]` and event `ev_of_k(k)` for `fi`.
+                // Collect active strike literals `sub_hit[ej][k]` (split into `non_l1_hit` and
+                // `l1_hit` for `two_life` enemies so Life-1 pop checks apply strictly to Life-1
+                // hits and never block Life-2 or Absorb hits!).
                 let mut sub_hit: Vec<[i32; 4]> = vec![[0; 4]; ne];
+                let mut sub_non_l1_hit: Vec<[i32; 4]> = vec![[0; 4]; ne];
+                let mut sub_l1_hit: Vec<[i32; 4]> = vec![[0; 4]; ne];
+                let splits = t.friends[fi].att_split.clone();
                 if is_multi_w5 {
-                    let splits = t.friends[fi].att_split.clone();
                     for sp in &splits {
                         let ej = sp.ei;
                         let mut by_k: [Vec<i32>; 4] = from_fn(|_| Vec::new());
+                        let mut non_l1_k: [Vec<i32>; 4] = from_fn(|_| Vec::new());
+                        let mut l1_k: [Vec<i32>; 4] = from_fn(|_| Vec::new());
                         let k_abs = f_sub.iter().position(|&e| e == sp.ev_abs_s).unwrap_or(0);
                         let k_l1 = f_sub.iter().position(|&e| e == sp.ev_l1_s).unwrap_or(0);
                         let k_l2 = f_sub.iter().position(|&e| e == sp.ev_l2_s).unwrap_or(0);
                         for &(av, lv1, lv2) in &sp.per_var {
                             if av != 0 {
                                 by_k[k_abs].push(av);
+                                non_l1_k[k_abs].push(av);
                             }
                             if lv1 != 0 {
                                 by_k[k_l1].push(lv1);
+                                l1_k[k_l1].push(lv1);
                             }
                             if lv2 != 0 {
                                 by_k[k_l2].push(lv2);
+                                non_l1_k[k_l2].push(lv2);
                             }
                         }
                         for k in 0..4usize {
                             if !by_k[k].is_empty() {
                                 sub_hit[ej][k] = t.or_var(&by_k[k]);
+                            }
+                            if !non_l1_k[k].is_empty() {
+                                sub_non_l1_hit[ej][k] = t.or_var(&non_l1_k[k]);
+                            }
+                            if !l1_k[k].is_empty() {
+                                sub_l1_hit[ej][k] = t.or_var(&l1_k[k]);
                             }
                         }
                     }
@@ -4928,10 +5080,36 @@ impl TurnSat {
                     for &(ej, a0_ej) in &friend_normal_a0[fi] {
                         sub_hit[ej][0] = a0_ej;
                     }
+                    for sp in &splits {
+                        let ej = sp.ei;
+                        if !t.enemies[ej].two_life {
+                            continue;
+                        }
+                        let mut non_l1_v = Vec::new();
+                        let mut l1_v = Vec::new();
+                        for &(av, lv1, lv2) in &sp.per_var {
+                            if av != 0 {
+                                non_l1_v.push(av);
+                            }
+                            if lv1 != 0 {
+                                l1_v.push(lv1);
+                            }
+                            if lv2 != 0 {
+                                non_l1_v.push(lv2);
+                            }
+                        }
+                        if !non_l1_v.is_empty() {
+                            sub_non_l1_hit[ej][0] = t.or_var(&non_l1_v);
+                        }
+                        if !l1_v.is_empty() {
+                            sub_l1_hit[ej][0] = t.or_var(&l1_v);
+                        }
+                    }
                 }
 
                 // For each `(ej, k)` where `fi` can strike `ej` at `ev_clear`, build `clear_ok[ej][k]`
-                // ensuring `ej` is still alive at `ev_clear` (never prematurely killed/bounced).
+                // ensuring `ej` is still alive at `ev_clear` (never prematurely killed/bounced, and
+                // for Life-1 strikes on `two_life` enemies, never already popped before `ev_clear`).
                 let k_limit = if is_multi_w5 { 4 } else { 1 };
                 let mut clear_ok: Vec<[i32; 4]> = vec![[0; 4]; ne];
                 for ej in 0..ne {
@@ -4951,14 +5129,14 @@ impl TurnSat {
                         if h == 0 {
                             continue;
                         }
-                        if ej_cannot_leave {
-                            clear_ok[ej][k] = h;
-                            continue;
-                        }
                         let ev_clear = if is_multi_w5 { f_sub[k] } else { t.friends[fi].ev_att };
-                        let cok = t.var();
-                        t.clause(&[-cok, h]);
                         if !two_life_ej {
+                            if ej_cannot_leave {
+                                clear_ok[ej][k] = h;
+                                continue;
+                            }
+                            let cok = t.var();
+                            t.clause(&[-cok, h]);
                             for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
                                 if ev_b != ev_clear {
                                     let b_cb = t.b(ev_clear, ev_b);
@@ -4990,16 +5168,10 @@ impl TurnSat {
                                     t.clause(&[-cok, stay_ej, -pre_lethal]);
                                 }
                             }
-                        } else {
-                            if !legacy {
-                                let popped_ej = t.enemies[ej].popped;
-                                for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
-                                    if ev_b != ev_clear {
-                                        let b_cb = t.b(ev_clear, ev_b);
-                                        t.clause(&[-cok, stay_ej, popped_ej, -bv, b_cb]);
-                                    }
-                                }
-                            }
+                            clear_ok[ej][k] = cok;
+                        } else if legacy {
+                            let cok = t.var();
+                            t.clause(&[-cok, h]);
                             for &(bv, ev_b) in &enemy_l2_bounces_all[ej] {
                                 if ev_b != ev_clear {
                                     let b_cb = t.b(ev_clear, ev_b);
@@ -5026,8 +5198,94 @@ impl TurnSat {
                                     t.clause(&[-cok, stay_ej, -pre_lethal]);
                                 }
                             }
+                            clear_ok[ej][k] = cok;
+                        } else {
+                            let h_non_l1 = sub_non_l1_hit[ej][k];
+                            let h_l1 = sub_l1_hit[ej][k];
+                            let mut parts: Vec<i32> = Vec::with_capacity(2);
+                            if h_non_l1 != 0 {
+                                if ej_cannot_leave {
+                                    parts.push(h_non_l1);
+                                } else {
+                                    let cok_nl1 = t.var();
+                                    t.clause(&[-cok_nl1, h_non_l1]);
+                                    let popped_ej = t.enemies[ej].popped;
+                                    for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
+                                        if ev_b != ev_clear {
+                                            let b_cb = t.b(ev_clear, ev_b);
+                                            t.clause(&[-cok_nl1, stay_ej, popped_ej, -bv, b_cb]);
+                                        }
+                                    }
+                                    for &(bv, ev_b) in &enemy_l2_bounces_all[ej] {
+                                        if ev_b != ev_clear {
+                                            let b_cb = t.b(ev_clear, ev_b);
+                                            t.clause(&[-cok_nl1, stay_ej, -bv, b_cb]);
+                                        }
+                                    }
+                                    let def2_ej = l2_def[ej];
+                                    if def2_ej > 0 {
+                                        let max_possible: usize = enemy_l2_strikes[ej]
+                                            .iter()
+                                            .filter(|&&(_, ev_v, _)| ev_v != ev_clear)
+                                            .map(|&(_, _, w)| w)
+                                            .sum();
+                                        if max_possible >= def2_ej {
+                                            let mut pre_terms: Vec<(i32, usize)> = Vec::new();
+                                            for &(v, ev_v, w) in &enemy_l2_strikes[ej] {
+                                                if ev_v != ev_clear {
+                                                    let not_cv = -t.b(ev_clear, ev_v);
+                                                    let pv = t.and2(v, not_cv);
+                                                    pre_terms.push((pv, w));
+                                                }
+                                            }
+                                            let pre_lethal =
+                                                t.counter_at_least_fwd(&pre_terms, def2_ej);
+                                            t.clause(&[-cok_nl1, stay_ej, -pre_lethal]);
+                                        }
+                                    }
+                                    parts.push(cok_nl1);
+                                }
+                            }
+                            if h_l1 != 0 {
+                                let cok_l1 = t.var();
+                                t.clause(&[-cok_l1, h_l1]);
+                                for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
+                                    if ev_b != ev_clear {
+                                        let b_cb = t.b(ev_clear, ev_b);
+                                        t.clause(&[-cok_l1, -bv, b_cb]);
+                                    }
+                                }
+                                let need_ej = enemy_need1[ej];
+                                if need_ej == 0 {
+                                    t.clause(&[-cok_l1]);
+                                } else {
+                                    let max_possible: usize = enemy_l1_strikes[ej]
+                                        .iter()
+                                        .filter(|&&(_, ev_v, _)| ev_v != ev_clear)
+                                        .map(|&(_, _, w)| w)
+                                        .sum();
+                                    if max_possible >= need_ej {
+                                        let mut pre_terms: Vec<(i32, usize)> = Vec::new();
+                                        for &(v, ev_v, w) in &enemy_l1_strikes[ej] {
+                                            if ev_v != ev_clear {
+                                                let not_cv = -t.b(ev_clear, ev_v);
+                                                let pv = t.and2(v, not_cv);
+                                                pre_terms.push((pv, w));
+                                            }
+                                        }
+                                        let pre_pop =
+                                            t.counter_at_least_fwd(&pre_terms, need_ej);
+                                        t.clause(&[-cok_l1, -pre_pop]);
+                                    }
+                                }
+                                parts.push(cok_l1);
+                            }
+                            if parts.len() == 1 {
+                                clear_ok[ej][k] = parts[0];
+                            } else if parts.len() == 2 {
+                                clear_ok[ej][k] = t.or_var(&parts);
+                            }
                         }
-                        clear_ok[ej][k] = cok;
                     }
                 }
 
@@ -5035,18 +5293,21 @@ impl TurnSat {
                     .spells
                     .as_deref()
                     .map_or(NO_CELL, |sp| sp.last_attack_target[t.friends[fi].cell as usize]);
+                let already_atk_fi = friend_already_attacked[fi];
 
                 for s in 0..n_b3_slots {
+                    let ev_s = b3_slots[s].ev;
                     for ei in 0..ne {
                         let cur = b3_sfe[s][fi][ei];
                         if cur == 0 {
                             continue;
                         }
-                        // Unconditional first-slot `last_attack_target` guard: if `base` has no
-                        // pre-armed target != `ei`, `fi` MUST have either a live normal attack
-                        // `clear_ok[ej][k]` on some `ej != ei` OR an earlier LIVE B3 cast
+                        // Unconditional first-slot `last_attack_target` guard: if `fi` has not yet
+                        // attacked in `base`, or its pre-armed `last_attack_target == ei`, `fi`
+                        // MUST have either a live normal attack `clear_ok[ej][k]` on some `ej != ei`
+                        // (strictly before `ev_s` when `already_atk_fi`) OR an earlier LIVE B3 cast
                         // `b3_live_sfe[sp][fi][ej]` (`sp < s`, `ej != ei`).
-                        if base_lat == NO_CELL || base_lat == t.enemies[ei].cell {
+                        if !already_atk_fi || base_lat == t.enemies[ei].cell {
                             let mut cl0 = vec![-cur];
                             for sp in 0..s {
                                 for ej in 0..ne {
@@ -5069,7 +5330,17 @@ impl TurnSat {
                                 for k in 0..k_limit {
                                     let cok = clear_ok[ej][k];
                                     if cok != 0 {
-                                        cl0.push(cok);
+                                        if already_atk_fi {
+                                            let ev_k = if is_multi_w5 {
+                                                f_sub[k]
+                                            } else {
+                                                t.friends[fi].ev_att
+                                            };
+                                            let b_ks = t.b(ev_k, ev_s);
+                                            cl0.push(t.and2(cok, b_ks));
+                                        } else {
+                                            cl0.push(cok);
+                                        }
                                     }
                                 }
                             }
@@ -5080,7 +5351,11 @@ impl TurnSat {
                             if h_ei == 0 {
                                 continue;
                             }
+                            let ev_k = if is_multi_w5 { f_sub[k] } else { t.friends[fi].ev_att };
                             let mut cl = vec![-cur, -h_ei];
+                            if already_atk_fi {
+                                cl.push(t.b(ev_s, ev_k));
+                            }
                             for sp in 0..s {
                                 for ej in 0..ne {
                                     let pv = if legacy {
@@ -5091,7 +5366,12 @@ impl TurnSat {
                                         b3_live_sfe[sp][fi][ej]
                                     };
                                     if pv != 0 {
-                                        cl.push(pv);
+                                        if already_atk_fi {
+                                            let b_kp = t.b(ev_k, b3_slots[sp].ev);
+                                            cl.push(t.and2(pv, b_kp));
+                                        } else {
+                                            cl.push(pv);
+                                        }
                                     }
                                 }
                             }
@@ -5102,7 +5382,93 @@ impl TurnSat {
                                 for kp in k..k_limit {
                                     let cok = clear_ok[ej][kp];
                                     if cok != 0 {
-                                        cl.push(cok);
+                                        if already_atk_fi {
+                                            let ev_kp = if is_multi_w5 {
+                                                f_sub[kp]
+                                            } else {
+                                                t.friends[fi].ev_att
+                                            };
+                                            let b_kps = t.b(ev_kp, ev_s);
+                                            cl.push(t.and2(cok, b_kps));
+                                        } else {
+                                            cl.push(cok);
+                                        }
+                                    }
+                                }
+                            }
+                            t.clause(&cl);
+                        }
+                    }
+                }
+
+                // Guard `flurry_doom_chip` 2nd-half `AttackSplit(fi, ei, l1_cnt - 1)` emitted at
+                // `(ev_doom, sub=40)`: if `ev_doom < b3_slots[s].ev`, it overwrites
+                // `last_attack_target[fi] = ei` before B3 slot `s`, requiring an intervening live
+                // strike on some `ej != ei` strictly after `ev_doom` and before `b3_slots[s].ev`.
+                if !legacy {
+                    for sp in &splits {
+                        if sp.flurry_doom_chip == 0 {
+                            continue;
+                        }
+                        let ei = sp.ei;
+                        let ev_d = t.enemies[ei].ev_doom;
+                        if ev_d == usize::MAX {
+                            continue;
+                        }
+                        let any_b3_ei = (0..n_b3_slots).any(|s| b3_sfe[s][fi][ei] != 0);
+                        if !any_b3_ei {
+                            continue;
+                        }
+                        let lv1_terms: Vec<(i32, usize)> = sp
+                            .per_var
+                            .iter()
+                            .filter_map(|&(_, lv1, _)| (lv1 != 0).then_some((lv1, 1)))
+                            .collect();
+                        if lv1_terms.len() < 2 {
+                            continue;
+                        }
+                        let l1_ge2 = t.counter_at_least_fwd(&lv1_terms, 2);
+                        let split_ev = t.and2(sp.flurry_doom_chip, l1_ge2);
+                        for s in 0..n_b3_slots {
+                            let cur = b3_sfe[s][fi][ei];
+                            if cur == 0 {
+                                continue;
+                            }
+                            let ev_s = b3_slots[s].ev;
+                            let b_ds = t.b(ev_d, ev_s);
+                            let mut cl = vec![-cur, -split_ev, -b_ds];
+                            for sp_b in 0..s {
+                                let b_dp = t.b(ev_d, b3_slots[sp_b].ev);
+                                for ej in 0..ne {
+                                    if ej == ei {
+                                        continue;
+                                    }
+                                    let pv = b3_live_sfe[sp_b][fi][ej];
+                                    if pv != 0 {
+                                        cl.push(t.and2(pv, b_dp));
+                                    }
+                                }
+                            }
+                            for ej in 0..ne {
+                                if ej == ei {
+                                    continue;
+                                }
+                                for kp in 0..k_limit {
+                                    let cok = clear_ok[ej][kp];
+                                    if cok != 0 {
+                                        let ev_kp = if is_multi_w5 {
+                                            f_sub[kp]
+                                        } else {
+                                            t.friends[fi].ev_att
+                                        };
+                                        let b_dk = t.b(ev_d, ev_kp);
+                                        let after_d = t.and2(cok, b_dk);
+                                        if already_atk_fi {
+                                            let b_kps = t.b(ev_kp, ev_s);
+                                            cl.push(t.and2(after_d, b_kps));
+                                        } else {
+                                            cl.push(after_d);
+                                        }
                                     }
                                 }
                             }
@@ -6595,14 +6961,15 @@ impl TurnSat {
         // ── Extended Wave 4 / 5 / 6 schedule extraction ────────────────────────────
         let ev_rank = |x: usize| -> usize { self.ev_rank_val(x) };
 
-        // For each friend `fi`, identify the enemy target `e_b3` of its first active B3 slot
-        // (`#1617 M3.2`: multi-attackers hitting >= 2 enemies must emit `ej != e_b3` LAST).
-        let mut first_b3_tgt: Vec<Option<usize>> = vec![None; nf];
+        // For each friend `fi`, collect `(rank, ei)` of its active B3 slots in chronological order
+        // (`#1617 M3.2`: multi-attackers hitting >= 2 enemies at the same rank must emit `ej != e_b3` LAST).
+        let mut friend_b3_tgts: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nf];
         if let Some(se) = self.spell_enc.as_deref() {
             for slot in &se.b3_slots {
+                let r_b3 = ev_rank(slot.ev);
                 for act in &slot.acts {
-                    if self.val(act.var) && first_b3_tgt[act.fi].is_none() {
-                        first_b3_tgt[act.fi] = Some(act.ei);
+                    if self.val(act.var) {
+                        friend_b3_tgts[act.fi].push((r_b3, act.ei));
                     }
                 }
             }
@@ -6842,46 +7209,22 @@ impl TurnSat {
                 }
             }
 
-            // `#1617 M3.2`: if `fi` sources a first B3 on `e_b3`, reorder strikes within `fi`'s
-            // last active normal-attack event so `e_b3` comes BEFORE `ej != e_b3`!
-            if let Some(e_b3) = first_b3_tgt[fi] {
-                if let Some(max_rank) = per_ev_strikes
-                    .iter()
-                    .map(|&(ev, _, _, _, _)| ev_rank(ev))
-                    .max()
-                {
-                    let mut at_max: Vec<usize> = per_ev_strikes
+            // `#1617 M3.2`: if `fi` sources B3 casts, reorder strikes within any normal-attack rank
+            // `r` so the target `e_b3` of `fi`'s next active B3 slot (`br >= r`) comes BEFORE `ej != e_b3`!
+            if !friend_b3_tgts[fi].is_empty() {
+                for (ev, ei, is_pop, l1_tag, mvs) in per_ev_strikes {
+                    let r = ev_rank(ev);
+                    let next_b3_e = friend_b3_tgts[fi]
                         .iter()
-                        .enumerate()
-                        .filter(|(_, &(ev, _, _, _, _))| ev_rank(ev) == max_rank)
-                        .map(|(idx, _)| idx)
-                        .collect();
-                    if at_max.len() >= 2 {
-                        // Put `e_b3` strikes first (`10`/`12`) and `ej != e_b3` strikes last (`15`/`17`).
-                        at_max.sort_by_key(|&idx| per_ev_strikes[idx].1 != e_b3);
-                        for idx in at_max {
-                            let (ev, ei, is_pop, l1_tag, ref mvs) = per_ev_strikes[idx];
-                            let base_sub = if ei == e_b3 { 10u8 } else { 15u8 };
-                            let sub = base_sub + if is_pop { 2 } else { 0 };
-                            for &mv in mvs {
-                                push_ev(ev, sub, mv, l1_tag);
-                            }
-                        }
-                        for (ev, _, is_pop, l1_tag, mvs) in per_ev_strikes {
-                            if ev_rank(ev) != max_rank {
-                                let sub = if is_pop { 12 } else { 10 };
-                                for mv in mvs {
-                                    push_ev(ev, sub, mv, l1_tag);
-                                }
-                            }
-                        }
-                    } else {
-                        for (ev, _, is_pop, l1_tag, mvs) in per_ev_strikes {
-                            let sub = if is_pop { 12 } else { 10 };
-                            for mv in mvs {
-                                push_ev(ev, sub, mv, l1_tag);
-                            }
-                        }
+                        .find(|&&(br, _)| br >= r)
+                        .map(|&(_, e)| e);
+                    let base_sub = match next_b3_e {
+                        Some(e_b3) if ei != e_b3 => 15u8,
+                        _ => 10u8,
+                    };
+                    let sub = base_sub + if is_pop { 2 } else { 0 };
+                    for mv in mvs {
+                        push_ev(ev, sub, mv, l1_tag);
                     }
                 }
             } else {
@@ -7150,7 +7493,7 @@ impl TurnSat {
                     if esp.wc_uns_l2 != 0 && self.val(esp.wc_uns_l2) {
                         push_ev(
                             ev_r,
-                            50,
+                            uns_l2_sub,
                             MinionsMove::CastSpell2 {
                                 spell: SpellId::WildCard,
                                 target: ec,

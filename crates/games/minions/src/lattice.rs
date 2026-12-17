@@ -25599,6 +25599,7 @@ impl Lattice {
                             && (spell_assist || terrain_assist)
                             && will_finish
                             && !enemy_necro_kill
+                            && !midturn_unencoded
                         {
                             if !fixes_built {
                                 dp_fixes.clear();
@@ -25728,7 +25729,7 @@ impl Lattice {
                                 fated_bb,
                                 budget,
                             );
-                            if matches!(res, Exact::Unknown) && will_finish {
+                            if matches!(res, Exact::Unknown) && will_finish && !midturn_unencoded {
                                 dp_fixes.clear();
                                 for &e in &fated {
                                     let t = child_spec.targets[e as usize];
