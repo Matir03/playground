@@ -40,11 +40,12 @@ export SPELLS_WAVE=${SPELLS_WAVE:-6}
 export SPELLS_RULES_TAG=${SPELLS_RULES_TAG:-w43}
 export SPELLS_DET_K=${SPELLS_DET_K:-${SPELL_DETS_EVAL:-4}}
 export SPELLS_SP_DET_K=${SPELLS_SP_DET_K:-4}
-export SPELLS_C_CH1=${SPELLS_C_CH1:-1.5}
+export SPELLS_C_CH1=${SPELLS_C_CH1:-2.5}
 export SPELLS_ALPHA_CH1=${SPELLS_ALPHA_CH1:-0.5}
 export SPELLS_C_CH=${SPELLS_C_CH:-1.0}
 export SPELLS_ALPHA_CH=${SPELLS_ALPHA_CH:-0.5}
-export SPELLS_CHANCE_MERGE=${SPELLS_CHANCE_MERGE:-0}
+export SPELLS_CHANCE_MERGE=${SPELLS_CHANCE_MERGE:-1}
+export SPELL_SETTLE_MUTANT=${SPELL_SETTLE_MUTANT:-1}
 export OOM_ADJ=${OOM_ADJ:-300}
 export TMPDIR="${TMPDIR:-$D/tmp}"
 
@@ -67,8 +68,8 @@ if ! [[ "$SPELLS_SP_DET_K" =~ ^[1-9][0-9]*$ ]]; then
   exit 1
 fi
 
-# Core training & loop parameters (aligned with live board10)
-export PW_C=${PW_C:-12} PW_ALPHA=${PW_ALPHA:-0.5} C1=${C1:-0.75}
+# Core training & loop parameters (Wave 46 COMBO2 spell-era sweep winners: ~21.5% faster at >= parity strength)
+export PW_C=${PW_C:-16} PW_ALPHA=${PW_ALPHA:-0.5} C1=${C1:-1.0}
 export GEN_SECS=${GEN_SECS:-0} N1=${N1:-400} N2=${N2:-20}
 export LR=${LR:-1.5e-4} EPOCHS=${EPOCHS:-0.5}
 export WINDOW=${WINDOW:-12} MIN_WINDOW=${MIN_WINDOW:-2} DATA_MIN_GEN=${DATA_MIN_GEN:-1}
@@ -212,16 +213,17 @@ if [ "$ROOTED_DET_K" != 0 ]; then
 fi
 export T2_RECORDS="${T2_RECORDS:---target-t1 $TARGET_T1 --rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-tasks $ROOTED_TASKS --rooted-inflight $ROOTED_INFLIGHT$ROOTED_EXTRA}"
 
-# Search recipe (qprp2 + validated board10 upgrades; '+' inside t1x= for steps-match)
-T2_PRIOR_FLOOR=${T2_PRIOR_FLOOR:-0.02}
+# Search recipe (qprp2 + Wave 46 COMBO2 spell-era sweep winners; '+' inside t1x= for steps-match)
+T2_PRIOR_FLOOR=${T2_PRIOR_FLOOR:-0.05}
+REUSE_P=${REUSE_P:-0.40}
 if [ "${SEARCH:-qprp2}" = qprp2 ]; then
-  SEARCH_FLAGS_DEFAULT="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take --t2-prior-floor $T2_PRIOR_FLOOR"
+  SEARCH_FLAGS_DEFAULT="--quick --quick-visited-plain --reuse-p $REUSE_P --reuse-level 2 --t2-take --t2-prior-floor $T2_PRIOR_FLOOR"
   SEARCH_SPEC="quickp:"
-  SEARCH_T1X="+rp=0.25+rl=2+take=1"
+  SEARCH_T1X="+rp=$REUSE_P+rl=2+take=1+t2pf=$T2_PRIOR_FLOOR"
 else
   SEARCH_FLAGS_DEFAULT="--t2-take --t2-prior-floor $T2_PRIOR_FLOOR"
   SEARCH_SPEC=""
-  SEARCH_T1X="+take=1"
+  SEARCH_T1X="+take=1+t2pf=$T2_PRIOR_FLOOR"
 fi
 export BACKUP_P=${BACKUP_P:-16}
 export EVAL_N1=${EVAL_N1:-$N1}
@@ -439,6 +441,11 @@ if [ "$SPELLS_C_CH1" != 0 ] && [ "$SPELLS_C_CH1" != "0.0" ]; then
   if [ "$SPELLS_CHANCE_MERGE" = 1 ]; then
     SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --chance-merge"
   fi
+fi
+if [ "$SPELL_SETTLE_MUTANT" = 1 ]; then
+  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --spell-settle-mutant"
+  SEARCH_T1X="${SEARCH_T1X}+smut=1"
+  GATE_T1X="${GATE_T1X}+smut=1"
 fi
 export SEARCH_FLAGS="${SEARCH_FLAGS:-$SEARCH_FLAGS_DEFAULT}"
 export PW_SPEC="${PW_SPEC:-pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:}"
