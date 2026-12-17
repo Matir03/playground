@@ -20256,6 +20256,9 @@ mod tests {
             ] {
                 sc.water |= bit(w);
             }
+            // Commit `c_a` to stay at `(2,3)` so it cannot exile-relay through `(3,3)` for a
+            // 0-disp kill against `c_e` (`def = 3, damage_on = 1 -> need = 2`), while `Stumble`
+            // `(4,3) -> (3,4)` brings `c_e` into range of both `c_a@(2,3)` and `c_b->(3,3)`.
             let fixes_c = [
                 Fix::Fate {
                     cell: idx(9, 9),
@@ -20265,6 +20268,7 @@ mod tests {
                     cell: c_e,
                     t: TARGET_KILL,
                 },
+                Fix::Move { cell: c_a, k: 0 },
             ];
             assert!(matches!(
                 spell_combat_complete(&sc, &fixes_c),

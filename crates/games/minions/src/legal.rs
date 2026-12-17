@@ -15183,6 +15183,9 @@ mod w456_combat_legal_tests {
             let mut q_c = Query::open(&root_c);
             q_c.fate[root_c.enemy_at[c_e as usize] as usize] = Fate::Kill;
             q_c.fate[root_c.enemy_at[idx(9, 9) as usize] as usize] = Fate::Stay;
+            // Commit `c_a` to stay at `(2,3)` so it cannot exile-relay through `(3,3)` for a
+            // 0-disp kill against `c_e` (`def = 3, damage_on = 1 -> need = 2`).
+            q_c.dest[root_c.friend_at[c_a as usize] as usize] = DestCommit::At(c_a);
             let fixes_c = query_to_fixes(&root_c, &q_c);
             assert!(
                 matches!(

@@ -13417,8 +13417,10 @@ fn union_single_type_min_gold_mcmf(
 /// (`union_necro_bb`) and ALL eligible `Spawn` anchors (`all_spawn_mask`).
 ///
 /// Returns `false` ONLY when some active unit type fails structural max-flow saturation OR
-/// the exact sum of per-type minimum gold lower bounds exceeds `ctx.money_0` under the
-/// optimistic union relaxation. Returning `false` proves NO 0-portal solution exists.
+/// an exact additive resource lower bound (`gold`, `shifts`, `repo`, `adj+far`, `far`, `phi`)
+/// exceeds its budget under the optimistic union relaxation. Returning `false` proves NO 0-portal
+/// solution exists.
+#[allow(clippy::too_many_arguments)]
 fn zero_portal_union_cover_possible(
     ctx: &PcbCtx,
     groups: &TypeGroups,
@@ -13427,6 +13429,7 @@ fn zero_portal_union_cover_possible(
     union_necro_bb: Bb,
     all_spawn_mask: u128,
     mcmf: &mut MiniMcmf,
+    type_sol_cache: &mut TypeSolCache,
 ) -> bool {
     let n_units = ctx.units.len();
     let mut ufp_16: [u8; 16];
@@ -13539,6 +13542,200 @@ fn zero_portal_union_cover_possible(
         .is_none()
         {
             return false;
+        }
+    }
+    // Under usable Cat-3 spells, also verify exact additive resource lower bounds (`gold`,
+    // `shifts`, `repo`, `adj+far`, `far`, `phi`) under the same optimistic union relaxation.
+    // Every `MatchWeights::exact_min_*` sets `w_opt_free_pen = 0` and enables all legal edges,
+    // while `union_cover` / `union_opt_reach` / `perm_occ_min` strictly relax every concrete
+    // `(nf, spawn_mask, pin)` instance, so exceeding any budget proves NO 0-portal solution exists.
+    if w29_pcb_enabled() && ctx.budget.has_any_usable_cat3() && s_mask_all != 0 {
+        let max_repo_cap = ctx.budget.c_repo.min(ctx.budget.phi_budget);
+        let has_non_exilable_attacked = ctx.budget.c_retreat > 0
+            && ctx
+                .units
+                .iter()
+                .enumerate()
+                .any(|(i, u)| !u.is_necro && u.attacked && !ctx.can_exile_unit(i));
+        let check_exact_u8 = |w: MatchWeights,
+                              limit: u8,
+                              extract: fn(&TypeSolution) -> u8,
+                              mcmf: &mut MiniMcmf,
+                              tsc: &mut TypeSolCache|
+         -> bool {
+            let mut acc = 0u8;
+            for &ut in active_types {
+                let Some(ts) = solve_single_type(
+                    ctx,
+                    ut,
+                    groups.w_slice(ut),
+                    groups.s_slice(ut),
+                    &union_cover,
+                    all_spawn_mask,
+                    union_fixed_pos,
+                    union_opt_reach,
+                    &NO_PINNED_WALK,
+                    perm_occ_min,
+                    s_mask_all,
+                    is_complete,
+                    &w,
+                    mcmf,
+                    tsc,
+                ) else {
+                    return false;
+                };
+                acc = acc.saturating_add(extract(&ts));
+                if acc > limit {
+                    return false;
+                }
+            }
+            true
+        };
+        if ctx.budget.c_repo > 0 || ctx.budget.c_retreat > 0 {
+            let shift_lim = ctx.budget.c_repo.saturating_add(ctx.budget.c_retreat);
+            if !check_exact_u8(
+                MatchWeights::exact_min_shifts(max_repo_cap),
+                shift_lim,
+                |ts| ts.repo_steps.saturating_add(ts.retreat_steps),
+                mcmf,
+                type_sol_cache,
+            ) {
+                return false;
+            }
+            if ctx.budget.c_retreat > 0 && !has_non_exilable_attacked {
+                if !check_exact_u8(
+                    MatchWeights::exact_min_repo(max_repo_cap),
+                    max_repo_cap,
+                    |ts| ts.repo_steps,
+                    mcmf,
+                    type_sol_cache,
+                ) {
+                    return false;
+                }
+            }
+        }
+        if ctx.allow_spawn && (ctx.budget.c_lesser > 0 || ctx.budget.c_far > 0) {
+            let af_lim = ctx.budget.c_lesser.saturating_add(ctx.budget.c_far);
+            if !check_exact_u8(
+                MatchWeights::exact_min_adj_far(max_repo_cap),
+                af_lim,
+                |ts| ts.adj_grants.saturating_add(ts.far_grants),
+                mcmf,
+                type_sol_cache,
+            ) {
+                return false;
+            }
+            if ctx.budget.c_far > 0 {
+                let far_lim = ctx.budget.c_far.min(ctx.budget.phi_budget);
+                if !check_exact_u8(
+                    MatchWeights::exact_min_far(max_repo_cap),
+                    far_lim,
+                    |ts| ts.far_grants,
+                    mcmf,
+                    type_sol_cache,
+                ) {
+                    return false;
+                }
+            }
+        }
+        if !has_non_exilable_attacked && ctx.budget.phi_budget < u8::MAX {
+            if !check_exact_u8(
+                MatchWeights::exact_min_phi(max_repo_cap),
+                ctx.budget.phi_budget,
+                |ts| {
+                    ts.repo_steps
+                        .saturating_add(ts.far_grants)
+                        .saturating_add(ts.raise_d1)
+                        .saturating_add(ts.raise_d2)
+                },
+                mcmf,
+                type_sol_cache,
+            ) {
+                return false;
+            }
+        }
+        if ctx.allow_spawn && ctx.money_0 < u16::MAX {
+            let w_gold = MatchWeights::exact_min_gold(max_repo_cap);
+            let mut acc_gold = 0u16;
+            for &ut in active_types {
+                let Some(ts) = solve_single_type(
+                    ctx,
+                    ut,
+                    groups.w_slice(ut),
+                    groups.s_slice(ut),
+                    &union_cover,
+                    all_spawn_mask,
+                    union_fixed_pos,
+                    union_opt_reach,
+                    &NO_PINNED_WALK,
+                    perm_occ_min,
+                    s_mask_all,
+                    is_complete,
+                    &w_gold,
+                    mcmf,
+                    type_sol_cache,
+                ) else {
+                    return false;
+                };
+                acc_gold = acc_gold.saturating_add(ts.gold_spent);
+                if acc_gold > ctx.money_0 {
+                    return false;
+                }
+            }
+            // Exact joint 2D `(gold, repo)` knapsack DP when `c_retreat == 0` and
+            // `1 <= max_repo_cap <= 3`: every concrete 0-portal solution partitions
+            // `<= max_repo_cap` Reposition steps across active types `ut`, so the
+            // DP minimum total gold is a 100%-sound lower bound across all `(nf, mask, pin)`.
+            if ctx.budget.c_retreat == 0 && (1..=3).contains(&max_repo_cap) {
+                let r_cap = max_repo_cap as usize;
+                let mut dp = [u16::MAX; 4];
+                dp[0] = 0;
+                for &ut in active_types {
+                    let mut g_t = [u16::MAX; 4];
+                    for r in 0..=r_cap {
+                        let wr = MatchWeights::exact_min_gold(r as u8);
+                        if let Some(ts) = solve_single_type(
+                            ctx,
+                            ut,
+                            groups.w_slice(ut),
+                            groups.s_slice(ut),
+                            &union_cover,
+                            all_spawn_mask,
+                            union_fixed_pos,
+                            union_opt_reach,
+                            &NO_PINNED_WALK,
+                            perm_occ_min,
+                            s_mask_all,
+                            is_complete,
+                            &wr,
+                            mcmf,
+                            type_sol_cache,
+                        ) {
+                            g_t[r] = ts.gold_spent;
+                        }
+                    }
+                    let mut next = [u16::MAX; 4];
+                    for used in 0..=r_cap {
+                        if dp[used] == u16::MAX {
+                            continue;
+                        }
+                        for add in 0..=(r_cap - used) {
+                            if g_t[add] == u16::MAX {
+                                continue;
+                            }
+                            let v = dp[used].saturating_add(g_t[add]);
+                            if v < next[used + add] {
+                                next[used + add] = v;
+                            }
+                        }
+                    }
+                    dp = next;
+                }
+                let best_joint = dp[..=r_cap].iter().copied().min().unwrap_or(u16::MAX);
+                if best_joint > ctx.money_0 {
+                    return false;
+                }
+            }
         }
     }
     true
@@ -19112,6 +19309,7 @@ struct PrePinUnionCheck<'a> {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn run_pre_pin_union_check(
     ctx: &PcbCtx,
     groups: &TypeGroups,
@@ -19122,6 +19320,7 @@ fn run_pre_pin_union_check(
     escalatable: &mut bool,
     tier1_escalatable: &mut bool,
     mcmf: &mut MiniMcmf,
+    type_sol_cache: &mut TypeSolCache,
 ) -> bool {
     if let Some(ppu) = pre_pin_union.as_deref_mut() {
         if !*ppu.checked {
@@ -19136,6 +19335,7 @@ fn run_pre_pin_union_check(
                 ppu.union_necro_bb,
                 ppu.all_spawn_mask,
                 mcmf,
+                type_sol_cache,
             ) {
                 *ppu.proven_infeas = true;
                 *capped = false;
@@ -21146,6 +21346,7 @@ fn solve_zero_portal_fixed_inner<'pr>(
                 escalatable,
                 tier1_escalatable,
                 &mut scratch.mcmf,
+                &mut scratch.type_sol_cache,
             ) {
                 return false;
             }
@@ -21223,6 +21424,7 @@ fn solve_zero_portal_fixed_inner<'pr>(
             escalatable,
             tier1_escalatable,
             &mut scratch.mcmf,
+            &mut scratch.type_sol_cache,
         ) {
             return false;
         }
@@ -21995,6 +22197,7 @@ fn solve_zero_portal_fixed_inner<'pr>(
             escalatable,
             tier1_escalatable,
             &mut scratch.mcmf,
+            &mut scratch.type_sol_cache,
         ) {
             return false;
         }
@@ -27224,6 +27427,7 @@ fn solve_pcb_with_scratch(
                         union_necro_bb,
                         all_spawn_mask,
                         &mut scratch.mcmf,
+                        &mut scratch.type_sol_cache,
                     ) {
                         capped = false;
                         zero_escalatable = false;
@@ -42296,6 +42500,62 @@ mod tests {
                             && acc_f > u32::from(ctx.budget.c_far.min(ctx.budget.phi_budget)))
                         || (wi_p == 5 && acc_phi > u32::from(ctx.budget.phi_budget))
                     {
+                        return true;
+                    }
+                }
+                // Independent frozen `3bf4fdb` reference 2D `(gold, repo)` knapsack lower bound
+                // when `c_retreat == 0` and `1 <= max_repo_cap <= 3` (mirrors W42 `zero_portal_union_cover_possible`).
+                let max_repo_cap = ctx.budget.c_repo.min(ctx.budget.phi_budget);
+                if ctx.allow_spawn
+                    && ctx.money_0 < u16::MAX
+                    && ctx.budget.c_retreat == 0
+                    && (1..=3).contains(&max_repo_cap)
+                {
+                    let r_cap = max_repo_cap as usize;
+                    let mut dp = [u16::MAX; 4];
+                    dp[0] = 0;
+                    for &ut in active {
+                        let mut g_t = [u16::MAX; 4];
+                        for r in 0..=r_cap {
+                            let wr = MatchWeights::exact_min_gold(r as u8);
+                            if let Some(ts) = solve_single_type_ref_3bf4fdb(
+                                ctx,
+                                ut,
+                                groups.w_slice(ut),
+                                groups.s_slice(ut),
+                                &cov,
+                                mask,
+                                fixed_pos,
+                                opt_reach,
+                                pinned_w,
+                                perm_occ,
+                                s_mask,
+                                is_complete,
+                                &wr,
+                                ref_mcmf,
+                            ) {
+                                g_t[r] = ts.gold_spent;
+                            }
+                        }
+                        let mut next = [u16::MAX; 4];
+                        for used in 0..=r_cap {
+                            if dp[used] == u16::MAX {
+                                continue;
+                            }
+                            for add in 0..=(r_cap - used) {
+                                if g_t[add] == u16::MAX {
+                                    continue;
+                                }
+                                let v = dp[used].saturating_add(g_t[add]);
+                                if v < next[used + add] {
+                                    next[used + add] = v;
+                                }
+                            }
+                        }
+                        dp = next;
+                    }
+                    let best_joint = dp[..=r_cap].iter().copied().min().unwrap_or(u16::MAX);
+                    if best_joint > ctx.money_0 {
                         return true;
                     }
                 }

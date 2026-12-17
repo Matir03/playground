@@ -2015,6 +2015,9 @@ fn realize_combat_with_pure_sat(
     spec: &TurnSpec,
     allow_cold_sat: bool,
 ) -> SatRealizeOutcome {
+    if has_sat_unencoded_midturn(base) {
+        return SatRealizeOutcome::Unresolved;
+    }
     let mut fixes: Vec<Fix> = Vec::new();
     for c in 0..NUM_CELLS as u8 {
         match base.piece_at(c) {
@@ -2110,7 +2113,7 @@ fn realize_combat_with_spells_sat(
     spec: &TurnSpec,
     allow_pareto: bool,
 ) -> SatRealizeOutcome {
-    if !base.spells_enabled || !has_combat_spells(base) {
+    if !base.spells_enabled || !has_combat_spells(base) || has_sat_unencoded_midturn(base) {
         return SatRealizeOutcome::Unresolved;
     }
     let mut fixes: Vec<Fix> = Vec::new();
