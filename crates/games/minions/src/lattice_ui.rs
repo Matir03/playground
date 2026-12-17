@@ -3457,6 +3457,38 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
                 "state_json": state_json(&next, reveal),
             }))
         }
+        "/apply_seq" => {
+            let raw = q.get("state").ok_or_else(|| anyhow!("missing state"))?;
+            let mvs_raw = q.get("mvs").ok_or_else(|| anyhow!("missing mvs"))?;
+            let mut cur = Minions::decode_state(&unhex(raw)?)?;
+            let mut move_labels = Vec::new();
+            for (i, tok) in mvs_raw.split(',').filter(|s| !s.is_empty()).enumerate() {
+                let mv = Minions::decode_move(&unhex(tok)?)?;
+                ensure!(Minions::is_legal(&cur, &mv), "illegal move at index {i}");
+                let lbl = format_single_action_label(&cur, &mv);
+                move_labels.push(if lbl.is_empty() {
+                    "end_phase".to_string()
+                } else {
+                    lbl
+                });
+                cur = Minions::apply(&cur, &mv);
+            }
+            let reveal = parse_bool_param(q, "reveal", false);
+            Ok(json!({
+                "board_n": N,
+                "state": board_hex(&cur),
+                "applied": move_labels.len(),
+                "move_labels": move_labels,
+                "move_label": move_labels.last().cloned().unwrap_or_default(),
+                "terminal": Minions::outcome(&cur).is_terminal(),
+                "winner": cur.winner,
+                "side": cur.side,
+                "phase": cur.phase,
+                "turn": cur.turn,
+                "ply": cur.ply,
+                "state_json": state_json(&cur, reveal),
+            }))
+        }
         "/plan" => {
             let raw = q.get("state").ok_or_else(|| anyhow!("missing state"))?;
             let real = Minions::decode_state(&unhex(raw)?)?;
@@ -5003,13 +5035,13 @@ mod spell_ui_tests {
         Budget, NetMeta,
     };
     use crate::bitboard::bit;
-    use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK, PHASE_SPAWN};
+    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SPAWN};
     use crate::map::{cell_name, idx, N, NUM_CELLS};
     use crate::spells::{
         SpellId, SpellState, FULL_46_SPELL_MASK, MAX_SPELLS_WAVE, NUM_SPELLS, SPELL_META,
     };
     use crate::tier1::T1Params;
-    use crate::tree_save::unhex;
+    use crate::tree_save::{hex, unhex};
     use crate::units::{
         TerrainKind, Unit, NECRO_CATALOG_WAVE3, NECRO_MANA, NECRO_TERRAIN, NUM_TERRAINS,
     };
@@ -5661,5 +5693,91 @@ mod spell_ui_tests {
             );
             assert_eq!(srch.kill.as_ref().unwrap().real_base().winner, 1);
         }
+    }
+
+    #[test]
+    fn apply_seq_preserves_midturn_crit_and_lesser_spawn() {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_points_to_win(1)
+            .with_spells_wave(6, 0xCAFE_BABE_0042);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.spawn_locked = false;
+        s.side = 0;
+        s.money = [10, 10];
+        s.reinforcements[0][0] = 1; // 1 Zombie
+        s.cells[idx(2, 2) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(7, 7) as usize] = encode_cell(1, Unit::NECROMANCER);
+        // Yellow Warg (1 atk, non-spawner) at (4,4) adjacent to Blue Ghost (4 def, persistent) at (5,4).
+        let warg = idx(4, 4);
+        let ghost = idx(5, 4);
+        let spawn_dst = idx(4, 5);
+        s.cells[warg as usize] = encode_cell(0, Unit::WARG);
+        s.cells[ghost as usize] = encode_cell(1, Unit::GHOST);
+        {
+            let sp = s.spells.as_deref_mut().expect("spells enabled");
+            let c = sp.cold_mut();
+            c.hands[0] = [0; NUM_SPELLS];
+            c.hands[0][SpellId::CriticalHit.index()] = 1;
+            c.hands[0][SpellId::Fester.index()] = 1;
+            c.hands[0][SpellId::LesserSpawn.index()] = 1;
+            c.hands[0][SpellId::Shield.index()] = 1;
+            c.offered = None;
+            c.offer_mode = false;
+        }
+        // Sequence: CriticalHit@ghost -> Warg attacks ghost (1*2 = 2 dmg!) -> Fester@ghost (+1 = 3 dmg!)
+        // -> EndPhase -> LesserSpawn@warg -> Spawn Zombie@(4,5) using LesserSpawn grant!
+        let mvs = [
+            MinionsMove::CastSpell {
+                spell: SpellId::CriticalHit,
+                target: ghost,
+            },
+            MinionsMove::Attack {
+                from: warg,
+                to: ghost,
+            },
+            MinionsMove::CastSpell {
+                spell: SpellId::Fester,
+                target: ghost,
+            },
+            MinionsMove::EndPhase,
+            MinionsMove::CastSpell {
+                spell: SpellId::LesserSpawn,
+                target: warg,
+            },
+            MinionsMove::Spawn {
+                unit: Unit::ZOMBIE,
+                at: spawn_dst,
+            },
+        ];
+        let mvs_csv = mvs
+            .iter()
+            .map(|m| hex(&Minions::encode_move(m)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let resp = handle(
+            "/apply_seq",
+            &HashMap::from([
+                ("state".to_string(), board_hex(&s)),
+                ("mvs".to_string(), mvs_csv),
+                ("reveal".to_string(), "1".to_string()),
+            ]),
+        )
+        .expect("/apply_seq must preserve mid-turn crit_stacks and spawn_grants");
+        assert_eq!(resp["applied"], json!(6));
+        let pieces = resp["state_json"]["pieces"].as_array().unwrap();
+        let g_piece = pieces
+            .iter()
+            .find(|p| p["cell"] == json!(ghost))
+            .expect("ghost survives with 3/4 damage");
+        assert_eq!(
+            g_piece["damage"],
+            json!(3),
+            "CriticalHit(1*2) + Fester(1) must deal 3 total damage"
+        );
+        assert!(
+            pieces.iter().any(|p| p["cell"] == json!(spawn_dst) && p["unit_id"] == json!(1)),
+            "Zombie must be spawned at LesserSpawn destination (4,5)"
+        );
     }
 }
