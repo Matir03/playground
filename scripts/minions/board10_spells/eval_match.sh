@@ -22,7 +22,7 @@ SPELLS_ALPHA_CH=${SPELLS_ALPHA_CH:-0.5}
 SPELLS_CHANCE_MERGE=${SPELLS_CHANCE_MERGE:-0}
 if [ -z "${VP:-}" ]; then
   if [ "$SPELLS_C_CH1" != 0 ] && [ "$SPELLS_C_CH1" != "0.0" ]; then
-    VP="pw=12/0.5:t1x=cch1=${SPELLS_C_CH1}+ach1=${SPELLS_ALPHA_CH1}+cch=${SPELLS_C_CH}+ach=${SPELLS_ALPHA_CH}+chm=${SPELLS_CHANCE_MERGE}:vprior=100:"
+    VP="pw=12/0.5:t1x=cch1=${SPELLS_C_CH1}+ach1=${SPELLS_ALPHA_CH1}+cch=${SPELLS_C_CH}+ach2=${SPELLS_ALPHA_CH}+chm=${SPELLS_CHANCE_MERGE}:vprior=100:"
   else
     VP="pw=12/0.5:vprior=100:"
   fi

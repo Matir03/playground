@@ -5534,7 +5534,7 @@ impl Worker<'_> {
                                 turns.push((sk, v));
                             }
                         }
-                        let mut t1 = Tier1::new(start, self.cfg.t1.clone());
+                        let mut t1 = Tier1::new(start, self.t1_params());
                         t1.nodes[0].lattice = Some(Box::new(lat));
                         t1.set_use_match_equity(self.use_match_equity);
                         t1.seed_root(&turns);
@@ -5641,6 +5641,12 @@ impl Worker<'_> {
             let worlds = lat.start.base.state.sample_spell_worlds(rk, seed);
             let keep_sinks = self.cfg.rooted_keep > 0 && self.cfg.rank_visits > 0;
             lat.set_spell_worlds(worlds, keep_sinks);
+        } else if self.cfg.rooted_keep > 0
+            && self.cfg.rank_visits > 0
+            && self.cfg.t1.c_ch1 > 0.0
+            && lat.start.base.spells_enabled
+        {
+            lat.keep_pre_done_sinks = true;
         }
         Ok(lat)
     }

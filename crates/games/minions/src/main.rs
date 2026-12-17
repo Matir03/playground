@@ -3629,18 +3629,22 @@ async fn main() -> anyhow::Result<()> {
                     if let Some(v) = c_ch1 {
                         if lp.params.c_ch1 == 0.0 {
                             lp.params.c_ch1 = v;
+                            if let Some(a) = alpha_ch1 {
+                                lp.params.alpha_ch1 = a;
+                            }
                         }
-                    }
-                    if let Some(v) = alpha_ch1 {
-                        lp.params.alpha_ch1 = v;
+                    } else if let Some(a) = alpha_ch1 {
+                        lp.params.alpha_ch1 = a;
                     }
                     if let Some(v) = c_ch {
                         if lp.params.c_ch == 0.0 {
                             lp.params.c_ch = v;
+                            if let Some(a) = alpha_ch {
+                                lp.params.alpha_ch = a;
+                            }
                         }
-                    }
-                    if let Some(v) = alpha_ch {
-                        lp.params.alpha_ch = v;
+                    } else if let Some(a) = alpha_ch {
+                        lp.params.alpha_ch = a;
                     }
                     if chance_merge {
                         lp.params.chance_merge = true;

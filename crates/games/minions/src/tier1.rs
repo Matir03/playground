@@ -3100,9 +3100,10 @@ impl Tier1 {
     /// A search from turn start `root` (a fresh [`StepState::begin`]); the
     /// root's value comes through the first [`Need1::NodeValue`].
     pub fn new(mut root: StepState, params: T1Params) -> Self {
-        if params.c_ch1 > 0.0 && root.base.spells_enabled {
+        if (params.c_ch1 > 0.0 || params.c_ch > 0.0) && root.base.spells_enabled {
             // `W44-G5`: Unconditionally determinize Root's `StepState` for root mover (`side = 0`)
-            // so Root's Tier-2 `Lattice` never holds real opponent hands/passed/deck_seed.
+            // whenever any PW chance node is enabled (`c_ch1 > 0` or `c_ch > 0`) so Root's Tier-2
+            // `Lattice` and any Ply >= 2 `OfferDraw` descendants never hold real opponent cards.
             root.determinize_root_for_mover(root.salt ^ 0x51E1_1D37_0000_0001);
         }
         root.ensure_turn_lists();
@@ -3257,10 +3258,28 @@ impl Tier1 {
         }
     }
 
+    /// Whether node `t` (or any ancestor of `t` up to root) is already a chance node.
+    /// Walking `parent` handles `MergedWorld` descendants cleanly because `MergedWorld` itself
+    /// has `is_chance == true` (`W44A-3`).
+    #[inline]
+    pub(crate) fn has_chance_ancestor(&self, mut cur: u32) -> bool {
+        while cur != NONE {
+            let nd = &self.nodes[cur as usize];
+            if nd.is_chance {
+                return true;
+            }
+            cur = nd.parent;
+        }
+        false
+    }
+
     /// Whether PW chance wrapping is active for sinks produced at node `t`.
+    /// Uses `!has_chance_ancestor(t)` (rather than `t == 0`) so multi-point `same_side`
+    /// board resets and `Stage::PickNecro` transitions before Opponent's first turn still
+    /// classify as Ply-1 `RootWorld` (`W44A-3`).
     #[inline]
     pub(crate) fn pw_chance_active_at(&self, t: u32) -> bool {
-        if t == 0 {
+        if !self.has_chance_ancestor(t) {
             self.params.c_ch1 > 0.0
         } else {
             self.params.c_ch > 0.0
@@ -3599,6 +3618,22 @@ impl Tier1 {
                     }
                 }
                 self.chance_states.insert(new_id, cs);
+            }
+        }
+        // `W44A-3`: Any surviving `OfferDraw` node that now sits at the first chance boundary
+        // under the new root (`!has_chance_ancestor(parent)`) upgrades to `RootWorld` when
+        // `c_ch1 > 0.0`, matching newly widened siblings under the new root.
+        if self.params.c_ch1 > 0.0 {
+            for idx in 0..self.nodes.len() {
+                if self.nodes[idx].chance_kind == ChanceKind::OfferDraw {
+                    let par = self.nodes[idx].parent;
+                    if par != NONE && !self.has_chance_ancestor(par) {
+                        self.nodes[idx].chance_kind = ChanceKind::RootWorld;
+                        if let Some(cs) = self.chance_states.get_mut(&(idx as u32)) {
+                            cs.kind = ChanceKind::RootWorld;
+                        }
+                    }
+                }
             }
         }
         for (old_id, pool) in old_pools {
@@ -6336,13 +6371,13 @@ impl Tier1 {
             match self.nodes[t as usize].chance_kind {
                 ChanceKind::LegacyFixedK => self.update_chance_mean(t),
                 ChanceKind::RootWorld | ChanceKind::OfferDraw => {
-                    // PW chance node: empirical Q(C) = W / N, pm stays None (`W44-G2`).
+                    self.update_pw_chance_pm(t, pm_on);
                 }
                 ChanceKind::MergedWorld => {
                     self.sync_merged_chance_proxies(t, pm_on);
                 }
                 ChanceKind::MergeProxy => {
-                    // Proxy's pm is synced from its canonical `MergedWorld` node.
+                    // Proxy's value is synced from its canonical `MergedWorld` node above.
                 }
                 ChanceKind::None => {
                     if pm_on {
@@ -6699,18 +6734,80 @@ impl Tier1 {
         self.sync_child(t);
     }
 
-    /// Sync canonical `MergedWorld` chance node `c`'s merged empirical mean `done_q()` back to
-    /// every attached thin edge-proxy `Proxy_i` (`W44-G3`), updating all parents' `ChildCache`s.
+    /// Compute PW chance node `c`'s completed-visit-weighted mean (`W44A-1`):
+    /// - When `!pm_on` (`backup_p <= 0 && backup_p_deep <= 0`), returns exact empirical `C.done_q()`
+    ///   (falling back to `C.q()`).
+    /// - When `pm_on` (e.g. production `BACKUP_P = 16`), computes `Σ_j (done_ne_j / Σ done_ne) * wn.done_q_for_parent()`
+    ///   so `w_k.pm` refutations immediately propagate across every PW chance boundary while keeping
+    ///   the payoff-independent `argmin n` PW weights (`SpellChancePW.lean:pwChanceEst`).
+    fn compute_pw_chance_q(&self, c: u32, pm_on: bool) -> f64 {
+        let nd = &self.nodes[c as usize];
+        if !pm_on || nd.children.is_empty() {
+            return nd.done_q().unwrap_or_else(|| nd.q());
+        }
+        let mut sum_w = 0.0f64;
+        let mut sum_wv = 0.0f64;
+        let mut sum_raw = 0.0f64;
+        let mut cnt = 0usize;
+        for &wk in &nd.children {
+            let wn = &self.nodes[wk as usize];
+            let done_ne = (wn.ne() - f64::from(wn.inflight)).max(0.0);
+            if done_ne > 0.0 {
+                let v = wn.done_q_for_parent().unwrap_or_else(|| wn.q_for_parent());
+                sum_w += done_ne;
+                sum_wv += done_ne * v;
+            }
+            sum_raw += wn.q_for_parent();
+            cnt += 1;
+        }
+        if sum_w > 0.0 {
+            (sum_wv / sum_w).clamp(0.0, 1.0)
+        } else if cnt > 0 {
+            (sum_raw / cnt as f64).clamp(0.0, 1.0)
+        } else {
+            nd.q()
+        }
+    }
+
+    /// Update `pm` on an unmerged PW chance node (`RootWorld` / `OfferDraw`, `W44A-1`):
+    /// keeps `pm = None` when `!pm_on` (exact `W / N`), and stores the completed-visit-weighted
+    /// mean of `wn.done_q_for_parent()` when `pm_on`.
+    fn update_pw_chance_pm(&mut self, c: u32, pm_on: bool) {
+        if !pm_on {
+            self.nodes[c as usize].pm = None;
+            return;
+        }
+        let q_c = self.compute_pw_chance_q(c, true);
+        self.nodes[c as usize].pm = Some(q_c);
+        self.sync_child(c);
+    }
+
+    /// Sync canonical `MergedWorld` chance node `c`'s merged value back to every attached thin
+    /// edge-proxy `Proxy_i` (`W44-G3`, `W44A-1`, `W44A-4`), updating all parents' `ChildCache`s.
+    /// Under `!pm_on`, keeps `Proxy_i.pm = None` and syncs `Proxy_i.w` (preserving exact Q virtual
+    /// loss when `vl_q == 0.0`); under `pm_on`, propagates `C.pm` into `Proxy_i.pm` and refreshes
+    /// attached parents' power-means.
     fn sync_merged_chance_proxies(&mut self, c: u32, pm_on: bool) {
-        let q_c = self.nodes[c as usize]
-            .done_q()
-            .unwrap_or_else(|| self.nodes[c as usize].q());
+        let q_c = self.compute_pw_chance_q(c, pm_on);
+        self.nodes[c as usize].pm = pm_on.then_some(q_c);
         let proxies: Vec<u32> = self
             .chance_states
             .get(&c)
             .map_or_else(Vec::new, |cs| cs.proxies.clone());
         for p in proxies {
-            self.nodes[p as usize].pm = Some(q_c);
+            if pm_on {
+                self.nodes[p as usize].pm = Some(q_c);
+            } else {
+                let pn = &mut self.nodes[p as usize];
+                pn.pm = None;
+                let done_ne = (pn.ne() - f64::from(pn.inflight)).max(0.0);
+                let vl_w = if pn.same_side {
+                    0.0
+                } else {
+                    f64::from(pn.inflight)
+                };
+                pn.w = done_ne * q_c + vl_w;
+            }
             self.sync_child(p);
             if pm_on {
                 let par = self.nodes[p as usize].parent;
@@ -6935,10 +7032,17 @@ impl Tier1 {
                 self.update_chance_mean(t);
                 return;
             }
-            ChanceKind::RootWorld
-            | ChanceKind::OfferDraw
-            | ChanceKind::MergedWorld
-            | ChanceKind::MergeProxy => {
+            ChanceKind::RootWorld | ChanceKind::OfferDraw => {
+                let pm_on = self.params.backup_p > 0.0 || self.params.backup_p_deep > 0.0;
+                self.update_pw_chance_pm(t, pm_on);
+                return;
+            }
+            ChanceKind::MergedWorld => {
+                let pm_on = self.params.backup_p > 0.0 || self.params.backup_p_deep > 0.0;
+                self.sync_merged_chance_proxies(t, pm_on);
+                return;
+            }
+            ChanceKind::MergeProxy => {
                 return;
             }
             ChanceKind::None => {}
@@ -7524,9 +7628,8 @@ impl Tier1 {
         (m as u32, log.iter().take(m).map(|e| f64::from(e.1)).sum())
     }
 
-    /// Which of node `t`'s parent's visits the search's visit `g` (one
-    /// 1-based visit index of parent `p` at search visit `g` (handles both direct children
-    /// and proxy/merged nodes without relying on a single `c.parent`, `W44-G3`).
+    /// 1-based visit index of parent `parent` at search visit `g` (handles both direct
+    /// children and proxy/merged nodes without relying on a single `c.parent`, `W44-G3`).
     pub fn parent_visit_index_under(&self, parent: u32, g: u32) -> u32 {
         if parent == NONE {
             return 1;
@@ -7534,6 +7637,7 @@ impl Tier1 {
         self.nodes[parent as usize].log.partition_point(|e| e.0 < g) as u32 + 1
     }
 
+    /// Which of node `t`'s parent's visits the search's visit `g` (one
     /// through `t`) was, 1-based (a node's creation, or the root's own value,
     /// is its first). One visit at a time, a child's first visit gives its
     /// `found_visit`.
@@ -9792,6 +9896,8 @@ impl Tier1 {
     }
 
     /// Deterministic independent RNG seed for a newly created PW chance node (never depends on Q/values!).
+    /// Safe against hidden-opponent leakage at `RootWorld` because `Tier1::new` unconditionally
+    /// determinizes Root's `StepState` whenever `c_ch1 > 0 || c_ch > 0` before any sink is built.
     #[inline]
     fn pw_chance_seed(&self, node_id: u32, pre_state: &MinionsState) -> u64 {
         let oh = pre_state.obs_hash_no_offer();
@@ -9848,7 +9954,10 @@ impl Tier1 {
             && self.pw_chance_active_at(wt)
             && {
                 let cn = &self.nodes[cid as usize];
-                cn.terminal.is_none()
+                // `W44A-2`: gate on true pre-turn match end (`!state.is_terminal()`), NOT `cn.terminal`,
+                // so a single-world `w_0` spell-assisted `necro_kill_only` stays on `w_0` only while
+                // `C` still widens `w_1, w_2, ...` (`C.terminal == None`).
+                !cn.state.is_terminal()
                     && !cn.same_side
                     && cn.state.stage != Stage::PickNecro
                     && cn.state.base.spells_enabled
@@ -9865,6 +9974,8 @@ impl Tier1 {
             return (cid, v_parent);
         }
         let pre_offer = pre_offer.expect("checked");
+        let pm_on = self.params.backup_p > 0.0 || self.params.backup_p_deep > 0.0;
+        let has_anc = self.has_chance_ancestor(wt);
         let (st_clone, st_flipped, c_origin, c_core_key, c_fates_key, c_special, c_same, c_wi) = {
             let cn = &mut self.nodes[cid as usize];
             cn.value_pending = false;
@@ -9882,7 +9993,7 @@ impl Tier1 {
         };
         let parent_flipped = self.nodes[wt as usize].state.flipped;
         let allow_merge =
-            self.params.chance_merge && wt > 0 && st_flipped == self.nodes[0].state.flipped;
+            self.params.chance_merge && has_anc && st_flipped == self.nodes[0].state.flipped;
         if allow_merge {
             let pre_st = Self::with_pre_offer_state(&st_clone, &pre_offer);
             let merge_key = (pre_st.obs_hash_no_offer(), st_flipped);
@@ -9944,7 +10055,7 @@ impl Tier1 {
                     fates_key: 0,
                     core_v2: None,
                     trace: Vec::new(),
-                    pm: None,
+                    pm: pm_on.then_some(v_hero),
                     cdf: None,
                     bs: None,
                     child_idx: NONE,
@@ -10018,7 +10129,7 @@ impl Tier1 {
                 fates_key: c_fates_key,
                 core_v2: None,
                 trace: Vec::new(),
-                pm: Some(q_c_hero),
+                pm: pm_on.then_some(q_c_hero),
                 cdf: None,
                 bs: None,
                 child_idx: NONE,
@@ -10052,8 +10163,8 @@ impl Tier1 {
             let backup_v = edge_v(proxy_same, q_c_hero) as f32;
             return (proxy_id, backup_v);
         }
-        // Unmerged PW chance node (`RootWorld` at wt == 0, `OfferDraw` at wt > 0).
-        let kind = if wt == 0 {
+        // Unmerged PW chance node (`RootWorld` when `!has_anc`, `OfferDraw` otherwise).
+        let kind = if !has_anc {
             ChanceKind::RootWorld
         } else {
             ChanceKind::OfferDraw
@@ -10074,7 +10185,7 @@ impl Tier1 {
             wn.frac = 1.0;
             wn.log = SmallLog::single((self.visits_done + 1, v_child));
             wn.last_visit = self.visits_done;
-            wn.world_idx = if wt == 0 { 0 } else { c_wi };
+            wn.world_idx = if !has_anc { 0 } else { c_wi };
             wn.special_turn = None;
         }
         self.nodes.push(T1Node {
@@ -10106,7 +10217,7 @@ impl Tier1 {
             fates_key: c_fates_key,
             core_v2: None,
             trace: Vec::new(),
-            pm: None,
+            pm: pm_on.then_some(f64::from(v_parent)),
             cdf: None,
             bs: None,
             child_idx: NONE,
@@ -10205,9 +10316,13 @@ impl Tier1 {
         } else {
             None
         };
+        // `W44A-2`: gate PW chance wrapping on true pre-turn match end (`!state.is_terminal()`),
+        // NOT `single_term.is_none()`, so a single-world `w_0` spell-assisted `necro_kill_only`
+        // attaches `terminal = single_term` to child `w_0` ONLY while `C` stays non-terminal and
+        // widens `w_1, w_2, ...`!
         let can_pw_chance = !is_legacy_chance
             && pw_pre_offer.is_some()
-            && single_term.is_none()
+            && !state.is_terminal()
             && !raw_same_side
             && state.stage != Stage::PickNecro
             && state.base.spells_enabled
@@ -10373,8 +10488,10 @@ impl Tier1 {
             });
         } else if can_pw_chance {
             let pre_offer = pw_pre_offer.expect("checked");
+            let pm_on = self.params.backup_p > 0.0 || self.params.backup_p_deep > 0.0;
+            let has_anc = self.has_chance_ancestor(t);
             let allow_merge =
-                self.params.chance_merge && t > 0 && state.flipped == self.nodes[0].state.flipped;
+                self.params.chance_merge && has_anc && state.flipped == self.nodes[0].state.flipped;
             let pre_st = Self::with_pre_offer_state(&state, &pre_offer);
             if allow_merge {
                 let merge_key = (pre_st.obs_hash_no_offer(), state.flipped);
@@ -10420,7 +10537,7 @@ impl Tier1 {
                             fates_key: 0,
                             core_v2: None,
                             trace: Vec::new(),
-                            pm: None,
+                            pm: pm_on.then_some(v_hero),
                             cdf: None,
                             bs: None,
                             child_idx: NONE,
@@ -10452,7 +10569,7 @@ impl Tier1 {
                             parent: canon_id,
                             sink: NONE,
                             lattice: None,
-                            terminal: None,
+                            terminal: single_term,
                             n: 1,
                             w: v_hero,
                             short: 0.0,
@@ -10553,7 +10670,7 @@ impl Tier1 {
                     fates_key: core.fates_key,
                     core_v2: core.core_v2,
                     trace: Vec::new(),
-                    pm: Some(q_c_hero),
+                    pm: pm_on.then_some(q_c_hero),
                     cdf: None,
                     bs: None,
                     child_idx,
@@ -10581,22 +10698,22 @@ impl Tier1 {
                     sink_val_snap: f32::NAN,
                 });
             } else {
-                // Unmerged PW chance node (`RootWorld` at t == 0, `OfferDraw` at t > 0):
+                // Unmerged PW chance node (`RootWorld` when `!has_anc`, `OfferDraw` otherwise):
                 // `id` = `C`, `id + 1` = `w_0` (created directly from sink's `LatValue`, 0 extra GPU trips!).
-                let kind = if t == 0 {
+                let kind = if !has_anc {
                     ChanceKind::RootWorld
                 } else {
                     ChanceKind::OfferDraw
                 };
                 let w0_id = id + 1;
                 let seed = self.pw_chance_seed(id, &pre_st);
-                let w0_wi = if t == 0 { 0 } else { parent_world_idx };
+                let w0_wi = if !has_anc { 0 } else { parent_world_idx };
                 extra_nodes.push(T1Node {
                     state: BoxedState::new(state.clone()),
                     parent: id,
                     sink: NONE,
                     lattice: None,
-                    terminal: None,
+                    terminal: single_term,
                     n: 1,
                     w: f64::from(raw_v),
                     short: 0.0,
@@ -10687,7 +10804,7 @@ impl Tier1 {
                     fates_key: core.fates_key,
                     core_v2: core.core_v2,
                     trace: Vec::new(),
-                    pm: None,
+                    pm: pm_on.then_some(f64::from(value)),
                     cdf: None,
                     bs: None,
                     child_idx,
@@ -12044,7 +12161,13 @@ impl Tier1 {
             let t = *vis.path.last().expect("path");
             if self.nodes[t as usize].option {
                 let nd = &mut self.nodes[t as usize];
-                if self.params.option_value1 && nd.terminal.is_none() && nd.fresh_v.is_none() {
+                let pw_chance_option =
+                    nd.is_chance && nd.chance_kind != ChanceKind::LegacyFixedK;
+                if self.params.option_value1
+                    && !pw_chance_option
+                    && nd.terminal.is_none()
+                    && nd.fresh_v.is_none()
+                {
                     if nd.value_pending {
                         self.stats.wait_by[2] += 1;
                         return Ok(Need1::Wait);
@@ -25705,8 +25828,8 @@ mod w44_pw_chance_tests {
     use crate::steps::StepState;
 
     use super::{
-        BoxedState, ChanceKind, Need1, SmallLog, T1Node, T1Params, Tier1, TriedBits,
-        ORIGIN_LATTICE, ORIGIN_SHARED,
+        BoxedState, ChanceKind, ChanceState, Need1, SmallLog, SpecialTurn, T1Node, T1Params, Tier1,
+        TriedBits, ORIGIN_LATTICE, ORIGIN_RESET_LETHAL, ORIGIN_SHARED,
     };
 
     struct SpellTestEval;
@@ -26248,7 +26371,10 @@ mod w44_pw_chance_tests {
                         !nd.same_side,
                         "MergeProxy node {idx} must carry the Opponent->Hero sign flip (same_side=false)"
                     );
-                    assert!(nd.pm.is_some(), "MergeProxy must hold synced canonical Q in pm");
+                    assert!(
+                        nd.pm.is_none(),
+                        "W44A-4: under !pm_on (backup_p=0), MergeProxy must keep pm=None for Q virtual loss"
+                    );
                     proxies.push(idx as u32);
                 }
                 _ => {}
@@ -26305,8 +26431,12 @@ mod w44_pw_chance_tests {
         for &pr in &attached_proxies {
             let pnode = &t.nodes[pr as usize];
             assert!(
-                (pnode.pm.unwrap() - q_c).abs() < 1e-12,
-                "every attached proxy {pr} must sync pm == C.done_q() ({q_c})"
+                pnode.pm.is_none(),
+                "W44A-4: under !pm_on, attached proxy {pr} keeps pm=None"
+            );
+            assert!(
+                (pnode.done_q().unwrap() - q_c).abs() < 1e-12,
+                "every attached proxy {pr} must sync done_q() == C.done_q() ({q_c})"
             );
             assert!(
                 (pnode.q_for_parent() - (1.0 - q_c)).abs() < 1e-12,
@@ -26321,6 +26451,20 @@ mod w44_pw_chance_tests {
                 );
             }
         }
+        // W44A-4: verify Q virtual loss shifts MergeProxy's q_for_parent() DOWN under default vl_q == 0.0!
+        let q_before_vl = t.nodes[p0 as usize].q_for_parent();
+        t.virtual_loss(p0, 1.0);
+        let q_during_vl = t.nodes[p0 as usize].q_for_parent();
+        assert!(
+            q_during_vl < q_before_vl,
+            "W44A-4: MergeProxy must experience Q virtual loss under !pm_on (before={q_before_vl}, during={q_during_vl})"
+        );
+        // Unwind virtual loss cleanly before subsequent assertions.
+        t.virtual_loss(p0, -1.0);
+        assert!(
+            (t.nodes[p0 as usize].q_for_parent() - q_before_vl).abs() < 1e-12,
+            "unwinding VL on MergeProxy must restore exact q_for_parent"
+        );
 
         // Verify `drop_interior_lattice` on `parent0` does NOT break `shared_canon` or sibling proxies!
         let prev_sink_p1 = attached_proxies.get(1).map(|&p1| t.nodes[p1 as usize].sink);
@@ -26374,9 +26518,12 @@ mod w44_pw_chance_tests {
             }
         }
 
-        // Verify `reroot` succeeds on the proxy forest without panicking on `assert_eq!(map[c], NONE, "a tree")`!
-        let r_child = t.nodes[0].children[0];
-        t.reroot(r_child);
+        // Verify `reroot` succeeds on the proxy forest (onto a real decision node `w_0` under
+        // `RootWorld`) without panicking on `assert_eq!(map[c], NONE, "a tree")`!
+        let r_chance = t.nodes[0].children[0];
+        let w_decision = t.nodes[r_chance as usize].children[0];
+        assert!(!t.nodes[w_decision as usize].is_chance);
+        t.reroot(w_decision);
         for (idx, nd) in t.nodes.iter().enumerate() {
             if nd.chance_kind == ChanceKind::MergeProxy {
                 let cc = nd.canon_chance;
@@ -26487,6 +26634,390 @@ mod w44_pw_chance_tests {
             assert_eq!(cn.children.len(), 4);
             assert!(cn.pm.is_some());
         }
+    }
+
+    #[test]
+    fn w44_backup_p16_propagates_across_pw_chance_and_merge_proxy() {
+        // `W44A-1`: With production `backup_p = 16.0`, a late-discovered lethal refutation inside
+        // `w_0` (9 visits at 0.20 Opp followed by a 1.00 Opp refutation -> `w_0.pm` jumps to ~0.85
+        // Opp / ~0.15 Hero) MUST immediately propagate through `RootWorld`, `OfferDraw`, AND
+        // `MergedWorld -> MergeProxy` (not stay stuck at stale historical mean 0.72 Hero!).
+        let s = MinionsState::with_bid(0).with_spells_wave6(0x4408_0001);
+        let st = StepState::begin(&s, 0x4408_0002);
+
+        for kind in [
+            ChanceKind::RootWorld,
+            ChanceKind::OfferDraw,
+            ChanceKind::MergedWorld,
+        ] {
+            let mut params = make_pw_params(kind == ChanceKind::MergedWorld);
+            params.backup_p = 16.0;
+            params.backup_p_deep = 16.0;
+            let mut t = Tier1::new(st.clone(), params);
+            t.nodes[0].n = 1;
+            t.nodes[0].w = 0.5;
+            t.nodes[0].log = SmallLog::single((1, 0.5));
+
+            let (chance_id, proxy_opt, w0_id) = if kind == ChanceKind::MergedWorld {
+                // Layout: 0 (Root) -> 1 (MergeProxy, same_side=false) -> 2 (MergedWorld, parent=NONE, same_side=true) -> 3 (w_0, same_side=true)
+                let mut proxy = t.nodes[0].clone_state_as_child(0, 0, 0);
+                proxy.is_chance = true;
+                proxy.chance_kind = ChanceKind::MergeProxy;
+                proxy.same_side = false;
+                proxy.canon_chance = 2;
+                proxy.n = 1;
+                proxy.w = 0.8;
+                proxy.pm = Some(0.8);
+
+                let mut canon = t.nodes[0].clone_state_as_child(NONE, 0, 0);
+                canon.child_idx = NONE;
+                canon.is_chance = true;
+                canon.chance_kind = ChanceKind::MergedWorld;
+                canon.same_side = true;
+                canon.children = vec![3];
+                canon.n = 1;
+                canon.w = 0.8;
+                canon.pm = Some(0.8);
+
+                let mut w0 = t.nodes[0].clone_state_as_child(2, 0, 0);
+                w0.same_side = true;
+                w0.n = 1;
+                w0.w = 0.8;
+                w0.log = SmallLog::single((1, 0.8));
+
+                t.nodes[0].children.push(1);
+                t.nodes.push(proxy); // id = 1
+                t.nodes.push(canon); // id = 2
+                t.nodes.push(w0); // id = 3
+                let pre = Arc::clone(&s.spells.as_deref().unwrap().cold);
+                t.chance_states.insert(
+                    2,
+                    ChanceState {
+                        kind: ChanceKind::MergedWorld,
+                        pre_offer: pre,
+                        next_seed: 1,
+                        widening: 0,
+                        proxies: vec![1],
+                        merge_key: None,
+                    },
+                );
+                (2u32, Some(1u32), 3u32)
+            } else {
+                // Layout: 0 (Root) -> 1 (RootWorld/OfferDraw, same_side=true) -> 2 (w_0, same_side=false)
+                let mut c = t.nodes[0].clone_state_as_child(0, 0, 0);
+                c.is_chance = true;
+                c.chance_kind = kind;
+                c.same_side = true;
+                c.children = vec![2];
+                c.n = 1;
+                c.w = 0.8;
+                c.pm = Some(0.8);
+
+                let mut w0 = t.nodes[0].clone_state_as_child(1, 0, 0);
+                w0.same_side = false;
+                w0.n = 1;
+                w0.w = 0.2;
+                w0.log = SmallLog::single((1, 0.2));
+
+                t.nodes[0].children.push(1);
+                t.nodes.push(c); // id = 1
+                t.nodes.push(w0); // id = 2
+                (1u32, None, 2u32)
+            };
+
+            // Add two decision children under `w0_id`:
+            // - child_mediocre (id A): 9 visits at 0.20 in w0's mover POV
+            // - child_lethal   (id B): 1 visit  at 1.00 in w0's mover POV (discovered on visit 10!)
+            let child_a = t.nodes.len() as u32;
+            let mut na = t.nodes[0].clone_state_as_child(w0_id, 0, 0);
+            na.same_side = false;
+            na.n = 0;
+            na.w = 0.0;
+            na.log = SmallLog::new();
+            t.nodes.push(na);
+            t.nodes[w0_id as usize].children.push(child_a);
+
+            let child_b = t.nodes.len() as u32;
+            let mut nb = t.nodes[0].clone_state_as_child(w0_id, 1, 0);
+            nb.same_side = false;
+            nb.n = 0;
+            nb.w = 0.0;
+            nb.log = SmallLog::new();
+            t.nodes.push(nb);
+            t.nodes[w0_id as usize].children.push(child_b);
+
+            let base_path: Vec<u32> = if let Some(pr) = proxy_opt {
+                vec![0, pr, chance_id, w0_id]
+            } else {
+                vec![0, chance_id, w0_id]
+            };
+
+            // 9 mediocre visits: child_a value = 0.80 in child_a's POV -> 0.20 in w0's POV!
+            let mut path_a = base_path.clone();
+            path_a.push(child_a);
+            for _ in 0..9 {
+                t.backup_w(&path_a, 0.80, 1.0);
+            }
+            // Visit 10 discovers lethal refutation: child_b value = 0.00 in child_b's POV -> 1.00 in w0's POV!
+            let mut path_b = base_path.clone();
+            path_b.push(child_b);
+            t.backup_w(&path_b, 0.00, 1.0);
+
+            let w0_pm = t.nodes[w0_id as usize]
+                .pm
+                .expect("w_0 must compute backup_p=16 power_mean");
+            assert!(
+                w0_pm > 0.80,
+                "{kind:?}: w_0.pm ({w0_pm}) should jump > 0.80 after finding 1.00 refutation"
+            );
+            let c_pm = t.nodes[chance_id as usize]
+                .pm
+                .expect("W44A-1: PW chance node must update pm when backup_p=16");
+            if let Some(pr) = proxy_opt {
+                // MergedWorld is in Hero POV (= w0 POV), so C.pm == w0_pm > 0.80,
+                // and MergeProxy flips sign ONCE to Opponent POV: q_for_parent() = 1 - w0_pm < 0.20!
+                assert!(
+                    (c_pm - w0_pm).abs() < 1e-9,
+                    "MergedWorld C.pm ({c_pm}) must equal w0_pm ({w0_pm})"
+                );
+                let pr_qp = t.nodes[pr as usize].q_for_parent();
+                assert!(
+                    pr_qp < 0.20,
+                    "MergeProxy q_for_parent ({pr_qp}) must reflect refutation (< 0.20, not stale ~0.72!)"
+                );
+            } else {
+                // RootWorld / OfferDraw is in Parent (Hero) POV, w0 is Opponent POV (`same_side=false`),
+                // so C.pm == 1 - w0_pm < 0.20 (NOT stale historical mean ~0.72)!
+                let expected = 1.0 - w0_pm;
+                assert!(
+                    (c_pm - expected).abs() < 1e-9,
+                    "{kind:?}: C.pm ({c_pm}) must equal 1 - w0_pm ({expected})"
+                );
+                assert!(
+                    t.nodes[chance_id as usize].q_for_parent() < 0.20,
+                    "{kind:?}: q_for_parent must drop < 0.20 after Opponent refutation!"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w44_single_world_necro_kill_only_does_not_collapse_pw_chance() {
+        // `W44A-2`: If `w_0` has a single-world spell-assisted 1-turn `necro_kill_only`
+        // (`cn.terminal == Some(1.0)` while `!state.is_terminal()`), `maybe_wrap_pending_node_in_pw_chance`
+        // MUST STILL create the PW chance node `C` with `C.terminal == None`, preserve
+        // `w_0.terminal == Some(1.0)` on child `w_0` ONLY, and widen `w_1, w_2, ...`!
+        let mut s = MinionsState::with_bid(0).with_spells_wave6(0x4409_0001);
+        s.phase = PHASE_SPAWN;
+        s.spells.as_deref_mut().unwrap().cold_mut().offered = None;
+        let (next, pre_offer_raw) = Minions::apply_end_phase_capturing_pre_offer(&s);
+        let pre_offer_rot = Arc::new(pre_offer_raw.expect("pre_offer").rotated());
+        let st_root = StepState::begin(&s, 0x4409_0002);
+        let mut st_opp = StepState::begin(&next.rotated(), 0x4409_0003);
+        st_opp.flipped = !st_root.flipped;
+        assert!(
+            !st_opp.is_terminal(),
+            "post-turn state must be non-terminal before opponent acts"
+        );
+
+        let mut params = make_pw_params(false);
+        params.c_ch1 = 1.5;
+        params.alpha_ch1 = 0.5;
+        let mut t = Tier1::new(st_root, params);
+        t.nodes[0].n = 1;
+        t.nodes[0].w = 0.5;
+        t.nodes[0].log = SmallLog::single((1, 0.5));
+
+        // Allocate pending child `cid` representing `w_0` with a single-world `necro_kill_only`
+        // terminal stamp (`cn.terminal = Some(1.0)`) despite `!st_opp.is_terminal()`.
+        let cid = t.alloc_synthetic_node(
+            0,
+            st_opp,
+            false,
+            ORIGIN_SHARED,
+            SpecialTurn::Resign(Vec::new()),
+        );
+        t.nodes[cid as usize].terminal = Some(1.0);
+
+        let (attached, backup_v) = t.maybe_wrap_pending_node_in_pw_chance(
+            0,
+            cid,
+            1.0,
+            0.0,
+            Some(pre_offer_rot),
+        );
+        assert_eq!(
+            t.nodes[attached as usize].chance_kind,
+            ChanceKind::RootWorld,
+            "W44A-2: single-world w_0 necro_kill_only MUST still wrap in RootWorld chance node"
+        );
+        assert!(
+            t.nodes[attached as usize].terminal.is_none(),
+            "W44A-2: chance node C must have C.terminal == None so it widens w_1, w_2, ..."
+        );
+        assert_eq!(
+            t.nodes[cid as usize].terminal,
+            Some(1.0),
+            "W44A-2: child w_0 must retain its single-world terminal == Some(1.0)"
+        );
+        assert_eq!(backup_v, 0.0);
+
+        // Now verify `maybe_widen_pw_chance` widens `w_1` on the next visit!
+        let mut vis = t.visit();
+        vis.path = vec![0, attached];
+        t.virtual_loss(attached, 1.0);
+        let need = t
+            .maybe_widen_pw_chance(&mut vis, attached)
+            .expect("C must widen w_1 despite w_0.terminal == Some(1.0)");
+        match need {
+            Need1::NodeValue { t: wid } => {
+                assert_ne!(wid, cid);
+                t.finish_pw_chance_child(&mut vis, attached, wid, 0.45);
+            }
+            Need1::Done => {}
+            _ => panic!("unexpected Need1 variant"),
+        }
+        assert_eq!(
+            t.nodes[attached as usize].children.len(),
+            2,
+            "C must widen w_1 alongside terminal w_0"
+        );
+    }
+
+    #[test]
+    fn w44_has_chance_ancestor_multi_point_reset_and_reroot_upgrade() {
+        // `W44A-3` + `W44A-4` (option_value1 skip) + `W44A-5` (c_ch1==0, c_ch>0 root det):
+        let s = MinionsState::with_bid(0).with_spells_wave6(0x440A_0001);
+        let mut s_end = s.clone();
+        s_end.phase = PHASE_SPAWN;
+        s_end.spells.as_deref_mut().unwrap().cold_mut().offered = None;
+        let (next, pre_offer_raw) = Minions::apply_end_phase_capturing_pre_offer(&s_end);
+        let pre_offer_rot = Arc::new(pre_offer_raw.expect("pre_offer").rotated());
+
+        // 1. Multi-point `same_side` board-reset child `N_reset` at `id = 1` under Root (`0`):
+        //    no chance ancestor yet -> `pw_chance_active_at(1)` uses `c_ch1 > 0` even when `c_ch == 0`,
+        //    and wrapping Opponent's first turn under `N_reset` creates `ChanceKind::RootWorld`!
+        let mut params = make_pw_params(false);
+        params.c_ch1 = 1.5;
+        params.c_ch = 0.0;
+        let st_root = StepState::begin(&s, 0x440A_0002);
+        let mut t = Tier1::new(st_root.clone(), params);
+        t.nodes[0].n = 1;
+        t.nodes[0].w = 0.5;
+        t.nodes[0].log = SmallLog::single((1, 0.5));
+
+        let n_reset = t.add_synthetic_child(
+            0,
+            st_root.clone(),
+            0.65,
+            true,
+            ORIGIN_RESET_LETHAL,
+            SpecialTurn::NecroReset(Vec::new()),
+        );
+        assert!(
+            !t.has_chance_ancestor(n_reset),
+            "same_side board-reset child under Root has no chance ancestor yet"
+        );
+        assert!(
+            t.pw_chance_active_at(n_reset),
+            "W44A-3: pw_chance_active_at(N_reset) must check c_ch1 > 0 (even when c_ch == 0!)"
+        );
+
+        let mut st_opp = StepState::begin(&next.rotated(), 0x440A_0003);
+        st_opp.flipped = !st_root.flipped;
+        let cid = t.alloc_synthetic_node(
+            n_reset,
+            st_opp,
+            false,
+            ORIGIN_SHARED,
+            SpecialTurn::Resign(Vec::new()),
+        );
+        let (c_under_reset, _) = t.maybe_wrap_pending_node_in_pw_chance(
+            n_reset,
+            cid,
+            0.40,
+            0.60,
+            Some(Arc::clone(&pre_offer_rot)),
+        );
+        assert_eq!(
+            t.nodes[c_under_reset as usize].chance_kind,
+            ChanceKind::RootWorld,
+            "W44A-3: Opponent's first turn after a same_side board reset must be RootWorld (not OfferDraw!)"
+        );
+        assert!(t.has_chance_ancestor(cid));
+
+        // 2. `W44A-4`: `widen_option && option_value1` on a PW chance node must NOT request
+        //    `Need1::NodeValue` or invert its sign!
+        t.params.widen_option = true;
+        t.params.option_value1 = true;
+        t.nodes[c_under_reset as usize].option = true;
+        t.nodes[0].pending += 1;
+        t.nodes[n_reset as usize].pending += 1;
+        let mut vis_opt = t.visit();
+        vis_opt.counted = true;
+        t.root_inflight += 1;
+        vis_opt.path = vec![0, n_reset, c_under_reset];
+        t.virtual_loss(n_reset, 1.0);
+        t.virtual_loss(c_under_reset, 1.0);
+        let need_opt = t.advance(&mut vis_opt).unwrap();
+        assert!(
+            matches!(need_opt, Need1::Done),
+            "W44A-4: option_value1 on PW chance node must skip NodeValue and finish cleanly"
+        );
+        assert!(
+            (t.nodes[c_under_reset as usize].q() - 0.60).abs() < 1e-6,
+            "W44A-4: PW chance option must preserve parent-POV value 0.60 (no sign flip!)"
+        );
+
+        // 3. `W44A-3`: `reroot` onto a decision child upgrades surviving direct `OfferDraw`
+        //    children with no chance ancestor to `RootWorld`!
+        let mut p_rr = make_pw_params(false);
+        p_rr.c_ch1 = 1.5;
+        p_rr.c_ch = 1.0;
+        let mut t_rr = Tier1::new(st_root.clone(), p_rr);
+        t_rr.run_inflight(&SpellTestEval, 120, 4).unwrap();
+        let w_with_offer = t_rr
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|(_, nd)| {
+                !nd.is_chance
+                    && nd
+                        .children
+                        .iter()
+                        .any(|&c| t_rr.nodes[c as usize].chance_kind == ChanceKind::OfferDraw)
+            })
+            .map(|(i, _)| i as u32)
+            .expect("expected a decision node with at least one OfferDraw child");
+        t_rr.reroot(w_with_offer);
+        assert!(
+            t_rr.nodes[0]
+                .children
+                .iter()
+                .all(|&c| t_rr.nodes[c as usize].chance_kind != ChanceKind::OfferDraw),
+            "W44A-3: reroot must upgrade direct OfferDraw children under new root to RootWorld"
+        );
+        assert!(
+            t_rr.nodes[0]
+                .children
+                .iter()
+                .any(|&c| t_rr.nodes[c as usize].chance_kind == ChanceKind::RootWorld),
+            "W44A-3: upgraded direct children under new root must be RootWorld"
+        );
+
+        // 4. `W44A-5`: `Tier1::new` with `c_ch1 == 0.0 && c_ch > 0.0` still unconditionally
+        //    determinizes Root (zero hidden-opponent leakage into Ply >= 2 OfferDraw!).
+        let mut s_mut = s.clone();
+        s_mut.spells.as_deref_mut().unwrap().cold_mut().deck_seed ^= 0xCAFE_BABE;
+        let mut p_ch2_only = T1Params::default();
+        p_ch2_only.c_ch1 = 0.0;
+        p_ch2_only.c_ch = 1.0;
+        let ta = Tier1::new(StepState::begin(&s, 0x440A_0099), p_ch2_only.clone());
+        let tb = Tier1::new(StepState::begin(&s_mut, 0x440A_0099), p_ch2_only);
+        assert_eq!(
+            ta.nodes[0].state.base.state, tb.nodes[0].state.base.state,
+            "W44A-5: Tier1::new must determinize root whenever c_ch > 0.0 (even when c_ch1 == 0.0)"
+        );
     }
 }
 
