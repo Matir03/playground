@@ -13951,51 +13951,118 @@ impl StepState {
                 if wit_opt.is_some() {
                     precomputed_pcb_witness = wit_opt;
                 }
-                dual_prechecked_feasible = dual_ok;
-                if !dual_ok && precomputed_pcb_witness.is_none() {
-                    let nm = c.pcb_necro_move();
-                    let mut any_ok = false;
-                    for (mask_bit, ctx_opt) in [
-                        (OFFER_MASK_A, c.pcb_ctx_arc().cloned()),
-                        (OFFER_MASK_B, c.pcb_ctx_b_arc().cloned()),
-                    ] {
-                        if (c.offer_alive & mask_bit) == 0 {
-                            continue;
-                        }
-                        let Some(ctx) = ctx_opt else {
-                            continue;
+                if c.pcb_ctx_b().is_none() {
+                    // Narrowed to 1 surviving branch (`OFFER_MASK_A` or `OFFER_MASK_B`) whose
+                    // `PcbCtx` is now in `c.pcb_ctx()`. If `narrow_dual_pcb_after_step` had no
+                    // concrete witness (either `Capped` or warm `PCB_FEAS_CACHE` hit without
+                    // fast-cache witness), run the single-ctx Tier-1 -> escalated -> uncapped path!
+                    if precomputed_pcb_witness.is_none() {
+                        let Some(ctx) = c.pcb_ctx() else {
+                            c.invalid = true;
+                            return (c, false);
                         };
-                        let (v2, w2) = pcb_partial_witness_escalated(&ctx, nm, &c.spec.spawns);
-                        match v2 {
+                        let nm = c.pcb_necro_move();
+                        let (verdict, wit) =
+                            pcb_partial_witness_lazy_tier1(ctx, nm, &c.spec.spawns);
+                        match verdict {
                             PcbFeasVerdict::Feasible => {
-                                any_ok = true;
-                                escalated = true;
-                                if c.pcb_ctx_b().is_none() && w2.has_witness {
-                                    precomputed_pcb_witness = Some(w2);
+                                if wit.has_witness {
+                                    precomputed_pcb_witness = Some(wit);
                                 }
                             }
                             PcbFeasVerdict::Infeasible => {
-                                c.offer_alive &= !mask_bit;
+                                c.invalid = true;
+                                return (c, false);
                             }
                             PcbFeasVerdict::Capped => {
-                                if pcb_feasible_uncapped(&ctx, nm, &c.spec.spawns) {
-                                    any_ok = true;
-                                    escalated = true;
+                                let (v2, w2) =
+                                    pcb_partial_witness_escalated(ctx, nm, &c.spec.spawns);
+                                match v2 {
+                                    PcbFeasVerdict::Feasible => {
+                                        escalated = true;
+                                        if w2.has_witness {
+                                            precomputed_pcb_witness = Some(w2);
+                                        }
+                                    }
+                                    PcbFeasVerdict::Infeasible => {
+                                        c.invalid = true;
+                                        return (c, false);
+                                    }
+                                    PcbFeasVerdict::Capped => {
+                                        if pcb_feasible_uncapped_tri(ctx, nm, &c.spec.spawns)
+                                            == PcbFeasVerdict::Feasible
+                                        {
+                                            escalated = true;
+                                        } else {
+                                            c.invalid = true;
+                                            return (c, false);
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    if !any_ok || c.offer_alive == OFFER_MASK_NONE {
-                        c.invalid = true;
-                        return (c, false);
+                } else {
+                    dual_prechecked_feasible = dual_ok;
+                    if !dual_ok {
+                        let nm = c.pcb_necro_move();
+                        let mut any_ok = false;
+                        let mut wit_a: Option<PcbFastWitness> = None;
+                        let mut wit_b: Option<PcbFastWitness> = None;
+                        for (mask_bit, ctx_opt) in [
+                            (OFFER_MASK_A, c.pcb_ctx_arc().cloned()),
+                            (OFFER_MASK_B, c.pcb_ctx_b_arc().cloned()),
+                        ] {
+                            if (c.offer_alive & mask_bit) == 0 {
+                                continue;
+                            }
+                            let Some(ctx) = ctx_opt else {
+                                continue;
+                            };
+                            let (v2, w2) = pcb_partial_witness_escalated(&ctx, nm, &c.spec.spawns);
+                            match v2 {
+                                PcbFeasVerdict::Feasible => {
+                                    any_ok = true;
+                                    escalated = true;
+                                    if w2.has_witness {
+                                        if mask_bit == OFFER_MASK_A {
+                                            wit_a = Some(w2);
+                                        } else {
+                                            wit_b = Some(w2);
+                                        }
+                                    }
+                                }
+                                PcbFeasVerdict::Infeasible => {
+                                    c.offer_alive &= !mask_bit;
+                                }
+                                PcbFeasVerdict::Capped => {
+                                    match pcb_feasible_uncapped_tri(&ctx, nm, &c.spec.spawns) {
+                                        PcbFeasVerdict::Feasible => {
+                                            any_ok = true;
+                                            escalated = true;
+                                        }
+                                        PcbFeasVerdict::Infeasible => {
+                                            c.offer_alive &= !mask_bit;
+                                        }
+                                        PcbFeasVerdict::Capped => {}
+                                    }
+                                }
+                            }
+                        }
+                        if !any_ok || c.offer_alive == OFFER_MASK_NONE {
+                            c.invalid = true;
+                            return (c, false);
+                        }
+                        if c.offer_alive == OFFER_MASK_A {
+                            c.pc_mut().pcb_ctx_b = None;
+                            precomputed_pcb_witness = wit_a;
+                        } else if c.offer_alive == OFFER_MASK_B {
+                            let pc = c.pc_mut();
+                            pc.pcb_ctx = pc.pcb_ctx_b.take();
+                            precomputed_pcb_witness = wit_b;
+                        }
+                        dual_prechecked_feasible = c.pcb_ctx_b().is_some();
                     }
-                    if c.offer_alive == OFFER_MASK_A {
-                        c.pc_mut().pcb_ctx_b = None;
-                    } else if c.offer_alive == OFFER_MASK_B {
-                        let pc = c.pc_mut();
-                        pc.pcb_ctx = pc.pcb_ctx_b.take();
-                    }
-                    dual_prechecked_feasible = c.pcb_ctx_b().is_some();
                 }
             } else {
                 let Some(ctx) = c.pcb_ctx() else {
@@ -14164,50 +14231,69 @@ impl StepState {
         if cur_nm != NO_MOVE && target_necro_move != cur_nm {
             return None;
         }
-        if cur_nm == NO_MOVE && target_necro_move != NO_MOVE {
-            if ctx.necro_orig == NO_CELL || (target_necro_move as usize) >= N_OFFSETS {
-                return None;
-            }
-            let ni = ctx.necro_idx?;
-            let dst = MOVE_DEST[ctx.necro_orig as usize][target_necro_move as usize];
-            if dst == NO_CELL
-                || !has(ctx.units[ni].reach_0, dst)
-                || target_spawns[dst as usize] != 0
-            {
-                return None;
-            }
-        }
-        let necro_final: Option<u8> = if ctx.necro_pos == NO_CELL {
-            None
-        } else if ctx.necro_in_combat {
-            Some(ctx.necro_pos)
-        } else if ctx.necro_orig != NO_CELL
-            && target_necro_move != NO_MOVE
-            && (target_necro_move as usize) < N_OFFSETS
-        {
-            let ndst = MOVE_DEST[ctx.necro_orig as usize][target_necro_move as usize];
-            (ndst != NO_CELL).then_some(ndst)
-        } else {
-            None
-        };
         for c in 0..NUM_CELLS {
             let cur = self.spec.spawns[c];
-            let want = target_spawns[c];
-            if cur != 0 {
-                if want != cur {
-                    return None;
-                }
-            } else if want != 0 {
-                if !(1..NUM_UNITS as u8).contains(&want)
-                    || !ctx.type_occupied[want as usize]
-                    || !has(ctx.type_allowed_final_bb[want as usize], c as u8)
-                    || has(ctx.e_keep, c as u8)
-                    || necro_final == Some(c as u8)
-                {
-                    return None;
-                }
+            if cur != 0 && target_spawns[c] != cur {
+                return None;
             }
         }
+        let ctx_admits_target = |cx: &PcbCtx| -> bool {
+            if cur_nm == NO_MOVE && target_necro_move != NO_MOVE {
+                if cx.necro_orig == NO_CELL || (target_necro_move as usize) >= N_OFFSETS {
+                    return false;
+                }
+                let Some(ni) = cx.necro_idx else {
+                    return false;
+                };
+                let dst = MOVE_DEST[cx.necro_orig as usize][target_necro_move as usize];
+                if dst == NO_CELL
+                    || !has(cx.units[ni].reach_0, dst)
+                    || target_spawns[dst as usize] != 0
+                {
+                    return false;
+                }
+            }
+            let necro_final: Option<u8> = if cx.necro_pos == NO_CELL {
+                None
+            } else if cx.necro_in_combat {
+                Some(cx.necro_pos)
+            } else if cx.necro_orig != NO_CELL
+                && target_necro_move != NO_MOVE
+                && (target_necro_move as usize) < N_OFFSETS
+            {
+                let ndst = MOVE_DEST[cx.necro_orig as usize][target_necro_move as usize];
+                (ndst != NO_CELL).then_some(ndst)
+            } else {
+                None
+            };
+            for c in 0..NUM_CELLS {
+                if self.spec.spawns[c] == 0 && target_spawns[c] != 0 {
+                    let want = target_spawns[c];
+                    if !(1..NUM_UNITS as u8).contains(&want)
+                        || !cx.type_occupied[want as usize]
+                        || !has(cx.type_allowed_final_bb[want as usize], c as u8)
+                        || has(cx.e_keep, c as u8)
+                        || necro_final == Some(c as u8)
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        let (admit_a, admit_b) = if let Some(ctx_b) = self.pcb_ctx_b() {
+            let ok_a = (self.offer_alive & OFFER_MASK_A) != 0 && ctx_admits_target(ctx);
+            let ok_b = (self.offer_alive & OFFER_MASK_B) != 0 && ctx_admits_target(ctx_b);
+            if !ok_a && !ok_b {
+                return None;
+            }
+            (ok_a, ok_b)
+        } else {
+            if !ctx_admits_target(ctx) {
+                return None;
+            }
+            (true, false)
+        };
         let mut c = self.child_raw_pooled_arc(self.witness.clone());
         c.spec.spawns = *target_spawns;
         if ctx.necro_orig != NO_CELL && target_necro_move != NO_MOVE {
@@ -14219,12 +14305,138 @@ impl StepState {
                 return None;
             }
             c.settle_with_mode(true, false, None);
-        } else if c.pcb_ctx_b().is_some() {
-            let (wit_opt, dual_ok) = c.narrow_dual_pcb_after_step(false);
-            if c.invalid {
+        } else if let (Some(ctx_a_arc), Some(ctx_b_arc)) =
+            (c.pcb_ctx_arc().cloned(), c.pcb_ctx_b_arc().cloned())
+        {
+            let mut any_feas = false;
+            let mut wit_a: Option<PcbFastWitness> = None;
+            let mut wit_b: Option<PcbFastWitness> = None;
+            let mut capped_ctxs: [Option<Arc<PcbCtx>>; 2] = [None, None];
+            let mut n_capped = 0usize;
+            for (mask_bit, admitted, cx_arc) in [
+                (OFFER_MASK_A, admit_a, ctx_a_arc),
+                (OFFER_MASK_B, admit_b, ctx_b_arc),
+            ] {
+                if (c.offer_alive & mask_bit) == 0 {
+                    continue;
+                }
+                if !admitted {
+                    c.offer_alive &= !mask_bit;
+                    continue;
+                }
+                let (v1, w1) =
+                    pcb_partial_witness_lazy_tier1(&cx_arc, target_necro_move, target_spawns);
+                #[cfg(test)]
+                let v1 = if TEST_FORCE_PCB_JUMP_CAPPED.with(Cell::get) {
+                    PcbFeasVerdict::Capped
+                } else {
+                    v1
+                };
+                match v1 {
+                    PcbFeasVerdict::Feasible => {
+                        any_feas = true;
+                        if w1.has_witness {
+                            if mask_bit == OFFER_MASK_A {
+                                wit_a = Some(w1);
+                            } else {
+                                wit_b = Some(w1);
+                            }
+                        }
+                    }
+                    PcbFeasVerdict::Infeasible => {
+                        c.offer_alive &= !mask_bit;
+                    }
+                    PcbFeasVerdict::Capped => {
+                        let (v2, w2) = pcb_partial_witness_escalated(
+                            &cx_arc,
+                            target_necro_move,
+                            target_spawns,
+                        );
+                        #[cfg(test)]
+                        let v2 = if TEST_FORCE_PCB_JUMP_CAPPED.with(Cell::get) {
+                            PcbFeasVerdict::Capped
+                        } else {
+                            v2
+                        };
+                        match v2 {
+                            PcbFeasVerdict::Feasible => {
+                                any_feas = true;
+                                if w2.has_witness {
+                                    if mask_bit == OFFER_MASK_A {
+                                        wit_a = Some(w2);
+                                    } else {
+                                        wit_b = Some(w2);
+                                    }
+                                }
+                            }
+                            PcbFeasVerdict::Infeasible => {
+                                c.offer_alive &= !mask_bit;
+                            }
+                            PcbFeasVerdict::Capped => {
+                                let vu = pcb_feasible_uncapped_tri(
+                                    &cx_arc,
+                                    target_necro_move,
+                                    target_spawns,
+                                );
+                                #[cfg(test)]
+                                let vu = if TEST_FORCE_PCB_JUMP_CAPPED.with(Cell::get) {
+                                    PcbFeasVerdict::Capped
+                                } else {
+                                    vu
+                                };
+                                match vu {
+                                    PcbFeasVerdict::Feasible => {
+                                        any_feas = true;
+                                    }
+                                    PcbFeasVerdict::Infeasible => {
+                                        c.offer_alive &= !mask_bit;
+                                    }
+                                    PcbFeasVerdict::Capped => {
+                                        capped_ctxs[n_capped] = Some(cx_arc);
+                                        n_capped += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if c.offer_alive == OFFER_MASK_NONE {
                 return None;
             }
-            c.settle_with_mode_ex(true, true, wit_opt, witness.is_some(), false, dual_ok);
+            if c.offer_alive == OFFER_MASK_A {
+                c.pc_mut().pcb_ctx_b = None;
+            } else if c.offer_alive == OFFER_MASK_B {
+                let pc = c.pc_mut();
+                pc.pcb_ctx = pc.pcb_ctx_b.take();
+            }
+            if any_feas {
+                let precomputed = if c.offer_alive == OFFER_MASK_A {
+                    wit_a
+                } else if c.offer_alive == OFFER_MASK_B {
+                    wit_b
+                } else {
+                    None
+                };
+                let dual_ok = c.pcb_ctx_b().is_some();
+                c.settle_with_mode_ex(true, true, precomputed, false, false, dual_ok);
+            } else {
+                let Some(w) = witness else {
+                    return None;
+                };
+                let certified = capped_ctxs[..n_capped].iter().flatten().any(|cx| {
+                    self.verify_pcb_witness_certifies_target(
+                        cx,
+                        target_necro_move,
+                        target_spawns,
+                        w,
+                    )
+                });
+                if !certified {
+                    return None;
+                }
+                c.settle_with_mode_ex(true, true, None, true, false, false);
+            }
         } else {
             let (verdict, wit) =
                 pcb_partial_witness_lazy_tier1(ctx, target_necro_move, target_spawns);
@@ -47388,6 +47600,7 @@ mod w36_t2_tests {
         terrain_clear_masks, tl_undec_reason_snapshot, Exact, FateSpellHallNodeCtx,
         LazyPcbPrecheck, MoveSpellRelaxedCtx, NodeOptCtx, SpellBudget, Stage, StepState,
         CS_DONE_CHOICE, EXACT_CACHE, FC_POST_CACHE, KR_MEMO, PCB_DONE_CHOICE,
+        TEST_FORCE_PCB_JUMP_CAPPED,
     };
     use crate::bitboard::{bit, cells, has};
     use crate::direct_spell_dp::{
@@ -47404,10 +47617,11 @@ mod w36_t2_tests {
     use crate::legal::{DestCommit, Fate, Query};
     use crate::map::{dist, idx, NUM_CELLS};
     use crate::pcb::{
-        clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache, pcb_enumerate_pareto,
-        pcb_feasible_complete_checked, pcb_feasible_tri, pcb_feasible_uncapped_tri,
-        pcb_partial_witness_escalated, pcb_partial_witness_lazy_tier1, pcb_realize_to_moves,
-        PcbCtx, PcbFeasVerdict,
+        clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache,
+        insert_pcb_feas_cache_for_test, insert_pcb_feas_cache_tier1_capped_for_test,
+        pcb_enumerate_pareto, pcb_feasible_complete_checked, pcb_feasible_tri,
+        pcb_feasible_uncapped_tri, pcb_partial_witness_escalated, pcb_partial_witness_lazy_tier1,
+        pcb_realize_to_moves, PcbCtx, PcbFeasVerdict,
     };
     use crate::sat::{
         clear_pareto_memo, clear_sat_lru_caches, enumerate_combat_pareto, has_combat_spells,
@@ -48404,6 +48618,154 @@ mod w36_t2_tests {
         );
         eprintln!(
             "[w45_pcb_soundness] checked={checked} infeas_verified={infeas_verified} complete_realized={complete_realized}"
+        );
+    }
+
+    /// Wave 45 `W45-2` & `W45-3` regression (`#1785`/`#1786`/`#1787`):
+    /// - `W45-3`: `spell_child_pooled_pcb_exact` on a dual-PCB parent (`turn=17`, `OFFER_MASK_BOTH`)
+    ///   when narrowing to `OFFER_MASK_B` MUST NOT kill the child when:
+    ///   (a) `ctx_b` is a warm `PCB_FEAS_CACHE` `Feasible` hit with empty `PCB_FAST_CACHE`
+    ///       (`wb.has_witness == false`, warm == cold parity), OR
+    ///   (b) `ctx_a` is `Infeasible` and `ctx_b` is Tier-1 `Capped` (seeded in `PCB_FEAS_CACHE`
+    ///       at level 0) while Tier-2 escalated proves `ctx_b` `Feasible`.
+    /// - `W45-2`: `jump_pcb_target_pooled_with_witness` on a dual-PCB parent:
+    ///   (2a) admits a `ctx_b`-only target outside `ctx_a`'s `type_allowed_final_bb` and narrows
+    ///        to `OFFER_MASK_B` (no `T2 unreachable`),
+    ///   (2b) escalates `(Capped, Capped)` rather than killing without escalation, and
+    ///   (2c) under `TEST_FORCE_PCB_JUMP_CAPPED`, rejects an unverified bogus `TurnSpec` witness
+    ///        (returning `None`) instead of blindly accepting `witness.is_some()`.
+    #[test]
+    fn w45_2_and_3_dual_pcb_exact_narrow_to_b_and_jump_regressions() {
+        struct LazyGuard(Option<bool>);
+        impl Drop for LazyGuard {
+            fn drop(&mut self) {
+                set_lazy_witness_test_override(self.0);
+                TEST_FORCE_PCB_JUMP_CAPPED.with(|c| c.set(false));
+            }
+        }
+        let _guard = LazyGuard(set_lazy_witness_test_override(Some(true)));
+
+        let base = decode_hex_state(GENS29_TURN17_HEX);
+        let mut pcb_st = StepState::begin(&base, 0);
+        for _ in 0..128 {
+            if pcb_st.stage == Stage::PostCombatBoard {
+                break;
+            }
+            if pcb_st.stage.is_joint_stage() {
+                let opts = pcb_st.spell_options_lazy();
+                let &(ch, cell) = opts
+                    .iter()
+                    .find(|&&(c, _)| pcb_st.stage == Stage::CombatSpells && c == CS_DONE_CHOICE)
+                    .unwrap_or(&opts[0]);
+                pcb_st = (*pcb_st.spell_child_pooled(ch, cell)).clone();
+            } else {
+                let opts = pcb_st.options();
+                let &ch = opts
+                    .iter()
+                    .find(|&&c| pcb_st.stage == Stage::Fates && c == TARGET_STAY)
+                    .unwrap_or(&opts[0]);
+                pcb_st = pcb_st.child(ch);
+            }
+        }
+        assert_eq!(pcb_st.stage, Stage::PostCombatBoard);
+        assert_eq!(pcb_st.offer_alive, OFFER_MASK_BOTH);
+        let ctx_a = pcb_st.pcb_ctx().expect("ctx_a");
+        let ctx_b = pcb_st.pcb_ctx_b().expect("ctx_b");
+
+        // Find a real `(ch, cell)` where `ctx_a` is `Infeasible` and `ctx_b` is `Feasible`
+        // (and check if any lies strictly outside `ctx_a.type_allowed_final_bb`, i.e. W45-2a!).
+        let opts = pcb_st.spell_options_lazy();
+        let mut a_infeas_b_feas: Option<(u8, u8)> = None;
+        let mut b_only_allowed: Option<(u8, u8)> = None;
+        for &(ch, cell) in &opts {
+            if ch == PCB_DONE_CHOICE || !(1..26).contains(&ch) {
+                continue;
+            }
+            let mut sp = pcb_st.spec.spawns;
+            sp[cell as usize] = ch;
+            clear_pcb_feas_cache();
+            clear_pcb_fast_cache();
+            let va = pcb_partial_witness_lazy_tier1(ctx_a, pcb_st.pcb_necro_move(), &sp).0;
+            let vb = pcb_partial_witness_lazy_tier1(ctx_b, pcb_st.pcb_necro_move(), &sp).0;
+            if va == PcbFeasVerdict::Infeasible && vb == PcbFeasVerdict::Feasible {
+                if a_infeas_b_feas.is_none() {
+                    a_infeas_b_feas = Some((ch, cell));
+                }
+                if !has(ctx_a.type_allowed_final_bb[ch as usize], cell)
+                    && has(ctx_b.type_allowed_final_bb[ch as usize], cell)
+                {
+                    b_only_allowed = Some((ch, cell));
+                    break;
+                }
+            }
+        }
+        let (ch_b, cell_b) = b_only_allowed
+            .or(a_infeas_b_feas)
+            .expect("turn17 dual-PCB must have an A=Infeasible, B=Feasible option");
+        let mut sp_b = pcb_st.spec.spawns;
+        sp_b[cell_b as usize] = ch_b;
+        let nm = pcb_st.pcb_necro_move();
+
+        // W45-3 (warm tier1_feas hit with NO fast-cache witness -> wb.has_witness == false):
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        insert_pcb_feas_cache_for_test(ctx_a, nm, &sp_b, false, PcbFeasVerdict::Infeasible);
+        insert_pcb_feas_cache_for_test(ctx_b, nm, &sp_b, false, PcbFeasVerdict::Feasible);
+        let (c_warm, _) = pcb_st.spell_child_pooled_pcb_exact(ch_b, cell_b);
+        assert!(
+            !c_warm.invalid,
+            "W45-3: warm (A=Infeasible, B=Feasible[no fast witness]) must NOT kill child"
+        );
+        assert_eq!(c_warm.offer_alive, OFFER_MASK_B);
+        assert!(c_warm.pcb_ctx_b().is_none());
+
+        // W45-3 (A=Infeasible, B=Capped at Tier-1 -> must escalate B to Feasible!):
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        insert_pcb_feas_cache_for_test(ctx_a, nm, &sp_b, false, PcbFeasVerdict::Infeasible);
+        insert_pcb_feas_cache_tier1_capped_for_test(ctx_b, nm, &sp_b);
+        let (c_esc, esc_flag) = pcb_st.spell_child_pooled_pcb_exact(ch_b, cell_b);
+        assert!(
+            !c_esc.invalid && esc_flag,
+            "W45-3: (A=Infeasible, B=Capped) must escalate surviving B ctx to Feasible"
+        );
+        assert_eq!(c_esc.offer_alive, OFFER_MASK_B);
+        assert!(c_esc.pcb_ctx_b().is_none());
+
+        // W45-2a: dual jump to a `ctx_b`-only target (`!ctx_a.type_allowed_final_bb`) succeeds
+        // and narrows to `OFFER_MASK_B`.
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        let jumped = pcb_st
+            .jump_pcb_target_pooled_with_witness(nm, &sp_b, false, None)
+            .expect("W45-2a: dual jump to ctx_b-only target must succeed");
+        assert!(!jumped.invalid);
+        assert_eq!(jumped.offer_alive, OFFER_MASK_B);
+        assert!(jumped.pcb_ctx_b().is_none());
+
+        // W45-2b: dual jump with Tier-1 (Capped, Capped) and `witness=None` escalates cleanly
+        // to `Feasible` rather than dying on Tier-1 Capped!
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        insert_pcb_feas_cache_tier1_capped_for_test(ctx_a, nm, &sp_b);
+        insert_pcb_feas_cache_tier1_capped_for_test(ctx_b, nm, &sp_b);
+        let jumped_esc = pcb_st
+            .jump_pcb_target_pooled_with_witness(nm, &sp_b, false, None)
+            .expect("W45-2b: dual jump on Tier-1 (Capped, Capped) must escalate to Feasible");
+        assert!(!jumped_esc.invalid);
+        assert_eq!(jumped_esc.offer_alive, OFFER_MASK_B);
+
+        // W45-2c: under `TEST_FORCE_PCB_JUMP_CAPPED`, an unverified bogus `TurnSpec` witness
+        // MUST be rejected (`None`), NEVER blindly certified just because `witness.is_some()`!
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        let bogus_wit = TurnSpec::default();
+        TEST_FORCE_PCB_JUMP_CAPPED.with(|c| c.set(true));
+        let rejected = pcb_st.jump_pcb_target_pooled_with_witness(nm, &sp_b, false, Some(&bogus_wit));
+        TEST_FORCE_PCB_JUMP_CAPPED.with(|c| c.set(false));
+        assert!(
+            rejected.is_none(),
+            "W45-2c: dual jump under Capped must reject unverified bogus witness"
         );
     }
 

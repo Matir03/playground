@@ -24901,25 +24901,42 @@ impl Lattice {
                 return Ok(Some(done_k));
             }
             self.ensure_state(n);
-            if let Some(ctx) = self.nodes[n as usize].state().pcb_ctx() {
+            {
                 let st = self.nodes[n as usize].state();
-                if pcb_feasible_cached_lookup(ctx, st.pcb_necro_move(), &st.spec.spawns, false)
-                    == Some(PcbFeasVerdict::Infeasible)
-                {
-                    if any_taken_drop {
-                        self.taken_nodes.insert(n);
+                if let Some(ctx) = st.pcb_ctx() {
+                    let all_infeas = if let Some(ctx_b) = st.pcb_ctx_b() {
+                        let nm = st.pcb_necro_move();
+                        let a_infeas = (st.offer_alive & OFFER_MASK_A) == 0
+                            || pcb_feasible_cached_lookup(ctx, nm, &st.spec.spawns, false)
+                                == Some(PcbFeasVerdict::Infeasible);
+                        let b_infeas = (st.offer_alive & OFFER_MASK_B) == 0
+                            || pcb_feasible_cached_lookup(ctx_b, nm, &st.spec.spawns, false)
+                                == Some(PcbFeasVerdict::Infeasible);
+                        a_infeas && b_infeas
+                    } else {
+                        pcb_feasible_cached_lookup(ctx, st.pcb_necro_move(), &st.spec.spawns, false)
+                            == Some(PcbFeasVerdict::Infeasible)
+                    };
+                    if all_infeas {
+                        if any_taken_drop {
+                            self.taken_nodes.insert(n);
+                        }
+                        self.no_nogood = Some(n);
+                        return Ok(None);
                     }
-                    self.no_nogood = Some(n);
-                    return Ok(None);
                 }
             }
             let p_key = self.nodes[n as usize].key;
             let p_cs_id = self.nodes[n as usize].cs_id;
             let p_pk_opt = self.node_pcb_key(n);
-            let p_pcb_info = self.nodes[n as usize]
-                .state()
-                .pcb_ctx()
-                .map(|ctx| (ctx.ctx_id(), self.nodes[n as usize].state().pcb_necro_move()));
+            let p_pcb_info = {
+                let st = self.nodes[n as usize].state();
+                if st.pcb_ctx_b().is_none() {
+                    st.pcb_ctx().map(|ctx| (ctx.ctx_id(), st.pcb_necro_move()))
+                } else {
+                    None
+                }
+            };
 
             // When no live `PCB_DONE_CHOICE` is available (incomplete post-combat board or
             // `PCB_DONE_CHOICE` already dead/taken), follow a concrete witness plan's completion
@@ -24957,17 +24974,57 @@ impl Lattice {
                 let witness_steps = if should_probe {
                     self.pcb_witness_probe_bb.insert(n, dead_necro_bb);
                     let st = self.nodes[n as usize].state();
-                    st.pcb_ctx().map(|ctx| {
-                        (
-                            ctx.necro_orig,
-                            pcb_witness_completion_steps(
-                                ctx,
-                                st.pcb_necro_move(),
-                                &st.spec.spawns,
-                                dead_necro_bb,
-                            ),
-                        )
-                    })
+                    if let Some(ctx_b) = st.pcb_ctx_b() {
+                        st.pcb_ctx().map(|ctx_a| {
+                            let nm = st.pcb_necro_move();
+                            let sa = if (st.offer_alive & OFFER_MASK_A) != 0 {
+                                pcb_witness_completion_steps(
+                                    ctx_a,
+                                    nm,
+                                    &st.spec.spawns,
+                                    dead_necro_bb,
+                                )
+                            } else {
+                                PcbWitnessSteps::ProvenInfeasible
+                            };
+                            let combined = match sa {
+                                PcbWitnessSteps::Steps { .. } => sa,
+                                _ => {
+                                    let sb = if (st.offer_alive & OFFER_MASK_B) != 0 {
+                                        pcb_witness_completion_steps(
+                                            ctx_b,
+                                            nm,
+                                            &st.spec.spawns,
+                                            dead_necro_bb,
+                                        )
+                                    } else {
+                                        PcbWitnessSteps::ProvenInfeasible
+                                    };
+                                    match (sa, sb) {
+                                        (_, s @ PcbWitnessSteps::Steps { .. }) => s,
+                                        (
+                                            PcbWitnessSteps::ProvenInfeasible,
+                                            PcbWitnessSteps::ProvenInfeasible,
+                                        ) => PcbWitnessSteps::ProvenInfeasible,
+                                        _ => PcbWitnessSteps::Capped,
+                                    }
+                                }
+                            };
+                            (ctx_a.necro_orig, combined)
+                        })
+                    } else {
+                        st.pcb_ctx().map(|ctx| {
+                            (
+                                ctx.necro_orig,
+                                pcb_witness_completion_steps(
+                                    ctx,
+                                    st.pcb_necro_move(),
+                                    &st.spec.spawns,
+                                    dead_necro_bb,
+                                ),
+                            )
+                        })
+                    }
                 } else {
                     None
                 };
@@ -28372,7 +28429,11 @@ impl Lattice {
         let p_key = self.nodes[p as usize].key;
         let p_pcb_info = if kid.choice != PCB_DONE_CHOICE {
             let pst = self.nodes[p as usize].state();
-            pst.pcb_ctx().map(|ctx| (ctx.ctx_id(), pst.pcb_necro_move()))
+            if pst.pcb_ctx_b().is_none() {
+                pst.pcb_ctx().map(|ctx| (ctx.ctx_id(), pst.pcb_necro_move()))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -61270,7 +61331,8 @@ mod w45_dual_pcb_tests {
     };
     use crate::game::{Minions, MinionsState};
     use crate::pcb::{
-        clear_pcb_fast_cache, clear_pcb_feas_cache, pcb_partial_witness_lazy_tier1, PcbFeasVerdict,
+        clear_pcb_fast_cache, clear_pcb_feas_cache, insert_pcb_feas_cache_for_test,
+        pcb_partial_witness_lazy_tier1, PcbFeasVerdict,
     };
     use crate::spells::{OFFER_MASK_B, OFFER_MASK_BOTH};
     use crate::steps::{
@@ -61427,6 +61489,93 @@ mod w45_dual_pcb_tests {
         );
         eprintln!(
             "[w45_dual_worker] parents={dual_parents} kids={kids_checked} a_infeas_b_feas={ctx_a_infeas_ctx_b_feas}"
+        );
+    }
+
+    /// Wave 45 `W45-4` regression (`#1786`/`#1787`):
+    /// Verifies that on a dual-PCB node (`pcb_ctx_b.is_some()`, `offer_alive == OFFER_MASK_BOTH`),
+    /// `reach_pcb_child` (4c) and `pick_pcb_backtrack_kid` (4a cached `Infeasible` check, 4b
+    /// `pcb_witness_completion_steps` probe, 4c `p_pcb_info` nogood check) NEVER kill the node or
+    /// prune a `ctx_b`-feasible kid because `ctx_a` was cached `Infeasible` or had a `ctx_a` nogood!
+    #[test]
+    fn w45_4_dual_pcb_backtrack_and_reach_never_killed_by_ctx_a_infeas_or_nogood() {
+        struct LazyGuard(Option<bool>);
+        impl Drop for LazyGuard {
+            fn drop(&mut self) {
+                set_lazy_witness_test_override(self.0);
+            }
+        }
+        let _lazy_guard = LazyGuard(set_lazy_witness_test_override(Some(true)));
+
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        clear_pcb_done_memo();
+        let pcb_st = reach_dual_pcb(GENS29_TURN17_HEX);
+        assert!(pcb_st.pcb_ctx_b().is_some());
+        assert_eq!(pcb_st.offer_alive, OFFER_MASK_BOTH);
+
+        let mut lat = Lattice::new_unpooled(pcb_st.clone()).expect("lat");
+        lat.prepare(0).expect("prep");
+        let ctx_a = pcb_st.pcb_ctx().expect("ctx_a");
+        let ctx_b = pcb_st.pcb_ctx_b().expect("ctx_b");
+        let nm = pcb_st.pcb_necro_move();
+
+        // Find a kid where `ctx_a` is `Infeasible` and `ctx_b` is `Feasible`.
+        let mut target_k = None;
+        for k in 0..lat.nodes[0].kids.len() {
+            let kid = lat.nodes[0].kids[k];
+            if kid.choice == PCB_DONE_CHOICE || !(1..26).contains(&kid.choice) {
+                continue;
+            }
+            let mut sp = pcb_st.spec.spawns;
+            sp[kid.cell as usize] = kid.choice;
+            let va = pcb_partial_witness_lazy_tier1(ctx_a, nm, &sp).0;
+            let vb = pcb_partial_witness_lazy_tier1(ctx_b, nm, &sp).0;
+            if va == PcbFeasVerdict::Infeasible && vb == PcbFeasVerdict::Feasible {
+                target_k = Some((k, kid));
+                break;
+            }
+        }
+        let (k_b, kid_b) = target_k.expect("turn17 dual-PCB must have an A=Infeasible, B=Feasible kid");
+
+        // 4c: Record `(ctx_a.ctx_id(), kid_b)` in `pcb_exact_infeas` + `pcb_nogoods` (simulating a
+        // narrowed-to-A sibling/descendant recording a ctx_a nogood!). `reach_pcb_child` MUST still
+        // materialize a live child narrowed to `OFFER_MASK_B`!
+        lat.record_pcb_exact_infeas(0, ctx_a.ctx_id(), nm, kid_b.choice, kid_b.cell);
+        let reached = lat
+            .reach_pcb_child(0, k_b)
+            .expect("W45-4c: reach_pcb_child must succeed");
+        assert_ne!(
+            reached, NONE,
+            "W45-4c: ctx_a nogood must NOT drop ctx_b-feasible dual-PCB kid"
+        );
+        assert_ne!(
+            reached, lat.dead_stub,
+            "W45-4c: ctx_a nogood must NOT turn ctx_b-feasible dual-PCB kid into dead_stub"
+        );
+        assert_eq!(lat.nodes[reached as usize].kind, Kind::Inner);
+        assert_eq!(lat.nodes[reached as usize].state().offer_alive, OFFER_MASK_B);
+
+        // 4a & 4b: On a dual-PCB node where `PCB_DONE_CHOICE` is dead and `ctx_a` is warm-cached
+        // `Infeasible` (so both 4a cached lookup AND 4b `pcb_witness_completion_steps(ctx_a)` return
+        // `Infeasible` / `ProvenInfeasible`) while `ctx_b` is `Feasible`, `pick_pcb_backtrack_kid`
+        // MUST return `Ok(Some(_))`, NEVER killing the node (`Ok(None)`)!
+        let mut lat_bt = Lattice::new_unpooled(pcb_st.clone()).expect("lat_bt");
+        lat_bt.prepare(0).expect("prep bt");
+        for k in 0..lat_bt.nodes[0].kids.len() {
+            if lat_bt.nodes[0].kids[k].choice == PCB_DONE_CHOICE {
+                lat_bt.nodes[0].kids[k].dead = true;
+            }
+        }
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        insert_pcb_feas_cache_for_test(ctx_a, nm, &pcb_st.spec.spawns, false, PcbFeasVerdict::Infeasible);
+        let picked = lat_bt
+            .follow_kid_inner(0, 1.5, 1, 0)
+            .expect("follow_kid_inner");
+        assert!(
+            picked.is_some(),
+            "W45-4a/4b: ctx_a cached Infeasible / ProvenInfeasible must NOT kill dual-PCB node when ctx_b is alive & Feasible"
         );
     }
 }
