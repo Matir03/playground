@@ -508,6 +508,22 @@ impl PcbCtx {
         out
     }
 
+    /// Effective Cat-3 budget after collapsing `c_retreat` to `0` when no non-Necro, non-forced-stay
+    /// friendly unit on `s_cs` has `attacked == true`.
+    #[inline]
+    pub fn effective_budget(&self) -> Cat3Budget {
+        let mut b = self.budget;
+        if b.c_retreat > 0
+            && !self
+                .units
+                .iter()
+                .any(|u| !u.is_necro && u.attacked && !u.forced_stay)
+        {
+            b.c_retreat = 0;
+        }
+        b
+    }
+
     /// Monotonic context identifier used to safely key caches and downward-monotone PCB pruning.
     #[inline]
     pub fn ctx_id(&self) -> u64 {
@@ -20788,6 +20804,7 @@ fn solve_zero_portal_fixed_inner<'pr>(
         Some(pr) => pr.sols,
         None => &[],
     };
+    let eff_budget = ctx.effective_budget();
     let zero_cat3_fast = !ctx.budget.has_any_usable_cat3() && !full_pareto;
     let p0_weights = MatchWeights::default_fast(ctx.budget.c_repo);
     let mut p0_slots = [SolSlot::Owned(0); NUM_UNITS];
@@ -21513,6 +21530,7 @@ fn solve_zero_portal_fixed_inner<'pr>(
 
     // Only build secondary weight profiles and per-type Pareto fronts if Profile 0 failed or `full_pareto`.
     let mut profiles = build_weight_profiles(ctx, full_pareto);
+    let mut prof_truncated = false;
     if is_refined {
         let keep = if full_pareto {
             4
@@ -21526,7 +21544,7 @@ fn solve_zero_portal_fixed_inner<'pr>(
             3
         };
         if profiles.len() > keep {
-            *capped = true;
+            prof_truncated = true;
             profiles.truncate(keep);
         }
     }
@@ -21637,7 +21655,10 @@ fn solve_zero_portal_fixed_inner<'pr>(
             n_lb_checks += 1;
         }
 
-        let max_repo_cap = ctx.budget.c_repo;
+        let max_repo_cap = ctx
+            .budget
+            .c_repo
+            .min(ctx.budget.phi_budget.saturating_sub(n_spawn_cards));
         let max_lb_checks = n_lb_checks.min(2);
         let lb_subsolve_floor = *rem_subsolves / 2;
         for &chk in &lb_checks[..max_lb_checks] {
@@ -21924,6 +21945,100 @@ fn solve_zero_portal_fixed_inner<'pr>(
                     };
                 }
                 let sub_refs = &sub_refs_arr[..sub_done];
+                // Exact 2D `(gold, repo)` knapsack lower-bound proof when `ExactLbCheck::Gold`
+                // alone summed `<= money_0` only because multiple active types independently
+                // relied on the shared `Reposition` budget (`sum_repo > max_repo_cap`).
+                if matches!(chk, ExactLbCheck::Gold)
+                    && eff_budget.c_retreat == 0
+                    && (1..=3).contains(&max_repo_cap)
+                {
+                    let sum_repo_gold: u8 = sub_refs
+                        .iter()
+                        .fold(0u8, |a, ts| a.saturating_add(ts.repo_steps));
+                    if sum_repo_gold > max_repo_cap {
+                        let r_cap = max_repo_cap as usize;
+                        let mut dp = [u16::MAX; 4];
+                        dp[0] = 0;
+                        let mut dp_complete = true;
+                        for (ord_i, &ti_u8) in eval_order[..ord_len].iter().enumerate() {
+                            let ut = active_types[ti_u8 as usize];
+                            let ts_full = sub_refs[ord_i];
+                            let mut g_t = [u16::MAX; 4];
+                            let r_full = (ts_full.repo_steps as usize).min(r_cap);
+                            for r in r_full..=r_cap {
+                                g_t[r] = ts_full.gold_spent;
+                            }
+                            if r_full > 0 {
+                                let ns_empty = groups.s_slice(ut).is_empty();
+                                for r in 0..r_full {
+                                    if !ns_empty {
+                                        if *rem_subsolves == 0 {
+                                            dp_complete = false;
+                                            break;
+                                        }
+                                        *rem_subsolves -= 1;
+                                    }
+                                    let wr = MatchWeights::exact_min_gold(r as u8);
+                                    if let Some(ts_r) = solve_single_type(
+                                        ctx,
+                                        ut,
+                                        groups.w_slice(ut),
+                                        groups.s_slice(ut),
+                                        &cover,
+                                        spawn_grant_mask,
+                                        fixed_pos,
+                                        opt_reach,
+                                        &local_pinned,
+                                        perm_occ,
+                                        s_mask_all,
+                                        is_complete,
+                                        &wr,
+                                        &mut scratch.mcmf,
+                                        &mut scratch.type_sol_cache,
+                                    ) {
+                                        g_t[r] = ts_r.gold_spent;
+                                    }
+                                }
+                                if !dp_complete {
+                                    break;
+                                }
+                            }
+                            let mut next = [u16::MAX; 4];
+                            for used in 0..=r_cap {
+                                if dp[used] == u16::MAX {
+                                    continue;
+                                }
+                                for add in 0..=(r_cap - used) {
+                                    if g_t[add] == u16::MAX {
+                                        continue;
+                                    }
+                                    let v = dp[used].saturating_add(g_t[add]);
+                                    if v < next[used + add] {
+                                        next[used + add] = v;
+                                    }
+                                }
+                            }
+                            dp = next;
+                        }
+                        if dp_complete {
+                            let best_joint =
+                                dp[..=r_cap].iter().copied().min().unwrap_or(u16::MAX);
+                            if best_joint > ctx.money_0 {
+                                if let Some(cc) = save_cross_cache {
+                                    cc.store(
+                                        cover,
+                                        perm_occ,
+                                        local_pinned,
+                                        p0_refs,
+                                        p0_sol_pos,
+                                        local_multi,
+                                    );
+                                }
+                                return false;
+                            }
+                        }
+                    }
+                }
                 if sols_within_budget(ctx, spawn_grant_mask, sub_refs) {
                     match build_and_compile_plans(
                         ctx,
@@ -21956,6 +22071,9 @@ fn solve_zero_portal_fixed_inner<'pr>(
                 }
             }
         }
+    }
+    if prof_truncated {
+        *capped = true;
     }
     for (prof_off, &(kind, ref prof)) in profiles.as_slice()[1..].iter().enumerate() {
         if *rem_subsolves == 0 {
@@ -42529,11 +42647,14 @@ mod tests {
                     }
                 }
                 // Independent frozen `3bf4fdb` reference 2D `(gold, repo)` knapsack lower bound
-                // when `c_retreat == 0` and `1 <= max_repo_cap <= 3` (mirrors W42 `zero_portal_union_cover_possible`).
-                let max_repo_cap = ctx.budget.c_repo.min(ctx.budget.phi_budget);
+                // when `effective_budget().c_retreat == 0` and `1 <= max_repo_cap <= 3`.
+                let max_repo_cap = ctx
+                    .budget
+                    .c_repo
+                    .min(ctx.budget.phi_budget.saturating_sub(mask.count_ones() as u8));
                 if ctx.allow_spawn
                     && ctx.money_0 < u16::MAX
-                    && ctx.budget.c_retreat == 0
+                    && ctx.effective_budget().c_retreat == 0
                     && (1..=3).contains(&max_repo_cap)
                 {
                     let r_cap = max_repo_cap as usize;
