@@ -25,3 +25,4 @@ import MinionsRealize.SpellAlgorithmComplexity
 import MinionsRealize.SpellAmortizedComplexity
 import MinionsRealize.SpellPartialAmortized
 import MinionsRealize.SpellDeferredOffer
+import MinionsRealize.SpellChancePW
