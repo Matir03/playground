@@ -7536,6 +7536,21 @@ fn disp_tier3_search_uncached(
                     }
                     return None;
                 }
+                // W43A-R2: even when `!ta && !tb`, picking `oa` (`idx = 0`) supplies `+1` hand-size
+                // collateral for mana-debt displacement casts (e.g. `mana = 0`, `hand = {Trap}`,
+                // `offered = (Shield, Terraform)`). `try_verify_plan` tries unpicked replay first
+                // before prepending `PickSpell(0)`, so zero spurious picks are emitted otherwise.
+                let pick_mv = MinionsMove::PickSpell { idx: 0 };
+                let mut s0 = root.base.clone();
+                s0.apply_in_place(&pick_mv);
+                return disp_tier3_search_uncached_on_base(
+                    root,
+                    &s0,
+                    Some(pick_mv),
+                    q,
+                    skip_zero_disp,
+                    scratch,
+                );
             }
         }
     }

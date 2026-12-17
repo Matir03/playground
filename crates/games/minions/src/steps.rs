@@ -557,6 +557,43 @@ struct ExtractedCombatSpends {
     extra: CombatPlanExtra,
 }
 
+/// W43A-R3: exact post-combat board compatibility predicate before merging two offer branches
+/// onto a single `s_cs` `CombatParetoState` (rejects mismatches in surviving damage, friendly
+/// `MOVED | EXHAUSTED`, terrains, blockades, unit durations, scores, reset state, money, or
+/// reinforcements; `ATTACKED` is allowed to differ because `attacked_union` unions it).
+fn post_combat_boards_merge_compatible(a: &MinionsState, b: &MinionsState) -> bool {
+    if a.cells != b.cells
+        || a.winner != b.winner
+        || a.scores != b.scores
+        || a.post_reset_same_turn != b.post_reset_same_turn
+        || a.money != b.money
+        || a.reinforcements != b.reinforcements
+    {
+        return false;
+    }
+    for c in cells(a.side_bb(1)) {
+        if a.damage_on(c) != b.damage_on(c) {
+            return false;
+        }
+    }
+    let pf_mask = MOVED | EXHAUSTED;
+    for f in cells(a.side_bb(0)) {
+        if (a.pstate[f as usize] & pf_mask) != (b.pstate[f as usize] & pf_mask) {
+            return false;
+        }
+    }
+    match (a.spells.as_deref(), b.spells.as_deref()) {
+        (Some(sa), Some(sb)) => {
+            sa.terrains == sb.terrains
+                && sa.blockades == sb.blockades
+                && sa.has_any_dur == sb.has_any_dur
+                && (!sa.has_any_dur || sa.unit_durs == sb.unit_durs)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Replay `actions` from `base` (stopping at `EndPhase` or `winner != 0`) and extract exact,
 /// non-double-counted combat spell spends, disjoint Wards, `Repeat`-bounced casts, and post-bounce
 /// `Phi` deltas (`B6c`, `B8a/b/c/d`, `B10c`).
@@ -5060,8 +5097,10 @@ impl StepState {
                                 | MinionsMove::CastSpell3 { .. }
                         )
                     });
-                    // W43A-10: NEVER apply a transient `PickSpell(0)` on `0b11` plans so same-turn
-                    // Necro-kill `board_reset` preserves `s_cs.cold.offered` into the continuation!
+                    // W43A-10 + W43A-R1: on `0b11` plans, try unpicked replay first (preserving
+                    // unpicked `s_cs.cold.offered` on same-turn `board_reset`), and if `uses_spell`
+                    // fails due to mana-debt collateral (`hand_size + 1` needed), retry with
+                    // `compat_offer_pick_idx(offered, p.offer_alive)` (`Some(0)`).
                     let pick_idx = if uses_spell
                         && (p.offer_alive == OFFER_MASK_A || p.offer_alive == OFFER_MASK_B)
                     {
@@ -5069,9 +5108,29 @@ impl StepState {
                     } else {
                         None
                     };
-                    if let Some(ext) =
-                        extract_combat_plan_spends_with_pick(&self.base, &p.actions, true, pick_idx)
-                    {
+                    let ext_opt = extract_combat_plan_spends_with_pick(
+                        &self.base,
+                        &p.actions,
+                        true,
+                        pick_idx,
+                    )
+                    .or_else(|| {
+                        if uses_spell
+                            && pick_idx.is_none()
+                            && p.offer_alive == OFFER_MASK_BOTH
+                            && offered.is_some()
+                        {
+                            extract_combat_plan_spends_with_pick(
+                                &self.base,
+                                &p.actions,
+                                true,
+                                compat_offer_pick_idx(offered, p.offer_alive),
+                            )
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(ext) = ext_opt {
                         valid_entries.push((p, ext));
                     }
                 }
@@ -5293,8 +5352,10 @@ impl StepState {
                                         Some(other_idx),
                                     ) {
                                         if ext_b.combat_disps == ext.combat_disps
-                                            && ext_b.post_state.cells == ext.post_state.cells
-                                            && ext_b.post_state.winner == ext.post_state.winner
+                                            && post_combat_boards_merge_compatible(
+                                                &ext.post_state,
+                                                &ext_b.post_state,
+                                            )
                                         {
                                             let mut c2a_b = [0u8; 5];
                                             for i in 0..5 {
@@ -5528,8 +5589,10 @@ impl StepState {
                         if same_terrain
                             && diff_combat
                             && ext_a.combat_disps == ext_b.combat_disps
-                            && ext_a.post_state.cells == ext_b.post_state.cells
-                            && ext_a.post_state.winner == ext_b.post_state.winner
+                            && post_combat_boards_merge_compatible(
+                                &ext_a.post_state,
+                                &ext_b.post_state,
+                            )
                         {
                             let used_mw_a =
                                 ext_a.post_state.spells.as_deref().is_some_and(|sp| sp.inf_mana)
@@ -5820,7 +5883,8 @@ impl StepState {
                                 | MinionsMove::CastSpell3 { .. }
                         )
                     });
-                    // W43A-10: NEVER apply transient `PickSpell(0)` on `0b11` plans.
+                    // W43A-10 + W43A-R1: try unpicked replay first on `0b11` plans, retrying with
+                    // `PickSpell(0)` only if `uses_spell` needs the pending offer as collateral.
                     let pick_idx = if uses_spell
                         && (p.offer_alive == OFFER_MASK_A || p.offer_alive == OFFER_MASK_B)
                     {
@@ -5828,9 +5892,29 @@ impl StepState {
                     } else {
                         None
                     };
-                    if let Some(ext) =
-                        extract_combat_plan_spends_with_pick(&self.base, &p.actions, false, pick_idx)
-                    {
+                    let ext_opt = extract_combat_plan_spends_with_pick(
+                        &self.base,
+                        &p.actions,
+                        false,
+                        pick_idx,
+                    )
+                    .or_else(|| {
+                        if uses_spell
+                            && pick_idx.is_none()
+                            && p.offer_alive == OFFER_MASK_BOTH
+                            && offered.is_some()
+                        {
+                            extract_combat_plan_spends_with_pick(
+                                &self.base,
+                                &p.actions,
+                                false,
+                                compat_offer_pick_idx(offered, p.offer_alive),
+                            )
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(ext) = ext_opt {
                         valid_extras.push(ext.extra.clone());
                         valid_plans.push(p);
                         if first_ext.is_none() {
@@ -51926,15 +52010,16 @@ mod wave43_deferred_offer_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        has_affordable_cat2a_for_ward, replay_verified_sat_order, turn_actions, Stage, StepState,
-        CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, END_DUR_W5_BASE_CHOICE,
-        PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_PICK_OFFER_CHOICE,
-        SETTLE_SKIP_OR_RANDOM_CHOICE,
+        has_affordable_cat2a_for_ward, post_combat_boards_merge_compatible,
+        replay_verified_sat_order, turn_actions, Stage, StepState, CS_DISP_BASE_CHOICE,
+        CS_DONE_CHOICE, END_DUR_DONE_CHOICE, END_DUR_W5_BASE_CHOICE, PCB_DONE_CHOICE,
+        PCB_NECRO_BASE_CHOICE, SETTLE_PICK_OFFER_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
     };
     use crate::bitboard::cells;
     use crate::direct_spell_dp::{clear_direct_dp_memo, try_solve_direct, DirectResult};
     use crate::game::{
-        encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SPAWN,
+        encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, MOVED, PHASE_ATTACK,
+        PHASE_SPAWN,
     };
     use crate::lattice::{CsNodeKey, Kind, Lattice, PcbNodeKey, SpellNodeKey};
     use crate::legal::{DestCommit, Fate, Query};
@@ -53860,5 +53945,187 @@ mod wave43_deferred_offer_tests {
             "W43A-13: turn::realize on (a,a) with pick_offer=2 must emit canonical PickSpell {{ idx: 0 }}"
         );
         let _ = replay_legal(&base, &r.actions);
+    }
+
+    #[test]
+    fn w43a_r1_collateral_0b11_combat_plan_survives_pcb_and_non_pcb() {
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // `mana = 0`, `base_hand = {Dismember: 1}` (1M non-cantrip, 2 Phi!),
+        // `offered = (Shield, Terraform)` -> `h0 = 2, phi_0 = 2`, `offer_alive == 0b11`.
+        // Casting `Dismember` requires picking EITHER offered card first as `+1` hand-size
+        // collateral (`mana_after = -1 >= -(2 - 1)`), and BOTH `pick_offer = 1` (Shield) and
+        // `pick_offer = 2` (Terraform) must survive in BOTH PCB and non-PCB modes!
+        for use_pcb in [true, false] {
+            let mut base = make_clean_w43_board(
+                0,
+                &[(SpellId::Dismember, 1)],
+                Some((SpellId::Shield, SpellId::Terraform)),
+                0x43A1_0001 + u64::from(use_pcb),
+            );
+            if !use_pcb {
+                if let Some(sp) = base.spells.as_deref_mut() {
+                    sp.cold_mut().active_mask = FULL_46_SPELL_MASK & !CAT3_SPELL_MASK;
+                }
+            }
+            let n0 = idx(1, 1);
+            let n1 = idx(8, 8);
+            let e1 = idx(5, 5);
+            base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            base.cells[e1 as usize] = encode_cell(1, Unit::GHOST);
+            base.set_damage_on(e1, 1); // 3 HP rem -> Dismember (3 dmg) kills!
+            base.money = [0, 0];
+            base.prime_nw_hist();
+
+            let mut st = StepState::begin(&base, 0x43A1_10 + u64::from(use_pcb));
+            while st.stage == Stage::Fates && !st.is_invalid() {
+                let c = st.enemies[st.idx];
+                st = st.child(if c == e1 { TARGET_KILL } else { TARGET_STAY });
+            }
+            while st.stage == Stage::Moves && !st.is_invalid() {
+                st = st.child(0);
+            }
+            assert!(
+                !st.is_invalid(),
+                "W43A-R1 (use_pcb={use_pcb}): 0b11 collateral Dismember plan must NOT be hard-pruned!"
+            );
+            let sinks = collect_all_sinks(&st, 256);
+            let mut saw_pick1 = false;
+            let mut saw_pick2 = false;
+            for (done, next_st) in &sinks {
+                if done.targets[e1 as usize] == TARGET_KILL {
+                    if done.spells.pick_offer == 1 {
+                        saw_pick1 = true;
+                    } else if done.spells.pick_offer == 2 {
+                        saw_pick2 = true;
+                    }
+                    let acts = turn_actions(&base, done)
+                        .unwrap_or_else(|e| panic!("W43A-R1 turn_actions failed: {e}"));
+                    let end = replay_legal(&base, &acts);
+                    let end_c = if end.side == 1 { end.rotated() } else { end };
+                    assert!(end_c.same_position(next_st));
+                }
+            }
+            assert!(
+                saw_pick1 && saw_pick2,
+                "W43A-R1 (use_pcb={use_pcb}): expected BOTH pick1={saw_pick1} and pick2={saw_pick2} sinks!"
+            );
+            // Also verify `attack_part_combat_only` with `pick_offer = 0` rescues 0b11 collateral!
+            let mut sp0 = TurnSpec::empty();
+            sp0.targets[e1 as usize] = TARGET_KILL;
+            sp0.targets[n1 as usize] = TARGET_STAY;
+            sp0.moves[n0 as usize] = 0;
+            sp0.spells.combat_cards[SpellId::Dismember.index()] = 1;
+            let (_s_cs, acts_c) = attack_part_combat_only(&base, &sp0)
+                .expect("W43A-R1: attack_part_combat_only must realize 0b11 collateral plan");
+            assert!(verify_actions_legal(&base, &acts_c));
+        }
+    }
+
+    #[test]
+    fn w43a_r2_disp_tier3_collateral_non_touching_offer() {
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // `mana = 0`, `base_hand = {Trap: 1}` (`1M`, non-cantrip = 2 Phi), `offered = (Shield,
+        // Terraform)` (`!ta && !tb` in `disp_tier3_search_uncached`!). Lumbering Skeleton `f1` at
+        // (3,4) kills damaged Ghost `e1` at (3,2) ONLY by pulling `e1` to (3,3) via `Trap`, which
+        // requires picking EITHER offered card first for `+1` hand-size collateral!
+        let mut base = make_clean_w43_board(
+            0,
+            &[(SpellId::Trap, 1)],
+            Some((SpellId::Shield, SpellId::Terraform)),
+            0x43A2_0001,
+        );
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let f1 = idx(3, 4);
+        let e1 = idx(3, 2);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[f1 as usize] = encode_cell(0, Unit::SKELETON);
+        base.cells[e1 as usize] = encode_cell(1, Unit::GHOST);
+        base.set_damage_on(e1, 1); // 3 HP rem -> Trap deals 1 (2 HP rem), pulls to (3,3), Skeleton kills!
+        if let Some(sp) = base.spells.as_deref_mut() {
+            sp.unit_durs[f1 as usize].flags |= DUR_LUMBERING;
+            sp.has_any_dur = true;
+        }
+        base.money = [0, 0];
+        base.prime_nw_hist();
+
+        let mut st = StepState::begin(&base, 0x43A2);
+        while st.stage == Stage::Fates && !st.is_invalid() {
+            let c = st.enemies[st.idx];
+            st = st.child(if c == e1 { TARGET_KILL } else { TARGET_STAY });
+        }
+        while st.stage == Stage::Moves && !st.is_invalid() {
+            st = st.child(0);
+        }
+        assert!(
+            !st.is_invalid(),
+            "W43A-R2: disp_tier3_search must accept Trap pull using non-touching offer as collateral!"
+        );
+        let sinks = collect_all_sinks(&st, 256);
+        let mut saw_pick1 = false;
+        let mut saw_pick2 = false;
+        for (done, next_st) in &sinks {
+            if done.targets[e1 as usize] == TARGET_KILL {
+                if done.spells.pick_offer == 1 {
+                    saw_pick1 = true;
+                } else if done.spells.pick_offer == 2 {
+                    saw_pick2 = true;
+                }
+                let acts = turn_actions(&base, done).expect("W43A-R2 turn_actions");
+                let end = replay_legal(&base, &acts);
+                let end_c = if end.side == 1 { end.rotated() } else { end };
+                assert!(end_c.same_position(next_st));
+            }
+        }
+        assert!(
+            saw_pick1 && saw_pick2,
+            "W43A-R2: both collateral offer branches must survive (pick1={saw_pick1}, pick2={saw_pick2})!"
+        );
+    }
+
+    #[test]
+    fn w43a_r3_dual_branch_merge_rejects_damage_and_dur_mismatch() {
+        let mut a = make_clean_w43_board(1, &[], None, 0x43A3_0001);
+        let n0 = idx(1, 1);
+        let n1 = idx(8, 8);
+        let f1 = idx(3, 3);
+        let e1 = idx(5, 5);
+        a.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        a.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        a.cells[f1 as usize] = encode_cell(0, Unit::SKELETON);
+        a.cells[e1 as usize] = encode_cell(1, Unit::GHOST);
+        a.set_damage_on(e1, 1);
+        a.prime_nw_hist();
+
+        // Identical boards (even if `ATTACKED` differs) are merge-compatible!
+        let mut b_ok = a.clone();
+        b_ok.pstate[f1 as usize] |= ATTACKED;
+        assert!(post_combat_boards_merge_compatible(&a, &b_ok));
+
+        // Trap (+1 dmg) vs Stumble (0 dmg) on surviving enemy MUST reject merge!
+        let mut b_dmg = a.clone();
+        b_dmg.set_damage_on(e1, 2);
+        assert!(!post_combat_boards_merge_compatible(&a, &b_dmg));
+
+        // Friendly `MOVED` / `EXHAUSTED` mismatch MUST reject merge!
+        let mut b_mv = a.clone();
+        b_mv.pstate[f1 as usize] |= MOVED;
+        assert!(!post_combat_boards_merge_compatible(&a, &b_mv));
+
+        // `unit_durs` mismatch MUST reject merge!
+        let mut b_dur = a.clone();
+        if let Some(sp) = b_dur.spells.as_deref_mut() {
+            sp.unit_durs[f1 as usize].flags |= DUR_LUMBERING;
+            sp.has_any_dur = true;
+        }
+        assert!(!post_combat_boards_merge_compatible(&a, &b_dur));
     }
 }

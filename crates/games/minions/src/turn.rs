@@ -89,7 +89,7 @@ use crate::sat::{
 };
 use crate::spells::{
     compat_offer_pick_idx, DurCast, EnemyDisp, PhiEval, SpellId, SpellTurnSpec, TerrainOp,
-    MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS, NUM_SPELLS, OFFER_MASK_A, OFFER_MASK_B,
+    MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS, NUM_SPELLS, OFFER_MASK_A, OFFER_MASK_B, OFFER_MASK_BOTH,
     SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1, SPELL_TURN_SPEC_BYTES_W2, TERRAIN_OP_NATIVE,
     TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
@@ -2222,7 +2222,23 @@ fn realize_combat_with_spells_sat(
                 None
             };
             if let Some((s, acts)) =
-                replay_sat_order(base, &plan.actions, Some(&spec.spells), pick_idx)
+                replay_sat_order(base, &plan.actions, Some(&spec.spells), pick_idx).or_else(|| {
+                    // W43A-R1: `0b11` collateral mana-debt plans need Move-#0 `PickSpell` for
+                    // `+1` hand-size headroom when unpicked replay fails `can_cast_spell`.
+                    if pick_idx.is_none()
+                        && plan.offer_alive == OFFER_MASK_BOTH
+                        && offered.is_some()
+                    {
+                        replay_sat_order(
+                            base,
+                            &plan.actions,
+                            Some(&spec.spells),
+                            compat_offer_pick_idx(offered, plan.offer_alive),
+                        )
+                    } else {
+                        None
+                    }
+                })
             {
                 return SatRealizeOutcome::Realized(s, acts);
             }
@@ -4209,7 +4225,22 @@ fn try_pcb_combat_pareto_recovery(
                 None
             };
             let Some((s_after, combat_acts)) =
-                replay_sat_order(base, &p.actions, Some(&spec.spells), pick_idx)
+                replay_sat_order(base, &p.actions, Some(&spec.spells), pick_idx).or_else(|| {
+                    // W43A-R1: retry with `PickSpell(0)` on `0b11` mana-debt collateral plans.
+                    if pick_idx.is_none()
+                        && p.offer_alive == OFFER_MASK_BOTH
+                        && offered_base.is_some()
+                    {
+                        replay_sat_order(
+                            base,
+                            &p.actions,
+                            Some(&spec.spells),
+                            compat_offer_pick_idx(offered_base, p.offer_alive),
+                        )
+                    } else {
+                        None
+                    }
+                })
             else {
                 continue;
             };
