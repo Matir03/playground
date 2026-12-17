@@ -77,7 +77,6 @@ import {
   remainingHpAt,
   terrainAllowsEffective,
   unitDefFor,
-  PHASE_SETTLE,
   SPELL_WIRE_VERSION_V2,
   STATE_BYTES_10_V5,
   STATE_BYTES_10_V6,
@@ -165,7 +164,7 @@ import {
   type LegalMoveItem,
   type UnitDur,
 } from "./spells";
-import { computeSpellTargeting, resolveSpellCellClick } from "./SpellPanel";
+import { computeSpellTargeting, legalMovesForSelection, resolveSpellCellClick } from "./SpellPanel";
 import type { GameState } from "../../gen/playground/game/game_pb";
 
 interface Assert {
@@ -3613,7 +3612,7 @@ test("v8 spell state round-trip: extended units, terrains, blockades, durations,
   const board: DecodedBoard = {
     ...base,
     cells,
-    phase: PHASE_SETTLE,
+    phase: PHASE_SPAWN,
     reinforcements: [new Array(25).fill(0), new Array(25).fill(0)],
     wireVersion: 8,
     rawRosterBytes: rawRoster,
@@ -3660,7 +3659,11 @@ test("v8 spell state round-trip: extended units, terrains, blockades, durations,
   const dec = decodeBoard(wire);
   assert.equal(dec.n, 10);
   assert.equal(dec.wireVersion, 8);
-  assert.equal(dec.phase, PHASE_SETTLE);
+  assert.equal(dec.phase, PHASE_SPAWN);
+  // Wave 43 removed PHASE_SETTLE (phase == 2): reject legacy phase=2 bytes cleanly.
+  const badPhaseWire = wire.slice();
+  badPhaseWire[getBoardSpec(10).offsets.phase] = 2;
+  assert.throws(() => decodeBoard(badPhaseWire), /bad phase byte 2/);
   assert.equal(dec.spellsEnabled, true);
   assert.equal(dec.necros?.[0].name, "mana");
   assert.equal(dec.necros?.[1].name, "terrain");
@@ -4028,4 +4031,85 @@ test("Sticky and Taunt banners: speed=0, Necro exemption, Earthquake+Sticky spaw
   const necroTargets = attackTargets(d, c10("d5"));
   assert.ok(necroTargets.includes(c10("e4")));
   assert.ok(necroTargets.includes(c10("d6")));
+});
+
+test("Wave 43: turnLabels parses pick_spell <name> & <digit> and SpellPanel autoPickIdx targeting", () => {
+  // Single-action label formatted by lattice_ui.rs (`pick_spell <spell_name>`)
+  const singleActs = parseActions("pick_spell shield", 10);
+  assert.deepEqual(singleActs, [{ kind: "pickSpell", idx: -1, spell: "shield" }]);
+
+  // Multi-action turn label with Move #0 `pick_spell <spell_name>`
+  const turnLabel = "pick_spell shield  cast shield@c3  c2–d3";
+  const multiActs = parseActions(turnLabel, 10);
+  assert.equal(multiActs.length, 3);
+  assert.deepEqual(multiActs[0], { kind: "pickSpell", idx: -1, spell: "shield" });
+  const marks = marksOf(turnLabel, 10);
+  assert.equal(marks.spellPicks.length, 1);
+  assert.equal(marks.spellTargets.length, 1);
+  assert.equal(marks.spellTargets[0].cell, c10("c3"));
+
+  // Numeric + parenthesized spell name still works in both standalone and multi-action forms
+  assert.deepEqual(parseActions("pick_spell 1 (mana_well)", 10), [{ kind: "pickSpell", idx: 1, spell: "mana_well" }]);
+  assert.deepEqual(parseActions("pick_spell 0 (fester)  discard fester", 10), [
+    { kind: "pickSpell", idx: 0, spell: "fester" },
+    { kind: "discardSpell", spell: "fester" },
+  ]);
+
+  // parseTurnBreakdown resolves `idx` from board.spells.offered when available
+  const base = initialBoard(10);
+  const boardWithOffer: DecodedBoard = {
+    ...base,
+    wireVersion: 8,
+    spellsEnabled: true,
+    spells: {
+      spellWireVersion: SPELL_WIRE_VERSION_V2,
+      offerMode: true,
+      activeMask: WAVE6_SPELL_MASK,
+      spellsWave: 6,
+      deckSeed: 1n,
+      mana: 1,
+      manaDebt: 0,
+      infMana: false,
+      manaDrains: [0, 0],
+      pubPassedCnt: [0, 0],
+      offered: [44, 27], // 0=mana_well, 1=shield
+      deckCounts: new Uint8Array(NUM_SPELLS),
+      hands: [new Uint8Array(NUM_SPELLS), new Uint8Array(NUM_SPELLS)],
+      pubSpent: new Uint8Array(NUM_SPELLS),
+      passed: [new Uint8Array(NUM_SPELLS), new Uint8Array(NUM_SPELLS)],
+      unitDurs: new Map(),
+      dmgHi: new Map(),
+      terrains: [NO_CELL, NO_CELL, NO_CELL, NO_CELL],
+      terrainAt: new Array(100).fill(null),
+      terrainNecroJustPicked: [false, false],
+      blockades: new Map(),
+    },
+  };
+  const bd = parseTurnBreakdown(turnLabel, boardWithOffer, 10);
+  assert.deepEqual(bd.spellPicks, [{ idx: 1, spell: "shield" }]);
+
+  // Auto-pick targeting uses post-pick preview moves when autoPickIdx is set, leaving hand moves untouched
+  const spec = getBoardSpec(10);
+  const handMoves: LegalMoveItem[] = [
+    { type: "cast_spell", label: "cast fester@e4", mv_hex: "0a002c", spell: "fester", spell_id: 0, target: "e4" },
+  ];
+  const previewMovesIdx1: LegalMoveItem[] = [
+    { type: "cast_spell", label: "cast shield@c3", mv_hex: "0a1b20", spell: "shield", spell_id: 27, target: "c3" },
+  ];
+  const offerSel = { kind: "spell" as const, spellId: 27, spellName: "shield", target1: null, target2: null, autoPickIdx: 1 as const };
+  const handSel = { kind: "spell" as const, spellId: 0, spellName: "fester", target1: null, target2: null };
+  const resolvedOfferMoves = legalMovesForSelection(offerSel, handMoves, { 1: previewMovesIdx1 });
+  assert.equal(resolvedOfferMoves, previewMovesIdx1);
+  assert.equal(legalMovesForSelection(handSel, handMoves, { 1: previewMovesIdx1 }), handMoves);
+
+  const tv = computeSpellTargeting(offerSel, resolvedOfferMoves, spec);
+  assert.ok(tv.prompt.startsWith("Pick & Cast "));
+  assert.equal(tv.targetCells.has(c10("c3")), true);
+  assert.equal(tv.targetCells.has(c10("e4")), false);
+
+  const clickRes = resolveSpellCellClick(offerSel, c10("c3"), resolvedOfferMoves, spec);
+  assert.equal(clickRes.kind, "execute");
+  if (clickRes.kind === "execute") {
+    assert.equal(clickRes.move.mv_hex, "0a1b20");
+  }
 });

@@ -28,7 +28,7 @@ import {
   pieceUnit,
   unitDefFor,
 } from "./boardModel";
-import { TERRAINS, formatSpellName } from "./spells";
+import { TERRAINS, formatSpellName, spellMetaById, spellMetaByName } from "./spells";
 import { FALLBACK_UNIT_CHARS, UNITS, UNIT_BY_CH, UNIT_BY_NAME } from "./units";
 
 export interface Marks {
@@ -56,7 +56,7 @@ export interface Marks {
   terrainPlacements: { terrain: string; from: number; to: number }[];
   /** Voluntarily discarded spells. */
   discards: string[];
-  /** Offer-3 / 1-of-2 spell picks (`idx`). */
+  /** 1-of-2 spell picks (`idx`, or `-1` when formatted by spell name only). */
   spellPicks: number[];
   /** Advanced necromancer picks (`pick mana`, `pick terrain`, ...). */
   necroPicks: string[];
@@ -157,7 +157,7 @@ const RE_CAST2_DISPLAY = new RegExp(`^cast2 ([a-z_]+) ${C} (damage|unsummon|[a-j
 const RE_CAST3_DISPLAY = new RegExp(`^cast3 ([a-z_]+) ${C} ${C} (\\S+)$`);
 const RE_SPAWN_TERRAIN_DISPLAY = new RegExp(`^spawn_terrain ([a-z_]+) ${C} ${C}$`);
 const RE_DISCARD_DISPLAY = /^discard ([a-z_]+)$/;
-const RE_PICK_SPELL_DISPLAY = /^pick_spell (\d+)(?: \(([a-z_]+)\))?$/;
+const RE_PICK_SPELL_DISPLAY = /^pick_spell (?:(\d+)(?: \(([a-z_]+)\))?|([a-z_]+))$/i;
 const RE_PICK_NECRO_DISPLAY = /^(?:pick_necro|pick) ([a-z_]+)$/;
 
 /** Every action in `labels`, in order. Cells off an `n`×`n` board drop the action. */
@@ -214,7 +214,11 @@ export function parseActions(labels?: string | string[], n: BoardSize = 7): Turn
       continue;
     }
     if ((x = RE_PICK_SPELL_DISPLAY.exec(l))) {
-      out.push({ kind: "pickSpell", idx: Number(x[1]), spell: x[2] ?? null });
+      if (x[1] !== undefined) {
+        out.push({ kind: "pickSpell", idx: Number(x[1]), spell: x[2] ? x[2].toLowerCase() : null });
+      } else if (x[3] !== undefined) {
+        out.push({ kind: "pickSpell", idx: -1, spell: x[3].toLowerCase() });
+      }
       continue;
     }
     if ((x = RE_PICK_NECRO_DISPLAY.exec(l))) {
@@ -299,8 +303,20 @@ export function parseActions(labels?: string | string[], n: BoardSize = 7): Turn
         } else if (tok === "discard" && ti + 1 < toks.length) {
           out.push({ kind: "discardSpell", spell: toks[++ti] });
         } else if (tok === "pick_spell" && ti + 1 < toks.length) {
-          const idx = Number(toks[++ti]);
-          if (Number.isInteger(idx)) out.push({ kind: "pickSpell", idx });
+          const arg = toks[++ti];
+          if (/^\d+$/.test(arg)) {
+            let spell: string | null = null;
+            if (ti + 1 < toks.length) {
+              const spMatch = /^\(([a-z_]+)\)$/i.exec(toks[ti + 1]);
+              if (spMatch) {
+                spell = spMatch[1].toLowerCase();
+                ti++;
+              }
+            }
+            out.push({ kind: "pickSpell", idx: Number(arg), spell });
+          } else if (/^[a-z_]+$/i.test(arg)) {
+            out.push({ kind: "pickSpell", idx: -1, spell: arg.toLowerCase() });
+          }
         } else if ((tok === "pick" || tok === "pick_necro") && ti + 1 < toks.length) {
           out.push({ kind: "pickNecro", necro: toks[++ti] });
         } else if (tok.startsWith("−✦") || tok.startsWith("-✦")) {
@@ -824,10 +840,23 @@ export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBo
         active = true;
         discards.push({ spell: a.spell, label: formatSpellName(a.spell) });
         break;
-      case "pickSpell":
+      case "pickSpell": {
         active = true;
-        spellPicks.push({ idx: a.idx, spell: a.spell ?? null });
+        let idx = a.idx;
+        let spell = a.spell ?? null;
+        if (idx < 0 && spell && board?.spells?.offered) {
+          const meta = spellMetaByName(spell);
+          if (meta) {
+            if (board.spells.offered[0] === meta.id) idx = 0;
+            else if (board.spells.offered[1] === meta.id) idx = 1;
+          }
+        } else if (idx >= 0 && !spell && board?.spells?.offered) {
+          const oid = board.spells.offered[idx];
+          if (oid !== undefined) spell = spellMetaById(oid)?.name ?? null;
+        }
+        spellPicks.push({ idx, spell });
         break;
+      }
       case "pickNecro":
         active = true;
         necroPicks.push(a.necro);

@@ -457,9 +457,6 @@ pub fn match_equity_state(state: &MinionsState, board_p: f32) -> f32 {
 
 pub const PHASE_ATTACK: u8 = 0;
 pub const PHASE_SPAWN: u8 = 1;
-/// Post-`PickSpell` settlement closing phase (only reachable when `spells_enabled == true`):
-/// prevents casting the newly picked offer card on the same turn; only `EndPhase` (or `Resign`) is legal.
-pub const PHASE_SETTLE: u8 = 2;
 
 // ── Cell / piece-state packing ────────────────────────────────────────────────
 //
@@ -4529,7 +4526,7 @@ impl Minions {
 
     /// Check legality of `MinionsMove::CastSpell { spell, target }` (excluding terminal/necro-pick checks).
     pub fn can_cast_spell(state: &MinionsState, spell: SpellId, target: u8) -> bool {
-        if !state.spells_enabled || state.phase == PHASE_SETTLE {
+        if !state.spells_enabled {
             return false;
         }
         let Some(sp) = state.spells.as_deref() else {
@@ -4711,7 +4708,7 @@ impl Minions {
         target: u8,
         target2: u8,
     ) -> bool {
-        if !state.spells_enabled || state.phase == PHASE_SETTLE {
+        if !state.spells_enabled {
             return false;
         }
         let Some(sp) = state.spells.as_deref() else {
@@ -4957,7 +4954,7 @@ impl Minions {
         target2: u8,
         arg: u8,
     ) -> bool {
-        if !state.spells_enabled || state.phase == PHASE_SETTLE {
+        if !state.spells_enabled {
             return false;
         }
         if spell != SpellId::Terraform {
@@ -5008,7 +5005,7 @@ impl Minions {
     /// Check legality of native `MinionsMove::SpawnTerrain { unit, terrain, dst }`
     /// (`via_spell = false`, 0 cards, 0 mana, enforcing E8 `NECRO_TERRAIN` selection-turn ban).
     pub fn can_spawn_terrain(state: &MinionsState, unit: u8, terrain: u8, dst: u8) -> bool {
-        if !state.spells_enabled || state.phase == PHASE_SETTLE {
+        if !state.spells_enabled {
             return false;
         }
         let Some(sp) = state.spells.as_deref() else {
@@ -5422,11 +5419,6 @@ impl Minions {
             .spells
             .as_deref_mut()
             .expect("spells_enabled requires SpellState");
-        // Settle residual mana debt over existing hand BEFORE adding the newly picked card (`W5`),
-        // so the picked offer card can never be discarded to pay this turn's debt.
-        if sp.mana < 0 {
-            let _ = sp.settle_mana_debt_random(me);
-        }
         let (a, b) = sp.cold.offered.expect("PickSpell requires active offer");
         let (kept, pass) = if idx == 0 { (a, b) } else { (b, a) };
         let c = sp.cold_mut();
@@ -5434,11 +5426,10 @@ impl Minions {
         c.passed[me as usize][pass.index()] = c.passed[me as usize][pass.index()].saturating_add(1);
         c.pub_passed_cnt[me as usize] = c.pub_passed_cnt[me as usize].saturating_add(1);
         c.offered = None;
-        state.phase = PHASE_SETTLE;
     }
 
     /// Start-of-turn spell transition for `side` (expire `side`'s durations, apply `mana_drains`,
-    /// deal Turn-1 Blue initial card when `turn == 1 && offer_mode`, and draw offer or direct card).
+    /// and draw playable 1-of-2 offer or direct card).
     fn start_turn_spells(state: &mut MinionsState, side: u8, replay_draw: Option<SpellId>) {
         if !state.spells_enabled {
             return;
@@ -5513,13 +5504,6 @@ impl Minions {
         let offer_mode = sp.cold.offer_mode;
         let c = sp.cold_mut();
         if offer_mode {
-            // `W5` start tempo: Blue gets its 1 initial card at start of Turn 1.
-            if state.turn == 1 {
-                if let Some(init) = c.draw_one() {
-                    c.hands[side as usize][init.index()] =
-                        c.hands[side as usize][init.index()].saturating_add(1);
-                }
-            }
             c.offered = c.draw_offer();
         } else {
             if let Some(card) = c.draw_one() {
@@ -5577,13 +5561,14 @@ impl Minions {
         Self::resolve_end_turn_doom(state, side);
         if state.spells_enabled {
             if let Some(sp) = state.spells.as_deref_mut() {
+                // Auto-collapse identical 1-of-2 offer `(a, a)` BEFORE mana debt settlement so
+                // `EndPhase` matches `[PickSpell(0), EndPhase]` identically under `Drain` (`mana < 0`).
+                let _ = sp.auto_collapse_identical_offer(side);
                 if let Some(discards) = replay_debt_discards {
                     sp.settle_mana_debt_replay(side, discards)?;
                 } else if sp.mana < 0 {
                     let _ = sp.settle_mana_debt_random(side);
                 }
-                // Auto-collapse identical 1-of-2 offer `(a, a)` if `EndPhase` was played directly.
-                let _ = sp.auto_collapse_identical_offer(side);
                 if sp.n_spawn_grants != 0 || sp.next_grant_order != 0 {
                     sp.clear_turn_local_grants();
                 } else {
@@ -6013,9 +5998,6 @@ impl Game for Minions {
             }
             return out;
         }
-        if state.phase == PHASE_SETTLE {
-            return vec![MinionsMove::EndPhase];
-        }
         // Sized to a typical mid-game branching factor (~30-50 moves) so the
         // per-action enumeration in `random_playout` stops reallocating.
         let mut out = Vec::with_capacity(64);
@@ -6414,11 +6396,11 @@ impl Game for Minions {
                     }
                 }
                 let final_phase = state.phase == PHASE_SPAWN || state.spawn_locked;
-                if final_phase {
-                    if let Some((a, b)) = c.offered {
-                        out.push(MinionsMove::PickSpell { idx: 0 });
-                        if a != b {
-                            out.push(MinionsMove::PickSpell { idx: 1 });
+                if let Some((a, b)) = c.offered {
+                    out.push(MinionsMove::PickSpell { idx: 0 });
+                    if a != b {
+                        out.push(MinionsMove::PickSpell { idx: 1 });
+                        if final_phase {
                             must_pick_offer = true;
                         }
                     }
@@ -6449,12 +6431,6 @@ impl Game for Minions {
         }
         if matches!(*mv, MinionsMove::PickNecro(_)) {
             return false;
-        }
-        if state.phase == PHASE_SETTLE {
-            return matches!(
-                *mv,
-                MinionsMove::EndPhase | MinionsMove::Resign if !matches!(*mv, MinionsMove::Resign) || !state.post_reset_same_turn
-            );
         }
         match mv {
             MinionsMove::Move { from, to } => {
@@ -6679,7 +6655,6 @@ impl Game for Minions {
             }
             MinionsMove::PickSpell { idx } => {
                 state.spells_enabled
-                    && (state.phase == PHASE_SPAWN || state.spawn_locked)
                     && *idx <= 1
                     && state
                         .spells
@@ -7224,12 +7199,7 @@ impl Game for Minions {
                 }
             }
         }
-        let max_phase = if s.spells_enabled {
-            PHASE_SETTLE
-        } else {
-            PHASE_SPAWN
-        };
-        if s.side > 1 || s.phase > max_phase || s.winner > 3 {
+        if s.side > 1 || s.phase > PHASE_SPAWN || s.winner > 3 {
             bail!("minions state: bad side/phase/winner byte");
         }
 
@@ -10588,7 +10558,7 @@ mod spell_wave1_tests {
     use crate::bitboard::{bit, cells, dilate, has, Bb};
     use crate::game::{
         cell_side, cell_unit, encode_cell, net_worth, Minions, MinionsMove, MinionsState, ATTACKED,
-        EXHAUSTED, MAX_CYCLE, MOVED, PHASE_ATTACK, PHASE_SETTLE, PHASE_SPAWN, REACH_BALL,
+        EXHAUSTED, MAX_CYCLE, MOVED, PHASE_ATTACK, PHASE_SPAWN, REACH_BALL,
         SPELL_WIRE_VERSION_V1, SPELL_WIRE_VERSION_V2, STATE_BYTES_V5, STATE_BYTES_V7,
     };
     use crate::map::{dist, idx, rot, DEFAULT_GRAVEYARD_BB, NEIGHBORS, NO_CELL, NUM_CELLS};
@@ -10935,22 +10905,22 @@ mod spell_wave1_tests {
 
     #[test]
     fn random_eot_debt_settlement_offer_pick_tempo_and_necro_mana_wrap() {
-        // 1. Start tempo (`W5`): Turn 0 Yellow gets 1 card + 1-of-2 offer; Turn 1 Blue gets 1 card + 1-of-2 offer.
+        // 1. Start tempo (`W43`): Turn 0 Yellow and Turn 1 Blue start with empty hands + 1-of-2 playable offer.
         let s0 = MinionsState::with_bid(0).with_spells_wave1(0x1357_2468);
         {
             let sp = s0.spells.as_deref().unwrap();
             assert!(sp.cold.check_conservation());
-            assert_eq!(sp.cold.hand_size(0), 1);
+            assert_eq!(sp.cold.hand_size(0), 0);
             assert_eq!(sp.cold.hand_size(1), 0);
             assert!(sp.cold.offered.is_some());
         }
-        // Finish Turn 0 (spawn_locked = true): pick offer if distinct, then EndPhase -> Turn 1 Blue.
+        // Finish Turn 0 (spawn_locked = true): pick offer if distinct (phase stays PHASE_ATTACK!), then EndPhase -> Turn 1 Blue.
         let mut s1 = s0.clone();
         if let Some((a, b)) = s1.spells.as_deref().unwrap().cold.offered {
             if a != b {
                 assert!(!Minions::is_legal(&s1, &MinionsMove::EndPhase));
                 s1 = Minions::apply(&s1, &MinionsMove::PickSpell { idx: 0 });
-                assert_eq!(s1.phase, PHASE_SETTLE);
+                assert_eq!(s1.phase, PHASE_ATTACK);
             }
         }
         s1 = Minions::apply(&s1, &MinionsMove::EndPhase);
@@ -10959,13 +10929,13 @@ mod spell_wave1_tests {
         {
             let sp1 = s1.spells.as_deref().unwrap();
             assert!(sp1.cold.check_conservation());
-            assert_eq!(sp1.cold.hand_size(0), 2); // initial 1 + picked 1
-            assert_eq!(sp1.cold.hand_size(1), 1); // Blue's Turn-1 initial card
+            assert_eq!(sp1.cold.hand_size(0), 1); // picked Turn-0 offer
+            assert_eq!(sp1.cold.hand_size(1), 0); // Blue starts Turn 1 with empty hand + offer
             assert!(sp1.cold.offered.is_some());
         }
 
-        // 2. Debt settles BEFORE PickSpell adds kept card (and discards cantrips too!),
-        //    and empty hand clamps remaining debt to 0 without panicking.
+        // 2. Under W43, PickSpell does NOT settle debt or change phase: picked card enters hand
+        //    immediately, can be voluntarily discarded to pay mana debt, or discarded at EOT.
         let mut sd = spell_sandbox();
         sd.phase = PHASE_SPAWN;
         {
@@ -10986,16 +10956,21 @@ mod spell_wave1_tests {
         let after_pick = Minions::apply(&sd, &MinionsMove::PickSpell { idx: 1 }); // keep FreezeRay, pass Shield
         {
             let sp = after_pick.spells.as_deref().unwrap();
-            assert_eq!(sp.mana, 0, "debt settled (1 cantrip discarded + 1 clamped)");
-            assert_eq!(sp.cold.hands[0][SpellId::Weaken.index()], 0);
-            assert_eq!(sp.cold.pub_spent[SpellId::Weaken.index()], 1);
-            assert_eq!(
-                sp.cold.hands[0][SpellId::FreezeRay.index()],
-                1,
-                "newly picked card must NEVER be discarded to pay this turn's debt"
-            );
+            assert_eq!(after_pick.phase, PHASE_SPAWN, "PickSpell preserves phase");
+            assert_eq!(sp.mana, -2, "PickSpell must NOT settle debt prematurely");
+            assert_eq!(sp.cold.hands[0][SpellId::Weaken.index()], 1);
+            assert_eq!(sp.cold.hands[0][SpellId::FreezeRay.index()], 1);
             assert_eq!(sp.cold.passed[0][SpellId::Shield.index()], 1);
             assert_eq!(sp.cold.pub_passed_cnt[0], 1);
+        }
+        // EndPhase settles mana debt -2 over BOTH hand cards (Weaken + FreezeRay -> both discarded).
+        let after_end = Minions::apply(&after_pick, &MinionsMove::EndPhase);
+        {
+            let sp = after_end.spells.as_deref().unwrap();
+            assert_eq!(sp.cold.hands[0][SpellId::Weaken.index()], 0);
+            assert_eq!(sp.cold.hands[0][SpellId::FreezeRay.index()], 0);
+            assert_eq!(sp.cold.pub_spent[SpellId::Weaken.index()], 1);
+            assert_eq!(sp.cold.pub_spent[SpellId::FreezeRay.index()], 1);
         }
 
         // 3. `a == b` auto-collapse on direct EndPhase still increments hands, passed, pub_passed_cnt!
@@ -12716,6 +12691,10 @@ mod spell_wave1_tests {
             assert_eq!(sp.cold.active_mask, mask);
             assert!(sp.cold.offer_mode);
             assert!(sp.cold.check_conservation());
+            assert_eq!(multiset_total(&sp.cold.hands[0]), 0);
+            assert_eq!(multiset_total(&sp.cold.hands[1]), 0);
+            assert!(sp.cold.offered.is_some());
+            assert_eq!(multiset_total(&sp.cold.deck_counts), total_cards - 2);
             let offered_cnt = u16::from(sp.cold.offered.is_some()) * 2;
             let live_total = multiset_total(&sp.cold.deck_counts)
                 + multiset_total(&sp.cold.hands[0])
@@ -12724,19 +12703,14 @@ mod spell_wave1_tests {
             assert_eq!(live_total, total_cards);
         }
 
-        // Wave 6 deals Full-46 (132 cards) and draws non-Wave-1 spells across seeds.
-        let mut saw_non_wave1_hand = false;
+        // Wave 6 deals Full-46 (132 cards) and draws non-Wave-1 spells into offer across seeds.
         let mut saw_non_wave1_offer = false;
         for seed in 1u64..=64 {
             let s6 = MinionsState::with_bid(0)
                 .with_spells_wave(6, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let cold = &s6.spells.as_deref().unwrap().cold;
             assert_eq!(cold.active_mask, FULL_46_SPELL_MASK);
-            for (idx_sp, &cnt) in cold.hands[0].iter().enumerate() {
-                if cnt > 0 && ((1u64 << idx_sp) & WAVE1_SPELL_MASK) == 0 {
-                    saw_non_wave1_hand = true;
-                }
-            }
+            assert_eq!(multiset_total(&cold.hands[0]), 0);
             if let Some((a, b)) = cold.offered {
                 if ((a.bit() | b.bit()) & !WAVE1_SPELL_MASK) != 0 {
                     saw_non_wave1_offer = true;
@@ -12744,8 +12718,8 @@ mod spell_wave1_tests {
             }
         }
         assert!(
-            saw_non_wave1_hand && saw_non_wave1_offer,
-            "wave 6 must draw non-Wave-1 spells into starting hand and offer"
+            saw_non_wave1_offer,
+            "wave 6 must draw non-Wave-1 spells into starting offer"
         );
     }
 
@@ -13171,12 +13145,10 @@ mod spell_wave1_tests {
             s_spawn_locked.spawn_locked = true;
             check_state(&s_spawn_locked, &mut rng, "stress_spawn_locked");
 
-            // PHASE_SETTLE (post_reset_same_turn = false and true)
-            let mut s_settle = base.clone();
-            s_settle.phase = PHASE_SETTLE;
-            check_state(&s_settle, &mut rng, "stress_settle");
-            s_settle.post_reset_same_turn = true;
-            check_state(&s_settle, &mut rng, "stress_settle_post_reset");
+            // PHASE_ATTACK with post_reset_same_turn = true
+            let mut s_post_reset = base.clone();
+            s_post_reset.post_reset_same_turn = true;
+            check_state(&s_post_reset, &mut rng, "stress_attack_post_reset");
 
             // necro_pick_pending (partial used & full wraparound)
             let mut s_np = base.clone();

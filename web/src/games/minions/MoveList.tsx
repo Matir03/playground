@@ -96,12 +96,16 @@ function prettySpellId(rawId: string): string {
  *  and classify it into its action-type bucket. */
 function classifyToken(raw: string, prevNode?: HNode | null): DisplayToken {
   const tok = raw.trim();
-  // Offered spell pick: `pick_spell 0` or `pick_spell 0 (shield)` -> `✦+Shield`
-  const pickSpell = /^pick_spell\s+(\d+)(?:\s*\(([a-z_]+)\))?$/i.exec(tok);
+  // Offered spell pick: `pick_spell 0`, `pick_spell 0 (shield)`, or `pick_spell shield` -> `+Shield`
+  const pickSpell = /^pick_spell\s+(?:(\d+)(?:\s*\(([a-z_]+)\))?|([a-z_]+))$/i.exec(tok);
   if (pickSpell) {
-    const idx = Number(pickSpell[1]);
-    let spName = pickSpell[2] ? prettySpellId(pickSpell[2]) : null;
-    if (!spName && prevNode) {
+    const idx = pickSpell[1] !== undefined ? Number(pickSpell[1]) : -1;
+    let spName = pickSpell[2]
+      ? prettySpellId(pickSpell[2])
+      : pickSpell[3]
+        ? prettySpellId(pickSpell[3])
+        : null;
+    if (!spName && idx >= 0 && prevNode) {
       const prevBoard = tryDecodeBoard(prevNode.state.payload);
       const offeredId = prevBoard?.spells?.offered?.[idx];
       if (offeredId !== undefined) {
@@ -110,7 +114,7 @@ function classifyToken(raw: string, prevNode?: HNode | null): DisplayToken {
     }
     return {
       raw: tok,
-      text: spName ? `+${spName}` : `pick #${idx + 1}`,
+      text: spName ? `+${spName}` : idx >= 0 ? `pick #${idx + 1}` : "pick",
       bucket: "settle",
       kind: "pick",
     };

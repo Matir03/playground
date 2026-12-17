@@ -414,7 +414,7 @@ export interface StateJson {
   board_n: number;
   side: number;
   phase: number;
-  phase_name: "attack" | "spawn" | "settle";
+  phase_name: "attack" | "spawn";
   turn: number;
   ply: number;
   winner: number;

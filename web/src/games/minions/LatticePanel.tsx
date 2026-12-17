@@ -229,7 +229,7 @@ const LATTICE_STAGE_META: Record<string, { label: string; color: string; bg: str
   post_combat_board: { label: "Post-Combat Board", color: "#6ee7b7", bg: "rgba(16,185,129,0.20)", desc: "Wave 2+ unified friendly positioning, spawns & buys" },
   spawns: { label: "Spawns", color: "#86efac", bg: "rgba(34,197,94,0.18)", desc: "Reinforcement spawns & buys" },
   end_durations: { label: "End Durations", color: "#c4b5fd", bg: "rgba(139,92,246,0.22)", desc: "EOT buffs, debuffs, banners, terrains & Blockade" },
-  card_settlement: { label: "Card Settlement", color: "#f0abfc", bg: "rgba(217,70,239,0.20)", desc: "S0_ALT_CARD, ManaWell, debt settlement & Offer-3 pick" },
+  card_settlement: { label: "Card Settlement", color: "#f0abfc", bg: "rgba(217,70,239,0.20)", desc: "S0_ALT_CARD, ManaWell, debt settlement & deferred 1-of-2 offer resolution" },
   complete: { label: "Complete", color: "#86efac", bg: "rgba(34,197,94,0.16)", desc: "Complete turn sink" },
 };
 
@@ -237,7 +237,7 @@ const SPELL_PHASE_LABEL: Record<string, string> = {
   s0_alt_card: "S0_ALT_CARD",
   s1_well: "S1_WELL",
   s2_debt: "S2_DEBT",
-  s3_offer: "S3_OFFER",
+  s3_offer: "S3_OFFER (Deferred)",
   done: "DONE",
 };
 

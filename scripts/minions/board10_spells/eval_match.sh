@@ -14,6 +14,7 @@ S7=${S7:-scripts/minions/lattice537}
 BIN=${BIN:-$D/bin/minions-engine.spells}
 VP=${VP:-pw=12/0.5:vprior=100:}
 SPELLS_WAVE=${SPELLS_WAVE:-6}
+SPELLS_RULES_TAG=${SPELLS_RULES_TAG:-w43}
 SPELLS_DET_K=${SPELLS_DET_K:-${SPELL_DETS_EVAL:-4}}
 OOM_ADJ=${OOM_ADJ:-300}
 export TMPDIR="${TMPDIR:-$D/tmp}"
@@ -166,6 +167,7 @@ TURN_CAP_ARGS=()
 if [ "$TURN_CAP" != 30 ]; then
   TURN_CAP_ARGS=(--turn-cap "$TURN_CAP")
 fi
+# Note: if EVAL_BOOK is explicitly set, ensure it was generated under SPELLS_RULES_TAG (default w43).
 if [ -n "${EVAL_BOOK:-}" ] && [ -f "$EVAL_BOOK" ]; then
   OPEN_ARGS=(--openings "$EVAL_BOOK")
   if [ "$CP" -gt "$CHUNK_PAIRS_EFF" ]; then CHUNK_PAIRS_EFF=$CP; fi
@@ -185,7 +187,7 @@ read -r n a d < <(printf '%s\n' "$rl" | sed -n 's/.* over \([0-9]*\) games (A wi
   | awk '{n += $1; a += $2; d += $3} END {print n + 0, a + 0, d + 0}')
 sc=""
 [ "${n:-0}" -gt 0 ] && sc=$(awk -v n="$n" -v a="$a" -v d="$d" 'BEGIN {printf "%.3f", (a + 0.5 * d) / n}')
-what="${n:-0} of $((2 * CP)) games, 4-gen gate (w${SPELLS_WAVE}/k${SPELLS_DET_K})"
+what="${n:-0} of $((2 * CP)) games, 4-gen gate (w${SPELLS_WAVE}/${SPELLS_RULES_TAG}/k${SPELLS_DET_K})"
 if [ -n "$sc" ] && awk -v n="$n" -v a="$a" -v d="$d" -v m="${CHECK_GATE_MIN:-0.50}" 'BEGIN { s = (n > 0) ? (a + 0.5 * d) / n : 0; exit !(s > m) }'; then
   echo "$g" > "$D/champion"
   echo "  eval-gate: gens$g vs champion gens$c scored $sc ($what): NEW CHAMPION ($(date +%T))"

@@ -190,9 +190,36 @@ impl CombatSpellCap {
         if (active & SpellId::ManaWell.bit()) != 0 {
             c.hand_mw = hand[SpellId::ManaWell.index()];
         }
+        // Wave 43: optimistically include start-of-turn playable offer (`+1` copy of `a`, `+1` of
+        // `b` if `b != a`, and `h0 + 1`) so combat/disp/doom pruning never falsely rejects a move
+        // that uses the offered card.
+        if let Some((a, b)) = sp.cold.offered {
+            let mut add_offer_card = |spell: SpellId| {
+                if (active & spell.bit()) == 0 {
+                    return;
+                }
+                let si = spell.index();
+                if si < 8 {
+                    c.hand_cat1[si] = c.hand_cat1[si].saturating_add(1);
+                } else if si >= SpellId::Stumble.index() && si < SpellId::Stumble.index() + 5 {
+                    let k = si - SpellId::Stumble.index();
+                    c.hand_cat2a[k] = c.hand_cat2a[k].saturating_add(1);
+                } else if spell == SpellId::ImpendingDoom {
+                    c.hand_doom = c.hand_doom.saturating_add(1);
+                } else if spell == SpellId::Repeat {
+                    c.hand_rep = c.hand_rep.saturating_add(1).min(2);
+                } else if spell == SpellId::ManaWell {
+                    c.hand_mw = c.hand_mw.saturating_add(1);
+                }
+            };
+            add_offer_card(a);
+            if b != a {
+                add_offer_card(b);
+            }
+        }
         c.repeat_armed = sp.repeat_spell;
         c.m0 = i32::from(sp.mana);
-        c.h0 = i32::from(sp.cold.hand_size(base.side));
+        c.h0 = i32::from(sp.cold.hand_size(base.side)) + i32::from(sp.cold.offered.is_some());
         c
     }
 
@@ -6623,6 +6650,12 @@ fn fpt_spell_lift(root: &Root, q: &Query) -> Option<Plan> {
             let mut ok_all = true;
 
             for (ti, &(ei, mode)) in targets.iter().enumerate() {
+                if cur.winner != 0
+                    || (!base.post_reset_same_turn && cur.post_reset_same_turn)
+                    || cur.scores != base.scores
+                {
+                    break;
+                }
                 let ec = root.enemies[ei].cell;
                 if cur.piece_at(ec).is_none_or(|(sd, _)| sd == base.side) {
                     continue;
@@ -6643,7 +6676,9 @@ fn fpt_spell_lift(root: &Root, q: &Query) -> Option<Plan> {
                             continue;
                         }
                         let p = cur_fpos[fi];
-                        if !cur.can_move_piece(p) {
+                        if cur.piece_at(p).is_none_or(|(sd, _)| sd != base.side)
+                            || !cur.can_move_piece(p)
+                        {
                             continue;
                         }
                         let fst = cur.unsticky_stats_at(p);
@@ -7458,9 +7493,92 @@ fn disp_tier3_search_uncached(
     skip_zero_disp: bool,
     scratch: &mut DispT3Scratch,
 ) -> Option<Plan> {
-    let base = &root.base;
+    if root.base.spells_enabled && !root.base.necro_pick_pending[root.base.side as usize] {
+        if let Some(sp) = root.base.spells.as_deref() {
+            if let Some((oa, ob)) = sp.cold.offered {
+                let active = sp.cold.active_mask;
+                let touches = |s: SpellId| -> bool {
+                    (active & s.bit()) != 0
+                        && (s.index() <= 13 || s == SpellId::ManaWell || s == SpellId::Repeat)
+                };
+                let ta = touches(oa);
+                let tb = ob != oa && touches(ob);
+                if ta || tb {
+                    if ta {
+                        let pick_mv = MinionsMove::PickSpell { idx: 0 };
+                        let mut s0 = root.base.clone();
+                        s0.apply_in_place(&pick_mv);
+                        if let Some(p) = disp_tier3_search_uncached_on_base(
+                            root,
+                            &s0,
+                            Some(pick_mv),
+                            q,
+                            skip_zero_disp,
+                            scratch,
+                        ) {
+                            return Some(p);
+                        }
+                    }
+                    if tb {
+                        let pick_mv = MinionsMove::PickSpell { idx: 1 };
+                        let mut s1 = root.base.clone();
+                        s1.apply_in_place(&pick_mv);
+                        if let Some(p) = disp_tier3_search_uncached_on_base(
+                            root,
+                            &s1,
+                            Some(pick_mv),
+                            q,
+                            skip_zero_disp,
+                            scratch,
+                        ) {
+                            return Some(p);
+                        }
+                    }
+                    return None;
+                }
+                // W43A-R2: even when `!ta && !tb`, picking `oa` (`idx = 0`) supplies `+1` hand-size
+                // collateral for mana-debt displacement casts (e.g. `mana = 0`, `hand = {Trap}`,
+                // `offered = (Shield, Terraform)`). `try_verify_plan` tries unpicked replay first
+                // before prepending `PickSpell(0)`, so zero spurious picks are emitted otherwise.
+                let pick_mv = MinionsMove::PickSpell { idx: 0 };
+                let mut s0 = root.base.clone();
+                s0.apply_in_place(&pick_mv);
+                return disp_tier3_search_uncached_on_base(
+                    root,
+                    &s0,
+                    Some(pick_mv),
+                    q,
+                    skip_zero_disp,
+                    scratch,
+                );
+            }
+        }
+    }
+    disp_tier3_search_uncached_on_base(root, &root.base, None, q, skip_zero_disp, scratch)
+}
+
+fn disp_tier3_search_uncached_on_base(
+    root: &Root,
+    base: &MinionsState,
+    pick_mv: Option<MinionsMove>,
+    q: &Query,
+    skip_zero_disp: bool,
+    scratch: &mut DispT3Scratch,
+) -> Option<Plan> {
     let board = &root.board;
     let side = base.side as usize;
+    let try_verify_plan = |acts: &[MinionsMove], rec_disps: &[EnemyDisp]| -> Option<Plan> {
+        if let Some(plan) = verify_and_build_plan(root, q, acts.to_vec(), rec_disps) {
+            return Some(plan);
+        }
+        if let Some(pmv) = pick_mv {
+            let mut with_pick = Vec::with_capacity(acts.len() + 1);
+            with_pick.push(pmv);
+            with_pick.extend_from_slice(acts);
+            return verify_and_build_plan(root, q, with_pick, rec_disps);
+        }
+        None
+    };
     let base_committed = committed_stay_bb(root, q) | stay_bb(root, q);
     let nf = board.friends.len();
     let ne = board.enemies.len();
@@ -7819,7 +7937,7 @@ fn disp_tier3_search_uncached(
                 }
             }
             if s1_passes_verify_precheck(root, q, s1, &f_pos[..nf], f_exiled, &e_cur[..ne]) {
-                if let Some(plan) = verify_and_build_plan(root, q, scratch.acts.clone(), &[]) {
+                if let Some(plan) = try_verify_plan(&scratch.acts, &[]) {
                     return Some(plan);
                 }
             }
@@ -8509,9 +8627,7 @@ fn disp_tier3_search_uncached(
                 } else {
                     &[]
                 };
-                if let Some(plan) =
-                    verify_and_build_plan(root, q, scratch.acts.clone(), rec_disps)
-                {
+                if let Some(plan) = try_verify_plan(&scratch.acts, rec_disps) {
                     return Some(plan);
                 }
             }

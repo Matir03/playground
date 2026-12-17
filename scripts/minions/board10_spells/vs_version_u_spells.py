@@ -2208,15 +2208,17 @@ def translate_and_apply_u_actions(
             post_reset_stopped,
         )
 
-    # ── Offer-2 Pick (when `offer_mode == true` and distinct offered pair) ───
+    # ── Defensive EOT Offer-2 Fallback (only if offer_pending is still set) ──
+    # Under Wave 43, VersionUSpellsPlayer.play_turn resolves start-of-turn offers BEFORE
+    # calling version_u.play_turn; keep this fallback only for direct callers/safety.
     sp_now = runner.state_json.get("spells") or {}
     if sp_now.get("offer_must_pick"):
         offered = sp_now.get("spell_offer") or []
-        pick_idx = _choose_offer2_idx_for_version_u(offered)
+        pick_idx = 0 if (len(offered) == 2 and offered[0]["id"] == offered[1]["id"]) else _choose_offer2_idx_for_version_u(offered)
         offer_picked = str(offered[pick_idx]["name"]) if len(offered) == 2 else None
         runner.apply(enc_mv_pick_spell(pick_idx))
     elif sp_now.get("offer_pending") and sp_now.get("spell_offer"):
-        # Identical pair (a, a) auto-collapses on EndPhase.
+        # Identical pair (a, a) auto-collapses on EndPhase (before debt settlement).
         offer_picked = str(sp_now["spell_offer"][0]["name"])
 
     # ── End Turn (`EndPhase`) ────────────────────────────────────────────────
@@ -2299,7 +2301,9 @@ def replay_rust_actions_in_python(
         raise RuntimeError(f"Spell {spell_name!r} not in Python hand {[c['spellId'] for c in board.spells[color]]}")
 
     ended_turn = False
+    resigned = False
     offer_picked_name: Optional[str] = None
+    offer_added_to_hand = False
     pre_eot_hand: Optional[collections.Counter] = None
 
     for act in actions:
@@ -2309,12 +2313,24 @@ def replay_rust_actions_in_python(
 
         if atype == "end_phase":
             # Rust has 2 EndPhase moves (Attack->Spawn, Spawn->EndTurn) or 1 when spawn_locked.
-            # Only the final EndPhase ends the turn (or transitions out of PHASE_SETTLE).
+            # Only the final EndPhase ends the turn.
             continue
 
         if atype == "pick_spell":
             if act.get("spell"):
                 offer_picked_name = str(act["spell"])
+            else:
+                pre_offer = (pre_state_json.get("spells") or {}).get("spell_offer") or []
+                p_idx = int(act.get("idx", 0))
+                if 0 <= p_idx < len(pre_offer):
+                    offer_picked_name = str(pre_offer[p_idx]["name"])
+            if offer_picked_name and not offer_added_to_hand:
+                # Wave 43: Move #0 PickSpell puts the offered card into hand immediately
+                # so subsequent casts/discards on the same turn find it in `board.spells[color]`.
+                board.spells[color].append(
+                    {"cardId": f"pg_offer_{pre_state_json['turn']}", "spellId": offer_picked_name}
+                )
+                offer_added_to_hand = True
             continue
 
         if atype == "move":
@@ -2487,13 +2503,23 @@ def replay_rust_actions_in_python(
             continue
 
         if atype == "resign":
+            resigned = True
             apply_action(u_game, color, "resign_board", {"board": 0}, record_undo=False)
             continue
 
         raise RuntimeError(f"Unhandled Rust action type {atype!r}: {act}")
 
     # End turn in Python synchronized with Rust's exact mana-debt discards & next-turn draw.
-    if not u_game.winner and int(post_state_json["side"]) != acting_side:
+    if not u_game.winner and not resigned and int(post_state_json["side"]) != acting_side:
+        pre_sp = pre_state_json.get("spells") or {}
+        if pre_sp.get("offer_mode") and not offer_added_to_hand and pre_sp.get("spell_offer"):
+            # Wave 43: identical pair (a, a) auto-collapses into hand BEFORE EOT mana-debt settlement.
+            offer_picked_name = str(pre_sp["spell_offer"][0]["name"])
+            board.spells[color].append(
+                {"cardId": f"pg_offer_{post_state_json['turn']}", "spellId": offer_picked_name}
+            )
+            offer_added_to_hand = True
+
         pre_eot_hand = collections.Counter(c["spellId"] for c in board.spells[color])
         post_sp = post_state_json.get("spells") or {}
         post_hands = post_sp.get("hands")
@@ -2504,18 +2530,7 @@ def replay_rust_actions_in_python(
             if post_hands
             else collections.Counter()
         )
-        # If offer_mode=true, Rust added `offer_picked_name` (or identical pair) AFTER settling debt.
-        pre_sp = pre_state_json.get("spells") or {}
-        if pre_sp.get("offer_mode") and offer_picked_name is None and pre_sp.get("spell_offer"):
-            # Identical pair (a, a) auto-collapsed on EndPhase.
-            offer_picked_name = str(pre_sp["spell_offer"][0]["name"])
-        post_without_offer = collections.Counter(post_my_hand)
-        if offer_picked_name and post_without_offer[offer_picked_name] > 0:
-            post_without_offer[offer_picked_name] -= 1
-            if post_without_offer[offer_picked_name] == 0:
-                del post_without_offer[offer_picked_name]
-
-        debt_discard_names = list((pre_eot_hand - post_without_offer).elements())
+        debt_discard_names = list((pre_eot_hand - post_my_hand).elements())
         # Map exact debt_discard_names to Python cardIds in `board.spells[color]`
         used_cids: Set[str] = set()
         replay_debt: List[dict] = []
@@ -2566,12 +2581,6 @@ def replay_rust_actions_in_python(
                 board.spells[opp_color].append(
                     {"cardId": f"pg_draw_{post_state_json['turn']}_{i}", "spellId": sp_n}
                 )
-
-        # In offer_mode=true, add the picked offer card into active side's hand in Python too.
-        if offer_picked_name and not u_game.winner:
-            board.spells[color].append(
-                {"cardId": f"pg_offer_{post_state_json['turn']}", "spellId": offer_picked_name}
-            )
         ended_turn = True
 
     diffs = verify_post_turn_parity(
@@ -2833,8 +2842,38 @@ class VersionUSpellsPlayer:
         self.name = name
 
     def play_turn(self, state_hex: str, state_json: dict) -> VersionUTurnResult:
+        # Wave 43: when a 1-of-2 start-of-turn offer is pending, pick BEFORE calling
+        # `version_u.play_turn` so Version U sees the offered card in hand, can cast or
+        # discard it on the same turn, and settles EOT mana debt in lockstep with Rust.
+        pre_pick_moves_hex: List[str] = []
+        pre_pick_move_labels: List[str] = []
+        pre_offer_picked: Optional[str] = None
+        plan_state_hex = state_hex
+        plan_state_json = state_json
+        sp0 = state_json.get("spells") or {}
+        if (
+            state_json.get("spells_enabled")
+            and sp0.get("offer_pending")
+            and sp0.get("spell_offer")
+            and not any(state_json.get("necro_pick_pending") or [])
+        ):
+            offered = sp0["spell_offer"]
+            if len(offered) == 2 and offered[0]["id"] == offered[1]["id"]:
+                pick_idx = 0
+            else:
+                pick_idx = _choose_offer2_idx_for_version_u(offered)
+            pre_offer_picked = str(offered[pick_idx]["name"]) if len(offered) == 2 else None
+            pick_mv = enc_mv_pick_spell(pick_idx)
+            pick_resp = self.client.apply(state_hex, pick_mv, reveal=True)
+            plan_state_hex = pick_resp["state"]
+            plan_state_json = pick_resp["state_json"]
+            pre_pick_moves_hex.append(pick_mv)
+            pre_pick_move_labels.append(
+                str(pick_resp.get("move_label") or f"pick_spell {pre_offer_picked or pick_idx}")
+            )
+
         # Strict hidden-info boundary: opponent hand is masked to inert placeholders!
-        ctx = rust_state_json_to_u_game(state_json, mask_opponent_hand=True)
+        ctx = rust_state_json_to_u_game(plan_state_json, mask_opponent_hand=True)
         u_game = ctx.game
         color = ctx.active_color
 
@@ -2849,10 +2888,15 @@ class VersionUSpellsPlayer:
             spawns,
             spells_cast,
             spells_discarded,
-            offer_picked,
+            eot_offer_picked,
             exiles,
             post_reset_stopped,
-        ) = translate_and_apply_u_actions(self.client, state_hex, state_json, ctx, res.actions)
+        ) = translate_and_apply_u_actions(self.client, plan_state_hex, plan_state_json, ctx, res.actions)
+
+        if pre_pick_moves_hex:
+            runner.moves_hex = pre_pick_moves_hex + runner.moves_hex
+            runner.move_labels = pre_pick_move_labels + runner.move_labels
+        offer_picked = pre_offer_picked or eot_offer_picked
 
         # Check whether EOT random mana-debt discard occurred in Python's `end_turn`
         # (in which case Python RNG and Rust `deck_seed` may discard different card IDs of the same count).
@@ -2895,7 +2939,7 @@ class VersionUSpellsPlayer:
                 post_reset_stopped=post_reset_stopped,
                 check_hands=True,
                 check_opp_hand=False,
-                offer_picked=offer_picked,
+                offer_picked=eot_offer_picked,
                 ignore_debt_discard_identity=u_had_debt_discard,
             )
             if diffs:
@@ -3585,7 +3629,7 @@ def _make_synthetic_state_json(
             "hands": hands,
             "spell_offer": spell_offer,
             "offer_pending": offered is not None,
-            "offer_must_pick": offered is not None and offered[0] != offered[1],
+            "offer_must_pick": offered is not None and offered[0] != offered[1] and (turn == 0),
             "terrains": [{"kind": k, "cell": c} for k, c in terrains],
             "blockades": [{"owner": o, "cell": c} for o, c in blockades],
         },
@@ -3637,6 +3681,66 @@ def run_self_test(
     assert not diffs0, f"roundtrip state parity failed: {diffs0}"
     # Verify offer-2 picker chooses dismember over portal (which U's catalog skips)
     assert _choose_offer2_idx_for_version_u(synth["spells"]["spell_offer"]) == 1
+    # Verify Wave 43 replay_rust_actions_in_python:
+    # (a) Move #0 pick_spell -> same-turn discard of offered card (0 parity diffs)
+    pre_w43_cast = _make_synthetic_state_json(
+        side=0,
+        turn=0,
+        money=(0, 3),
+        my_hand=(),
+        opp_hand=(),
+        offer_mode=True,
+        offered=("fester", "shield"),
+        mana=0,
+    )
+    post_w43_cast = _make_synthetic_state_json(
+        side=1,
+        turn=1,
+        money=(3, 3),
+        my_hand=(),
+        opp_hand=(),
+        offer_mode=True,
+        offered=("drain", "weaken"),
+        mana=0,
+    )
+    _, diffs_w43_cast = replay_rust_actions_in_python(
+        pre_w43_cast,
+        post_w43_cast,
+        [
+            {"type": "pick_spell", "idx": 0, "spell": "fester"},
+            {"type": "discard_spell", "spell": "fester"},
+            {"type": "end_phase"},
+        ],
+    )
+    assert not diffs_w43_cast, f"W43 Move#0 pick_spell + same-turn discard parity failed: {diffs_w43_cast}"
+
+    # (b) Identical offer (fester, fester) auto-collapses BEFORE Drain (-1 mana) debt settlement
+    pre_w43_dup = _make_synthetic_state_json(
+        side=0,
+        turn=0,
+        money=(0, 3),
+        my_hand=(),
+        opp_hand=(),
+        offer_mode=True,
+        offered=("fester", "fester"),
+        mana=-1,
+    )
+    post_w43_dup = _make_synthetic_state_json(
+        side=1,
+        turn=1,
+        money=(3, 3),
+        my_hand=(),
+        opp_hand=(),
+        offer_mode=True,
+        offered=("drain", "weaken"),
+        mana=0,
+    )
+    _, diffs_w43_dup = replay_rust_actions_in_python(
+        pre_w43_dup,
+        post_w43_dup,
+        [{"type": "end_phase"}],
+    )
+    assert not diffs_w43_dup, f"W43 identical (a,a) auto-collapse before Drain debt failed: {diffs_w43_dup}"
     # Verify NativeState serializes all 8 roster units + durations + terrains + blockades + spells cleanly
     with NativeState(ctx_masked.game, "yellow") as ns:
         assert len(ns.templates) >= 8

@@ -70,7 +70,8 @@ use crate::sat::{
 use crate::spells::{
     canonicalize_repeat_bounced, DurCast, EnemyDisp, SpellColdState, SpellId, SpellTurnSpec,
     TerrainOp, MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS, MAX_END_TERRAIN_OPS, MAX_ENEMY_DISPS,
-    MAX_VOLUNTARY_DISCARDS, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
+    MAX_VOLUNTARY_DISCARDS, NUM_SPELLS, OFFER_MASK_A, OFFER_MASK_B, OFFER_MASK_BOTH,
+    OFFER_MASK_NONE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
 use crate::steps::cand_log::{
     offers as cand_log_offers, on as cand_log_on, recycle as cand_log_recycle,
@@ -368,6 +369,9 @@ pub struct PcbNodeKey {
     pub necro_move: u8,
     /// `0` while in `Stage::PostCombatBoard`; `1` after `PCB_DONE` (`EndDurations`/`CardSettlement`/`Sink`).
     pub pcb_done: u8,
+    /// Wave-43 2-bit offer viability mask while in `Stage::PostCombatBoard` (`0` after `PCB_DONE`
+    /// so `EndDurations`/`CardSettlement`/`Sink` share `board_hash_of` in `spell_touched`, `W43A-9`).
+    pub offer_alive: u8,
     /// Exact friendly minion type codes (`u.0` in `1..=25`, `0` = uncommitted/empty).
     pub spawns: [u8; NUM_CELLS],
 }
@@ -399,6 +403,7 @@ impl PcbNodeKey {
                     mask: byte_mask(&done.spawns, 1, u8::MAX),
                     necro_move,
                     pcb_done: 1,
+                    offer_alive: 0,
                     spawns: done.spawns,
                 })
             }
@@ -406,6 +411,7 @@ impl PcbNodeKey {
                 mask: byte_mask(&st.spec.spawns, 1, u8::MAX),
                 necro_move: st.pcb_necro_move(),
                 pcb_done: 0,
+                offer_alive: st.offer_alive,
                 spawns: st.spec.spawns,
             }),
             Kind::Inner if st.stage.is_spell_stage() && st.spec.spells.pcb_mode == 1 => {
@@ -418,6 +424,7 @@ impl PcbNodeKey {
                     mask: byte_mask(&st.spec.spawns, 1, u8::MAX),
                     necro_move,
                     pcb_done: 1,
+                    offer_alive: 0,
                     spawns: st.spec.spawns,
                 })
             }
@@ -427,11 +434,11 @@ impl PcbNodeKey {
 
     #[inline]
     pub fn hash64(&self) -> u64 {
-        self.hash64_with(self.mask, self.necro_move, self.pcb_done)
+        self.hash64_with(self.mask, self.necro_move, self.pcb_done, self.offer_alive)
     }
 
     #[inline]
-    fn hash64_with(&self, mask: Bb, necro_move: u8, pcb_done: u8) -> u64 {
+    fn hash64_with(&self, mask: Bb, necro_move: u8, pcb_done: u8, offer_alive: u8) -> u64 {
         let mut h = 0xD6E8_FEB8_6659_FD93u64;
         let mix = |h: &mut u64, w: u64| {
             let m = u128::from(*h ^ w) * 0xA076_1D64_78BD_642F;
@@ -439,7 +446,10 @@ impl PcbNodeKey {
         };
         mix(&mut h, mask as u64);
         mix(&mut h, (mask >> 64) as u64);
-        mix(&mut h, u64::from(necro_move) | (u64::from(pcb_done) << 8));
+        mix(
+            &mut h,
+            u64::from(necro_move) | (u64::from(pcb_done) << 8) | (u64::from(offer_alive) << 16),
+        );
         for c in cells(mask) {
             mix(&mut h, (u64::from(c) << 8) | u64::from(self.spawns[c as usize]));
         }
@@ -477,6 +487,9 @@ impl PcbNodeKey {
     pub fn is_ancestor_of(&self, desc: &Self) -> bool {
         if self.pcb_done != 0 {
             return self == desc;
+        }
+        if desc.pcb_done == 0 && (desc.offer_alive & !self.offer_alive) != 0 {
+            return false;
         }
         if (self.mask & desc.mask) != self.mask {
             return false;
@@ -584,7 +597,8 @@ fn joint_taken_state_key(st: &StepState, ply_dedup: bool) -> Option<u128> {
     let st_hdr = u64::from(stage_byte)
         | (u64::from(st.flipped) << 8)
         | (u64::from(st.spell_phase) << 16)
-        | (u64::from(st.pcb_necro_move()) << 24);
+        | (u64::from(st.pcb_necro_move()) << 24)
+        | (u64::from(st.offer_alive) << 32);
     mix128_u64(&mut h1, &mut h2, st_hdr);
     mix128_bytes(&mut h1, &mut h2, &st.spec.spawns);
     let mut sp_h = FxHasher::default();
@@ -617,6 +631,11 @@ fn joint_taken_state_key(st: &StepState, ply_dedup: bool) -> Option<u128> {
         let ch = ctx.content_hash();
         mix128_u64(&mut h1, &mut h2, ch as u64);
         mix128_u64(&mut h1, &mut h2, (ch >> 64) as u64);
+    }
+    if let Some(ctx_b) = st.pcb_ctx_b() {
+        let ch_b = ctx_b.content_hash();
+        mix128_u64(&mut h1, &mut h2, ch_b as u64 ^ 0xB5B5_B5B5_B5B5_B5B5);
+        mix128_u64(&mut h1, &mut h2, (ch_b >> 64) as u64);
     }
     Some((u128::from(h1) << 64) | u128::from(h2))
 }
@@ -1406,6 +1425,9 @@ pub struct CsNodeKey {
     pub n_disps: u8,
     /// `0` while in `Stage::CombatSpells`; `1` after `CS_DONE` (`PostCombatBoard`/`Spawns`/etc.).
     pub cs_done: u8,
+    /// Wave-43 2-bit offer viability mask while in `Stage::CombatSpells` (`0` after `CS_DONE`
+    /// so post-CS descendants share `cs_id` in `pcb_touched`/`board_hash_of`, `W43A-9`).
+    pub offer_alive: u8,
 }
 
 #[inline]
@@ -1504,10 +1526,16 @@ impl CsNodeKey {
         disps: [EnemyDisp::EMPTY; MAX_ENEMY_DISPS],
         n_disps: 0,
         cs_done: 1,
+        offer_alive: 0,
     };
 
-    /// Construct canonical `CsNodeKey` from `(cs_terrain_ops, disps, cs_done)`.
+    /// Construct canonical `CsNodeKey` from `(cs_terrain_ops, disps, cs_done)` (with `offer_alive = 0`).
     pub fn from_spell_spec(sp: &SpellTurnSpec, cs_done: u8) -> Self {
+        Self::from_spell_spec_with_offer(sp, cs_done, 0)
+    }
+
+    /// Construct canonical `CsNodeKey` with explicit `offer_alive` (`0` when `cs_done != 0`).
+    pub fn from_spell_spec_with_offer(sp: &SpellTurnSpec, cs_done: u8, offer_alive: u8) -> Self {
         let mut ops = [TerrainOp::EMPTY; MAX_CS_TERRAIN_OPS];
         let n_ops = (sp.n_cs_terrain as usize).min(MAX_CS_TERRAIN_OPS);
         ops[..n_ops].copy_from_slice(&sp.cs_terrain_ops[..n_ops]);
@@ -1531,6 +1559,7 @@ impl CsNodeKey {
             disps,
             n_disps: n_disps as u8,
             cs_done,
+            offer_alive: if cs_done != 0 { 0 } else { offer_alive },
         }
     }
 
@@ -1540,10 +1569,10 @@ impl CsNodeKey {
             return None;
         }
         match kind {
-            Kind::Sink => Some(Self::from_spell_spec(&st.done().spells, 1)),
-            Kind::Inner if st.stage == Stage::CombatSpells => {
-                Some(Self::from_spell_spec(&st.spec.spells, 0))
-            }
+            Kind::Sink => Some(Self::from_spell_spec_with_offer(&st.done().spells, 1, 0)),
+            Kind::Inner if st.stage == Stage::CombatSpells => Some(
+                Self::from_spell_spec_with_offer(&st.spec.spells, 0, st.offer_alive),
+            ),
             Kind::Inner
                 if matches!(
                     st.stage,
@@ -1553,7 +1582,7 @@ impl CsNodeKey {
                         | Stage::CardSettlement
                 ) =>
             {
-                Some(Self::from_spell_spec(&st.spec.spells, 1))
+                Some(Self::from_spell_spec_with_offer(&st.spec.spells, 1, 0))
             }
             _ => None,
         }
@@ -1574,6 +1603,9 @@ impl CsNodeKey {
     pub fn is_ancestor_of(&self, desc: &Self) -> bool {
         if self.cs_done != 0 {
             return self == desc;
+        }
+        if desc.cs_done == 0 && (desc.offer_alive & !self.offer_alive) != 0 {
+            return false;
         }
         if !terrain_op_subset(self.cs_terrain_ops_slice(), desc.cs_terrain_ops_slice()) {
             return false;
@@ -1720,6 +1752,9 @@ pub struct SpellNodeKey {
     pub settle_random: u8,
     /// `0` = S3 undecided/none; `1` = kept `offered.0`; `2` = kept `offered.1`.
     pub offer_pick: u8,
+    /// Wave 43 (`W43-G4`): live 2-bit offer mask (`0b00`, `0b01`, `0b10`, `0b11`) so paths that
+    /// reach identical spell commitments with different surviving offer branches never collide.
+    pub offer_alive: u8,
     /// `1` if completed turn `Kind::Sink`, else `0`.
     pub is_sink: u8,
 }
@@ -1788,6 +1823,13 @@ impl SpellNodeKey {
                 let mut sp = st.done().spells;
                 sp.canonicalize();
                 let (end_terrain_ops, n_end_terrain) = canonical_end_terrain_ops(&sp);
+                let sink_offer_alive = if sp.pick_offer == 1 {
+                    OFFER_MASK_A
+                } else if sp.pick_offer == 2 {
+                    OFFER_MASK_B
+                } else {
+                    st.offer_alive
+                };
                 Some(Self {
                     durs: sp.durs,
                     n_durs: sp.n_durs,
@@ -1805,6 +1847,7 @@ impl SpellNodeKey {
                     debt_done: 1,
                     settle_random: sp.settle_random,
                     offer_pick: sp.pick_offer,
+                    offer_alive: sink_offer_alive,
                     is_sink: 1,
                 })
             }
@@ -1830,6 +1873,7 @@ impl SpellNodeKey {
                     debt_done: 0,
                     settle_random: 0,
                     offer_pick: 0,
+                    offer_alive: st.offer_alive,
                     is_sink: 0,
                 })
             }
@@ -1874,6 +1918,7 @@ impl SpellNodeKey {
                     debt_done,
                     settle_random: sp.settle_random,
                     offer_pick,
+                    offer_alive: st.offer_alive,
                     is_sink: 0,
                 })
             }
@@ -1960,7 +2005,7 @@ impl SpellNodeKey {
             self.terr_alt[1],
             self.terr_alt[2],
             self.terr_alt[3],
-            0,
+            self.offer_alive,
             0,
             0,
             0,
@@ -1992,6 +2037,9 @@ impl SpellNodeKey {
     pub fn is_ancestor_of(&self, desc: &Self) -> bool {
         if self.is_sink != 0 {
             return self == desc;
+        }
+        if (desc.offer_alive & !self.offer_alive) != 0 {
+            return false;
         }
         if self.durs_done == 0 {
             if !dur_multiset_subset(self.durs_slice(), desc.durs_slice()) {
@@ -2054,10 +2102,18 @@ impl SpellNodeKey {
     /// `Stage::CardSettlement` (`S0_ALT_CARD` card commit / `S2_DEBT` voluntary discard).
     /// Returns `None` for any `DONE`/skip/terrain/well/offer option that may change phase/stage.
     #[inline]
-    pub fn with_pure_option(&self, stage: Stage, choice: u8, cell: u8) -> Option<Self> {
+    pub fn with_pure_option(
+        &self,
+        stage: Stage,
+        choice: u8,
+        cell: u8,
+        offered: Option<(SpellId, SpellId)>,
+        base_hand: Option<&[u8; NUM_SPELLS]>,
+    ) -> Option<Self> {
         if self.is_sink != 0 {
             return None;
         }
+        let offer_both = self.offer_alive == OFFER_MASK_BOTH;
         match stage {
             Stage::EndDurations => {
                 if self.durs_done != 0 {
@@ -2076,6 +2132,30 @@ impl SpellNodeKey {
                 } else {
                     return None;
                 };
+                if offer_both {
+                    let Some((oa, ob)) = offered else {
+                        return None;
+                    };
+                    if oa == SpellId::ManaWell || ob == SpellId::ManaWell {
+                        return None;
+                    }
+                    if dc.spell == oa as u8 || dc.spell == ob as u8 {
+                        if dc.spell == SpellId::ImpendingDoom as u8 {
+                            return None;
+                        }
+                        let Some(bh) = base_hand else {
+                            return None;
+                        };
+                        let used = self
+                            .durs_slice()
+                            .iter()
+                            .filter(|d| d.spell == dc.spell)
+                            .count();
+                        if used + 1 > usize::from(bh[dc.spell as usize]) {
+                            return None;
+                        }
+                    }
+                }
                 let n = self.n_durs as usize;
                 if n >= MAX_DUR_CASTS {
                     return None;
@@ -2093,6 +2173,17 @@ impl SpellNodeKey {
                 if self.pcb_alt_done == 0 {
                     if choice != SETTLE_ALT_CARD_CHOICE {
                         return None;
+                    }
+                    if offer_both {
+                        let Some((oa, ob)) = offered else {
+                            return None;
+                        };
+                        let touches_s0 = |sp: SpellId| {
+                            sp.index() < 27 || sp == SpellId::ManaWell || sp == SpellId::Repeat
+                        };
+                        if touches_s0(oa) || touches_s0(ob) {
+                            return None;
+                        }
                     }
                     let mut out = *self;
                     let sid = cell as usize;
@@ -2116,6 +2207,14 @@ impl SpellNodeKey {
                         return None;
                     }
                     SpellId::from_u8(cell)?;
+                    if offer_both {
+                        let Some((oa, ob)) = offered else {
+                            return None;
+                        };
+                        if cell == oa as u8 || cell == ob as u8 {
+                            return None;
+                        }
+                    }
                     let n = self.n_discards as usize;
                     if n >= MAX_VOLUNTARY_DISCARDS {
                         return None;
@@ -2325,6 +2424,19 @@ fn spell_kid_matches_key(
                     } else {
                         false
                     }
+                } else if choice == SETTLE_PICK_OFFER_CHOICE {
+                    offered.is_some_and(|(oa, ob)| {
+                        let bit = if cell == oa as u8 {
+                            OFFER_MASK_A
+                        } else if ob != oa && cell == ob as u8 {
+                            OFFER_MASK_B
+                        } else {
+                            OFFER_MASK_NONE
+                        };
+                        bit != OFFER_MASK_NONE
+                            && (desc.offer_alive & !bit) == 0
+                            && (desc.offer_alive & bit) != 0
+                    })
                 } else if choice == SETTLE_SKIP_OR_RANDOM_CHOICE {
                     desc.pcb_alt_done != 0 && desc.all_alt_eq(p_sk)
                 } else {
@@ -5078,7 +5190,7 @@ impl PcbCappedChildFilter {
 
     #[inline]
     fn record_child_match(&mut self, p_pk: &PcbNodeKey, e: &PcbNodeKey) {
-        if e.pcb_done != 0 {
+        if e.pcb_done != 0 || e.offer_alive != p_pk.offer_alive {
             return;
         }
         if p_pk.necro_move == NO_MOVE
@@ -5139,13 +5251,13 @@ impl PcbCappedBucket {
             return;
         }
         if pk.necro_move != NO_MOVE && (pk.necro_move as usize) < N_OFFSETS {
-            let ph = pk.hash64_with(pk.mask, NO_MOVE, 0);
+            let ph = pk.hash64_with(pk.mask, NO_MOVE, 0, pk.offer_alive);
             Self::push_index(map, ph, idx);
         }
         for c in cells(pk.mask) {
             let ci = c as usize;
             if ci < NUM_CELLS && (1..NUM_UNITS as u8).contains(&pk.spawns[ci]) {
-                let ph = pk.hash64_with(pk.mask & !bit(c), pk.necro_move, 0);
+                let ph = pk.hash64_with(pk.mask & !bit(c), pk.necro_move, 0, pk.offer_alive);
                 Self::push_index(map, ph, idx);
             }
         }
@@ -9214,10 +9326,14 @@ pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
             };
         }
 
-        let has_unsummon_spell = canon
-            .spells
-            .as_deref()
-            .is_some_and(|sp| sp.cold.hands[0][SpellId::Unsummon.index()] > 0);
+        let has_unsummon_spell = canon.spells.as_deref().is_some_and(|sp| {
+            (sp.cold.active_mask & SpellId::Unsummon.bit()) != 0
+                && (sp.cold.hands[0][SpellId::Unsummon.index()] > 0
+                    || sp
+                        .cold
+                        .offered
+                        .is_some_and(|(a, b)| a == SpellId::Unsummon || b == SpellId::Unsummon))
+        });
         let mut zero_rem: Vec<(u8, u8)> = Vec::new();
         let mut pos_rem: Vec<(u8, u16, bool)> = Vec::new();
         for e in cells(enemies_bb) {
@@ -11451,17 +11567,17 @@ impl Lattice {
 
     /// Active 1-of-2 offer at a `Stage::CardSettlement` node (for S3 `PickOffer` attribution).
     fn spell_node_offered(&self, n: u32) -> Option<(SpellId, SpellId)> {
-        self.nodes[n as usize]
-            .st
+        self.start
+            .base
+            .spells
             .as_deref()
-            .and_then(|s| s.post())
-            .and_then(|p| p.spells.as_deref())
             .and_then(|sp| sp.cold.offered)
             .or_else(|| {
-                self.start
-                    .base
-                    .spells
+                self.nodes[n as usize]
+                    .st
                     .as_deref()
+                    .and_then(|s| s.post())
+                    .and_then(|p| p.spells.as_deref())
                     .and_then(|sp| sp.cold.offered)
             })
     }
@@ -12558,7 +12674,14 @@ impl Lattice {
             }
             Stage::EndDurations | Stage::CardSettlement => {
                 let p_sk = self.spell_key_ref(p)?;
-                let child_sk = p_sk.with_pure_option(pn.stage, kid.choice, kid.cell)?;
+                let (offered, base_hand) = self
+                    .start
+                    .base
+                    .spells
+                    .as_deref()
+                    .map_or((None, None), |sp| (sp.cold.offered, Some(&sp.cold.hands[0])));
+                let child_sk =
+                    p_sk.with_pure_option(pn.stage, kid.choice, kid.cell, offered, base_hand)?;
                 let p_pk = self.pcb_key_ref(p);
                 let eid = self.get_joint_node(&p_key, p_cs_id, p_pk, Some(&child_sk))?;
                 (eid != p && self.nodes[eid as usize].stage == pn.stage).then_some(eid)
@@ -12591,7 +12714,11 @@ impl Lattice {
         self.ensure_state(p);
         let p_pcb_info = if p_stage == Stage::PostCombatBoard && kid.choice != PCB_DONE_CHOICE {
             let pst = self.nodes[p as usize].state();
-            pst.pcb_ctx().map(|ctx| (ctx.ctx_id(), pst.pcb_necro_move()))
+            if pst.pcb_ctx_b().is_none() {
+                pst.pcb_ctx().map(|ctx| (ctx.ctx_id(), pst.pcb_necro_move()))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -13706,13 +13833,20 @@ impl Lattice {
                         && !self.taken_pcb_done.is_empty()
                         && joint_taken_state_key(&st, self.ply_dedup)
                             .is_some_and(|jk| self.taken_pcb_done.contains(&jk));
-                    let pcb_info = st.pcb_ctx().map(|ctx| (ctx.ctx_id(), st.pcb_necro_move()));
+                    let pcb_info = if st.pcb_ctx_b().is_none() {
+                        st.pcb_ctx().map(|ctx| (ctx.ctx_id(), st.pcb_necro_move()))
+                    } else {
+                        None
+                    };
                     if let Some((ctx_id, nm)) = pcb_info {
                         self.inherit_pcb_exact_infeas(n, ctx_id, nm);
                     }
-                    let ng_filter = st
-                        .pcb_ctx()
-                        .and_then(|ctx| self.pcb_nogoods.unit_filter(ctx, st.pcb_necro_move(), &st.spec.spawns));
+                    let ng_filter = if st.pcb_ctx_b().is_none() {
+                        st.pcb_ctx()
+                            .and_then(|ctx| self.pcb_nogoods.unit_filter(ctx, st.pcb_necro_move(), &st.spec.spawns))
+                    } else {
+                        None
+                    };
                     let capped_dead_ctx =
                         pcb_info.and_then(|(ctx_id, _)| self.pcb_capped_dead.get_ctx(ctx_id));
                     let p_pk_opt = capped_dead_ctx.and_then(|_| self.pcb_key_ref(n));
@@ -14239,7 +14373,11 @@ impl Lattice {
                     && !self.taken_pcb_done.is_empty()
                     && joint_taken_state_key(st, self.ply_dedup)
                         .is_some_and(|jk| self.taken_pcb_done.contains(&jk));
-                let pi = st.pcb_ctx().map(|ctx| (ctx.ctx_id(), st.pcb_necro_move()));
+                let pi = if st.pcb_ctx_b().is_none() {
+                    st.pcb_ctx().map(|ctx| (ctx.ctx_id(), st.pcb_necro_move()))
+                } else {
+                    None
+                };
                 (dt, pi)
             };
             if let Some((ctx_id, nm)) = pcb_info {
@@ -14247,8 +14385,12 @@ impl Lattice {
             }
             let ng_filter = {
                 let st = self.nodes[n as usize].state();
-                st.pcb_ctx()
-                    .and_then(|ctx| self.pcb_nogoods.unit_filter(ctx, st.pcb_necro_move(), &st.spec.spawns))
+                if st.pcb_ctx_b().is_none() {
+                    st.pcb_ctx()
+                        .and_then(|ctx| self.pcb_nogoods.unit_filter(ctx, st.pcb_necro_move(), &st.spec.spawns))
+                } else {
+                    None
+                }
             };
             let capped_dead_ctx =
                 pcb_info.and_then(|(ctx_id, _)| self.pcb_capped_dead.get_ctx(ctx_id));
@@ -14721,7 +14863,11 @@ impl Lattice {
         if p_stage == Stage::PostCombatBoard && kid.choice != PCB_DONE_CHOICE {
             let p_pcb_info = {
                 let pst = self.nodes[p as usize].state();
-                pst.pcb_ctx().map(|ctx| (ctx.ctx_id(), pst.pcb_necro_move()))
+                if pst.pcb_ctx_b().is_none() {
+                    pst.pcb_ctx().map(|ctx| (ctx.ctx_id(), pst.pcb_necro_move()))
+                } else {
+                    None
+                }
             };
             if let Some((ctx_id, p_nm)) = p_pcb_info {
                 parent_pcb_ctx_id = ctx_id;
@@ -15685,13 +15831,24 @@ impl Lattice {
                     let Some(dead_bucket) = self.dead_joint_hashes.get(&core) else {
                         return Ok(true);
                     };
+                    let (offered, base_hand) = self
+                        .start
+                        .base
+                        .spells
+                        .as_deref()
+                        .map_or((None, None), |sp| (sp.cold.offered, Some(&sp.cold.hands[0])));
                     let kids = &self.nodes[n as usize].kids[..];
                     for (k, &kid) in kids.iter().enumerate() {
                         if kid.dead || kid.node != NONE {
                             continue;
                         }
-                        let Some(child_sk) = p_sk.with_pure_option(stage, kid.choice, kid.cell)
-                        else {
+                        let Some(child_sk) = p_sk.with_pure_option(
+                            stage,
+                            kid.choice,
+                            kid.cell,
+                            offered,
+                            base_hand,
+                        ) else {
                             continue;
                         };
                         if !dead_bucket.contains(child_sk.hash64()) {
@@ -18691,6 +18848,23 @@ impl Lattice {
                         ) {
                             if !pn.kids[i].dead {
                                 credit_kid(i);
+                            }
+                        }
+                    }
+                    if x_sk.offer_alive == OFFER_MASK_A || x_sk.offer_alive == OFFER_MASK_B {
+                        if let Some((oa, ob)) = offered {
+                            let cell = if x_sk.offer_alive == OFFER_MASK_A {
+                                oa as u8
+                            } else {
+                                ob as u8
+                            };
+                            if let Ok(i) = pn.kids.binary_search_by_key(
+                                &(SETTLE_PICK_OFFER_CHOICE, cell),
+                                |k| (k.choice, k.cell),
+                            ) {
+                                if !pn.kids[i].dead {
+                                    credit_kid(i);
+                                }
                             }
                         }
                     }
@@ -47924,6 +48098,7 @@ mod final_15m_regression_tests {
             mask: 0,
             necro_move: NO_MOVE,
             pcb_done: 0,
+            offer_alive: 0,
             spawns: [0; NUM_CELLS],
         };
 
@@ -49586,7 +49761,13 @@ mod final_15m_regression_tests {
         for (label, hex, expect_spells, nonzero_fates, pre_moves, last_cell, last_choice) in
             gens13_cases
         {
-            let base = Minions::decode_state(&unhex(hex).unwrap()).expect("decode captured gens13 board");
+            let mut base = Minions::decode_state(&unhex(hex).unwrap()).expect("decode captured gens13 board");
+            // Pre-W43 captured gens13 boards carry playable Wave-43 offers (`FAIL0`: Raise/Stumble,
+            // `FAIL3`: Terraform/Firestorm) that change their pre-W43 unrealizability; clear
+            // `offered` to exercise the exact captured terrain-blocker regression paths.
+            if let Some(sp) = base.spells.as_deref_mut() {
+                sp.cold_mut().offered = None;
+            }
             assert_eq!(
                 has_spell_combat_assist(&base),
                 expect_spells,
@@ -51088,7 +51269,9 @@ mod wave20_rooted_reach_tests {
         s.cells[e1 as usize] = encode_cell(1, Unit::ZOMBIE);
 
         let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 2026);
-        sp.mana = 0;
+        // Under Wave 43, `offered = Some(...)` contributes `+1` to `h0`; set `mana = -1` so
+        // `phi_avail = -1 + 4 = 3` (identical pre-W43 budget: `3 >= 2` before Dur, `1 < 2` after).
+        sp.mana = -1;
         sp.cold_mut().hands[0][SpellId::FreezeRay.index()] = 1;
         sp.cold_mut().hands[0][SpellId::Firestorm.index()] = 1;
         sp.cold_mut().hands[0][SpellId::Terraform.index()] = 1;
@@ -51287,6 +51470,7 @@ mod wave20_rooted_reach_tests {
             mask: 1u128 << 63,
             necro_move: 99,
             pcb_done: 0,
+            offer_alive: 0,
             spawns: [0; NUM_CELLS],
         };
         let err = fresh_bad
@@ -52021,13 +52205,13 @@ mod wave20_rooted_reach_tests {
             // left => IMPOSSIBLE) and `Repeat + Dismember` costs 3M => IMPOSSIBLE. With ManaWell,
             // BOTH `[Dismember]` and `[Repeat, Dismember]` are legal (2 Pareto plans), forcing a
             // branching `CardSettlement (S0_ALT_CARD)` node on the path to the Sink!
-            sp.mana = -2;
+            sp.mana = -3;
             let cold = sp.cold_mut();
             cold.hands[0][SpellId::Dismember.index()] = 1;
             cold.hands[0][SpellId::Repeat.index()] = 1;
             cold.hands[0][SpellId::ManaWell.index()] = 1;
             cold.hands[0][SpellId::Reposition.index()] = 1;
-            cold.offered = Some((SpellId::Fester, SpellId::Shield));
+            cold.offered = Some((SpellId::Shield, SpellId::Weaken));
         }
         base.prime_nw_hist();
 
@@ -59532,6 +59716,7 @@ mod w36_t3_tests {
             mask: 0,
             necro_move: NO_MOVE,
             pcb_done: 0,
+            offer_alive: 0,
             spawns: [0; NUM_CELLS],
         };
         parents.push(empty);
@@ -60611,6 +60796,7 @@ mod w38_t3_tests {
                 mask,
                 necro_move: NO_MOVE,
                 pcb_done: 0,
+                offer_alive: 0,
                 spawns,
             });
         }
@@ -60658,6 +60844,7 @@ mod w38_t3_tests {
                 mask,
                 necro_move: NO_MOVE,
                 pcb_done: 0,
+                offer_alive: 0,
                 spawns,
             };
             pop_entries.push(PcbTouchedEntry::new_with_sig(
@@ -60678,6 +60865,7 @@ mod w38_t3_tests {
             mask: bit(10) | bit(11),
             necro_move: NO_MOVE,
             pcb_done: 0,
+            offer_alive: 0,
             spawns: probe_spawns,
         };
         let p_lo = probe.mask as u64;

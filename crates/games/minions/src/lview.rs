@@ -38,9 +38,9 @@ use crate::game::{byte_mask, cell_side, cell_unit, MinionsState, EXHAUSTED, MAX_
 use crate::map::{NO_CELL, NUM_CELLS};
 use crate::pcb::{PcbCtx, CAT3_RAISE, NUM_CAT3};
 use crate::spells::{
-    encode_rdur_cell_with_terrain, multiset_total, EnemyDisp, SpellId, SpellTurnSpec, UnitDur,
-    NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
-    TERRAIN_OP_TERRAFORM,
+    encode_rdur_cell_with_terrain, init_offer_alive, multiset_total, EnemyDisp, SpellId,
+    SpellTurnSpec, UnitDur, NUM_SPELLS, OFFER_MASK_A, OFFER_MASK_B, OFFER_MASK_NONE,
+    RDUR_CHANNELS, RSPELL_CHANNELS, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
 use crate::steps::{
     project_end_terrains_and_blockades, write_mp_scalars, SpellEvalCtx, Stage, StepState,
@@ -1438,6 +1438,7 @@ fn project_node_spells(
     stage: Stage,
     include_settlement: bool,
     apply_offer_pick: bool,
+    offer_alive: u8,
     extra_phi_drop: u8,
     sc: &mut [f32; N_GLOBAL_SCALARS],
     nspell: &mut [[u8; NUM_SPELLS]; RSPELL_CHANNELS],
@@ -1452,6 +1453,13 @@ fn project_node_spells(
         return;
     };
     *nspell = obs.encode_rspell();
+    let resolved_offer = match (obs.offered, offer_alive) {
+        (Some((a, b)), OFFER_MASK_A) => Some((a, b)),
+        (Some((a, b)), OFFER_MASK_B) => Some((b, a)),
+        (Some((a, b)), _) if apply_offer_pick && sp_spec.pick_offer == 1 => Some((a, b)),
+        (Some((a, b)), _) if apply_offer_pick && sp_spec.pick_offer == 2 => Some((b, a)),
+        _ => None,
+    };
     let (board_terrains, board_blk) = project_end_terrains_and_blockades(board_for_durs, sp_spec);
     let mut dirty: Bb = board_blk;
     for &tc in &board_terrains {
@@ -1459,7 +1467,7 @@ fn project_node_spells(
             dirty |= bit(tc);
         }
     }
-    if sp_spec.is_empty() && !stage.is_joint_stage() {
+    if sp_spec.is_empty() && !stage.is_joint_stage() && resolved_offer.is_none() {
         for c in cells(dirty) {
             let terr = terrain_kind_at_cells(&board_terrains, c);
             let blk = has(board_blk, c);
@@ -1467,16 +1475,24 @@ fn project_node_spells(
         }
         return;
     }
-    let Some(ctx) = SpellEvalCtx::from_base_and_board(
+    let extra_offer_card = resolved_offer.map(|(kept, _)| kept);
+    let has_offer = obs.offered.is_some();
+    let Some(ctx) = SpellEvalCtx::from_base_and_board_with_combat_delta_offer(
         base,
         board_for_durs,
         sp_spec,
         include_settlement,
         extra_phi_drop,
+        0,
+        0,
+        0,
+        [0; 5],
+        extra_offer_card,
+        has_offer,
     ) else {
         return;
     };
-    let mut my_hand = ctx.rem_hand;
+    let my_hand = ctx.rem_hand;
     let mut pub_spent = obs.pub_spent;
     let mut my_passed = obs.my_passed;
     let mut offer_mask = nspell[3];
@@ -1549,17 +1565,12 @@ fn project_node_spells(
             }
         }
     }
-    if apply_offer_pick && sp_spec.pick_offer != 0 {
-        if let Some((a, b)) = obs.offered {
-            let (kept, passed) = if sp_spec.pick_offer == 2 {
-                (b, a)
-            } else {
-                (a, b)
-            };
-            my_hand[kept.index()] = my_hand[kept.index()].saturating_add(1);
-            my_passed[passed.index()] = my_passed[passed.index()].saturating_add(1);
-            offer_mask = [0; NUM_SPELLS];
-        }
+    // Wave 43 phantom-copy fix: `ctx.rem_hand` ALREADY added `+1` to `kept` before subtracting
+    // spent spells when `resolved_offer` is `Some((kept, passed))`; only update `my_passed` and
+    // clear `offer_mask` here (never re-add `kept` to `my_hand`!).
+    if let Some((_, passed)) = resolved_offer {
+        my_passed[passed.index()] = my_passed[passed.index()].saturating_add(1);
+        offer_mask = [0; NUM_SPELLS];
     }
     *nspell = [my_hand, pub_spent, my_passed, offer_mask];
 
@@ -2788,6 +2799,7 @@ pub(crate) fn arb_node_inputs_with_base(s: &StepState, pre: &ArbBasePrecomp) -> 
                 s.stage,
                 s.stage == Stage::CardSettlement,
                 false,
+                s.offer_alive,
                 s.pcb_extra_phi_drop(),
                 &mut nscal,
                 &mut nspell,
@@ -2873,6 +2885,7 @@ pub fn arb_node_inputs(s: &StepState) -> ArbNodeInputs {
                 s.stage,
                 s.stage == Stage::CardSettlement,
                 false,
+                s.offer_alive,
                 s.pcb_extra_phi_drop(),
                 &mut nscal,
                 &mut nspell,
@@ -2958,6 +2971,15 @@ fn project_terminal_decl_spells(
             proj.cells[c] = nf;
         }
     }
+    let term_offer_alive = match (
+        base.spells.as_deref().and_then(|sp| sp.cold.offered),
+        spells.pick_offer,
+    ) {
+        (None, _) => OFFER_MASK_NONE,
+        (Some(_), 1) => OFFER_MASK_A,
+        (Some(_), 2) => OFFER_MASK_B,
+        (Some((a, b)), _) => init_offer_alive(Some((a, b))),
+    };
     project_node_spells(
         base,
         &proj,
@@ -2965,6 +2987,7 @@ fn project_terminal_decl_spells(
         Stage::Terminal,
         true,
         true,
+        term_offer_alive,
         0,
         nscal,
         nspell,

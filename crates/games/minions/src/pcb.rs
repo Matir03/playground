@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
 use crate::game::{
-    Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MAX_CYCLE, PHASE_ATTACK, PHASE_SETTLE,
+    Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MAX_CYCLE, PHASE_ATTACK,
     PHASE_SPAWN, REACH_BALL,
 };
 use crate::map::{dist, NO_CELL, NUM_CELLS};
@@ -203,6 +203,9 @@ pub struct PcbCtx {
     ready_banner_mask: u128,
     ready_non_necro_mask: u128,
     ready_non_necro_banner_mask: u128,
+    /// Wave 43: optional start-of-turn `PickSpell { idx }` to apply transiently during
+    /// `verify_moves_on_state` when `s_cs` still carries `offered.is_some()`.
+    pub offer_pick_idx: Option<u8>,
 }
 
 impl PcbCtx {
@@ -499,6 +502,7 @@ impl PcbCtx {
             ready_banner_mask: 0,
             ready_non_necro_mask: 0,
             ready_non_necro_banner_mask: 0,
+            offer_pick_idx: None,
         };
         out.refresh_content_hash();
         out
@@ -613,6 +617,7 @@ impl PcbCtx {
             ready_banner_mask: _,
             ready_non_necro_mask: _,
             ready_non_necro_banner_mask: _,
+            offer_pick_idx: _,
         } = self;
 
         h.feed128(*e_keep);
@@ -952,6 +957,19 @@ impl PcbRealization {
             reinf_after,
             exiled_mask,
         }
+    }
+
+    /// True iff this realization's Cat-3 card counts and non-cantrip `phi_drop` fit within `b`.
+    #[inline]
+    pub fn fits_budget(&self, b: &Cat3Budget) -> bool {
+        self.phi_drop <= b.phi_budget
+            && self.counts[CAT3_REPO] <= b.c_repo
+            && self.counts[CAT3_PORTAL] <= b.c_portal
+            && self.counts[CAT3_RETREAT] <= b.c_retreat
+            && self.counts[CAT3_SPAWN] <= b.c_spawn
+            && self.counts[CAT3_LESSER] <= b.c_lesser
+            && self.counts[CAT3_FAR] <= b.c_far
+            && self.counts[CAT3_RAISE] <= b.c_raise
     }
 
     /// Weak Pareto dominance (`M6` / Opus `B3`):
@@ -30146,9 +30164,6 @@ fn is_pcb_move_legal(state: &MinionsState, mv: &MinionsMove) -> bool {
     if state.necro_pick_pending[side as usize] {
         return Minions::is_legal(state, mv);
     }
-    if state.phase == PHASE_SETTLE {
-        return matches!(*mv, MinionsMove::EndPhase) || Minions::is_legal(state, mv);
-    }
     match *mv {
         MinionsMove::Move { from, to } => {
             state.phase == PHASE_ATTACK
@@ -30206,6 +30221,18 @@ fn verify_moves_on_state_inner(
     expected: &PcbRealization,
     moves: &[MinionsMove],
 ) -> Result<(), &'static str> {
+    // Wave 43: if `s` still carries a pending start-of-turn offer and this `PcbCtx` represents a
+    // specific offer branch, transiently apply `PickSpell { idx }` so offered Cat-3 cards and
+    // `+1` hand-size headroom verify cleanly against `is_pcb_move_legal`.
+    if let Some(pick_idx) = ctx.offer_pick_idx {
+        if s.spells_enabled
+            && s.spells
+                .as_deref()
+                .is_some_and(|sp| sp.cold.offered.is_some())
+        {
+            s.apply_in_place(&MinionsMove::PickSpell { idx: pick_idx });
+        }
+    }
     let me = s.side;
     let start_mana = s.spells.as_deref().map_or(0i32, |sp| i32::from(sp.mana));
     let mut used_counts = [0u8; NUM_CAT3];
@@ -30382,7 +30409,7 @@ mod tests {
     use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
     use crate::game::{
         encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MOVED, PHASE_ATTACK,
-        PHASE_SETTLE, PHASE_SPAWN, REACH_BALL,
+        PHASE_SPAWN, REACH_BALL,
     };
     use crate::lattice::{Cursor, ExpandOut, Kind, Lattice, Need, ValueOut};
     use crate::map::{dist, idx, N, NO_CELL, NUM_CELLS};
@@ -32765,8 +32792,8 @@ mod tests {
     }
 
     /// Randomized Wave-6 differential test for `is_pcb_move_legal` vs `Minions::is_legal`:
-    /// 2000 random Wave-6 states (heavily covering `PHASE_SPAWN`, plus `PHASE_ATTACK`, `PHASE_SETTLE`,
-    /// `necro_pick_pending`, and terminal edge cases) with water, all 4 terrains, blockades,
+    /// 2000 random Wave-6 states (heavily covering `PHASE_SPAWN`, plus `PHASE_ATTACK`,
+    /// `necro_pick_pending`, pending offers, and terminal edge cases) with water, all 4 terrains, blockades,
     /// `spawn_grants`, `turn_spawn_grant`, `spawn_locked`, Sticky adjacency, Lumbering/FreezeRay/
     /// Shackle/WingClip durations, flying & ground units, all 9 mounted/specialist necros,
     /// distinct/duplicate spell offers, and money/reinforcement/roster edge cases.
@@ -32826,14 +32853,12 @@ mod tests {
             s.money[side as usize] = money;
             s.necros[0] = necros[rng.gen_range(0..necros.len())];
             s.necros[1] = necros[rng.gen_range(0..necros.len())];
-            // Bias heavily toward PHASE_SPAWN (65%), PHASE_ATTACK (30%), PHASE_SETTLE (5%).
+            // Bias heavily toward PHASE_SPAWN (65%), PHASE_ATTACK (35%).
             let phase_roll = rng.gen_range(0..100u32);
             s.phase = if phase_roll < 65 {
                 PHASE_SPAWN
-            } else if phase_roll < 95 {
-                PHASE_ATTACK
             } else {
-                PHASE_SETTLE
+                PHASE_ATTACK
             };
             s.spawn_locked = rng.gen_bool(0.2);
             if rng.gen_bool(0.03) {

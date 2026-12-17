@@ -41,9 +41,7 @@ use serde_json::json;
 use crate::bitboard::Bb;
 use crate::cdf::Dist;
 
-use crate::game::{
-    match_equity_state, Minions, MinionsMove, MinionsState, MAX_TURNS, PHASE_SPAWN,
-};
+use crate::game::{match_equity_state, Minions, MinionsMove, MinionsState, MAX_TURNS};
 use crate::lattice::{
     child_compute, keep_sink_trunks_at, necro_kill_min_rebate, prep_compute,
     resign_pareto_frontier, set_nnue_walk_tl, set_spawn_inherit_tl, step_can_possibly_kill_necro,
@@ -2250,10 +2248,12 @@ pub(crate) struct SharedOppTurn {
     pub(crate) hook_f2: Bb,
     pub(crate) req_cards: [u8; NUM_SPELLS],
     pub(crate) req_mask: u64,
+    #[allow(dead_code)]
     pub(crate) req_total: u16,
     pub(crate) base_mana: i8,
     pub(crate) base_inf_mana: bool,
     pub(crate) base_hand_size: u16,
+    pub(crate) base_has_offer: bool,
     pub(crate) eot_mana_nonneg: bool,
     pub(crate) pick_offer_ok: bool,
     pub(crate) core_key: u64,
@@ -2292,6 +2292,11 @@ impl SharedOppTurn {
             &req_cards,
             req_total,
         );
+        let base_has_offer = base
+            .state
+            .spells
+            .as_deref()
+            .is_some_and(|sp| sp.cold.offered.is_some());
         Self {
             spec,
             pre_post,
@@ -2303,6 +2308,7 @@ impl SharedOppTurn {
             base_mana,
             base_inf_mana,
             base_hand_size,
+            base_has_offer,
             eot_mana_nonneg,
             pick_offer_ok,
             core_key,
@@ -2473,14 +2479,83 @@ pub(crate) fn spell_cards_subset(
     true
 }
 
-/// Whether `PickSpell { idx: 0 }` is legal (or skipped because `winner != 0`) on post-spell state `s`
+/// Fast exact multiset subset check `req_cards <= hand + {extra}` using precomputed bitmasks.
+#[inline]
+fn spell_cards_subset_with_extra(
+    hand: &[u8; NUM_SPELLS],
+    hand_mask: u64,
+    extra: Option<SpellId>,
+    req_cards: &[u8; NUM_SPELLS],
+    req_mask: u64,
+) -> bool {
+    if req_mask == 0 {
+        return true;
+    }
+    let eff_mask = match extra {
+        Some(sp) => hand_mask | (1u64 << sp.index()),
+        None => hand_mask,
+    };
+    if (req_mask & !eff_mask) != 0 {
+        return false;
+    }
+    let extra_idx = extra.map(SpellId::index);
+    let mut m = req_mask;
+    while m != 0 {
+        let sid = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let avail = hand[sid].saturating_add(u8::from(extra_idx == Some(sid)));
+        if avail < req_cards[sid] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Find a Wave-43 start-of-turn `PickSpell` index (`Some(0)` or `Some(1)`, or `None` if no offer
+/// is pending) under which `req_cards <= hand_j + {picked}`. Returns `None` if no branch fits.
+#[inline]
+fn shared_turn_pick_idx(
+    hand_j: &[u8; NUM_SPELLS],
+    hand_mask: u64,
+    offered_j: Option<(SpellId, SpellId)>,
+    shared: &SharedOppTurn,
+) -> Option<Option<u8>> {
+    match offered_j {
+        None => spell_cards_subset(hand_j, hand_mask, &shared.req_cards, shared.req_mask)
+            .then_some(None),
+        Some((a, b)) => {
+            if spell_cards_subset_with_extra(
+                hand_j,
+                hand_mask,
+                Some(a),
+                &shared.req_cards,
+                shared.req_mask,
+            ) {
+                Some(Some(0))
+            } else if b != a
+                && spell_cards_subset_with_extra(
+                    hand_j,
+                    hand_mask,
+                    Some(b),
+                    &shared.req_cards,
+                    shared.req_mask,
+                )
+            {
+                Some(Some(1))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Whether `PickSpell` is legal (or skipped because `winner != 0`) on state `s`
 /// whenever a sibling world carries `offered = Some(...)`.
 #[inline]
 fn shared_spec_pick_offer_ok(s: &MinionsState) -> bool {
     s.winner != 0
         || (s.spells_enabled
             && s.spells.is_some()
-            && (s.phase == PHASE_SPAWN || s.spawn_locked)
             && !s.necro_pick_pending[s.side as usize]
             && !Minions::outcome(s).is_terminal())
 }
@@ -2546,25 +2621,27 @@ fn shared_turn_matches_hand(
     mana_j: i8,
     inf_mana_j: bool,
     hand_size_j: u16,
-    has_offer_j: bool,
+    offered_j: Option<(SpellId, SpellId)>,
     hand_j: &[u8; NUM_SPELLS],
     hand_mask: u64,
     shared: &SharedOppTurn,
 ) -> bool {
+    let has_offer_j = offered_j.is_some();
     shared.eot_mana_nonneg
         && (!has_offer_j || shared.pick_offer_ok)
+        && has_offer_j == shared.base_has_offer
         && shared.spec.spells.repeat_spent == 0
         && shared.spec.spells.repeat_bounced_plus1 == [0, 0]
         && shared.spec.spells.settle_random == 0
         && mana_j == shared.base_mana
         && inf_mana_j == shared.base_inf_mana
         && hand_size_j == shared.base_hand_size
-        && spell_cards_subset(hand_j, hand_mask, &shared.req_cards, shared.req_mask)
+        && shared_turn_pick_idx(hand_j, hand_mask, offered_j, shared).is_some()
 }
 
 /// Exact fast pre-filter matching [`realize_shared_opp_turn`] (spells enabled, no Repeat/random
-/// settlement, mana/inf_mana/hand_size parity, EOT debt & offer legality, exact card multiset
-/// `req_cards <= hand_j`, and board-base parity) with zero allocations.
+/// settlement, mana/inf_mana/hand_size/offer parity, EOT debt & offer legality, exact card multiset
+/// `req_cards <= hand_j + {picked}`, and board-base parity) with zero allocations.
 #[cfg(test)]
 pub(crate) fn shared_turn_can_realize_prefilter(
     w_j_start: &StepState,
@@ -2581,7 +2658,7 @@ pub(crate) fn shared_turn_can_realize_prefilter(
         sp_j.mana,
         sp_j.inf_mana,
         sp_j.cold.hand_size(0),
-        sp_j.cold.offered.is_some(),
+        sp_j.cold.offered,
         &sp_j.cold.hands[0],
         hand_mask,
         shared,
@@ -2619,9 +2696,11 @@ pub(crate) fn realize_shared_opp_turn(
         return None;
     }
     let sp_j = w_j_start.base.state.spells.as_deref()?;
+    let offered_j = sp_j.cold.offered;
     if sp_j.mana != shared.base_mana
         || sp_j.inf_mana != shared.base_inf_mana
         || sp_j.cold.hand_size(0) != shared.base_hand_size
+        || offered_j.is_some() != shared.base_has_offer
     {
         return None;
     }
@@ -2633,25 +2712,28 @@ pub(crate) fn realize_shared_opp_turn(
     if !board_eq {
         return None;
     }
-    if shared.req_total > 0 {
-        let hand_mask = spell_cards_mask(&sp_j.cold.hands[0]);
-        if !spell_cards_subset(
-            &sp_j.cold.hands[0],
-            hand_mask,
-            &shared.req_cards,
-            shared.req_mask,
-        ) {
-            return None;
-        }
-    }
+    let hand_mask = spell_cards_mask(&sp_j.cold.hands[0]);
+    let pick_idx = shared_turn_pick_idx(&sp_j.cold.hands[0], hand_mask, offered_j, shared)?;
     let mut s = (*shared.pre_post).clone();
-    let offered_j = sp_j.cold.offered;
+    let mut done = shared.spec;
+    done.spells.pick_offer = 0;
     if let Some(st_sp) = s.spells.as_deref_mut() {
         st_sp.cold = Arc::clone(&sp_j.cold);
+    }
+    // Wave 43 canonical Move #0: apply `PickSpell { idx }` FIRST (BEFORE deducting `pcb_cards`
+    // and calling `apply_spell_turn_spec`) so the picked card is playable/discardable this turn!
+    if let Some(idx) = pick_idx {
+        if s.winner == 0 {
+            let pick_mv = MinionsMove::PickSpell { idx };
+            if !Minions::is_legal(&s, &pick_mv) {
+                return None;
+            }
+            s.apply_in_place(&pick_mv);
+            done.spells.pick_offer = idx + 1;
+        }
+    }
+    if let Some(st_sp) = s.spells.as_deref_mut() {
         let cold = Arc::make_mut(&mut st_sp.cold);
-        // Temporarily hide `offered` so `apply_spell_turn_spec` stops right before `PickSpell`
-        // and we can enforce `#135` B3 (`mana >= 0`) before any random debt settlement can run.
-        cold.offered = None;
         for (i, &cnt) in shared.spec.spells.pcb_cards.iter().enumerate() {
             if cnt > 0 {
                 let sid = 20 + i;
@@ -2663,8 +2745,6 @@ pub(crate) fn realize_shared_opp_turn(
             }
         }
     }
-    let mut done = shared.spec;
-    done.spells.pick_offer = 0;
     if s.spells_enabled && s.winner == 0 {
         apply_spell_turn_spec(
             &mut s,
@@ -2674,22 +2754,9 @@ pub(crate) fn realize_shared_opp_turn(
             None,
         );
     }
-    // `#135` B3 EOT debt guard: reject if any mana debt remains before `PickSpell` / `EndPhase`.
+    // `#135` B3 EOT debt guard: reject if any mana debt remains before `EndPhase`.
     if !s.spells.as_deref().is_none_or(|sp| sp.mana >= 0) {
         return None;
-    }
-    if let Some(off) = offered_j {
-        if let Some(st_sp) = s.spells.as_deref_mut() {
-            Arc::make_mut(&mut st_sp.cold).offered = Some(off);
-        }
-        if s.winner == 0 {
-            let pick_mv = MinionsMove::PickSpell { idx: 0 };
-            if !Minions::is_legal(&s, &pick_mv) {
-                return None;
-            }
-            s = Minions::apply(&s, &pick_mv);
-        }
-        done.spells.pick_offer = 1;
     }
     let next = Minions::apply(&s, &MinionsMove::EndPhase);
     let side_flipped = next.side == 1;
@@ -8653,14 +8720,18 @@ impl Tier1 {
     ///   then `own_quota(tot) = (tot + 2) / 3`).
     fn should_inject_shared(&self, wt: u32) -> bool {
         let nd = &self.nodes[wt as usize];
-        let hand_size = nd
+        // Wave 43 Turn-0/Turn-1 fix: an offered card IS playable this turn, so count it toward
+        // effective hand size!
+        let eff_hand_size = nd
             .state
             .base
             .state
             .spells
             .as_deref()
-            .map_or(0, |sp| sp.cold.hand_size(0));
-        if hand_size == 0 {
+            .map_or(0, |sp| {
+                sp.cold.hand_size(0) + u16::from(sp.cold.offered.is_some())
+            });
+        if eff_hand_size == 0 {
             return true;
         }
         let tot = nd.children.len() + nd.widening as usize;
@@ -8711,7 +8782,7 @@ impl Tier1 {
     /// Attempt to start a 2us shared opponent turn injection from `ChanceTurnPool[parent]`
     /// into depth-1 world `wt` without allocating `wt`'s own `Lattice`.
     fn try_start_shared_inject(&mut self, vis: &mut Visit, wt: u32) -> Option<Need1> {
-        let (c, wi, wt_flipped, mana_j, inf_mana_j, hand_size_j, has_offer_j, hand_j, hand_mask) = {
+        let (c, wi, wt_flipped, mana_j, inf_mana_j, hand_size_j, offered_j, hand_j, hand_mask) = {
             let nd = &self.nodes[wt as usize];
             if !nd.state.base.spells_enabled {
                 return None;
@@ -8726,7 +8797,7 @@ impl Tier1 {
                 sp_j.mana,
                 sp_j.inf_mana,
                 sp_j.cold.hand_size(0),
-                sp_j.cold.offered.is_some(),
+                sp_j.cold.offered,
                 hand_j,
                 hand_mask,
             )
@@ -8748,7 +8819,7 @@ impl Tier1 {
                         mana_j,
                         inf_mana_j,
                         hand_size_j,
-                        has_offer_j,
+                        offered_j,
                         &hand_j,
                         hand_mask,
                         e,
@@ -20665,6 +20736,10 @@ mod spell_chance_node_tests {
                 .map(|(k, &lethal)| {
                     let mut c = (**base_cold).clone();
                     c.hands[1] = [0; NUM_SPELLS];
+                    // Keep deck non-terrain so start-of-turn offers on non-lethal worlds do not
+                    // randomly draw Normalize and flip the test setup's deterministic lethal flags.
+                    c.deck_counts = [0; NUM_SPELLS];
+                    c.deck_counts[SpellId::Shield.index()] = 20;
                     if lethal {
                         c.hands[1][SpellId::Normalize.index()] = 1;
                         c.hands[1][SpellId::Shield.index()] = 2;
@@ -20909,7 +20984,7 @@ mod cross_world_share_tests {
         let mut checked_with_debt_diff = 0usize;
         let mut checked_with_spells = 0usize;
 
-        for trial in 0..600usize {
+        for trial in 0..1200usize {
             let mut root = MinionsState::with_map_and_bid(0, 0, 0).with_spells_wave6(trial as u64 + 10);
             root.cells = [0; NUM_CELLS];
             root.pstate = [0; NUM_CELLS];
@@ -23196,24 +23271,30 @@ mod cross_world_share_tests {
                     if !wn.state.is_lazy_turn() {
                         new_world_materialized += 1;
                     }
-                    let hand_j = wn
+                    let sp_j = wn
                         .state
                         .base
                         .state
                         .spells
                         .as_deref()
-                        .unwrap()
-                        .cold
-                        .hands[0];
+                        .unwrap();
+                    let hand_j = sp_j.cold.hands[0];
+                    let offered_j = sp_j.cold.offered;
                     for &gc in &wn.children {
                         let gcn = &t_new.nodes[gc as usize];
-                        let (req, _) = spell_turn_required_cards(&gcn.state.done().spells);
+                        let sp_done = &gcn.state.done().spells;
+                        let (req, _) = spell_turn_required_cards(sp_done);
+                        let mut eff_hand_j = hand_j;
+                        if let Some((oa, ob)) = offered_j {
+                            let picked = if sp_done.pick_offer == 2 { ob } else { oa };
+                            eff_hand_j[picked.index()] = eff_hand_j[picked.index()].saturating_add(1);
+                        }
                         for sid in 0..NUM_SPELLS {
                             assert!(
-                                req[sid] <= hand_j[sid],
-                                "case {case_idx} w={wk}: child {gc} spent card {sid} ({} > hand {})!",
+                                req[sid] <= eff_hand_j[sid],
+                                "case {case_idx} w={wk}: child {gc} spent card {sid} ({} > hand+offer {})!",
                                 req[sid],
-                                hand_j[sid]
+                                eff_hand_j[sid]
                             );
                         }
                         assert!(
@@ -23819,19 +23900,29 @@ mod cross_world_share_tests {
                 "PV move must materialize turn lists for w_{}",
                 wn.world_idx
             );
-            let hand_j = wn
+            let sp_j = wn
                 .state
                 .base
                 .state
                 .spells
                 .as_deref()
-                .unwrap()
-                .cold
-                .hands[0];
+                .unwrap();
+            let hand_j = sp_j.cold.hands[0];
+            let offered_j = sp_j.cold.offered;
             for &gc in &wn.children {
-                let (req, _) = spell_turn_required_cards(&t_pv.nodes[gc as usize].state.done().spells);
+                let sp_done = &t_pv.nodes[gc as usize].state.done().spells;
+                let (req, _) = spell_turn_required_cards(sp_done);
+                let mut eff_hand_j = hand_j;
+                if let Some((oa, ob)) = offered_j {
+                    let picked = if sp_done.pick_offer == 2 { ob } else { oa };
+                    eff_hand_j[picked.index()] = eff_hand_j[picked.index()].saturating_add(1);
+                }
                 for sid in 0..NUM_SPELLS {
-                    assert!(req[sid] <= hand_j[sid], "zero hidden-info leakage in w_{}", wn.world_idx);
+                    assert!(
+                        req[sid] <= eff_hand_j[sid],
+                        "zero hidden-info leakage in w_{}",
+                        wn.world_idx
+                    );
                 }
             }
         }
@@ -24045,6 +24136,33 @@ mod cross_world_share_tests {
         eprintln!(
             "[w38_t3_core_pool_gate] 64 children ({iters}x): uncached={old_us}us gated={new_us}us ({:.2}x)",
             old_us as f64 / new_us.max(1) as f64,
+        );
+    }
+
+    #[test]
+    fn w43_tier1_turn0_should_inject_shared_counts_offered_card() {
+        // Wave 43 Turn-0/Turn-1 mandatory fix: when `hand_size == 0` AND `offered.is_some()`,
+        // `should_inject_shared` MUST return `false` for `w_0` (so `w_0` opens its own spell-aware
+        // Lattice instead of unconditionally injecting a 0-spell turn), and `true` only when
+        // BOTH `hand_size == 0` AND `offered.is_none()`.
+        let mut s_with_offer = MinionsState::with_bid(0).with_spells_wave6(0x4309);
+        assert_eq!(
+            s_with_offer.spells.as_deref().unwrap().cold.hand_size(0),
+            0
+        );
+        assert!(s_with_offer.spells.as_deref().unwrap().cold.offered.is_some());
+
+        let t1_offer = Tier1::new(StepState::begin(&s_with_offer, 0x4309), T1Params::default());
+        assert!(
+            !t1_offer.should_inject_shared(0),
+            "Turn-0 with empty hand + active offer must NOT skip own Lattice via should_inject_shared"
+        );
+
+        s_with_offer.spells.as_deref_mut().unwrap().cold_mut().offered = None;
+        let t1_empty = Tier1::new(StepState::begin(&s_with_offer, 0x430A), T1Params::default());
+        assert!(
+            t1_empty.should_inject_shared(0),
+            "Empty hand + NO offer must allow immediate shared injection"
         );
     }
 }

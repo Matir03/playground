@@ -3,12 +3,18 @@
  *  Driven directly from the Rust backend's authoritative `/latapi/legal` and
  *  `/latapi/state` JSON contract (with binary V8 `DecodedBoard.spells` fallback
  *  when viewing history or offline replays), so spell legality, target sets,
- *  mana debt, Offer-3 picks, discards, WildCard modes, Terraform terrain kinds,
+ *  mana debt, 1-of-2 spell offer picks, discards, WildCard modes, Terraform terrain kinds,
  *  and native `spawn_terrain` actions stay 100% synchronized with `game.rs`.
  */
 
 import { useMemo, useState } from "react";
-import { type BoardSpec, type DecodedBoard } from "./boardModel";
+import {
+  type BoardSpec,
+  type DecodedBoard,
+  PHASE_SPAWN,
+  bytesToHex,
+  encodeDiscardSpellMove,
+} from "./boardModel";
 import {
   type LegalMoveItem,
   SPELL_CATEGORY_STYLE,
@@ -32,6 +38,10 @@ export type SpellCastSelection =
       target1: number | null;
       /** Second selected hex (for Terraform before choosing terrain kind). */
       target2: number | null;
+      /** When casting directly from the 1-of-2 offer, auto-prepend `PickSpell(autoPickIdx)` on execution. */
+      autoPickIdx?: 0 | 1;
+      /** Offered card slot (`0 | 1`) highlighted in the offer panel (distinct from `autoPickIdx` when `A == B`). */
+      autoPickSlot?: 0 | 1;
     }
   | {
       kind: "spawn_terrain";
@@ -39,6 +49,21 @@ export type SpellCastSelection =
       /** Selected unit anchor cell. */
       unitCell: number | null;
     };
+
+/** Post-pick legal moves previewed per offer index (`0 | 1`) for direct offered-card cast/discard. */
+export type OfferPreviewMoves = Partial<Record<0 | 1, readonly LegalMoveItem[]>>;
+
+/** Select the authoritative legal move list for `selection` (current state vs post-pick preview). */
+export function legalMovesForSelection(
+  selection: SpellCastSelection | null,
+  legalMoves: readonly LegalMoveItem[],
+  offerPreviewMoves?: OfferPreviewMoves,
+): readonly LegalMoveItem[] {
+  if (selection?.kind === "spell" && selection.autoPickIdx != null) {
+    return offerPreviewMoves?.[selection.autoPickIdx] ?? [];
+  }
+  return legalMoves;
+}
 
 export interface SpellTargetingView {
   /** Cells to highlight on the hex board as clickable legal targets right now. */
@@ -111,9 +136,10 @@ export function computeSpellTargeting(
 
   const meta = spellMetaById(selection.spellId) ?? spellMetaByName(selection.spellName);
   const label = meta?.label ?? formatSpellName(selection.spellName);
+  const pickPrefix = selection.autoPickIdx != null ? "Pick & " : "";
   const moves = movesForSpell(legalMoves, selection.spellId, selection.spellName);
   if (moves.length === 0) {
-    return { targetCells: new Set(), pickedCells: [], modeChoices: [], prompt: `${label}: no legal targets` };
+    return { targetCells: new Set(), pickedCells: [], modeChoices: [], prompt: `${pickPrefix}${label}: no legal targets` };
   }
 
   // Step 1: no first target picked yet.
@@ -125,14 +151,14 @@ export function computeSpellTargeting(
       if (c1 !== null) {
         targetCells.add(c1);
       } else if (m.type === "cast_spell") {
-        modeChoices.push({ label: `Cast ${label}`, move: m, color: "#a78bfa" });
+        modeChoices.push({ label: `${pickPrefix}Cast ${label}`, move: m, color: "#a78bfa" });
       }
     }
     return {
       targetCells,
       pickedCells: [],
       modeChoices,
-      prompt: `Cast ${label}: ${meta?.targetHint ?? "select target hex"}`,
+      prompt: `${pickPrefix}Cast ${label}: ${meta?.targetHint ?? "select target hex"}`,
     };
   }
 
@@ -172,7 +198,7 @@ export function computeSpellTargeting(
       targetCells,
       pickedCells: [t1],
       modeChoices,
-      prompt: `${label} @${t1Name}: ${hint}`,
+      prompt: `${pickPrefix}${label} @${t1Name}: ${hint}`,
     };
   }
 
@@ -196,7 +222,7 @@ export function computeSpellTargeting(
     targetCells: new Set(),
     pickedCells: [t1, t2],
     modeChoices,
-    prompt: `${label} @${t1Name}→${t2Name}: choose terrain`,
+    prompt: `${pickPrefix}${label} @${t1Name}→${t2Name}: choose terrain`,
   };
 }
 
@@ -274,6 +300,8 @@ export interface SpellPanelProps {
   spellJson?: SpellStateJson | null;
   /** Legal moves returned by `/latapi/legal` for the active position. */
   legalMoves: readonly LegalMoveItem[];
+  /** Post-pick legal moves previewed per offer index (`0 | 1`) for direct cast/discard from offer. */
+  offerPreviewMoves?: OfferPreviewMoves;
   /** Whether the local user can submit interactive actions right now. */
   canAct: boolean;
   /** Whether an action RPC is currently in flight. */
@@ -283,6 +311,8 @@ export interface SpellPanelProps {
   onSelect: (next: SpellCastSelection | null) => void;
   /** Execute a backend-validated move (`mv_hex` + display `label`). */
   onExecuteMove: (move: LegalMoveItem) => void;
+  /** Execute an atomic sequence of backend-validated moves (e.g. `[PickSpell, cast/discard]`). */
+  onExecuteMoveSeq?: (moves: readonly LegalMoveItem[]) => void;
   /** Analysis reveal toggle (`reveal=1` shows opponent hand & remaining deck counts). */
   reveal: boolean;
   onToggleReveal: () => void;
@@ -292,11 +322,13 @@ export function SpellPanel({
   board,
   spellJson,
   legalMoves,
+  offerPreviewMoves,
   canAct,
   busy = false,
   selection,
   onSelect,
   onExecuteMove,
+  onExecuteMoveSeq,
   reveal,
   onToggleReveal,
 }: SpellPanelProps) {
@@ -393,15 +425,19 @@ export function SpellPanel({
       discardCounts: Array.from(decodedSp.pubSpent),
       offer,
       offerPending: !!offer,
-      offerMustPick: !!offer && board.phase === 2,
+      offerMustPick: !!offer && offer[0].id !== offer[1].id && (board.phase === PHASE_SPAWN || board.spawnLocked),
       terrains,
       blockades,
     };
-  }, [spellJson, decodedSp, activeSide, oppSide, board.spec, board.phase, reveal]);
+  }, [spellJson, decodedSp, activeSide, oppSide, board.spec, board.phase, board.spawnLocked, reveal]);
 
+  const activeLegalMoves = useMemo(
+    () => legalMovesForSelection(selection, legalMoves, offerPreviewMoves),
+    [selection, legalMoves, offerPreviewMoves],
+  );
   const targeting = useMemo(
-    () => computeSpellTargeting(selection, legalMoves, board.spec),
-    [selection, legalMoves, board.spec],
+    () => computeSpellTargeting(selection, activeLegalMoves, board.spec),
+    [selection, activeLegalMoves, board.spec],
   );
 
   // Legal move indices by type for quick lookup.
@@ -435,9 +471,20 @@ export function SpellPanel({
 
   if (!view && necroPicks.length === 0) return null;
 
+  const runMoveSeq = (moves: readonly LegalMoveItem[]) => {
+    if (onExecuteMoveSeq) onExecuteMoveSeq(moves);
+    else if (moves.length > 0) onExecuteMove(moves[0]);
+  };
+
+  const offerPickMoveFor = (idx: 0 | 1, sameOffer = false): LegalMoveItem | undefined => {
+    if (necroPicks.length > 0) return undefined;
+    const effectiveIdx: 0 | 1 = sameOffer ? 0 : idx;
+    return offerPicks.find((m) => m.idx === effectiveIdx) ?? (sameOffer ? offerPicks[0] : undefined);
+  };
+
   const handleCardClick = (spellId: number, spellName: string) => {
     if (!canAct || busy) return;
-    if (selection?.kind === "spell" && selection.spellId === spellId) {
+    if (selection?.kind === "spell" && selection.autoPickIdx == null && selection.spellId === spellId) {
       onSelect(null);
       return;
     }
@@ -450,6 +497,46 @@ export function SpellPanel({
       return;
     }
     onSelect({ kind: "spell", spellId, spellName, target1: null, target2: null });
+  };
+
+  const handleOfferDirectCast = (
+    spellId: number,
+    spellName: string,
+    effectiveIdx: 0 | 1,
+    slotIdx: 0 | 1,
+    pickMove: LegalMoveItem,
+    castMoves: readonly LegalMoveItem[],
+  ) => {
+    if (!canAct || busy || necroPicks.length > 0 || castMoves.length === 0) return;
+    if (
+      selection?.kind === "spell" &&
+      selection.autoPickIdx === effectiveIdx &&
+      selection.spellId === spellId &&
+      (selection.autoPickSlot == null || selection.autoPickSlot === slotIdx)
+    ) {
+      onSelect(null);
+      return;
+    }
+    // Instant 2-move auto-pick + cast for 0-target global spells (Drain, ManaWell, Repeat).
+    if (
+      castMoves.length === 1 &&
+      castMoves[0].type === "cast_spell" &&
+      castMoves[0].target == null &&
+      castMoves[0].target_xy == null
+    ) {
+      onSelect(null);
+      runMoveSeq([pickMove, castMoves[0]]);
+      return;
+    }
+    onSelect({
+      kind: "spell",
+      spellId,
+      spellName,
+      target1: null,
+      target2: null,
+      autoPickIdx: effectiveIdx,
+      autoPickSlot: slotIdx,
+    });
   };
 
   return (
@@ -581,75 +668,185 @@ export function SpellPanel({
         </div>
       )}
 
-      {/* Offer-3 / 1-of-2 Spell Pick Prompt */}
-      {view && view.offerPending && view.offer && (
-        <div
-          style={{
-            padding: "0.3rem 0.42rem",
-            borderRadius: "var(--radius-sm)",
-            background: "rgba(167, 139, 250, 0.14)",
-            border: "1px solid rgba(167, 139, 250, 0.48)",
-            display: "flex",
-            flexDirection: "column",
-            gap: "0.24rem",
-          }}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.3rem" }}>
-            <strong style={{ fontSize: "0.72rem", color: "#ddd6fe" }}>
-              {view.offerMustPick ? "Pick 1 of 2 Offered" : "Offered (Pick 1)"}
-            </strong>
-            {view.manaDebt > 0 && (
-              <span className="badge badge--danger" style={{ fontSize: "0.63rem", padding: "0.02rem 0.3rem" }}>
-                Pay {view.manaDebt}M debt first
+      {/* Playable-this-turn 1-of-2 Spell Offer Prompt */}
+      {view && view.offerPending && view.offer && (() => {
+        const sameOffer = view.offer[0].id === view.offer[1].id;
+        return (
+          <div
+            style={{
+              padding: "0.3rem 0.42rem",
+              borderRadius: "var(--radius-sm)",
+              background: "rgba(167, 139, 250, 0.14)",
+              border: "1px solid rgba(167, 139, 250, 0.48)",
+              display: "flex",
+              flexDirection: "column",
+              gap: "0.24rem",
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.3rem" }}>
+              <strong style={{ fontSize: "0.72rem", color: "#ddd6fe" }}>
+                {view.offerMustPick ? "Pick 1 of 2 Offered" : "Offered · Playable This Turn"}
+              </strong>
+              <span style={{ fontSize: "0.62rem", opacity: 0.72 }}>
+                {sameOffer ? "Identical pair" : "Pick, cast, or +1M"}
               </span>
-            )}
-          </div>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "0.26rem" }}>
-            {view.offer.map((item, idx) => {
-              const meta = spellMetaById(item.id);
-              const catStyle = meta ? SPELL_CATEGORY_STYLE[meta.category] : null;
-              const pickMove = offerPicks.find((m) => m.idx === idx);
-              return (
-                <button
-                  key={`${idx}-${item.id}`}
-                  type="button"
-                  className="btn btn--sm"
-                  disabled={!canAct || busy || !pickMove}
-                  onClick={() => pickMove && onExecuteMove(pickMove)}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: "0.22rem",
-                    padding: "0.22rem 0.38rem",
-                    textAlign: "left",
-                    borderLeft: catStyle ? `3px solid ${catStyle.color}` : undefined,
-                  }}
-                  title={
-                    meta
-                      ? `${meta.label} (${meta.cost}M${meta.cantrip ? ", Cantrip" : ""}${meta.duration ? ", Duration" : ""}${meta.banner ? ", Banner" : ""})\n${meta.description}`
-                      : item.name
-                  }
-                >
-                  <strong style={{ fontSize: "0.73rem", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {meta?.label ?? formatSpellName(item.name)}
-                  </strong>
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 3, flex: "0 0 auto" }}>
-                    {meta?.cantrip && (
-                      <span className="badge badge--ok" style={{ fontSize: "0.58rem", padding: "0 0.22rem" }} title="Cantrip (+1 mana)">
-                        C
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "0.26rem" }}>
+              {view.offer.map((item, idx) => {
+                const slotIdx = idx as 0 | 1;
+                const effectiveIdx: 0 | 1 = sameOffer ? 0 : slotIdx;
+                const meta = spellMetaById(item.id);
+                const catStyle = meta ? SPELL_CATEGORY_STYLE[meta.category] : null;
+                const pickMove = offerPickMoveFor(slotIdx, sameOffer);
+                const canPick = canAct && !busy && necroPicks.length === 0 && !!pickMove;
+                const previewMoves = offerPreviewMoves?.[effectiveIdx];
+                const castMoves = pickMove && previewMoves ? movesForSpell(previewMoves, item.id, item.name) : [];
+                const canDirectCast = canPick && castMoves.length > 0;
+                const previewDiscard =
+                  pickMove && previewMoves
+                    ? previewMoves.find((m) => m.type === "discard_spell" && (m.spell_id === item.id || m.spell === item.name))
+                    : undefined;
+                const fallbackDiscard: LegalMoveItem | undefined =
+                  canPick && previewMoves === undefined && meta && !meta.cantrip
+                    ? {
+                        type: "discard_spell",
+                        label: `discard ${item.name}`,
+                        mv_hex: bytesToHex(encodeDiscardSpellMove(item.id)),
+                        spell: item.name,
+                        spell_id: item.id,
+                      }
+                    : undefined;
+                const discardMove = previewDiscard ?? fallbackDiscard;
+                const isOfferSelected =
+                  selection?.kind === "spell" &&
+                  selection.autoPickIdx === effectiveIdx &&
+                  selection.spellId === item.id &&
+                  (selection.autoPickSlot == null || selection.autoPickSlot === slotIdx);
+                const cardTitle = meta
+                  ? `${meta.label} (${meta.cost}M${meta.cantrip ? ", Cantrip" : ""}${meta.duration ? ", Duration" : ""}${meta.banner ? ", Banner" : ""})\n${meta.targetHint ? `${meta.targetHint}\n` : ""}${meta.description}`
+                  : item.name;
+                return (
+                  <div
+                    key={`${idx}-${item.id}`}
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "0.2rem",
+                      padding: "0.22rem 0.34rem",
+                      borderRadius: "var(--radius-sm)",
+                      background: isOfferSelected ? "rgba(192, 132, 252, 0.24)" : "var(--surface-subtle)",
+                      border: `1px solid ${isOfferSelected ? "#c084fc" : "rgba(167, 139, 250, 0.45)"}`,
+                      borderLeft: catStyle ? `3px solid ${catStyle.color}` : undefined,
+                      opacity: canPick ? 1 : 0.62,
+                    }}
+                    title={cardTitle}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.2rem" }}>
+                      <button
+                        type="button"
+                        disabled={!canPick}
+                        onClick={() => {
+                          if (!pickMove) return;
+                          onSelect(null);
+                          onExecuteMove(pickMove);
+                        }}
+                        style={{
+                          background: "none",
+                          border: "none",
+                          padding: 0,
+                          color: "inherit",
+                          font: "inherit",
+                          fontWeight: 700,
+                          fontSize: "0.73rem",
+                          textAlign: "left",
+                          cursor: canPick ? "pointer" : "default",
+                          flex: "1 1 auto",
+                          minWidth: 0,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={`Pick ${meta?.label ?? formatSpellName(item.name)} into hand`}
+                      >
+                        {meta?.label ?? formatSpellName(item.name)}
+                      </button>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 2, flex: "0 0 auto" }}>
+                        {meta?.cantrip && (
+                          <span className="badge badge--ok" style={{ fontSize: "0.58rem", padding: "0 0.2rem" }} title="Cantrip (+1 mana)">
+                            C
+                          </span>
+                        )}
+                        <span
+                          className="badge"
+                          style={{
+                            fontSize: "0.61rem",
+                            padding: "0 0.24rem",
+                            background: (meta?.cost ?? 0) > 0 ? "rgba(56,189,248,0.18)" : "rgba(148,163,184,0.16)",
+                            color: (meta?.cost ?? 0) > 0 ? "#7dd3fc" : "var(--text-muted)",
+                          }}
+                        >
+                          {meta ? `${meta.cost}M` : ""}
+                        </span>
                       </span>
-                    )}
-                    <span className="badge badge--muted" style={{ fontSize: "0.62rem", padding: "0 0.24rem" }}>
-                      {meta ? `${meta.cost}M` : ""}
-                    </span>
-                  </span>
-                </button>
-              );
-            })}
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.2rem" }}>
+                      <button
+                        type="button"
+                        className="btn btn--sm btn--subtle"
+                        disabled={!canPick}
+                        onClick={() => {
+                          if (!pickMove) return;
+                          onSelect(null);
+                          onExecuteMove(pickMove);
+                        }}
+                        style={{ padding: "0.04rem 0.28rem", fontSize: "0.61rem", flex: "1 1 auto" }}
+                        title={`Pick ${meta?.label ?? formatSpellName(item.name)} into hand`}
+                      >
+                        Pick
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn--sm${isOfferSelected ? " btn--active" : " btn--subtle"}`}
+                        disabled={!canDirectCast}
+                        onClick={() => pickMove && handleOfferDirectCast(item.id, item.name, effectiveIdx, slotIdx, pickMove, castMoves)}
+                        style={{
+                          padding: "0.04rem 0.28rem",
+                          fontSize: "0.61rem",
+                          flex: "1 1 auto",
+                          borderColor: canDirectCast ? "rgba(167, 139, 250, 0.55)" : undefined,
+                        }}
+                        title={
+                          canDirectCast
+                            ? `Auto-pick and cast ${meta?.label ?? formatSpellName(item.name)} this turn`
+                            : `Cannot cast ${meta?.label ?? formatSpellName(item.name)} right now`
+                        }
+                      >
+                        Cast
+                      </button>
+                      {!meta?.cantrip && (
+                        <button
+                          type="button"
+                          className="btn btn--sm btn--subtle"
+                          disabled={!canPick || !discardMove}
+                          onClick={() => {
+                            if (!pickMove || !discardMove) return;
+                            onSelect(null);
+                            runMoveSeq([pickMove, discardMove]);
+                          }}
+                          style={{ padding: "0.04rem 0.24rem", fontSize: "0.6rem", flex: "0 0 auto" }}
+                          title={`Auto-pick and discard ${meta?.label ?? formatSpellName(item.name)} for +1 mana`}
+                        >
+                          +1M
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Active Target-Selection Prompt Banner */}
       {selection && (
@@ -684,8 +881,13 @@ export function SpellPanel({
                   className="btn btn--sm btn--primary"
                   disabled={!canAct || busy}
                   onClick={() => {
+                    const autoPick =
+                      selection.kind === "spell" && selection.autoPickIdx != null
+                        ? offerPickMoveFor(selection.autoPickIdx, Boolean(view?.offer && view.offer[0].id === view.offer[1].id))
+                        : undefined;
                     onSelect(null);
-                    onExecuteMove(mc.move);
+                    if (autoPick) runMoveSeq([autoPick, mc.move]);
+                    else onExecuteMove(mc.move);
                   }}
                   title={mc.detail}
                   style={mc.color ? { borderColor: mc.color } : undefined}
@@ -713,7 +915,7 @@ export function SpellPanel({
                 const catStyle = meta ? SPELL_CATEGORY_STYLE[meta.category] : null;
                 const canCast = canAct && legalCastSpellIds.has(item.id);
                 const discardMv = canAct ? legalDiscardBySpellId.get(item.id) : undefined;
-                const isSelected = selection?.kind === "spell" && selection.spellId === item.id;
+                const isSelected = selection?.kind === "spell" && selection.autoPickIdx == null && selection.spellId === item.id;
                 return (
                   <div
                     key={item.id}

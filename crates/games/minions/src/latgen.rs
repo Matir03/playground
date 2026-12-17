@@ -19827,6 +19827,7 @@ mod spells_wave1_tests {
             mask: 0,
             necro_move: NO_MOVE,
             pcb_done: 0,
+            offer_alive: 0,
             spawns: [0; NUM_CELLS],
         });
         let dummy_sk: Option<SpellNodeKey> = None;
@@ -20009,6 +20010,11 @@ mod spells_wave1_tests {
             assert!(has_flood_ward, "Wave-6 Classic roster must include ward+Flood Ghost");
             for (idx_sp, &cnt) in sp.cold.hands[0].iter().enumerate() {
                 if cnt > 0 && ((1u64 << idx_sp) & WAVE1_SPELL_MASK) == 0 {
+                    saw_non_wave1 = true;
+                }
+            }
+            if let Some((oa, ob)) = sp.cold.offered {
+                if ((oa.bit() | ob.bit()) & !WAVE1_SPELL_MASK) != 0 {
                     saw_non_wave1 = true;
                 }
             }
@@ -20206,6 +20212,7 @@ mod wave28_latgen_tests {
             disps: [EnemyDisp::EMPTY; MAX_ENEMY_DISPS],
             n_disps: 0,
             cs_done: 0,
+            offer_alive: 0,
         };
         let cs_deep = CsNodeKey {
             cs_terrain_ops: [TerrainOp::EMPTY; MAX_CS_TERRAIN_OPS],
@@ -20213,6 +20220,7 @@ mod wave28_latgen_tests {
             disps: [EnemyDisp::EMPTY; MAX_ENEMY_DISPS],
             n_disps: 1,
             cs_done: 0,
+            offer_alive: 0,
         };
         let cs_done = CsNodeKey::EMPTY_DONE;
 
@@ -20220,18 +20228,21 @@ mod wave28_latgen_tests {
             mask: 0,
             necro_move: NO_MOVE,
             pcb_done: 0,
+            offer_alive: 0,
             spawns: [0; NUM_CELLS],
         };
         let pcb_deep = PcbNodeKey {
             mask: bit(3) | bit(7),
             necro_move: 2,
             pcb_done: 0,
+            offer_alive: 0,
             spawns: [0; NUM_CELLS],
         };
         let pcb_done = PcbNodeKey {
             mask: bit(3) | bit(7),
             necro_move: 2,
             pcb_done: 1,
+            offer_alive: 0,
             spawns: [0; NUM_CELLS],
         };
 
@@ -20255,6 +20266,7 @@ mod wave28_latgen_tests {
             debt_done: 0,
             settle_random: 0,
             offer_pick: 0,
+            offer_alive: 0,
             is_sink: 0,
         };
         let mut spell_ed_deep = spell_ed_shallow;

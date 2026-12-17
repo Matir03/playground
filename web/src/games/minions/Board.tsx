@@ -84,7 +84,6 @@ import {
   DEFAULT_POINTS_TO_WIN,
   MOVE_EXILE_TAG,
   PHASE_ATTACK,
-  PHASE_SETTLE,
   PHASE_SPAWN,
   STANDARD_MAPS_10,
   advanceCycleChain,
@@ -105,6 +104,7 @@ import {
   encodeBoard,
   encodeCell,
   encodeExileMove,
+  encodePickSpellMove,
   encodeResignMove,
   findStandardMapPreset,
   formatBidLabel,
@@ -152,9 +152,11 @@ import {
   setRuntimeSpellCatalog,
 } from "./spells";
 import {
+  type OfferPreviewMoves,
   SpellPanel,
   type SpellCastSelection,
   computeSpellTargeting,
+  legalMovesForSelection,
   resolveSpellCellClick,
 } from "./SpellPanel";
 import { marksOf } from "./turnLabels";
@@ -1876,8 +1878,7 @@ export function MinionsBoard({
         const needOfferPick = Boolean(
           dec?.spellsEnabled &&
             dec.spells?.offered &&
-            dec.spells.offered[0] !== dec.spells.offered[1] &&
-            dec.phase !== PHASE_SETTLE,
+            dec.spells.offered[0] !== dec.spells.offered[1],
         );
         if (dec && dec.phase === PHASE_ATTACK) {
           if (!dec.spawnLocked) {
@@ -2499,9 +2500,11 @@ export function MinionsBoard({
   );
 
   // Fetch authoritative spell legal actions & spell state JSON whenever a spell/necro-pick board is shown.
+  const [offerPreviewMoves, setOfferPreviewMoves] = useState<OfferPreviewMoves>({});
   const shownHex = useMemo(() => (shownState ? bytesToHex(shownState.payload) : null), [shownState]);
   const needsSpellApi = Boolean(baseD && (baseD.spellsEnabled || baseD.necroPickPending?.some(Boolean)));
   useEffect(() => {
+    setOfferPreviewMoves({});
     if (!needsSpellApi || !shownHex || !latticeAvail) {
       setSpellLegalMoves([]);
       setSpellStateJson(null);
@@ -2515,20 +2518,68 @@ export function MinionsBoard({
       .then((r) => (r.ok ? r.json() : null))
       .then((res: LegalMovesResponse | null) => {
         if (ac.signal.aborted || !res) return;
-        setSpellLegalMoves(Array.isArray(res.moves) ? res.moves : []);
+        const moves = Array.isArray(res.moves) ? res.moves : [];
+        setSpellLegalMoves(moves);
         setSpellStateJson(res.state_json?.spells ?? null);
+        // Prefetch post-pick legal moves for each distinct offered spell so direct cast/discard
+        // from the offer panel uses exact backend legality and cancels cleanly on Esc.
+        const picks: LegalMoveItem[] = [];
+        const seenIdx = new Set<number>();
+        for (const m of moves) {
+          if (m.type === "pick_spell" && (m.idx === 0 || m.idx === 1) && !seenIdx.has(m.idx)) {
+            seenIdx.add(m.idx);
+            picks.push(m);
+          }
+        }
+        if (picks.length === 0) return;
+        void Promise.all(
+          picks.map(async (pk) => {
+            try {
+              const appR = await fetch(
+                `/latapi/apply?state=${encodeURIComponent(shownHex)}&mv=${encodeURIComponent(pk.mv_hex)}`,
+                { cache: "no-store", signal: ac.signal },
+              );
+              if (!appR.ok) return null;
+              const appJson = (await appR.json()) as { state?: string } | null;
+              if (!appJson?.state || ac.signal.aborted) return null;
+              const legR = await fetch(`/latapi/legal?state=${encodeURIComponent(appJson.state)}`, {
+                cache: "no-store",
+                signal: ac.signal,
+              });
+              if (!legR.ok) return null;
+              const legJson = (await legR.json()) as LegalMovesResponse | null;
+              if (!legJson || !Array.isArray(legJson.moves)) return null;
+              return [pk.idx as 0 | 1, legJson.moves] as const;
+            } catch {
+              return null;
+            }
+          }),
+        ).then((pairs) => {
+          if (ac.signal.aborted) return;
+          const next: OfferPreviewMoves = {};
+          for (const pair of pairs) {
+            if (pair) next[pair[0]] = pair[1];
+          }
+          setOfferPreviewMoves(next);
+        });
       })
       .catch(() => {
         if (!ac.signal.aborted) {
           setSpellLegalMoves([]);
+          setOfferPreviewMoves({});
         }
       });
     return () => ac.abort();
   }, [needsSpellApi, shownHex, latticeAvail, spellReveal]);
 
+  const activeSpellLegalMoves = useMemo(
+    () => legalMovesForSelection(spellSelection, spellLegalMoves, offerPreviewMoves),
+    [spellSelection, spellLegalMoves, offerPreviewMoves],
+  );
+
   const spellTargeting = useMemo(
-    () => (baseD ? computeSpellTargeting(spellSelection, spellLegalMoves, baseD.spec) : null),
-    [baseD, spellSelection, spellLegalMoves],
+    () => (baseD ? computeSpellTargeting(spellSelection, activeSpellLegalMoves, baseD.spec) : null),
+    [baseD, spellSelection, activeSpellLegalMoves],
   );
 
   const executeSpellMove = useStableCallback((move: LegalMoveItem) => {
@@ -2538,6 +2589,18 @@ export function MinionsBoard({
       clearSelection();
       setSpawnUnit(null);
       act(bytes);
+    } catch (e) {
+      setError(`Spell action decode failed: ${errText(e)}`);
+    }
+  });
+
+  const executeSpellMoveSeq = useStableCallback((moves: readonly LegalMoveItem[]) => {
+    if (!canAct || moves.length === 0) return;
+    try {
+      const payloads = moves.map((m) => hexToBytes(m.mv_hex));
+      clearSelection();
+      setSpawnUnit(null);
+      void sendMoveSeq(payloads);
     } catch (e) {
       setError(`Spell action decode failed: ${errText(e)}`);
     }
@@ -2565,9 +2628,21 @@ export function MinionsBoard({
     if (!canAct || !d || !baseD) return false;
     // Active interactive spell / native terrain target-selection takes top priority.
     if (spellSelection) {
-      const res = resolveSpellCellClick(spellSelection, i, spellLegalMoves, baseD.spec);
+      const res = resolveSpellCellClick(spellSelection, i, activeSpellLegalMoves, baseD.spec);
       if (res.kind === "execute") {
-        executeSpellMove(res.move);
+        if (spellSelection.kind === "spell" && spellSelection.autoPickIdx != null) {
+          const pickMv =
+            spellLegalMoves.find((m) => m.type === "pick_spell" && m.idx === spellSelection.autoPickIdx) ??
+            spellLegalMoves.find((m) => m.type === "pick_spell") ?? {
+              type: "pick_spell",
+              label: `pick_spell ${spellSelection.autoPickIdx}`,
+              mv_hex: bytesToHex(encodePickSpellMove(spellSelection.autoPickIdx)),
+              idx: spellSelection.autoPickIdx,
+            };
+          executeSpellMoveSeq([pickMv, res.move]);
+        } else {
+          executeSpellMove(res.move);
+        }
         return true;
       }
       if (res.kind === "advance") {
@@ -4370,7 +4445,7 @@ export function MinionsBoard({
                       mustPickOffer
                         ? "Pick one of the two offered spells in the Spell Panel before ending the turn"
                         : baseD?.spellsEnabled && baseD.phase === PHASE_ATTACK && !baseD.spawnLocked
-                          ? "Enter Spawn & Spells phase (commit staged buys/spawns, cast post-spawn spells, pick Offer-3 spell)"
+                          ? "Enter Spawn & Spells phase (commit staged buys/spawns, cast post-spawn spells)"
                           : undefined
                     }
                   >
@@ -4553,6 +4628,8 @@ export function MinionsBoard({
                   setSpellSelection(next);
                 }}
                 onExecuteMove={executeSpellMove}
+                onExecuteMoveSeq={executeSpellMoveSeq}
+                offerPreviewMoves={offerPreviewMoves}
                 reveal={spellReveal}
                 onToggleReveal={() => setSpellReveal((v) => !v)}
               />
