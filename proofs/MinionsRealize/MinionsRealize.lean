@@ -24,3 +24,4 @@ import MinionsRealize.SpellTightness
 import MinionsRealize.SpellAlgorithmComplexity
 import MinionsRealize.SpellAmortizedComplexity
 import MinionsRealize.SpellPartialAmortized
+import MinionsRealize.SpellDeferredOffer
