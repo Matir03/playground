@@ -48175,7 +48175,7 @@ mod w36_t2_tests {
                         at: u32,
                         bias_kind: u8,
                         friends_bb: u128|
-         -> Vec<(Stage, u32)> {
+         -> Vec<(Stage, StepState)> {
             let mut r = Rooted::new(at);
             let mut needs = Vec::new();
             let unk0 = tl_sat_unknown();
@@ -48188,7 +48188,7 @@ mod w36_t2_tests {
 
             let mut active_ns = 0u128;
             let mut done = false;
-            let mut sample_nodes: Vec<(Stage, u32)> = Vec::new();
+            let mut sample_nodes: Vec<(Stage, StepState)> = Vec::new();
             while active_ns < cap_ns {
                 needs.clear();
                 let t0 = Instant::now();
@@ -48206,7 +48206,7 @@ mod w36_t2_tests {
                             if (stg == Stage::Moves || stg == Stage::PostCombatBoard)
                                 && sample_nodes.iter().filter(|x| x.0 == stg).count() < 2
                             {
-                                sample_nodes.push((stg, n));
+                                sample_nodes.push((stg, lat.nodes[n as usize].state().clone()));
                             }
                             if lat.inherit_expand(n) {
                                 continue;
@@ -48336,9 +48336,9 @@ mod w36_t2_tests {
                     bias_kind,
                     friends_bb,
                 );
-                for (stg, nid) in samples {
+                for (stg, st) in samples {
                     if stg == want_stage && target_states.len() < 2 {
-                        target_states.push(lat.nodes[nid as usize].state().clone());
+                        target_states.push(st);
                     }
                 }
             }
