@@ -68,10 +68,10 @@ use crate::sat::{
     has_disp_spells, pure_sat_complete, spell_sat_complete, verify as sat_verify, Fix, SatResult,
 };
 use crate::spells::{
-    canonicalize_repeat_bounced, DurCast, EnemyDisp, SpellColdState, SpellId, SpellTurnSpec,
-    TerrainOp, MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS, MAX_END_TERRAIN_OPS, MAX_ENEMY_DISPS,
-    MAX_VOLUNTARY_DISCARDS, NUM_SPELLS, OFFER_MASK_A, OFFER_MASK_B, OFFER_MASK_BOTH,
-    OFFER_MASK_NONE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
+    canonicalize_repeat_bounced, splitmix64_next, DurCast, EnemyDisp, SpellColdState, SpellId,
+    SpellTurnSpec, TerrainOp, MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS, MAX_END_TERRAIN_OPS,
+    MAX_ENEMY_DISPS, MAX_VOLUNTARY_DISCARDS, NUM_SPELLS, OFFER_MASK_A, OFFER_MASK_B,
+    OFFER_MASK_BOTH, OFFER_MASK_NONE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
 use crate::steps::cand_log::{
     offers as cand_log_offers, on as cand_log_on, recycle as cand_log_recycle,
@@ -6316,6 +6316,10 @@ pub struct Lattice {
     /// NC-moves/cycles + spawn relocations) and 30% through 1-var combat/fate mutations, and
     /// rescues invalidated pre-existing spawns onto open legal spawn hexes.
     pub mutant_fast_hybrid: bool,
+    /// Enable zero-SAT `Stage::CardSettlement` sibling mutant (`t1x smut=1`, default `false`):
+    /// walks `parents[0]` up `<= 6` hops from `source_sink` to return an expanded
+    /// `Stage::CardSettlement` ancestor with a live untaken sibling kid.
+    pub spell_settle_mutant: bool,
     /// > 0: guide `fast_mutant_sink` candidate choice ordering by cached tier-2
     /// `logp` from `feed_expand` via Plackett-Luce (`logp + temp * Gumbel`).
     pub mutant_guide_temp: f32,
@@ -6349,6 +6353,19 @@ pub struct Lattice {
     /// Compact per-sink paired `K`-world dedup keys `(full_key_acc, pos_key_acc, flipped0)` so
     /// root `Tier1` dedup (`sink_pos_key`) stays O(1) without retaining `K` `StepState`s.
     pub(crate) sink_world_pos_keys: HashMap<u32, (u128, u128, bool), FxBuild>,
+    /// Multi-draw Visit-1 probe count `M` for PW-active lattices (`chik`/`chik2`, `1` = off).
+    /// Completely separate from `spell_worlds` (`LegacyFixedK`).
+    pub pw_init_k: u16,
+    /// `determinize_mover` passed to `sample_pw_chance_child` during PW multi-draw probing
+    /// (`Some(1)` for Ply-1 `RootWorld`, `Some(0)` for `MergedWorld`, `None` for Ply >= 2 `OfferDraw`).
+    pub pw_init_det_mover: Option<u8>,
+    /// Per-lattice seed salt distinguishing different Tier-1 nodes' PW probe RNG streams.
+    pub pw_init_seed_salt: u64,
+    /// Transient in-flight PW probe `(seeds[0..M], next_seed)` held ONLY between
+    /// `ensure_sink_worlds` and `feed_value_multi`.
+    pub(crate) sink_pw_inflight: HashMap<u32, (Vec<u64>, u64), FxBuild>,
+    /// Completed PW multi-draw probes awaiting Tier-1 PW chance creation (`take_sink_pw_probes`).
+    pub(crate) sink_pw_probes: HashMap<u32, SinkPwProbes, FxBuild>,
     /// Optional explicit root-depth marker for `SinkTrunks::Root` (`None` = defer to caller's `out.trunk`).
     sink_trunks_root: Option<bool>,
     /// Optional per-lattice override of [`sink_trunks_mode`] (for unit tests / explicit control).
@@ -6361,6 +6378,18 @@ pub struct Lattice {
     /// Every node's lists (kids, witness exceptions, parents): freed with the lattice. Declared last, so it is
     /// dropped after the nodes that point into it.
     arena: Arena,
+}
+
+/// Lightweight multi-draw Visit-1 probe summary for a PW-active sink (`pw_init_k > 1`, Wave 46):
+/// holds ONLY the parent-POV mean, per-world `(seed_j, child_v_j, term_j)` tuples (`j = 0..M-1`),
+/// and the advanced `splitmix64` RNG state past `seed_{M-1}` (0 retained `StepState`s).
+pub(crate) struct SinkPwProbes {
+    /// Unweighted mean `(1/M) Σ_j for_root(&self.start, w_j, mv_j)` in lattice-start POV.
+    pub(crate) v_mean: f64,
+    /// Per-world `(seed_j, child_v_j, term_j)` in child `w_j`'s POV (post-`match_equity` / `term_j`).
+    pub(crate) worlds: Vec<(u64, f32, Option<f32>)>,
+    /// Deterministic `splitmix64` state immediately after drawing `seed_0..seed_{M-1}`.
+    pub(crate) next_seed: u64,
 }
 
 /// Compact per-lattice tier-2 prior cache for prior-guided fast mutants.
@@ -10738,6 +10767,16 @@ impl Lattice {
             .values()
             .map(|v| v.capacity() * size_of::<f32>())
             .sum();
+        let pw_inflight_bytes: usize = self
+            .sink_pw_inflight
+            .values()
+            .map(|(seeds, _)| seeds.capacity() * size_of::<u64>())
+            .sum();
+        let pw_probes_bytes: usize = self
+            .sink_pw_probes
+            .values()
+            .map(|p| p.worlds.capacity() * size_of::<(u64, f32, Option<f32>)>())
+            .sum();
         let misc = self.var_priors.as_ref().map_or(0, |vp| {
             size_of::<VarPriors>() + vp.fm_lp.capacity() * size_of::<[i16; 38]>()
         }) + self.wit_keep.capacity() * (size_of::<u32>() + size_of::<TurnSpec>() + 8)
@@ -10751,6 +10790,11 @@ impl Lattice {
             + sw_vals_bytes
             + self.sink_world_pos_keys.capacity()
                 * (size_of::<u32>() + size_of::<(u128, u128, bool)>() + 8)
+            + self.sink_pw_inflight.capacity()
+                * (size_of::<u32>() + size_of::<(Vec<u64>, u64)>() + 8)
+            + pw_inflight_bytes
+            + self.sink_pw_probes.capacity() * (size_of::<u32>() + size_of::<SinkPwProbes>() + 8)
+            + pw_probes_bytes
             + self.follow_unknown_kids.capacity() * (size_of::<Key>() + 8)
             + self.pcb_capped_dead.heap_bytes()
             + self.pcb_nogoods.heap_bytes()
@@ -11028,6 +11072,7 @@ impl Lattice {
             fc_post_cache: HashMap::default(),
             fmut_followup: false,
             mutant_fast_hybrid: false,
+            spell_settle_mutant: false,
             mutant_guide_temp: 0.0,
             var_priors_skip_inherit: false,
             var_priors: None,
@@ -11040,6 +11085,11 @@ impl Lattice {
             sink_world_states: HashMap::default(),
             sink_world_vals: HashMap::default(),
             sink_world_pos_keys: HashMap::default(),
+            pw_init_k: 1,
+            pw_init_det_mover: None,
+            pw_init_seed_salt: 0,
+            sink_pw_inflight: HashMap::default(),
+            sink_pw_probes: HashMap::default(),
             sink_trunks_root: None,
             sink_trunks_override: None,
             post_cache_cap: ROOT_POST_CACHE_CAP,
@@ -11904,7 +11954,12 @@ impl Lattice {
         if s.is_terminal() {
             node.value = Some(for_root(&self.start, s, s.terminal_value()));
             node.terminal = true;
-        } else if !(self.spell_worlds.len() > 1 && s.has_pre_done()) {
+        } else if !((self.spell_worlds.len() > 1
+            || (self.pw_init_k > 1
+                && s.flipped != self.start.flipped
+                && s.stage != Stage::PickNecro))
+            && s.has_pre_done())
+        {
             if let Some(end) = necro_kill_only(s) {
                 node.value = Some(for_root(&self.start, &end, end.terminal_value()));
                 node.terminal = true;
@@ -15043,7 +15098,7 @@ impl Lattice {
                 n_f: self.n_f,
                 n_fm: self.n_fm,
                 canon_spawns: self.canon_spawns,
-                multi_spell_worlds: self.spell_worlds.len() > 1,
+                multi_spell_worlds: self.spell_worlds.len() > 1 || self.pw_init_k > 1,
             })),
         }))
     }
@@ -16621,30 +16676,118 @@ impl Lattice {
         }
     }
 
-    /// Materialize the `K` paired-world post-turn states for sink `n` transiently for `LatValue`
-    /// evaluation (if `spell_worlds.len() > 1` and sink `n` ended via `SPELL_PHASE_DONE` with a
-    /// `pre_done` snapshot). When `keep_sink_worlds` is true, keeps the lightweight `pre_done`
-    /// snapshot so `feed_value_multi` can drop all `K` `StepState`s immediately and `take_sink_worlds`
-    /// can re-materialize only promoted sinks on demand.
+    /// Configure lightweight multi-draw Visit-1 PW probe settings (`pw_init_k > 1`, Wave 46).
+    /// Completely separate from `spell_worlds` (`LegacyFixedK`): stays `1` whenever `!spells_enabled`
+    /// or `spell_worlds.len() > 1`.
+    pub fn set_pw_init_k(&mut self, k: u16, det_mover: Option<u8>, seed_salt: u64) {
+        let eff_k = if self.start.base.spells_enabled && self.spell_worlds.len() <= 1 {
+            k.max(1)
+        } else {
+            1
+        };
+        if self.pw_init_k != eff_k || self.pw_init_det_mover != det_mover {
+            self.sink_pw_probes.clear();
+        }
+        self.pw_init_k = eff_k;
+        self.pw_init_det_mover = det_mover;
+        self.pw_init_seed_salt = seed_salt;
+        if eff_k > 1
+            && self.nodes.len() == 1
+            && self.nodes[0].kind == Kind::Sink
+            && self.nodes[0].terminal
+            && self.nodes[0].st.as_deref().is_some_and(|s| {
+                !s.is_terminal()
+                    && s.flipped != self.start.flipped
+                    && s.stage != Stage::PickNecro
+                    && s.has_pre_done()
+            })
+        {
+            // Root collapsed directly to a forced `pre_done` sink inside `Lattice::new`
+            // before `pw_init_k` was attached; clear the single-world `w_0` `necro_kill`
+            // short-circuit so all `M` probe worlds are evaluated by `feed_value_multi`.
+            self.nodes[0].value = None;
+            self.nodes[0].terminal = false;
+        }
+    }
+
+    /// Materialize either:
+    /// 1) paired `K`-world post-turn states (legacy fixed-`K` when `spell_worlds.len() > 1`), OR
+    /// 2) `M` independent PW Visit-1 probe worlds (`pw_init_k > 1`, Option A2 Wave 46) sampled from
+    ///    `pre_offer` via a deterministic, payoff-independent, opponent-hand-blind `splitmix64` chain.
     pub fn ensure_sink_worlds(&mut self, n: u32) {
-        if self.spell_worlds.len() <= 1 || self.sink_world_states.contains_key(&n) {
+        if self.spell_worlds.len() > 1 {
+            if self.sink_world_states.contains_key(&n) {
+                return;
+            }
+            self.ensure_state(n);
+            if !self.nodes[n as usize].state().has_pre_done() {
+                return;
+            }
+            let mut ws = Vec::with_capacity(self.spell_worlds.len());
+            {
+                let sink_st = self.nodes[n as usize].state();
+                for world in &self.spell_worlds {
+                    ws.push(sink_st.realize_for_spell_world(world, true));
+                }
+            }
+            if !self.keep_sink_worlds {
+                self.nodes[n as usize].state_mut().clear_pre_done();
+            }
+            self.sink_world_states.insert(n, ws);
+            return;
+        }
+        if self.pw_init_k <= 1
+            || self.sink_world_states.contains_key(&n)
+            || self.sink_pw_probes.contains_key(&n)
+        {
             return;
         }
         self.ensure_state(n);
-        if !self.nodes[n as usize].state().has_pre_done() {
-            return;
-        }
-        let mut ws = Vec::with_capacity(self.spell_worlds.len());
-        {
+        let (ws, seeds, next_seed) = {
             let sink_st = self.nodes[n as usize].state();
-            for world in &self.spell_worlds {
-                ws.push(sink_st.realize_for_spell_world(world, true));
+            if sink_st.is_terminal()
+                || sink_st.flipped == self.start.flipped
+                || sink_st.stage == Stage::PickNecro
+                || !sink_st.base.spells_enabled
+                || !sink_st
+                    .base
+                    .state
+                    .spells
+                    .as_deref()
+                    .is_some_and(|sp| sp.cold.offer_mode)
+            {
+                return;
             }
-        }
-        if !self.keep_sink_worlds {
-            self.nodes[n as usize].state_mut().clear_pre_done();
-        }
+            let Some(pre_offer) = sink_st.pre_offer_cold() else {
+                return;
+            };
+            let m = self.pw_init_k as usize;
+            // Purely public board + salt + sink key seed: deterministic, payoff-independent,
+            // and 100% blind to opponent's hidden hand/deck (`hands[0]`, `passed[0]`, `deck_seed`).
+            let (ha, hb) = sink_st.base.state.hash_v5_lanes(false, true);
+            let mut rng_state = self.start.salt
+                ^ self.pw_init_seed_salt
+                ^ (u64::from(n).wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ self.nodes[n as usize].key.hash64()
+                ^ ha
+                ^ hb.rotate_left(29);
+            let _ = splitmix64_next(&mut rng_state);
+            let mut ws = Vec::with_capacity(m);
+            let mut seeds = Vec::with_capacity(m);
+            for _ in 0..m {
+                let seed_j = splitmix64_next(&mut rng_state);
+                seeds.push(seed_j);
+                ws.push(sink_st.sample_pw_chance_child(
+                    &pre_offer,
+                    self.pw_init_det_mover,
+                    seed_j,
+                    true,
+                ));
+            }
+            (ws, seeds, rng_state)
+        };
         self.sink_world_states.insert(n, ws);
+        self.sink_pw_inflight.insert(n, (seeds, next_seed));
     }
 
     /// Slice of post-turn states to evaluate in `LatValue` for sink `n` (`K` states when paired
@@ -16670,6 +16813,58 @@ impl Lattice {
     /// optionally retains only lightweight `(child_vals, world_pos_keys)` + `pre_done` for
     /// on-demand Tier-1 chance-node creation (zero retained `sink_world_trunks`!).
     pub fn feed_value_multi(&mut self, n: u32, outs: &[ValueOut]) {
+        if let Some((seeds, next_seed)) = self.sink_pw_inflight.remove(&n) {
+            let Some(mut ws) = self.sink_world_states.remove(&n) else {
+                debug_assert!(!outs.is_empty());
+                self.feed_value(n, &outs[0]);
+                return;
+            };
+            let m = ws.len();
+            debug_assert_eq!(outs.len(), m);
+            debug_assert_eq!(seeds.len(), m);
+            let mut sum_root = 0.0f64;
+            let mut worlds = Vec::with_capacity(m);
+            let can_necro_kill_any = ws.first().is_some_and(step_can_possibly_kill_necro);
+            for ((s_j, out_j), seed_j) in ws.iter_mut().zip(outs.iter()).zip(seeds.into_iter()) {
+                let term_j = if s_j.is_terminal() {
+                    Some(s_j.terminal_value())
+                } else if can_necro_kill_any {
+                    s_j.ensure_turn_lists();
+                    step_terminal_value(s_j)
+                } else {
+                    None
+                };
+                let mv_j = if let Some(tv) = term_j {
+                    tv
+                } else if self.use_match_equity {
+                    match_equity_state(&s_j.base.state, out_j.v)
+                } else {
+                    out_j.v
+                };
+                sum_root += f64::from(for_root(&self.start, s_j, mv_j));
+                worlds.push((seed_j, mv_j, term_j));
+            }
+            // Drop all M transient `StepState`s immediately (`ws` drops here); do NOT touch
+            // `sink_world_pos_keys` or `node.terminal` (single-world `necro_kill_only` stays on
+            // `term_j`, never collapsing `C.terminal`, `W44A-2`).
+            drop(ws);
+            let v_mean_f64 = (sum_root / (m as f64)).clamp(0.0, 1.0);
+            let v_mean = v_mean_f64 as f32;
+            self.sink_pw_probes.insert(
+                n,
+                SinkPwProbes {
+                    v_mean: v_mean_f64,
+                    worlds,
+                    next_seed,
+                },
+            );
+            let node = &mut self.nodes[n as usize];
+            node.busy = false;
+            if node.value.is_none() {
+                node.value = Some(v_mean);
+            }
+            return;
+        }
         if outs.len() == 1 && !self.sink_world_states.contains_key(&n) {
             self.feed_value(n, &outs[0]);
             return;
@@ -16753,20 +16948,22 @@ impl Lattice {
         if let Some(&(fk, pk, f0)) = self.sink_world_pos_keys.get(&n) {
             return Some((if ply_dedup { pk } else { fk }, f0));
         }
-        if let Some(ws) = self.sink_world_states.get(&n) {
-            if ws.len() > 1 {
-                let mut acc = 0u128;
-                for (wi, wst) in ws.iter().enumerate() {
-                    let k = if ply_dedup {
-                        wst.base.pos_key()
-                    } else {
-                        wst.base.key()
-                    };
-                    let salt = ((wi as u128).wrapping_add(1))
-                        .wrapping_mul(0x9E37_79B9_7F4A_7C15_9E37_79B9_7F4A_7C15);
-                    acc = acc.rotate_left(17) ^ k ^ salt ^ u128::from(wst.flipped);
+        if self.spell_worlds.len() > 1 {
+            if let Some(ws) = self.sink_world_states.get(&n) {
+                if ws.len() > 1 {
+                    let mut acc = 0u128;
+                    for (wi, wst) in ws.iter().enumerate() {
+                        let k = if ply_dedup {
+                            wst.base.pos_key()
+                        } else {
+                            wst.base.key()
+                        };
+                        let salt = ((wi as u128).wrapping_add(1))
+                            .wrapping_mul(0x9E37_79B9_7F4A_7C15_9E37_79B9_7F4A_7C15);
+                        acc = acc.rotate_left(17) ^ k ^ salt ^ u128::from(wst.flipped);
+                    }
+                    return Some((acc, ws[0].flipped));
                 }
-                return Some((acc, ws[0].flipped));
             }
         }
         None
@@ -16775,12 +16972,15 @@ impl Lattice {
     /// Re-materialize paired `K`-world states for root sink `n` on demand from its `pre_done`
     /// snapshot (called ONLY on rare 128-bit hash collisions or actual Tier-1 chance promotion).
     pub(crate) fn realize_sink_world_states(&self, n: u32) -> Option<Vec<StepState>> {
+        if self.spell_worlds.len() <= 1 {
+            return None;
+        }
         if let Some(ws) = self.sink_world_states.get(&n) {
             if ws.len() > 1 {
                 return Some(ws.clone());
             }
         }
-        if self.spell_worlds.len() <= 1 || !self.sink_world_vals.contains_key(&n) {
+        if !self.sink_world_vals.contains_key(&n) {
             return None;
         }
         let sink_st = self.nodes[n as usize].state();
@@ -16833,6 +17033,13 @@ impl Lattice {
             return po;
         }
         None
+    }
+
+    /// Take cached PW multi-draw probe results for sink `n` when promoting it into a Tier-1 PW
+    /// chance node (`None` when `pw_init_k <= 1` or sink was not PW-probed).
+    #[inline]
+    pub(crate) fn take_sink_pw_probes(&mut self, n: u32) -> Option<SinkPwProbes> {
+        self.sink_pw_probes.remove(&n)
     }
 
     /// Take cached paired `K`-world `(states, child_vals, child_trunks)` for sink `n` when
@@ -25330,13 +25537,24 @@ impl Lattice {
                 }
             }
             // Prefer any live stage-exit `DONE` choice immediately on spell joint stages
-            // (`CombatSpells`, `EndDurations`, `CardSettlement`) so follow mode exits cleanly in
-            // 1 step (0 backtracks, 0 `EndDurations`/`CardSettlement` follow give-ups), falling
-            // through to `select` only if `DONE` is already dead/taken.
+            // (`CombatSpells`, `EndDurations`, `CardSettlement` except `S1_WELL`) so follow mode
+            // exits cleanly in 1 step (0 backtracks, 0 follow give-ups), falling through to `select`
+            // only if `DONE` is already dead/taken. At `S1_WELL` (2 kids: `UseManaWell` vs
+            // `SkipManaWell`, 0 dead-end risk), let PUCT `select` choose freely (Wave 46).
             let done_choice = match stage {
                 Stage::CombatSpells => Some(CS_DONE_CHOICE),
                 Stage::EndDurations => Some(END_DUR_DONE_CHOICE),
-                Stage::CardSettlement => Some(SETTLE_SKIP_OR_RANDOM_CHOICE),
+                Stage::CardSettlement => {
+                    let is_s1_well = self.nodes[n as usize]
+                        .kids
+                        .iter()
+                        .any(|kid| kid.choice == SETTLE_USE_WELL_CHOICE);
+                    if is_s1_well {
+                        None
+                    } else {
+                        Some(SETTLE_SKIP_OR_RANDOM_CHOICE)
+                    }
+                }
                 _ => None,
             };
             if let Some(dc) = done_choice {
@@ -27305,7 +27523,21 @@ impl Lattice {
     /// for some variable, or `>= 2` alive kids total under `canon_spawns`).
     pub fn has_non_forced_var(&self, n: u32) -> bool {
         let nd = &self.nodes[n as usize];
-        let alive = |k: &Kid| !k.dead || self.taken_nodes.contains(&k.node);
+        let alive = |k: &Kid| {
+            !k.dead
+                || self.taken_nodes.contains(&k.node)
+                || (k.node != NONE
+                    && (self.taken_sinks.contains(&k.node) || {
+                        let cn = &self.nodes[k.node as usize];
+                        cn.kind == Kind::Dead
+                            && is_turn_sink_parts(
+                                self.start.stage,
+                                self.start.flipped,
+                                cn.stage,
+                                cn.flipped,
+                            )
+                    }))
+        };
         if self.canon_at(nd) || nd.stage.is_joint_stage() {
             return nd.kids.iter().filter(|k| alive(k)).take(2).count() >= 2;
         }
@@ -30392,6 +30624,79 @@ impl Lattice {
         Some(id)
     }
 
+    /// Collect up to 6 `Stage::CardSettlement` ancestor node ids walking `parents[0]` from `sink`.
+    pub(crate) fn card_settle_ancestors(&self, sink: u32) -> ([u32; 6], usize) {
+        let mut out = [NONE; 6];
+        let mut n = 0usize;
+        let mut cur = self
+            .nodes
+            .get(sink as usize)
+            .and_then(|nd| nd.parents.first().map(|&(p, _)| p));
+        for _ in 0..6 {
+            let Some(u) = cur else {
+                break;
+            };
+            let un = &self.nodes[u as usize];
+            if un.stage != Stage::CardSettlement {
+                break;
+            }
+            out[n] = u;
+            n += 1;
+            cur = un.parents.first().map(|&(p, _)| p);
+        }
+        (out, n)
+    }
+
+    /// Zero-SAT `Stage::CardSettlement` sibling mutant (`smut`, Wave 46):
+    /// walks `parents[0]` up `<= 6` hops from `source_sink` to find any expanded
+    /// `Stage::CardSettlement` ancestor `u` with `>= 1` live untaken sibling kid `k'`
+    /// (`S3_OFFER` `PickOffer(A) <-> PickOffer(B)`, `S1_WELL` `SkipManaWell <-> UseManaWell`,
+    /// `S0_ALT_CARD`), returning `Some(u)` with 0 SAT calls and 0 PCB replay.
+    fn fast_spell_settle_mutant<R: Rng>(&self, source_sink: u32, rng: &mut R) -> Option<u32> {
+        let mut prev = source_sink;
+        let mut cur = self
+            .nodes
+            .get(source_sink as usize)
+            .and_then(|nd| nd.parents.first().map(|&(p, _)| p));
+        let mut cands = [0u32; 6];
+        let mut nc = 0usize;
+        for _ in 0..6 {
+            let Some(u) = cur else {
+                break;
+            };
+            let un = &self.nodes[u as usize];
+            if un.stage != Stage::CardSettlement {
+                break;
+            }
+            if un.kind == Kind::Inner
+                && un.expanded
+                && !self.taken_nodes.contains(&u)
+                && un.kids.iter().any(|kid| {
+                    if kid.dead || (kid.node != NONE && kid.node == prev) {
+                        return false;
+                    }
+                    if kid.node == NONE {
+                        true
+                    } else {
+                        let kn = &self.nodes[kid.node as usize];
+                        kn.kind != Kind::Dead
+                            && !self.taken_sinks.contains(&kid.node)
+                            && !self.taken_nodes.contains(&kid.node)
+                    }
+                })
+            {
+                cands[nc] = u;
+                nc += 1;
+            }
+            prev = u;
+            cur = un.parents.first().map(|&(p, _)| p);
+        }
+        if nc == 0 {
+            return None;
+        }
+        Some(cands[rng.gen_range(0..nc)])
+    }
+
     /// Fast single-commitment mutant of an existing sink turn: mutates one
     /// commitment (spawn, move, or fate) directly via `attack_part_fast` +
     /// spawn application and inserts the resulting legal turn as a direct
@@ -30401,7 +30706,10 @@ impl Lattice {
     /// using `fc_post_cache`.
     pub fn fast_mutant_sink<R: Rng>(&mut self, source_sink: u32, rng: &mut R) -> Option<u32> {
         if self.start.base.spells_enabled {
-            return None;
+            if !self.spell_settle_mutant {
+                return None;
+            }
+            return self.fast_spell_settle_mutant(source_sink, rng);
         }
         if self.mutant_fast_hybrid {
             if rng.gen_bool(0.70) {
@@ -45152,7 +45460,7 @@ mod final_15m_regression_tests {
         set_pcb_parent_filter_test_override, take_undecided, tl_exact_sat_fallback_count,
         tl_finish_moves_fail_count, witness_is_pending, Exact, PooledState, Stage, StepState,
         CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
-        PCB_NECRO_BASE_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
+        PCB_NECRO_BASE_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE, SETTLE_USE_WELL_CHOICE,
     };
     use crate::terrain_solve::{clear_mask_state, relevant_combat_terrain_mask, TerrainClearInfo};
     use crate::tree_save::unhex;
@@ -46739,6 +47047,10 @@ mod final_15m_regression_tests {
                 .iter()
                 .position(|k| !k.dead && k.choice == SETTLE_SKIP_OR_RANDOM_CHOICE)
             {
+                let is_s1_well = lat.nodes[cs_id as usize]
+                    .kids
+                    .iter()
+                    .any(|k| k.choice == SETTLE_USE_WELL_CHOICE);
                 let m = lat.nodes[cs_id as usize].kids.len();
                 let mut lg = vec![10.0f32; m];
                 lg[skip_k] = -5.0;
@@ -46752,11 +47064,59 @@ mod final_15m_regression_tests {
                         trunk: None,
                     },
                 );
-                assert_eq!(
-                    lat.follow_kid(cs_id, 1.5).unwrap(),
-                    Some(skip_k),
-                    "follow_kid on CardSettlement must pick live SETTLE_SKIP_OR_RANDOM_CHOICE immediately"
-                );
+                if is_s1_well {
+                    // Wave 46: `S1_WELL` is unblocked in `follow_kid` so PUCT `select` chooses
+                    // `UseManaWell` (+10.0) over `SkipManaWell` (-5.0), while stepping into
+                    // `S2_DEBT` still forces `SETTLE_SKIP_OR_RANDOM_CHOICE` immediately.
+                    let well_k = lat.nodes[cs_id as usize]
+                        .kids
+                        .iter()
+                        .position(|k| !k.dead && k.choice == SETTLE_USE_WELL_CHOICE)
+                        .expect("S1_WELL must offer SETTLE_USE_WELL_CHOICE");
+                    assert_eq!(
+                        lat.follow_kid(cs_id, 1.5).unwrap(),
+                        Some(well_k),
+                        "Wave 46: follow_kid on CardSettlement S1_WELL must defer to PUCT select"
+                    );
+                    let s2_id = lat.child(cs_id, skip_k).unwrap();
+                    if lat.nodes[s2_id as usize].kind == Kind::Inner
+                        && lat.nodes[s2_id as usize].stage == Stage::CardSettlement
+                    {
+                        if !lat.nodes[s2_id as usize].prepared {
+                            assert!(lat.prepare(s2_id).unwrap());
+                        }
+                        if let Some(s2_skip_k) = lat.nodes[s2_id as usize]
+                            .kids
+                            .iter()
+                            .position(|k| !k.dead && k.choice == SETTLE_SKIP_OR_RANDOM_CHOICE)
+                        {
+                            let m2 = lat.nodes[s2_id as usize].kids.len();
+                            let mut lg2 = vec![10.0f32; m2];
+                            lg2[s2_skip_k] = -5.0;
+                            lat.feed_expand(
+                                s2_id,
+                                &ExpandOut {
+                                    logits: lg2,
+                                    values: vec![0.5; m2],
+                                    value: 0.5,
+                                    energy: 0.0,
+                                    trunk: None,
+                                },
+                            );
+                            assert_eq!(
+                                lat.follow_kid(s2_id, 1.5).unwrap(),
+                                Some(s2_skip_k),
+                                "follow_kid on CardSettlement S2_DEBT must pick live SETTLE_SKIP_OR_RANDOM_CHOICE immediately"
+                            );
+                        }
+                    }
+                } else {
+                    assert_eq!(
+                        lat.follow_kid(cs_id, 1.5).unwrap(),
+                        Some(skip_k),
+                        "follow_kid on CardSettlement must pick live SETTLE_SKIP_OR_RANDOM_CHOICE immediately"
+                    );
+                }
             }
         }
     }

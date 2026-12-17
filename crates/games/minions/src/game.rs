@@ -2636,7 +2636,7 @@ impl MinionsState {
         out
     }
 
-    fn hash_v5_lanes(&self, zero_pstate: bool, zero_ply: bool) -> (u64, u64) {
+    pub(crate) fn hash_v5_lanes(&self, zero_pstate: bool, zero_ply: bool) -> (u64, u64) {
         const PREFIX_LEN: usize = STATE_BYTES_V5 - MAX_ROSTER_SLOTS * 8;
         const PREFIX_WORDS: usize = PREFIX_LEN.div_ceil(8);
         let mut buf = [0u8; PREFIX_WORDS * 8];

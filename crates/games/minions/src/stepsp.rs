@@ -1990,6 +1990,9 @@ pub fn apply_t1x(params: &mut T1Params, t1x: &[(String, f32)]) -> Result<()> {
             "cch" => params.c_ch = *v,
             "ach2" => params.alpha_ch = *v,
             "chm" => params.chance_merge = *v != 0.0,
+            "chik" => params.pw_init_k = v.max(1.0) as u16,
+            "chik2" => params.pw_init_k_deep = v.max(1.0) as u16,
+            "smut" => params.spell_settle_mutant = *v != 0.0,
             _ => bail!("t1x: unknown key {k}"),
         }
     }
@@ -4318,6 +4321,19 @@ mod tests {
         apply_t1x_spec(&mut p_leg, "ap=1+ach=0").unwrap();
         assert!(!p_leg.async_child);
         assert_eq!(p_leg.alpha_ch, 0.5);
+
+        // Wave 46 keys (`chik`, `chik2`, `smut`): defaults 1, 1, false.
+        assert_eq!(p_def.pw_init_k, 1);
+        assert_eq!(p_def.pw_init_k_deep, 1);
+        assert!(!p_def.spell_settle_mutant);
+        apply_t1x_spec(&mut p, "chik=4+chik2=8+smut=1").unwrap();
+        assert_eq!(p.pw_init_k, 4);
+        assert_eq!(p.pw_init_k_deep, 8);
+        assert!(p.spell_settle_mutant);
+        apply_t1x_spec(&mut p, "chik=0+chik2=0+smut=0").unwrap();
+        assert_eq!(p.pw_init_k, 1);
+        assert_eq!(p.pw_init_k_deep, 1);
+        assert!(!p.spell_settle_mutant);
     }
 
     #[test]
