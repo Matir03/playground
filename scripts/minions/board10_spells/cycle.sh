@@ -163,8 +163,8 @@ else
   DRAIN_GAMES=${DRAIN_GAMES:-1}
 fi
 
-# Adaptive rooted tier-2 records (validated <= 15m/gen cold-TRT production defaults; override TARGET_T1=6000 for overnight batches)
-TARGET_T1=${TARGET_T1:-2400}
+# Adaptive rooted tier-2 records (validated ~10.3-10.7m/gen for 6,000t with W43+W44+W45; override TARGET_T1=2400 for quick benches)
+TARGET_T1=${TARGET_T1:-6000}
 ROOTED_PER_T1=${ROOTED_PER_T1:-2}
 ROOTED_MIN=${ROOTED_MIN:-16}
 ROOTED_SKIP_FORCED=${ROOTED_SKIP_FORCED:-1}
