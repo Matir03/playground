@@ -586,6 +586,7 @@ fn post_combat_boards_merge_compatible(a: &MinionsState, b: &MinionsState) -> bo
         (Some(sa), Some(sb)) => {
             sa.terrains == sb.terrains
                 && sa.blockades == sb.blockades
+                && sa.crit_stacks == sb.crit_stacks
                 && sa.has_any_dur == sb.has_any_dur
                 && (!sa.has_any_dur || sa.unit_durs == sb.unit_durs)
         }
@@ -1104,7 +1105,6 @@ fn compute_combat_cs_offer_alive(
 /// `ForceBack` which is a 0M cantrip!) for `CombatParetoState::extra_phi_drop` lower bounds.
 #[inline]
 fn cat2a_non_cantrip_cards(c2a: &[u8; 5]) -> u8 {
-    // 0: Stumble (cantrip=true! wait: Stumble is 0M cantrip? Check SpellId::is_cantrip dynamically!)
     let mut sum = 0u8;
     for i in 0..5usize {
         if c2a[i] > 0 {
@@ -11479,6 +11479,9 @@ impl StepState {
                             && self.offered_pair().is_some_and(|(a, b)| a != b)
                             && exact_matches
                                 .iter()
+                                .any(|&i| cands[i].4 != OFFER_MASK_BOTH)
+                            && exact_matches
+                                .iter()
                                 .any(|&i| (cands[i].4 & OFFER_MASK_A) != 0)
                             && exact_matches
                                 .iter()
@@ -12600,6 +12603,7 @@ impl StepState {
                 if !all_same_eff
                     && self.offer_alive == OFFER_MASK_BOTH
                     && self.offered_pair().is_some_and(|(a, b)| a != b)
+                    && cands.iter().any(|c| c.4 != OFFER_MASK_BOTH)
                     && cands.iter().any(|c| (c.4 & OFFER_MASK_A) != 0)
                     && cands.iter().any(|c| (c.4 & OFFER_MASK_B) != 0)
                 {
@@ -52029,7 +52033,7 @@ mod wave43_deferred_offer_tests {
     use crate::sat::{
         clear_pareto_memo, clear_sat_lru_caches, enumerate_combat_pareto,
         enumerate_combat_pareto_with_completeness, spell_sat_complete, tl_sat_unknown,
-        verify as sat_verify, Fix, SatResult, TEST_PARETO_MAX_OVERRIDE,
+        verify as sat_verify, Fix, SatResult, TEST_FORCE_VERIFY_FAILS, TEST_PARETO_MAX_OVERRIDE,
     };
     use crate::spells::{
         compat_offer_pick_idx, SpellId, SpellState, CAT3_SPELL_MASK, DUR_LUMBERING,
@@ -54127,5 +54131,81 @@ mod wave43_deferred_offer_tests {
             sp.has_any_dur = true;
         }
         assert!(!post_combat_boards_merge_compatible(&a, &b_dur));
+
+        // `crit_stacks` mismatch MUST reject merge!
+        let mut b_crit = a.clone();
+        if let Some(sp) = b_crit.spells.as_deref_mut() {
+            sp.crit_stacks[e1 as usize] = 1;
+        }
+        assert!(!post_combat_boards_merge_compatible(&a, &b_crit));
+    }
+
+    #[test]
+    fn w43a_g5_pareto_verify_retry_unsat_keeps_frontier_incomplete() {
+        struct VerifyFailGuard;
+        impl Drop for VerifyFailGuard {
+            fn drop(&mut self) {
+                TEST_FORCE_VERIFY_FAILS.with(|c| c.set(0));
+            }
+        }
+        let _guard = VerifyFailGuard;
+
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // Single-plan board: base_hand={}, offered=(Fester, Shield), mana=1, 1-HP damaged Ghost
+        // fated Kill. Forcing 1 verify failure adds a coarse `action_model_block_clause` before
+        // `SatResult::Refuted`: `enumerate_combat_pareto_with_completeness` MUST return
+        // `frontier_complete == false` (W43-G5, Opus #1742)!
+        let mut base = make_clean_w43_board(
+            1,
+            &[],
+            Some((SpellId::Fester, SpellId::Shield)),
+            0x43AF_0001,
+        );
+        let n0 = idx(1, 1);
+        let n1 = idx(8, 8);
+        let e1 = idx(5, 5);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[e1 as usize] = encode_cell(1, Unit::GHOST);
+        base.set_damage_on(e1, 3); // 1 HP rem -> ONLY offered Fester kills!
+        base.money = [0, 0];
+        base.prime_nw_hist();
+
+        let fixes = vec![
+            Fix::Fate {
+                cell: e1,
+                t: TARGET_KILL,
+            },
+            Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            },
+            Fix::Move { cell: n0, k: 0 },
+        ];
+
+        // Baseline (0 verify failures): proves complete frontier with 1 plan (`offer_alive == 0b01`).
+        let (plans_ok, complete_ok) = enumerate_combat_pareto_with_completeness(&base, &fixes);
+        assert_eq!(plans_ok.len(), 1);
+        assert!(complete_ok);
+        assert_eq!(plans_ok[0].offer_alive, OFFER_MASK_A);
+
+        // Forced verify failure -> coarse block -> UNSAT: MUST report `frontier_complete == false`!
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        TEST_FORCE_VERIFY_FAILS.with(|c| c.set(1));
+        let (_plans_retry, complete_retry) =
+            enumerate_combat_pareto_with_completeness(&base, &fixes);
+        assert_eq!(
+            TEST_FORCE_VERIFY_FAILS.with(|c| c.get()),
+            0,
+            "forced verify failure must have executed inside run_pareto_on_sat"
+        );
+        assert!(
+            !complete_retry,
+            "W43-G5 (#1742): SatResult::Refuted after verify_retries > 0 MUST set frontier_complete = false!"
+        );
     }
 }

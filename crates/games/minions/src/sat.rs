@@ -206,7 +206,7 @@ thread_local! {
 thread_local! {
     static TEST_LEGACY_W13_TURNSAT: Cell<bool> = const { Cell::new(false) };
     static TEST_FORCE_DENSE_BEFORE: Cell<bool> = const { Cell::new(false) };
-    static TEST_FORCE_VERIFY_FAILS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static TEST_FORCE_VERIFY_FAILS: Cell<usize> = const { Cell::new(0) };
     static TEST_PARETO_CAP_CANON_HITS: Cell<usize> = const { Cell::new(0) };
     static TEST_VERIFY_RETRY_EVENTS: Cell<usize> = const { Cell::new(0) };
 }
@@ -10317,8 +10317,9 @@ pub fn enumerate_combat_pareto(base: &MinionsState, fixes: &[Fix]) -> Vec<Combat
 
 /// Like [`enumerate_combat_pareto`], also returning `frontier_complete: bool` (`W43-G5` / `W43A-12`):
 /// `true` ONLY when the Pareto frontier was exhaustively proved (0-spell witness, static/SAT
-/// `Refuted`, or complete blocking-clause termination), and `false` whenever enumeration truncated
-/// on `MAX_COMBAT_PARETO`, `SatResult::Unknown`, or `verify_retries >= 16`.
+/// `Refuted` with `verify_retries == 0`, or exact blocking-clause termination with `verify_retries == 0`),
+/// and `false` whenever enumeration hit `MAX_COMBAT_PARETO`, `SatResult::Unknown`, or any coarse
+/// `verify_retries > 0` action-model block clause.
 pub(crate) fn enumerate_combat_pareto_with_completeness(
     base: &MinionsState,
     fixes: &[Fix],
@@ -12051,7 +12052,9 @@ fn enumerate_combat_pareto_inner(
             ) {
                     SatResult::Witness(spec, order) => (spec, order),
                     SatResult::Refuted(_) => {
-                        frontier_complete = true;
+                        // W43-G5: coarse `action_model_block_clause` added on any verify-retry can
+                        // over-block valid models, so only report complete when `verify_retries == 0`.
+                        frontier_complete = verify_retries == 0;
                         break;
                     }
                     SatResult::Unknown => break,
@@ -12471,7 +12474,7 @@ fn enumerate_combat_pareto_inner(
             });
 
             if block.len() <= 1 {
-                frontier_complete = true;
+                frontier_complete = verify_retries == 0;
                 break;
             }
             sat.clause(&block);
