@@ -20012,6 +20012,11 @@ mod spells_wave1_tests {
                     saw_non_wave1 = true;
                 }
             }
+            if let Some((oa, ob)) = sp.cold.offered {
+                if ((oa.bit() | ob.bit()) & !WAVE1_SPELL_MASK) != 0 {
+                    saw_non_wave1 = true;
+                }
+            }
 
             let pn = wk.sample_necro_pick_start(200 + i);
             let pn_real = pn.real_base();
@@ -20255,6 +20260,7 @@ mod wave28_latgen_tests {
             debt_done: 0,
             settle_random: 0,
             offer_pick: 0,
+            offer_alive: 0,
             is_sink: 0,
         };
         let mut spell_ed_deep = spell_ed_shallow;

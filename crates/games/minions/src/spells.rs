@@ -1641,11 +1641,11 @@ impl SpellState {
             uninit.assume_init()
         }
     }
-    /// Construct an initial Turn-0 `SpellState` (`W5` start tempo):
+    /// Construct an initial Turn-0 `SpellState` (`W43` start tempo):
     /// - Initializes `deck_counts = full_deck_counts(active_mask)`
-    /// - Deals 1 initial card into `hands[0]` (Yellow)
-    /// - If `offer_mode == true`, also draws Yellow's Turn-0 1-of-2 `offered` pair.
-    ///   (Blue's 1 initial card is dealt at the start of Turn 1 in `start_turn`.)
+    /// - If `offer_mode == true`, keeps `hands = [[0; NUM_SPELLS]; 2]` and draws ONLY Yellow's
+    ///   Turn-0 playable 1-of-2 `offered` pair (no blind starter draws on Turn 0 / Turn 1).
+    /// - If `offer_mode == false` (direct-draw parity mode), deals 1 initial card into `hands[0]`.
     pub fn new(active_mask: u64, offer_mode: bool, seed: u64) -> Self {
         let mut cold = SpellColdState {
             active_mask,
@@ -1658,11 +1658,10 @@ impl SpellState {
             pub_passed_cnt: [0, 0],
             offered: None,
         };
-        if let Some(c0) = cold.draw_one() {
-            cold.hands[0][c0.index()] += 1;
-        }
         if offer_mode {
             cold.offered = cold.draw_offer();
+        } else if let Some(c0) = cold.draw_one() {
+            cold.hands[0][c0.index()] += 1;
         }
         Self {
             unit_durs: [UnitDur::EMPTY; NUM_CELLS],
@@ -2525,6 +2524,46 @@ pub const fn canonicalize_repeat_bounced(arr: [u8; 2]) -> [u8; 2] {
     }
 }
 
+/// Wave-43 2-bit deferred offer viability masks (`SpellDeferredOffer.lean`).
+pub const OFFER_MASK_NONE: u8 = 0;
+pub const OFFER_MASK_A: u8 = 0b01;
+pub const OFFER_MASK_B: u8 = 0b10;
+pub const OFFER_MASK_BOTH: u8 = 0b11;
+
+/// Initial 2-bit `offer_alive` mask for a turn-start offer pair (`A == B` collapses to `0b01`).
+#[inline]
+pub const fn init_offer_alive(offered: Option<(SpellId, SpellId)>) -> u8 {
+    match offered {
+        None => OFFER_MASK_NONE,
+        Some((a, b)) if (a as u8) == (b as u8) => OFFER_MASK_A,
+        Some(_) => OFFER_MASK_BOTH,
+    }
+}
+
+/// Choose a deterministic `PickSpell` index (`0` or `1`) compatible with `(offered, offer_alive)`.
+#[inline]
+pub const fn compat_offer_pick_idx(offered: Option<(SpellId, SpellId)>, offer_alive: u8) -> Option<u8> {
+    match offered {
+        None => None,
+        Some((a, b)) if (a as u8) == (b as u8) => {
+            if (offer_alive & OFFER_MASK_A) != 0 {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        Some(_) => {
+            if (offer_alive & OFFER_MASK_A) != 0 {
+                Some(0)
+            } else if (offer_alive & OFFER_MASK_B) != 0 {
+                Some(1)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Frozen Wave-4 combat spell plan shared across `w4-combat-solver` and `w4-search` (`#1617 M10.1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CombatSpellPlan {
@@ -2540,10 +2579,13 @@ pub struct CombatSpellPlan {
     pub sorcery_mana: u8,
     /// True iff the last combat bounce has `Delta_after_combat == 0` (requires post-combat headroom).
     pub needs_bounce_headroom: bool,
+    /// Wave-43 2-bit offer viability mask for this combat plan (`0` = no offer, `0b01` = A / `A==B`,
+    /// `0b10` = B, `0b11` = both distinct A & B). `actions` NEVER contains `PickSpell` (`W43-G1`).
+    pub offer_alive: u8,
     /// Bitboard of surviving friendly minions with `ATTACKED` set after this plan (`#1617 M6.3`,
     /// required for exact `Retreat` legality in `PostCombatBoard`).
     pub attacked_mask: Bb,
-    /// Replay-verified atomic combat action trace from turn-start `base`.
+    /// Replay-verified atomic combat action trace from turn-start `base` (excluding `PickSpell`).
     pub actions: Arc<[MinionsMove]>,
 }
 
@@ -2558,6 +2600,7 @@ impl CombatSpellPlan {
             combat_ward_mana: 0,
             sorcery_mana: 0,
             needs_bounce_headroom: false,
+            offer_alive: OFFER_MASK_BOTH,
             attacked_mask,
             actions,
         }

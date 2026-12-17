@@ -2383,8 +2383,8 @@ fn attack_part_combat_only_inner(
             | MinionsMove::Spawn { .. }
             | MinionsMove::CastSpell3 { .. }
             | MinionsMove::SpawnTerrain { .. }
-            | MinionsMove::DiscardSpell { .. }
-            | MinionsMove::PickSpell { .. } => true,
+            | MinionsMove::DiscardSpell { .. } => true,
+            MinionsMove::PickSpell { .. } => !kept.is_empty(),
             MinionsMove::CastSpell { spell, .. } => {
                 !(spell == SpellId::ManaWell
                     || spell == SpellId::Repeat
@@ -3010,6 +3010,33 @@ pub fn realize_combat_with_cspell(
     }
 
     let cs_ops = spec.spells.cs_terrain_ops_slice();
+    let pick_mv = if base.spells_enabled
+        && !base.necro_pick_pending[0]
+        && (spec.spells.pick_offer == 1 || spec.spells.pick_offer == 2)
+        && base
+            .spells
+            .as_deref()
+            .is_some_and(|sp| sp.cold.offered.is_some())
+    {
+        Some(MinionsMove::PickSpell {
+            idx: spec.spells.pick_offer - 1,
+        })
+    } else {
+        None
+    };
+    if let Some(mv) = pick_mv {
+        if !Minions::is_legal(base, &mv) {
+            return Err("illegal start-of-turn PickSpell");
+        }
+        let mut s_picked = base.clone();
+        s_picked.apply_in_place(&mv);
+        let (s_after, rest) = realize_combat_with_cspell(&s_picked, spec)?;
+        let mut acts = Vec::with_capacity(1 + rest.len());
+        acts.push(mv);
+        acts.extend(rest);
+        return Ok((s_after, acts));
+    }
+
     let hoist_well = base.spells_enabled
         && spec.spells.use_mana_well != 0
         && !base.side_has_inf_mana(0);
@@ -4158,6 +4185,31 @@ pub fn realize_pcb_turn(
         return Ok(acts_rot.iter().map(MinionsMove::rotated).collect());
     }
 
+    // Wave 43 canonical Move #0: hoist `PickSpell` BEFORE combat / `ManaWell` / `Normalize` / PCB
+    // whenever `spec.spells.pick_offer != 0` and an offer is pending on `base`.
+    if base.spells_enabled
+        && !base.necro_pick_pending[0]
+        && (spec.spells.pick_offer == 1 || spec.spells.pick_offer == 2)
+        && base
+            .spells
+            .as_deref()
+            .is_some_and(|sp| sp.cold.offered.is_some())
+    {
+        let mv = MinionsMove::PickSpell {
+            idx: spec.spells.pick_offer - 1,
+        };
+        if !Minions::is_legal(base, &mv) {
+            return Err("illegal start-of-turn PickSpell");
+        }
+        let mut base_picked = base.clone();
+        base_picked.apply_in_place(&mv);
+        let rest = realize_pcb_turn(&base_picked, spec)?;
+        let mut out = Vec::with_capacity(1 + rest.len());
+        out.push(mv);
+        out.extend(rest);
+        return Ok(out);
+    }
+
     let (combat_mask, committed_combat_dests) = combat_mask_with_cspell_relocators(base, spec);
 
     // Fast path (100% unchanged): `realize_combat_with_cspell` -> `finish_pcb_from_combat_state`.
@@ -4328,14 +4380,47 @@ fn realize_canonical_into(
     let start_post_reset = s.post_reset_same_turn;
     let start_scores = s.scores;
 
+    // Wave 43 canonical Move #0: hoist `PickSpell` BEFORE `ManaWell` / combat / `disps` / EOT
+    // whenever `spec.spells.pick_offer` is explicitly `1` or `2` (never blindly picking under
+    // `stop_at_spawn` or mid-turn Necro-kill specs where `pick_offer == 0`).
+    let mut picked_offer = 0u8;
+    if s.spells_enabled
+        && (spec.spells.pick_offer == 1 || spec.spells.pick_offer == 2)
+        && s.spells
+            .as_deref()
+            .is_some_and(|sp| sp.cold.offered.is_some())
+    {
+        let mv = MinionsMove::PickSpell {
+            idx: spec.spells.pick_offer - 1,
+        };
+        if Minions::is_legal(&s, &mv) {
+            s.apply_in_place(&mv);
+            actions.push(mv);
+            picked_offer = spec.spells.pick_offer;
+            out.spells.pick_offer = picked_offer;
+        }
+    }
+    let s_post_pick = if picked_offer != 0 {
+        Some(s.clone())
+    } else {
+        None
+    };
+    let combat_base = s_post_pick.as_ref().unwrap_or(state);
+
     // Pre-combat `CombatSpells` terrain ops or Wave 4/5 spell-assisted combat:
     // hoist `ManaWell` (if requested) before any mid-turn combat/displacement spells (`#1618 M3.1`).
     let mut tr = init_combat_tracker(&s, spec);
+    if picked_offer != 0 {
+        tr.out.spells.pick_offer = picked_offer;
+    }
     let wants_spell_combat = s.spells_enabled && wants_combat_spells(&spec.spells);
     if s.spells_enabled && !spec.spells.cs_terrain_ops_slice().is_empty() {
         if let Ok((s_after, cs_acts)) = realize_combat_with_cspell(&s, spec) {
             s = s_after;
-            populate_combat_spell_spec(state, &cs_acts, &mut out);
+            populate_combat_spell_spec(combat_base, &cs_acts, &mut out);
+            if picked_offer != 0 {
+                out.spells.pick_offer = picked_offer;
+            }
             actions.extend(cs_acts);
             out.moves = spec.moves;
             out.targets = spec.targets;
@@ -4357,6 +4442,9 @@ fn realize_canonical_into(
                 true,
             );
             out = tr.out;
+            if picked_offer != 0 {
+                out.spells.pick_offer = picked_offer;
+            }
             fid = tr.fid;
         }
     } else if wants_spell_combat {
@@ -4364,7 +4452,10 @@ fn realize_canonical_into(
             realize_combat_with_spells_sat(&s, spec, true)
         {
             s = s_sp;
-            populate_combat_spell_spec(state, &sp_acts, &mut out);
+            populate_combat_spell_spec(combat_base, &sp_acts, &mut out);
+            if picked_offer != 0 {
+                out.spells.pick_offer = picked_offer;
+            }
             actions.extend(sp_acts);
             out.moves = spec.moves;
             out.targets = spec.targets;
@@ -4384,6 +4475,9 @@ fn realize_canonical_into(
                 true,
             );
             out = tr.out;
+            if picked_offer != 0 {
+                out.spells.pick_offer = picked_offer;
+            }
             fid = tr.fid;
         }
     } else {
@@ -4400,6 +4494,9 @@ fn realize_canonical_into(
             true,
         );
         out = tr.out;
+        if picked_offer != 0 {
+            out.spells.pick_offer = picked_offer;
+        }
         fid = tr.fid;
     }
 
@@ -4515,10 +4612,10 @@ fn realize_canonical_into(
     (s, out, fid)
 }
 
-/// Realize `SpellTurnSpec` in exact `#1621 M3` unified topological order:
-/// `ManaWell` (if requested & not already active) -> `EndDurations Normalize` ->
-/// `(EndTerrainPlace ∪ Blockade)` in unified topological order -> Cat 4a/4b/4c unit durations
-/// (including `WingClip`!) -> voluntary `DiscardSpell`s -> `PickSpell`.
+/// Realize `SpellTurnSpec` in exact `#1621 M3` + Wave 43 unified topological order:
+/// `PickSpell` (if still pending) -> `ManaWell` (if requested & not already active) ->
+/// `EndDurations Normalize` -> `(EndTerrainPlace ∪ Blockade)` in unified topological order ->
+/// Cat 4a/4b/4c unit durations (including `WingClip`!) -> voluntary `DiscardSpell`s.
 fn realize_spells(
     s: &mut MinionsState,
     spec: &SpellTurnSpec,
@@ -7488,7 +7585,10 @@ mod w456_combat_turn_tests {
         DurCast, EnemyDisp, SpellId, TerrainOp, FULL_46_SPELL_MASK, MAX_CS_TERRAIN_OPS,
         TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
     };
-    use crate::steps::{combat_core_masks, Stage, StepState};
+    use crate::steps::{
+        combat_core_masks, Stage, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
+        SETTLE_PICK_OFFER_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
+    };
     use crate::terrain_solve::{terrain_op_to_move, verify_actions_legal};
     use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable, NUM_TERRAINS};
     use playground_core::Game;
@@ -9029,10 +9129,73 @@ mod w456_combat_turn_tests {
     fn replay_step_path(base: &MinionsState, path: &[(u8, u8)]) -> TurnSpec {
         let mut st = StepState::begin(base, 0);
         let start_ply = st.base.state.ply;
-        for &(a, b) in path {
-            assert!(!st.is_invalid(), "replay_step_path hit invalid state");
+        for (i, &(a, b)) in path.iter().enumerate() {
+            if st.is_terminal() || st.base.state.ply != start_ply {
+                break;
+            }
+            assert!(!st.is_invalid(), "replay_step_path hit invalid state at step {i}");
             if st.stage.is_joint_stage() {
-                st = st.spell_child(a, b);
+                // Pre-W43 captured paths may transition straight into PCB / S3_OFFER while Wave 43
+                // playable offers leave CombatSpells / PCB / EndDurations / S0..S2 open. Close any
+                // intermediate stage cleanly whenever `(a, b)` is not an option in the current stage.
+                if st.stage == Stage::CombatSpells && !st.spell_options().contains(&(a, b)) {
+                    let opts = st.spell_options();
+                    if opts.contains(&(CS_DONE_CHOICE, 0)) {
+                        st = st.spell_child(CS_DONE_CHOICE, 0);
+                    }
+                }
+                if i + 1 == path.len() && a == SETTLE_PICK_OFFER_CHOICE {
+                    while !st.is_terminal()
+                        && st.base.state.ply == start_ply
+                        && st.stage == Stage::PostCombatBoard
+                    {
+                        let opts = st.spell_options();
+                        if opts.contains(&(PCB_DONE_CHOICE, 0)) {
+                            st = st.spell_child(PCB_DONE_CHOICE, 0);
+                        } else {
+                            break;
+                        }
+                    }
+                    while !st.is_terminal()
+                        && st.base.state.ply == start_ply
+                        && st.stage == Stage::EndDurations
+                    {
+                        let opts = st.spell_options();
+                        if opts.contains(&(END_DUR_DONE_CHOICE, 0)) {
+                            st = st.spell_child(END_DUR_DONE_CHOICE, 0);
+                        } else {
+                            break;
+                        }
+                    }
+                    while !st.is_terminal()
+                        && st.base.state.ply == start_ply
+                        && st.stage == Stage::CardSettlement
+                    {
+                        let opts = st.spell_options();
+                        if opts.contains(&(a, b)) {
+                            break;
+                        }
+                        if opts.contains(&(SETTLE_SKIP_OR_RANDOM_CHOICE, 0)) {
+                            st = st.spell_child(SETTLE_SKIP_OR_RANDOM_CHOICE, 0);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if !st.is_terminal() && st.base.state.ply == start_ply {
+                    let opts = st.spell_options();
+                    if i + 1 == path.len()
+                        && a == SETTLE_PICK_OFFER_CHOICE
+                        && !opts.contains(&(a, b))
+                    {
+                        // Offer already narrowed during combat/PCB; close any remaining skip/done.
+                        if let Some(&(ch, cell)) = opts.first() {
+                            st = st.spell_child(ch, cell);
+                        }
+                    } else {
+                        st = st.spell_child(a, b);
+                    }
+                }
             } else {
                 assert_eq!(b, 0xFF);
                 st = st.child(a);
@@ -9040,7 +9203,10 @@ mod w456_combat_turn_tests {
         }
         assert!(
             !st.is_invalid() && (st.is_terminal() || st.base.state.ply != start_ply),
-            "replay_step_path did not complete turn"
+            "replay_step_path did not complete turn: stage={:?} invalid={} opts={:?}",
+            st.stage,
+            st.is_invalid(),
+            if st.stage.is_joint_stage() { st.spell_options() } else { Vec::new() }
         );
         *st.done()
     }
@@ -9110,30 +9276,45 @@ mod w456_combat_turn_tests {
         let _ = assert_legal_seq(&s_l32, &full_l32);
 
         // 1b. Real `h2h_2 L15` `@26` Zombie: disp sets ATTACKED on stationary NO_MOVE @26.
+        // Note: `H2H2_L15_HEX` carries `offered=(Lethargy, ImpendingDoom)`, which under Wave 43
+        // lets combat win directly without `disp_tier3`; verify BOTH the live Wave-43 turn AND
+        // the exact Bug-1 `disp_tier3` fallback precondition (with `offered` cleared).
         let spec_l15 = replay_step_path(&s_l15, L15_BUG1_PATH);
-        assert!(!spec_l15.spells.cs_terrain_ops_slice().is_empty());
+        let full_l15_w43 = realize_pcb_turn(&s_l15, &spec_l15)
+            .expect("L15 Wave-43: realize_pcb_turn must succeed with 0 aborts");
+        assert!(verify_actions_legal(&s_l15, &full_l15_w43));
+        let _ = assert_legal_seq(&s_l15, &full_l15_w43);
+
+        let mut s_l15_no_offer = s_l15.clone();
+        if let Some(sp) = s_l15_no_offer.spells.as_deref_mut() {
+            sp.cold_mut().offered = None;
+        }
+        let mut spec_l15_no_offer = spec_l15;
+        spec_l15_no_offer.spells.pick_offer = 0;
+        assert!(!spec_l15_no_offer.spells.cs_terrain_ops_slice().is_empty());
         assert!(
-            realize_combat_with_cspell(&s_l15, &spec_l15).is_err(),
+            realize_combat_with_cspell(&s_l15_no_offer, &spec_l15_no_offer).is_err(),
             "L15 Bug 1 precondition: realize_combat_with_cspell must stay unchanged and return Err"
         );
-        let (cm_l15, _) = combat_mask_with_cspell_relocators(&s_l15, &spec_l15);
-        let (s_cs_l15, acts_l15) = realize_pcb_combat_cspell_fallback(&s_l15, &spec_l15)
-            .expect("L15 Bug 1: Stage 2a fallback must succeed");
+        let (cm_l15, _) = combat_mask_with_cspell_relocators(&s_l15_no_offer, &spec_l15_no_offer);
+        let (s_cs_l15, acts_l15) =
+            realize_pcb_combat_cspell_fallback(&s_l15_no_offer, &spec_l15_no_offer)
+                .expect("L15 Bug 1: Stage 2a fallback must succeed");
         assert!(acts_l15.iter().any(|mv| {
             matches!(mv, MinionsMove::CastSpell2 { spell, .. } if spell.is_cat2a_disp())
         }));
         assert!(!has(cm_l15, 26), "L15 @26 Zombie must be NO_MOVE");
-        assert_eq!(s_cs_l15.piece_at(26), s_l15.piece_at(26));
+        assert_eq!(s_cs_l15.piece_at(26), s_l15_no_offer.piece_at(26));
         assert_eq!(s_cs_l15.pstate[26] & MOVED, 0, "NO_MOVE @26 must NEVER move");
         assert_ne!(
             s_cs_l15.pstate[26] & ATTACKED,
             0,
             "L15 Bug 1 precondition: disp_tier3 sets ATTACKED on stationary NO_MOVE @26 Zombie"
         );
-        let full_l15 = realize_pcb_turn(&s_l15, &spec_l15)
+        let full_l15 = realize_pcb_turn(&s_l15_no_offer, &spec_l15_no_offer)
             .expect("L15 Bug 1: realize_pcb_turn must succeed with 0 aborts");
-        assert!(verify_actions_legal(&s_l15, &full_l15));
-        let _ = assert_legal_seq(&s_l15, &full_l15);
+        assert!(verify_actions_legal(&s_l15_no_offer, &full_l15));
+        let _ = assert_legal_seq(&s_l15_no_offer, &full_l15);
 
         // Opus #1409/#1410 guardrail: verify `finish_pcb_from_combat_state` strictly rejects a PCB
         // plan incompatible with `s_cs`'s `ATTACKED` bit (both walking an `ATTACKED` `NO_MOVE`
@@ -9344,17 +9525,34 @@ mod w456_combat_turn_tests {
             let s = decode_hex_state(hex);
             assert_eq!(s.side, 0, "{name} expected side 0");
             let spec = replay_step_path(&s, path);
-            let (_, ccd) = combat_mask_with_cspell_relocators(&s, &spec);
-            let (s_div, acts_div) = realize_combat_with_cspell(&s, &spec)
-                .unwrap_or_else(|e| panic!("{name} precondition: realize_combat_with_cspell err: {e}"));
-            assert!(
-                finish_pcb_from_combat_state(&s, &spec, ccd, s_div, acts_div).is_err(),
-                "{name} precondition: divergent realize_combat_with_cspell witness must fail finish_pcb_from_combat_state"
-            );
             let acts = realize_pcb_turn(&s, &spec)
                 .unwrap_or_else(|e| panic!("{name} Bug 4 recovery failed: {e}"));
             assert!(verify_actions_legal(&s, &acts), "{name} Bug 4 replay illegal");
             let end_s = assert_legal_seq(&s, &acts);
+            // Verify pre-W43 Bug-4 divergence precondition (`h2h_2_L15` carries a playable Wave-43
+            // combat offer `(Lethargy, ImpendingDoom)` that solves directly; clear `offered` there
+            // to also verify the exact Bug-4 divergent-witness recovery path!).
+            let (s_pre, spec_pre) = if name == "h2h_2_L15" {
+                let mut s0 = s.clone();
+                if let Some(sp) = s0.spells.as_deref_mut() {
+                    sp.cold_mut().offered = None;
+                }
+                let mut sp0 = spec;
+                sp0.spells.pick_offer = 0;
+                (s0, sp0)
+            } else {
+                (s.clone(), spec)
+            };
+            let (_, ccd) = combat_mask_with_cspell_relocators(&s_pre, &spec_pre);
+            let (s_div, acts_div) = realize_combat_with_cspell(&s_pre, &spec_pre)
+                .unwrap_or_else(|e| panic!("{name} precondition: realize_combat_with_cspell err: {e}"));
+            assert!(
+                finish_pcb_from_combat_state(&s_pre, &spec_pre, ccd, s_div, acts_div).is_err(),
+                "{name} precondition: divergent realize_combat_with_cspell witness must fail finish_pcb_from_combat_state"
+            );
+            let acts_pre = realize_pcb_turn(&s_pre, &spec_pre)
+                .unwrap_or_else(|e| panic!("{name} Bug 4 recovery (pre-W43) failed: {e}"));
+            assert!(verify_actions_legal(&s_pre, &acts_pre));
             for &op in spec.spells.cs_terrain_ops_slice() {
                 if let Some(tk) = op.terrain_kind() {
                     if op.op == TERRAIN_OP_NORMALIZE {

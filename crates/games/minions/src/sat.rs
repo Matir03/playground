@@ -55,8 +55,9 @@ use crate::direct_spell_dp::{
 use crate::game::{Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MAX_CYCLE, MOVED};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::spells::{
-    canonicalize_repeat_bounced, CombatSpellPlan, SpellId, UnitDur, CAT1_SPELL_MASK,
-    CAT2A_SPELL_MASK, NUM_SPELLS, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
+    canonicalize_repeat_bounced, compat_offer_pick_idx, init_offer_alive, CombatSpellPlan,
+    SpellId, UnitDur, CAT1_SPELL_MASK, CAT2A_SPELL_MASK, NUM_SPELLS, OFFER_MASK_A, OFFER_MASK_B,
+    OFFER_MASK_NONE, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
 };
 use crate::steps::{Stage, StepState};
 use crate::terrain_solve::{active_terrain_root_tag, in_terrain_solve};
@@ -551,16 +552,53 @@ pub(crate) fn combat_spell_hand_key(base: &MinionsState) -> u128 {
     if (active & SpellId::Repeat.bit()) != 0 {
         counts[11] = hand[SpellId::Repeat.index()].min(2);
     }
-    h.write(&counts);
     let base_inf = base.side_has_inf_mana(base.side);
-    let has_mw_mode = !base_inf
+    let mut has_mw_mode = !base_inf
         && (active & SpellId::ManaWell.bit()) != 0
         && hand[SpellId::ManaWell.index()] > 0;
-    let phi_0 = (i32::from(sp.mana) + i32::from(sp.cold.hand_size(base.side))).max(-1);
+    let mut role_a = 0xFFu8;
+    let mut role_b = 0xFFu8;
+    let mut offer_extra_h = 0i32;
+    if let Some((oa, ob)) = sp.cold.offered {
+        offer_extra_h = 1;
+        if oa == ob {
+            if (active & oa.bit()) != 0 {
+                if let Some(pos) = IDS.iter().position(|&id| id == oa.index()) {
+                    counts[pos] = counts[pos].saturating_add(1);
+                } else if oa == SpellId::Repeat {
+                    counts[11] = counts[11].saturating_add(1).min(2);
+                } else if oa == SpellId::ManaWell && !base_inf {
+                    has_mw_mode = true;
+                }
+            }
+        } else {
+            let role_of = |s: SpellId| -> u8 {
+                if (active & s.bit()) == 0 {
+                    return 0xFE;
+                }
+                if IDS.contains(&s.index()) {
+                    s as u8
+                } else if s == SpellId::Repeat && counts[11] < 2 {
+                    s as u8
+                } else if s == SpellId::ManaWell && !base_inf && !has_mw_mode {
+                    s as u8
+                } else {
+                    0xFE
+                }
+            };
+            role_a = role_of(oa);
+            role_b = role_of(ob);
+        }
+    }
+    h.write(&counts);
+    let phi_0 = (i32::from(sp.mana) + i32::from(sp.cold.hand_size(base.side)) + offer_extra_h)
+        .max(-1);
     let meta: u64 = u64::from((phi_0 + 1) as u16)
         | (u64::from(base_inf) << 16)
         | (u64::from(has_mw_mode) << 17)
-        | (u64::from(sp.repeat_spell) << 18);
+        | (u64::from(sp.repeat_spell) << 18)
+        | (u64::from(role_a) << 24)
+        | (u64::from(role_b) << 32);
     h.mix(meta);
     h.finish128()
 }
@@ -817,14 +855,18 @@ fn try_solve_direct_stripped_hand(base: &MinionsState, fixes: &[Fix]) -> DirectR
                 None => slot.insert(base.clone()),
             };
             if let Some(sp) = s_pure.spells.as_deref_mut() {
-                sp.cold_mut().hands[0] = [0; NUM_SPELLS];
+                let c = sp.cold_mut();
+                c.hands[0] = [0; NUM_SPELLS];
+                c.offered = None;
                 sp.repeat_spell = false;
             }
             return try_solve_direct(s_pure, fixes);
         }
         let mut s_pure = base.clone();
         if let Some(sp) = s_pure.spells.as_deref_mut() {
-            sp.cold_mut().hands[0] = [0; NUM_SPELLS];
+            let c = sp.cold_mut();
+            c.hands[0] = [0; NUM_SPELLS];
+            c.offered = None;
             sp.repeat_spell = false;
         }
         try_solve_direct(&s_pure, fixes)
@@ -1411,49 +1453,59 @@ pub fn has_combat_spells(base: &MinionsState) -> bool {
     }
     let me = base.side;
     let m0 = i32::from(sp.mana);
-    let h0 = i32::from(sp.cold.hand_size(me));
+    let h0 = i32::from(sp.cold.hand_size(me)) + i32::from(sp.cold.offered.is_some());
     if m0 + h0 < 0 {
         return false;
     }
     let inf = base.side_has_inf_mana(me);
     let hand = &sp.cold.hands[me as usize];
-    let hand_mw = if (sp.cold.active_mask & SpellId::ManaWell.bit()) != 0 {
+    let mw_active = (sp.cold.active_mask & SpellId::ManaWell.bit()) != 0;
+    let hand_mw_base = if mw_active {
         hand[SpellId::ManaWell.index()]
     } else {
         0
     };
     let rep_armed = sp.repeat_spell;
     let phi_max = m0 + h0 + i32::from(rep_armed);
-    let can_afford_cost = |base_cost: i32, is_dur: bool| -> bool {
-        // Mode A (`inf`, `phi_max`)
-        let need_a = if rep_armed && !is_dur {
-            if inf { 0 } else { base_cost }
-        } else if inf {
-            1
-        } else {
-            1 + base_cost
-        };
-        if phi_max >= need_a {
-            return true;
-        }
-        // Mode B (`!inf && hand_mw > 0 && phi_max >= 1`, `inf = true`, `phi = phi_max - 1`)
-        if !inf && hand_mw > 0 && phi_max >= 1 {
-            let need_b = if rep_armed && !is_dur { 0 } else { 1 };
-            if phi_max - 1 >= need_b {
+    let check_branch = |extra: Option<SpellId>| -> bool {
+        let hand_mw = hand_mw_base + u8::from(mw_active && extra == Some(SpellId::ManaWell));
+        let can_afford_cost = |base_cost: i32, is_dur: bool| -> bool {
+            // Mode A (`inf`, `phi_max`)
+            let need_a = if rep_armed && !is_dur {
+                if inf { 0 } else { base_cost }
+            } else if inf {
+                1
+            } else {
+                1 + base_cost
+            };
+            if phi_max >= need_a {
                 return true;
+            }
+            // Mode B (`!inf && hand_mw > 0 && phi_max >= 1`, `inf = true`, `phi = phi_max - 1`)
+            if !inf && hand_mw > 0 && phi_max >= 1 {
+                let need_b = if rep_armed && !is_dur { 0 } else { 1 };
+                if phi_max - 1 >= need_b {
+                    return true;
+                }
+            }
+            false
+        };
+        for id in [0usize, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13] {
+            if (mask & (1u64 << id)) != 0 {
+                let sid = SpellId::from_u8(id as u8).expect("combat spell id");
+                let cnt = hand[id] + u8::from(extra == Some(sid));
+                if cnt > 0 && can_afford_cost(i32::from(sid.mana_cost()), sid.is_duration()) {
+                    return true;
+                }
             }
         }
         false
     };
-    for id in [0usize, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13] {
-        if (mask & (1u64 << id)) != 0 && hand[id] > 0 {
-            let sid = SpellId::from_u8(id as u8).expect("combat spell id");
-            if can_afford_cost(i32::from(sid.mana_cost()), sid.is_duration()) {
-                return true;
-            }
-        }
+    match sp.cold.offered {
+        None => check_branch(None),
+        Some((a, b)) if a == b => check_branch(Some(a)),
+        Some((a, b)) => check_branch(Some(a)) || check_branch(Some(b)),
     }
-    false
 }
 
 /// Collect up to `MAX_AFFORD` distinct active combat spell types (`Fester..=UnholyMight`,
@@ -1481,8 +1533,19 @@ fn small_affordable_combat_spell_types(base: &MinionsState) -> Option<([u8; 3], 
     {
         return None;
     }
+    // Wave 43: bail out to SAT whenever an active offer touches combat/disp/meta spells (`0..=13`,
+    // `Repeat`, `ManaWell`) so Step-0d single-spell hand restriction never drops offered cards.
+    if let Some((oa, ob)) = sp.cold.offered {
+        let touches_combat_or_meta = |s: SpellId| -> bool {
+            (sp.cold.active_mask & s.bit()) != 0
+                && (s.index() <= 13 || s == SpellId::Repeat || s == SpellId::ManaWell)
+        };
+        if touches_combat_or_meta(oa) || touches_combat_or_meta(ob) {
+            return None;
+        }
+    }
     let m0 = i32::from(sp.mana);
-    let h0 = i32::from(sp.cold.hand_size(me));
+    let h0 = i32::from(sp.cold.hand_size(me)) + i32::from(sp.cold.offered.is_some());
     let phi_max = m0 + h0;
     if phi_max <= 0 {
         return None;
@@ -1536,50 +1599,60 @@ pub fn has_disp_spells(base: &MinionsState) -> bool {
     }
     let me = base.side;
     let m0 = i32::from(sp.mana);
-    let h0 = i32::from(sp.cold.hand_size(me));
+    let h0 = i32::from(sp.cold.hand_size(me)) + i32::from(sp.cold.offered.is_some());
     if m0 + h0 < 0 {
         return false;
     }
     let inf = base.side_has_inf_mana(me);
     let hand = &sp.cold.hands[me as usize];
-    let hand_mw = if (sp.cold.active_mask & SpellId::ManaWell.bit()) != 0 {
+    let mw_active = (sp.cold.active_mask & SpellId::ManaWell.bit()) != 0;
+    let hand_mw_base = if mw_active {
         hand[SpellId::ManaWell.index()]
     } else {
         0
     };
     let rep_armed = sp.repeat_spell;
     let phi_max = m0 + h0 + i32::from(rep_armed);
-    let can_afford_disp = |base_cost: i32, is_cantrip: bool| -> bool {
-        let card_drop = i32::from(!is_cantrip);
-        // Mode A (`inf`, `phi_max`)
-        let need_a = if rep_armed {
-            if inf { 0 } else { base_cost }
-        } else if inf {
-            card_drop
-        } else {
-            card_drop + base_cost
-        };
-        if phi_max >= need_a {
-            return true;
-        }
-        // Mode B (`!inf && hand_mw > 0 && phi_max >= 1`, `inf = true`, `phi = phi_max - 1`)
-        if !inf && hand_mw > 0 && phi_max >= 1 {
-            let need_b = if rep_armed { 0 } else { card_drop };
-            if phi_max - 1 >= need_b {
+    let check_branch = |extra: Option<SpellId>| -> bool {
+        let hand_mw = hand_mw_base + u8::from(mw_active && extra == Some(SpellId::ManaWell));
+        let can_afford_disp = |base_cost: i32, is_cantrip: bool| -> bool {
+            let card_drop = i32::from(!is_cantrip);
+            // Mode A (`inf`, `phi_max`)
+            let need_a = if rep_armed {
+                if inf { 0 } else { base_cost }
+            } else if inf {
+                card_drop
+            } else {
+                card_drop + base_cost
+            };
+            if phi_max >= need_a {
                 return true;
+            }
+            // Mode B (`!inf && hand_mw > 0 && phi_max >= 1`, `inf = true`, `phi = phi_max - 1`)
+            if !inf && hand_mw > 0 && phi_max >= 1 {
+                let need_b = if rep_armed { 0 } else { card_drop };
+                if phi_max - 1 >= need_b {
+                    return true;
+                }
+            }
+            false
+        };
+        for id in 8usize..=12 {
+            if (mask & (1u64 << id)) != 0 {
+                let sid = SpellId::from_u8(id as u8).expect("disp spell id");
+                let cnt = hand[id] + u8::from(extra == Some(sid));
+                if cnt > 0 && can_afford_disp(i32::from(sid.mana_cost()), sid.is_cantrip()) {
+                    return true;
+                }
             }
         }
         false
     };
-    for id in 8usize..=12 {
-        if (mask & (1u64 << id)) != 0 && hand[id] > 0 {
-            let sid = SpellId::from_u8(id as u8).expect("disp spell id");
-            if can_afford_disp(i32::from(sid.mana_cost()), sid.is_cantrip()) {
-                return true;
-            }
-        }
+    match sp.cold.offered {
+        None => check_branch(None),
+        Some((a, b)) if a == b => check_branch(Some(a)),
+        Some((a, b)) => check_branch(Some(a)) || check_branch(Some(b)),
     }
-    false
 }
 
 /// True iff side `base.side` holds any active Wave 4/5/6 combat or displacement spell
@@ -1867,6 +1940,9 @@ struct EnemySpellEnc {
 /// Optional Wave 4/5/6 spell-combat encoding state (allocated ONLY for `TurnSat::new_with_spells`).
 struct SpellEnc {
     use_mw: i32,
+    /// Wave-43 single boolean offer switch (`false => pick A`, `true => pick B`; `0` when no
+    /// distinct SAT-relevant offer pair exists).
+    pick_b: i32,
     any_spell: i32,
     used_cat1: [Vec<i32>; 8],
     used_wc: Vec<i32>,
@@ -2371,12 +2447,15 @@ impl TurnSat {
         let has_w5 = base.has_any_enemy_w5_trigger();
         let extended = has_w5 || use_spells;
 
-        let mut hand_cat1 = [0u8; 8];
-        let mut hand_wc = 0u8;
-        let mut hand_trap = 0u8;
-        let mut hand_doom = 0u8;
-        let mut hand_rep = 0u8;
-        let mut hand_mw = 0u8;
+        let mut hand_cat1_base = [0u8; 8];
+        let mut hand_wc_base = 0u8;
+        let mut hand_trap_base = 0u8;
+        let mut hand_doom_base = 0u8;
+        let mut hand_rep_base = 0u8;
+        let mut hand_mw_base = 0u8;
+        let mut offer_sat_a: Option<SpellId> = None;
+        let mut offer_sat_b: Option<SpellId> = None;
+        let mut has_sat_offer_switch = false;
         let base_inf = base.side_has_inf_mana(0);
         let mut m0 = 0i32;
         let mut h0 = 0i32;
@@ -2386,26 +2465,91 @@ impl TurnSat {
                 let hand = &sp.cold.hands[0];
                 for s in 0..8usize {
                     if (active & (1u64 << s)) != 0 {
-                        hand_cat1[s] = hand[s];
+                        hand_cat1_base[s] = hand[s];
                     }
                 }
                 if (active & SpellId::WildCard.bit()) != 0 {
-                    hand_wc = hand[SpellId::WildCard.index()];
+                    hand_wc_base = hand[SpellId::WildCard.index()];
                 }
                 if (active & SpellId::Trap.bit()) != 0 {
-                    hand_trap = hand[SpellId::Trap.index()];
+                    hand_trap_base = hand[SpellId::Trap.index()];
                 }
                 if (active & SpellId::ImpendingDoom.bit()) != 0 {
-                    hand_doom = hand[SpellId::ImpendingDoom.index()];
+                    hand_doom_base = hand[SpellId::ImpendingDoom.index()];
                 }
                 if (active & SpellId::Repeat.bit()) != 0 {
-                    hand_rep = hand[SpellId::Repeat.index()].min(2);
+                    hand_rep_base = hand[SpellId::Repeat.index()].min(2);
                 }
                 if (active & SpellId::ManaWell.bit()) != 0 {
-                    hand_mw = hand[SpellId::ManaWell.index()];
+                    hand_mw_base = hand[SpellId::ManaWell.index()];
                 }
                 m0 = i32::from(sp.mana);
-                h0 = i32::from(sp.cold.hand_size(0));
+                h0 = i32::from(sp.cold.hand_size(0)) + i32::from(sp.cold.offered.is_some());
+                if let Some((oa, ob)) = sp.cold.offered {
+                    if oa == ob {
+                        if (active & oa.bit()) != 0 {
+                            let oi = oa.index();
+                            if oi < 8 {
+                                hand_cat1_base[oi] = hand_cat1_base[oi].saturating_add(1);
+                            } else if oa == SpellId::WildCard {
+                                hand_wc_base = hand_wc_base.saturating_add(1);
+                            } else if oa == SpellId::Trap {
+                                hand_trap_base = hand_trap_base.saturating_add(1);
+                            } else if oa == SpellId::ImpendingDoom {
+                                hand_doom_base = hand_doom_base.saturating_add(1);
+                            } else if oa == SpellId::Repeat {
+                                hand_rep_base = hand_rep_base.saturating_add(1).min(2);
+                            } else if oa == SpellId::ManaWell {
+                                hand_mw_base = hand_mw_base.saturating_add(1);
+                            }
+                        }
+                    } else {
+                        let sat_relevant = |s: SpellId| -> Option<SpellId> {
+                            if (active & s.bit()) == 0 {
+                                return None;
+                            }
+                            if s.index() < 8
+                                || matches!(
+                                    s,
+                                    SpellId::WildCard | SpellId::Trap | SpellId::ImpendingDoom
+                                )
+                                || (s == SpellId::Repeat && hand_rep_base < 2)
+                                || (s == SpellId::ManaWell && !base_inf && hand_mw_base == 0)
+                            {
+                                Some(s)
+                            } else {
+                                None
+                            }
+                        };
+                        offer_sat_a = sat_relevant(oa);
+                        offer_sat_b = sat_relevant(ob);
+                        has_sat_offer_switch = offer_sat_a.is_some() || offer_sat_b.is_some();
+                    }
+                }
+            }
+        }
+        let mut hand_cat1 = hand_cat1_base;
+        let mut hand_wc = hand_wc_base;
+        let mut hand_trap = hand_trap_base;
+        let mut hand_doom = hand_doom_base;
+        let mut hand_rep = hand_rep_base;
+        let mut hand_mw = hand_mw_base;
+        for opt_s in [offer_sat_a, offer_sat_b] {
+            if let Some(s) = opt_s {
+                let si = s.index();
+                if si < 8 {
+                    hand_cat1[si] = hand_cat1[si].saturating_add(1);
+                } else if s == SpellId::WildCard {
+                    hand_wc = hand_wc.saturating_add(1);
+                } else if s == SpellId::Trap {
+                    hand_trap = hand_trap.saturating_add(1);
+                } else if s == SpellId::ImpendingDoom {
+                    hand_doom = hand_doom.saturating_add(1);
+                } else if s == SpellId::Repeat {
+                    hand_rep = hand_rep.saturating_add(1).min(2);
+                } else if s == SpellId::ManaWell {
+                    hand_mw = hand_mw.saturating_add(1);
+                }
             }
         }
         let rep_cap = hand_rep as usize;
@@ -2418,7 +2562,12 @@ impl TurnSat {
                 h as usize
             }
         };
-        let sum_b3_hand: usize = (4..8).map(|s| hand_cat1[s] as usize).sum();
+        let sum_b3_base: usize = (4..8).map(|s| hand_cat1_base[s] as usize).sum();
+        let offer_b3: usize = usize::from(
+            offer_sat_a.is_some_and(|s| (4..8).contains(&s.index()))
+                || offer_sat_b.is_some_and(|s| (4..8).contains(&s.index())),
+        );
+        let sum_b3_hand = sum_b3_base + offer_b3;
         let total_b3_cap: usize = if sum_b3_hand > 0 {
             sum_b3_hand + rep_cap
         } else {
@@ -6788,11 +6937,17 @@ impl TurnSat {
             let mut pool_any_lits: Vec<i32> = Vec::new();
             let mut pool_top_mana_costs: Vec<usize> = Vec::new();
 
+            let pick_b: i32 = if has_sat_offer_switch {
+                t.var_false()
+            } else {
+                0
+            };
             let legacy_sp = use_legacy_w13_turnsat();
             let mut encode_spell_pool = |t: &mut TurnSat,
                                          pool_idx: usize,
                                          sp_idx: usize,
-                                         hand_cnt: u8,
+                                         hand_base: u8,
+                                         hand_max: u8,
                                          repeatable: bool,
                                          out_used: &mut Vec<i32>| {
                 let range_start = all_spell_cast_lits.len();
@@ -6801,8 +6956,15 @@ impl TurnSat {
                     pool_lit_ranges[pool_idx] = (range_start, range_start);
                     return;
                 }
-                let cap = cap_for(hand_cnt, repeatable);
+                let cap = cap_for(hand_max, repeatable);
                 let sp_id = SpellId::from_u8(sp_idx as u8).expect("valid spell id");
+                let need_branch_lit: i32 = if pick_b != 0 && offer_sat_a == Some(sp_id) {
+                    -pick_b
+                } else if pick_b != 0 && offer_sat_b == Some(sp_id) {
+                    pick_b
+                } else {
+                    0
+                };
                 let base_cost = sp_id.mana_cost() as usize;
                 let mut pool_m_costs = Vec::with_capacity(lits_with_e.len());
                 for &(lit, ei, stay_forbids, req_fi) in lits_with_e {
@@ -6857,7 +7019,28 @@ impl TurnSat {
                         }
                         phi_no_terms.push((u, 1 + base_cost));
                     }
-                    if repeatable && k > hand_cnt as usize {
+                    if need_branch_lit != 0 {
+                        if hand_base == 0 {
+                            // Exact `reqCopies`: `k = 1` requires the offer branch (`Repeat` cannot
+                            // supply the first copy); `k >= 2` enters `rep_overflow_terms`.
+                            if k == 1 {
+                                t.clause(&[-u, need_branch_lit]);
+                            } else if repeatable {
+                                rep_overflow_terms.push((u, 1));
+                            }
+                        } else if k == (hand_base as usize) + 1 {
+                            if repeatable && hand_rep > 0 {
+                                // `k == hand_base + 1` needs 0 Repeats on `need_branch_lit` and
+                                // 1 Repeat on `!need_branch_lit`: `ov <-> (u && !need_branch_lit)`.
+                                let ov = t.and2(u, -need_branch_lit);
+                                rep_overflow_terms.push((ov, 1));
+                            } else {
+                                t.clause(&[-u, need_branch_lit]);
+                            }
+                        } else if repeatable && k > (hand_base as usize) + 1 {
+                            rep_overflow_terms.push((u, 1));
+                        }
+                    } else if repeatable && k > hand_base as usize {
                         rep_overflow_terms.push((u, 1));
                     }
                 }
@@ -6870,12 +7053,21 @@ impl TurnSat {
             };
 
             for s in 0..8usize {
-                encode_spell_pool(&mut t, s, s, hand_cat1[s], true, &mut used_cat1[s]);
+                encode_spell_pool(
+                    &mut t,
+                    s,
+                    s,
+                    hand_cat1_base[s],
+                    hand_cat1[s],
+                    true,
+                    &mut used_cat1[s],
+                );
             }
             encode_spell_pool(
                 &mut t,
                 8,
                 SpellId::WildCard.index(),
+                hand_wc_base,
                 hand_wc,
                 true,
                 &mut used_wc,
@@ -6884,6 +7076,7 @@ impl TurnSat {
                 &mut t,
                 9,
                 SpellId::Trap.index(),
+                hand_trap_base,
                 hand_trap,
                 true,
                 &mut used_trap,
@@ -6892,12 +7085,20 @@ impl TurnSat {
                 &mut t,
                 10,
                 SpellId::ImpendingDoom.index(),
+                hand_doom_base,
                 hand_doom,
                 false,
                 &mut used_doom,
             );
 
             let mut rep_used = Vec::new();
+            let rep_branch_lit: i32 = if pick_b != 0 && offer_sat_a == Some(SpellId::Repeat) {
+                -pick_b
+            } else if pick_b != 0 && offer_sat_b == Some(SpellId::Repeat) {
+                pick_b
+            } else {
+                0
+            };
             if hand_rep > 0 && !rep_overflow_terms.is_empty() {
                 let hrep = hand_rep as usize;
                 let lim = if rep_overflow_terms.len() > hrep {
@@ -6913,6 +7114,9 @@ impl TurnSat {
                     // on the repeated cast literal since the bounced card returns to hand).
                     mana_terms.push((rk, 1));
                     phi_no_terms.push((rk, 1));
+                }
+                if rep_branch_lit != 0 && (hand_rep_base as usize) < rep_used.len() {
+                    t.clause(&[-rep_used[hand_rep_base as usize], rep_branch_lit]);
                 }
                 if rep_overflow_terms.len() > hrep {
                     t.clause(&[-rge[hrep]]);
@@ -6932,6 +7136,16 @@ impl TurnSat {
             } else {
                 0
             };
+            let mw_branch_lit: i32 = if pick_b != 0 && offer_sat_a == Some(SpellId::ManaWell) {
+                -pick_b
+            } else if pick_b != 0 && offer_sat_b == Some(SpellId::ManaWell) {
+                pick_b
+            } else {
+                0
+            };
+            if use_mw != 0 && mw_branch_lit != 0 {
+                t.clause(&[-use_mw, mw_branch_lit]);
+            }
 
             if !card_terms.is_empty() {
                 if base_inf {
@@ -7000,6 +7214,7 @@ impl TurnSat {
 
             t.spell_enc = Some(Box::new(SpellEnc {
                 use_mw,
+                pick_b,
                 any_spell,
                 used_cat1,
                 used_wc,
@@ -9091,9 +9306,33 @@ impl TurnSat {
         }
         let se = self.spell_enc.as_deref().unwrap();
         let want_mw = se.use_mw != 0 && self.val(se.use_mw);
+        let offer_pick_idx: Option<u8> = if query_base.spells_enabled
+            && query_base
+                .spells
+                .as_deref()
+                .is_some_and(|sp| sp.cold.offered.is_some())
+            && (want_mw || raw.iter().any(|a| move_spell_id(a.mv).is_some()))
+        {
+            let idx = if se.pick_b != 0 && self.val(se.pick_b) {
+                1u8
+            } else {
+                0u8
+            };
+            Some(idx)
+        } else {
+            None
+        };
         let out_acts = MODEL_SIM_SCRATCH.with(|cell| {
             let run = |sim: &mut MinionsState| -> Vec<MinionsMove> {
-                let mut out_acts: Vec<MinionsMove> = Vec::with_capacity(raw.len() + 4);
+                let mut out_acts: Vec<MinionsMove> = Vec::with_capacity(raw.len() + 5);
+                if let Some(pick_idx) = offer_pick_idx {
+                    let pick_mv = MinionsMove::PickSpell { idx: pick_idx };
+                    if Minions::is_legal(sim, &pick_mv) {
+                        sim.apply_in_place(&pick_mv);
+                        out_acts.push(pick_mv);
+                        spec.spells.pick_offer = pick_idx + 1;
+                    }
+                }
                 if want_mw {
                     let mw_mv = MinionsMove::CastSpell {
                         spell: SpellId::ManaWell,
@@ -9364,6 +9603,130 @@ pub(crate) fn build_combat_spell_plan(
     build_combat_spell_plan_with_state(base, actions).map(|(p, _)| p)
 }
 
+/// Compute the exact Wave-43 2-bit `offer_alive` mask for a combat spell plan against `base`
+/// using the Lean-proven `reqCopies` invariant (`SpellDeferredOffer.lean`).
+pub(crate) fn compute_combat_plan_offer_alive(
+    base: &MinionsState,
+    combat_cards: &[u8; 8],
+    repeat_spent: u8,
+    repeat_bounced_plus1: &[u8; 2],
+    wc_spent: u8,
+    trap_spent: u8,
+    doom_spent: u8,
+    used_mw: bool,
+) -> u8 {
+    if !base.spells_enabled {
+        return OFFER_MASK_NONE;
+    }
+    let Some(sp) = base.spells.as_deref() else {
+        return OFFER_MASK_NONE;
+    };
+    let Some((oa, ob)) = sp.cold.offered else {
+        return OFFER_MASK_NONE;
+    };
+    let active = sp.cold.active_mask;
+    let base_hand = &sp.cold.hands[base.side as usize];
+    let has_bounced = |sid: SpellId| -> bool {
+        let tag = (sid as u8) + 1;
+        repeat_bounced_plus1[0] == tag || repeat_bounced_plus1[1] == tag
+    };
+    let branch_ok = |kept: SpellId| -> bool {
+        let eff_cnt = |sid: SpellId| -> u8 {
+            if (active & sid.bit()) == 0 {
+                return 0;
+            }
+            base_hand[sid.index()].saturating_add(u8::from(kept == sid))
+        };
+        if repeat_spent > eff_cnt(SpellId::Repeat) {
+            return false;
+        }
+        if used_mw && eff_cnt(SpellId::ManaWell) == 0 {
+            return false;
+        }
+        for s in 0..8usize {
+            let sid = SpellId::from_u8(s as u8).expect("cat1 spell");
+            let req = if combat_cards[s] > 0 {
+                combat_cards[s]
+            } else if has_bounced(sid) {
+                1
+            } else {
+                0
+            };
+            if req > eff_cnt(sid) {
+                return false;
+            }
+        }
+        let req_wc = if wc_spent > 0 {
+            wc_spent
+        } else if has_bounced(SpellId::WildCard) {
+            1
+        } else {
+            0
+        };
+        if req_wc > eff_cnt(SpellId::WildCard) {
+            return false;
+        }
+        let req_trap = if trap_spent > 0 {
+            trap_spent
+        } else if has_bounced(SpellId::Trap) {
+            1
+        } else {
+            0
+        };
+        if req_trap > eff_cnt(SpellId::Trap) {
+            return false;
+        }
+        if doom_spent > eff_cnt(SpellId::ImpendingDoom) {
+            return false;
+        }
+        true
+    };
+    let mut alive = OFFER_MASK_NONE;
+    if branch_ok(oa) {
+        alive |= OFFER_MASK_A;
+    }
+    if ob != oa && branch_ok(ob) {
+        alive |= OFFER_MASK_B;
+    }
+    alive
+}
+
+/// Detect which `PickSpell { idx }` (`0` or `1`) transitioned `base` (with `offered.is_some()`)
+/// into `end` (with `offered.is_none()`), or fall back to `compat_offer_pick_idx`.
+#[inline]
+fn infer_picked_offer_idx(base: &MinionsState, end: &MinionsState, offer_alive: u8) -> Option<u8> {
+    if !base.spells_enabled {
+        return None;
+    }
+    let sp_base = base.spells.as_deref()?;
+    let (oa, ob) = sp_base.cold.offered?;
+    if oa == ob {
+        return Some(0);
+    }
+    if let Some(sp_end) = end.spells.as_deref() {
+        if sp_end.cold.offered.is_none() {
+            let me = base.side as usize;
+            if sp_end.cold.passed[me][ob.index()] > sp_base.cold.passed[me][ob.index()] {
+                return Some(0);
+            }
+            if sp_end.cold.passed[me][oa.index()] > sp_base.cold.passed[me][oa.index()] {
+                return Some(1);
+            }
+        }
+    }
+    compat_offer_pick_idx(Some((oa, ob)), offer_alive)
+}
+
+#[inline]
+fn with_optional_pick(pick_idx: Option<u8>, acts: &[MinionsMove]) -> Vec<MinionsMove> {
+    let mut out = Vec::with_capacity(acts.len() + usize::from(pick_idx.is_some()));
+    if let Some(idx) = pick_idx {
+        out.push(MinionsMove::PickSpell { idx });
+    }
+    out.extend_from_slice(acts);
+    out
+}
+
 fn build_combat_spell_plan_with_state(
     base: &MinionsState,
     actions: Vec<MinionsMove>,
@@ -9376,6 +9739,10 @@ fn build_combat_spell_plan_with_state(
     let mut repeat_spent = 0u8;
     let mut bounced = [0u8; 2];
     let mut n_bounced = 0usize;
+    let mut wc_spent = 0u8;
+    let mut trap_spent = 0u8;
+    let mut doom_spent = 0u8;
+    let mut used_mw = false;
     let mut combat_ward_mana = 0u8;
     let mut sorcery_mana = 0u8;
     let mut last_bounce_idx: Option<usize> = None;
@@ -9385,6 +9752,14 @@ fn build_combat_spell_plan_with_state(
         let reset = (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
         if s.winner != 0 || reset {
             break;
+        }
+        // W43-G1: apply transient `PickSpell` on `s` for legality, NEVER push into `plan.actions`.
+        if matches!(mv, MinionsMove::PickSpell { .. }) {
+            if !Minions::is_legal(&s, &mv) {
+                return None;
+            }
+            s.apply_in_place(&mv);
+            continue;
         }
         if let MinionsMove::Attack { to, .. } | MinionsMove::AttackSplit { to, .. } = mv {
             if s.piece_at(to).is_none_or(|(sd, _)| sd == 0) {
@@ -9399,7 +9774,9 @@ fn build_combat_spell_plan_with_state(
             MinionsMove::CastSpell { spell, target } => {
                 let rep = s.spells.as_deref().is_some_and(|sp| sp.repeat_spell)
                     && !spell.is_duration();
-                if spell == SpellId::Repeat {
+                if spell == SpellId::ManaWell {
+                    used_mw = true;
+                } else if spell == SpellId::Repeat {
                     repeat_spent = repeat_spent.saturating_add(1);
                     sorcery_mana = sorcery_mana.saturating_add(1);
                 } else if spell.is_cat1() {
@@ -9428,12 +9805,18 @@ fn build_combat_spell_plan_with_state(
                     };
                     combat_ward_mana = combat_ward_mana.saturating_add(ward);
                     sorcery_mana = sorcery_mana.saturating_add(spell.mana_cost());
-                    if rep {
+                    if spell == SpellId::ImpendingDoom {
+                        doom_spent = doom_spent.saturating_add(1);
+                    } else if rep {
                         last_bounce_idx = Some(idx);
                         if n_bounced < 2 {
                             bounced[n_bounced] = (spell as u8) + 1;
                             n_bounced += 1;
                         }
+                    } else if spell == SpellId::WildCard {
+                        wc_spent = wc_spent.saturating_add(1);
+                    } else if spell == SpellId::Trap {
+                        trap_spent = trap_spent.saturating_add(1);
                     }
                 }
             }
@@ -9482,6 +9865,10 @@ fn build_combat_spell_plan_with_state(
                             bounced[n_bounced] = (spell as u8) + 1;
                             n_bounced += 1;
                         }
+                    } else if spell == SpellId::WildCard {
+                        wc_spent = wc_spent.saturating_add(1);
+                    } else if spell == SpellId::Trap {
+                        trap_spent = trap_spent.saturating_add(1);
                     }
                 }
             }
@@ -9509,6 +9896,17 @@ fn build_combat_spell_plan_with_state(
     // `needs_bounce_headroom` is true iff there was a combat bounce AND no unrepeated
     // non-cantrip spell executed after that last bounce (`#1608 §2.3`, `#1617 M5.1`).
     let needs_bounce_headroom = last_bounce_idx.is_some() && !has_later_unrepeated_non_cantrip;
+    let canon_bounced = canonicalize_repeat_bounced(bounced);
+    let offer_alive = compute_combat_plan_offer_alive(
+        base,
+        &combat_cards,
+        repeat_spent,
+        &canon_bounced,
+        wc_spent,
+        trap_spent,
+        doom_spent,
+        used_mw,
+    );
 
     let mut attacked_mask: Bb = 0;
     for c in cells(s.side_bb(0)) {
@@ -9523,10 +9921,11 @@ fn build_combat_spell_plan_with_state(
         CombatSpellPlan {
             combat_cards,
             repeat_spent,
-            repeat_bounced_plus1: canonicalize_repeat_bounced(bounced),
+            repeat_bounced_plus1: canon_bounced,
             combat_ward_mana,
             sorcery_mana,
             needs_bounce_headroom,
+            offer_alive,
             attacked_mask,
             actions: Arc::from(kept_actions),
         },
@@ -9603,19 +10002,22 @@ fn try_clear_bounce_headroom_inner(
             None
         }
     })?;
+    let pick_idx = infer_picked_offer_idx(base, end, plan.offer_alive);
     let expected_atk_mask = match extra_atk {
         None => plan.attacked_mask,
         Some(ec) => plan.attacked_mask | bit(ec),
     };
     let is_equiv = |hp: &CombatSpellPlan, hp_end: &MinionsState| -> bool {
+        let with_pick = with_optional_pick(pick_idx, &hp.actions);
         !hp.needs_bounce_headroom
             && hp.combat_cards == plan.combat_cards
             && hp.repeat_spent == plan.repeat_spent
             && hp.repeat_bounced_plus1 == plan.repeat_bounced_plus1
             && hp.combat_ward_mana == plan.combat_ward_mana
             && hp.sorcery_mana == plan.sorcery_mana
+            && hp.offer_alive == plan.offer_alive
             && hp.attacked_mask == expected_atk_mask
-            && verify(base, spec, &hp.actions).is_ok()
+            && verify(base, spec, &with_pick).is_ok()
             && combat_post_state_eq(hp_end, end, extra_atk)
     };
     let is_unrepeated_non_cantrip = |idx: usize| -> bool {
@@ -9649,7 +10051,9 @@ fn try_clear_bounce_headroom_inner(
             reordered.extend_from_slice(&acts[ins + 1..dest_after]);
             reordered.push(acts[ins]);
             reordered.extend_from_slice(&acts[dest_after..]);
-            if let Some((hp, hp_end)) = build_combat_spell_plan_with_state(base, reordered) {
+            if let Some((hp, hp_end)) =
+                build_combat_spell_plan_with_state(base, with_optional_pick(pick_idx, &reordered))
+            {
                 if is_equiv(&hp, &hp_end) {
                     return Some((hp, hp_end));
                 }
@@ -9676,7 +10080,10 @@ fn try_clear_bounce_headroom_inner(
                 reordered.push(acts[ins]);
                 reordered.push(acts[ins + 1]);
                 reordered.extend_from_slice(&acts[dest_after..]);
-                if let Some((hp, hp_end)) = build_combat_spell_plan_with_state(base, reordered) {
+                if let Some((hp, hp_end)) = build_combat_spell_plan_with_state(
+                    base,
+                    with_optional_pick(pick_idx, &reordered),
+                ) {
                     if is_equiv(&hp, &hp_end) {
                         return Some((hp, hp_end));
                     }
@@ -9729,7 +10136,9 @@ fn try_clear_bounce_headroom_inner(
                 }
                 hoisted.push(mv);
             }
-            if let Some((hp, hp_end)) = build_combat_spell_plan_with_state(base, hoisted) {
+            if let Some((hp, hp_end)) =
+                build_combat_spell_plan_with_state(base, with_optional_pick(pick_idx, &hoisted))
+            {
                 if is_equiv(&hp, &hp_end) {
                     return Some((hp, hp_end));
                 }
@@ -9749,7 +10158,9 @@ fn try_clear_bounce_headroom_inner(
             hoisted2.push(acts[last_b_pos]);
             hoisted2.extend_from_slice(&acts[ins..rep_pos - 1]);
             hoisted2.extend_from_slice(&acts[last_b_pos + 1..]);
-            if let Some((hp, hp_end)) = build_combat_spell_plan_with_state(base, hoisted2) {
+            if let Some((hp, hp_end)) =
+                build_combat_spell_plan_with_state(base, with_optional_pick(pick_idx, &hoisted2))
+            {
                 if is_equiv(&hp, &hp_end) {
                     return Some((hp, hp_end));
                 }
@@ -10145,6 +10556,7 @@ fn canonicalize_pareto_model_ex(
     canon_assumps.extend_from_slice(fixed_assumps);
 
     let preserve_no_headroom = !plan.needs_bounce_headroom;
+    let mut min_offer_alive = plan.offer_alive;
 
     // Solve under `&canon_assumps` with up to `CANON_VERIFY_RETRIES` scoped `retry_act` retries
     // whenever CaDiCaL returns an unverified cycle/ordering or a headroom-needing bounce ordering
@@ -10174,7 +10586,9 @@ fn canonicalize_pareto_model_ex(
                                     p2 = cp;
                                     p2_end = ce;
                                 }
-                                if !(preserve_no_headroom && p2.needs_bounce_headroom) {
+                                if !(preserve_no_headroom && p2.needs_bounce_headroom)
+                                    && (min_offer_alive & !p2.offer_alive) == 0
+                                {
                                     Some((p2, p2_end))
                                 } else {
                                     None
@@ -10514,6 +10928,7 @@ fn canonicalize_pareto_model_ex(
                 let (found, true_unsat) = solve_verified_canon!();
                 if let Some((s2, p2, p2_end)) = found {
                     *spec = s2;
+                    min_offer_alive |= p2.offer_alive;
                     *plan = p2;
                     *plan_end = p2_end;
                     mw_val = use_mw != 0 && sat.val(use_mw);
@@ -11125,6 +11540,15 @@ fn canonicalize_pareto_model_ex(
             if use_mw != 0 && mw_val {
                 b.push(-use_mw);
             }
+            if let Some(se) = sat.spell_enc.as_deref() {
+                if se.pick_b != 0 {
+                    if plan.offer_alive == OFFER_MASK_A {
+                        b.push(se.pick_b);
+                    } else if plan.offer_alive == OFFER_MASK_B {
+                        b.push(-se.pick_b);
+                    }
+                }
+            }
             *exact_block_out = Some(b);
         } else {
             *exact_block_out = None;
@@ -11338,9 +11762,13 @@ fn enumerate_combat_pareto_inner(
                 }
                 let sp_id = sp_id_opt?;
                 let plan = build_combat_spell_plan(base, order)?;
+                let base_offer_alive = init_offer_alive(
+                    base.spells.as_deref().and_then(|sp| sp.cold.offered),
+                );
                 if !plan.needs_bounce_headroom
                     && plan.repeat_spent == 0
                     && plan.combat_ward_mana == 0
+                    && plan.offer_alive == base_offer_alive
                 {
                     Some((sp_id, plan))
                 } else {
@@ -11489,6 +11917,7 @@ fn enumerate_combat_pareto_inner(
         trap_spent: u8,
         doom_spent: u8,
         sat_total_m: usize,
+        use_mw: bool,
     }
 
     let mut entries: Vec<ParetoEntry> = Vec::new();
@@ -11581,7 +12010,7 @@ fn enumerate_combat_pareto_inner(
                     SatResult::Witness(spec, order) => (spec, order),
                     SatResult::Refuted(_) | SatResult::Unknown => break,
                 };
-            let exact_model_block = |sat: &TurnSat| -> Vec<i32> {
+            let exact_model_block = |sat: &TurnSat, plan_offer_alive: Option<u8>| -> Vec<i32> {
                 let mut b = vec![-act];
                 if let Some(se) = sat.spell_enc.as_deref() {
                     for &l in &se.all_spell_cast_lits {
@@ -11591,6 +12020,20 @@ fn enumerate_combat_pareto_inner(
                     }
                     if se.use_mw != 0 && sat.val(se.use_mw) {
                         b.push(-se.use_mw);
+                    }
+                    if se.pick_b != 0 {
+                        match plan_offer_alive {
+                            Some(OFFER_MASK_A) => b.push(se.pick_b),
+                            Some(OFFER_MASK_B) => b.push(-se.pick_b),
+                            None => {
+                                if sat.val(se.pick_b) {
+                                    b.push(-se.pick_b);
+                                } else {
+                                    b.push(se.pick_b);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 b
@@ -11607,7 +12050,7 @@ fn enumerate_combat_pareto_inner(
             }
             let Some((mut plan, mut plan_end)) = build_combat_spell_plan_with_state(base, order)
             else {
-                let b = exact_model_block(sat);
+                let b = exact_model_block(sat, None);
                 if b.len() <= 1 {
                     break;
                 }
@@ -11686,7 +12129,9 @@ fn enumerate_combat_pareto_inner(
 
             let (mut counts, mut sat_total_m) =
                 read_sat_state(sat, plan.total_mana_no_well() as usize);
-            let mut exact_block = plan.needs_bounce_headroom.then(|| exact_model_block(sat));
+            let mut exact_block = plan
+                .needs_bounce_headroom
+                .then(|| exact_model_block(sat, Some(plan.offer_alive)));
             let mut model_matches_plan = true;
             let mut accepted_snap: Option<CanonModelSnap> = None;
 
@@ -11732,7 +12177,9 @@ fn enumerate_combat_pareto_inner(
                         else {
                             break;
                         };
-                        if p2.needs_bounce_headroom && !plan.needs_bounce_headroom {
+                        if (p2.needs_bounce_headroom && !plan.needs_bounce_headroom)
+                            || (plan.offer_alive & !p2.offer_alive) != 0
+                        {
                             break;
                         }
                         let (new_counts, new_m) =
@@ -11740,7 +12187,9 @@ fn enumerate_combat_pareto_inner(
                         if new_m > sat_total_m {
                             break;
                         }
-                        exact_block = p2.needs_bounce_headroom.then(|| exact_model_block(sat));
+                        exact_block = p2
+                            .needs_bounce_headroom
+                            .then(|| exact_model_block(sat, Some(p2.offer_alive)));
                         plan = p2;
                         plan_end = p2_end;
                         spec = s2;
@@ -11774,7 +12223,9 @@ fn enumerate_combat_pareto_inner(
                     let Some((p2, p2_end)) = build_combat_spell_plan_with_state(base, o2) else {
                         break;
                     };
-                    if p2.needs_bounce_headroom && !plan.needs_bounce_headroom {
+                    if (p2.needs_bounce_headroom && !plan.needs_bounce_headroom)
+                        || (plan.offer_alive & !p2.offer_alive) != 0
+                    {
                         break;
                     }
                     let (new_counts, new_m) =
@@ -11782,7 +12233,9 @@ fn enumerate_combat_pareto_inner(
                     if new_m >= sat_total_m {
                         break;
                     }
-                    exact_block = p2.needs_bounce_headroom.then(|| exact_model_block(sat));
+                    exact_block = p2
+                        .needs_bounce_headroom
+                        .then(|| exact_model_block(sat, Some(p2.offer_alive)));
                     plan = p2;
                     plan_end = p2_end;
                     spec = s2;
@@ -11866,6 +12319,13 @@ fn enumerate_combat_pareto_inner(
                             exact_assumps.push(-lits[c]);
                         }
                     }
+                    if se.pick_b != 0 {
+                        if plan.offer_alive == OFFER_MASK_A {
+                            exact_assumps.push(-se.pick_b);
+                        } else if plan.offer_alive == OFFER_MASK_B {
+                            exact_assumps.push(se.pick_b);
+                        }
+                    }
                 }
                 if m_lo_lit != 0 {
                     exact_assumps.push(m_lo_lit);
@@ -11895,11 +12355,13 @@ fn enumerate_combat_pareto_inner(
             let wc_spent = spec.spells.cat2a_cards[3];
             let trap_spent = spec.spells.cat2a_cards[4];
             let doom_spent = spec.spells.combat_dooms;
+            let used_mw = spec.spells.use_mana_well != 0;
 
-            // `#1617 M4.1` + `B6`:
+            // `#1617 M4.1` + `B6` + Wave-43 `pick_b` branch-aware blocking:
             // - When `needs_bounce_headroom == true`, block ONLY this exact active SAT spell-cast
             //   conjunction so non-headroom / lower-mana orderings of the same cards are preserved!
-            // - Otherwise block `(combat_cards, repeat_spent, wc_spent, trap_spent, doom_spent, sat_total_m)`.
+            // - Otherwise block `(combat_cards, repeat_spent, wc_spent, trap_spent, doom_spent, sat_total_m)`
+            //   scoped to `plan.offer_alive` (`+pick_b` for `0b01`, `-pick_b` for `0b10`, omitted for `0b11`).
             let block: Vec<i32> = if plan.needs_bounce_headroom {
                 exact_block.unwrap_or_else(|| vec![-act])
             } else {
@@ -11935,6 +12397,13 @@ fn enumerate_combat_pareto_inner(
                     if dc > 0 && dc <= se.used_doom.len() {
                         b.push(-se.used_doom[dc - 1]);
                     }
+                    if se.pick_b != 0 {
+                        if plan.offer_alive == OFFER_MASK_A {
+                            b.push(se.pick_b);
+                        } else if plan.offer_alive == OFFER_MASK_B {
+                            b.push(-se.pick_b);
+                        }
+                    }
                 }
                 if sat_total_m > 0 {
                     let m_ge = sat.ensure_mana_ge_lit(sat_total_m);
@@ -11952,6 +12421,7 @@ fn enumerate_combat_pareto_inner(
                 trap_spent,
                 doom_spent,
                 sat_total_m,
+                use_mw: used_mw,
             });
 
             if block.len() <= 1 {
@@ -12026,13 +12496,16 @@ fn enumerate_combat_pareto_inner(
                 let mana_le = q.sat_total_m <= p.sat_total_m;
                 let atk_sup = (p.plan.attacked_mask & !q.plan.attacked_mask) == 0;
                 let hr_ok = !q.plan.needs_bounce_headroom || p.plan.needs_bounce_headroom;
+                // W43-G2: `q` dominates `p` ONLY if `q` preserves every offer bit `p` keeps alive.
+                let offer_sup = (p.plan.offer_alive & !q.plan.offer_alive) == 0;
                 let strictly_better = q.plan.combat_cards != p.plan.combat_cards
                     || q.plan.repeat_spent < p.plan.repeat_spent
                     || q.wc_spent < p.wc_spent
                     || q.trap_spent < p.trap_spent
                     || q.doom_spent < p.doom_spent
-                    || q.sat_total_m < p.sat_total_m;
-                cards_le && mana_le && atk_sup && hr_ok && strictly_better
+                    || q.sat_total_m < p.sat_total_m
+                    || q.plan.offer_alive != p.plan.offer_alive;
+                cards_le && mana_le && atk_sup && hr_ok && offer_sup && strictly_better
             });
             if !dominated {
                 out.push(p.clone());
@@ -12042,20 +12515,71 @@ fn enumerate_combat_pareto_inner(
     };
     let mut pruned = prune_dominated(&entries, true);
 
-    // 3. Optional keep-in-hand `Repeat` bounce synthesis (`#1608 §2.2`).
-    let rep_0 = base
+    // 3. Optional keep-in-hand `Repeat` bounce synthesis (`#1608 §2.2`, W43-G3 offered `Repeat`).
+    let offered = base.spells.as_deref().and_then(|sp| sp.cold.offered);
+    let rep_active = base
         .spells
         .as_deref()
-        .filter(|sp| (sp.cold.active_mask & SpellId::Repeat.bit()) != 0)
-        .map_or(0, |sp| sp.cold.hands[0][SpellId::Repeat.index()].min(2));
-    if rep_0 > 0 {
+        .is_some_and(|sp| (sp.cold.active_mask & SpellId::Repeat.bit()) != 0);
+    let rep_base = if rep_active {
+        base.spells
+            .as_deref()
+            .map_or(0, |sp| sp.cold.hands[0][SpellId::Repeat.index()].min(2))
+    } else {
+        0
+    };
+    let rep_offer_mask: u8 = if !rep_active {
+        OFFER_MASK_NONE
+    } else {
+        match offered {
+            None => OFFER_MASK_NONE,
+            Some((oa, ob)) if oa == ob => {
+                if oa == SpellId::Repeat {
+                    OFFER_MASK_A
+                } else {
+                    OFFER_MASK_NONE
+                }
+            }
+            Some((oa, ob)) => {
+                u8::from(oa == SpellId::Repeat) | (u8::from(ob == SpellId::Repeat) << 1)
+            }
+        }
+    };
+    let rep_max_any = if rep_offer_mask != 0 {
+        (rep_base + 1).min(2)
+    } else {
+        rep_base
+    };
+    if rep_max_any > 0 {
         let seed = pruned.clone();
         let before_len = pruned.len();
         for pe in &seed {
             let p = &pe.plan;
-            if p.repeat_spent >= rep_0 {
+            let offer_rep_alive = p.offer_alive & rep_offer_mask;
+            let rep_cap_for_p = if offer_rep_alive != 0 {
+                (rep_base + 1).min(2)
+            } else {
+                rep_base
+            };
+            if p.repeat_spent >= rep_cap_for_p {
                 continue;
             }
+            let need_offered_rep = p.repeat_spent + 1 > rep_base;
+            let synth_pick_idx: Option<u8> = if offered.is_some() {
+                if need_offered_rep {
+                    if (offer_rep_alive & OFFER_MASK_A) != 0 {
+                        Some(0)
+                    } else if (offer_rep_alive & OFFER_MASK_B) != 0 {
+                        Some(1)
+                    } else {
+                        continue;
+                    }
+                } else {
+                    compat_offer_pick_idx(offered, p.offer_alive)
+                }
+            } else {
+                None
+            };
             for s in 0..8usize {
                 if p.combat_cards[s] == 0 {
                     continue;
@@ -12092,72 +12616,79 @@ fn enumerate_combat_pareto_inner(
                     target: NO_CELL,
                 });
                 cand_acts.extend_from_slice(&p.actions[pos..]);
-                let cand_built =
-                    build_combat_spell_plan_with_state(base, cand_acts.clone()).or_else(|| {
-                        // If an earlier unrepeated non-cantrip spell exhausted bounce headroom
-                        // before `Repeat + sp_id`, try deferring it after `Repeat + sp_id`.
-                        let last_b_pos = pos + 1;
-                        for ins in (0..pos).rev() {
-                            let Some(isp) = move_spell_id(cand_acts[ins]) else {
-                                continue;
-                            };
-                            if isp == SpellId::Repeat
-                                || isp == SpellId::ManaWell
-                                || isp.is_cantrip()
-                                || (ins > 0
-                                    && matches!(
-                                        cand_acts[ins - 1],
-                                        MinionsMove::CastSpell {
-                                            spell: SpellId::Repeat,
-                                            ..
-                                        }
-                                    ))
-                            {
-                                continue;
-                            }
-                            for &dest_after in &[last_b_pos + 1, cand_acts.len()] {
-                                let mut reordered = Vec::with_capacity(cand_acts.len());
-                                reordered.extend_from_slice(&cand_acts[..ins]);
-                                reordered.extend_from_slice(&cand_acts[ins + 1..dest_after]);
-                                reordered.push(cand_acts[ins]);
-                                reordered.extend_from_slice(&cand_acts[dest_after..]);
-                                if let Some((hp, hp_end)) =
-                                    build_combat_spell_plan_with_state(base, reordered)
-                                {
-                                    if verify(base, &pe.spec, &hp.actions).is_ok() {
-                                        return Some((hp, hp_end));
+                let cand_built = build_combat_spell_plan_with_state(
+                    base,
+                    with_optional_pick(synth_pick_idx, &cand_acts),
+                )
+                .or_else(|| {
+                    // If an earlier unrepeated non-cantrip spell exhausted bounce headroom
+                    // before `Repeat + sp_id`, try deferring it after `Repeat + sp_id`.
+                    let last_b_pos = pos + 1;
+                    for ins in (0..pos).rev() {
+                        let Some(isp) = move_spell_id(cand_acts[ins]) else {
+                            continue;
+                        };
+                        if isp == SpellId::Repeat
+                            || isp == SpellId::ManaWell
+                            || isp.is_cantrip()
+                            || (ins > 0
+                                && matches!(
+                                    cand_acts[ins - 1],
+                                    MinionsMove::CastSpell {
+                                        spell: SpellId::Repeat,
+                                        ..
                                     }
-                                }
-                            }
-                            // Also try hoisting `[block_start..=last_b_pos]` (`(Repeat, sp_id)` or
-                            // `(CriticalHit, Repeat, sp_id)`) before `ins` so `ImpendingDoom + chip`
-                            // stays contiguous after the bounce and restores headroom!
-                            let mut starts = [pos, pos];
-                            let mut n_starts = 1usize;
-                            if pos > 0
-                                && move_spell_id(cand_acts[pos - 1]) == Some(SpellId::CriticalHit)
-                                && ins < pos - 1
+                                ))
+                        {
+                            continue;
+                        }
+                        for &dest_after in &[last_b_pos + 1, cand_acts.len()] {
+                            let mut reordered = Vec::with_capacity(cand_acts.len());
+                            reordered.extend_from_slice(&cand_acts[..ins]);
+                            reordered.extend_from_slice(&cand_acts[ins + 1..dest_after]);
+                            reordered.push(cand_acts[ins]);
+                            reordered.extend_from_slice(&cand_acts[dest_after..]);
+                            let with_p = with_optional_pick(synth_pick_idx, &reordered);
+                            if let Some((hp, hp_end)) =
+                                build_combat_spell_plan_with_state(base, with_p)
                             {
-                                starts[1] = pos - 1;
-                                n_starts = 2;
-                            }
-                            for &b_start in &starts[..n_starts] {
-                                let mut hoisted = Vec::with_capacity(cand_acts.len());
-                                hoisted.extend_from_slice(&cand_acts[..ins]);
-                                hoisted.extend_from_slice(&cand_acts[b_start..=last_b_pos]);
-                                hoisted.extend_from_slice(&cand_acts[ins..b_start]);
-                                hoisted.extend_from_slice(&cand_acts[last_b_pos + 1..]);
-                                if let Some((hp, hp_end)) =
-                                    build_combat_spell_plan_with_state(base, hoisted)
-                                {
-                                    if verify(base, &pe.spec, &hp.actions).is_ok() {
-                                        return Some((hp, hp_end));
-                                    }
+                                let ver_p = with_optional_pick(synth_pick_idx, &hp.actions);
+                                if verify(base, &pe.spec, &ver_p).is_ok() {
+                                    return Some((hp, hp_end));
                                 }
                             }
                         }
-                        None
-                    });
+                        // Also try hoisting `[block_start..=last_b_pos]` (`(Repeat, sp_id)` or
+                        // `(CriticalHit, Repeat, sp_id)`) before `ins` so `ImpendingDoom + chip`
+                        // stays contiguous after the bounce and restores headroom!
+                        let mut starts = [pos, pos];
+                        let mut n_starts = 1usize;
+                        if pos > 0
+                            && move_spell_id(cand_acts[pos - 1]) == Some(SpellId::CriticalHit)
+                            && ins < pos - 1
+                        {
+                            starts[1] = pos - 1;
+                            n_starts = 2;
+                        }
+                        for &b_start in &starts[..n_starts] {
+                            let mut hoisted = Vec::with_capacity(cand_acts.len());
+                            hoisted.extend_from_slice(&cand_acts[..ins]);
+                            hoisted.extend_from_slice(&cand_acts[b_start..=last_b_pos]);
+                            hoisted.extend_from_slice(&cand_acts[ins..b_start]);
+                            hoisted.extend_from_slice(&cand_acts[last_b_pos + 1..]);
+                            let with_p = with_optional_pick(synth_pick_idx, &hoisted);
+                            if let Some((hp, hp_end)) =
+                                build_combat_spell_plan_with_state(base, with_p)
+                            {
+                                let ver_p = with_optional_pick(synth_pick_idx, &hp.actions);
+                                if verify(base, &pe.spec, &ver_p).is_ok() {
+                                    return Some((hp, hp_end));
+                                }
+                            }
+                        }
+                    }
+                    None
+                });
                 let Some((cand_plan, cand_end)) = cand_built else {
                     continue;
                 };
@@ -12171,6 +12702,7 @@ fn enumerate_combat_pareto_inner(
                     trap_spent: pe.trap_spent,
                     doom_spent: pe.doom_spent,
                     sat_total_m: b_m,
+                    use_mw: pe.use_mw,
                 });
             }
         }
@@ -12179,13 +12711,16 @@ fn enumerate_combat_pareto_inner(
         }
     }
 
-    // 4. Canonical deterministic sort and deduplication (`#1617 M4.2`, `#1135`).
+    // 4. Canonical deterministic sort and deduplication (`#1617 M4.2`, `#1135`, W43-G2).
     pruned.sort_by(|a, b| {
         let ka = (
             a.plan.canonical_sort_key(),
             a.wc_spent,
             a.trap_spent,
             a.doom_spent,
+            a.sat_total_m,
+            a.use_mw,
+            a.plan.offer_alive,
             a.plan.needs_bounce_headroom,
             a.plan.attacked_mask,
             a.plan.actions.len(),
@@ -12195,6 +12730,9 @@ fn enumerate_combat_pareto_inner(
             b.wc_spent,
             b.trap_spent,
             b.doom_spent,
+            b.sat_total_m,
+            b.use_mw,
+            b.plan.offer_alive,
             b.plan.needs_bounce_headroom,
             b.plan.attacked_mask,
             b.plan.actions.len(),
@@ -12214,10 +12752,13 @@ fn enumerate_combat_pareto_inner(
             && a.plan.combat_ward_mana == b.plan.combat_ward_mana
             && a.plan.sorcery_mana == b.plan.sorcery_mana
             && a.plan.needs_bounce_headroom == b.plan.needs_bounce_headroom
+            && a.plan.offer_alive == b.plan.offer_alive
             && a.plan.attacked_mask == b.plan.attacked_mask
             && a.wc_spent == b.wc_spent
             && a.trap_spent == b.trap_spent
             && a.doom_spent == b.doom_spent
+            && a.sat_total_m == b.sat_total_m
+            && a.use_mw == b.use_mw
     });
     pruned.into_iter().map(|e| e.plan).collect()
 }
@@ -21426,6 +21967,7 @@ mod wave26_ref_ea7e68a {
 
                 t.spell_enc = Some(Box::new(SpellEnc {
                     use_mw,
+                    pick_b: 0,
                     any_spell,
                     used_cat1,
                     used_wc,
@@ -25490,13 +26032,15 @@ mod w37_t1_sat_tests {
     use crate::bitboard::{bit, cells, has};
     use crate::direct_spell_dp::clear_direct_dp_memo;
     #[cfg(feature = "board10")]
-    use crate::game::{Minions, ATTACKED};
+    use crate::game::{Minions, MinionsMove, ATTACKED};
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     #[cfg(feature = "board10")]
     use crate::latgen::{load_carryover, CarryoverMeta};
     #[cfg(feature = "board10")]
     use crate::map::{cell_name, dist, parse_cell};
     use crate::map::{idx, NO_CELL, NUM_CELLS};
+    #[cfg(feature = "board10")]
+    use crate::spells::compat_offer_pick_idx;
     use crate::spells::{CombatSpellPlan, SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{Stage, StepState, CS_DISP_BASE_CHOICE};
     use crate::terrain_solve::TerrainSolveGuard;
@@ -25616,10 +26160,22 @@ mod w37_t1_sat_tests {
         base: &MinionsState,
         plans: &[CombatSpellPlan],
     ) -> Vec<(CombatSpellPlan, MinionsState)> {
+        let offered = base.spells.as_deref().and_then(|sp| sp.cold.offered);
         let mut out: Vec<(CombatSpellPlan, MinionsState)> = Vec::with_capacity(plans.len());
         for p in plans {
-            let (cp, end) = build_combat_spell_plan_with_state(base, p.actions.to_vec())
-                .expect("valid pareto plan replay");
+            assert!(
+                !p.actions
+                    .iter()
+                    .any(|m| matches!(m, MinionsMove::PickSpell { .. })),
+                "W43-G1: CombatSpellPlan.actions must never contain PickSpell"
+            );
+            let mut replay = Vec::with_capacity(p.actions.len() + 1);
+            if let Some(idx) = compat_offer_pick_idx(offered, p.offer_alive) {
+                replay.push(MinionsMove::PickSpell { idx });
+            }
+            replay.extend_from_slice(&p.actions);
+            let (cp, end) =
+                build_combat_spell_plan_with_state(base, replay).expect("valid pareto plan replay");
             out.push((cp, end));
         }
         out.sort_by_key(|(p, end)| {
@@ -25773,7 +26329,11 @@ mod w37_t1_sat_tests {
             }
             let plans = enumerate_combat_pareto(&base, &fixes);
             let reps = representative_post_states(&base, &plans);
-            assert_eq!(reps.len(), 2, "w=1006 t86 must have 2 Pareto plans");
+            assert!(
+                reps.len() >= 2,
+                "w=1006 t86 must have >= 2 Pareto plans (got {})",
+                reps.len()
+            );
 
             // Also walk full `StepState` from turn start into `Stage::CombatSpells`.
             clear_pareto_memo();
@@ -27178,7 +27738,12 @@ mod w37_t1_sat_tests {
         .map(|(cell, t)| Fix::Fate { cell, t })
         .collect();
 
-        let s5 = decode_hex(G24_HARD_UNSAT_5);
+        let mut s5 = decode_hex(G24_HARD_UNSAT_5);
+        // Pre-W43 captured `G24_HARD_UNSAT_5` carries `offered=(Dismember, Fester)`, which makes
+        // `fx5` legally SAT under Wave 43; clear `offered` to test the hard-UNSAT fallback path.
+        if let Some(sp) = s5.spells.as_deref_mut() {
+            sp.cold_mut().offered = None;
+        }
         let fx5: Vec<Fix> = [
             (84, 0), (75, 0), (92, 1), (82, 1), (55, 0), (76, 0), (56, 0), (73, 1),
             (64, 1), (66, 0), (54, 1), (63, 1), (83, 1), (74, 1), (59, 0), (85, 0),

@@ -190,9 +190,36 @@ impl CombatSpellCap {
         if (active & SpellId::ManaWell.bit()) != 0 {
             c.hand_mw = hand[SpellId::ManaWell.index()];
         }
+        // Wave 43: optimistically include start-of-turn playable offer (`+1` copy of `a`, `+1` of
+        // `b` if `b != a`, and `h0 + 1`) so combat/disp/doom pruning never falsely rejects a move
+        // that uses the offered card.
+        if let Some((a, b)) = sp.cold.offered {
+            let mut add_offer_card = |spell: SpellId| {
+                if (active & spell.bit()) == 0 {
+                    return;
+                }
+                let si = spell.index();
+                if si < 8 {
+                    c.hand_cat1[si] = c.hand_cat1[si].saturating_add(1);
+                } else if si >= SpellId::Stumble.index() && si < SpellId::Stumble.index() + 5 {
+                    let k = si - SpellId::Stumble.index();
+                    c.hand_cat2a[k] = c.hand_cat2a[k].saturating_add(1);
+                } else if spell == SpellId::ImpendingDoom {
+                    c.hand_doom = c.hand_doom.saturating_add(1);
+                } else if spell == SpellId::Repeat {
+                    c.hand_rep = c.hand_rep.saturating_add(1).min(2);
+                } else if spell == SpellId::ManaWell {
+                    c.hand_mw = c.hand_mw.saturating_add(1);
+                }
+            };
+            add_offer_card(a);
+            if b != a {
+                add_offer_card(b);
+            }
+        }
         c.repeat_armed = sp.repeat_spell;
         c.m0 = i32::from(sp.mana);
-        c.h0 = i32::from(sp.cold.hand_size(base.side));
+        c.h0 = i32::from(sp.cold.hand_size(base.side)) + i32::from(sp.cold.offered.is_some());
         c
     }
 

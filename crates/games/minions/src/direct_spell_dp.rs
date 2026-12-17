@@ -1727,7 +1727,111 @@ fn try_solve_direct_inner_opts_with_key(
     (outcome, memo_key)
 }
 
+#[inline]
+fn union_fix_cores(mut a: Vec<Fix>, b: Vec<Fix>) -> Vec<Fix> {
+    for f in b {
+        if !a.contains(&f) {
+            a.push(f);
+        }
+    }
+    a
+}
+
 fn try_solve_direct_inner_uncached(
+    base: &MinionsState,
+    fixes: &[Fix],
+    allow_disp_witness: bool,
+    count_static_bypass: bool,
+    clearable_masks: u16,
+) -> DirectInnerOutcome {
+    // Wave 43: deferred start-of-turn 1-of-2 offer handling (0 extra work when `<= 1` card touches
+    // combat/disp/terrain; exact 2-way branch check only when both distinct offers touch).
+    if let Some(sp) = base.spells.as_deref() {
+        if let Some((oa, ob)) = sp.cold.offered {
+            let active = sp.cold.active_mask;
+            let has_terrain = !in_terrain_solve() && base.has_any_terrain_or_blockade();
+            let touches = |s: SpellId| -> bool {
+                if (active & s.bit()) == 0 {
+                    return false;
+                }
+                s.index() <= 13
+                    || s == SpellId::ManaWell
+                    || s == SpellId::Repeat
+                    || (has_terrain && (14..=19).contains(&s.index()))
+            };
+            let ta = touches(oa);
+            let tb = oa != ob && touches(ob);
+            let run_branch = |pick_idx: u8| -> DirectInnerOutcome {
+                let mut sb = base.clone();
+                sb.apply_in_place(&MinionsMove::PickSpell { idx: pick_idx });
+                let cm_b = if has_terrain {
+                    TerrainClearInfo::compute(&sb).clearable_masks
+                } else {
+                    clearable_masks
+                };
+                match try_solve_direct_inner_uncached_no_offer(
+                    &sb,
+                    fixes,
+                    allow_disp_witness,
+                    count_static_bypass,
+                    cm_b,
+                ) {
+                    DirectInnerOutcome::Witness(mut spec, mut acts) => {
+                        let uses_spell = acts.iter().any(|m| {
+                            matches!(
+                                m,
+                                MinionsMove::CastSpell { .. }
+                                    | MinionsMove::CastSpell2 { .. }
+                                    | MinionsMove::CastSpell3 { .. }
+                            )
+                        });
+                        if uses_spell {
+                            acts.insert(0, MinionsMove::PickSpell { idx: pick_idx });
+                            spec.spells.pick_offer = pick_idx + 1;
+                        }
+                        DirectInnerOutcome::Witness(spec, acts)
+                    }
+                    other => other,
+                }
+            };
+            if ta && tb {
+                let ra = run_branch(0);
+                if matches!(ra, DirectInnerOutcome::Witness(..)) {
+                    return ra;
+                }
+                let rb = run_branch(1);
+                if matches!(rb, DirectInnerOutcome::Witness(..)) {
+                    return rb;
+                }
+                return match (ra, rb) {
+                    (DirectInnerOutcome::RefutedFull(ca), DirectInnerOutcome::RefutedFull(cb)) => {
+                        DirectInnerOutcome::RefutedFull(union_fix_cores(ca, cb))
+                    }
+                    (
+                        DirectInnerOutcome::RefutedFull(ca)
+                        | DirectInnerOutcome::RefutedStaticZeroDisp(ca),
+                        DirectInnerOutcome::RefutedFull(cb)
+                        | DirectInnerOutcome::RefutedStaticZeroDisp(cb),
+                    ) => DirectInnerOutcome::RefutedStaticZeroDisp(union_fix_cores(ca, cb)),
+                    _ => DirectInnerOutcome::EscalateToSat,
+                };
+            }
+            if !ta && tb {
+                return run_branch(1);
+            }
+            return run_branch(0);
+        }
+    }
+    try_solve_direct_inner_uncached_no_offer(
+        base,
+        fixes,
+        allow_disp_witness,
+        count_static_bypass,
+        clearable_masks,
+    )
+}
+
+fn try_solve_direct_inner_uncached_no_offer(
     base: &MinionsState,
     fixes: &[Fix],
     allow_disp_witness: bool,

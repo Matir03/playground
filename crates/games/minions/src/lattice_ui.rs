@@ -70,7 +70,7 @@ use crate::bitboard::{bit, cells};
 use crate::game::{encode_cell, ADJ_WINDOW};
 use crate::game::{
     Minions, MinionsMove, MinionsState, ATTACKED, BID_MAX, BID_MIN, EXHAUSTED, MAX_TURNS, MOVED,
-    PHASE_ATTACK, PHASE_SETTLE, PHASE_SPAWN,
+    PHASE_ATTACK, PHASE_SPAWN,
 };
 use crate::latgen::load_pool;
 #[cfg(test)]
@@ -1865,7 +1865,6 @@ fn phase_name(phase: u8) -> &'static str {
     match phase {
         PHASE_ATTACK => "attack",
         PHASE_SPAWN => "spawn",
-        PHASE_SETTLE => "settle",
         _ => "unknown",
     }
 }
@@ -5175,7 +5174,7 @@ mod spell_ui_tests {
         assert!(sp["opp_spell_hand"].is_null());
         assert!(sp["hands"].is_null());
         assert!(sp["spell_deck_counts"].is_null());
-        assert_eq!(sp["spell_hand"].as_array().unwrap().len(), 1);
+        assert_eq!(sp["spell_hand"].as_array().unwrap().len(), 0);
         assert_eq!(sp["spell_offer"].as_array().unwrap().len(), 2);
 
         // Reveal=1 exposes omniscient deck/hand counts for analysis.
