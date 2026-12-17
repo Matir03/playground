@@ -6882,9 +6882,10 @@ impl Tier1 {
             let seed = splitmix64_next(&mut cs.next_seed);
             (seed, Arc::clone(&cs.pre_offer))
         };
+        let hero_side =
+            u8::from(self.nodes[t as usize].state.flipped != self.nodes[0].state.flipped);
         let det_mover = match kind {
-            ChanceKind::RootWorld => Some(1u8),
-            ChanceKind::MergedWorld => Some(0u8),
+            ChanceKind::RootWorld | ChanceKind::MergedWorld => Some(hero_side),
             ChanceKind::OfferDraw => None,
             _ => return None,
         };
@@ -9638,7 +9639,7 @@ impl Tier1 {
             XWORLD_SHARED_STATS[1].fetch_add(1, AtomicOrdering::Relaxed);
             if let Some(tv) = terminal {
                 let v_parent = edge_v(same_side, f64::from(tv)) as f32;
-                vis.shared_pre_offer = None;
+                vis.shared_pre_offer = pre_offer;
                 self.finish_shared_child(vis, wt, id, tv, v_parent);
                 return Some(Need1::Done);
             }
