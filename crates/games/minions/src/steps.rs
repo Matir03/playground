@@ -44384,7 +44384,8 @@ mod w36_t2_tests {
     };
     use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::turn::{
-        move_dest_opt, TurnSpec, MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+        move_dest_opt, offset_index, TurnSpec, MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY,
+        TARGET_UNSUMMON,
     };
     use crate::units::{
         TerrainKind, Unit, UnitDef, UnitTable, FLAG2_FLURRY, FLAG2_WARD, FLAG_LUMBERING,
@@ -45623,9 +45624,8 @@ mod w36_t2_tests {
             s.cells[e1 as usize] = encode_cell(1, eu[1]);
             // Pre-armed mid-combat state on half the boards.
             if bi % 2 == 1 {
-                s.pstate[f0 as usize] = ATTACKED;
                 let spent = rng.gen_range(1..=fl_dmg);
-                s.set_damage_on(f0, u16::from(spent));
+                s.pstate[f0 as usize] = ATTACKED | (spent << 3);
                 s.spells.as_deref_mut().unwrap().last_attack_target[f0 as usize] =
                     if rng.gen_bool(0.5) { e0 } else { e1 };
             }
@@ -45708,7 +45708,7 @@ mod w36_t2_tests {
                         cur.pstate[e1 as usize],
                     ],
                     [
-                        cur.damage_on(f0),
+                        u16::from(cur.attack_spent(f0)),
                         cur.damage_on(e0),
                         cur.damage_on(e1),
                     ],
@@ -46258,23 +46258,271 @@ mod w36_t2_tests {
             }
         }
 
-        // 6c. Widened exhaustive `is_legal` DFS vs `TurnSat` (`#1677`, `#1679`, `#1682`):
+        // 6b-11 (`D2` #1707): Warm == Cold `post_state.obs_hash()` under `R1` (`sub[2]` vs `sub[3]`
+        // decoupled when `n_b3_slots > 0`): sibling query flips `phases.saved` to `rank(sub[3]) < rank(sub[2])`,
+        // yet Tier 4b `canon_order_lits` must restore identical `last_attack_target` & `obs_hash()`.
+        {
+            clear_sat_lru_caches();
+            let cf0 = idx(4, 4);
+            let cf1 = idx(5, 5);
+            let c_stay = idx(4, 5); // adj to cf0 & cf1 (Sticky + Undying)
+            let c_kill1 = idx(3, 4); // adj to cf0 only (SC(1), def 2)
+            let c_opt = idx(4, 3); // adj to cf0 only (plain, def 1)
+            let c_kill2 = idx(6, 5); // adj to dst(cf1) = (5,4)? No: adj to (6,5) from (5,5) or (6,4)
+            let cf1_dst = idx(6, 4); // dist(5,5 -> 6,4)=1, dist(6,4 -> 6,5)=1, dist(6,4 -> 4,5)=2
+            let (mut s, fu, eu) = make_custom_board(
+                &[
+                    (3, 0, FLAG2_FLURRY),
+                    (1, 0, 0),
+                ],
+                &[
+                    (1, 0, 0),
+                    (2, 0, 0),
+                    (1, 0, 0),
+                    (4, 0, 0),
+                ],
+                &[
+                    SpellId::IntoTheVoid,
+                    SpellId::ImpendingDoom,
+                    SpellId::Fester,
+                    SpellId::Fester,
+                    SpellId::Fester,
+                ],
+                3,
+            );
+            s.cells[cf0 as usize] = encode_cell(0, fu[0]);
+            s.cells[cf1 as usize] = encode_cell(0, fu[1]);
+            s.cells[c_stay as usize] = encode_cell(1, eu[0]);
+            s.cells[c_kill1 as usize] = encode_cell(1, eu[1]);
+            s.cells[c_opt as usize] = encode_cell(1, eu[2]);
+            s.cells[c_kill2 as usize] = encode_cell(1, eu[3]);
+            let est_stay = s.effective_stats_at(c_stay);
+            let est_k1 = s.effective_stats_at(c_kill1);
+            {
+                let sp = s.spells.as_deref_mut().unwrap();
+                sp.unit_durs[c_stay as usize].apply_spell(&est_stay, SpellId::Sticky);
+                sp.unit_durs[c_stay as usize].apply_spell(&est_stay, SpellId::Undying);
+                sp.unit_durs[c_kill1 as usize].apply_spell(&est_k1, SpellId::SoulCatcher);
+                sp.has_any_dur = true;
+            }
+            let k_f1 = offset_index(cf1, cf1_dst).expect("valid 1-step move for cf1");
+            let fx_warm = [
+                Fix::Move { cell: cf0, k: 0 },
+                Fix::Move { cell: cf1, k: k_f1 },
+                Fix::Move { cell: idx(0, 0), k: 0 },
+                Fix::Fate { cell: c_stay, t: TARGET_STAY },
+                Fix::Fate { cell: c_kill1, t: TARGET_KILL },
+                Fix::Fate { cell: c_opt, t: TARGET_KILL },
+                Fix::Fate { cell: c_kill2, t: TARGET_STAY },
+            ];
+            let fx = [
+                Fix::Move { cell: cf0, k: 0 },
+                Fix::Move { cell: cf1, k: k_f1 },
+                Fix::Move { cell: idx(0, 0), k: 0 },
+                Fix::Fate { cell: c_stay, t: TARGET_STAY },
+                Fix::Fate { cell: c_kill1, t: TARGET_UNSUMMON },
+                Fix::Fate { cell: c_opt, t: TARGET_STAY },
+                Fix::Fate { cell: c_kill2, t: TARGET_KILL },
+            ];
+            let _ = enumerate_combat_pareto(&s, &fx_warm);
+            let warm_plans = enumerate_combat_pareto(&s, &fx);
+            clear_sat_lru_caches();
+            let cold_plans = enumerate_combat_pareto(&s, &fx);
+            assert!(
+                !cold_plans.is_empty(),
+                "D2: target query must have >= 1 Pareto plan"
+            );
+            assert_eq!(warm_plans.len(), cold_plans.len(), "D2: warm/cold plan count mismatch");
+            for (pi, (wp, cp)) in warm_plans.iter().zip(cold_plans.iter()).enumerate() {
+                let mut ws = s.clone();
+                for mv in wp.actions.iter() {
+                    assert!(Minions::is_legal(&ws, mv));
+                    ws.apply_in_place(mv);
+                }
+                let mut cs = s.clone();
+                for mv in cp.actions.iter() {
+                    assert!(Minions::is_legal(&cs, mv));
+                    cs.apply_in_place(mv);
+                }
+                assert_eq!(
+                    ws.obs_hash(),
+                    cs.obs_hash(),
+                    "D2 plan {pi}: warm vs cold post_state.obs_hash() diverged! warm={:?} cold={:?}",
+                    wp.actions,
+                    cp.actions
+                );
+            }
+        }
+
+        // 6b-12 (`D4` #1707/#1708): `Unsummon(2)` vs `Persistent + SoulCatcher(1) + ImpendingDoom`
+        // (`def = 2` and `def = 3` with `CriticalHit`, `init_dmg = 0`, `n_b3_slots = 0`).
+        {
+            clear_sat_lru_caches();
+            let (mut s, fu, eu) = make_custom_board(
+                &[(2, FLAG_UNSUMMON, 0)],
+                &[(2, FLAG_PERSISTENT, 0)],
+                &[SpellId::ImpendingDoom],
+                1,
+            );
+            let cf = idx(4, 4);
+            let ce = idx(4, 5);
+            s.cells[cf as usize] = encode_cell(0, fu[0]);
+            s.cells[ce as usize] = encode_cell(1, eu[0]);
+            let est_e = s.effective_stats_at(ce);
+            {
+                let sp = s.spells.as_deref_mut().unwrap();
+                sp.unit_durs[ce as usize].apply_spell(&est_e, SpellId::SoulCatcher);
+                sp.has_any_dur = true;
+            }
+            let fx = [
+                Fix::Move { cell: cf, k: 0 },
+                Fix::Move { cell: idx(0, 0), k: 0 },
+                Fix::Fate { cell: ce, t: TARGET_KILL },
+            ];
+            match spell_sat_complete(&s, &fx) {
+                SatResult::Witness(spec, order) => {
+                    assert!(sat_verify(&s, &spec, &order).is_ok(), "D4(def=2) witness failed verify");
+                }
+                SatResult::Refuted(_) => panic!("D4(def=2) false UNSAT!"),
+                SatResult::Unknown => panic!("D4(def=2) returned Unknown!"),
+            }
+            // Variant with `def = 3` + `CriticalHit`: 1 uncrit star -> Doom -> 1 crit star (2 dmg).
+            clear_sat_lru_caches();
+            let (mut s3, fu3, eu3) = make_custom_board(
+                &[(2, FLAG_UNSUMMON, 0)],
+                &[(3, FLAG_PERSISTENT, 0)],
+                &[SpellId::ImpendingDoom, SpellId::CriticalHit],
+                2,
+            );
+            s3.cells[cf as usize] = encode_cell(0, fu3[0]);
+            s3.cells[ce as usize] = encode_cell(1, eu3[0]);
+            let est_e3 = s3.effective_stats_at(ce);
+            {
+                let sp = s3.spells.as_deref_mut().unwrap();
+                sp.unit_durs[ce as usize].apply_spell(&est_e3, SpellId::SoulCatcher);
+                sp.has_any_dur = true;
+            }
+            match spell_sat_complete(&s3, &fx) {
+                SatResult::Witness(spec, order) => {
+                    assert!(sat_verify(&s3, &spec, &order).is_ok(), "D4(def=3+Crit) witness failed verify");
+                }
+                SatResult::Refuted(_) => panic!("D4(def=3+Crit) false UNSAT!"),
+                SatResult::Unknown => panic!("D4(def=3+Crit) returned Unknown!"),
+            }
+        }
+
+        // 6b-13 (Opus `1f` #1704/#1705): One-directional cross-friend same-slot peel guard:
+        // `cf0 = Unsummon(2)` (`fi = 0`, bounce) and `cf1 = Flurry(2)` (`fi = 1`, damage) both
+        // clear `last_attack_target` on shared `c_shared (def=2, non-pers)` before their `Sunder`
+        // B3 casts (`cf1` chips `c_shared` for 1 first, then `cf0` bounces `c_shared` even though
+        // `cf0` has the lower friend index `0 < 1`!).
+        {
+            clear_sat_lru_caches();
+            let cf0 = idx(4, 4);
+            let cf1 = idx(5, 4);
+            let c_shared = idx(4, 5); // adj to cf0 & cf1 (def=2, non-pers)
+            let c_a = idx(3, 4); // adj to cf0 only (def=3, Persistent)
+            let c_b = idx(6, 4); // adj to cf1 only (def=3, non-pers)
+            let (mut s, fu, eu) = make_custom_board(
+                &[(2, FLAG_UNSUMMON, 0), (2, 0, FLAG2_FLURRY)],
+                &[(2, 0, 0), (3, FLAG_PERSISTENT, 0), (3, 0, 0)],
+                &[SpellId::Sunder, SpellId::Sunder],
+                4,
+            );
+            s.cells[cf0 as usize] = encode_cell(0, fu[0]); // Unsummon(2) at fi=0 (bounce LAST!)
+            s.cells[cf1 as usize] = encode_cell(0, fu[1]); // Flurry(2) at fi=1 (damage FIRST!)
+            s.cells[c_shared as usize] = encode_cell(1, eu[0]);
+            s.cells[c_a as usize] = encode_cell(1, eu[1]);
+            s.cells[c_b as usize] = encode_cell(1, eu[2]);
+            // Verify ground-truth legality of the 6-action schedule directly via `Minions::is_legal`.
+            let gt_moves = [
+                MinionsMove::Attack { from: cf0, to: c_a },
+                MinionsMove::AttackSplit { from: cf1, to: c_b, dmg: 1 },
+                MinionsMove::AttackSplit { from: cf1, to: c_shared, dmg: 1 },
+                MinionsMove::Attack { from: cf0, to: c_shared },
+                MinionsMove::CastSpell2 { spell: SpellId::Sunder, target: cf0, target2: c_a },
+                MinionsMove::CastSpell2 { spell: SpellId::Sunder, target: cf1, target2: c_b },
+            ];
+            let mut gt = s.clone();
+            for mv in &gt_moves {
+                assert!(Minions::is_legal(&gt, mv), "Opus 1f ground-truth move illegal: {mv:?}");
+                gt.apply_in_place(mv);
+            }
+            assert!(gt.piece_at(c_shared).is_none() && gt.piece_at(c_a).is_none() && gt.piece_at(c_b).is_none());
+            let fx = [
+                Fix::Move { cell: cf0, k: 0 },
+                Fix::Move { cell: cf1, k: 0 },
+                Fix::Move { cell: idx(0, 0), k: 0 },
+                Fix::Fate { cell: c_shared, t: TARGET_UNSUMMON },
+                Fix::Fate { cell: c_a, t: TARGET_KILL },
+                Fix::Fate { cell: c_b, t: TARGET_KILL },
+            ];
+            match spell_sat_complete(&s, &fx) {
+                SatResult::Witness(spec, order) => {
+                    assert!(sat_verify(&s, &spec, &order).is_ok(), "Opus 1f witness failed verify");
+                }
+                SatResult::Refuted(_) => panic!("Opus 1f false UNSAT!"),
+                SatResult::Unknown => panic!("Opus 1f returned Unknown!"),
+            }
+        }
+
+        // 6b-14 (Opus #1705/#1708 synthetic Absorb hardening): Unreachable enemy with
+        // `Absorb(1)`, `def = 2`, `init_dmg = 1` killed purely by Cat-1a `Fester`.
+        {
+            clear_sat_lru_caches();
+            let (mut s, fu, eu) = make_custom_board(
+                &[(1, 0, 0)],
+                &[(2, 0, 0)],
+                &[SpellId::Fester],
+                1,
+            );
+            let cf = idx(1, 1);
+            let ce = idx(6, 6); // unreachable by cf
+            s.cells[cf as usize] = encode_cell(0, fu[0]);
+            s.cells[ce as usize] = encode_cell(1, eu[0]);
+            s.set_damage_on(ce, 1);
+            let est_e = s.effective_stats_at(ce);
+            {
+                let sp = s.spells.as_deref_mut().unwrap();
+                sp.unit_durs[ce as usize].apply_spell(&est_e, SpellId::Absorb);
+                sp.has_any_dur = true;
+            }
+            let fx = [
+                Fix::Move { cell: cf, k: 0 },
+                Fix::Move { cell: idx(0, 0), k: 0 },
+                Fix::Fate { cell: ce, t: TARGET_KILL },
+            ];
+            match spell_sat_complete(&s, &fx) {
+                SatResult::Witness(spec, order) => {
+                    assert!(
+                        sat_verify(&s, &spec, &order).is_ok(),
+                        "synthetic Absorb+init_dmg+Fester failed verify"
+                    );
+                }
+                SatResult::Refuted(_) => panic!("synthetic Absorb+init_dmg+Fester false UNSAT!"),
+                SatResult::Unknown => panic!("synthetic Absorb+init_dmg+Fester returned Unknown!"),
+            }
+        }
+
+        // 6c. Widened exhaustive `is_legal` DFS vs `TurnSat` (`#1677`, `#1679`, `#1682`, `#1705`):
         //     20 randomized boards with 2 friends (mixing `Flurry(2..=3)`, `Unsummon(2)`,
         //     `Damage(1..=2)`), 3 enemies (`Absorb`, `Undying`, `SoulCatcher`, `Taunt`, `Persistent`,
         //     `Ward`), up to 3 B3 cards + up to 2 `ImpendingDoom`s + optional `CriticalHit`.
         let mut wide_queries = 0usize;
         let mut wide_sat = 0usize;
         let mut wide_false_unsat = 0usize;
+        let mut wide_capped = 0usize;
         let wf0 = idx(4, 4);
         let wf1 = idx(5, 4);
         let we0 = idx(4, 5); // adj to wf0 & wf1
         let we1 = idx(5, 3); // adj to wf0 & wf1
         let we2 = idx(3, 4); // adj to wf0 only
-        let wide_friend_pool: [(u8, u8, u8); 4] = [
+        let wide_friend_pool: [(u8, u8, u8); 5] = [
             (2, 0, FLAG2_FLURRY),
             (3, 0, FLAG2_FLURRY),
             (2, FLAG_UNSUMMON, 0),
             (1, 0, 0),
+            (2, 0, 0),
         ];
         for bi in 0..20usize {
             let fs0 = wide_friend_pool[rng.gen_range(0..wide_friend_pool.len())];
@@ -46297,13 +46545,16 @@ mod w36_t2_tests {
                 ),
             ];
             let n_b3 = rng.gen_range(2..=3usize);
-            let mut hand = Vec::with_capacity(n_b3 + 2);
+            let mut hand = Vec::with_capacity(n_b3 + 3);
             for _ in 0..n_b3 {
                 hand.push(b3_pool[rng.gen_range(0..b3_pool.len())]);
             }
             let n_doom = rng.gen_range(0..=2usize);
             for _ in 0..n_doom {
                 hand.push(SpellId::ImpendingDoom);
+            }
+            if rng.gen_bool(0.35) {
+                hand.push(SpellId::CriticalHit);
             }
             let mana = rng.gen_range(3..=6i8);
             let (mut s, fu, eu) = make_custom_board(&[fs0, fs1], &e_specs, &hand, mana);
@@ -46349,17 +46600,20 @@ mod w36_t2_tests {
                 [u16; 5],
                 [u8; 3],
                 i8,
-                [u8; 4],
+                [u8; 5],
+                [u8; 3],
                 [u8; 2],
                 [u64; 3],
             )> = HashSet::new();
             let mut reach = [[[false; 3]; 3]; 3];
             let mut stack = vec![s.clone()];
             let mut expanded = 0usize;
-            const WIDE_CAP: usize = 30_000;
+            const WIDE_CAP: usize = 60_000;
             while let Some(cur) = stack.pop() {
                 let mut f = [0u8; 3];
                 for (k, &ec) in [we0, we1, we2].iter().enumerate() {
+                    // Matches `sat::verify` (`sat.rs:12324-12329`): SoulCatcher deaths increment
+                    // `reinforcements[1][slot]` and classify as `TARGET_UNSUMMON`.
                     f[k] = if cur.piece_at(ec).is_some_and(|(sd, _)| sd == 1) {
                         TARGET_STAY
                     } else if cur.reinforcements[1][rslots[k]] > s.reinforcements[1][rslots[k]] {
@@ -46386,8 +46640,8 @@ mod w36_t2_tests {
                         cur.pstate[we2 as usize],
                     ],
                     [
-                        cur.damage_on(wf0),
-                        cur.damage_on(wf1),
+                        u16::from(cur.attack_spent(wf0)),
+                        u16::from(cur.attack_spent(wf1)),
                         cur.damage_on(we0),
                         cur.damage_on(we1),
                         cur.damage_on(we2),
@@ -46403,6 +46657,12 @@ mod w36_t2_tests {
                         sp_r.cold.hands[0][SpellId::Sunder.index()],
                         sp_r.cold.hands[0][SpellId::IntoTheVoid.index()],
                         sp_r.cold.hands[0][SpellId::ImpendingDoom.index()],
+                        sp_r.cold.hands[0][SpellId::CriticalHit.index()],
+                    ],
+                    [
+                        sp_r.crit_stacks[we0 as usize],
+                        sp_r.crit_stacks[we1 as usize],
+                        sp_r.crit_stacks[we2 as usize],
                     ],
                     [
                         sp_r.last_attack_target[wf0 as usize],
@@ -46432,6 +46692,7 @@ mod w36_t2_tests {
                                 | SpellId::Sunder
                                 | SpellId::IntoTheVoid
                                 | SpellId::ImpendingDoom
+                                | SpellId::CriticalHit
                         ),
                         _ => false,
                     };
@@ -46453,6 +46714,9 @@ mod w36_t2_tests {
                 }
             }
             let dfs_complete = expanded < WIDE_CAP;
+            if !dfs_complete {
+                wide_capped += 1;
+            }
             for t0 in [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON] {
                 for t1 in [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON] {
                     for t2 in [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON] {
@@ -46503,7 +46767,7 @@ mod w36_t2_tests {
             "widened 2f/3e/Absorb/Unsummon(2)/3B3/2Doom DFS found {wide_false_unsat} FALSE UNSATs!"
         );
         eprintln!(
-            "[w42:bruteforce_wide_2f3e] boards=20 queries={wide_queries} sat={wide_sat} 0 false-UNSAT 0 vmax"
+            "[w42:bruteforce_wide_2f3e] boards=20 queries={wide_queries} sat={wide_sat} capped={wide_capped} 0 false-UNSAT 0 vmax"
         );
 
         let unk1 = tl_sat_unknown() - unk0;

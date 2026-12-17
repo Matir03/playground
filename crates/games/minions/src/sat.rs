@@ -1898,6 +1898,10 @@ struct SpellEnc {
     /// at `(ev_doom_ei, sub=45/47)` so it clears `last_attack_target[fi]` after `flurry_doom_chip`'s
     /// 2nd half (`sub=40`) and before a subsequent B3 slot on `ei`.
     defer_clears: Vec<(usize, usize, usize, usize, i32)>,
+    /// Tier-4b warm==cold canonical event-order literals (`-b_iff(sub[2], sub[3])`,
+    /// `b_iff(sub[3], sub[2])` when `n_b3_slots > 0`, and `ev_att` vs `ev_0` when `already_atk_fi`),
+    /// locked FALSE by default so warm `phases.saved` never flips `last_attack_target` (`D2`).
+    canon_order_lits: Vec<i32>,
 }
 
 /// Calls in flight under `SAT_DUMP`: start, their dump line, already dumped.
@@ -2924,6 +2928,7 @@ impl TurnSat {
         // Fixed chronological order across multi-attacker sub-events (`#1620 M5.4`, W42 `R1`
         // decouples `sub[2]` vs `sub[3]` when `n_b3_slots > 0` so plain-L1 and Undying-L1 can
         // order in either direction around B3 casts) and B3 strike slots.
+        let mut canon_order_lits: Vec<i32> = Vec::new();
         if has_w5 {
             for fi in 0..nf {
                 let sub = t.friends[fi].ev_att_sub;
@@ -2937,6 +2942,13 @@ impl TurnSat {
                     if n_b3_slots == 0 {
                         let b23 = t.b(sub[2], sub[3]);
                         t.clause(&[b23]);
+                    } else if use_spells && !use_legacy_w13_turnsat() {
+                        // W42 `D2`: canonicalize `rank(sub[2]) < rank(sub[3])` in Tier 4b so warm
+                        // `phases.saved` cannot reverse `last_attack_target` on `obs_hash()`.
+                        let b23 = t.b_iff(sub[2], sub[3]);
+                        let b32 = t.b_iff(sub[3], sub[2]);
+                        canon_order_lits.push(-b23);
+                        canon_order_lits.push(b32);
                     }
                 }
             }
@@ -3701,6 +3713,7 @@ impl TurnSat {
             };
 
             let mut abs_terms: Vec<(i32, usize)> = Vec::new();
+            let mut l1_unabs_lits: Vec<i32> = Vec::new();
             let mut l1_pre_b1_dmg: Vec<(i32, usize)> = Vec::new();
             let mut l1_pre_b1_lits: Vec<i32> = Vec::new();
             let mut l1_bounce: Vec<i32> = Vec::new();
@@ -3755,6 +3768,7 @@ impl TurnSat {
                 let mut peel_l1_vars: Vec<Vec<(usize, i32)>> = Vec::new();
                 let mut l1_vars_flurry = Vec::new();
                 let mut l2_vars_flurry = Vec::new();
+                let mut uns_pers_l1_stay: Vec<(i32, i32)> = Vec::new();
                 let can_peel_fi = !legacy_w13
                     && n_b3_slots >= 1
                     && t.friends[fi].is_multi
@@ -3895,6 +3909,9 @@ impl TurnSat {
                     }
                     emit_taunt_for(&mut t, fi, ei, l1_stay, ev_l1_s);
                     per_var.push((abs_v, l1_v, l2_v));
+                    if a > 0 && init_dmg > 0 && !legacy_w13 && l1_v != 0 {
+                        l1_unabs_lits.push(l1_v);
+                    }
 
                     let mut c1 = 0i32;
                     let mut c2 = 0i32;
@@ -4034,7 +4051,9 @@ impl TurnSat {
                                     }
                                 }
                                 if doom != 0 && init_dmg == 0 {
-                                    if eff_def1 >= 2 {
+                                    if vars.len() >= 2 && !legacy_w13 {
+                                        uns_pers_l1_stay.push((l1_stay, c1));
+                                    } else if eff_def1 >= 2 {
                                         let pd = t.var();
                                         t.clause(&[-pd, l1_stay]);
                                         t.clause(&[-pd, doom]);
@@ -4166,6 +4185,40 @@ impl TurnSat {
                         l1_doom_chip_cands.push(pd);
                         l1_pre_doom_dmg.push((pd, 1));
                     }
+                } else if !uns_pers_l1_stay.is_empty() && doom != 0 && init_dmg == 0 && eff_def1 >= 2
+                {
+                    // W42 `D4`: `Unsummon(k >= 2)` vs `Persistent` enemy with `ImpendingDoom`:
+                    // split 1 star (preferring an uncrit star) before `ev_doom` and remaining stars
+                    // (with their crits) at `(ev_doom, sub=40)`.
+                    let stay_only: Vec<i32> = uns_pers_l1_stay.iter().map(|&(sv, _)| sv).collect();
+                    let l1_stay_any = t.or_var(&stay_only);
+                    let pd = t.var();
+                    flurry_doom_chip = pd;
+                    t.clause(&[-pd, l1_stay_any]);
+                    t.clause(&[-pd, doom]);
+                    let b_sd = t.b(ev_l1_s, ev_doom);
+                    t.clause(&[-pd, b_sd]);
+                    let b_ds = t.b(ev_doom, ev_l1_s);
+                    t.clause(&[-doom, -l1_stay_any, pd, b_ds]);
+                    if t.friends[fi].exiled != 0 {
+                        let b_de = t.b(ev_doom, t.friends[fi].ev_exile);
+                        t.clause(&[-pd, -t.friends[fi].exiled, b_de]);
+                    }
+                    if can_crit_e {
+                        let uncrit_lits: Vec<i32> = uns_pers_l1_stay
+                            .iter()
+                            .map(|&(sv, cv)| if cv != 0 { t.and2(sv, -cv) } else { sv })
+                            .collect();
+                        let has_uncrit = t.or_var(&uncrit_lits);
+                        if eff_def1 == 2 {
+                            t.clause(&[-pd, has_uncrit]);
+                        } else {
+                            let chip_is_crit = t.and2(pd, -has_uncrit);
+                            l1_pre_doom_dmg.push((chip_is_crit, 1));
+                        }
+                    }
+                    l1_doom_chip_cands.push(pd);
+                    l1_pre_doom_dmg.push((pd, 1));
                 }
                 if is_flurry_dmg && can_crit_e && !l2_vars_flurry.is_empty() {
                     let l2_any = t.or_var(&l2_vars_flurry);
@@ -4274,6 +4327,9 @@ impl TurnSat {
                     act.abs = abs_v;
                     act.l1 = l1_v;
                     act.l2 = l2_v;
+                    if a > 0 && init_dmg > 0 && !legacy_w13 && l1_v != 0 {
+                        l1_unabs_lits.push(l1_v);
+                    }
                     match act.spell {
                         SpellId::Cleave | SpellId::Sunder => {
                             let is_sunder = act.spell == SpellId::Sunder;
@@ -4475,32 +4531,57 @@ impl TurnSat {
             }
 
             // 3. Absorb exact count (`#1620 M5.1`): single `counter_all` for `a` and `a + 1`.
+            // On reachable states (`init_dmg == 0`), B1 spells cannot run before Absorb is popped;
+            // on synthetic mid-combat states (`init_dmg > 0`), B1 spells bypass Absorb, so only
+            // unabsorbed normal/B3 L1 strikes require `abs_ge_a` and `ev_abs` ordering gates on `any_abs`.
             if a > 0 && ev_abs != usize::MAX {
                 let abs_ge = t.counter_all(&abs_terms, a + 1);
                 let abs_ge_a = abs_ge[a - 1];
                 let abs_ge_ap1 = abs_ge[a];
                 t.clause(&[-abs_ge_ap1]);
-                if two_life {
-                    if kill != 0 {
-                        t.clause(&[-kill, abs_ge_a]);
-                    }
-                    if uns != 0 {
-                        t.clause(&[-uns, abs_ge_a]);
-                    }
-                    t.clause(&[-popped, abs_ge_a]);
-                    if !legacy_w13 {
-                        let b_ap = t.b(ev_abs, ev_pop);
-                        t.clause(&[-popped, b_ap]);
-                        if ev_rem != usize::MAX {
+                if init_dmg == 0 || legacy_w13 {
+                    if two_life {
+                        if kill != 0 {
+                            t.clause(&[-kill, abs_ge_a]);
+                        }
+                        if uns != 0 {
+                            t.clause(&[-uns, abs_ge_a]);
+                        }
+                        t.clause(&[-popped, abs_ge_a]);
+                        if !legacy_w13 {
+                            let b_ap = t.b(ev_abs, ev_pop);
+                            t.clause(&[-popped, b_ap]);
+                            if ev_rem != usize::MAX {
+                                let b_ar = t.b(ev_abs, ev_rem);
+                                t.clause(&[stay, b_ar]);
+                            }
+                        }
+                    } else {
+                        t.clause(&[stay, abs_ge_a]);
+                        if !legacy_w13 && ev_rem != usize::MAX {
                             let b_ar = t.b(ev_abs, ev_rem);
                             t.clause(&[stay, b_ar]);
                         }
                     }
                 } else {
-                    t.clause(&[stay, abs_ge_a]);
-                    if !legacy_w13 && ev_rem != usize::MAX {
-                        let b_ar = t.b(ev_abs, ev_rem);
-                        t.clause(&[stay, b_ar]);
+                    for &lv in &l1_unabs_lits {
+                        t.clause(&[-lv, abs_ge_a]);
+                    }
+                    if !abs_terms.is_empty() {
+                        let abs_lits: Vec<i32> = abs_terms.iter().map(|&(v, _)| v).collect();
+                        let any_abs = t.or_var(&abs_lits);
+                        if two_life {
+                            let b_ap = t.b(ev_abs, ev_pop);
+                            t.clause(&[-any_abs, -popped, b_ap]);
+                            t.clause(&[-any_abs, stay, b_ap]);
+                            if ev_rem != usize::MAX {
+                                let b_ar = t.b(ev_abs, ev_rem);
+                                t.clause(&[-any_abs, stay, b_ar]);
+                            }
+                        } else if ev_rem != usize::MAX {
+                            let b_ar = t.b(ev_abs, ev_rem);
+                            t.clause(&[-any_abs, stay, b_ar]);
+                        }
                     }
                 }
             }
@@ -5361,6 +5442,21 @@ impl TurnSat {
                             let two_life_ej = t.enemies[ej].two_life;
                             let ej_can_leave =
                                 t.enemies[ej].fate[1] != 0 || t.enemies[ej].fate[2] != 0;
+                            let ej_pers = base.effective_persistent_at(t.enemies[ej].cell);
+                            let f_is_bounce: Vec<bool> = (0..nf)
+                                .map(|f_idx| {
+                                    matches!(
+                                        base.unsticky_stats_at(t.friends[f_idx].cell).attack,
+                                        Attack::Unsummon(_)
+                                    ) && !ej_pers
+                                })
+                                .collect();
+                            let fi_is_bounce = f_is_bounce[fi];
+                            let precedes = |fo: usize| -> bool {
+                                let fo_is_bounce = f_is_bounce[fo];
+                                (!fo_is_bounce && fi_is_bounce)
+                                    || (fo_is_bounce == fi_is_bounce && fo < fi)
+                            };
                             if m == 0 {
                                 let pp_v = peel_pre_sfe[fi][ej];
                                 if pp_v != 0 {
@@ -5372,12 +5468,13 @@ impl TurnSat {
                                     if l1_av != 0 {
                                         t.clause(&[-pp_v, l1_av]);
                                     }
-                                    // W42 `S1`: cross-friend same-slot pre-peel liveness at `ev_0`.
+                                    // W42 `S1` + `1f`: one-directional cross-friend same-slot
+                                    // pre-peel liveness at `ev_0` (matches `model_for` `peel_order`).
                                     if two_life_ej || ej_can_leave {
                                         let mut other_terms = Vec::new();
                                         let mut other_bounces = Vec::new();
                                         for fo in 0..nf {
-                                            if fo != fi {
+                                            if precedes(fo) {
                                                 other_terms
                                                     .extend_from_slice(&peel_pre_terms[fo][ej]);
                                                 other_bounces
@@ -5411,9 +5508,9 @@ impl TurnSat {
                                 }
                             }
                             if pm_v != 0 {
-                                // Peeled normal strike at `(b3_slots[m].ev, sub=25..28)` must see
+                                // Peeled normal strike at `(b3_slots[m].ev, sub=25)` must see
                                 // `ej` alive on Life 1 and not simultaneously targeted by `b3_slots[m]`
-                                // or killed/bounced by another friend's same-slot peel (or slot-0 `peel_pre`).
+                                // or killed/bounced by a preceding same-slot peel (or any slot-0 `peel_pre`).
                                 let av = b3_alive[m][ej];
                                 if av != 0 {
                                     t.clause(&[-pm_v, av]);
@@ -5422,12 +5519,13 @@ impl TurnSat {
                                 if l1_av != 0 {
                                     t.clause(&[-pm_v, l1_av]);
                                 }
-                                // W42 `S1`: cross-friend same-slot peel liveness (plus all slot-0 `peel_pre`).
+                                // W42 `S1` + `1f`: one-directional cross-friend same-slot peel
+                                // liveness (plus all slot-0 `peel_pre`, which run at `sub=2 < 25`).
                                 if two_life_ej || ej_can_leave {
                                     let mut other_terms = Vec::new();
                                     let mut other_bounces = Vec::new();
                                     for fo in 0..nf {
-                                        if fo != fi {
+                                        if precedes(fo) {
                                             other_terms
                                                 .extend_from_slice(&peel_slot_terms[m][fo][ej]);
                                             other_bounces
@@ -6046,6 +6144,16 @@ impl TurnSat {
                     .map_or(NO_CELL, |sp| sp.last_attack_target[t.friends[fi].cell as usize]);
                 let already_atk_fi = friend_already_attacked[fi];
                 let flexible_att_order = already_atk_fi || (!legacy && t.friends[fi].is_multi);
+                if already_atk_fi
+                    && !legacy
+                    && !is_multi_w5
+                    && t.friends[fi].ev_att != usize::MAX
+                {
+                    let b_a0 = t.b_iff(t.friends[fi].ev_att, b3_slots[0].ev);
+                    let b_0a = t.b_iff(b3_slots[0].ev, t.friends[fi].ev_att);
+                    canon_order_lits.push(-b_a0);
+                    canon_order_lits.push(b_0a);
+                }
 
                 // Pre-hoist per-`(s, ej, k)` / `(sp, ej, k)` / `(s, d_idx)` conjunction literals
                 // so inner `(s, ei, k)` loops reuse a single Tseitin variable per distinct pair.
@@ -6909,6 +7017,7 @@ impl TurnSat {
                 b3_slots,
                 per_enemy,
                 defer_clears,
+                canon_order_lits,
             }));
         }
 
@@ -7345,6 +7454,7 @@ impl TurnSat {
     /// permutation symmetry) gated by per-call activation literal `act` (`#592` 1b, `#595`).
     fn action_model_block_clause(&self, act: i32) -> Vec<i32> {
         let mut cl = vec![-act];
+        let mut escape_lits: Vec<i32> = Vec::new();
         let mut push_true = |v: i32| {
             if v != 0 && self.val(v) {
                 cl.push(-v);
@@ -7389,8 +7499,24 @@ impl TurnSat {
                             }
                         } else if let Some(&v0) = vars.first() {
                             // Unpeeled model: block `(fi, ei)` edge via `vars[0]` so verify-retries
-                            // cannot burn `SAT_VERIFY_RETRY_MAX` stepping down `d..1` splits.
+                            // cannot burn `SAT_VERIFY_RETRY_MAX` stepping down `d..1` splits, while
+                            // escaping via currently-FALSE `+pp`/`+pm` literals so headroom/verify
+                            // retries never over-block a valid peeled witness on the same edge (`D3`).
                             push_true(v0);
+                            if v0 != 0 && self.val(v0) {
+                                for &pp in &sp.peel_pre {
+                                    if pp != 0 {
+                                        escape_lits.push(pp);
+                                    }
+                                }
+                                for pm_list in &sp.peel_l1 {
+                                    for &(_, pm) in pm_list {
+                                        if pm != 0 {
+                                            escape_lits.push(pm);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     push_true(sp.flurry_doom_chip);
@@ -7432,14 +7558,22 @@ impl TurnSat {
                 }
             }
             for &(_, _, _, _, dv) in &se.defer_clears {
-                push_true(dv);
+                if any_active_peel_or_defer {
+                    push_true(dv);
+                } else if dv != 0 {
+                    // Escape via currently-FALSE `+dv` so blocking an unpeeled/non-deferred model
+                    // never over-blocks a valid deferred-clear witness (`D3`).
+                    escape_lits.push(dv);
+                }
             }
         }
         // Fallback for movement/exile-only models (no active attacks or spells): block the active
         // non-stay destinations, exiles, and ties under `-act` so verify-retry does not abort at
         // `block.len() <= 1`.
         drop(push_true);
-        if cl.len() <= 1 {
+        if cl.len() > 1 {
+            cl.extend(escape_lits);
+        } else {
             for f in &self.friends {
                 if f.exiled != 0 && self.val(f.exiled) {
                     cl.push(-f.exiled);
@@ -8159,6 +8293,7 @@ impl TurnSat {
         struct RawAct {
             rank: usize,
             sub: u8,
+            peel_order: u16,
             seq: usize,
             mv: MinionsMove,
             l1_two_life_cell: Option<u8>,
@@ -8171,16 +8306,34 @@ impl TurnSat {
             def1.saturating_sub(init)
         };
         let mut raw: Vec<RawAct> = Vec::new();
+        let mut peel_raw: Vec<RawAct> = Vec::new();
         let mut seq_id = 0usize;
         let mut push_ev = |ev: usize, sub: u8, mv: MinionsMove, l1_two_life_cell: Option<u8>| {
             raw.push(RawAct {
                 rank: ev_rank(ev),
                 sub,
+                peel_order: 0,
                 seq: seq_id,
                 mv,
                 l1_two_life_cell,
             });
             seq_id += 1;
+        };
+        let mut peel_seq = 0usize;
+        let mut push_peel = |ev: usize,
+                             sub: u8,
+                             peel_order: u16,
+                             mv: MinionsMove,
+                             l1_two_life_cell: Option<u8>| {
+            peel_raw.push(RawAct {
+                rank: ev_rank(ev),
+                sub,
+                peel_order,
+                seq: peel_seq,
+                mv,
+                l1_two_life_cell,
+            });
+            peel_seq += 1;
         };
 
         // 1. Moves and cycles.
@@ -8346,37 +8499,87 @@ impl TurnSat {
                             }
                         } else {
                             let has_peel = !sp.stay_l1.is_empty();
+                            let mut active_stars: Vec<bool> = Vec::new();
                             for (idx_v, &(_, lv1, _)) in sp.per_var.iter().enumerate() {
                                 let eff_lv1 = if has_peel { sp.stay_l1[idx_v] } else { lv1 };
                                 if eff_lv1 == 0 || !self.val(eff_lv1) {
                                     continue;
                                 }
                                 let c1 = sp.crit_per_var[idx_v].0;
-                                let has_c1 = c1 != 0 && self.val(c1);
-                                let mut mvs = Vec::new();
-                                if has_c1 {
-                                    mvs.push(MinionsMove::CastSpell {
+                                active_stars.push(c1 != 0 && self.val(c1));
+                            }
+                            if sp.flurry_doom_chip != 0
+                                && self.val(sp.flurry_doom_chip)
+                                && active_stars.len() >= 2
+                                && self.enemies[ei].ev_doom != usize::MAX
+                            {
+                                // W42 `D4`: split `Unsummon(k >= 2)` vs `Persistent` around
+                                // `ImpendingDoom`: 1 star (preferring uncrit) before Doom,
+                                // remaining stars (with crits) at `(ev_doom, sub=40)`.
+                                let chip_pos = active_stars
+                                    .iter()
+                                    .position(|&hc| !hc)
+                                    .unwrap_or(0);
+                                let chip_c1 = active_stars.remove(chip_pos);
+                                let mut chip_mvs = Vec::new();
+                                if chip_c1 {
+                                    chip_mvs.push(MinionsMove::CastSpell {
                                         spell: SpellId::CriticalHit,
                                         target: to,
                                     });
                                 }
-                                mvs.push(MinionsMove::Attack { from, to });
+                                chip_mvs.push(MinionsMove::Attack { from, to });
                                 let is_pop = phase_guard
                                     && two_life_e
-                                    && match fst.attack {
-                                        Attack::Damage(d) => {
-                                            (d as usize) * if has_c1 { 2 } else { 1 } >= need1_e
-                                        }
-                                        Attack::Unsummon(_) => {
-                                            !pers1_e || (if has_c1 { 2 } else { 1 }) >= need1_e
-                                        }
-                                    };
-                                per_ev_strikes.push((sp.ev_l1_s, ei, is_pop, l1_tag, mvs));
+                                    && (if chip_c1 { 2 } else { 1 }) >= need1_e;
+                                per_ev_strikes.push((sp.ev_l1_s, ei, is_pop, l1_tag, chip_mvs));
+                                for has_c1 in active_stars {
+                                    if has_c1 {
+                                        push_ev(
+                                            self.enemies[ei].ev_doom,
+                                            40,
+                                            MinionsMove::CastSpell {
+                                                spell: SpellId::CriticalHit,
+                                                target: to,
+                                            },
+                                            l1_tag,
+                                        );
+                                    }
+                                    push_ev(
+                                        self.enemies[ei].ev_doom,
+                                        40,
+                                        MinionsMove::Attack { from, to },
+                                        l1_tag,
+                                    );
+                                }
+                            } else {
+                                for has_c1 in active_stars {
+                                    let mut mvs = Vec::new();
+                                    if has_c1 {
+                                        mvs.push(MinionsMove::CastSpell {
+                                            spell: SpellId::CriticalHit,
+                                            target: to,
+                                        });
+                                    }
+                                    mvs.push(MinionsMove::Attack { from, to });
+                                    let is_pop = phase_guard
+                                        && two_life_e
+                                        && match fst.attack {
+                                            Attack::Damage(d) => {
+                                                (d as usize) * if has_c1 { 2 } else { 1 } >= need1_e
+                                            }
+                                            Attack::Unsummon(_) => {
+                                                !pers1_e || (if has_c1 { 2 } else { 1 }) >= need1_e
+                                            }
+                                        };
+                                    per_ev_strikes.push((sp.ev_l1_s, ei, is_pop, l1_tag, mvs));
+                                }
                             }
                         }
                     }
                     if total_peeled > 0 {
                         if let Some(se) = self.spell_enc.as_deref() {
+                            let is_bounce_peel = matches!(fst.attack, Attack::Unsummon(_)) && !pers1_e;
                             if peel_pre_cnt > 0 && !se.b3_slots.is_empty() {
                                 let ev_0 = se.b3_slots[0].ev;
                                 let r_0 = ev_rank(ev_0);
@@ -8391,15 +8594,16 @@ impl TurnSat {
                                     } else {
                                         !pers1_e || 1 >= need1_e
                                     });
-                                let base_sub = match first_b3_e {
-                                    Some(e_b3) if ei != e_b3 => 4u8,
-                                    _ => 2u8,
-                                };
-                                let sub = base_sub + if is_pop { 1 } else { 0 };
+                                let not_next_b3 = matches!(first_b3_e, Some(e_b3) if ei != e_b3);
+                                let peel_order = ((is_bounce_peel as u16) << 12)
+                                    | ((fi as u16) << 4)
+                                    | ((not_next_b3 as u16) << 2)
+                                    | (is_pop as u16);
                                 if f.is_flurry_dmg {
-                                    push_ev(
+                                    push_peel(
                                         ev_0,
-                                        sub,
+                                        2,
+                                        peel_order,
                                         MinionsMove::AttackSplit {
                                             from,
                                             to,
@@ -8409,9 +8613,10 @@ impl TurnSat {
                                     );
                                 } else {
                                     for _ in 0..peel_pre_cnt {
-                                        push_ev(
+                                        push_peel(
                                             ev_0,
-                                            sub,
+                                            2,
+                                            peel_order,
                                             MinionsMove::Attack { from, to },
                                             l1_tag,
                                         );
@@ -8435,15 +8640,16 @@ impl TurnSat {
                                     } else {
                                         !pers1_e || 1 >= need1_e
                                     });
-                                let base_sub = match next_b3_e {
-                                    Some(e_b3) if ei != e_b3 => 27u8,
-                                    _ => 25u8,
-                                };
-                                let sub = base_sub + if is_pop { 1 } else { 0 };
+                                let not_next_b3 = matches!(next_b3_e, Some(e_b3) if ei != e_b3);
+                                let peel_order = ((is_bounce_peel as u16) << 12)
+                                    | ((fi as u16) << 4)
+                                    | ((not_next_b3 as u16) << 2)
+                                    | (is_pop as u16);
                                 if f.is_flurry_dmg {
-                                    push_ev(
+                                    push_peel(
                                         ev_m,
-                                        sub,
+                                        25,
+                                        peel_order,
                                         MinionsMove::AttackSplit {
                                             from,
                                             to,
@@ -8453,7 +8659,13 @@ impl TurnSat {
                                     );
                                 } else {
                                     for _ in 0..cnt {
-                                        push_ev(ev_m, sub, MinionsMove::Attack { from, to }, l1_tag);
+                                        push_peel(
+                                            ev_m,
+                                            25,
+                                            peel_order,
+                                            MinionsMove::Attack { from, to },
+                                            l1_tag,
+                                        );
                                     }
                                 }
                             }
@@ -8816,7 +9028,10 @@ impl TurnSat {
             }
         }
 
-        raw.sort_by_key(|a| (a.rank, a.sub, a.seq));
+        drop(push_ev);
+        drop(push_peel);
+        raw.extend(peel_raw);
+        raw.sort_by_key(|a| (a.rank, a.sub, a.peel_order, a.seq));
 
         if self.spell_enc.is_none() {
             if !phase_guard || !self.enemies.iter().any(|e| e.two_life) {
@@ -9834,6 +10049,11 @@ impl TurnSat {
                     peel_defer_vals.push(self.val(dv));
                 }
             }
+            for &ol in &se.canon_order_lits {
+                if ol != 0 {
+                    peel_defer_vals.push(self.val(ol));
+                }
+            }
         }
         CanonModelSnap {
             use_mw,
@@ -10218,12 +10438,13 @@ fn canonicalize_pareto_model_ex(
     } else {
         Vec::new()
     };
-    // Collect Tier-4b optional `peel_pre` / `peel_l1` / `defer_clears` literals so warm T1 and
-    // cold T2 deterministically prefer unpeeled/non-deferred normal strikes (0 SAT calls when
-    // already FALSE in the witness snapshot).
+    // Collect Tier-4b optional `peel_pre` / `peel_l1` / `defer_clears` / `canon_order_lits`
+    // literals whenever `spell_enc.is_some()` (including 0-spell plans on B3 boards for `D2`),
+    // so warm T1 and cold T2 deterministically prefer unpeeled/non-deferred strikes and canonical
+    // `sub[2] < sub[3]` ordering (0 SAT calls when already FALSE in the witness snapshot).
     let mut peel_defer_lits: Vec<i32> = Vec::new();
     let mut peel_defer_vals: Vec<bool> = Vec::new();
-    if canon_spells {
+    if sat.spell_enc.is_some() {
         let mut pd_idx = 0usize;
         let mut push_pd = |lit: i32| {
             peel_defer_lits.push(lit);
@@ -10254,6 +10475,11 @@ fn canonicalize_pareto_model_ex(
             for &(_, _, _, _, dv) in &se.defer_clears {
                 if dv != 0 {
                     push_pd(dv);
+                }
+            }
+            for &ol in &se.canon_order_lits {
+                if ol != 0 {
+                    push_pd(ol);
                 }
             }
         }
@@ -21217,6 +21443,7 @@ mod wave26_ref_ea7e68a {
                     b3_slots,
                     per_enemy,
                     defer_clears: Vec::new(),
+                    canon_order_lits: Vec::new(),
                 }));
             }
 
