@@ -1512,8 +1512,9 @@ export function TurnBreakdownCard({ labels, board, diff, title, compact = false,
         className="breakdown-chip"
         style={{ borderLeft: "3px solid #facc15" }}
       >
-        pick offer #{pk.idx + 1}
-        {pk.spell ? ` (${formatSpellName(pk.spell)})` : ""}
+        {pk.idx >= 0
+          ? `pick offer #${pk.idx + 1}${pk.spell ? ` (${formatSpellName(pk.spell)})` : ""}`
+          : `pick ${pk.spell ? formatSpellName(pk.spell) : "offer"}`}
       </span>
     )),
     ...bd.necroPicks.map((np, k) => (

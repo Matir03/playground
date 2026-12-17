@@ -37,6 +37,7 @@ fi
 
 export MINIONS_N=10
 export SPELLS_WAVE=${SPELLS_WAVE:-6}
+export SPELLS_RULES_TAG=${SPELLS_RULES_TAG:-w43}
 export SPELLS_DET_K=${SPELLS_DET_K:-${SPELL_DETS_EVAL:-4}}
 export SPELLS_SP_DET_K=${SPELLS_SP_DET_K:-4}
 export OOM_ADJ=${OOM_ADJ:-300}
@@ -46,6 +47,12 @@ if ! [[ "$SPELLS_WAVE" =~ ^[1-6]$ ]]; then
   echo "ERROR: SPELLS_WAVE must be an integer in 1..6 (got '$SPELLS_WAVE')" >&2
   exit 1
 fi
+if ! [[ "$SPELLS_RULES_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "ERROR: SPELLS_RULES_TAG must be alphanumeric/[._-] (got '$SPELLS_RULES_TAG')" >&2
+  exit 1
+fi
+SPELLS_WAVE_MARKER="SPELLS_W${SPELLS_WAVE}"
+SPELLS_RULES_MARKER="SPELLS_W${SPELLS_WAVE}_${SPELLS_RULES_TAG}"
 if ! [[ "$SPELLS_DET_K" =~ ^[1-9][0-9]*$ ]]; then
   echo "ERROR: SPELLS_DET_K must be a positive integer (got '$SPELLS_DET_K')" >&2
   exit 1
@@ -141,10 +148,10 @@ if [ -n "$MP_PROBS" ] && [ "$MP_PROBS" != "none" ]; then
   MP_PROBS_FLAG="--mp-probs $MP_PROBS"
 fi
 
-# Wave-isolated openings & carryover files so wave-6 games never mix with wave-1 files
-OPENINGS_FILE="${OPENINGS_FILE:-$D/openings_spells_w${SPELLS_WAVE}.bin}"
+# Wave+rules-isolated openings & carryover files so Wave-43 games never mix with pre-W43 files
+OPENINGS_FILE="${OPENINGS_FILE:-$D/openings_spells_w${SPELLS_WAVE}_${SPELLS_RULES_TAG}.bin}"
 export CARRYOVER=${CARRYOVER:-1}
-export CARRYOVER_FILE="${CARRYOVER_FILE:-$D/carryover_spells_w${SPELLS_WAVE}.bin}"
+export CARRYOVER_FILE="${CARRYOVER_FILE:-$D/carryover_spells_w${SPELLS_WAVE}_${SPELLS_RULES_TAG}.bin}"
 if [ "$CARRYOVER" = 1 ]; then
   DRAIN_GAMES=${DRAIN_GAMES:-0}
 else
@@ -541,7 +548,9 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
   if [ "$OPT_PERSIST" = 1 ] && [ -n "${OPT_WARM_SCHEDULE:-}" ]; then
     LEARN_FLAGS="$LEARN_FLAGS --opt-warm-schedule $OPT_WARM_SCHEDULE"
   fi
-  if [ -n "${FIXED_HOLDOUT_DIR:-}" ] && [ -d "$FIXED_HOLDOUT_DIR" ] && [ -f "$FIXED_HOLDOUT_DIR/SPELLS_W${SPELLS_WAVE}" ]; then
+  if [ -n "${FIXED_HOLDOUT_DIR:-}" ] && [ -d "$FIXED_HOLDOUT_DIR" ] \
+     && [ -f "$FIXED_HOLDOUT_DIR/$SPELLS_WAVE_MARKER" ] \
+     && [ -f "$FIXED_HOLDOUT_DIR/$SPELLS_RULES_MARKER" ]; then
     LEARN_FLAGS="$LEARN_FLAGS --fixed-holdout-dir $FIXED_HOLDOUT_DIR"
   fi
   LEARN_FLAGS="$LEARN_FLAGS --no-steps-export-onnx --batch $T2_BATCH --value-loss mse --freeze-bn --amp $AMP"
@@ -812,7 +821,7 @@ check_gen() {
   # eval_match retains its fast standalone defaults (T1_GATHER_US=0, T2_IDLE_US=1000, IDLE_MIN=32).
   env -u LATTICE_PIPE_MIN -u LATTICE_PIPE_CAP_US -u LATTICE_T2_IDLE_US -u LATTICE_T2_IDLE_MIN \
     -u LATTICE_T1_GATHER_US -u LATTICE_T1_EPOCH_US \
-    D="$D" S="$S" S7="$S7" BIN="$BIN" VP="$VP" SPELLS_WAVE="$SPELLS_WAVE" SPELLS_DET_K="$SPELLS_DET_K" \
+    D="$D" S="$S" S7="$S7" BIN="$BIN" VP="$VP" SPELLS_WAVE="$SPELLS_WAVE" SPELLS_RULES_TAG="$SPELLS_RULES_TAG" SPELLS_DET_K="$SPELLS_DET_K" \
     OOM_ADJ="$OOM_ADJ" TMPDIR="$TMPDIR" bash "$S/eval_match.sh" "$1"
 }
 
@@ -831,17 +840,19 @@ refill() {  # refill <net_num> <cap>
 
 train_gen() {  # train_gen <g>: train gens<g> from gens<base> on last WINDOW compatible spell gens
   local g=$1 data="" w try prev="$D/nets/gens$(base)"
-  local wave_marker="SPELLS_W${SPELLS_WAVE}"
+  local wave_marker="$SPELLS_WAVE_MARKER"
+  local rules_marker="$SPELLS_RULES_MARKER"
   for w in $(seq $((g - WINDOW + 1)) "$g"); do
     [ "$w" -lt "${DATA_MIN_GEN:-1}" ] && continue
     [ -f "$D/data/gens$w/DONE" ] || continue
     [ -f "$D/data/gens$w/$wave_marker" ] || continue
+    [ -f "$D/data/gens$w/$rules_marker" ] || continue
     data="$data $D/data/gens$w"
   done
   local have
   have=$(echo "$data" | wc -w)
   if [ "$have" -lt "${MIN_WINDOW:-2}" ]; then
-    echo "=== gens$g: $have of ${MIN_WINDOW} generations of $wave_marker data: no training, copying gens$(base) ($(date +%T))"
+    echo "=== gens$g: $have of ${MIN_WINDOW} generations of $rules_marker data: no training, copying gens$(base) ($(date +%T))"
     if [ "$prev" != "$D/nets/gens$g" ]; then
       rm -rf "$D/nets/gens$g"
       mkdir -p "$D/nets/gens$g"
@@ -909,7 +920,7 @@ prune_trt_caches() {
   done
 }
 
-echo "=== board10_spells cycle start: start=gens$gen wave=$SPELLS_WAVE det_k=$SPELLS_DET_K N1=$N1 eval_n1=$EVAL_N1 target_t1=$TARGET_T1 turn_cap=$TURN_CAP window=$WINDOW min_window=$MIN_WINDOW lr=$LR epochs=$EPOCHS carryover=$CARRYOVER from_start=$FROM_START rmap=$RANDOM_MAP_FRAC water=$WATER_FRAC necro_mix=$NECRO_MIX check_every=$CHECK_EVERY check_pairs=$CHECK_PAIRS oom_adj=$OOM_ADJ ($(date '+%m-%d %T'))"
+echo "=== board10_spells cycle start: start=gens$gen wave=$SPELLS_WAVE rules=$SPELLS_RULES_TAG det_k=$SPELLS_DET_K N1=$N1 eval_n1=$EVAL_N1 target_t1=$TARGET_T1 turn_cap=$TURN_CAP window=$WINDOW min_window=$MIN_WINDOW lr=$LR epochs=$EPOCHS carryover=$CARRYOVER from_start=$FROM_START rmap=$RANDOM_MAP_FRAC water=$WATER_FRAC necro_mix=$NECRO_MIX check_every=$CHECK_EVERY check_pairs=$CHECK_PAIRS oom_adj=$OOM_ADJ ($(date '+%m-%d %T'))"
 echo "===   GEN_FLAGS=$GEN_FLAGS"
 echo "===   OPEN_FLAGS=$OPEN_FLAGS"
 echo "===   SEARCH_FLAGS=$SEARCH_FLAGS"
@@ -927,7 +938,7 @@ while [ ! -f "$D/STOP" ]; do
   if ! is_spells_net "$D/nets/gens$sp" "$SPELLS_WAVE"; then
     exit 1
   fi
-  echo "=== gens$gen: generate with gens$sp (champion gens$(champ), spells_wave=$SPELLS_WAVE) ($(date +%T))"
+  echo "=== gens$gen: generate with gens$sp (champion gens$(champ), spells_wave=$SPELLS_WAVE, rules=$SPELLS_RULES_TAG) ($(date +%T))"
   POOL_ARGS=()
   if [ "${FROM_START:-1}" != 1 ]; then
     if [ ! -f "$POOL" ] || [ "$(cat "$POOL.curr" 2>/dev/null || true)" != "$(curr_flags)" ]; then
@@ -941,10 +952,11 @@ while [ ! -f "$D/STOP" ]; do
   CO_NEXT="$D/data/gens$gen/carryover.next"
   CARRYOVER_ARGS=()
   if [ "${CARRYOVER:-1}" = 1 ]; then
-    # Crash recovery: finalize prior gen carryover only if same SPELLS_WAVE
+    # Crash recovery: finalize prior gen carryover only if same SPELLS_WAVE and SPELLS_RULES_TAG
     if [ "$gen" -gt 1 ] \
        && [ -f "$D/data/gens$((gen - 1))/DONE" ] \
-       && [ -f "$D/data/gens$((gen - 1))/SPELLS_W${SPELLS_WAVE}" ] \
+       && [ -f "$D/data/gens$((gen - 1))/$SPELLS_WAVE_MARKER" ] \
+       && [ -f "$D/data/gens$((gen - 1))/$SPELLS_RULES_MARKER" ] \
        && [ -f "$D/data/gens$((gen - 1))/carryover.next" ]; then
       mv -f "$D/data/gens$((gen - 1))/carryover.next" "$CO_FILE"
     fi
@@ -965,7 +977,7 @@ while [ ! -f "$D/STOP" ]; do
     [ "$try" = 2 ] && exit 1
     sleep 60
   done
-  touch "$D/data/gens$gen/LVIEW_V2" "$D/data/gens$gen/ARB24" "$D/data/gens$gen/SPELLS_W${SPELLS_WAVE}" "$D/data/gens$gen/DONE"
+  touch "$D/data/gens$gen/LVIEW_V2" "$D/data/gens$gen/ARB24" "$D/data/gens$gen/$SPELLS_WAVE_MARKER" "$D/data/gens$gen/$SPELLS_RULES_MARKER" "$D/data/gens$gen/DONE"
   if [ "${CARRYOVER:-1}" = 1 ] && [ -f "$CO_NEXT" ]; then
     mv -f "$CO_NEXT" "$CO_FILE"
   fi

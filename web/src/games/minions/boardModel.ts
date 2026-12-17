@@ -81,10 +81,9 @@ export const MAX_CYCLE = 16;
 export const MAX_CYCLE_LEN = MAX_CYCLE;
 /** Largest valid cell byte (`2 * NUM_UNITS`). */
 export const MAX_CELL_BYTE = 2 * NUM_UNITS;
-/** game::PHASE_ATTACK / PHASE_SPAWN / PHASE_SETTLE. */
+/** game::PHASE_ATTACK / PHASE_SPAWN. */
 export const PHASE_ATTACK = 0;
 export const PHASE_SPAWN = 1;
-export const PHASE_SETTLE = 2;
 /** Size of each bitboard mask in the v2 wire suffix (u128 LE). */
 export const MAP_MASK_BYTES = 16;
 /** Total v2 wire suffix length: graveyards (16B) + water (16B). */
@@ -745,7 +744,7 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
   const turn = dv.getUint16(o.turn, true);
   const winner = p[o.winner];
   if (side > 1) throw new Error(`minions state: bad side byte ${side}`);
-  if (phase > (isV8 ? PHASE_SETTLE : PHASE_SPAWN)) throw new Error(`minions state: bad phase byte ${phase}`);
+  if (phase > PHASE_SPAWN) throw new Error(`minions state: bad phase byte ${phase}`);
   if (winner > 3) throw new Error(`minions state: bad winner byte ${winner}`);
 
   let graveyardMask: bigint;
