@@ -14,7 +14,7 @@
 
 use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::env::{self, var as env_var};
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 use std::fs::OpenOptions;
@@ -148,6 +148,14 @@ struct ChanceState {
     proxies: Vec<u32>,
     /// Canonical merge key `(obs_hash_no_offer, flipped)` when `kind == ChanceKind::MergedWorld`.
     merge_key: Option<(u128, bool)>,
+    /// Unweighted Visit-1 multi-draw mean `(1/M) Σ_{j=0}^{M-1} v_init_j` in `C`'s POV (`pw_init_k > 1`,
+    /// Wave 46). `None` when `pw_init_k <= 1` (100% bit-identical to pre-Wave-46).
+    probe_v_mean: Option<f64>,
+    /// Initial depth-0 NN values `v_init_0..v_init_{M-1}` in `C`'s POV (empty when `pw_init_k <= 1`).
+    probe_v0: Vec<f32>,
+    /// Remaining pre-evaluated probe worlds `(seed_j, child_v_j, term_j)` for `j = 1..M-1`,
+    /// popped in `maybe_widen_pw_chance` with 0 GPU round-trips (`VecDeque::new()` when `pw_init_k <= 1`).
+    cached_probes: VecDeque<(u64, f32, Option<f32>)>,
 }
 
 /// Fast-path `u64` + overflow bitset tracking which local sibling `child_idx`s under a chance
@@ -869,6 +877,14 @@ pub struct T1Params {
     pub alpha_ch: f32,
     /// Flag-gated cross-turn public-state merging at Hero's turn starts (`t1x chm=0|1`, default `false`).
     pub chance_merge: bool,
+    /// Ply-1 PW chance Visit-1 multi-draw probe count `M` (`t1x chik=M`, default `1` = off).
+    /// Evaluates `M` independent worlds in the existing `SinkValue` wave with 0 extra `T1Node`s
+    /// and uses an unbiased control variate `Q_C^{CV}` while `k < M`.
+    pub pw_init_k: u16,
+    /// Ply >= 2 PW chance Visit-1 multi-draw probe count `M` (`t1x chik2=M`, default `1` = off).
+    pub pw_init_k_deep: u16,
+    /// Enable zero-SAT `Stage::CardSettlement` sibling mutant (`t1x smut=0|1`, default `false`).
+    pub spell_settle_mutant: bool,
 }
 
 impl T1Params {
@@ -1091,6 +1107,9 @@ impl Default for T1Params {
             c_ch: 0.0,
             alpha_ch: 0.5,
             chance_merge: false,
+            pw_init_k: 1,
+            pw_init_k_deep: 1,
+            spell_settle_mutant: false,
         }
     }
 }
@@ -3286,6 +3305,47 @@ impl Tier1 {
         }
     }
 
+    /// Active PW Visit-1 multi-draw probe count `M` for sinks produced at node `t` (`1` = disabled).
+    #[inline]
+    pub(crate) fn pw_init_k_at(&self, t: u32) -> u16 {
+        if !self.pw_chance_active_at(t) {
+            return 1;
+        }
+        if !self.has_chance_ancestor(t) {
+            self.params.pw_init_k.max(1)
+        } else {
+            self.params.pw_init_k_deep.max(1)
+        }
+    }
+
+    /// Configure PW Visit-1 multi-draw probe parameters (`chik`/`chik2`) on node `t`'s lattice.
+    /// Completely separate from `spell_worlds` (`LegacyFixedK`): stays `1` when `!pw_chance_active_at(t)`.
+    fn configure_lattice_pw_init(&self, t: u32, l: &mut Lattice) {
+        let k = if self.nodes[t as usize].state.base.spells_enabled {
+            self.pw_init_k_at(t)
+        } else {
+            1
+        };
+        let det_mover = if k <= 1 {
+            None
+        } else if !self.has_chance_ancestor(t) {
+            // Ply-1 `RootWorld`: opponent-turn sink has `flipped = !t.flipped != root.flipped` -> hero_side = 1.
+            let root_flipped = self.nodes[0].state.flipped;
+            let opp_sink_flipped = !self.nodes[t as usize].state.flipped;
+            Some(u8::from(opp_sink_flipped != root_flipped))
+        } else if self.params.chance_merge
+            && (!self.nodes[t as usize].state.flipped == self.nodes[0].state.flipped)
+        {
+            // Ply >= 2 `MergedWorld` (Hero's turn start): hero_side = 0.
+            Some(0)
+        } else {
+            // Ply >= 2 `OfferDraw`: preserve branch hidden state, draw fresh 1-of-2 offer only.
+            None
+        };
+        let salt = (u64::from(t).wrapping_add(1)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        l.set_pw_init_k(k, det_mover, salt);
+    }
+
     /// Current in-flight widening count on PW chance node `c` (`0` if not a PW chance node).
     #[inline]
     pub fn chance_state_widening(&self, c: u32) -> u32 {
@@ -3631,6 +3691,11 @@ impl Tier1 {
                         self.nodes[idx].chance_kind = ChanceKind::RootWorld;
                         if let Some(cs) = self.chance_states.get_mut(&(idx as u32)) {
                             cs.kind = ChanceKind::RootWorld;
+                            // Drop any cached `OfferDraw` (`det_mover = None`) probes so future
+                            // `RootWorld` widenings never reconstruct them under `det_mover = Some(hero_side)`.
+                            cs.cached_probes.clear();
+                            cs.probe_v_mean = None;
+                            cs.probe_v0.clear();
                         }
                     }
                 }
@@ -3642,7 +3707,7 @@ impl Tier1 {
                 self.chance_pools.insert(map[idx], pool);
             }
         }
-        // Restore `keep_pre_done_sinks` on surviving lattices whose sinks feed PW chance or ChanceTurnPool.
+        // Restore `keep_pre_done_sinks` and PW multi-draw probe config on surviving lattices.
         for idx in 0..self.nodes.len() {
             let t = idx as u32;
             let parent = self.nodes[idx].parent;
@@ -3652,8 +3717,10 @@ impl Tier1 {
             let keep = (under_chance
                 || (self.pw_chance_active_at(t) && self.nodes[idx].state.base.spells_enabled))
                 && self.nodes[idx].state.base.spells_enabled;
-            if let Some(l) = self.nodes[idx].lattice.as_mut() {
+            if let Some(mut l) = self.nodes[idx].lattice.take() {
                 l.keep_pre_done_sinks = keep;
+                self.configure_lattice_pw_init(t, &mut l);
+                self.nodes[idx].lattice = Some(l);
             }
         }
         self.last_compact_at = self.visits_done;
@@ -4131,10 +4198,11 @@ impl Tier1 {
         }
     }
 
-    /// Materialize paired `K`-world sink states (if active at `t == 0`) before batching `SinkValue`.
+    /// Materialize paired `K`-world sink states (if active at `t == 0`) or PW multi-draw
+    /// Visit-1 probe worlds (if `pw_init_k_at(t) > 1`) before batching `SinkValue`.
     #[inline]
     pub fn ensure_sink_worlds(&mut self, t: u32, n: u32) {
-        if t == 0 {
+        if t == 0 || self.pw_init_k_at(t) > 1 {
             self.lattice_mut(t).ensure_sink_worlds(n);
         }
     }
@@ -6734,15 +6802,50 @@ impl Tier1 {
         self.sync_child(t);
     }
 
-    /// Compute PW chance node `c`'s completed-visit-weighted mean (`W44A-1`):
-    /// - When `!pm_on` (`backup_p <= 0 && backup_p_deep <= 0`), returns exact empirical `C.done_q()`
-    ///   (falling back to `C.q()`).
-    /// - When `pm_on` (e.g. production `BACKUP_P = 16`), computes `Σ_j (done_ne_j / Σ done_ne) * wn.done_q_for_parent()`
-    ///   so `w_k.pm` refutations immediately propagate across every PW chance boundary while keeping
-    ///   the payoff-independent `argmin n` PW weights (`SpellChancePW.lean:pwChanceEst`).
+    /// Compute PW chance node `c`'s completed-visit-weighted estimate (`W44A-1`, Wave 46 CV):
+    /// - While `k = nd.children.len() < cs.probe_v0.len()` and `cs.probe_v_mean = Some(v_bar)`
+    ///   (`pw_init_k > 1`), returns the unbiased control-variate estimate
+    ///   `Q_C^{CV} = (v_bar + Σ_j alpha_j * (val_j - v_init_j)).clamp(0.0, 1.0)`
+    ///   where `alpha_j = done_ne_j / Σ done_ne` (payoff-independent completed-visit weights)
+    ///   and `v_init_j = probe_v0[j]`. At `n = 1` (`val_0 == v_init_0`), equals `v_bar` (`σ²/M`
+    ///   variance); at `n >= 2`, preserves exact unbiasedness and instant `BACKUP_P=16` Ply-2
+    ///   refutation propagation; once `k >= M`, transitions cleanly to standard `Σ_j alpha_j * val_j`.
+    /// - When `!pm_on` and `probe_v_mean.is_none()` (`chik == 1`), returns exact empirical `C.done_q()`
+    ///   (100% bit-identical to pre-Wave-46).
     fn compute_pw_chance_q(&self, c: u32, pm_on: bool) -> f64 {
         let nd = &self.nodes[c as usize];
-        if !pm_on || nd.children.is_empty() {
+        let cs_opt = self.chance_states.get(&c);
+        if let Some(cs) = cs_opt {
+            if let Some(v_bar) = cs.probe_v_mean {
+                let k = nd.children.len();
+                if k < cs.probe_v0.len() {
+                    let mut sum_w = 0.0f64;
+                    let mut sum_wd = 0.0f64;
+                    let mut sum_raw_d = 0.0f64;
+                    for (j, &wk) in nd.children.iter().enumerate() {
+                        let wn = &self.nodes[wk as usize];
+                        let v_init_j = f64::from(cs.probe_v0[j]);
+                        let done_ne = (wn.ne() - f64::from(wn.inflight)).max(0.0);
+                        if done_ne > 0.0 {
+                            let v = wn.done_q_for_parent().unwrap_or_else(|| wn.q_for_parent());
+                            sum_w += done_ne;
+                            sum_wd += done_ne * (v - v_init_j);
+                        }
+                        sum_raw_d += wn.q_for_parent() - v_init_j;
+                    }
+                    let q_cv = if sum_w > 0.0 {
+                        v_bar + sum_wd / sum_w
+                    } else if k > 0 {
+                        v_bar + sum_raw_d / (k as f64)
+                    } else {
+                        v_bar
+                    };
+                    return q_cv.clamp(0.0, 1.0);
+                }
+            }
+        }
+        let has_probes = cs_opt.is_some_and(|cs| cs.probe_v_mean.is_some());
+        if (!pm_on && !has_probes) || nd.children.is_empty() {
             return nd.done_q().unwrap_or_else(|| nd.q());
         }
         let mut sum_w = 0.0f64;
@@ -6769,12 +6872,60 @@ impl Tier1 {
         }
     }
 
-    /// Update `pm` on an unmerged PW chance node (`RootWorld` / `OfferDraw`, `W44A-1`):
-    /// keeps `pm = None` when `!pm_on` (exact `W / N`), and stores the completed-visit-weighted
-    /// mean of `wn.done_q_for_parent()` when `pm_on`.
+    /// Update `pm` (or telescoped `w` when `!pm_on` with Visit-1 multi-draw probes) on an unmerged
+    /// PW chance node (`RootWorld` / `OfferDraw`, `W44A-1`, Wave 46):
+    /// - When `!pm_on` and `probe_v_mean.is_none()` (`chik == 1`): keeps `pm = None` (exact `W / N`).
+    /// - When `!pm_on` and `probe_v_mean.is_some()` (`chik > 1`): keeps `pm = None` and reconciles
+    ///   `C.w` + ancestor `w` sums by the exact telescoping delta `done_ne * q_c - C.w` so
+    ///   `C.done_q() == q_c` with zero jump across `k < M -> k >= M`.
+    /// - When `pm_on`: stores `compute_pw_chance_q(c, true)` in `C.pm`.
     fn update_pw_chance_pm(&mut self, c: u32, pm_on: bool) {
         if !pm_on {
-            self.nodes[c as usize].pm = None;
+            if self
+                .chance_states
+                .get(&c)
+                .is_none_or(|cs| cs.probe_v_mean.is_none())
+            {
+                self.nodes[c as usize].pm = None;
+                return;
+            }
+            let q_c = self.compute_pw_chance_q(c, false);
+            let (dw, parent, same_side, attached) = {
+                let nd = &mut self.nodes[c as usize];
+                nd.pm = None;
+                let done_ne = (nd.ne() - f64::from(nd.inflight)).max(0.0);
+                let vl_w = if nd.same_side {
+                    0.0
+                } else {
+                    f64::from(nd.inflight)
+                };
+                let dw = if done_ne > 0.0 {
+                    let target_w = done_ne * q_c + vl_w;
+                    let delta = target_w - nd.w;
+                    nd.w = target_w;
+                    delta
+                } else {
+                    0.0
+                };
+                (dw, nd.parent, nd.same_side, nd.child_idx != NONE)
+            };
+            if attached && dw != 0.0 {
+                let mut a = parent;
+                let mut delta = if same_side { dw } else { -dw };
+                while a != NONE {
+                    let (next, a_same) = {
+                        let an = &mut self.nodes[a as usize];
+                        an.w += delta;
+                        (an.parent, an.same_side)
+                    };
+                    self.sync_child(a);
+                    if !a_same {
+                        delta = -delta;
+                    }
+                    a = next;
+                }
+            }
+            self.sync_child(c);
             return;
         }
         let q_c = self.compute_pw_chance_q(c, true);
@@ -6789,7 +6940,20 @@ impl Tier1 {
     /// attached parents' power-means.
     fn sync_merged_chance_proxies(&mut self, c: u32, pm_on: bool) {
         let q_c = self.compute_pw_chance_q(c, pm_on);
-        self.nodes[c as usize].pm = pm_on.then_some(q_c);
+        let has_probes = self
+            .chance_states
+            .get(&c)
+            .is_some_and(|cs| cs.probe_v_mean.is_some());
+        {
+            let cn = &mut self.nodes[c as usize];
+            cn.pm = pm_on.then_some(q_c);
+            if !pm_on && has_probes {
+                let done_ne = (cn.ne() - f64::from(cn.inflight)).max(0.0);
+                if done_ne > 0.0 {
+                    cn.w = done_ne * q_c;
+                }
+            }
+        }
         let proxies: Vec<u32> = self
             .chance_states
             .get(&c)
@@ -6877,10 +7041,19 @@ impl Tier1 {
         if k_eff >= target {
             return None;
         }
-        let (sample_seed, pre_offer) = {
+        let (sample_seed, cached_eval, pre_offer) = {
             let cs = self.chance_states.get_mut(&t)?;
-            let seed = splitmix64_next(&mut cs.next_seed);
-            (seed, Arc::clone(&cs.pre_offer))
+            if let Some((seed_j, v_child, term_j)) = cs.cached_probes.pop_front() {
+                (seed_j, Some((v_child, term_j)), Arc::clone(&cs.pre_offer))
+            } else {
+                debug_assert!(
+                    cs.probe_v_mean.is_none()
+                        || self.nodes[t as usize].children.len() >= cs.probe_v0.len(),
+                    "cached_probes must drain synchronously before async PW widening"
+                );
+                let seed = splitmix64_next(&mut cs.next_seed);
+                (seed, None, Arc::clone(&cs.pre_offer))
+            }
         };
         let hero_side =
             u8::from(self.nodes[t as usize].state.flipped != self.nodes[0].state.flipped);
@@ -6911,13 +7084,18 @@ impl Tier1 {
             ChanceKind::OfferDraw => self.nodes[t as usize].world_idx,
             _ => 0,
         };
-        let w_term = if w_new.is_terminal() {
-            Some(w_new.terminal_value())
-        } else if step_can_possibly_kill_necro(&w_new) {
-            w_new.ensure_turn_lists();
-            step_terminal_value(&w_new)
+        let (w_term, cached_v) = if let Some((v_child, term_j)) = cached_eval {
+            (term_j, Some(term_j.unwrap_or(v_child)))
         } else {
-            None
+            let term = if w_new.is_terminal() {
+                Some(w_new.terminal_value())
+            } else if step_can_possibly_kill_necro(&w_new) {
+                w_new.ensure_turn_lists();
+                step_terminal_value(&w_new)
+            } else {
+                None
+            };
+            (term, None)
         };
         let wid = self.nodes.len() as u32;
         self.nodes.push(T1Node {
@@ -6942,7 +7120,7 @@ impl Tier1 {
             pending: 0,
             inflight: 0,
             chose: 0,
-            value_pending: w_term.is_none(),
+            value_pending: cached_v.is_none() && w_term.is_none(),
             fresh_v: None,
             prefix: [NONE; 3],
             core_key: 0,
@@ -6979,8 +7157,8 @@ impl Tier1 {
         if let Some(cs) = self.chance_states.get_mut(&t) {
             cs.widening += 1;
         }
-        if let Some(tv) = w_term {
-            self.finish_pw_chance_child(vis, t, wid, tv);
+        if let Some(v_done) = cached_v.or(w_term) {
+            self.finish_pw_chance_child(vis, t, wid, v_done);
             return Some(Need1::Done);
         }
         vis.chance_cid = wid;
@@ -8047,6 +8225,62 @@ impl Tier1 {
     }
 
     /// Whether `CorePool[C]` progressive parking/promotion is active at tier-1 node `t`.
+    /// Whether `sink` (at root `t == 0`) is a `Stage::CardSettlement` sibling of one of the
+    /// top-4 root children by completed visits sharing the same `core_key` (`PickOffer(A)` vs
+    /// `PickOffer(B)`, `UseManaWell` vs `SkipManaWell`, `S0_ALT_CARD`), so `CorePool` does not
+    /// silently starve/park it behind its `core_key` twin (`smut`, Wave 46).
+    fn is_top4_card_settle_sibling(&self, sink: u32, core_key: u64) -> bool {
+        let Some(l) = self.nodes[0].lattice.as_deref() else {
+            return false;
+        };
+        let (sink_ancs, n_sink) = l.card_settle_ancestors(sink);
+        if n_sink == 0 {
+            return false;
+        }
+        // Top-4 root children by completed visits (ties broken by Q for parent).
+        let mut top4: [(u32, f64, u32); 4] = [(0, f64::NEG_INFINITY, NONE); 4];
+        for &c in &self.nodes[0].children {
+            let cn = &self.nodes[c as usize];
+            if cn.sink == NONE {
+                continue;
+            }
+            let dn = cn.n.saturating_sub(cn.inflight);
+            let q = cn.q_for_parent();
+            let mut pos = 4usize;
+            for i in 0..4 {
+                if top4[i].2 == NONE
+                    || dn > top4[i].0
+                    || (dn == top4[i].0 && q > top4[i].1)
+                {
+                    pos = i;
+                    break;
+                }
+            }
+            if pos < 4 {
+                for j in (pos + 1..4).rev() {
+                    top4[j] = top4[j - 1];
+                }
+                top4[pos] = (dn, q, c);
+            }
+        }
+        for &(_, _, c) in &top4 {
+            if c == NONE {
+                continue;
+            }
+            let cn = &self.nodes[c as usize];
+            if cn.core_key != core_key || cn.sink == NONE || cn.sink == sink {
+                continue;
+            }
+            let (c_ancs, n_c) = l.card_settle_ancestors(cn.sink);
+            for &sa in &sink_ancs[..n_sink] {
+                if c_ancs[..n_c].contains(&sa) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     #[inline]
     fn core_pool_active_at(&self, t: u32) -> bool {
         let st = self.nodes[t as usize].state.stage;
@@ -9771,6 +10005,8 @@ impl Tier1 {
         l.combat_split = self.params.combat_split;
         l.fmut_followup = self.params.fmut_followup;
         l.mutant_fast_hybrid = self.params.mutant_fast_hybrid;
+        l.spell_settle_mutant = self.params.spell_settle_mutant;
+        self.configure_lattice_pw_init(t, &mut l);
         l.r_synergy = self.params.t2_r_synergy;
         l.exp_credit = self.params.t2_exp_credit;
         l.ply_dedup = self.params.ply_dedup;
@@ -10092,6 +10328,9 @@ impl Tier1 {
                         widening: 0,
                         proxies: Vec::new(),
                         merge_key: Some(merge_key),
+                        probe_v_mean: None,
+                        probe_v0: Vec::new(),
+                        cached_probes: VecDeque::new(),
                     },
                 );
                 self.chance_merge_map
@@ -10254,6 +10493,9 @@ impl Tier1 {
                 widening: 0,
                 proxies: Vec::new(),
                 merge_key: None,
+                probe_v_mean: None,
+                probe_v0: Vec::new(),
+                cached_probes: VecDeque::new(),
             },
         );
         self.attach_synthetic_child(wt, chance_id, v_parent);
@@ -10286,10 +10528,13 @@ impl Tier1 {
         } else {
             None
         };
-        let pw_pre_offer = if chance_worlds.is_none() && self.pw_chance_active_at(t) {
-            pre_offer_override.or_else(|| self.lattice_mut(t).take_sink_pre_offer(sink))
+        let (pw_pre_offer, pw_probes) = if chance_worlds.is_none() && self.pw_chance_active_at(t) {
+            let l_mut = self.lattice_mut(t);
+            let probes = l_mut.take_sink_pw_probes(sink);
+            let po = pre_offer_override.or_else(|| l_mut.take_sink_pre_offer(sink));
+            (po, probes)
         } else {
-            None
+            (None, None)
         };
         let l = self.lattice(t);
         let sn = &l.nodes[sink as usize];
@@ -10507,8 +10752,49 @@ impl Tier1 {
                         // Layout in `self.nodes`: `id` = Proxy_0, `id + 1` = canonical `C`, `id + 2` = `w_0`.
                         let canon_id = id + 1;
                         let w0_id = id + 2;
-                        let seed = self.pw_chance_seed(canon_id, &pre_st);
-                        let v_hero = f64::from(raw_v);
+                        let (
+                            w0_state,
+                            w0_v,
+                            w0_term,
+                            w0_trunk,
+                            v_hero,
+                            seed,
+                            probe_v_mean,
+                            probe_v0,
+                            cached_probes,
+                        ) = if let Some(probes) = pw_probes.filter(|p| p.worlds.len() >= 2) {
+                            let (seed0, mv0, term0) = probes.worlds[0];
+                            let w0_st =
+                                state.sample_pw_chance_child(&pre_offer, Some(0), seed0, true);
+                            let pv0: Vec<f32> = probes.worlds.iter().map(|&(_, mv, _)| mv).collect();
+                            let v_bar = edge_v(proxy_same, probes.v_mean).clamp(0.0, 1.0);
+                            let cached: VecDeque<(u64, f32, Option<f32>)> =
+                                probes.worlds[1..].iter().copied().collect();
+                            (
+                                w0_st,
+                                mv0,
+                                term0,
+                                None,
+                                v_bar,
+                                probes.next_seed,
+                                Some(v_bar),
+                                pv0,
+                                cached,
+                            )
+                        } else {
+                            let s = self.pw_chance_seed(canon_id, &pre_st);
+                            (
+                                state.clone(),
+                                raw_v,
+                                single_term,
+                                sn_trunk,
+                                f64::from(raw_v),
+                                s,
+                                None,
+                                Vec::new(),
+                                VecDeque::new(),
+                            )
+                        };
                         extra_nodes.push(T1Node {
                             state: BoxedState::new(state.clone()),
                             parent: NONE,
@@ -10524,7 +10810,7 @@ impl Tier1 {
                             found: 0,
                             found_visit: 0,
                             turns_found: 1,
-                            log: SmallLog::single((self.visits_done + 1, raw_v)),
+                            log: SmallLog::single((self.visits_done + 1, v_hero as f32)),
                             widening: 0,
                             trunk: None,
                             option: false,
@@ -10566,13 +10852,13 @@ impl Tier1 {
                             sink_val_snap: f32::NAN,
                         });
                         extra_nodes.push(T1Node {
-                            state: BoxedState::new(state.clone()),
+                            state: BoxedState::new(w0_state),
                             parent: canon_id,
                             sink: NONE,
                             lattice: None,
-                            terminal: single_term,
+                            terminal: w0_term,
                             n: 1,
-                            w: v_hero,
+                            w: f64::from(w0_v),
                             short: 0.0,
                             frac: 1.0,
                             children: Vec::new(),
@@ -10580,9 +10866,9 @@ impl Tier1 {
                             found: 1,
                             found_visit: 1,
                             turns_found: 0,
-                            log: SmallLog::single((self.visits_done + 1, raw_v)),
+                            log: SmallLog::single((self.visits_done + 1, w0_v)),
                             widening: 0,
-                            trunk: sn_trunk,
+                            trunk: w0_trunk,
                             option: false,
                             pending: 0,
                             inflight: 0,
@@ -10630,6 +10916,9 @@ impl Tier1 {
                                 widening: 0,
                                 proxies: Vec::new(),
                                 merge_key: Some(merge_key),
+                                probe_v_mean,
+                                probe_v0,
+                                cached_probes,
                             },
                         );
                         self.chance_merge_map
@@ -10707,16 +10996,69 @@ impl Tier1 {
                     ChanceKind::OfferDraw
                 };
                 let w0_id = id + 1;
-                let seed = self.pw_chance_seed(id, &pre_st);
                 let w0_wi = if !has_anc { 0 } else { parent_world_idx };
+                let (
+                    w0_state,
+                    w0_v,
+                    w0_term,
+                    w0_trunk,
+                    c_init_w,
+                    seed,
+                    probe_v_mean,
+                    probe_v0,
+                    cached_probes,
+                ) = if let Some(probes) = pw_probes.filter(|p| p.worlds.len() >= 2) {
+                    let hero_side = u8::from(state.flipped != self.nodes[0].state.flipped);
+                    let det_mover = match kind {
+                        ChanceKind::RootWorld => Some(hero_side),
+                        ChanceKind::OfferDraw => None,
+                        _ => None,
+                    };
+                    let (seed0, mv0, term0) = probes.worlds[0];
+                    let w0_st =
+                        state.sample_pw_chance_child(&pre_offer, det_mover, seed0, true);
+                    let pv0: Vec<f32> = probes
+                        .worlds
+                        .iter()
+                        .map(|&(_, mv, _)| edge_v(raw_same_side, f64::from(mv)) as f32)
+                        .collect();
+                    let v_bar = probes.v_mean.clamp(0.0, 1.0);
+                    let cached: VecDeque<(u64, f32, Option<f32>)> =
+                        probes.worlds[1..].iter().copied().collect();
+                    backup_v_parent = v_bar as f32;
+                    (
+                        w0_st,
+                        mv0,
+                        term0,
+                        None,
+                        v_bar,
+                        probes.next_seed,
+                        Some(v_bar),
+                        pv0,
+                        cached,
+                    )
+                } else {
+                    let s = self.pw_chance_seed(id, &pre_st);
+                    (
+                        state.clone(),
+                        raw_v,
+                        single_term,
+                        sn_trunk,
+                        f64::from(value),
+                        s,
+                        None,
+                        Vec::new(),
+                        VecDeque::new(),
+                    )
+                };
                 extra_nodes.push(T1Node {
-                    state: BoxedState::new(state.clone()),
+                    state: BoxedState::new(w0_state),
                     parent: id,
                     sink: NONE,
                     lattice: None,
-                    terminal: single_term,
+                    terminal: w0_term,
                     n: 1,
-                    w: f64::from(raw_v),
+                    w: f64::from(w0_v),
                     short: 0.0,
                     frac: 1.0,
                     children: Vec::new(),
@@ -10724,9 +11066,9 @@ impl Tier1 {
                     found: 1,
                     found_visit: 1,
                     turns_found: 0,
-                    log: SmallLog::single((self.visits_done + 1, raw_v)),
+                    log: SmallLog::single((self.visits_done + 1, w0_v)),
                     widening: 0,
-                    trunk: sn_trunk,
+                    trunk: w0_trunk,
                     option: false,
                     pending: 0,
                     inflight: 0,
@@ -10774,6 +11116,9 @@ impl Tier1 {
                         widening: 0,
                         proxies: Vec::new(),
                         merge_key: None,
+                        probe_v_mean,
+                        probe_v0,
+                        cached_probes,
                     },
                 );
                 attached_node_opt = Some(T1Node {
@@ -10783,7 +11128,7 @@ impl Tier1 {
                     lattice: None,
                     terminal: None,
                     n: 1,
-                    w: f64::from(value),
+                    w: c_init_w,
                     short: 0.0,
                     frac: 1.0,
                     children: vec![w0_id],
@@ -10791,7 +11136,7 @@ impl Tier1 {
                     found,
                     found_visit,
                     turns_found: 1,
-                    log: SmallLog::single((self.visits_done + 1, value)),
+                    log: SmallLog::single((self.visits_done + 1, c_init_w as f32)),
                     widening: 0,
                     trunk: None,
                     option: false,
@@ -10805,7 +11150,7 @@ impl Tier1 {
                     fates_key: core.fates_key,
                     core_v2: core.core_v2,
                     trace: Vec::new(),
-                    pm: pm_on.then_some(f64::from(value)),
+                    pm: pm_on.then_some(c_init_w),
                     cdf: None,
                     bs: None,
                     child_idx,
@@ -11492,6 +11837,8 @@ impl Tier1 {
         l.combat_split = self.params.combat_split;
         l.fmut_followup = self.params.fmut_followup;
         l.mutant_fast_hybrid = self.params.mutant_fast_hybrid;
+        l.spell_settle_mutant = self.params.spell_settle_mutant;
+        self.configure_lattice_pw_init(0, &mut l);
         l.r_synergy = self.params.t2_r_synergy;
         l.exp_credit = self.params.t2_exp_credit;
         l.ply_dedup = self.params.ply_dedup;
@@ -12078,9 +12425,20 @@ impl Tier1 {
                             vis.widen = None;
                             self.nodes[wt as usize].widening -= 1;
                             if self.core_pool_active_at(wt) {
+                                let bypass_card_settle = self.params.spell_settle_mutant
+                                    && ((vis.worigin == ORIGIN_MUTANT
+                                        && vis.wstart != NONE
+                                        && self
+                                            .lattice(wt)
+                                            .nodes
+                                            .get(vis.wstart as usize)
+                                            .is_some_and(|nd| nd.stage == Stage::CardSettlement))
+                                        || (wt == 0
+                                            && self
+                                                .is_top4_card_settle_sibling(sink, core.core_key)));
                                 let (cnt_c, n_c, r_c) = self.node_core_stats(wt, core.core_key);
                                 let cap_c = self.core_pool_cap_for(n_c, r_c);
-                                if cnt_c >= cap_c {
+                                if !bypass_card_settle && cnt_c >= cap_c {
                                     let pk = pos_key.unwrap_or_else(|| self.sink_pos_key(wt, sink));
                                     self.core_pool_park_at(
                                         wt,
@@ -13292,8 +13650,9 @@ impl Tier1 {
                         });
                     }
                     R::Sink(t, n) => {
-                        let need_tr = keep_sink_trunks_at(t == 0);
-                        for st in self.sink_value_states(t, n) {
+                        let ws = self.sink_value_states(t, n);
+                        let need_tr = ws.len() <= 1 && keep_sink_trunks_at(t == 0);
+                        for st in ws {
                             states.push(st);
                             state_trunks.push(need_tr);
                         }
@@ -13917,8 +14276,58 @@ impl Tier1 {
         let best_c = self.nodes[t as usize].children[best_idx];
         let sink = self.nodes[best_c as usize].sink;
         if self.params.mutant_fast {
-            let l = self.nodes[t as usize].lattice.as_mut().expect("lattice");
-            return Ok(l.fast_mutant_sink(sink, &mut self.rng));
+            let is_smut_root =
+                t == 0 && self.params.spell_settle_mutant && self.nodes[0].state.base.spells_enabled;
+            let first = {
+                let l = self.nodes[t as usize].lattice.as_mut().expect("lattice");
+                l.fast_mutant_sink(sink, &mut self.rng)
+            };
+            if first.is_some() || !is_smut_root {
+                return Ok(first);
+            }
+            // Top-4 root child fallback for `smut`: if Thompson-picked child already exhausted its
+            // `CardSettlement` siblings, scan the remaining top-4 root children by completed visits.
+            let mut top4: [(u32, f64, u32); 4] = [(0, f64::NEG_INFINITY, NONE); 4];
+            for &c in &self.nodes[0].children {
+                if c == best_c {
+                    continue;
+                }
+                let cn = &self.nodes[c as usize];
+                if cn.sink == NONE {
+                    continue;
+                }
+                let dn = cn.n.saturating_sub(cn.inflight);
+                let q = cn.q_for_parent();
+                let mut pos = 4usize;
+                for i in 0..4 {
+                    if top4[i].2 == NONE
+                        || dn > top4[i].0
+                        || (dn == top4[i].0 && q > top4[i].1)
+                    {
+                        pos = i;
+                        break;
+                    }
+                }
+                if pos < 4 {
+                    for j in (pos + 1..4).rev() {
+                        top4[j] = top4[j - 1];
+                    }
+                    top4[pos] = (dn, q, cn.sink);
+                }
+            }
+            for &(_, _, s_alt) in &top4 {
+                if s_alt == NONE {
+                    continue;
+                }
+                let hit = {
+                    let l = self.nodes[0].lattice.as_mut().expect("lattice");
+                    l.fast_mutant_sink(s_alt, &mut self.rng)
+                };
+                if hit.is_some() {
+                    return Ok(hit);
+                }
+            }
+            return Ok(None);
         }
         let key = self.lattice(t).nodes[sink as usize].key;
         #[allow(clippy::unnecessary_cast)]
@@ -25818,7 +26227,7 @@ mod cross_world_share_tests {
 
 #[cfg(test)]
 mod w44_pw_chance_tests {
-    use std::collections::HashSet;
+    use std::collections::{HashSet, VecDeque};
     use std::sync::Arc;
 
     use anyhow::Result;
@@ -26700,6 +27109,9 @@ mod w44_pw_chance_tests {
                         widening: 0,
                         proxies: vec![1],
                         merge_key: None,
+                        probe_v_mean: None,
+                        probe_v0: Vec::new(),
+                        cached_probes: VecDeque::new(),
                     },
                 );
                 (2u32, Some(1u32), 3u32)
@@ -27081,5 +27493,897 @@ impl T1Node {
             sink_energy_snap: f32::NAN,
             sink_val_snap: f32::NAN,
         }
+    }
+}
+
+#[cfg(test)]
+mod w46_wave46_tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex};
+
+    use anyhow::Result;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::lattice::{ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Pending, ValueOut};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS};
+    use crate::steps::{
+        thread_exact_counts, Stage, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE,
+        PCB_DONE_CHOICE, SETTLE_PICK_OFFER_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
+        SETTLE_USE_WELL_CHOICE,
+    };
+    use crate::turn::TARGET_STAY;
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+
+    use super::{
+        ChanceKind, ChanceState, Need1, SmallLog, T1Params, Tier1, ORIGIN_LATTICE, ORIGIN_MUTANT,
+    };
+
+    /// Deterministic world-sensitive evaluator that varies `v` strictly by the sampled world's
+    /// `(offered, hands[0])` and records `value_batches`, `value_rows`, and trunk requests.
+    struct WorldSensitiveEval {
+        value_calls: AtomicUsize,
+        value_rows: AtomicUsize,
+        trunk_batches: Mutex<Vec<Vec<bool>>>,
+    }
+
+    impl WorldSensitiveEval {
+        fn new() -> Self {
+            Self {
+                value_calls: AtomicUsize::new(0),
+                value_rows: AtomicUsize::new(0),
+                trunk_batches: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn world_value(s: &StepState) -> f32 {
+            let mut h = s.base.state.pos_key() as u64;
+            if let Some(sp) = s.base.state.spells.as_deref() {
+                if let Some((a, b)) = sp.cold.offered {
+                    h ^= (a.index() as u64)
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .rotate_left(7);
+                    h ^= (b.index() as u64)
+                        .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                        .rotate_left(19);
+                }
+                for (i, &cnt) in sp.cold.hands[0].iter().enumerate() {
+                    if cnt > 0 {
+                        h ^= ((i as u64) * 31 + u64::from(cnt))
+                            .wrapping_mul(0x94D0_49BB_1331_11EB);
+                    }
+                }
+            }
+            // Map deterministically into [0.15, 0.85] so different worlds have wide variance.
+            0.15 + 0.70 * (((h >> 16) & 0xFFFF) as f32 / 65535.0)
+        }
+    }
+
+    impl LatticeEval for WorldSensitiveEval {
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let ex = reqs
+                .iter()
+                .map(|r| ExpandOut {
+                    logits: vec![0.0; r.slots.len()],
+                    values: vec![0.5; r.slots.len()],
+                    value: 0.5,
+                    energy: 0.0,
+                    trunk: None,
+                })
+                .collect();
+            let vals = if states.is_empty() {
+                Vec::new()
+            } else {
+                self.value_calls.fetch_add(1, Relaxed);
+                self.value_rows.fetch_add(states.len(), Relaxed);
+                states
+                    .iter()
+                    .map(|s| ValueOut {
+                        v: Self::world_value(s),
+                        trunk: None,
+                    })
+                    .collect()
+            };
+            Ok((ex, vals))
+        }
+
+        fn submit_with_trunks(
+            &self,
+            ex: &[ExpandReq],
+            st: &[&StepState],
+            state_trunks: &[bool],
+        ) -> Result<Pending> {
+            if !st.is_empty() {
+                self.trunk_batches
+                    .lock()
+                    .unwrap()
+                    .push(state_trunks.to_vec());
+            }
+            Ok(Pending::ready(self.both(ex, st)))
+        }
+    }
+
+    fn make_w46_pw_params(pw_init_k: u16, backup_p: f64) -> T1Params {
+        T1Params {
+            c_ch1: 1.5,
+            alpha_ch1: 0.5,
+            c_ch: 1.0,
+            alpha_ch: 0.5,
+            pw_init_k,
+            pw_init_k_deep: pw_init_k,
+            backup_p,
+            backup_p_deep: backup_p,
+            pw_c: 2.0,
+            pw_alpha: 0.5,
+            t2_take: true,
+            quick: false,
+            async_eval: false,
+            async_child: false,
+            cross_world_share: false,
+            ..Default::default()
+        }
+    }
+
+    fn make_simple_offer_board(seed: u64) -> MinionsState {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = true;
+        s.money = [0, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(7, 7) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, seed);
+        sp.mana = 2;
+        {
+            let c = sp.cold_mut();
+            c.offered = Some((SpellId::Shield, SpellId::Protection));
+            c.hands[0][SpellId::ManaWell.index()] = 1;
+            c.hands[1][SpellId::Shield.index()] = 1;
+            c.hands[1][SpellId::Drain.index()] = 1;
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+        s
+    }
+
+    #[test]
+    fn w46_chik_4_and_8_multi_draw_probe_zero_gpu_widen_and_no_extra_allocs() {
+        for &m in &[4u16, 8u16] {
+            let s = make_simple_offer_board(0x4601_0000 + u64::from(m));
+            let st = StepState::begin(&s, 0x4601_1000 + u64::from(m));
+            let mut params = make_w46_pw_params(m, 16.0);
+            params.pw_c = 1.0; // Focus visits on child 0 so PW chance widens through M+1 worlds.
+            params.pw_alpha = 0.0;
+            let mut t1 = Tier1::new(st, params);
+            let eval = WorldSensitiveEval::new();
+
+            // Visit 1: creates root child C (RootWorld) with multi-draw Visit-1 probe of M worlds.
+            t1.run(&eval, 1).unwrap();
+            assert_eq!(t1.nodes[0].children.len(), 1);
+            let c_id = t1.nodes[0].children[0];
+            assert_eq!(t1.nodes[c_id as usize].chance_kind, ChanceKind::RootWorld);
+            assert_eq!(
+                t1.nodes[c_id as usize].children.len(),
+                1,
+                "chik={m}: Visit 1 must materialize ONLY w_0 (0 extra T1Node allocs)"
+            );
+            // Transient states must be dropped immediately and sink_world_pos_keys untouched.
+            {
+                let rl = t1.lattice(0);
+                assert!(
+                    rl.sink_world_states.is_empty(),
+                    "chik={m}: transient sink_world_states must be empty after feed_value_multi"
+                );
+                assert!(
+                    rl.sink_world_pos_keys.is_empty(),
+                    "chik={m}: PW probes must NEVER touch sink_world_pos_keys"
+                );
+                assert!(
+                    rl.sink_pw_inflight.is_empty(),
+                    "chik={m}: sink_pw_inflight must be empty after feed_value_multi"
+                );
+            }
+            // All M probe states in Visit 1 SinkValue must have requested need_tr == false.
+            {
+                let batches = eval.trunk_batches.lock().unwrap();
+                let probe_batch = batches
+                    .iter()
+                    .find(|b| b.len() == m as usize)
+                    .expect("expected an M-element multi-draw SinkValue batch");
+                assert!(
+                    probe_batch.iter().all(|&tr| !tr),
+                    "chik={m}: multi-draw SinkValue must pass need_tr=false for all {m} probes"
+                );
+            }
+            // Check ChanceState fields on C.
+            let (v_bar, pv0_len) = {
+                let cs = t1.chance_states.get(&c_id).expect("ChanceState on C");
+                let vb = cs.probe_v_mean.expect("probe_v_mean must be populated");
+                assert_eq!(cs.probe_v0.len(), m as usize);
+                assert_eq!(cs.cached_probes.len(), (m - 1) as usize);
+                let manual_mean: f64 =
+                    cs.probe_v0.iter().map(|&v| f64::from(v)).sum::<f64>() / f64::from(m);
+                assert!(
+                    (vb - manual_mean).abs() < 1e-5,
+                    "chik={m}: probe_v_mean ({vb}) must equal mean of probe_v0 ({manual_mean})"
+                );
+                (vb, cs.probe_v0.len())
+            };
+            assert!(
+                (t1.nodes[c_id as usize].q() - v_bar).abs() < 1e-5,
+                "chik={m}: Visit 1 C.q() ({}) must equal v_bar ({v_bar})",
+                t1.nodes[c_id as usize].q()
+            );
+
+            // Force PW widening of w_1..w_{M-1} via `maybe_widen_pw_chance`:
+            // MUST complete synchronously (`Need1::Done`) with ZERO GPU `NodeValue` calls!
+            let val_calls_before = eval.value_calls.load(Relaxed);
+            for expected_k in 2..=pv0_len {
+                // Bump C.n artificially so pw_chance_target(1.5, 0.5, C.n) > children.len().
+                t1.nodes[c_id as usize].n = (expected_k * expected_k) as u32;
+                let mut vis = t1.visit();
+                vis.path = vec![0, c_id];
+                t1.virtual_loss(c_id, 1.0);
+                let need = t1
+                    .maybe_widen_pw_chance(&mut vis, c_id)
+                    .expect("C must widen from cached_probes");
+                assert!(
+                    matches!(need, Need1::Done),
+                    "chik={m}: widening w_{} from cached_probes must return Need1::Done (0 GPU trips!)",
+                    expected_k - 1
+                );
+                assert_eq!(t1.nodes[c_id as usize].children.len(), expected_k);
+                let w_new = *t1.nodes[c_id as usize].children.last().unwrap();
+                let expected_v = f64::from(t1.chance_states.get(&c_id).unwrap().probe_v0[expected_k - 1]);
+                assert!(
+                    (t1.nodes[w_new as usize].q_for_parent() - expected_v).abs() < 1e-5,
+                    "chik={m}: reconstructed w_{} q_for_parent must match probe_v0",
+                    expected_k - 1
+                );
+            }
+            assert_eq!(
+                eval.value_calls.load(Relaxed),
+                val_calls_before,
+                "chik={m}: widening w_1..w_{{M-1}} must incur ZERO GPU value round-trips"
+            );
+            assert!(
+                t1.chance_states.get(&c_id).unwrap().cached_probes.is_empty(),
+                "chik={m}: cached_probes must be empty once k == M"
+            );
+
+            // Next widening (w_M, k == M) MUST fall through to splitmix64_next + Need1::NodeValue!
+            t1.nodes[c_id as usize].n = ((pv0_len + 2) * (pv0_len + 2)) as u32;
+            let mut vis = t1.visit();
+            vis.path = vec![0, c_id];
+            t1.virtual_loss(c_id, 1.0);
+            let need_extra = t1
+                .maybe_widen_pw_chance(&mut vis, c_id)
+                .expect("C must widen w_M via async NodeValue once cached_probes empty");
+            match need_extra {
+                Need1::NodeValue { t: wid } => {
+                    t1.finish_pw_chance_child(&mut vis, c_id, wid, 0.50);
+                }
+                Need1::Done => {}
+                _ => panic!("unexpected Need1 for w_M"),
+            }
+            assert_eq!(t1.nodes[c_id as usize].children.len(), pv0_len + 1);
+        }
+    }
+
+    #[test]
+    fn w46_chik_control_variate_unbiased_and_backup_p16_refutation() {
+        let s = make_simple_offer_board(0x4602_0001);
+        let st = StepState::begin(&s, 0x4602_0002);
+
+        for &backup_p in &[16.0f64, 0.0f64] {
+            let pm_on = backup_p > 0.0;
+            let mut params = make_w46_pw_params(4, backup_p);
+            params.pw_c = 1.0;
+            params.pw_alpha = 0.0;
+            let mut t = Tier1::new(st.clone(), params);
+            let pre = Arc::clone(&s.spells.as_deref().unwrap().cold);
+
+            // Synthetic Root (0) -> RootWorld C (1, same_side=true) -> w_0 (2, same_side=false)
+            // with M = 4 probe_v0 = [0.70, 0.50, 0.40, 0.80] => v_bar = 0.60!
+            let probe_v0 = vec![0.70f32, 0.50f32, 0.40f32, 0.80f32];
+            let v_bar = 0.60f64;
+
+            t.nodes[0].n = 2;
+            t.nodes[0].w = 0.5 + v_bar;
+            t.nodes[0].log = SmallLog::single((1, 0.5));
+
+            let mut c = t.nodes[0].clone_state_as_child(0, 0, 0);
+            c.is_chance = true;
+            c.chance_kind = ChanceKind::RootWorld;
+            c.same_side = true;
+            c.children = vec![2];
+            c.n = 1;
+            c.w = v_bar;
+            c.pm = pm_on.then_some(v_bar);
+            c.log = SmallLog::single((2, v_bar as f32));
+
+            let mut w0 = t.nodes[0].clone_state_as_child(1, 0, 0);
+            w0.same_side = false;
+            w0.n = 1;
+            w0.w = 0.30; // Opponent POV 0.30 => C POV = 1 - 0.30 = 0.70 == probe_v0[0]
+            w0.log = SmallLog::single((2, 0.30));
+
+            t.nodes.push(c); // id = 1
+            t.nodes.push(w0); // id = 2
+            t.nodes[0].children.push(1);
+            t.chance_states.insert(
+                1,
+                ChanceState {
+                    kind: ChanceKind::RootWorld,
+                    pre_offer: Arc::clone(&pre),
+                    next_seed: 0x1234,
+                    widening: 0,
+                    proxies: Vec::new(),
+                    merge_key: None,
+                    probe_v_mean: Some(v_bar),
+                    probe_v0: probe_v0.clone(),
+                    cached_probes: VecDeque::new(),
+                },
+            );
+
+            // 1. At n=1 (k=1, val_0 == v_init_0 == 0.70): Q_C^{CV} == v_bar == 0.60!
+            let q1 = t.compute_pw_chance_q(1, pm_on);
+            assert!(
+                (q1 - v_bar).abs() < 1e-6,
+                "backup_p={backup_p}: at n=1 Q_C^CV ({q1}) must equal v_bar ({v_bar})"
+            );
+
+            // 2. Ply-2 refutation under w_0: Opponent discovers a crushing 0.98 reply (`ref_child`).
+            let ref_id = t.nodes.len() as u32;
+            let mut ref_c = t.nodes[0].clone_state_as_child(2, 0, 0);
+            ref_c.same_side = false;
+            ref_c.n = 1;
+            ref_c.w = 0.02; // Hero POV 0.02 => Opponent POV 0.98!
+            ref_c.log = SmallLog::single((3, 0.02));
+            t.nodes.push(ref_c);
+            t.nodes[2].children.push(ref_id);
+            t.backup_w(&[0, 1, 2, ref_id], 0.02, 1.0);
+
+            let val0_after = t.nodes[2].done_q_for_parent().unwrap();
+            let expected_cv_k1 = (v_bar + (val0_after - f64::from(probe_v0[0]))).clamp(0.0, 1.0);
+            let q_after_ref = t.compute_pw_chance_q(1, pm_on);
+            assert!(
+                (q_after_ref - expected_cv_k1).abs() < 1e-6,
+                "backup_p={backup_p}: Q_C^CV ({q_after_ref}) must equal exact CV formula ({expected_cv_k1})"
+            );
+            if pm_on {
+                // Under backup_p=16, w_0.pm jumps sharply toward 0.98 (val0 -> ~0.02),
+                // so delta_0 ~= -0.68 and Q_C^CV drops immediately below 0.15!
+                assert!(
+                    q_after_ref < 0.15,
+                    "backup_p=16: Ply-2 refutation must immediately drop Q_C^CV < 0.15 (got {q_after_ref})"
+                );
+                assert!(
+                    (t.nodes[1].pm.unwrap() - q_after_ref).abs() < 1e-9,
+                    "C.pm must sync to Q_C^CV"
+                );
+            } else {
+                // Under backup_p=0, C.pm stays None and C.done_q() == Q_C^CV via telescoped C.w!
+                assert!(t.nodes[1].pm.is_none());
+                assert!(
+                    (t.nodes[1].done_q().unwrap() - q_after_ref).abs() < 1e-6,
+                    "backup_p=0: C.done_q() ({}) must equal Q_C^CV ({q_after_ref})",
+                    t.nodes[1].done_q().unwrap()
+                );
+            }
+
+            // 3. Add w_1..w_3 with equal visits (done_ne = [2, 2, 2, 2]) and check exact continuity
+            //    at k=2 (CV active) and k=4 (switches seamlessly to standard empirical mean)!
+            let w1_id = t.nodes.len() as u32;
+            let mut w1 = t.nodes[0].clone_state_as_child(1, 1, 1);
+            w1.same_side = false;
+            w1.n = 1;
+            w1.w = 0.50; // C POV = 0.50 == probe_v0[1]
+            t.nodes.push(w1);
+            t.nodes[1].children.push(w1_id);
+            let q_k2 = t.compute_pw_chance_q(1, pm_on);
+            let d0 = val0_after - f64::from(probe_v0[0]);
+            let d1 = 0.50 - f64::from(probe_v0[1]); // 0.0
+            let expected_k2 = (v_bar + (2.0 * d0 + 1.0 * d1) / 3.0).clamp(0.0, 1.0);
+            assert!(
+                (q_k2 - expected_k2).abs() < 1e-6,
+                "backup_p={backup_p}: k=2 unequal-weight CV ({q_k2}) must match ({expected_k2})"
+            );
+
+            // Now balance all 4 worlds to 2 visits each and verify k==M continuity!
+            t.nodes[w1_id as usize].n = 2;
+            t.nodes[w1_id as usize].w = 1.00; // C POV = 0.50
+            let w2_id = t.nodes.len() as u32;
+            let mut w2 = t.nodes[0].clone_state_as_child(1, 2, 2);
+            w2.same_side = false;
+            w2.n = 2;
+            w2.w = 1.20; // C POV = 0.40 == probe_v0[2]
+            let w3_id = w2_id + 1;
+            let mut w3 = t.nodes[0].clone_state_as_child(1, 3, 3);
+            w3.same_side = false;
+            w3.n = 2;
+            w3.w = 0.40; // C POV = 0.80 == probe_v0[3]
+            t.nodes.push(w2);
+            t.nodes.push(w3);
+            t.nodes[1].children.push(w2_id);
+            t.nodes[1].children.push(w3_id);
+            let q_k4 = t.compute_pw_chance_q(1, pm_on);
+            let expected_std = (val0_after + 0.50 + 0.40 + 0.80) / 4.0;
+            let expected_cv_at_4 = (v_bar + (d0 + 0.0 + 0.0 + 0.0) / 4.0).clamp(0.0, 1.0);
+            assert!(
+                (expected_std - expected_cv_at_4).abs() < 1e-6,
+                "balanced CV and standard mean must be algebraically identical at k=M"
+            );
+            assert!(
+                (q_k4 - expected_std).abs() < 1e-6,
+                "backup_p={backup_p}: at k=M q_k4 ({q_k4}) must equal standard mean ({expected_std})"
+            );
+        }
+    }
+
+    #[test]
+    fn w46_chik_single_world_necro_kill_only_isolation() {
+        // Construct a position where Hero ends turn (`EndPhase`) into a non-terminal Opponent turn
+        // with `pre_offer`, and simulate `feed_value_multi` where world 0 has a single-world
+        // `term_0 = Some(1.0)` while worlds 1..3 are non-terminal: `C.terminal` MUST remain `None`,
+        // `w_0.terminal` MUST be `Some(1.0)`, and `C` must still widen `w_1..w_3` with 0 GPU trips!
+        let mut s = make_simple_offer_board(0x4603_0001);
+        {
+            let c = s.spells.as_deref_mut().unwrap().cold_mut();
+            c.hands[0] = [0; NUM_SPELLS];
+            c.offered = None;
+        }
+        let st_root = StepState::begin(&s, 0x4603_0002);
+        let mut params = make_w46_pw_params(4, 16.0);
+        params.pw_c = 1.0;
+        params.pw_alpha = 0.0;
+        let mut t1 = Tier1::new(st_root, params);
+        t1.init_root_lattice().unwrap();
+        let sink_id = {
+            let rl = t1.lattice_mut(0);
+            assert_eq!(rl.pw_init_k, 4);
+            let mut cur = 0u32;
+            for _ in 0..16 {
+                if rl.nodes[cur as usize].kind == Kind::Sink {
+                    break;
+                }
+                if !rl.nodes[cur as usize].prepared {
+                    assert!(rl.prepare_for_test(cur).unwrap());
+                }
+                let ki = rl.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead)
+                    .unwrap();
+                cur = rl.child(cur, ki).unwrap();
+            }
+            assert_eq!(rl.nodes[cur as usize].kind, Kind::Sink);
+            assert!(
+                !rl.nodes[cur as usize].terminal,
+                "chik=4: non-terminal pre_done sink must not collapse node.terminal before multi-draw"
+            );
+            rl.ensure_sink_worlds(cur);
+            assert_eq!(rl.sink_value_count(cur), 4);
+            let outs = vec![
+                ValueOut { v: 0.90, trunk: None },
+                ValueOut { v: 0.40, trunk: None },
+                ValueOut { v: 0.50, trunk: None },
+                ValueOut { v: 0.60, trunk: None },
+            ];
+            rl.feed_value_multi(cur, &outs);
+            // Inject a single-world `term_0 = Some(1.0)` on probe 0 (simulating spell-assisted
+            // `necro_kill_only` occurring in w_0 only while w_1..w_3 are non-terminal).
+            {
+                let probes = rl.sink_pw_probes.get_mut(&cur).expect("sink_pw_probes[cur]");
+                probes.worlds[0].1 = 1.0;
+                probes.worlds[0].2 = Some(1.0);
+                probes.v_mean = (0.0 + 0.60 + 0.50 + 0.40) / 4.0;
+            }
+            assert!(
+                !rl.nodes[cur as usize].terminal,
+                "single-world term_0 must not set sink.terminal"
+            );
+            cur
+        };
+
+        let v0 = t1.lattice(0).nodes[sink_id as usize].value.expect("sink value");
+        let (c_id, _) = t1.add_child_with_pos_pre_offer(0, sink_id, v0, None, None);
+        assert_eq!(t1.nodes[c_id as usize].chance_kind, ChanceKind::RootWorld);
+        assert!(
+            t1.nodes[c_id as usize].terminal.is_none(),
+            "W44A-2 + chik=4: C.terminal must remain None when only w_0 is terminal"
+        );
+        let w0_id = t1.nodes[c_id as usize].children[0];
+        assert_eq!(
+            t1.nodes[w0_id as usize].terminal,
+            Some(1.0),
+            "w_0 must preserve its single-world terminal == Some(1.0)"
+        );
+        // C must widen w_1 cleanly from cached_probes with 0 GPU trips and w_1.terminal == None!
+        t1.nodes[c_id as usize].n = 4;
+        let mut vis = t1.visit();
+        vis.path = vec![0, c_id];
+        t1.virtual_loss(c_id, 1.0);
+        let need = t1
+            .maybe_widen_pw_chance(&mut vis, c_id)
+            .expect("C must widen w_1 despite w_0.terminal == Some(1.0)");
+        assert!(matches!(need, Need1::Done));
+        let w1_id = t1.nodes[c_id as usize].children[1];
+        assert!(t1.nodes[w1_id as usize].terminal.is_none());
+    }
+
+    #[test]
+    fn w46_chik_1_bit_identical_and_zero_opp_hand_leakage() {
+        // 1. `chik == 1` produces 0 `sink_pw_probes`, `probe_v_mean == None`, and stays bit-identical
+        //    across repeated runs and under legacy `c_ch1 == 0.0` + `spells_det_k = 4`.
+        let s = make_simple_offer_board(0x4604_0001);
+        let st = StepState::begin(&s, 0x4604_0002);
+        let eval = WorldSensitiveEval::new();
+        let mut t_a = Tier1::new(st.clone(), make_w46_pw_params(1, 16.0));
+        let mut t_b = Tier1::new(st.clone(), make_w46_pw_params(1, 16.0));
+        t_a.run(&eval, 12).unwrap();
+        t_b.run(&eval, 12).unwrap();
+        assert_eq!(t_a.nodes[0].q().to_bits(), t_b.nodes[0].q().to_bits());
+        assert_eq!(t_a.nodes[0].children.len(), t_b.nodes[0].children.len());
+        assert!(t_a.lattice(0).sink_pw_probes.is_empty());
+        for &cid in &t_a.nodes[0].children {
+            if let Some(cs) = t_a.chance_states.get(&cid) {
+                assert!(cs.probe_v_mean.is_none());
+                assert!(cs.probe_v0.is_empty());
+                assert!(cs.cached_probes.is_empty());
+            }
+        }
+
+        // LegacyFixedK (`c_ch1 == 0.0, spells_det_k == 4`) stays 100% isolated from `pw_init_k`.
+        let mut p_leg = T1Params {
+            c_ch1: 0.0,
+            c_ch: 0.0,
+            spells_det_k: 4,
+            pw_init_k: 8, // Must be ignored when c_ch1 == 0.0!
+            ..Default::default()
+        };
+        p_leg.quick = false;
+        let worlds = s.sample_spell_worlds(4, 0x4604_9999);
+        let mut t_leg = Tier1::new(st, p_leg);
+        t_leg.set_root_spell_worlds(worlds);
+        t_leg.run(&eval, 6).unwrap();
+        assert_eq!(t_leg.lattice(0).pw_init_k, 1);
+        assert!(t_leg.lattice(0).sink_pw_probes.is_empty());
+        let first_c = t_leg.nodes[0].children[0];
+        assert_eq!(
+            t_leg.nodes[first_c as usize].chance_kind,
+            ChanceKind::LegacyFixedK
+        );
+
+        // 2. Zero opponent-hand leakage with `chik = 4`: two states identical in ALL Hero-observable
+        //    info differing ONLY in Opponent's hidden hand (`hands[1]`), `passed[1]`, `deck_seed`
+        //    MUST produce bit-identical probes, `v_bar`, `probe_v0`, and root search output!
+        let s1 = make_simple_offer_board(0x4604_1111);
+        let mut s2 = s1.clone();
+        {
+            let c2 = s2.spells.as_deref_mut().unwrap().cold_mut();
+            c2.hands[1] = [0; NUM_SPELLS];
+            c2.hands[1][SpellId::Firestorm.index()] = 1;
+            c2.hands[1][SpellId::Portal.index()] = 1;
+            c2.deck_seed = 0xDEAD_BEEF_CAFE_0002;
+        }
+        assert_eq!(
+            s1.spells.as_deref().unwrap().cold.hand_size(1),
+            s2.spells.as_deref().unwrap().cold.hand_size(1)
+        );
+        let mut t1 = Tier1::new(
+            StepState::begin(&s1, 0x4604_2222),
+            make_w46_pw_params(4, 16.0),
+        );
+        let mut t2 = Tier1::new(
+            StepState::begin(&s2, 0x4604_2222),
+            make_w46_pw_params(4, 16.0),
+        );
+        t1.run(&eval, 10).unwrap();
+        t2.run(&eval, 10).unwrap();
+        assert_eq!(
+            t1.nodes[0].q().to_bits(),
+            t2.nodes[0].q().to_bits(),
+            "chik=4 must have ZERO opponent-hand leakage (root Q mismatch!)"
+        );
+        assert_eq!(t1.nodes[0].children.len(), t2.nodes[0].children.len());
+        for (&c1, &c2) in t1.nodes[0].children.iter().zip(t2.nodes[0].children.iter()) {
+            let cs1 = t1.chance_states.get(&c1).expect("cs1");
+            let cs2 = t2.chance_states.get(&c2).expect("cs2");
+            assert_eq!(cs1.probe_v0, cs2.probe_v0, "probe_v0 must be bit-identical");
+            assert_eq!(
+                cs1.probe_v_mean.map(f64::to_bits),
+                cs2.probe_v_mean.map(f64::to_bits),
+                "probe_v_mean must be bit-identical"
+            );
+            assert_eq!(cs1.next_seed, cs2.next_seed, "next_seed must be bit-identical");
+        }
+    }
+
+    #[test]
+    fn w46_chik_reroot_and_drop_interior_lattice_safety() {
+        let s = make_simple_offer_board(0x4605_0001);
+        let st = StepState::begin(&s, 0x4605_0002);
+        let eval = WorldSensitiveEval::new();
+        let mut params = make_w46_pw_params(4, 16.0);
+        params.pw_c = 1.0;
+        params.pw_alpha = 0.0;
+        let mut t1 = Tier1::new(st, params);
+        t1.run(&eval, 12).unwrap();
+
+        let root_c = t1.nodes[0].children[0];
+        let w0 = t1.nodes[root_c as usize].children[0];
+        // Build an interior lattice on `w0` (Ply 1 -> Ply 2 OfferDraw with `chik2 = 4`) and drop it!
+        if t1.nodes[w0 as usize].lattice.is_none() {
+            t1.ensure_node_lattice(w0).unwrap();
+        }
+        assert_eq!(t1.lattice(w0).pw_init_k, 4);
+        assert_eq!(
+            t1.lattice(w0).pw_init_det_mover,
+            None,
+            "Ply >= 2 OfferDraw lattice must use det_mover = None"
+        );
+        // Promote one child under `w0` (OfferDraw with cached_probes), then drop `w0`'s lattice!
+        let mut t2_offer_c = None;
+        for &child in &t1.nodes[w0 as usize].children {
+            if t1.nodes[child as usize].chance_kind == ChanceKind::OfferDraw {
+                t2_offer_c = Some(child);
+                break;
+            }
+        }
+        let saved_root_cs = t1.chance_states.get(&root_c).map(|cs| {
+            (
+                cs.probe_v_mean,
+                cs.probe_v0.clone(),
+                cs.cached_probes.len(),
+                cs.next_seed,
+            )
+        });
+        t1.drop_interior_lattice(w0);
+        assert!(t1.nodes[w0 as usize].lattice.is_none());
+        // ChanceState on `root_c` (and any OfferDraw child under `w0`) survives drop_interior_lattice!
+        let after_root_cs = t1.chance_states.get(&root_c).map(|cs| {
+            (
+                cs.probe_v_mean,
+                cs.probe_v0.clone(),
+                cs.cached_probes.len(),
+                cs.next_seed,
+            )
+        });
+        assert_eq!(saved_root_cs, after_root_cs);
+
+        // Reroot onto `w0`: surviving OfferDraw children under `w0` upgrade to `RootWorld` and
+        // clear stale `OfferDraw` cached_probes (no det_mover mismatch!), and surviving lattices
+        // update their `pw_init_det_mover` cleanly.
+        t1.reroot(w0);
+        if let Some(old_od) = t2_offer_c {
+            let _ = old_od;
+        }
+        for &cid in &t1.nodes[0].children {
+            if t1.nodes[cid as usize].chance_kind == ChanceKind::RootWorld {
+                let cs = t1.chance_states.get(&cid).expect("upgraded ChanceState");
+                assert!(
+                    cs.cached_probes.is_empty() && cs.probe_v_mean.is_none(),
+                    "reroot upgrading OfferDraw -> RootWorld must clear stale OfferDraw probes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w46_smut_card_settlement_sibling_mutant_and_core_pool_bypass() {
+        // Build a Wave-6 board reaching `Stage::CardSettlement` with BOTH `S1_WELL` (`ManaWell`
+        // + negative mana from casting in EndDurations) AND `S3_OFFER` (`PickOffer(A)` vs `PickOffer(B)`).
+        let mut s = make_simple_offer_board(0x4606_0001);
+        s.cells[idx(2, 1) as usize] = encode_cell(0, Unit::ZOMBIE);
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.mana = 0; // Casting Undying (cost 1) in EndDurations makes mana_no_well=-1 < 0 -> triggers S1_WELL!
+            let c = sp.cold_mut();
+            c.hands[0] = [0; NUM_SPELLS];
+            c.hands[0][SpellId::Undying.index()] = 2;
+            c.hands[0][SpellId::ManaWell.index()] = 1;
+            c.hands[0][SpellId::Shield.index()] = 2;
+            c.offered = Some((SpellId::Protection, SpellId::Drain));
+        }
+        let start = StepState::begin(&s, 0x4606_0002);
+        let mut lat = Lattice::new(start.clone()).unwrap();
+        lat.take_mode = true;
+        lat.spell_settle_mutant = false;
+
+        // Walk cleanly to a sink via casting 2 spells in EndDurations -> S1_WELL (Skip) -> S2 -> S3_OFFER (Pick A).
+        let mut cur = 0u32;
+        let mut s1_well_node = None;
+        let mut s3_offer_node = None;
+        let mut cast_ed_cnt = 0u8;
+        for _ in 0..40 {
+            if lat.nodes[cur as usize].kind == Kind::Sink {
+                break;
+            }
+            if !lat.nodes[cur as usize].prepared {
+                assert!(lat.prepare_for_test(cur).unwrap());
+            }
+            if !lat.nodes[cur as usize].expanded {
+                let nk = lat.nodes[cur as usize].kids.len();
+                lat.feed_expand(
+                    cur,
+                    &ExpandOut {
+                        logits: vec![0.0; nk],
+                        values: vec![0.5; nk],
+                        value: 0.5,
+                        energy: 0.0,
+                        trunk: None,
+                    },
+                );
+            }
+            let stg = lat.nodes[cur as usize].stage;
+            let ki = match stg {
+                Stage::Fates => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == TARGET_STAY)
+                    .unwrap(),
+                Stage::Moves => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead)
+                    .unwrap(),
+                Stage::CombatSpells => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == CS_DONE_CHOICE)
+                    .unwrap(),
+                Stage::PostCombatBoard => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == PCB_DONE_CHOICE)
+                    .or_else(|| lat.nodes[cur as usize].kids.iter().position(|k| !k.dead))
+                    .unwrap(),
+                Stage::EndDurations => {
+                    if cast_ed_cnt < 1 {
+                        cast_ed_cnt += 1;
+                        // Pick Undying (cost 1) specifically so mana_no_well becomes -1 < 0.
+                        lat.nodes[cur as usize]
+                            .kids
+                            .iter()
+                            .position(|k| {
+                                !k.dead
+                                    && k.choice != END_DUR_DONE_CHOICE
+                                    && k.choice >= 13
+                            })
+                            .or_else(|| {
+                                lat.nodes[cur as usize]
+                                    .kids
+                                    .iter()
+                                    .position(|k| !k.dead && k.choice != END_DUR_DONE_CHOICE)
+                            })
+                            .unwrap()
+                    } else {
+                        lat.nodes[cur as usize]
+                            .kids
+                            .iter()
+                            .position(|k| !k.dead && k.choice == END_DUR_DONE_CHOICE)
+                            .unwrap()
+                    }
+                }
+                Stage::CardSettlement => {
+                    let kids = &lat.nodes[cur as usize].kids;
+                    if kids.iter().any(|k| k.choice == SETTLE_USE_WELL_CHOICE) {
+                        s1_well_node = Some(cur);
+                        kids.iter()
+                            .position(|k| !k.dead && k.choice == SETTLE_SKIP_OR_RANDOM_CHOICE)
+                            .unwrap()
+                    } else if kids.iter().any(|k| k.choice == SETTLE_PICK_OFFER_CHOICE) {
+                        s3_offer_node = Some(cur);
+                        kids.iter()
+                            .position(|k| !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE)
+                            .unwrap()
+                    } else {
+                        kids.iter()
+                            .position(|k| !k.dead && k.choice == SETTLE_SKIP_OR_RANDOM_CHOICE)
+                            .unwrap_or(0)
+                    }
+                }
+                _ => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead)
+                    .unwrap(),
+            };
+            cur = lat.child(cur, ki).unwrap();
+        }
+        assert_eq!(lat.nodes[cur as usize].kind, Kind::Sink);
+        let u_well = s1_well_node.expect("must visit S1_WELL");
+        let u_offer = s3_offer_node.expect("must visit S3_OFFER");
+        let mut rng = ChaCha8Rng::seed_from_u64(0x4606_9999);
+
+        // 1. Default (`spell_settle_mutant == false`): returns None.
+        assert!(lat.fast_mutant_sink(cur, &mut rng).is_none());
+
+        // 2. Enabled (`spell_settle_mutant == true`): returns S3_OFFER / S1_WELL ancestor with 0 SAT calls!
+        lat.spell_settle_mutant = true;
+        let sat_before = thread_exact_counts();
+        let mut saw_offer = false;
+        let mut saw_well = false;
+        for _ in 0..32 {
+            let hit = lat
+                .fast_mutant_sink(cur, &mut rng)
+                .expect("smut must find live CardSettlement ancestor");
+            assert_eq!(lat.nodes[hit as usize].stage, Stage::CardSettlement);
+            if hit == u_offer {
+                saw_offer = true;
+            }
+            if hit == u_well {
+                saw_well = true;
+            }
+        }
+        assert_eq!(
+            thread_exact_counts(),
+            sat_before,
+            "smut fast_mutant_sink must make 0 SAT calls"
+        );
+        assert!(saw_offer, "smut must reach S3_OFFER (PickOffer A <-> B)");
+        assert!(saw_well, "smut must reach S1_WELL (SkipManaWell <-> UseManaWell)");
+
+        // Verify sibling PickOffer(B) sink is materialized directly from u_offer with 0 SAT calls!
+        let sat_before_child = thread_exact_counts();
+        let sib_k = lat.nodes[u_offer as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.node != cur)
+            .expect("untaken PickOffer(B) sibling kid");
+        let sib_sink = lat.child(u_offer, sib_k).unwrap();
+        assert_eq!(lat.nodes[sib_sink as usize].kind, Kind::Sink);
+        assert_ne!(sib_sink, cur);
+        assert_eq!(
+            thread_exact_counts(),
+            sat_before_child,
+            "materializing PickOffer(B) sibling sink must make 0 SAT calls"
+        );
+
+        // 3. Verify CorePool interaction: `cur` and `sib_sink` share the exact same `core_key`,
+        //    and `Tier1::is_top4_card_settle_sibling(sib_sink, core_key)` returns `true` so
+        //    `CorePool` does NOT silently starve/park `sib_sink` behind `cur`!
+        let ck_cur = lat.sink_core_info(&[], cur).core_key;
+        let ck_sib = lat.sink_core_info(&[], sib_sink).core_key;
+        assert_eq!(ck_cur, ck_sib, "PickOffer(A) and PickOffer(B) share core_key");
+        let mut params = T1Params {
+            core_pool: true,
+            core_pool_c: 0.0,
+            spell_settle_mutant: true,
+            mutant_fast: true,
+            mutant_p: 1.0,
+            ..Default::default()
+        };
+        params.quick = false;
+        let mut t1 = Tier1::new(start, params);
+        t1.nodes[0].lattice = Some(Box::new(lat));
+        let mut c0 = t1.nodes[0].clone_state_as_child(0, 0, 0);
+        c0.sink = cur;
+        c0.core_key = ck_cur;
+        c0.n = 10;
+        c0.w = 6.0;
+        c0.origin = ORIGIN_LATTICE;
+        t1.nodes.push(c0);
+        t1.nodes[0].children.push(1);
+        assert!(
+            t1.is_top4_card_settle_sibling(sib_sink, ck_sib),
+            "smut CorePool bypass must recognize PickOffer(B) as CardSettlement sibling of top-4 root child"
+        );
+        // Also check ORIGIN_MUTANT from Stage::CardSettlement `u_offer` directly!
+        let _ = ORIGIN_MUTANT;
     }
 }

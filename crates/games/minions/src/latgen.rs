@@ -35,6 +35,7 @@
 //!   record's kids in order: `u8 cell, u8 slot, u16 pad, f32 visits, f32
 //!   mean value`.
 
+use std::any::Any;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::env::{self, var as env_var};
@@ -51,7 +52,7 @@ use std::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::{self, panicking};
+use std::thread::{self, panicking, ScopedJoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, ensure, Result};
@@ -2515,8 +2516,14 @@ enum Task {
         /// Optional fallback `TurnSpec` witness shared across keys of this turn start
         /// (used only when an individual `RootedKey`'s own witness is `None`).
         group_witness: Option<Arc<TurnSpec>>,
-        /// Wall-clock start time for the generous `4x` deadlock safety cap.
+        /// Wall-clock start time (for diagnostic `wall_ms` reporting).
         started_at: Instant,
+        /// Last wall-clock time `r.sinks().len()` or `r.expansions` advanced, used for the `4x`
+        /// progress-stall cap (`last_progress_at.elapsed() >= 4.0 * max_secs`) so healthy siblings
+        /// making progress aren't falsely killed when another sibling in the 8-task group is slow.
+        last_progress_at: Instant,
+        /// Snapshot `(r.sinks().len(), r.expansions)` at `last_progress_at`.
+        last_progress: (usize, u32),
         /// Per-task active CPU time (ns) accumulated only during this task's own `advance_rooted`
         /// calls, decoupling sibling tasks from another task's stall or transient host load.
         active_ns: u64,
@@ -5345,22 +5352,29 @@ impl Worker<'_> {
                 group_keys,
                 group_witness,
                 started_at,
+                last_progress_at,
+                last_progress,
                 active_ns,
             } => {
-                const ROOTED_WALL_SAFETY_MULT: f64 = 4.0;
+                const ROOTED_STALL_SAFETY_MULT: f64 = 4.0;
                 let max_secs = self.cfg.rooted_search_max_secs;
                 let max_active_ns = if max_secs > 0.0 {
                     (max_secs * 1e9) as u64
                 } else {
                     u64::MAX
                 };
-                let wall_cap_secs = max_secs * ROOTED_WALL_SAFETY_MULT;
-                let is_timed_out = |active: u64, started: Instant| -> bool {
+                let stall_cap_secs = max_secs * ROOTED_STALL_SAFETY_MULT;
+                let is_timed_out = |active: u64, last_prog: Instant| -> bool {
                     max_secs > 0.0
                         && (active >= max_active_ns
-                            || started.elapsed().as_secs_f64() >= wall_cap_secs)
+                            || last_prog.elapsed().as_secs_f64() >= stall_cap_secs)
                 };
-                let mut timed_out = is_timed_out(*active_ns, *started_at);
+                let cur_prog = (r.sinks().len(), r.expansions);
+                if cur_prog != *last_progress {
+                    *last_progress = cur_prog;
+                    *last_progress_at = Instant::now();
+                }
+                let mut timed_out = is_timed_out(*active_ns, *last_progress_at);
                 if !timed_out {
                     let mut needs = Vec::new();
                     let twin_params = tw.filter(|t| t.1 != self.cfg.rooted.inflight).map(|t| {
@@ -5399,8 +5413,13 @@ impl Worker<'_> {
                         }
                     };
                     *active_ns = active_ns.saturating_add(step_t0.elapsed().as_nanos() as u64);
+                    let after_prog = (r.sinks().len(), r.expansions);
+                    if after_prog != *last_progress {
+                        *last_progress = after_prog;
+                        *last_progress_at = Instant::now();
+                    }
                     if !done {
-                        timed_out = is_timed_out(*active_ns, *started_at);
+                        timed_out = is_timed_out(*active_ns, *last_progress_at);
                         if !timed_out {
                             return Ok(Next::Wait(
                                 needs
@@ -5423,13 +5442,16 @@ impl Worker<'_> {
                         .map_or(lat.start.stage, |nd| nd.stage);
                     let active_ms = *active_ns / 1_000_000;
                     let wall_ms = started_at.elapsed().as_millis();
+                    let stall_ms = last_progress_at.elapsed().as_millis();
                     eprintln!(
-                        "rooted-t2 timeout: turn={} stage={:?} active_ms={} wall_ms={} sinks={} board={}",
+                        "rooted-t2 timeout: turn={} stage={:?} active_ms={} stall_ms={} wall_ms={} sinks={} exp={} board={}",
                         lat.start.base.turn,
                         at_stage,
                         active_ms,
+                        stall_ms,
                         wall_ms,
                         r.sinks().len(),
+                        r.expansions,
                         board_hex(&lat.start.base.state),
                     );
                     r.abandoned = true;
@@ -5828,26 +5850,32 @@ impl Worker<'_> {
                                 spell_key.as_ref(),
                                 eff_wit,
                             )? {
+                                let now = Instant::now();
                                 self.twin.push(Task::Rooted {
                                     lat: l2,
                                     r: Rooted::new(at2),
                                     tw: Some((id, inf)),
                                     group_keys: Vec::new(),
                                     group_witness: None,
-                                    started_at: Instant::now(),
+                                    started_at: now,
+                                    last_progress_at: now,
+                                    last_progress: (0, 0),
                                     active_ns: 0,
                                 });
                             }
                         }
                     }
                     let remaining_keys = keys_guard.into_inner();
+                    let now = Instant::now();
                     return Ok(Some(Task::Rooted {
                         lat,
                         r: Rooted::new(at),
                         tw,
                         group_keys: remaining_keys,
                         group_witness: witness.clone().or(key_wit),
-                        started_at: Instant::now(),
+                        started_at: now,
+                        last_progress_at: now,
+                        last_progress: (0, 0),
                         active_ns: 0,
                     }));
                 }
@@ -6004,25 +6032,31 @@ impl Worker<'_> {
                                 spell_key.as_ref(),
                                 eff_wit,
                             )? {
+                                let now = Instant::now();
                                 self.twin.push(Task::Rooted {
                                     lat: l2,
                                     r: Rooted::new(at2),
                                     tw: Some((id, inf)),
                                     group_keys: Vec::new(),
                                     group_witness: None,
-                                    started_at: Instant::now(),
+                                    started_at: now,
+                                    last_progress_at: now,
+                                    last_progress: (0, 0),
                                     active_ns: 0,
                                 });
                             }
                         }
                     }
+                    let now = Instant::now();
                     return Ok(Some(Task::Rooted {
                         lat,
                         r: Rooted::new(at),
                         tw,
                         group_keys: Vec::new(),
                         group_witness: None,
-                        started_at: Instant::now(),
+                        started_at: now,
+                        last_progress_at: now,
+                        last_progress: (0, 0),
                         active_ns: 0,
                     }));
                 }
@@ -8317,29 +8351,98 @@ impl Worker<'_> {
                             if lat.start.stage != Stage::PickNecro {
                                 nodes.retain(|_| self.rng.gen::<f64>() < f);
                             }
-                            if !nodes.is_empty() {
+                            let mut keys = Vec::with_capacity(nodes.len());
+                            let mut stages = Vec::with_capacity(nodes.len());
+                            let mut seen_nodes: HashSet<u32> = HashSet::with_capacity(nodes.len());
+                            let mut seen_keys: HashSet<(
+                                Key,
+                                Option<CsNodeKey>,
+                                Option<PcbNodeKey>,
+                                Option<SpellNodeKey>,
+                            )> = HashSet::with_capacity(nodes.len());
+                            let wit = if !nodes.is_empty() {
                                 lat.ensure_state(target);
-                                let wit = Some(Arc::new(*lat.nodes[target as usize].state().done()));
-                                let mut keys = Vec::with_capacity(nodes.len());
-                                let mut stages = Vec::with_capacity(nodes.len());
+                                let w = Some(Arc::new(*lat.nodes[target as usize].state().done()));
                                 for n in nodes {
                                     let nd = &lat.nodes[n as usize];
-                                    keys.push((
-                                        nd.key,
-                                        lat.node_cs_key(n),
-                                        lat.node_pcb_key(n),
-                                        lat.node_spell_key(n),
-                                        wit.clone(),
-                                    ));
-                                    stages.push(nd.stage);
+                                    let cs_k = lat.node_cs_key(n);
+                                    let pcb_k = lat.node_pcb_key(n);
+                                    let sp_k = lat.node_spell_key(n);
+                                    seen_nodes.insert(n);
+                                    if seen_keys.insert((nd.key, cs_k.clone(), pcb_k.clone(), sp_k.clone())) {
+                                        keys.push((nd.key, cs_k, pcb_k, sp_k, w.clone()));
+                                        stages.push(nd.stage);
+                                    }
                                 }
+                                w
+                            } else {
+                                None
+                            };
+                            // Wave 46: alongside the picked turn's path, scan the top-4 root
+                            // children by visits and also harvest any non-forced
+                            // `Stage::CardSettlement` / `Stage::CombatSpells` nodes on their paths
+                            // (deduped cleanly, each carrying its own exact sibling witness).
+                            if lat.start.base.spells_enabled && lat.start.stage != Stage::PickNecro {
+                                let mut top4: Vec<(u32, u32, u32)> = t1.nodes[0]
+                                    .children
+                                    .iter()
+                                    .filter_map(|&c| {
+                                        let cn = &t1.nodes[c as usize];
+                                        let csink = cn.sink;
+                                        if csink == NONE
+                                            || csink == target
+                                            || (csink as usize) >= lat.nodes.len()
+                                        {
+                                            return None;
+                                        }
+                                        let done_n = cn.n.saturating_sub(cn.inflight);
+                                        Some((done_n, cn.n, csink))
+                                    })
+                                    .collect();
+                                top4.sort_unstable_by(|a, b| {
+                                    b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2))
+                                });
+                                top4.truncate(4);
+                                for (_, _, c_sink) in top4 {
+                                    let extra = lat.path_to_filtered(c_sink, true, &mut self.rng)?;
+                                    let mut spell_nodes: Vec<u32> = extra
+                                        .into_iter()
+                                        .filter(|&n| {
+                                            !seen_nodes.contains(&n)
+                                                && matches!(
+                                                    lat.nodes[n as usize].stage,
+                                                    Stage::CardSettlement | Stage::CombatSpells
+                                                )
+                                                && (f >= 1.0 || self.rng.gen::<f64>() < f)
+                                        })
+                                        .collect();
+                                    if spell_nodes.is_empty() {
+                                        continue;
+                                    }
+                                    lat.ensure_state(c_sink);
+                                    let wit_c = Some(Arc::new(*lat.nodes[c_sink as usize].state().done()));
+                                    for n in spell_nodes.drain(..) {
+                                        let nd = &lat.nodes[n as usize];
+                                        let cs_k = lat.node_cs_key(n);
+                                        let pcb_k = lat.node_pcb_key(n);
+                                        let sp_k = lat.node_spell_key(n);
+                                        seen_nodes.insert(n);
+                                        if seen_keys.insert((nd.key, cs_k.clone(), pcb_k.clone(), sp_k.clone())) {
+                                            keys.push((nd.key, cs_k, pcb_k, sp_k, wit_c.clone()));
+                                            stages.push(nd.stage);
+                                        }
+                                    }
+                                }
+                            }
+                            if !keys.is_empty() {
+                                let grp_wit = wit.or_else(|| keys[0].4.clone());
                                 self.c.rooted_queued.fetch_add(keys.len() as u64, Relaxed);
                                 q.lock().unwrap().push(RootedGroup {
                                     start: lat.start.clone(),
                                     keys,
                                     stages,
                                     trunk: None,
-                                    witness: wit,
+                                    witness: grp_wit,
                                 });
                             }
                         }
@@ -10852,7 +10955,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         }
         hs.into_iter()
             .chain(deep_hs)
-            .map(|h| h.join().expect("worker panicked"))
+            .map(|h| join_worker("worker panicked", h))
             .collect()
     });
     reclaim_phase_handoff_memory();
@@ -11301,6 +11404,25 @@ fn rooted_twin() -> Option<&'static [usize]> {
     (!v.is_empty()).then_some(v.as_slice())
 }
 
+/// Format a caught thread panic payload (`&str` / `String`) instead of `Any { .. }` (Wave 46).
+fn format_panic_payload(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+/// Join a scoped worker thread, preserving its real panic message if it panicked (Wave 46).
+fn join_worker<T>(label: &str, h: ScopedJoinHandle<'_, T>) -> T {
+    match h.join() {
+        Ok(v) => v,
+        Err(payload) => panic!("{label}: {}", format_panic_payload(payload.as_ref())),
+    }
+}
+
 /// Select up to `want` rooted T2 candidates, retaining 100% of `Stage::PickNecro` items
 /// FIRST (up to `want`) and then balancing the remaining budget across 6 stage buckets:
 /// `[0: Fates, 1: Moves, 2: Spawns|PostCombatBoard, 3: EndDurations, 4: CardSettlement, 5: CombatSpells]`.
@@ -11720,7 +11842,7 @@ fn rooted_phase_with(
             }
         }
         hs.into_iter()
-            .map(|h| h.join().expect("tier-2 phase worker panicked"))
+            .map(|h| join_worker("tier-2 phase worker panicked", h))
             .collect()
     });
     reclaim_phase_handoff_memory();
@@ -12639,13 +12761,16 @@ mod tests {
             assert_eq!(rem.len(), 6);
             let mut phase = RootedPhaseGroups::new(1, Some(&pool));
             let lat = Lattice::new(start.clone()).unwrap();
+            let now = Instant::now();
             phase.groups[0].tasks.push(Task::Rooted {
                 lat,
                 r: Rooted::new(0),
                 tw: None,
                 group_keys: rem,
                 group_witness: None,
-                started_at: Instant::now(),
+                started_at: now,
+                last_progress_at: now,
+                last_progress: (0, 0),
                 active_ns: 0,
             });
             panic!("simulated rooted worker panic holding 6 undonated keys");
@@ -13034,13 +13159,16 @@ mod tests {
             v: 0.5,
             even_bid: None,
         });
+        let now = Instant::now();
         tasks.push(Task::Rooted {
             lat: lat_rooted,
             r: Rooted::new(0),
             tw: None,
             group_keys: Vec::new(),
             group_witness: None,
-            started_at: Instant::now(),
+            started_at: now,
+            last_progress_at: now,
+            last_progress: (0, 0),
             active_ns: 0,
         });
         assert!(!req_is_t1(&tasks, 1, &none_ex, true, true));
@@ -18545,13 +18673,16 @@ mod tests {
         let mut wk = make_worker(&cfg, 3, false, 0, &cfg.out.join("t1"), &cfg.out.join("t2"), &c);
         let st = StepState::begin(&MinionsState::with_bid(3), 0x71E0_0001);
         let lat = Lattice::new(st).unwrap();
+        let old = Instant::now() - Duration::from_secs(1);
         let mut task = Task::Rooted {
             lat,
             r: Rooted::new(0),
             tw: None,
             group_keys: Vec::new(),
             group_witness: None,
-            started_at: Instant::now() - Duration::from_secs(1),
+            started_at: old,
+            last_progress_at: old,
+            last_progress: (0, 0),
             active_ns: 0,
         };
         let next = wk.advance(&mut task).unwrap();
@@ -18599,13 +18730,17 @@ mod tests {
             }
         }
         assert!(r2.sinks().len() >= 16, "expected >= 16 completed descents before timeout");
+        let old2 = Instant::now() - Duration::from_secs(1);
+        let r2_prog = (r2.sinks().len(), r2.expansions);
         let mut task2 = Task::Rooted {
             lat: lat2,
             r: r2,
             tw: None,
             group_keys: Vec::new(),
             group_witness: None,
-            started_at: Instant::now() - Duration::from_secs(1),
+            started_at: old2,
+            last_progress_at: old2,
+            last_progress: r2_prog,
             active_ns: 0,
         };
         let next2 = wk.advance(&mut task2).unwrap();
@@ -18635,13 +18770,16 @@ mod tests {
         //    wall-clock < 4x safety cap (2.0s) -> must NOT time out!
         let st_a = StepState::begin(&MinionsState::with_bid(3), 0x71E0_0101);
         let lat_a = Lattice::new(st_a).unwrap();
+        let old_a = Instant::now() - Duration::from_millis(800);
         let mut task_a = Task::Rooted {
             lat: lat_a,
             r: Rooted::new(0),
             tw: None,
             group_keys: Vec::new(),
             group_witness: None,
-            started_at: Instant::now() - Duration::from_millis(800),
+            started_at: old_a,
+            last_progress_at: old_a,
+            last_progress: (0, 0),
             active_ns: 0,
         };
         let next_a = wk.advance(&mut task_a).unwrap();
@@ -18660,13 +18798,16 @@ mod tests {
         // 2. Genuinely stalling task: active_ns >= max_secs (600ms >= 500ms) -> must time out!
         let st_b = StepState::begin(&MinionsState::with_bid(3), 0x71E0_0102);
         let lat_b = Lattice::new(st_b).unwrap();
+        let now_b = Instant::now();
         let mut task_b = Task::Rooted {
             lat: lat_b,
             r: Rooted::new(0),
             tw: None,
             group_keys: Vec::new(),
             group_witness: None,
-            started_at: Instant::now(),
+            started_at: now_b,
+            last_progress_at: now_b,
+            last_progress: (0, 0),
             active_ns: 600_000_000,
         };
         let next_b = wk.advance(&mut task_b).unwrap();
@@ -18676,13 +18817,16 @@ mod tests {
         // 3. Generous 4x wall-clock safety net (2.5s >= 2.0s) still abandons genuine deadlocks.
         let st_c = StepState::begin(&MinionsState::with_bid(3), 0x71E0_0103);
         let lat_c = Lattice::new(st_c).unwrap();
+        let old_c = Instant::now() - Duration::from_millis(2500);
         let mut task_c = Task::Rooted {
             lat: lat_c,
             r: Rooted::new(0),
             tw: None,
             group_keys: Vec::new(),
             group_witness: None,
-            started_at: Instant::now() - Duration::from_millis(2500),
+            started_at: old_c,
+            last_progress_at: old_c,
+            last_progress: (0, 0),
             active_ns: 0,
         };
         let next_c = wk.advance(&mut task_c).unwrap();
@@ -19059,13 +19203,16 @@ mod tests {
         //    must pass `state_trunks == false` AND store 0 sink trunks even when eval returns Some(trunk).
         assert!(!wk.rooted_needs_sink_trunks());
         let lat_r = wk.make_rooted_lattice(st.clone(), None).unwrap();
+        let now_r = Instant::now();
         let mut tasks = vec![Task::Rooted {
             lat: lat_r,
             r: Rooted::new(0),
             tw: None,
             group_keys: Vec::new(),
             group_witness: None,
-            started_at: Instant::now(),
+            started_at: now_r,
+            last_progress_at: now_r,
+            last_progress: (0, 0),
             active_ns: 0,
         }];
         let mut def = Vec::new();
@@ -20651,6 +20798,332 @@ mod wave28_latgen_tests {
             carried_check.len(),
             carried_opts.len()
         );
+        let _ = remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod w46_operational_tests {
+    use std::collections::HashSet;
+    use std::env::temp_dir;
+    use std::fs::{create_dir_all, remove_dir_all};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::path::PathBuf;
+    use std::process::id as process_id;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::Mutex;
+    use std::thread::scope as thread_scope;
+    use std::time::{Duration, Instant};
+
+    use anyhow::Result;
+
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::lattice::{ExpandOut, ExpandReq, Lattice, LatticeEval, Rooted, ValueOut, NONE};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::steps::{Stage, StepState};
+    use crate::tier1::{T1Params, Tier1};
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+
+    use super::tests::base_cfg;
+    use super::{
+        format_panic_payload, join_worker, make_worker, DecidedState, GenCounters, Next,
+        RootedGroup, Task,
+    };
+
+    fn w46_tmp_dir(tag: &str) -> PathBuf {
+        let dir = temp_dir().join(format!("minions_w46_{tag}_{}", process_id()));
+        let _ = remove_dir_all(&dir);
+        create_dir_all(dir.join("t1")).unwrap();
+        create_dir_all(dir.join("t2")).unwrap();
+        dir
+    }
+
+    struct UniformEval;
+
+    impl LatticeEval for UniformEval {
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let ex = reqs
+                .iter()
+                .map(|r| ExpandOut {
+                    logits: vec![0.0; r.slots.len()],
+                    values: vec![0.5; r.slots.len()],
+                    value: 0.5,
+                    energy: 0.0,
+                    trunk: None,
+                })
+                .collect();
+            let vals = states
+                .iter()
+                .map(|_| ValueOut {
+                    v: 0.5,
+                    trunk: None,
+                })
+                .collect();
+            Ok((ex, vals))
+        }
+    }
+
+    #[test]
+    fn w46_rooted_stall_timer_and_panic_payload() {
+        let dir = w46_tmp_dir("stall");
+        let mut cfg = base_cfg(dir.clone());
+        cfg.rooted_search_max_secs = 20.0; // 4x stall cap = 80s, CPU cap = 20s
+        let c = GenCounters::default();
+        let mut wk = make_worker(
+            &cfg,
+            3,
+            false,
+            0,
+            &cfg.out.join("t1"),
+            &cfg.out.join("t2"),
+            &c,
+        );
+
+        let st = StepState::begin(&MinionsState::with_bid(3), 0x4607_0002);
+
+        // 1. Healthy advancing task: wall clock started 100s ago (> 80s!), active_ns = 2s (< 20s),
+        //    and last_progress_at = 1s ago (< 80s) -> MUST SURVIVE and return Next::Wait!
+        let now = Instant::now();
+        let lat_ok = Lattice::new(st.clone()).unwrap();
+        let mut task_ok = Task::Rooted {
+            lat: lat_ok,
+            r: Rooted::new(0),
+            tw: None,
+            group_keys: Vec::new(),
+            group_witness: None,
+            started_at: now - Duration::from_secs(100),
+            last_progress_at: now - Duration::from_secs(1),
+            last_progress: (0, 0),
+            active_ns: 2_000_000_000,
+        };
+        let next_ok = wk.advance(&mut task_ok).unwrap();
+        assert!(
+            matches!(next_ok, Next::Wait(ref reqs) if !reqs.is_empty()),
+            "healthy task > 80s wall clock with recent progress must survive (not time out!)"
+        );
+        assert_eq!(c.rooted_timed_out.load(Relaxed), 0);
+
+        // 2. Same advancing task with progress update: even if last_progress_at was 90s ago,
+        //    when `r.expansions` advances before `advance`, `last_progress_at` resets and survives!
+        let mut r_prog = Rooted::new(0);
+        r_prog.expansions = 1;
+        let lat_prog = Lattice::new(st.clone()).unwrap();
+        let mut task_prog = Task::Rooted {
+            lat: lat_prog,
+            r: r_prog,
+            tw: None,
+            group_keys: Vec::new(),
+            group_witness: None,
+            started_at: now - Duration::from_secs(120),
+            last_progress_at: now - Duration::from_secs(90),
+            last_progress: (0, 0),
+            active_ns: 2_000_000_000,
+        };
+        let next_prog = wk.advance(&mut task_prog).unwrap();
+        assert!(
+            matches!(next_prog, Next::Wait(ref reqs) if !reqs.is_empty()),
+            "task whose expansions advanced must refresh last_progress_at and survive"
+        );
+        if let Task::Rooted {
+            last_progress,
+            last_progress_at,
+            ..
+        } = task_prog
+        {
+            assert!(
+                last_progress.1 >= 2,
+                "advance_rooted should advance expansions and update last_progress (got {last_progress:?})"
+            );
+            assert!(last_progress_at.elapsed() < Duration::from_secs(5));
+        }
+
+        // 3. Advancing task whose active_ns >= 20s STILL trips CPU budget!
+        let lat_cpu = Lattice::new(st.clone()).unwrap();
+        let mut task_cpu = Task::Rooted {
+            lat: lat_cpu,
+            r: Rooted::new(0),
+            tw: None,
+            group_keys: Vec::new(),
+            group_witness: None,
+            started_at: now,
+            last_progress_at: now,
+            last_progress: (0, 0),
+            active_ns: 20_500_000_000,
+        };
+        let next_cpu = wk.advance(&mut task_cpu).unwrap();
+        assert!(matches!(next_cpu, Next::Replace(ref v) if v.is_empty()));
+        assert_eq!(c.rooted_timed_out.load(Relaxed), 1);
+
+        // 4. Truly stalled task with no progress for >= 80s STILL trips stall cap!
+        let lat_stall = Lattice::new(st).unwrap();
+        let mut task_stall = Task::Rooted {
+            lat: lat_stall,
+            r: Rooted::new(0),
+            tw: None,
+            group_keys: Vec::new(),
+            group_witness: None,
+            started_at: now - Duration::from_secs(100),
+            last_progress_at: now - Duration::from_secs(85),
+            last_progress: (0, 0),
+            active_ns: 0,
+        };
+        let next_stall = wk.advance(&mut task_stall).unwrap();
+        assert!(matches!(next_stall, Next::Replace(ref v) if v.is_empty()));
+        assert_eq!(c.rooted_timed_out.load(Relaxed), 2);
+
+        // 5. Panic payload preservation (`format_panic_payload` + `join_worker`).
+        assert_eq!(format_panic_payload(&"boom static"), "boom static");
+        assert_eq!(
+            format_panic_payload(&String::from("boom owned 42")),
+            "boom owned 42"
+        );
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            thread_scope(|s| {
+                let h = s.spawn(|| {
+                    panic!("real worker panic details #46");
+                });
+                join_worker("worker panicked", h);
+            });
+        }))
+        .expect_err("join_worker must propagate panic");
+        let msg = format_panic_payload(caught.as_ref());
+        assert!(
+            msg.contains("real worker panic details #46") && !msg.contains("Any {"),
+            "join_worker must preserve real panic message, got: {msg}"
+        );
+        let _ = remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w46_top4_card_settlement_rooted_q_harvest() {
+        let dir = w46_tmp_dir("harvest");
+        let mut cfg = base_cfg(dir.clone());
+        cfg.rooted_frac = 1.0;
+        cfg.rooted.skip_forced = true;
+        cfg.t1_min_visits = 1;
+        cfg.n1 = 16;
+        cfg.t1 = T1Params {
+            c_ch1: 1.5,
+            alpha_ch1: 0.5,
+            pw_c: 4.0,
+            pw_alpha: 0.5,
+            t2_take: true,
+            quick: false,
+            async_eval: false,
+            async_child: false,
+            cross_world_share: false,
+            ..Default::default()
+        };
+
+        // Build a Wave-6 board where casting Shield in EndDurations enters S1_WELL + S3_OFFER
+        // (multiple distinct CardSettlement nodes across root children!) while skipping EndDurations
+        // goes straight to S3_OFFER.
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = true;
+        s.money = [0, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(7, 7) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 0x4608_0001);
+        sp.mana = 0;
+        {
+            let c = sp.cold_mut();
+            c.hands[0][SpellId::Shield.index()] = 1;
+            c.hands[0][SpellId::ManaWell.index()] = 1;
+            c.offered = Some((SpellId::Protection, SpellId::Drain));
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+
+        let st = StepState::begin(&s, 0x4608_0002);
+        let mut t1 = Tier1::new(st, cfg.t1.clone());
+        t1.run(&UniformEval, 16).unwrap();
+        assert!(
+            t1.nodes[0].children.len() >= 2,
+            "need >= 2 root children to exercise top-4 CardSettlement harvest"
+        );
+        let mut distinct_cs_sinks = Vec::new();
+        {
+            let l = t1.lattice(0);
+            for &c in &t1.nodes[0].children {
+                let sk = t1.nodes[c as usize].sink;
+                if sk != NONE && l.card_settle_ancestors(sk).1 > 0 {
+                    distinct_cs_sinks.push((c, sk));
+                }
+            }
+        }
+        assert!(
+            distinct_cs_sinks.len() >= 2,
+            "expected >= 2 root children with CardSettlement ancestors"
+        );
+
+        let rooted_q: Mutex<Vec<RootedGroup>> = Mutex::new(Vec::new());
+        let c_cnt = GenCounters::default();
+        let mut wk = make_worker(
+            &cfg,
+            0,
+            true,
+            0,
+            &cfg.out.join("t1"),
+            &cfg.out.join("t2"),
+            &c_cnt,
+        );
+        wk.rooted_q = Some(&rooted_q);
+        let mut task = Task::Search {
+            t1,
+            real_state: Some(s.clone()),
+            started: cfg.n1, // All visits completed -> triggers pick + rooted_q harvest!
+            vis: Vec::new(),
+            step: 0,
+            recorded: NONE,
+            cur: 0,
+            trail: Vec::new(),
+            rank: None,
+            full_turn: true,
+            decided: DecidedState::Pending,
+        };
+        let _ = wk.advance(&mut task).unwrap();
+        let groups = rooted_q.into_inner().unwrap();
+        assert_eq!(groups.len(), 1, "expected 1 RootedGroup pushed to rooted_q");
+        let grp = &groups[0];
+        let cs_count = grp
+            .stages
+            .iter()
+            .filter(|&&stg| stg == Stage::CardSettlement)
+            .count();
+        assert!(
+            cs_count >= 2,
+            "top-4 harvest must queue CardSettlement nodes from multiple top-4 root children (got {cs_count})"
+        );
+        // Verify zero duplicate keys AND 100% reachability of every harvested key in a fresh Lattice!
+        let mut uniq = HashSet::new();
+        for (key, cs_k, pcb_k, sp_k, key_wit) in &grp.keys {
+            assert!(
+                uniq.insert((*key, cs_k.clone(), pcb_k.clone(), sp_k.clone())),
+                "harvested rooted_q keys must be cleanly deduped"
+            );
+            let mut fresh = Lattice::new(grp.start.clone()).unwrap();
+            let eff_wit = key_wit.as_deref().or(grp.witness.as_deref());
+            let reached = fresh
+                .reach_with_witness_full(key, cs_k.as_ref(), pcb_k.as_ref(), sp_k.as_ref(), eff_wit)
+                .unwrap();
+            assert!(
+                reached.is_some(),
+                "every harvested top-4 key must be 100% reachable with its sibling witness"
+            );
+        }
         let _ = remove_dir_all(&dir);
     }
 }

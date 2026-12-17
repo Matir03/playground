@@ -904,6 +904,7 @@ train_gen() {  # train_gen <g>: train gens<g> from gens<base> on last WINDOW com
     fi
     echo "train failed (try $try)"; tail -5 "$D/nets/gens$g.train.log"
     [ "$try" = 2 ] && break
+    cp -f "$D/nets/gens$g.train.log" "$D/nets/gens$g.train.try$try.log" 2>/dev/null || true
     sleep 30
   done
   rm -f "$D/training.busy"
@@ -989,6 +990,7 @@ while [ ! -f "$D/STOP" ]; do
     ls "$D/data/gens$gen/t2/chunk_"*.bin > /dev/null 2>&1 && [ "$st" = 0 ] && break
     echo "generation failed (status $st, try $try)"; tail -5 "$D/data/gens$gen.log"
     [ "$try" = 2 ] && exit 1
+    cp -f "$D/data/gens$gen.log" "$D/data/gens$gen.try$try.log" 2>/dev/null || true
     sleep 60
   done
   touch "$D/data/gens$gen/LVIEW_V2" "$D/data/gens$gen/ARB24" "$D/data/gens$gen/$SPELLS_WAVE_MARKER" "$D/data/gens$gen/$SPELLS_RULES_MARKER" "$D/data/gens$gen/DONE"
