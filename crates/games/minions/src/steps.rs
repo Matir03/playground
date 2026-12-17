@@ -33,7 +33,7 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::fs::{create_dir_all, write as fs_write};
 use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 use std::iter::once;
-use std::mem::{forget, replace, size_of, take, ManuallyDrop, MaybeUninit};
+use std::mem::{forget, replace, size_of, swap, take, ManuallyDrop, MaybeUninit};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::ptr::{addr_of_mut, drop_in_place, eq as ptr_eq};
@@ -89,9 +89,10 @@ use crate::pcb::{
     CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
 };
 use crate::sat::{
-    combat_board_hash, compute_combat_plan_offer_alive, enumerate_combat_pareto,
-    has_combat_spells, has_disp_spells, maybe_log_sat_cache_stats, pure_sat_complete,
-    spell_sat_complete, verify as sat_verify, Fix, SatResult,
+    combat_board_hash, compute_combat_plan_offer_alive,
+    enumerate_combat_pareto_with_completeness, has_combat_spells, has_disp_spells,
+    maybe_log_sat_cache_stats, pure_sat_complete, spell_sat_complete, verify as sat_verify, Fix,
+    SatResult,
 };
 use crate::spells::{
     canonicalize_repeat_bounced, compat_offer_pick_idx, init_offer_alive, is_canonical_noop_cast,
@@ -108,9 +109,10 @@ use crate::tally::{
 };
 use crate::terrain_solve::{
     apply_end_durations_and_settlement, clear_mask_state, combat_decide_with_terrain,
-    combat_decide_with_terrain_cleared_only_with_hint, end_terrain_topo_sort, in_terrain_solve,
-    relevant_combat_terrain_mask, select_terrain_sources, verify_actions_legal, TerrainClearCtx,
-    TerrainClearInfo, TerrainCombatVerdict, TerrainSolveGuard, TerrainSourcePareto,
+    combat_decide_with_terrain_cleared_only_with_hint, combat_decide_with_terrain_offer_branch,
+    end_terrain_topo_sort, in_terrain_solve, relevant_combat_terrain_mask, select_terrain_sources,
+    verify_actions_legal, TerrainClearCtx, TerrainClearInfo, TerrainCombatVerdict,
+    TerrainSolveGuard, TerrainSourcePareto,
 };
 use crate::turn::{
     attack_part_combat_only, attack_part_combat_only_fast, attack_part_combat_only_no_spell_sat,
@@ -327,6 +329,12 @@ pub(crate) struct CsState {
     pub terr_alt_committed: [u8; 5],
     /// Fixed combat Cat 2a spends (non-disp + combat-disp) when `combat_pareto` has `<= 1` plan (`B8c`).
     pub combat_cat2a_fixed: [u8; 5],
+    /// Per-branch optimal (min-`Phi`, order-independent) post-combat Cat-2a card counts
+    /// `[Stumble, DoubleStumble, ForceBack, WildCard, Trap]` for branches A and B (`W43A-9`).
+    pub cs_cat2a_a: [u8; 5],
+    pub cs_cat2a_b: [u8; 5],
+    /// True iff `cs_cat2a_a`/`cs_cat2a_b` carry per-branch post-combat Cat-2a assignments before S0.
+    pub cs_cat2a_split: bool,
     /// Bitmask of `cs_terrain_ops` indices that have a friendly `Terraform` alternative (`#1621 M6`).
     pub cs_tf_alt_mask: u8,
     /// Bitmask of `end_terrain_ops` indices that have a friendly `Terraform` alternative (`#1621 M6`).
@@ -360,6 +368,9 @@ impl CsState {
             origs: [NO_CELL; CS_INLINE_CAP],
             terr_alt_committed: [0; 5],
             combat_cat2a_fixed: [0; 5],
+            cs_cat2a_a: [0; 5],
+            cs_cat2a_b: [0; 5],
+            cs_cat2a_split: false,
             cs_tf_alt_mask: 0,
             end_tf_alt_mask: 0,
             combat_n_disps: 0,
@@ -931,7 +942,8 @@ fn retreated_orig_bb_for_moves(moves: &[MinionsMove]) -> Bb {
 }
 
 /// Compute the exact Wave-43 2-bit `offer_alive` mask for combat + pre-PCB CS terrain + Cat-2a
-/// spends against turn-start `base`.
+/// spends against turn-start `base` (honoring `cs_tf_alt_mask` toggles between `MatchingSpell`
+/// and `Terraform` so `(Firestorm, Terraform)` offers preserve both branches).
 #[allow(clippy::too_many_arguments)]
 fn compute_combat_cs_offer_alive(
     base: &MinionsState,
@@ -941,6 +953,7 @@ fn compute_combat_cs_offer_alive(
     combat_dooms: u8,
     combat_cat2a: &[u8; 5],
     cs_ops: &[TerrainOp],
+    cs_tf_alt_mask: u8,
     used_mw: bool,
 ) -> u8 {
     let mut alive = compute_combat_plan_offer_alive(
@@ -968,7 +981,10 @@ fn compute_combat_cs_offer_alive(
     for i in 0..3usize {
         extra_spent[8 + i] = extra_spent[8 + i].saturating_add(combat_cat2a[i]);
     }
-    for &op in cs_ops {
+    let mut alt_spell_sids = [0usize; MAX_CS_TERRAIN_OPS];
+    let mut n_alt = 0usize;
+    for (i, &op) in cs_ops.iter().enumerate() {
+        let has_tf_alt = i < MAX_CS_TERRAIN_OPS && (cs_tf_alt_mask & (1u8 << i)) != 0;
         match op.op {
             TERRAIN_OP_NORMALIZE => {
                 extra_spent[SpellId::Normalize.index()] =
@@ -977,31 +993,66 @@ fn compute_combat_cs_offer_alive(
             TERRAIN_OP_SPELL => {
                 if let Some(k) = op.terrain_kind() {
                     let sid = SpellId::from_terrain_kind(k).index();
-                    extra_spent[sid] = extra_spent[sid].saturating_add(1);
+                    if has_tf_alt && n_alt < MAX_CS_TERRAIN_OPS {
+                        alt_spell_sids[n_alt] = sid;
+                        n_alt += 1;
+                    } else {
+                        extra_spent[sid] = extra_spent[sid].saturating_add(1);
+                    }
                 }
             }
             TERRAIN_OP_TERRAFORM => {
-                extra_spent[SpellId::Terraform.index()] =
-                    extra_spent[SpellId::Terraform.index()].saturating_add(1);
+                if has_tf_alt && n_alt < MAX_CS_TERRAIN_OPS {
+                    if let Some(k) = op.terrain_kind() {
+                        alt_spell_sids[n_alt] = SpellId::from_terrain_kind(k).index();
+                        n_alt += 1;
+                    } else {
+                        extra_spent[SpellId::Terraform.index()] =
+                            extra_spent[SpellId::Terraform.index()].saturating_add(1);
+                    }
+                } else {
+                    extra_spent[SpellId::Terraform.index()] =
+                        extra_spent[SpellId::Terraform.index()].saturating_add(1);
+                }
             }
             _ => {}
         }
     }
     let check_extra = |kept: SpellId| -> bool {
-        for (sid, &need) in extra_spent.iter().enumerate() {
-            if need == 0 {
-                continue;
-            }
+        let mut rem = [0u8; NUM_SPELLS];
+        for sid in 0..NUM_SPELLS {
             let avail = if (active & (1u64 << sid)) != 0 {
                 base_hand[sid].saturating_add(u8::from(kept.index() == sid))
             } else {
                 0
             };
-            if need > avail {
+            if extra_spent[sid] > avail {
                 return false;
             }
+            rem[sid] = avail - extra_spent[sid];
         }
-        true
+        if n_alt == 0 {
+            return true;
+        }
+        let tf_sid = SpellId::Terraform.index();
+        for mask in 0..(1usize << n_alt) {
+            let mut need_tf = 0u8;
+            let mut need_match = [0u8; 4];
+            for j in 0..n_alt {
+                if ((mask >> j) & 1) != 0 {
+                    need_tf = need_tf.saturating_add(1);
+                } else {
+                    let k_off = alt_spell_sids[j] - SpellId::Firestorm.index();
+                    need_match[k_off] = need_match[k_off].saturating_add(1);
+                }
+            }
+            if need_tf <= rem[tf_sid]
+                && (0..4).all(|k_off| need_match[k_off] <= rem[SpellId::Firestorm.index() + k_off])
+            {
+                return true;
+            }
+        }
+        false
     };
     if (alive & OFFER_MASK_A) != 0 && !check_extra(oa) {
         alive &= !OFFER_MASK_A;
@@ -1010,6 +1061,66 @@ fn compute_combat_cs_offer_alive(
         alive &= !OFFER_MASK_B;
     }
     alive
+}
+
+/// Count non-cantrip Cat-2a cards (`Stumble`, `DoubleStumble`, `WildCard`, `Trap`; excluding
+/// `ForceBack` which is a 0M cantrip!) for `CombatParetoState::extra_phi_drop` lower bounds.
+#[inline]
+fn cat2a_non_cantrip_cards(c2a: &[u8; 5]) -> u8 {
+    // 0: Stumble (cantrip=true! wait: Stumble is 0M cantrip? Check SpellId::is_cantrip dynamically!)
+    let mut sum = 0u8;
+    for i in 0..5usize {
+        if c2a[i] > 0 {
+            if let Some(sid) = SpellId::from_u8((8 + i) as u8) {
+                if !sid.is_cantrip() {
+                    sum = sum.saturating_add(c2a[i]);
+                }
+            }
+        }
+    }
+    sum
+}
+
+/// Build a [`CombatSpellPlan`] from extracted combat spends and atomic actions (stripping any
+/// leading `PickSpell` per `W43-G1`).
+fn build_combat_plan_from_extracted(
+    ext: &ExtractedCombatSpends,
+    actions: &[MinionsMove],
+    offer_alive: u8,
+) -> CombatSpellPlan {
+    let mut attacked_mask: Bb = 0;
+    for c in cells(ext.post_state.side_bb(0)) {
+        if (ext.post_state.pstate[c as usize] & ATTACKED) != 0 {
+            attacked_mask |= bit(c);
+        }
+    }
+    let mut sorcery_mana = 0u8;
+    for i in 0..8usize {
+        if ext.combat_cards[i] > 0 {
+            if let Some(sid) = SpellId::from_u8(i as u8) {
+                sorcery_mana = sorcery_mana
+                    .saturating_add(sid.mana_cost().saturating_mul(ext.combat_cards[i]));
+            }
+        }
+    }
+    sorcery_mana = sorcery_mana.saturating_add(ext.repeat_spent);
+    let kept: Vec<MinionsMove> = actions
+        .iter()
+        .copied()
+        .filter(|m| !matches!(m, MinionsMove::PickSpell { .. }))
+        .collect();
+    CombatSpellPlan {
+        combat_cards: ext.combat_cards,
+        repeat_spent: ext.repeat_spent,
+        repeat_bounced_plus1: ext.repeat_bounced_plus1,
+        combat_ward_mana: ext.extra.combat_ward_mana,
+        sorcery_mana,
+        needs_bounce_headroom: ext.repeat_spent > 0
+            && (ext.extra.delta_after_no_well == 0 || ext.extra.delta_after_with_well == 0),
+        offer_alive,
+        attacked_mask,
+        actions: Arc::from(kept),
+    }
 }
 
 /// Replay compiled PCB `moves` onto a fresh clone of `s_cs` with Wave-43 offer-safe pick handling:
@@ -2340,8 +2451,8 @@ pub(crate) fn can_possibly_kill_necro_spells(base: &MinionsState, necro_cell: us
     false
 }
 
-/// True iff side `base.side` holds at least one active Cat 2a spell (`8..=12`) affordable
-/// against a target of ward `ward` under turn-start `Phi` (including optional `ManaWell`).
+/// True iff side `base.side` holds (in hand or pending offer) at least one active Cat 2a spell
+/// (`8..=12`) affordable against a target of ward `ward` under turn-start `Phi` (`W43A-5c`).
 #[inline]
 fn has_affordable_cat2a_for_ward(base: &MinionsState, ward: u8) -> bool {
     if !has_disp_spells(base) {
@@ -2354,43 +2465,90 @@ fn has_affordable_cat2a_for_ward(base: &MinionsState, ward: u8) -> bool {
     let hand = &sp.cold.hands[me as usize];
     let active = sp.cold.active_mask & CAT2A_SPELL_MASK;
     let m0 = i32::from(sp.mana);
-    let h0 = i32::from(sp.cold.hand_size(me));
+    let h0 = i32::from(sp.cold.hand_size(me)) + i32::from(sp.cold.offered.is_some());
     if m0 + h0 < 0 {
         return false;
     }
     let inf = base.side_has_inf_mana(me);
-    let mw = if (sp.cold.active_mask & SpellId::ManaWell.bit()) != 0 {
-        hand[SpellId::ManaWell.index()]
-    } else {
-        0
-    };
     let w = i32::from(ward);
-    for id in 8usize..=12 {
-        if (active & (1u64 << id)) == 0 || hand[id] == 0 {
-            continue;
-        }
-        let sid = SpellId::from_u8(id as u8).expect("cat2a");
-        if sp.repeat_spell {
-            let cant = i32::from(sid.is_cantrip());
-            let cost = if inf { 0 } else { i32::from(sid.mana_cost()) + w };
-            if m0 + h0 - 1 + cant - cost >= 0 {
+    let check_branch = |extra: Option<SpellId>| -> bool {
+        let mw = if (sp.cold.active_mask & SpellId::ManaWell.bit()) != 0 {
+            hand[SpellId::ManaWell.index()]
+                .saturating_add(u8::from(extra == Some(SpellId::ManaWell)))
+        } else {
+            0
+        };
+        for id in 8usize..=12 {
+            let cnt = hand[id].saturating_add(u8::from(extra.is_some_and(|e| e.index() == id)));
+            if (active & (1u64 << id)) == 0 || cnt == 0 {
+                continue;
+            }
+            let sid = SpellId::from_u8(id as u8).expect("cat2a");
+            if sp.repeat_spell {
+                let cant = i32::from(sid.is_cantrip());
+                let cost = if inf { 0 } else { i32::from(sid.mana_cost()) + w };
+                if m0 + h0 - 1 + cant - cost >= 0 {
+                    return true;
+                }
+            }
+            let phi = PhiEval::compute(
+                m0,
+                h0,
+                inf,
+                mw,
+                1,
+                i32::from(sid.is_cantrip()),
+                i32::from(sid.mana_cost()) + w,
+            );
+            if phi.is_legal(1) {
                 return true;
             }
         }
-        let phi = PhiEval::compute(
-            m0,
-            h0,
-            inf,
-            mw,
-            1,
-            i32::from(sid.is_cantrip()),
-            i32::from(sid.mana_cost()) + w,
-        );
-        if phi.is_legal(1) {
-            return true;
-        }
+        false
+    };
+    match sp.cold.offered {
+        None => check_branch(None),
+        Some((oa, ob)) if oa == ob => check_branch(Some(oa)),
+        Some((oa, ob)) => check_branch(Some(oa)) || check_branch(Some(ob)),
     }
-    false
+}
+
+/// Upper bound on mana gain from casting `Normalize` (+ `Repeat`) on active terrains, evaluated
+/// per alive offer branch (`W43A-5c`).
+#[inline]
+fn max_normalize_mana_gain_for_state(base: &TurnBase, clearable_masks: u16) -> u8 {
+    if clearable_masks <= 1 || base.side_has_inf_mana(base.side) {
+        return 0;
+    }
+    base.spells.as_deref().map_or(0, |sp| {
+        let active = sp.cold.active_mask;
+        if (active & SpellId::Normalize.bit()) == 0 {
+            return 0;
+        }
+        let h = &sp.cold.hands[base.side as usize];
+        let n_terr = base.terrain_clear_info().t0_mask.count_ones() as u8;
+        let rep_active = (active & SpellId::Repeat.bit()) != 0;
+        let gain_branch = |extra: Option<SpellId>| -> u8 {
+            let c_norm = h[SpellId::Normalize.index()]
+                .saturating_add(u8::from(extra == Some(SpellId::Normalize)));
+            if c_norm == 0 {
+                0
+            } else {
+                let c_rep = if rep_active {
+                    h[SpellId::Repeat.index()]
+                        .saturating_add(u8::from(extra == Some(SpellId::Repeat)))
+                } else {
+                    0
+                };
+                c_norm.saturating_add(c_rep).min(n_terr)
+            }
+        };
+        match sp.cold.offered {
+            None => gain_branch(None),
+            Some((oa, ob)) if oa == ob => gain_branch(Some(oa)),
+            Some((oa, ob)) => gain_branch(Some(oa)).max(gain_branch(Some(ob))),
+        }
+    })
 }
 
 /// True iff side `base.side` holds at least one active Cat 2a spell (`8..=12`) that can be afforded
@@ -2444,6 +2602,29 @@ fn decide_with_terrain_cached(
     let root0 = ctx.root_for_mask(0);
     let q = query_from(&root0, spec, fated, moved);
     combat_decide_with_terrain(&ctx, &q)
+}
+
+/// Evaluate `combat_decide_with_terrain` on BOTH offer branches when `ctx.has_offer_split()`
+/// (`W43A-8`: avoids Branch-0 short-circuit dropping Branch 1 at complete combat realization).
+fn decide_with_terrain_both_branches_cached(
+    base: &MinionsState,
+    bk: u128,
+    oh: u128,
+    spec: &TurnSpec,
+    fated: &[u8],
+    moved: &[u8],
+) -> (TerrainCombatVerdict, Option<TerrainCombatVerdict>) {
+    let ctx = terrain_ctx_for(base, bk, oh);
+    let root0 = ctx.root_for_mask(0);
+    let q = query_from(&root0, spec, fated, moved);
+    if ctx.has_offer_split() {
+        let va = combat_decide_with_terrain_offer_branch(&ctx, &q, 0)
+            .unwrap_or_else(|| combat_decide_with_terrain(&ctx, &q));
+        let vb = combat_decide_with_terrain_offer_branch(&ctx, &q, 1);
+        (va, vb)
+    } else {
+        (combat_decide_with_terrain(&ctx, &q), None)
+    }
 }
 
 /// Like [`decide_with_terrain_cached`], skipping `mask = 0` when the caller has already ruled it out.
@@ -3443,6 +3624,7 @@ struct PcbTerrainAccept {
     combat_delta_after_no_well: i32,
     combat_delta_after_with_well: i32,
     combat_disps: Vec<EnemyDisp>,
+    ext_and_acts: Option<(ExtractedCombatSpends, Vec<MinionsMove>)>,
 }
 
 /// Resolve a `TerrainCombatVerdict` for `finish_combat_for_pcb` (handling both `schedule: Some(_)`
@@ -3468,8 +3650,9 @@ fn resolve_terrain_verdict_for_pcb(
         combat_delta_after_no_well: 0,
         combat_delta_after_with_well: 0,
         combat_disps: Vec::new(),
+        ext_and_acts: None,
     };
-    let fill_ext = |out: &mut PcbTerrainAccept, ext: ExtractedCombatSpends| {
+    let fill_ext = |out: &mut PcbTerrainAccept, ext: ExtractedCombatSpends, acts: Vec<MinionsMove>| {
         out.combat_cards = ext.combat_cards;
         out.combat_repeat_spent = ext.repeat_spent;
         out.combat_repeat_bounced = ext.repeat_bounced_plus1;
@@ -3483,8 +3666,9 @@ fn resolve_terrain_verdict_for_pcb(
         out.combat_cat2a_fixed = out.combat_cat2a;
         out.combat_delta_after_no_well = ext.extra.delta_after_no_well;
         out.combat_delta_after_with_well = ext.extra.delta_after_with_well;
-        out.combat_disps = ext.combat_disps;
-        out.post_state = ext.post_state;
+        out.combat_disps = ext.combat_disps.clone();
+        out.post_state = ext.post_state.clone();
+        out.ext_and_acts = Some((ext, acts));
     };
     match sched_res {
         TerrainCombatVerdict::Accept {
@@ -3510,12 +3694,13 @@ fn resolve_terrain_verdict_for_pcb(
             }
             if let Ok((s_cs, acts)) = realize_combat_with_cspell(base, fc_spec) {
                 if let Some(ext) = extract_combat_plan_spends(base, &acts, true) {
-                    fill_ext(&mut out, ext);
+                    fill_ext(&mut out, ext, acts);
                 } else {
                     out.post_state = s_cs;
                 }
             } else if let Some(ext) = extract_combat_plan_spends(base, &sched.actions, true) {
-                fill_ext(&mut out, ext);
+                let acts = sched.actions;
+                fill_ext(&mut out, ext, acts);
             } else {
                 out.post_state = sched.end_state;
             }
@@ -3539,13 +3724,13 @@ fn resolve_terrain_verdict_for_pcb(
             let spec_ok = early_end || sat_verify(base, &norm_spec, &plan.actions).is_ok();
             if spec_ok && verify_actions_legal(base, &plan.actions) {
                 if let Some(ext) = extract_combat_plan_spends(base, &plan.actions, true) {
-                    fill_ext(&mut out, ext);
+                    fill_ext(&mut out, ext, plan.actions);
                     return Some(out);
                 }
             }
             if let Ok((s_cs, acts)) = attack_part_combat_only(base, fc_spec) {
                 if let Some(ext) = extract_combat_plan_spends(base, &acts, true) {
-                    fill_ext(&mut out, ext);
+                    fill_ext(&mut out, ext, acts);
                 } else {
                     out.post_state = s_cs;
                 }
@@ -4841,6 +5026,7 @@ impl StepState {
         let mut combat_delta_after_with_well = 0i32;
         let offered = self.offered_pair();
         let mut combat_offer_alive = self.offer_alive;
+        let mut skip_single_plan_narrow = false;
         if s_cs_opt.is_none() {
             let mut fixes: Vec<Fix> = Vec::new();
             for e in cells(side_bb(&self.base, 1)) {
@@ -4860,7 +5046,8 @@ impl StepState {
                 };
                 fixes.push(Fix::Move { cell: f, k });
             }
-            let plans = enumerate_combat_pareto(&self.base, &fixes);
+            let (plans, frontier_complete) =
+                enumerate_combat_pareto_with_completeness(&self.base, &fixes);
             if !plans.is_empty() {
                 let mut valid_entries: Vec<(CombatSpellPlan, ExtractedCombatSpends)> =
                     Vec::with_capacity(plans.len());
@@ -4873,7 +5060,11 @@ impl StepState {
                                 | MinionsMove::CastSpell3 { .. }
                         )
                     });
-                    let pick_idx = if uses_spell {
+                    // W43A-10: NEVER apply a transient `PickSpell(0)` on `0b11` plans so same-turn
+                    // Necro-kill `board_reset` preserves `s_cs.cold.offered` into the continuation!
+                    let pick_idx = if uses_spell
+                        && (p.offer_alive == OFFER_MASK_A || p.offer_alive == OFFER_MASK_B)
+                    {
                         compat_offer_pick_idx(offered, p.offer_alive)
                     } else {
                         None
@@ -4922,7 +5113,9 @@ impl StepState {
                         valid_extras.push(ext.extra);
                         valid_plans.push(p);
                     }
-                    if offered.is_some() {
+                    // W43-G5 / W43A-12: narrow `combat_offer_alive` ONLY when Pareto enumeration
+                    // proved the frontier complete (never on cap/Unknown truncation).
+                    if offered.is_some() && frontier_complete {
                         let union_alive = valid_plans
                             .iter()
                             .fold(OFFER_MASK_NONE, |acc, p| acc | p.offer_alive);
@@ -4930,6 +5123,8 @@ impl StepState {
                         if combat_offer_alive == OFFER_MASK_NONE {
                             return false;
                         }
+                    } else if !frontier_complete {
+                        skip_single_plan_narrow = true;
                     }
                     s_cs_opt = Some(ext0.post_state);
                     combat_disps = ext0.combat_disps;
@@ -4979,7 +5174,7 @@ impl StepState {
                         let plan_net = |p: &CombatSpellPlan, e: &CombatPlanExtra| -> u8 {
                             p.total_net_cards()
                                 .saturating_add(e.combat_dooms)
-                                .saturating_add(sum_c2a(e).iter().sum::<u8>())
+                                .saturating_add(cat2a_non_cantrip_cards(&sum_c2a(e)))
                         };
                         let mut min_phi_drop = plan_net(p0, e0);
                         let mut attacked_union = p0.attacked_mask;
@@ -5005,7 +5200,7 @@ impl StepState {
                             .sum::<u8>()
                             .saturating_add(forced_r)
                             .saturating_add(forced_d)
-                            .saturating_add(forced_c2a.iter().sum::<u8>());
+                            .saturating_add(cat2a_non_cantrip_cards(&forced_c2a));
                         combat_cards = forced_c;
                         combat_repeat_spent = forced_r;
                         combat_ward_mana = min_ward;
@@ -5047,7 +5242,166 @@ impl StepState {
                     combat_cat2a_fixed = combat_cat2a;
                     combat_delta_after_no_well = ext.extra.delta_after_no_well;
                     combat_delta_after_with_well = ext.extra.delta_after_with_well;
-                    combat_disps = ext.combat_disps;
+                    combat_disps = ext.combat_disps.clone();
+                    let used_mw_a = ext.post_state.spells.as_deref().is_some_and(|sp| sp.inf_mana)
+                        && !self.base.side_has_inf_mana(0);
+                    let mut combined_dual = false;
+                    // W43A-8: when Step 2 uses an offered card under `0b11` (e.g. `(Stumble, ForceBack)`),
+                    // ALSO probe the complementary offer branch so Branch B is never silently dropped!
+                    if let Some((oa, ob)) = offered {
+                        if oa != ob && combat_offer_alive == OFFER_MASK_BOTH {
+                            let active = self
+                                .base
+                                .spells
+                                .as_deref()
+                                .map_or(0, |sp| sp.cold.active_mask);
+                            let touches_step2 = |s: SpellId| -> bool {
+                                (active & s.bit()) != 0
+                                    && (s.index() <= 13
+                                        || s == SpellId::ManaWell
+                                        || s == SpellId::Repeat)
+                            };
+                            let alive_a = compute_combat_cs_offer_alive(
+                                &self.base,
+                                &combat_cards,
+                                combat_repeat_spent,
+                                &combat_repeat_bounced,
+                                combat_dooms,
+                                &combat_cat2a,
+                                &[],
+                                0,
+                                used_mw_a,
+                            );
+                            let probe_idx: Option<u8> = if alive_a == OFFER_MASK_A && touches_step2(ob)
+                            {
+                                Some(1)
+                            } else if alive_a == OFFER_MASK_B && touches_step2(oa) {
+                                Some(0)
+                            } else {
+                                None
+                            };
+                            if let Some(other_idx) = probe_idx {
+                                let mut s_other: MinionsState = (**self.base).clone();
+                                s_other.apply_in_place(&MinionsMove::PickSpell { idx: other_idx });
+                                if let Ok((_, acts_b)) =
+                                    attack_part_combat_only_no_spell_sat(&s_other, &fc_spec)
+                                {
+                                    if let Some(ext_b) = extract_combat_plan_spends_with_pick(
+                                        &self.base,
+                                        &acts_b,
+                                        true,
+                                        Some(other_idx),
+                                    ) {
+                                        if ext_b.combat_disps == ext.combat_disps
+                                            && ext_b.post_state.cells == ext.post_state.cells
+                                            && ext_b.post_state.winner == ext.post_state.winner
+                                        {
+                                            let mut c2a_b = [0u8; 5];
+                                            for i in 0..5 {
+                                                c2a_b[i] = ext_b.extra.combat_cat2a_nondisp[i]
+                                                    .saturating_add(ext_b.extra.combat_cat2a_disp[i]);
+                                            }
+                                            let used_mw_b = ext_b
+                                                .post_state
+                                                .spells
+                                                .as_deref()
+                                                .is_some_and(|sp| sp.inf_mana)
+                                                && !self.base.side_has_inf_mana(0);
+                                            let alive_b = compute_combat_cs_offer_alive(
+                                                &self.base,
+                                                &ext_b.combat_cards,
+                                                ext_b.repeat_spent,
+                                                &ext_b.repeat_bounced_plus1,
+                                                ext_b.extra.combat_dooms,
+                                                &c2a_b,
+                                                &[],
+                                                0,
+                                                used_mw_b,
+                                            );
+                                            if alive_b != OFFER_MASK_NONE {
+                                                let plan_a = build_combat_plan_from_extracted(
+                                                    &ext, &acts, alive_a,
+                                                );
+                                                let plan_b = build_combat_plan_from_extracted(
+                                                    &ext_b, &acts_b, alive_b,
+                                                );
+                                                let attacked_union =
+                                                    plan_a.attacked_mask | plan_b.attacked_mask;
+                                                let mut forced_c = [0u8; 8];
+                                                for i in 0..8 {
+                                                    forced_c[i] = plan_a.combat_cards[i]
+                                                        .min(plan_b.combat_cards[i]);
+                                                }
+                                                let forced_r =
+                                                    plan_a.repeat_spent.min(plan_b.repeat_spent);
+                                                let forced_d = ext
+                                                    .extra
+                                                    .combat_dooms
+                                                    .min(ext_b.extra.combat_dooms);
+                                                let mut forced_c2a = [0u8; 5];
+                                                for i in 0..5 {
+                                                    forced_c2a[i] = combat_cat2a[i].min(c2a_b[i]);
+                                                }
+                                                let net_a = plan_a
+                                                    .total_net_cards()
+                                                    .saturating_add(ext.extra.combat_dooms)
+                                                    .saturating_add(cat2a_non_cantrip_cards(
+                                                        &combat_cat2a,
+                                                    ));
+                                                let net_b = plan_b
+                                                    .total_net_cards()
+                                                    .saturating_add(ext_b.extra.combat_dooms)
+                                                    .saturating_add(cat2a_non_cantrip_cards(
+                                                        &c2a_b,
+                                                    ));
+                                                let forced_sum = forced_c
+                                                    .iter()
+                                                    .sum::<u8>()
+                                                    .saturating_add(forced_r)
+                                                    .saturating_add(forced_d)
+                                                    .saturating_add(cat2a_non_cantrip_cards(
+                                                        &forced_c2a,
+                                                    ));
+                                                combat_cards = forced_c;
+                                                combat_repeat_spent = forced_r;
+                                                combat_repeat_bounced = [0; 2];
+                                                combat_ward_mana = ext
+                                                    .extra
+                                                    .combat_ward_mana
+                                                    .min(ext_b.extra.combat_ward_mana);
+                                                combat_dooms = forced_d;
+                                                combat_doom_ward = ext
+                                                    .extra
+                                                    .combat_doom_ward_mana
+                                                    .min(ext_b.extra.combat_doom_ward_mana);
+                                                combat_cat2a = forced_c2a;
+                                                combat_cat2a_fixed = forced_c2a;
+                                                combat_delta_after_no_well = ext
+                                                    .extra
+                                                    .delta_after_no_well
+                                                    .max(ext_b.extra.delta_after_no_well);
+                                                combat_delta_after_with_well = ext
+                                                    .extra
+                                                    .delta_after_with_well
+                                                    .max(ext_b.extra.delta_after_with_well);
+                                                combat_offer_alive &= alive_a | alive_b;
+                                                combat_pareto_opt = Some(CombatParetoState {
+                                                    plans: vec![plan_a, plan_b],
+                                                    extras: vec![ext.extra, ext_b.extra],
+                                                    extra_phi_drop: net_a
+                                                        .min(net_b)
+                                                        .saturating_sub(forced_sum),
+                                                    attacked_union,
+                                                });
+                                                combined_dual = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = combined_dual;
                     s_cs_opt = Some(ext.post_state);
                 } else {
                     s_cs_opt = Some(s_cs);
@@ -5055,13 +5409,13 @@ impl StepState {
             }
         }
 
-        // 3. Wave-3 terrain-clearing combat path (`#1621 M2`).
+        // 3. Wave-3 terrain-clearing combat path (`#1621 M2`, `W43A-8` dual-branch offer split).
         if s_cs_opt.is_none() && clearable_masks > 1 && !in_terrain_solve() {
             let fated: Vec<u8> = cells(side_bb(&self.base, 1)).collect();
             let moved: Vec<u8> = cells(side_bb(&self.base, 0)).collect();
             let bk = self.base.base_key();
             let oh = self.base.obs_hash();
-            let sched_res = decide_with_terrain_cached(
+            let (sched_a, sched_b_opt) = decide_with_terrain_both_branches_cached(
                 &self.base,
                 bk,
                 oh,
@@ -5069,22 +5423,221 @@ impl StepState {
                 &fated,
                 &moved,
             );
-            if let Some(res) = resolve_terrain_verdict_for_pcb(&self.base, &mut fc_spec, sched_res)
-            {
-                cs_ops_used = res.cs_ops_used;
-                cs_tf_alt_mask = res.cs_tf_alt_mask;
-                combat_cards = res.combat_cards;
-                combat_repeat_spent = res.combat_repeat_spent;
-                combat_repeat_bounced = res.combat_repeat_bounced;
-                combat_ward_mana = res.combat_ward_mana;
-                combat_dooms = res.combat_dooms;
-                combat_doom_ward = res.combat_doom_ward;
-                combat_cat2a = res.combat_cat2a;
-                combat_cat2a_fixed = res.combat_cat2a_fixed;
-                combat_delta_after_no_well = res.combat_delta_after_no_well;
-                combat_delta_after_with_well = res.combat_delta_after_with_well;
-                combat_disps = res.combat_disps;
-                s_cs_opt = Some(res.post_state);
+            let mut fc_a = fc_spec;
+            let res_a_opt = resolve_terrain_verdict_for_pcb(&self.base, &mut fc_a, sched_a);
+            let res_b_opt = sched_b_opt.and_then(|sb| {
+                let mut fc_b = fc_spec;
+                resolve_terrain_verdict_for_pcb(&self.base, &mut fc_b, sb)
+            });
+            match (res_a_opt, res_b_opt) {
+                (Some(mut res_a), Some(mut res_b)) => {
+                    // Prefer a branch-universal (`0b11`, base-hand-only) terrain clearing over a
+                    // branch-narrowed one when `res_a` used an offered terrain card and `res_b`
+                    // cleared with a base-hand card (`Normalize`/native).
+                    let used_mw_a0 = res_a
+                        .post_state
+                        .spells
+                        .as_deref()
+                        .is_some_and(|sp| sp.inf_mana)
+                        && !self.base.side_has_inf_mana(0);
+                    let used_mw_b0 = res_b
+                        .post_state
+                        .spells
+                        .as_deref()
+                        .is_some_and(|sp| sp.inf_mana)
+                        && !self.base.side_has_inf_mana(0);
+                    let alive_a0 = compute_combat_cs_offer_alive(
+                        &self.base,
+                        &res_a.combat_cards,
+                        res_a.combat_repeat_spent,
+                        &res_a.combat_repeat_bounced,
+                        res_a.combat_dooms,
+                        &res_a.combat_cat2a,
+                        &res_a.cs_ops_used,
+                        res_a.cs_tf_alt_mask,
+                        used_mw_a0,
+                    );
+                    let alive_b0 = compute_combat_cs_offer_alive(
+                        &self.base,
+                        &res_b.combat_cards,
+                        res_b.combat_repeat_spent,
+                        &res_b.combat_repeat_bounced,
+                        res_b.combat_dooms,
+                        &res_b.combat_cat2a,
+                        &res_b.cs_ops_used,
+                        res_b.cs_tf_alt_mask,
+                        used_mw_b0,
+                    );
+                    if alive_b0 == OFFER_MASK_BOTH && alive_a0 != OFFER_MASK_BOTH {
+                        swap(&mut res_a, &mut res_b);
+                    }
+                    // Merge `MatchingSpell` vs `Terraform` toggle when both branches clear the
+                    // same terrain kinds to the same destinations (`W43A-8` Counterexample B).
+                    if res_a.cs_ops_used.len() == res_b.cs_ops_used.len()
+                        && res_a
+                            .cs_ops_used
+                            .iter()
+                            .zip(res_b.cs_ops_used.iter())
+                            .all(|(a, b)| a.kind == b.kind && a.dst == b.dst)
+                    {
+                        for i in 0..res_a.cs_ops_used.len().min(MAX_CS_TERRAIN_OPS) {
+                            let aop = res_a.cs_ops_used[i];
+                            let bop = res_b.cs_ops_used[i];
+                            if aop.op == TERRAIN_OP_SPELL && bop.op == TERRAIN_OP_TERRAFORM {
+                                res_a.cs_tf_alt_mask |= 1u8 << i;
+                            } else if aop.op == TERRAIN_OP_TERRAFORM && bop.op == TERRAIN_OP_SPELL {
+                                res_a.cs_ops_used[i] = bop;
+                                res_a.cs_tf_alt_mask |= 1u8 << i;
+                            }
+                        }
+                    }
+                    cs_ops_used = res_a.cs_ops_used;
+                    cs_tf_alt_mask = res_a.cs_tf_alt_mask;
+                    combat_cards = res_a.combat_cards;
+                    combat_repeat_spent = res_a.combat_repeat_spent;
+                    combat_repeat_bounced = res_a.combat_repeat_bounced;
+                    combat_ward_mana = res_a.combat_ward_mana;
+                    combat_dooms = res_a.combat_dooms;
+                    combat_doom_ward = res_a.combat_doom_ward;
+                    combat_cat2a = res_a.combat_cat2a;
+                    combat_cat2a_fixed = res_a.combat_cat2a_fixed;
+                    combat_delta_after_no_well = res_a.combat_delta_after_no_well;
+                    combat_delta_after_with_well = res_a.combat_delta_after_with_well;
+                    combat_disps = res_a.combat_disps;
+                    // If both branches share the same terrain clearing + post-combat board but
+                    // differ in combat spells / ManaWell (`W43A-8` Counterexample A), preserve
+                    // BOTH in `CombatParetoState`!
+                    if let (Some((ext_a, acts_a)), Some((ext_b, acts_b))) =
+                        (res_a.ext_and_acts, res_b.ext_and_acts)
+                    {
+                        let same_terrain = cs_ops_used.len() == res_b.cs_ops_used.len()
+                            && cs_ops_used
+                                .iter()
+                                .zip(res_b.cs_ops_used.iter())
+                                .all(|(a, b)| a.kind == b.kind && a.dst == b.dst);
+                        let diff_combat = res_a.combat_cards != res_b.combat_cards
+                            || res_a.combat_repeat_spent != res_b.combat_repeat_spent
+                            || res_a.combat_dooms != res_b.combat_dooms
+                            || res_a.combat_cat2a != res_b.combat_cat2a
+                            || res_a.post_state.spells.as_deref().is_some_and(|sp| sp.inf_mana)
+                                != res_b
+                                    .post_state
+                                    .spells
+                                    .as_deref()
+                                    .is_some_and(|sp| sp.inf_mana);
+                        if same_terrain
+                            && diff_combat
+                            && ext_a.combat_disps == ext_b.combat_disps
+                            && ext_a.post_state.cells == ext_b.post_state.cells
+                            && ext_a.post_state.winner == ext_b.post_state.winner
+                        {
+                            let used_mw_a =
+                                ext_a.post_state.spells.as_deref().is_some_and(|sp| sp.inf_mana)
+                                    && !self.base.side_has_inf_mana(0);
+                            let used_mw_b =
+                                ext_b.post_state.spells.as_deref().is_some_and(|sp| sp.inf_mana)
+                                    && !self.base.side_has_inf_mana(0);
+                            let alive_a = compute_combat_cs_offer_alive(
+                                &self.base,
+                                &res_a.combat_cards,
+                                res_a.combat_repeat_spent,
+                                &res_a.combat_repeat_bounced,
+                                res_a.combat_dooms,
+                                &res_a.combat_cat2a,
+                                &cs_ops_used,
+                                cs_tf_alt_mask,
+                                used_mw_a,
+                            );
+                            let alive_b = compute_combat_cs_offer_alive(
+                                &self.base,
+                                &res_b.combat_cards,
+                                res_b.combat_repeat_spent,
+                                &res_b.combat_repeat_bounced,
+                                res_b.combat_dooms,
+                                &res_b.combat_cat2a,
+                                &cs_ops_used,
+                                cs_tf_alt_mask,
+                                used_mw_b,
+                            );
+                            if alive_a != OFFER_MASK_NONE && alive_b != OFFER_MASK_NONE {
+                                let plan_a =
+                                    build_combat_plan_from_extracted(&ext_a, &acts_a, alive_a);
+                                let plan_b =
+                                    build_combat_plan_from_extracted(&ext_b, &acts_b, alive_b);
+                                let attacked_union =
+                                    plan_a.attacked_mask | plan_b.attacked_mask;
+                                let mut forced_c = [0u8; 8];
+                                for i in 0..8 {
+                                    forced_c[i] =
+                                        plan_a.combat_cards[i].min(plan_b.combat_cards[i]);
+                                }
+                                let forced_r = plan_a.repeat_spent.min(plan_b.repeat_spent);
+                                let forced_d = res_a.combat_dooms.min(res_b.combat_dooms);
+                                let mut forced_c2a = [0u8; 5];
+                                for i in 0..5 {
+                                    forced_c2a[i] = res_a.combat_cat2a[i].min(res_b.combat_cat2a[i]);
+                                }
+                                let net_a = plan_a
+                                    .total_net_cards()
+                                    .saturating_add(res_a.combat_dooms)
+                                    .saturating_add(cat2a_non_cantrip_cards(&res_a.combat_cat2a));
+                                let net_b = plan_b
+                                    .total_net_cards()
+                                    .saturating_add(res_b.combat_dooms)
+                                    .saturating_add(cat2a_non_cantrip_cards(&res_b.combat_cat2a));
+                                let forced_sum = forced_c
+                                    .iter()
+                                    .sum::<u8>()
+                                    .saturating_add(forced_r)
+                                    .saturating_add(forced_d)
+                                    .saturating_add(cat2a_non_cantrip_cards(&forced_c2a));
+                                combat_cards = forced_c;
+                                combat_repeat_spent = forced_r;
+                                combat_repeat_bounced = [0; 2];
+                                combat_ward_mana =
+                                    res_a.combat_ward_mana.min(res_b.combat_ward_mana);
+                                combat_dooms = forced_d;
+                                combat_doom_ward =
+                                    res_a.combat_doom_ward.min(res_b.combat_doom_ward);
+                                combat_cat2a = forced_c2a;
+                                combat_cat2a_fixed = forced_c2a;
+                                combat_delta_after_no_well = res_a
+                                    .combat_delta_after_no_well
+                                    .max(res_b.combat_delta_after_no_well);
+                                combat_delta_after_with_well = res_a
+                                    .combat_delta_after_with_well
+                                    .max(res_b.combat_delta_after_with_well);
+                                combat_offer_alive &= alive_a | alive_b;
+                                combat_pareto_opt = Some(CombatParetoState {
+                                    plans: vec![plan_a, plan_b],
+                                    extras: vec![ext_a.extra, ext_b.extra],
+                                    extra_phi_drop: net_a
+                                        .min(net_b)
+                                        .saturating_sub(forced_sum),
+                                    attacked_union,
+                                });
+                            }
+                        }
+                    }
+                    s_cs_opt = Some(res_a.post_state);
+                }
+                (Some(res), None) | (None, Some(res)) => {
+                    cs_ops_used = res.cs_ops_used;
+                    cs_tf_alt_mask = res.cs_tf_alt_mask;
+                    combat_cards = res.combat_cards;
+                    combat_repeat_spent = res.combat_repeat_spent;
+                    combat_repeat_bounced = res.combat_repeat_bounced;
+                    combat_ward_mana = res.combat_ward_mana;
+                    combat_dooms = res.combat_dooms;
+                    combat_doom_ward = res.combat_doom_ward;
+                    combat_cat2a = res.combat_cat2a;
+                    combat_cat2a_fixed = res.combat_cat2a_fixed;
+                    combat_delta_after_no_well = res.combat_delta_after_no_well;
+                    combat_delta_after_with_well = res.combat_delta_after_with_well;
+                    combat_disps = res.combat_disps;
+                    s_cs_opt = Some(res.post_state);
+                }
+                (None, None) => {}
             }
         }
 
@@ -5094,7 +5647,9 @@ impl StepState {
 
         // Wave 43: narrow `self.offer_alive` from combat / CS terrain / Cat-2a spends.
         if offered.is_some() {
-            if combat_pareto_opt.as_ref().is_none_or(|cp| cp.plans.len() <= 1) {
+            if !skip_single_plan_narrow
+                && combat_pareto_opt.as_ref().is_none_or(|cp| cp.plans.len() <= 1)
+            {
                 let used_mw = s_cs.spells.as_deref().is_some_and(|sp| sp.inf_mana)
                     && !self.base.side_has_inf_mana(0);
                 let plan_alive = compute_combat_cs_offer_alive(
@@ -5105,6 +5660,7 @@ impl StepState {
                     combat_dooms,
                     &combat_cat2a,
                     &cs_ops_used,
+                    cs_tf_alt_mask,
                     used_mw,
                 );
                 combat_offer_alive &= plan_alive;
@@ -5230,6 +5786,8 @@ impl StepState {
         let mut combat_delta_after_no_well = 0i32;
         let mut combat_delta_after_with_well = 0i32;
         let mut combat_disps: Vec<EnemyDisp> = Vec::new();
+        let offered = self.offered_pair();
+        let mut skip_single_plan_narrow = false;
         let spell_assist = has_spell_combat_assist(&self.base);
         let clearable = terrain_clear_masks(&self.base) > 1;
         if spell_assist {
@@ -5247,9 +5805,9 @@ impl StepState {
                 };
                 fixes.push(Fix::Move { cell: f, k });
             }
-            let plans = enumerate_combat_pareto(&self.base, &fixes);
+            let (plans, frontier_complete) =
+                enumerate_combat_pareto_with_completeness(&self.base, &fixes);
             if !plans.is_empty() {
-                let offered = self.offered_pair();
                 let mut valid_plans: Vec<CombatSpellPlan> = Vec::with_capacity(plans.len());
                 let mut valid_extras: Vec<CombatPlanExtra> = Vec::with_capacity(plans.len());
                 let mut first_ext: Option<ExtractedCombatSpends> = None;
@@ -5262,7 +5820,10 @@ impl StepState {
                                 | MinionsMove::CastSpell3 { .. }
                         )
                     });
-                    let pick_idx = if uses_spell {
+                    // W43A-10: NEVER apply transient `PickSpell(0)` on `0b11` plans.
+                    let pick_idx = if uses_spell
+                        && (p.offer_alive == OFFER_MASK_A || p.offer_alive == OFFER_MASK_B)
+                    {
                         compat_offer_pick_idx(offered, p.offer_alive)
                     } else {
                         None
@@ -5278,7 +5839,7 @@ impl StepState {
                     }
                 }
                 if let Some(ext0) = first_ext {
-                    if offered.is_some() {
+                    if offered.is_some() && frontier_complete {
                         let union_alive = valid_plans
                             .iter()
                             .fold(OFFER_MASK_NONE, |acc, p| acc | p.offer_alive);
@@ -5286,6 +5847,8 @@ impl StepState {
                         if self.offer_alive == OFFER_MASK_NONE {
                             return false;
                         }
+                    } else if !frontier_complete {
+                        skip_single_plan_narrow = true;
                     }
                     let mut st_p = ext0.post_state;
                     if st_p.winner == 0 && st_p.phase == PHASE_ATTACK && !st_p.spawn_locked {
@@ -5339,7 +5902,7 @@ impl StepState {
                         let plan_net = |p: &CombatSpellPlan, e: &CombatPlanExtra| -> u8 {
                             p.total_net_cards()
                                 .saturating_add(e.combat_dooms)
-                                .saturating_add(sum_c2a(e).iter().sum::<u8>())
+                                .saturating_add(cat2a_non_cantrip_cards(&sum_c2a(e)))
                         };
                         let mut min_phi_drop = plan_net(p0, e0);
                         let mut attacked_union = p0.attacked_mask;
@@ -5365,7 +5928,7 @@ impl StepState {
                             .sum::<u8>()
                             .saturating_add(forced_r)
                             .saturating_add(forced_d)
-                            .saturating_add(forced_c2a.iter().sum::<u8>());
+                            .saturating_add(cat2a_non_cantrip_cards(&forced_c2a));
                         combat_cards = forced_c;
                         combat_repeat_spent = forced_r;
                         combat_ward_mana = min_ward;
@@ -5421,6 +5984,10 @@ impl StepState {
                     }
                     if sched.needs_mana_well {
                         cspec.spells.use_mana_well = 1;
+                    }
+                    // W43A-6(a): propagate `sched.witness.spells.pick_offer` into `cspec`!
+                    if sched.witness.spells.pick_offer != 0 {
+                        cspec.spells.pick_offer = sched.witness.spells.pick_offer;
                     }
                     let mut apply_sched_ext = |ext: ExtractedCombatSpends| {
                         combat_cards = ext.combat_cards;
@@ -5676,9 +6243,54 @@ impl StepState {
                 }
             }
         };
+        // W43A-6(c): narrow `self.offer_alive` from non-`combat_pareto` combat/CS terrain/Cat-2a
+        // spends in `!use_pcb()` mode too (preventing FALSE-SAT `S3_OFFER` picks)!
+        if offered.is_some()
+            && !skip_single_plan_narrow
+            && combat_pareto_opt.as_ref().is_none_or(|cp| cp.plans.len() <= 1)
+        {
+            let used_mw = post.spells.as_deref().is_some_and(|sp| sp.inf_mana)
+                && !self.base.side_has_inf_mana(0);
+            let plan_alive = compute_combat_cs_offer_alive(
+                &self.base,
+                &combat_cards,
+                combat_repeat_spent,
+                &combat_repeat_bounced,
+                combat_dooms,
+                &combat_cat2a,
+                &cs_ops_used,
+                cs_tf_alt_mask,
+                used_mw,
+            );
+            self.offer_alive &= plan_alive;
+            if self.offer_alive == OFFER_MASK_NONE {
+                return false;
+            }
+        }
         let board_reset = (!self.base.post_reset_same_turn && post.post_reset_same_turn)
             || post.scores != self.base.scores;
         if post.winner != 0 || board_reset || post.side != 0 {
+            // W43A-6(b) + W43A-10: set `pick_offer` on early exit iff `post` actually picked an offer.
+            if let Some((oa, ob)) = offered {
+                let post_picked = post
+                    .spells
+                    .as_deref()
+                    .is_some_and(|sp| sp.cold.offered.is_none());
+                if post_picked {
+                    let base_sp = self.base.spells.as_deref().unwrap();
+                    let p_sp = post.spells.as_deref().unwrap();
+                    let pick_code = if oa == ob {
+                        1u8
+                    } else if p_sp.cold.passed[0][ob.index()] > base_sp.cold.passed[0][ob.index()] {
+                        1u8
+                    } else if p_sp.cold.passed[0][oa.index()] > base_sp.cold.passed[0][oa.index()] {
+                        2u8
+                    } else {
+                        compat_offer_pick_idx(Some((oa, ob)), self.offer_alive).map_or(1, |i| i + 1)
+                    };
+                    self.spec.spells.pick_offer = pick_code;
+                }
+            }
             // Game over, board reset, or spell-less turn 0: `post` is already the next turn.
             self.next_turn(post, lazy_next);
             return true;
@@ -6853,28 +7465,8 @@ impl StepState {
                                     // `Normalize` is a +1M cantrip: clearing any active terrain via
                                     // `Normalize` can raise mana before combat spells, so a sound
                                     // `s_relaxed` upper bound MUST include `norm_mana_gain`!
-                                    let norm_mana_gain: u8 = if clearable_masks > 1
-                                        && !self.base.side_has_inf_mana(self.base.side)
-                                    {
-                                        self.base.spells.as_deref().map_or(0, |sp| {
-                                            let h = &sp.cold.hands[self.base.side as usize];
-                                            let c_norm = h[SpellId::Normalize.index()];
-                                            if c_norm == 0 {
-                                                0
-                                            } else {
-                                                let c_rep = h[SpellId::Repeat.index()];
-                                                let n_terr = self
-                                                    .base
-                                                    .terrain_clear_info()
-                                                    .t0_mask
-                                                    .count_ones()
-                                                    as u8;
-                                                c_norm.saturating_add(c_rep).min(n_terr)
-                                            }
-                                        })
-                                    } else {
-                                        0
-                                    };
+                                    let norm_mana_gain: u8 =
+                                        max_normalize_mana_gain_for_state(&self.base, clearable_masks);
                                     if rel_clearable == 0 && norm_mana_gain == 0 {
                                         if let Some(sound_core) = finalize_sound_refute_core(
                                             &self.base,
@@ -7191,6 +7783,30 @@ impl StepState {
     /// walk values ~30 children per node from one scratch state; a derived clone allocated three vectors and
     /// copied up to 37 cached witnesses each time). For raw steps, which never read the cache.
     pub fn assign_light(&mut self, src: &StepState) {
+        let StepState {
+            base: _,
+            flipped: _,
+            lists_ready: _,
+            invalid: _,
+            root_turn: _,
+            spec: _,
+            enemies: _,
+            friends: _,
+            spawn_cells: _,
+            stage: _,
+            spell_phase: _,
+            idx: _,
+            claimed: _,
+            pcb_fast: _,
+            pcb_fast_deferred: _,
+            pc: _,
+            pre_done: _,
+            offer_alive: _,
+            salt: _,
+            opts: _,
+            witness: _,
+            ictx: _,
+        } = src;
         self.base.clone_from(&src.base);
         self.flipped = src.flipped;
         self.lists_ready = src.lists_ready;
@@ -7205,8 +7821,10 @@ impl StepState {
         self.idx = src.idx;
         self.claimed = src.claimed;
         self.pcb_fast.clone_from(&src.pcb_fast);
+        self.pcb_fast_deferred = src.pcb_fast_deferred;
         self.pc.clone_from(&src.pc);
         self.pre_done.clone_from(&src.pre_done);
+        self.offer_alive = src.offer_alive;
         self.salt = src.salt;
         self.opts = None;
         self.witness.clone_from(&src.witness);
@@ -7503,15 +8121,38 @@ impl StepState {
         extra_phi_drop: u8,
         branch_mask: u8,
     ) -> Option<SpellEvalCtx> {
-        let (da_no, da_with, c_n_disps, c_c2a) =
-            self.cs_state().map_or((0, 0, 0, [0; 5]), |cs| {
+        let (da_no, da_with, c_n_disps, c_c2a, split_c2a) =
+            self.cs_state().map_or((0, 0, 0, [0; 5], None), |cs| {
+                let split = if cs.cs_cat2a_split && self.stage != Stage::CardSettlement {
+                    if branch_mask == OFFER_MASK_A {
+                        Some(cs.cs_cat2a_a)
+                    } else if branch_mask == OFFER_MASK_B {
+                        Some(cs.cs_cat2a_b)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 (
                     cs.combat_delta_after_no_well,
                     cs.combat_delta_after_with_well,
                     cs.combat_n_disps as usize,
                     cs.combat_cat2a_fixed,
+                    split,
                 )
             });
+        let spec_override;
+        let eff_spec = if let Some(post_c2a) = split_c2a {
+            let mut s = *spec;
+            for i in 0..5 {
+                s.cat2a_cards[i] = c_c2a[i].saturating_add(post_c2a[i]);
+            }
+            spec_override = s;
+            &spec_override
+        } else {
+            spec
+        };
         let (offer_extra, has_offer) = match self.offered_pair() {
             None => (None, false),
             Some((a, b)) => {
@@ -7527,7 +8168,7 @@ impl StepState {
         SpellEvalCtx::from_base_and_board_with_combat_delta_offer(
             &self.base,
             board_for_durs,
-            spec,
+            eff_spec,
             include_settlement,
             extra_phi_drop,
             da_no,
@@ -7537,6 +8178,196 @@ impl StepState {
             offer_extra,
             has_offer,
         )
+    }
+
+    /// Exact, order-independent multiset Cat-2a solver for post-combat `CS_DISP` displacements on
+    /// offer branch `branch_mask` (`W43A-9`): evaluates all feasible `[Stumble, DoubleStumble,
+    /// ForceBack, WildCard, Trap]` counts against `(base_hand + {branch_extra}) - combat_cat2a_fixed`
+    /// and per-enemy non-lethal `Trap` capacity, returning the feasible assignment maximizing
+    /// remaining `Phi` (or `None` if infeasible on this branch).
+    fn optimal_post_disp_cat2a_for_branch(
+        &self,
+        post: &MinionsState,
+        spec_with_disps: &SpellTurnSpec,
+        cs_ref: Option<&CsState>,
+        extra_disp: Option<(u8, u32, u16)>,
+        branch_mask: u8,
+        extra_phi_drop: u8,
+    ) -> Option<[u8; 5]> {
+        let base_sp = self.base.spells.as_deref()?;
+        let active = base_sp.cold.active_mask;
+        let base_hand = &base_sp.cold.hands[0];
+        let (offer_extra, has_offer) = match self.offered_pair() {
+            None => (None, false),
+            Some((oa, ob)) => {
+                if branch_mask == OFFER_MASK_A {
+                    (Some(oa), true)
+                } else if branch_mask == OFFER_MASK_B {
+                    (Some(ob), true)
+                } else {
+                    (None, true)
+                }
+            }
+        };
+        let disps = spec_with_disps.disps_slice();
+        let combat_n_disps = cs_ref.map_or(0usize, |cs| (cs.combat_n_disps as usize).min(disps.len()));
+        let post_disps = &disps[combat_n_disps..];
+        let fixed_c2a = cs_ref.map_or([0u8; 5], |cs| cs.combat_cat2a_fixed);
+        let (da_no, da_with) = cs_ref.map_or((0, 0), |cs| {
+            (cs.combat_delta_after_no_well, cs.combat_delta_after_with_well)
+        });
+        if post_disps.is_empty() && extra_disp.is_none() {
+            return Some([0; 5]);
+        }
+        let mut n_d2 = 0u8;
+        let mut n_d1 = 0u8;
+        let mut disp_cnt_by_orig = [0u8; NUM_CELLS];
+        let mut trap_cap_by_orig = [0u8; NUM_CELLS];
+        for (pdi, &d) in post_disps.iter().enumerate() {
+            let di = combat_n_disps + pdi;
+            if dist(d.src, d.dst) >= 2 {
+                n_d2 = n_d2.saturating_add(1);
+            } else {
+                n_d1 = n_d1.saturating_add(1);
+            }
+            let mut h_final = d.dst;
+            for nxt in &disps[(di + 1)..] {
+                if nxt.src == h_final {
+                    h_final = nxt.dst;
+                }
+            }
+            let orig = cs_ref
+                .and_then(|cs| {
+                    let o = cs.orig_of(h_final);
+                    (o != NO_CELL).then_some(o)
+                })
+                .unwrap_or(d.src);
+            disp_cnt_by_orig[orig as usize] = disp_cnt_by_orig[orig as usize].saturating_add(1);
+            if (h_final as usize) < NUM_CELLS && post.piece_at(h_final).is_some() {
+                let eff_def = post.effective_defense_at(h_final);
+                let dmg_ac = cs_ref.map_or(post.damage_on(h_final), |cs| {
+                    cs.dmg_after_chip_of(orig)
+                });
+                trap_cap_by_orig[orig as usize] =
+                    eff_def.saturating_sub(dmg_ac).saturating_sub(1).min(255) as u8;
+            }
+        }
+        let mut extra_ward = 0i32;
+        if let Some((e_cell, d_step, eff_cur_dmg)) = extra_disp {
+            if d_step >= 2 {
+                n_d2 = n_d2.saturating_add(1);
+            } else {
+                n_d1 = n_d1.saturating_add(1);
+            }
+            let orig = cs_ref
+                .and_then(|cs| {
+                    let o = cs.orig_of(e_cell);
+                    (o != NO_CELL).then_some(o)
+                })
+                .unwrap_or(e_cell);
+            disp_cnt_by_orig[orig as usize] = disp_cnt_by_orig[orig as usize].saturating_add(1);
+            if (e_cell as usize) < NUM_CELLS && post.piece_at(e_cell).is_some() {
+                let est = post.effective_stats_at(e_cell);
+                extra_ward = i32::from(est.ward);
+                let dmg_ac = cs_ref
+                    .map(|cs| cs.dmg_after_chip_of(orig))
+                    .filter(|&d| d > 0)
+                    .unwrap_or(eff_cur_dmg);
+                trap_cap_by_orig[orig as usize] =
+                    est.defense.saturating_sub(dmg_ac).saturating_sub(1).min(255) as u8;
+            }
+        }
+        let mut max_traps_total = 0u8;
+        for o in 0..NUM_CELLS {
+            if disp_cnt_by_orig[o] > 0 {
+                max_traps_total =
+                    max_traps_total.saturating_add(disp_cnt_by_orig[o].min(trap_cap_by_orig[o]));
+            }
+        }
+        let avail_c2a = |idx: usize| -> u8 {
+            let sid = 8 + idx;
+            if (active & (1u64 << sid)) == 0 {
+                return 0;
+            }
+            let tot = base_hand[sid].saturating_add(u8::from(offer_extra.is_some_and(|e| e.index() == sid)));
+            tot.saturating_sub(fixed_c2a[idx])
+        };
+        let h_c2 = [
+            avail_c2a(0),
+            avail_c2a(1),
+            avail_c2a(2),
+            avail_c2a(3),
+            avail_c2a(4).min(max_traps_total),
+        ];
+        let total_d = n_d1.saturating_add(n_d2);
+        let mut best: Option<((i32, u8, u8, u8, u8), [u8; 5])> = None;
+        for c_ds in n_d2..=h_c2[1].min(total_d) {
+            let rem1 = total_d - c_ds;
+            for c_fb in 0..=h_c2[2].min(rem1) {
+                let rem2 = rem1 - c_fb;
+                for c_st in 0..=h_c2[0].min(rem2) {
+                    let rem3 = rem2 - c_st;
+                    for c_wc in 0..=h_c2[3].min(rem3) {
+                        let c_tr = rem3 - c_wc;
+                        if c_tr > h_c2[4] {
+                            continue;
+                        }
+                        let post_c2a = [c_st, c_ds, c_fb, c_wc, c_tr];
+                        let mut test_sp = *spec_with_disps;
+                        for i in 0..5 {
+                            test_sp.cat2a_cards[i] = fixed_c2a[i].saturating_add(post_c2a[i]);
+                        }
+                        let Some(mut ev) = SpellEvalCtx::from_base_and_board_with_combat_delta_offer(
+                            &self.base,
+                            post,
+                            &test_sp,
+                            false,
+                            extra_phi_drop,
+                            da_no,
+                            da_with,
+                            combat_n_disps,
+                            fixed_c2a,
+                            offer_extra,
+                            has_offer,
+                        ) else {
+                            continue;
+                        };
+                        if extra_ward > 0 {
+                            ev.phi = PhiEval::compute_with_repeat(
+                                ev.base_m0,
+                                ev.h0,
+                                ev.base_inf_mana,
+                                ev.rem_hand[SpellId::ManaWell.index()],
+                                ev.count_s,
+                                ev.cantrips_k,
+                                ev.total_cost_c + extra_ward,
+                                ev.has_repeat,
+                                ev.mw_bounced,
+                                ev.delta_after_no_well,
+                                ev.delta_after_with_well,
+                            );
+                            if extra_phi_drop > 0 {
+                                ev.phi.phi_no -= i32::from(extra_phi_drop);
+                                ev.phi.phi_well -= i32::from(extra_phi_drop);
+                            }
+                        }
+                        if !ev.phi.is_legal(ev.count_s) {
+                            continue;
+                        }
+                        let best_phi = if ev.phi.can_use_well {
+                            ev.phi.phi_no.max(ev.phi.phi_well)
+                        } else {
+                            ev.phi.phi_no
+                        };
+                        let score = (best_phi, c_fb, c_st, c_wc, u8::MAX - c_tr);
+                        if best.is_none_or(|(bs, _)| score > bs) {
+                            best = Some((score, post_c2a));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, c2a)| c2a)
     }
 
     fn eval_spell_ctx_alive(
@@ -7788,23 +8619,6 @@ impl StepState {
 
     /// Pick the minimum-`Phi` legal Cat 2a spell for a single non-lethal displacement of `enemy_cell`
     /// at distance `step_dist` (`1` or `2`), respecting `Trap` non-lethality (`#1618 M5`).
-    fn cheapest_cat2a_for_disp(
-        post: &MinionsState,
-        ctx: &SpellEvalCtx,
-        enemy_cell: u8,
-        step_dist: u32,
-        extra_phi_drop: u8,
-    ) -> Option<SpellId> {
-        Self::cheapest_cat2a_for_disp_with_dmg(
-            post,
-            ctx,
-            enemy_cell,
-            step_dist,
-            extra_phi_drop,
-            post.damage_on(enemy_cell),
-        )
-    }
-
     fn cheapest_cat2a_for_disp_with_dmg(
         post: &MinionsState,
         ctx: &SpellEvalCtx,
@@ -8452,6 +9266,9 @@ impl StepState {
                     .cs_state()
                     .map_or([0; 5], |cs| cs.combat_cat2a_fixed);
                 self.spec.spells.cat2a_cards = base_c2a;
+                if let Some(cs) = self.cs_state_mut() {
+                    cs.cs_cat2a_split = false;
+                }
             }
             self.spell_phase = SPELL_PHASE_S0_ALT_CARD;
         } else {
@@ -10466,15 +11283,17 @@ impl StepState {
                     };
                     let ta = touches(oa);
                     let tb = ob != oa && touches(ob);
+                    let cs_split = self.cs_state().is_some_and(|cs| cs.cs_cat2a_split);
                     let (ctx_a_opt, ctx_b_opt) =
                         self.eval_spell_ctx_alive(post, &self.spec.spells, false, extra_phi_drop);
-                    if ta && tb {
+                    if (ta && tb) || cs_split {
                         let mut out = Vec::new();
                         if let Some(ref ca) = ctx_a_opt {
                             self.spell_options_stage_for_ctx(
                                 post,
                                 sp,
                                 ca,
+                                OFFER_MASK_A,
                                 extra_phi_drop,
                                 limit,
                                 early,
@@ -10483,15 +11302,21 @@ impl StepState {
                         }
                         if !(early && out.len() >= limit) {
                             if let Some(ref cb) = ctx_b_opt {
+                                // Use a separate vector for Branch B so a duplicate `DONE` entry
+                                // shared with Branch A never trips `early && out.len() >= limit`
+                                // before Branch B's first non-DONE spell is emitted!
+                                let mut out_b = Vec::new();
                                 self.spell_options_stage_for_ctx(
                                     post,
                                     sp,
                                     cb,
+                                    OFFER_MASK_B,
                                     extra_phi_drop,
                                     limit,
                                     early,
-                                    &mut out,
+                                    &mut out_b,
                                 );
+                                out.extend(out_b);
                             }
                         }
                         out.sort_unstable();
@@ -10501,10 +11326,10 @@ impl StepState {
                         }
                         return out;
                     }
-                    let chosen_ctx = if !ta && tb {
-                        ctx_b_opt.as_ref()
+                    let (chosen_ctx, chosen_mask) = if !ta && tb {
+                        (ctx_b_opt.as_ref(), OFFER_MASK_B)
                     } else {
-                        ctx_a_opt.as_ref()
+                        (ctx_a_opt.as_ref(), OFFER_MASK_A)
                     };
                     let Some(ctx) = chosen_ctx else {
                         return Vec::new();
@@ -10514,6 +11339,7 @@ impl StepState {
                         post,
                         sp,
                         ctx,
+                        chosen_mask,
                         extra_phi_drop,
                         limit,
                         early,
@@ -10532,6 +11358,7 @@ impl StepState {
                 post,
                 sp,
                 &ctx,
+                self.offer_alive,
                 extra_phi_drop,
                 limit,
                 early,
@@ -10552,8 +11379,36 @@ impl StepState {
                             out.push((SETTLE_ALT_CARD_CHOICE, sid));
                         }
                     }
-                    if cands.iter().any(|(_, _, av, _, _)| *av == committed) {
-                        out.push((SETTLE_SKIP_OR_RANDOM_CHOICE, 0));
+                    let exact_matches: Vec<usize> = cands
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, _, av, _, _))| *av == committed)
+                        .map(|(i, _)| i)
+                        .collect();
+                    if !exact_matches.is_empty() {
+                        let first = &cands[exact_matches[0]];
+                        let all_same_eff = exact_matches[1..]
+                            .iter()
+                            .all(|&i| Self::s0_cands_same_effect(first, &cands[i]));
+                        let sep_by_offer = !all_same_eff
+                            && self.offer_alive == OFFER_MASK_BOTH
+                            && self.offered_pair().is_some_and(|(a, b)| a != b)
+                            && exact_matches
+                                .iter()
+                                .any(|&i| (cands[i].4 & OFFER_MASK_A) != 0)
+                            && exact_matches
+                                .iter()
+                                .any(|&i| (cands[i].4 & OFFER_MASK_B) != 0);
+                        if sep_by_offer {
+                            if let Some((a, b)) = self.offered_pair() {
+                                let lo = (a as u8).min(b as u8);
+                                let hi = (a as u8).max(b as u8);
+                                out.push((SETTLE_PICK_OFFER_CHOICE, lo));
+                                out.push((SETTLE_PICK_OFFER_CHOICE, hi));
+                            }
+                        } else {
+                            out.push((SETTLE_SKIP_OR_RANDOM_CHOICE, 0));
+                        }
                     }
                 }
                 SPELL_PHASE_S1_WELL => {
@@ -10633,6 +11488,7 @@ impl StepState {
         post: &MinionsState,
         sp: &SpellState,
         ctx: &SpellEvalCtx,
+        branch_mask: u8,
         extra_phi_drop: u8,
         limit: usize,
         early: bool,
@@ -10913,34 +11769,7 @@ impl StepState {
                                     &self.spec.spells,
                                     false,
                                     extra_phi_drop,
-                                    if self.offer_alive == OFFER_MASK_BOTH {
-                                        if let Some((oa, ob)) = self.offered_pair() {
-                                            if ctx.rem_hand[oa.index()]
-                                                > self
-                                                    .base
-                                                    .spells
-                                                    .as_deref()
-                                                    .map_or(0, |bsp| bsp.cold.hands[0][oa.index()])
-                                            {
-                                                OFFER_MASK_A
-                                            } else if ob != oa
-                                                && ctx.rem_hand[ob.index()]
-                                                    > self
-                                                        .base
-                                                        .spells
-                                                        .as_deref()
-                                                        .map_or(0, |bsp| bsp.cold.hands[0][ob.index()])
-                                            {
-                                                OFFER_MASK_B
-                                            } else {
-                                                self.offer_alive
-                                            }
-                                        } else {
-                                            self.offer_alive
-                                        }
-                                    } else {
-                                        self.offer_alive
-                                    },
+                                    branch_mask,
                                 ) else {
                                     continue;
                                 };
@@ -10951,7 +11780,7 @@ impl StepState {
                         }
                         let disp_post = post_chipped_opt.as_ref().unwrap_or(post);
                         let disp_ctx = ctx_chipped_opt.as_ref().unwrap_or(&ctx);
-                        let can_d1 = Self::cheapest_cat2a_for_disp_with_dmg(
+                        let mut can_d1 = Self::cheapest_cat2a_for_disp_with_dmg(
                             disp_post,
                             disp_ctx,
                             e,
@@ -10960,6 +11789,23 @@ impl StepState {
                             eff_cur_dmg,
                         )
                         .is_some();
+                        if !can_d1
+                            && has_post_combat_disp
+                            && disp_ctx.rem_hand[SpellId::Trap.index()] > 0
+                        {
+                            // W43A-9: a prior post-combat disp on a Trap-safe enemy may swap from
+                            // Stumble/ForceBack to Trap, freeing a non-lethal card for `e`!
+                            can_d1 = self
+                                .optimal_post_disp_cat2a_for_branch(
+                                    disp_post,
+                                    &self.spec.spells,
+                                    self.cs_state(),
+                                    Some((e, 1, eff_cur_dmg)),
+                                    branch_mask,
+                                    extra_phi_drop,
+                                )
+                                .is_some();
+                        }
                         let can_d2 = Self::cheapest_cat2a_for_disp_with_dmg(
                             disp_post,
                             disp_ctx,
@@ -11589,6 +12435,38 @@ impl StepState {
         }
     }
 
+    #[inline]
+    fn s0_cands_same_effect(
+        a: &(
+            SpellTurnSpec,
+            Option<PcbRealization>,
+            [u8; NUM_SPELLS],
+            (i32, i32, [u8; 5]),
+            u8,
+        ),
+        b: &(
+            SpellTurnSpec,
+            Option<PcbRealization>,
+            [u8; NUM_SPELLS],
+            (i32, i32, [u8; 5]),
+            u8,
+        ),
+    ) -> bool {
+        a.0.combat_cards == b.0.combat_cards
+            && a.0.cat2a_cards == b.0.cat2a_cards
+            && a.0.pcb_cards == b.0.pcb_cards
+            && a.0.repeat_spent == b.0.repeat_spent
+            && a.0.repeat_bounced_plus1 == b.0.repeat_bounced_plus1
+            && a.0.combat_dooms == b.0.combat_dooms
+            && a.0.combat_ward_mana == b.0.combat_ward_mana
+            && a.0.combat_doom_ward_mana == b.0.combat_doom_ward_mana
+            && a.0.cs_terrain_ops_slice() == b.0.cs_terrain_ops_slice()
+            && a.0.end_terrain_ops_slice() == b.0.end_terrain_ops_slice()
+            && a.3 == b.3
+            && a.1.as_ref().map(|r| (r.counts, r.gold_spent, r.exiled_mask))
+                == b.1.as_ref().map(|r| (r.counts, r.gold_spent, r.exiled_mask))
+    }
+
     /// Auto-advance forced micro-steps in `Stage::CardSettlement` (`S0 -> S1 -> S2 -> S3 -> Sink`).
     /// Returns `true` if `self` advanced (caller should keep looping `settle_inner`),
     /// or `false` if stopped at a genuine multi-way `CardSettlement` choice.
@@ -11632,17 +12510,39 @@ impl StepState {
             self.spec.spells.repeat_spent = common[SpellId::Repeat.index()];
             let all_same = cands.iter().all(|(_, _, av, _, _)| *av == common);
             if cands.len() == 1 || all_same {
-                let best_idx = cands
+                let all_same_eff = cands[1..]
                     .iter()
-                    .enumerate()
-                    .max_by_key(|(_, (_, _, _, _, al))| al.count_ones())
-                    .map_or(0, |(i, _)| i);
-                let (best_sp, best_pcb, _, best_delta, best_alive) = cands[best_idx].clone();
+                    .all(|c| Self::s0_cands_same_effect(&cands[0], c));
+                if !all_same_eff
+                    && self.offer_alive == OFFER_MASK_BOTH
+                    && self.offered_pair().is_some_and(|(a, b)| a != b)
+                    && cands.iter().any(|c| (c.4 & OFFER_MASK_A) != 0)
+                    && cands.iter().any(|c| (c.4 & OFFER_MASK_B) != 0)
+                {
+                    // W43A-11: distinct effects separated by offer branch (e.g. `Repeat->Fester`
+                    // `[0b01]` vs `Repeat->Dismember` `[0b10]`) MUST expose `SETTLE_PICK_OFFER_CHOICE`
+                    // in `S0_ALT_CARD` rather than silently dropping one branch!
+                    return false;
+                }
+                let (best_idx, union_alive) = if all_same_eff {
+                    (
+                        0usize,
+                        cands.iter().fold(OFFER_MASK_NONE, |acc, c| acc | c.4),
+                    )
+                } else {
+                    let bi = cands
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, (_, _, _, _, al))| al.count_ones())
+                        .map_or(0, |(i, _)| i);
+                    (bi, cands[bi].4)
+                };
+                let (best_sp, best_pcb, _, best_delta, _) = cands[best_idx].clone();
                 if !self.finalize_s0_alt_candidate(
                     best_sp,
                     best_pcb.as_ref(),
                     best_delta,
-                    best_alive,
+                    union_alive,
                 ) {
                     self.invalid = true;
                     return false;
@@ -12071,79 +12971,112 @@ impl StepState {
                                 let post_m = Arc::make_mut(post_arc);
                                 Self::try_apply_keep_chip(post_m, src, combat_alive, used_chippers)
                             });
-                            // 2. Pick optimistic minimum-`Phi` Cat 2a card (`#1618 M5`), requiring
-                            //    `damage_on(src) > 0` after any Keep -> Chip step.
-                            //    Wave 43 (`#1686`): narrow `offer_alive` ONLY by per-branch
-                            //    displacement feasibility, NEVER by which optimistic card was picked.
-                            let d_step = dist(src, dst);
-                            let mut disp_offer_mask = self.offer_alive;
-                            let chosen_card = self.post().and_then(|p| {
-                                if p.damage_on(src) == 0 {
-                                    return None;
+                            // 2. W43A-9: Evaluate exact, order-independent per-branch min-`Phi`
+                            //    Cat-2a assignment over the full post-combat `disps` multiset so:
+                            //    (a) Branch B is NEVER polluted by Branch A's `Trap` 2-Phi cost,
+                            //    (b) `(d1, d2)` and `(d2, d1)` always yield identical `offer_alive`.
+                            let dmg_ok = self.post().is_some_and(|p| p.damage_on(src) > 0);
+                            if dmg_ok && self.spec.spells.push_disp(EnemyDisp::new(src, dst)) {
+                                // 3. Check Hook (f2) `WingClip` transition (`plain -> terrain`, `#1618 M3.3`)
+                                //    and displace enemy in place on `self.post`.
+                                let mut plain_to_terr = false;
+                                let mut dmg_after = 0u16;
+                                if let Some(post_arc) = self.post_arc_mut() {
+                                    let post_m = Arc::make_mut(post_arc);
+                                    plain_to_terr = !has(post_m.water, src)
+                                        && post_m.terrain_at(src).is_none()
+                                        && post_m.terrain_at(dst).is_some();
+                                    dmg_after = post_m.damage_on(src);
+                                    post_m.displace_enemy_in_place(src as usize, dst as usize);
                                 }
-                                if self.offer_alive == OFFER_MASK_BOTH {
-                                    let (ca, cb) = self.eval_spell_ctx_alive(
-                                        p,
-                                        &self.spec.spells,
-                                        false,
-                                        extra_phi,
+                                if let Some(cs) = self.cs_state_mut() {
+                                    if let Some(f) = chipped_by {
+                                        cs.used_chippers |= bit(f);
+                                    }
+                                    cs.record_displacement(
+                                        src,
+                                        dst,
+                                        dmg_after,
+                                        chipped_by.is_some(),
                                     );
-                                    let sa = ca.as_ref().and_then(|c| {
-                                        Self::cheapest_cat2a_for_disp(p, c, src, d_step, extra_phi)
-                                    });
-                                    let sb = cb.as_ref().and_then(|c| {
-                                        Self::cheapest_cat2a_for_disp(p, c, src, d_step, extra_phi)
-                                    });
-                                    disp_offer_mask &=
-                                        u8::from(sa.is_some()) | (u8::from(sb.is_some()) << 1);
-                                    sa.or(sb)
-                                } else {
-                                    let ctx = self.eval_spell_ctx(
-                                        p,
-                                        &self.spec.spells,
-                                        false,
-                                        extra_phi,
-                                    )?;
-                                    Self::cheapest_cat2a_for_disp(p, &ctx, src, d_step, extra_phi)
+                                    let was_f2 = has(cs.hook_f2_eligible, src);
+                                    cs.hook_f2_eligible &= !bit(src);
+                                    if plain_to_terr || was_f2 {
+                                        cs.hook_f2_eligible |= bit(dst);
+                                    }
                                 }
-                            });
-                            if self.offer_alive == OFFER_MASK_BOTH {
-                                self.offer_alive = disp_offer_mask;
-                            }
-                            if let Some(sid) = chosen_card {
-                                if self.spec.spells.push_disp(EnemyDisp::new(src, dst)) {
-                                    let ci = sid.index() - SpellId::Stumble.index();
-                                    self.spec.spells.cat2a_cards[ci] =
-                                        self.spec.spells.cat2a_cards[ci].saturating_add(1);
-                                    // 3. Check Hook (f2) `WingClip` transition (`plain -> terrain`, `#1618 M3.3`)
-                                    //    and displace enemy in place on `self.post`.
-                                    let mut plain_to_terr = false;
-                                    let mut dmg_after = 0u16;
-                                    if let Some(post_arc) = self.post_arc_mut() {
-                                        let post_m = Arc::make_mut(post_arc);
-                                        plain_to_terr = !has(post_m.water, src)
-                                            && post_m.terrain_at(src).is_none()
-                                            && post_m.terrain_at(dst).is_some();
-                                        dmg_after = post_m.damage_on(src);
-                                        post_m.displace_enemy_in_place(src as usize, dst as usize);
-                                    }
-                                    if let Some(cs) = self.cs_state_mut() {
-                                        if let Some(f) = chipped_by {
-                                            cs.used_chippers |= bit(f);
+                                let fixed_c2a = self
+                                    .cs_state()
+                                    .map_or([0; 5], |cs| cs.combat_cat2a_fixed);
+                                if self.offer_alive == OFFER_MASK_BOTH {
+                                    let (opt_a, opt_b) = self.post().map_or((None, None), |p| {
+                                        (
+                                            self.optimal_post_disp_cat2a_for_branch(
+                                                p,
+                                                &self.spec.spells,
+                                                self.cs_state(),
+                                                None,
+                                                OFFER_MASK_A,
+                                                extra_phi,
+                                            ),
+                                            self.optimal_post_disp_cat2a_for_branch(
+                                                p,
+                                                &self.spec.spells,
+                                                self.cs_state(),
+                                                None,
+                                                OFFER_MASK_B,
+                                                extra_phi,
+                                            ),
+                                        )
+                                    });
+                                    self.offer_alive &= u8::from(opt_a.is_some())
+                                        | (u8::from(opt_b.is_some()) << 1);
+                                    match (opt_a, opt_b) {
+                                        (Some(ca), Some(cb)) => {
+                                            for i in 0..5 {
+                                                self.spec.spells.cat2a_cards[i] =
+                                                    fixed_c2a[i].saturating_add(ca[i]);
+                                            }
+                                            if let Some(cs) = self.cs_state_mut() {
+                                                cs.cs_cat2a_a = ca;
+                                                cs.cs_cat2a_b = cb;
+                                                cs.cs_cat2a_split = ca != cb;
+                                            }
+                                            applied = true;
                                         }
-                                        cs.record_displacement(
-                                            src,
-                                            dst,
-                                            dmg_after,
-                                            chipped_by.is_some(),
-                                        );
-                                        let was_f2 = has(cs.hook_f2_eligible, src);
-                                        cs.hook_f2_eligible &= !bit(src);
-                                        if plain_to_terr || was_f2 {
-                                            cs.hook_f2_eligible |= bit(dst);
+                                        (Some(c), None) | (None, Some(c)) => {
+                                            for i in 0..5 {
+                                                self.spec.spells.cat2a_cards[i] =
+                                                    fixed_c2a[i].saturating_add(c[i]);
+                                            }
+                                            if let Some(cs) = self.cs_state_mut() {
+                                                cs.cs_cat2a_split = false;
+                                            }
+                                            applied = true;
                                         }
+                                        (None, None) => {}
                                     }
-                                    applied = true;
+                                } else {
+                                    let opt_c = self.post().and_then(|p| {
+                                        self.optimal_post_disp_cat2a_for_branch(
+                                            p,
+                                            &self.spec.spells,
+                                            self.cs_state(),
+                                            None,
+                                            self.offer_alive,
+                                            extra_phi,
+                                        )
+                                    });
+                                    if let Some(c) = opt_c {
+                                        for i in 0..5 {
+                                            self.spec.spells.cat2a_cards[i] =
+                                                fixed_c2a[i].saturating_add(c[i]);
+                                        }
+                                        if let Some(cs) = self.cs_state_mut() {
+                                            cs.cs_cat2a_split = false;
+                                        }
+                                        applied = true;
+                                    }
                                 }
                             }
                         }
@@ -12521,19 +13454,57 @@ impl StepState {
                             self.invalid = true;
                             return;
                         }
+                    } else if choice == SETTLE_PICK_OFFER_CHOICE {
+                        // W43A-11: disambiguate offer-separated S0 candidates (e.g. `Repeat->Fester`
+                        // `[0b01]` vs `Repeat->Dismember` `[0b10]`) without dropping either branch!
+                        if let Some((oa, ob)) = self.offered_pair() {
+                            let bit = if cell == oa as u8 {
+                                OFFER_MASK_A
+                            } else if ob != oa && cell == ob as u8 {
+                                OFFER_MASK_B
+                            } else {
+                                OFFER_MASK_NONE
+                            };
+                            if (self.offer_alive & bit) != 0 {
+                                self.offer_alive = bit;
+                            } else {
+                                self.invalid = true;
+                                return;
+                            }
+                        } else {
+                            self.invalid = true;
+                            return;
+                        }
                     } else if choice == SETTLE_SKIP_OR_RANDOM_CHOICE {
                         let committed = self.committed_alt_counts();
-                        let cands = self.enumerate_s0_alt_candidates();
-                        if let Some((best_sp, best_pcb, _, best_delta, best_alive)) = cands
+                        let matching: Vec<_> = self
+                            .enumerate_s0_alt_candidates()
                             .into_iter()
                             .filter(|(_, _, av, _, _)| *av == committed)
-                            .max_by_key(|(_, _, _, _, al)| al.count_ones())
-                        {
+                            .collect();
+                        if !matching.is_empty() {
+                            let (best_idx, union_alive) = if matching[1..]
+                                .iter()
+                                .all(|c| Self::s0_cands_same_effect(&matching[0], c))
+                            {
+                                (
+                                    0usize,
+                                    matching.iter().fold(OFFER_MASK_NONE, |acc, c| acc | c.4),
+                                )
+                            } else {
+                                let bi = matching
+                                    .iter()
+                                    .enumerate()
+                                    .max_by_key(|(_, (_, _, _, _, al))| al.count_ones())
+                                    .map_or(0, |(i, _)| i);
+                                (bi, matching[bi].4)
+                            };
+                            let (best_sp, best_pcb, _, best_delta, _) = matching[best_idx].clone();
                             if !self.finalize_s0_alt_candidate(
                                 best_sp,
                                 best_pcb.as_ref(),
                                 best_delta,
-                                best_alive,
+                                union_alive,
                             ) {
                                 self.invalid = true;
                             } else {
@@ -14202,28 +15173,8 @@ impl StepState {
                                     }
                                     (union, relevant_combat_terrain_mask(&self.base) & union)
                                 };
-                                let norm_mana_gain: u8 = if clearable_masks > 1
-                                    && !self.base.side_has_inf_mana(self.base.side)
-                                {
-                                    self.base.spells.as_deref().map_or(0, |sp| {
-                                        let h = &sp.cold.hands[self.base.side as usize];
-                                        let c_norm = h[SpellId::Normalize.index()];
-                                        if c_norm == 0 {
-                                            0
-                                        } else {
-                                            let c_rep = h[SpellId::Repeat.index()];
-                                            let n_terr = self
-                                                .base
-                                                .terrain_clear_info()
-                                                .t0_mask
-                                                .count_ones()
-                                                as u8;
-                                            c_norm.saturating_add(c_rep).min(n_terr)
-                                        }
-                                    })
-                                } else {
-                                    0
-                                };
+                                let norm_mana_gain: u8 =
+                                    max_normalize_mana_gain_for_state(&self.base, clearable_masks);
                                 let terrain_refuted = if rel_clearable == 0 && norm_mana_gain == 0 {
                                     true
                                 } else {
@@ -14446,7 +15397,11 @@ fn combat_seed_targets_split(
         if let Some(sp) = base.spells.as_deref() {
             if removal != 0
                 && (sp.cold.active_mask & SpellId::Cleave.bit()) != 0
-                && sp.cold.hands[base.side as usize][SpellId::Cleave.index()] > 0
+                && (sp.cold.hands[base.side as usize][SpellId::Cleave.index()] > 0
+                    || sp
+                        .cold
+                        .offered
+                        .is_some_and(|(a, b)| a == SpellId::Cleave || b == SpellId::Cleave))
             {
                 hard |= staying_enemies & dilate(removal);
             }
@@ -14533,6 +15488,7 @@ struct CombatCoreBoardKey {
     staying_dmg_hi_bb: Bb,
     active_mask: u64,
     my_hand: [u8; NUM_SPELLS],
+    offered: Option<(SpellId, SpellId)>,
     cells: [u8; NUM_CELLS],
     pstate: [u8; NUM_CELLS],
     unit_durs: Option<Box<[UnitDur; NUM_CELLS]>>,
@@ -14571,6 +15527,7 @@ impl CombatCoreBoardKey {
             staying_dmg_hi_bb: 0,
             active_mask: 0,
             my_hand: [0; NUM_SPELLS],
+            offered: None,
             cells: [0; NUM_CELLS],
             pstate: [0; NUM_CELLS],
             unit_durs: None,
@@ -14603,6 +15560,7 @@ impl CombatCoreBoardKey {
                         || self.force_backed != sp.force_backed
                         || self.active_mask != sp.cold.active_mask
                         || self.my_hand != sp.cold.hands[base.side as usize]
+                        || self.offered != sp.cold.offered
                         || self.staying_dmg_hi_bb != staying_dmg_hi_bb(sp, staying_enemies)
                     {
                         return false;
@@ -14651,6 +15609,7 @@ impl CombatCoreBoardKey {
                 self.staying_dmg_hi_bb = staying_dmg_hi_bb(sp, staying_enemies);
                 self.active_mask = sp.cold.active_mask;
                 self.my_hand = sp.cold.hands[base.side as usize];
+                self.offered = sp.cold.offered;
                 if sp.has_any_dur {
                     if let Some(durs) = self.unit_durs.as_deref_mut() {
                         *durs = sp.unit_durs;
@@ -14779,6 +15738,10 @@ fn combat_core_prefix_hash(base: &MinionsState, staying_enemies: Bb, removal: Bb
     );
     if let Some(sp) = base.spells.as_deref() {
         let t_word = u32::from_le_bytes(sp.terrains) as u64;
+        let off_word = sp
+            .cold
+            .offered
+            .map_or(0u64, |(a, b)| 1u64 | ((a.index() as u64) << 8) | ((b.index() as u64) << 16));
         h ^= mix64(
             t_word
                 ^ ((sp.mana as u8 as u64) << 32)
@@ -14786,7 +15749,8 @@ fn combat_core_prefix_hash(base: &MinionsState, staying_enemies: Bb, removal: Bb
                 ^ ((sp.repeat_spell as u64) << 41)
                 ^ ((sp.has_any_dur as u64) << 42)
                 ^ (sp.blockades[0] as u64)
-                ^ (sp.force_backed as u64),
+                ^ (sp.force_backed as u64)
+                ^ off_word.rotate_left(23),
         );
     }
     h
@@ -17424,10 +18388,17 @@ fn replay_verified_sat_order(
         path.push(mv);
     }
     if s.winner == 0 && s.phase == PHASE_ATTACK {
-        if !Minions::is_legal(&s, &MinionsMove::EndPhase) {
-            return None;
+        let unpicked_distinct_offer = s.spawn_locked
+            && s.spells_enabled
+            && s.spells
+                .as_deref()
+                .is_some_and(|sp| matches!(sp.cold.offered, Some((a, b)) if a != b));
+        if !unpicked_distinct_offer {
+            if !Minions::is_legal(&s, &MinionsMove::EndPhase) {
+                return None;
+            }
+            path.push(MinionsMove::EndPhase);
         }
-        path.push(MinionsMove::EndPhase);
     }
     Some(path)
 }
@@ -25036,7 +26007,7 @@ impl SpellBudget {
             return b;
         };
         let m0 = i32::from(sp.mana);
-        let h0 = i32::from(sp.cold.hand_size(me));
+        let h0 = i32::from(sp.cold.hand_size(me)) + i32::from(sp.cold.offered.is_some());
         let repeat_armed = sp.repeat_spell;
         b.repeat_armed = repeat_armed;
         // `game.rs:3842`: every CastSpell requires `m0 + cantrip - cost + (h0 - 1) >= 0`,
@@ -25069,6 +26040,33 @@ impl SpellBudget {
         }
         if (active & SpellId::ManaWell.bit()) != 0 {
             b.hand_mw = hand[SpellId::ManaWell.index()];
+        }
+        // Wave 43 (W43A-5): optimistically include start-of-turn playable offer (`+1` copy of `oa`,
+        // `+1` of `ob` if `ob != oa`) so `FateSpellHallNodeCtx` / `spell_hall_feasible_spec` never
+        // falsely prunes a fate that depends on casting the offered card!
+        if let Some((oa, ob)) = sp.cold.offered {
+            let mut add_offer_card = |spell: SpellId| {
+                if (active & spell.bit()) == 0 {
+                    return;
+                }
+                let si = spell.index();
+                if si < 8 {
+                    b.hand_cat1[si] = b.hand_cat1[si].saturating_add(1);
+                } else if si >= SpellId::Stumble.index() && si < SpellId::Stumble.index() + 5 {
+                    let k = si - SpellId::Stumble.index();
+                    b.hand_cat2a[k] = b.hand_cat2a[k].saturating_add(1);
+                } else if spell == SpellId::ImpendingDoom {
+                    b.hand_doom = b.hand_doom.saturating_add(1);
+                } else if spell == SpellId::Repeat {
+                    b.hand_rep = b.hand_rep.saturating_add(1).min(2);
+                } else if spell == SpellId::ManaWell {
+                    b.hand_mw = b.hand_mw.saturating_add(1);
+                }
+            };
+            add_offer_card(oa);
+            if ob != oa {
+                add_offer_card(ob);
+            }
         }
         b
     }
@@ -48680,12 +49678,12 @@ mod w36_t2_tests {
             );
             assert!(done, "w41 turn=41 ({mode}) must complete without timeout");
             assert!(
-                sinks >= 30,
+                sinks >= 50,
                 "w41 turn=41 ({mode}) must produce healthy sinks (got {sinks})"
             );
             assert!(
-                active_ms < 8_000.0,
-                "w41 turn=41 ({mode}) active_ms={active_ms:.1}ms exceeded 8000ms budget"
+                active_ms < 5_000.0,
+                "w41 turn=41 ({mode}) active_ms={active_ms:.1}ms exceeded 5000ms budget"
             );
             assert_eq!(unk, 0, "w41 turn=41 ({mode}) sat_unknown must be 0");
             assert_eq!(
@@ -48996,7 +49994,7 @@ mod w36_t2_tests {
         );
         assert!(done, "TURN32_29ZOMBIE_HEX Rooted must finish without timeout");
         assert!(active_ms < 5000.0, "TURN32_29ZOMBIE_HEX active_ms={active_ms:.1} must stay << 5000ms");
-        assert!(sinks >= 80, "expected >= 80 sinks, got {sinks}");
+        assert!(sinks >= 100, "expected >= 100 sinks, got {sinks}");
         assert_eq!(unk, 0, "TURN32_29ZOMBIE_HEX must hit 0 sat_unknown");
         assert_eq!(lr, 0, "TURN32_29ZOMBIE_HEX must hit 0 sat_long_ring");
         assert_eq!(undec_delta, [0; 6], "TURN32_29ZOMBIE_HEX must hit 0 undecided");
@@ -50928,29 +51926,40 @@ mod wave43_deferred_offer_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        turn_actions, Stage, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
-        PCB_NECRO_BASE_CHOICE, SETTLE_PICK_OFFER_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
+        has_affordable_cat2a_for_ward, replay_verified_sat_order, turn_actions, Stage, StepState,
+        CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, END_DUR_W5_BASE_CHOICE,
+        PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_PICK_OFFER_CHOICE,
+        SETTLE_SKIP_OR_RANDOM_CHOICE,
     };
     use crate::bitboard::cells;
     use crate::direct_spell_dp::{clear_direct_dp_memo, try_solve_direct, DirectResult};
     use crate::game::{
         encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SPAWN,
     };
-    use crate::lattice::{Kind, Lattice, SpellNodeKey};
+    use crate::lattice::{CsNodeKey, Kind, Lattice, PcbNodeKey, SpellNodeKey};
+    use crate::legal::{DestCommit, Fate, Query};
     use crate::lview::{arb_decl_inputs, arb_node_inputs};
     use crate::map::{idx, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::pcb::{clear_pcb_feas_cache, insert_pcb_feas_cache_for_test, PcbFeasVerdict};
     use crate::sat::{
-        clear_pareto_memo, clear_sat_lru_caches, enumerate_combat_pareto, spell_sat_complete,
-        tl_sat_unknown, verify as sat_verify, Fix, SatResult,
+        clear_pareto_memo, clear_sat_lru_caches, enumerate_combat_pareto,
+        enumerate_combat_pareto_with_completeness, spell_sat_complete, tl_sat_unknown,
+        verify as sat_verify, Fix, SatResult, TEST_PARETO_MAX_OVERRIDE,
     };
     use crate::spells::{
-        compat_offer_pick_idx, SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS, OFFER_MASK_A,
-        OFFER_MASK_B, OFFER_MASK_BOTH, OFFER_MASK_NONE,
+        compat_offer_pick_idx, SpellId, SpellState, CAT3_SPELL_MASK, DUR_LUMBERING,
+        FULL_46_SPELL_MASK, NUM_SPELLS, OFFER_MASK_A, OFFER_MASK_B, OFFER_MASK_BOTH,
+        OFFER_MASK_NONE,
     };
-    use crate::terrain_solve::verify_actions_legal;
-    use crate::turn::{offset_index, realize, realize_pcb_turn, TurnSpec, TARGET_KILL, TARGET_STAY};
-    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+    use crate::terrain_solve::{
+        combat_decide_with_terrain, relevant_combat_terrain_mask, verify_actions_legal,
+        TerrainClearCtx, TerrainCombatVerdict,
+    };
+    use crate::turn::{
+        attack_part_combat_only, offset_index, realize, realize_pcb_turn, TurnSpec, NO_MOVE,
+        TARGET_KILL, TARGET_STAY,
+    };
+    use crate::units::{TerrainKind, Unit, NECRO_BASIC, NUM_BUYABLE};
 
     fn replay_legal(start: &MinionsState, acts: &[MinionsMove]) -> MinionsState {
         let mut s = start.clone();
@@ -51866,5 +52875,990 @@ mod wave43_deferred_offer_tests {
             }
         }
         assert!(total_sinks_verified >= 24, "expected >= 24 verified Wave-43 sinks");
+    }
+
+    #[test]
+    fn w43a_1_assign_light_preserves_offer_alive_and_pcb_fast_deferred() {
+        let mut base = make_clean_w43_board(
+            2,
+            &[],
+            Some((SpellId::Shield, SpellId::Drain)),
+            0x43A1_0001,
+        );
+        base.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.money = [0, 0];
+        base.prime_nw_hist();
+
+        let st_src = StepState::begin(&base, 0x43A1);
+        assert_eq!(st_src.offer_alive, OFFER_MASK_BOTH);
+
+        let mut scratch = st_src.clone();
+        scratch.offer_alive = OFFER_MASK_A;
+        scratch.pcb_fast_deferred = true;
+        scratch.assign_light(&st_src);
+        assert_eq!(scratch.offer_alive, OFFER_MASK_BOTH);
+        assert_eq!(scratch.pcb_fast_deferred, st_src.pcb_fast_deferred);
+
+        let mut st_src2 = st_src.clone();
+        st_src2.pcb_fast_deferred = true;
+        st_src2.offer_alive = OFFER_MASK_B;
+        scratch.assign_light(&st_src2);
+        assert_eq!(scratch.offer_alive, OFFER_MASK_B);
+        assert!(scratch.pcb_fast_deferred);
+    }
+
+    #[test]
+    fn w43a_2_pure_sat_ignores_offered_combat_spell() {
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // Friendly Warg (1 dmg) adjacent to damaged Ghost (4 HP, dmg=1 -> 3 HP rem): pure attack
+        // deals 1 < 3 (cannot kill), while offered `Fester` (+2 dmg) WOULD kill (1 + 2 == 3).
+        // With `!wants_combat_spells`, pure SAT must NOT cast offered `Fester`!
+        let mut base = make_clean_w43_board(
+            2,
+            &[],
+            Some((SpellId::Fester, SpellId::Shield)),
+            0x43A2_0001,
+        );
+        let n0 = idx(1, 1);
+        let n1 = idx(8, 8);
+        let f1 = idx(3, 3);
+        let e1 = idx(3, 4);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[f1 as usize] = encode_cell(0, Unit::WARG);
+        base.cells[e1 as usize] = encode_cell(1, Unit::GHOST);
+        base.set_damage_on(e1, 1);
+        base.prime_nw_hist();
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[n1 as usize] = TARGET_STAY;
+        spec.targets[e1 as usize] = TARGET_KILL;
+        spec.moves[n0 as usize] = 0;
+        spec.moves[f1 as usize] = 0;
+        // `wants_combat_spells(&spec.spells) == false` — pure-SAT combat must fail cleanly!
+        let res = attack_part_combat_only(&base, &spec);
+        assert!(
+            res.is_err(),
+            "W43A-2: pure SAT must NOT consume offered Fester when !wants_combat_spells, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn w43a_3_replay_verified_sat_order_turn0_spawn_locked_distinct_offer() {
+        let mut base = make_clean_w43_board(
+            1,
+            &[],
+            Some((SpellId::Shield, SpellId::Drain)),
+            0x43A3_0001,
+        );
+        let n0 = idx(1, 1);
+        let n1 = idx(8, 8);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.turn = 0;
+        base.spawn_locked = true;
+        base.prime_nw_hist();
+
+        let mut norm = TurnSpec::empty();
+        norm.targets[n1 as usize] = TARGET_STAY;
+        norm.moves[n0 as usize] = 0;
+        let path = replay_verified_sat_order(&base, &norm, &[]);
+        assert!(
+            path.is_some(),
+            "W43A-3: replay_verified_sat_order must succeed on Turn-0 spawn_locked distinct-offer 0-spell witness"
+        );
+        assert!(
+            path.unwrap().is_empty(),
+            "W43A-3: no EndPhase should be emitted on spawn_locked distinct offer"
+        );
+    }
+
+    #[test]
+    fn w43a_4_offered_mana_well_hoist_orders_pick_spell_first() {
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // Friendly Warg (1 dmg) vs damaged Ghost (4 HP, dmg=1 -> 3 HP rem) with Ward(2);
+        // mana=0, hand={Dismember:1} (1M + 2M ward = 3M -> unaffordable without ManaWell),
+        // offered=(ManaWell, Shield).
+        let mut base = make_clean_w43_board(
+            0,
+            &[(SpellId::Dismember, 1)],
+            Some((SpellId::ManaWell, SpellId::Shield)),
+            0x43A4_0001,
+        );
+        let n0 = idx(1, 1);
+        let n1 = idx(8, 8);
+        let f1 = idx(3, 3);
+        let e1 = idx(3, 4);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[f1 as usize] = encode_cell(0, Unit::WARG);
+        base.cells[e1 as usize] = encode_cell(1, Unit::GHOST);
+        base.set_damage_on(e1, 1);
+        if let Some(sp) = base.spells.as_deref_mut() {
+            sp.unit_durs[e1 as usize].ward_bonus = 2;
+            sp.has_any_dur = true;
+        }
+        base.money = [0, 0];
+        base.prime_nw_hist();
+
+        let mut st = StepState::begin(&base, 0x43A4);
+        while st.stage == Stage::Fates {
+            let c = st.enemies[st.idx];
+            st = st.child(if c == e1 { TARGET_KILL } else { TARGET_STAY });
+        }
+        while st.stage == Stage::Moves {
+            st = st.child(0);
+        }
+        assert!(!st.is_invalid(), "W43A-4: kill with offered ManaWell + Dismember must be valid");
+        let sinks = collect_all_sinks(&st, 256);
+        let mut found_kill = false;
+        for (done, next_st) in &sinks {
+            if done.targets[e1 as usize] == TARGET_KILL {
+                found_kill = true;
+                assert_eq!(done.spells.pick_offer, 1);
+                assert_eq!(done.spells.use_mana_well, 1);
+                let acts = turn_actions(&base, done).expect("turn_actions must succeed");
+                assert_eq!(
+                    acts.first(),
+                    Some(&MinionsMove::PickSpell { idx: 0 }),
+                    "W43A-4: PickSpell(0) MUST be Move #0 ahead of ManaWell"
+                );
+                let end = replay_legal(&base, &acts);
+                let end_canon = if end.side == 1 { end.rotated() } else { end };
+                assert!(end_canon.same_position(next_st));
+                let r = realize(&base, done);
+                assert_eq!(r.actions.first(), Some(&MinionsMove::PickSpell { idx: 0 }));
+                let end_r = replay_legal(&base, &r.actions);
+                let end_r_canon = if end_r.side == 1 { end_r.rotated() } else { end_r };
+                assert!(end_r_canon.same_position(next_st));
+            }
+        }
+        assert!(found_kill, "W43A-4: expected kill sink using offered ManaWell + Dismember");
+    }
+
+    #[test]
+    fn w43a_5_disp_tier3_and_prechecks_see_offered_cards() {
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // (a) Counterexample from #1731: base_hand={Stumble:1}, offered=(Stumble, Shield),
+        // Skeleton (3,5) (speed 1, range 1) vs damaged Ghost (3,2) (dist=3): needs TWO Stumbles
+        // (1 from hand + 1 from offer) to pull Ghost into attack range!
+        let mut base = make_clean_w43_board(
+            3,
+            &[(SpellId::Stumble, 1)],
+            Some((SpellId::Stumble, SpellId::Shield)),
+            0x43A5_0001,
+        );
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let f1 = idx(3, 5);
+        let e1 = idx(3, 2);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[f1 as usize] = encode_cell(0, Unit::SKELETON);
+        base.cells[e1 as usize] = encode_cell(1, Unit::GHOST);
+        base.set_damage_on(e1, 1);
+        if let Some(sp) = base.spells.as_deref_mut() {
+            sp.unit_durs[f1 as usize].flags |= DUR_LUMBERING;
+            sp.has_any_dur = true;
+        }
+        base.money = [0, 0];
+        base.prime_nw_hist();
+
+        // Step directly to `e1 = TARGET_KILL`, `n1 = TARGET_STAY`, `f1 = 0` so ONLY a 2-step
+        // Stumble pull (3,2)->(3,3)->(3,4) kills e1!
+        let mut st = StepState::begin(&base, 0x43A5);
+        while st.stage == Stage::Fates && !st.is_invalid() {
+            let c = st.enemies[st.idx];
+            st = st.child(if c == e1 { TARGET_KILL } else { TARGET_STAY });
+        }
+        while st.stage == Stage::Moves && !st.is_invalid() {
+            st = st.child(0);
+        }
+        assert!(
+            !st.is_invalid(),
+            "W43A-5a: disp_tier3_search must accept 2-step Stumble pull using offered Stumble (stage={:?})",
+            st.stage
+        );
+        let sinks = collect_all_sinks(&st, 64);
+        assert!(!sinks.is_empty(), "W43A-5a: expected >= 1 sink from 2-step Stumble pull");
+        for (done, next_st) in &sinks {
+            assert_eq!(done.targets[e1 as usize], TARGET_KILL);
+            assert_eq!(done.spells.pick_offer, 1);
+            let acts = turn_actions(&base, done).expect("2-stumble turn_actions");
+            let end = replay_legal(&base, &acts);
+            let end_c = if end.side == 1 { end.rotated() } else { end };
+            assert!(end_c.same_position(next_st));
+        }
+
+        // (b) `relevant_combat_terrain_mask` sees offered `Stumble` + offered `WingClip`.
+        let mut base_t = make_clean_w43_board(
+            1,
+            &[],
+            Some((SpellId::Stumble, SpellId::Shield)),
+            0x43A5_0002,
+        );
+        base_t.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base_t.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        base_t.cells[idx(4, 4) as usize] = encode_cell(1, Unit::SKELETON);
+        base_t.set_damage_on(idx(4, 4), 1);
+        if let Some(sp) = base_t.spells.as_deref_mut() {
+            sp.terrains[TerrainKind::Firestorm.index()] = idx(4, 5);
+        }
+        base_t.prime_nw_hist();
+        assert_ne!(
+            relevant_combat_terrain_mask(&base_t),
+            0,
+            "W43A-5b: relevant_combat_terrain_mask must see offered Stumble"
+        );
+
+        // (c) `has_affordable_cat2a_for_ward` sees offered `Stumble` on empty Turn-0 hand!
+        let mut base_c = make_clean_w43_board(
+            0,
+            &[],
+            Some((SpellId::Stumble, SpellId::Shield)),
+            0x43A5_0003,
+        );
+        base_c.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base_c.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        base_c.prime_nw_hist();
+        assert!(
+            has_affordable_cat2a_for_ward(&base_c, 0),
+            "W43A-5c: has_affordable_cat2a_for_ward must see offered Stumble on Turn-0 empty hand"
+        );
+        let _ = &mut st;
+    }
+
+    #[test]
+    fn w43a_6_non_pcb_finish_moves_narrows_offer_alive() {
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // `!use_pcb()` mask (strip CAT3_SPELL_MASK), offered=(Normalize, Shield), Firestorm
+        // blocks Skeleton (3,3) from moving through (3,4) to attack enemy Zombie (3,5).
+        let mut base = make_clean_w43_board(
+            1,
+            &[],
+            Some((SpellId::Normalize, SpellId::Shield)),
+            0x43A6_0001,
+        );
+        if let Some(sp) = base.spells.as_deref_mut() {
+            sp.cold_mut().active_mask = FULL_46_SPELL_MASK & !CAT3_SPELL_MASK;
+            sp.terrains[TerrainKind::Firestorm.index()] = idx(3, 4);
+        }
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let f1 = idx(3, 3);
+        let e1 = idx(3, 5);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[f1 as usize] = encode_cell(0, Unit::SKELETON);
+        base.cells[e1 as usize] = encode_cell(1, Unit::ZOMBIE);
+        base.money = [0, 0];
+        base.prime_nw_hist();
+
+        let st = StepState::begin(&base, 0x43A6);
+        let sinks = collect_all_sinks(&st, 256);
+        let mut saw_norm_kill = false;
+        for (done, next_st) in &sinks {
+            let acts = turn_actions(&base, done).unwrap_or_else(|e| {
+                panic!("W43A-6: non-PCB finish_moves emitted illegal spec (pick={}): {e}", done.spells.pick_offer)
+            });
+            let end = replay_legal(&base, &acts);
+            let end_c = if end.side == 1 { end.rotated() } else { end };
+            assert!(end_c.same_position(next_st));
+            if done.targets[e1 as usize] == TARGET_KILL {
+                saw_norm_kill = true;
+                assert_eq!(
+                    done.spells.pick_offer, 1,
+                    "W43A-6: spending offered Normalize MUST narrow offer_alive to 0b01 (pick_offer=1)"
+                );
+            }
+        }
+        assert!(saw_norm_kill, "W43A-6: expected kill sink clearing Firestorm with offered Normalize");
+    }
+
+    #[test]
+    fn w43a_7_terrain_touches_tc_portal_and_base_hand_no_spurious_pick() {
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // 1. `(Shield, Portal)` with Firestorm present: `TerrainClearCtx::new` must route to
+        //    `offer_dom` picking Portal (`dom_idx = 1`), NEVER discarding Portal as non-touching.
+        let mut base = make_clean_w43_board(
+            2,
+            &[(SpellId::Normalize, 1)],
+            Some((SpellId::Shield, SpellId::Portal)),
+            0x43A7_0001,
+        );
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let f1 = idx(3, 3);
+        let e1 = idx(3, 5);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[f1 as usize] = encode_cell(0, Unit::SKELETON);
+        base.cells[e1 as usize] = encode_cell(1, Unit::ZOMBIE);
+        if let Some(sp) = base.spells.as_deref_mut() {
+            sp.terrains[TerrainKind::Firestorm.index()] = idx(3, 4);
+        }
+        base.prime_nw_hist();
+
+        // 2. `(Shield, Weaken)` (neither touches terrain/combat) with Normalize in base hand:
+        //    `combat_decide_with_terrain` must NOT stamp spurious `pick_offer = 1` or `PickSpell(0)`!
+        let mut base2 = base.clone();
+        if let Some(sp) = base2.spells.as_deref_mut() {
+            sp.cold_mut().offered = Some((SpellId::Shield, SpellId::Weaken));
+        }
+        base2.prime_nw_hist();
+        let ctx2 = TerrainClearCtx::new(&base2);
+        let root0 = ctx2.root_for_mask(0);
+        let mut fate = vec![Fate::Stay; root0.enemies.len()];
+        for (ei, e) in root0.enemies.iter().enumerate() {
+            if e.cell == e1 {
+                fate[ei] = Fate::Kill;
+            }
+        }
+        let q = Query {
+            fate,
+            dest: vec![DestCommit::Open; root0.friends.len()],
+        };
+        match combat_decide_with_terrain(&ctx2, &q) {
+            TerrainCombatVerdict::Accept {
+                plan, schedule, ..
+            } => {
+                assert_eq!(
+                    plan.spec.spells.pick_offer, 0,
+                    "W43A-7: base-hand-only terrain plan must NOT stamp pick_offer=1"
+                );
+                assert!(
+                    !matches!(plan.actions.first(), Some(MinionsMove::PickSpell { .. })),
+                    "W43A-7: base-hand-only terrain plan must NOT prepend PickSpell(0)"
+                );
+                if let Some(sched) = schedule {
+                    assert_eq!(sched.witness.spells.pick_offer, 0);
+                    assert!(!matches!(
+                        sched.actions.first(),
+                        Some(MinionsMove::PickSpell { .. })
+                    ));
+                }
+            }
+            other => panic!("W43A-7: expected Accept via in-hand Normalize, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn w43a_8_dual_branch_disp_and_terrain_preserve_branch_b() {
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // Case 1 (#1730 Counterexample 2): base_hand={Undying:1}, offered=(Stumble, ForceBack),
+        // mana=0 (phi_0 = 2). Lumbering Skeleton `f1` at (3,3) is adjacent to enemy Zombie
+        // `e_kill` at (3,4) (`TARGET_KILL`), but enemy damaged Ghost `e_blk` at (3,2)
+        // (`TARGET_STAY`) has `DUR_TAUNT`, forcing `f1` to displace `e_blk` away before attacking
+        // `e_kill`! Branch A (`Stumble` = 1 Phi) leaves 1 Phi < 2 (cannot afford `Undying`),
+        // whereas Branch B (`ForceBack` = 0 Phi cantrip) leaves 2 Phi and AFFORDS `Undying` on
+        // `f1` in `EndDurations`!
+        let mut base_disp = make_clean_w43_board(
+            0,
+            &[(SpellId::Undying, 1)],
+            Some((SpellId::Stumble, SpellId::ForceBack)),
+            0x43A8_0001,
+        );
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let f1 = idx(3, 3);
+        let e_blk = idx(3, 2);
+        let e_kill = idx(3, 4);
+        base_disp.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base_disp.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base_disp.cells[f1 as usize] = encode_cell(0, Unit::SKELETON);
+        base_disp.cells[e_blk as usize] = encode_cell(1, Unit::GHOST);
+        base_disp.cells[e_kill as usize] = encode_cell(1, Unit::ZOMBIE);
+        base_disp.set_damage_on(e_blk, 1);
+        let ghost_stats = base_disp.stats_for(1, Unit::GHOST);
+        if let Some(sp) = base_disp.spells.as_deref_mut() {
+            sp.unit_durs[f1 as usize].flags |= DUR_LUMBERING;
+            sp.unit_durs[e_blk as usize].apply_spell(&ghost_stats, SpellId::Taunt);
+            sp.has_any_dur = true;
+        }
+        base_disp.money = [0, 0];
+        base_disp.prime_nw_hist();
+
+        let mut st_d = StepState::begin(&base_disp, 0x43A8_01);
+        while st_d.stage == Stage::Fates && !st_d.is_invalid() {
+            let c = st_d.enemies[st_d.idx];
+            st_d = st_d.child(if c == e_kill { TARGET_KILL } else { TARGET_STAY });
+        }
+        while st_d.stage == Stage::Moves && !st_d.is_invalid() {
+            st_d = st_d.child(0);
+        }
+        assert!(!st_d.is_invalid(), "W43A-8 Case 1 must be valid via Stumble/ForceBack");
+        let sinks_d = collect_all_sinks(&st_d, 256);
+        let mut saw_fb_undying = false;
+        for (done, next_st) in &sinks_d {
+            if done.targets[e_kill as usize] == TARGET_KILL
+                && done.spells.pick_offer == 2
+                && done
+                    .spells
+                    .durs_slice()
+                    .iter()
+                    .any(|d| d.spell_id() == Some(SpellId::Undying))
+            {
+                saw_fb_undying = true;
+                let acts = turn_actions(&base_disp, done).expect("ForceBack+Undying turn_actions");
+                let end = replay_legal(&base_disp, &acts);
+                let end_c = if end.side == 1 { end.rotated() } else { end };
+                assert!(end_c.same_position(next_st));
+            }
+        }
+        assert!(
+            saw_fb_undying,
+            "W43A-8: Step 2 disp on (Stumble, ForceBack) must preserve Branch B (ForceBack + Undying)! sinks={} offer_alive={:#b}",
+            sinks_d.len(),
+            st_d.offer_alive
+        );
+
+        // Case 2 (#1730 Counterexample B): offered=(Firestorm, Terraform), mana=2, base_hand={},
+        // Firestorm at (3,4) blocking Skeleton (3,3) -> Zombie (3,5). BOTH pick_offer=1 (Firestorm)
+        // AND pick_offer=2 (Terraform) must be reachable!
+        let mut base_tf = make_clean_w43_board(
+            2,
+            &[],
+            Some((SpellId::Firestorm, SpellId::Terraform)),
+            0x43A8_0002,
+        );
+        let f2 = idx(3, 3);
+        let e2 = idx(3, 5);
+        base_tf.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base_tf.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base_tf.cells[f2 as usize] = encode_cell(0, Unit::SKELETON);
+        base_tf.cells[e2 as usize] = encode_cell(1, Unit::ZOMBIE);
+        if let Some(sp) = base_tf.spells.as_deref_mut() {
+            sp.terrains[TerrainKind::Firestorm.index()] = idx(3, 4);
+        }
+        base_tf.money = [0, 0];
+        base_tf.prime_nw_hist();
+
+        let mut st_tf = StepState::begin(&base_tf, 0x43A8_02);
+        while st_tf.stage == Stage::Fates && !st_tf.is_invalid() {
+            let c = st_tf.enemies[st_tf.idx];
+            st_tf = st_tf.child(if c == e2 { TARGET_KILL } else { TARGET_STAY });
+        }
+        let k_f2_tf = offset_index(f2, idx(3, 4)).unwrap();
+        while st_tf.stage == Stage::Moves && !st_tf.is_invalid() {
+            let c = st_tf.friends[st_tf.idx];
+            st_tf = st_tf.child(if c == f2 { k_f2_tf } else { 0 });
+        }
+        assert!(!st_tf.is_invalid(), "W43A-8 Case 2 must be valid");
+        let sinks_tf = collect_all_sinks(&st_tf, 512);
+        let mut saw_pick1 = false;
+        let mut saw_pick2 = false;
+        for (done, next_st) in &sinks_tf {
+            if done.targets[e2 as usize] == TARGET_KILL {
+                if done.spells.pick_offer == 1 {
+                    saw_pick1 = true;
+                } else if done.spells.pick_offer == 2 {
+                    saw_pick2 = true;
+                }
+                let acts = turn_actions(&base_tf, done).expect("Firestorm/Terraform turn_actions");
+                let end = replay_legal(&base_tf, &acts);
+                let end_c = if end.side == 1 { end.rotated() } else { end };
+                assert!(end_c.same_position(next_st));
+            }
+        }
+        assert!(
+            saw_pick1 && saw_pick2,
+            "W43A-8: (Firestorm, Terraform) must preserve BOTH Firestorm (pick1={saw_pick1}) AND Terraform (pick2={saw_pick2})!"
+        );
+
+        // Case 3 (#1730 Counterexample A): base_hand={Normalize:1, Undying:2}, offered=(Terraform,
+        // ManaWell), mana=-1 (phi_0 = 3), blocking Firestorm at (3,4). Branch A (Normalize 0 Phi +
+        // 2x Undying @ 2 Phi each = 4 Phi > 3) CANNOT cast both Undyings, while Branch B (ManaWell
+        // 1 Phi + Normalize 0 Phi + 2x Undying @ 1 Phi each = 3 Phi <= 3) casts BOTH Undyings!
+        let mut base_mw = make_clean_w43_board(
+            -1,
+            &[(SpellId::Normalize, 1), (SpellId::Undying, 2)],
+            Some((SpellId::Terraform, SpellId::ManaWell)),
+            0x43A8_0003,
+        );
+        let f3 = idx(1, 2);
+        base_mw.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base_mw.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base_mw.cells[f2 as usize] = encode_cell(0, Unit::SKELETON);
+        base_mw.cells[f3 as usize] = encode_cell(0, Unit::ZOMBIE);
+        base_mw.cells[e2 as usize] = encode_cell(1, Unit::ZOMBIE);
+        if let Some(sp) = base_mw.spells.as_deref_mut() {
+            sp.terrains[TerrainKind::Firestorm.index()] = idx(3, 4);
+        }
+        base_mw.money = [0, 0];
+        base_mw.prime_nw_hist();
+
+        let mut st_mw = StepState::begin(&base_mw, 0x43A8_03);
+        while st_mw.stage == Stage::Fates && !st_mw.is_invalid() {
+            let c = st_mw.enemies[st_mw.idx];
+            st_mw = st_mw.child(if c == e2 { TARGET_KILL } else { TARGET_STAY });
+        }
+        let k_f2 = offset_index(f2, idx(3, 4)).unwrap();
+        while st_mw.stage == Stage::Moves && !st_mw.is_invalid() {
+            let c = st_mw.friends[st_mw.idx];
+            st_mw = st_mw.child(if c == f2 { k_f2 } else { 0 });
+        }
+        assert!(!st_mw.is_invalid(), "W43A-8 Case 3 must be valid");
+        while st_mw.stage == Stage::PostCombatBoard && !st_mw.is_invalid() {
+            let popts = st_mw.spell_options();
+            let chosen = popts
+                .iter()
+                .copied()
+                .find(|&(ch, arg)| ch == Unit::ZOMBIE.0 && arg == f3)
+                .or_else(|| {
+                    popts
+                        .iter()
+                        .copied()
+                        .find(|&(ch, arg)| ch == PCB_NECRO_BASE_CHOICE && arg == n0)
+                })
+                .or_else(|| popts.iter().copied().find(|&(ch, _)| ch == PCB_DONE_CHOICE))
+                .unwrap_or(popts[0]);
+            st_mw = st_mw.spell_child(chosen.0, chosen.1);
+        }
+        assert!(!st_mw.is_invalid(), "W43A-8 Case 3 PCB must keep f3 alive");
+        let sinks_mw = collect_all_sinks(&st_mw, 512);
+        let mut saw_mw_2undying = false;
+        for (done, next_st) in &sinks_mw {
+            let n_und = done
+                .spells
+                .durs_slice()
+                .iter()
+                .filter(|d| d.spell_id() == Some(SpellId::Undying))
+                .count();
+            if done.targets[e2 as usize] == TARGET_KILL && done.spells.pick_offer == 2 && n_und == 2
+            {
+                saw_mw_2undying = true;
+                let acts = turn_actions(&base_mw, done).expect("ManaWell+2xUndying turn_actions");
+                let end = replay_legal(&base_mw, &acts);
+                let end_c = if end.side == 1 { end.rotated() } else { end };
+                assert!(end_c.same_position(next_st));
+            }
+        }
+        assert!(
+            saw_mw_2undying,
+            "W43A-8 Case 3: Step 3 terrain on (Terraform, ManaWell) must preserve Branch B (ManaWell + 2x Undying)! stage={:?} offer_alive={:#b} cs_ops={:?} sinks={} max_und={}",
+            st_mw.stage,
+            st_mw.offer_alive,
+            st_mw.spec.spells.cs_terrain_ops_slice(),
+            sinks_mw.len(),
+            sinks_mw
+                .iter()
+                .map(|(d, _)| (
+                    d.spells.pick_offer,
+                    d.spells
+                        .durs_slice()
+                        .iter()
+                        .filter(|x| x.spell_id() == Some(SpellId::Undying))
+                        .count()
+                ))
+                .max()
+                .unwrap_or((0, 0)).1
+        );
+    }
+
+    #[test]
+    fn w43a_9_cs_disp_no_phi_pollution_and_order_invariant() {
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // (a) base_hand={Undying:1}, offered=(Trap, ForceBack), mana=0 (phi_0 = 2):
+        // After 1 CS_DISP on damaged enemy, Branch B (ForceBack = 0 Phi cantrip) must STILL afford
+        // Undying (2 Phi) in EndDurations (NOT polluted by Trap's 2 Phi cost)!
+        let mut base = make_clean_w43_board(
+            0,
+            &[(SpellId::Undying, 1)],
+            Some((SpellId::Trap, SpellId::ForceBack)),
+            0x43A9_0001,
+        );
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let f1 = idx(1, 2);
+        let e1 = idx(5, 5);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[f1 as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[e1 as usize] = encode_cell(1, Unit::GHOST); // 4 HP, dmg=1 -> 3 HP rem (Trap non-lethal!)
+        base.set_damage_on(e1, 1);
+        base.money = [0, 0];
+        base.prime_nw_hist();
+
+        // Walk to Stage::CombatSpells with all Stay / no moves.
+        let mut st = StepState::begin(&base, 0x43A9);
+        while st.stage == Stage::Fates {
+            st = st.child(TARGET_STAY);
+        }
+        while st.stage == Stage::Moves {
+            st = st.child(0);
+        }
+        assert_eq!(st.stage, Stage::CombatSpells);
+        assert_eq!(st.offer_alive, OFFER_MASK_BOTH);
+        let dst1 = idx(5, 6);
+        let k1 = offset_index(e1, dst1).unwrap();
+        let st_d = st.spell_child(CS_DISP_BASE_CHOICE + k1, e1);
+        assert!(!st_d.is_invalid());
+        assert_eq!(st_d.offer_alive, OFFER_MASK_BOTH);
+        // Transition to PostCombatBoard -> PCB_DONE -> EndDurations: Undying MUST be offered!
+        let mut st_ed = if st_d.stage == Stage::CombatSpells {
+            st_d.spell_child(CS_DONE_CHOICE, 0)
+        } else {
+            st_d.clone()
+        };
+        assert!(
+            !st_ed.is_invalid(),
+            "W43A-9a: CS_DONE became invalid (stage={:?}, offer_alive={:#b})",
+            st_ed.stage,
+            st_ed.offer_alive
+        );
+        let mut pcb_steps = 0usize;
+        while st_ed.stage == Stage::PostCombatBoard && !st_ed.is_invalid() {
+            let popts = st_ed.spell_options();
+            assert!(!popts.is_empty(), "W43A-9a: empty PCB opts at step {pcb_steps}");
+            let chosen = popts
+                .iter()
+                .copied()
+                .find(|&(ch, arg)| ch == Unit::ZOMBIE.0 && arg == f1)
+                .or_else(|| {
+                    popts
+                        .iter()
+                        .copied()
+                        .find(|&(ch, arg)| ch == PCB_NECRO_BASE_CHOICE && arg == n0)
+                })
+                .or_else(|| popts.iter().copied().find(|&(ch, _)| ch == PCB_DONE_CHOICE))
+                .unwrap_or(popts[0]);
+            let next_ed = st_ed.spell_child(chosen.0, chosen.1);
+            assert!(
+                !next_ed.is_invalid(),
+                "W43A-9a: PCB step {pcb_steps} chosen={chosen:?} from popts={popts:?} became invalid (offer_alive={:#b})",
+                next_ed.offer_alive
+            );
+            st_ed = next_ed;
+            pcb_steps += 1;
+        }
+        assert_eq!(st_ed.stage, Stage::EndDurations);
+        let undying_choice = END_DUR_W5_BASE_CHOICE + (SpellId::Undying as u8 - 38);
+        let ed_opts = st_ed.spell_options();
+        assert!(
+            ed_opts.contains(&(undying_choice, f1)),
+            "W43A-9a: Branch B (ForceBack, 0 Phi) must afford Undying in EndDurations, got opts={ed_opts:?}"
+        );
+        let st_u = st_ed.spell_child(undying_choice, f1);
+        assert!(!st_u.is_invalid());
+        // Casting `Undying` narrows to Branch B (`ForceBack`), spends the last card, and auto-settles
+        // S3_OFFER (`pick_offer == 2`) cleanly into the opponent's next turn!
+        assert_eq!(
+            st_u.done().spells.pick_offer,
+            2,
+            "W43A-9a: casting Undying after CS_DISP must narrow cleanly to Branch B (ForceBack, pick_offer=2)!"
+        );
+        let acts_u = turn_actions(&base, st_u.done()).expect("ForceBack+Undying turn_actions");
+        let end_u = replay_legal(&base, &acts_u);
+        let end_u_c = if end_u.side == 1 { end_u.rotated() } else { end_u };
+        assert!(end_u_c.same_position(&st_u.base));
+
+        // (b) Order-independence: base_hand={Stumble:1}, offered=(Stumble, Trap), 1-HP rem E1
+        // (Trap lethal) and 3-HP rem E2 (Trap legal): BOTH orders (d1,d2) and (d2,d1) keep 0b11!
+        let mut base2 = make_clean_w43_board(
+            3,
+            &[(SpellId::Stumble, 1)],
+            Some((SpellId::Stumble, SpellId::Trap)),
+            0x43A9_0002,
+        );
+        let e_low = idx(4, 4);
+        let e_hi = idx(7, 4);
+        base2.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base2.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base2.cells[e_low as usize] = encode_cell(1, Unit::SKELETON); // 2 HP, dmg 1 -> 1 HP rem (Trap lethal!)
+        base2.set_damage_on(e_low, 1);
+        base2.cells[e_hi as usize] = encode_cell(1, Unit::GHOST); // 4 HP, dmg 1 -> 3 HP rem (Trap legal!)
+        base2.set_damage_on(e_hi, 1);
+        base2.money = [0, 0];
+        base2.prime_nw_hist();
+
+        let mut st2 = StepState::begin(&base2, 0x43A9_02);
+        while st2.stage == Stage::Fates {
+            st2 = st2.child(TARGET_STAY);
+        }
+        while st2.stage == Stage::Moves {
+            st2 = st2.child(0);
+        }
+        assert_eq!(st2.stage, Stage::CombatSpells);
+        let k_low = offset_index(e_low, idx(4, 5)).unwrap();
+        let k_hi = offset_index(e_hi, idx(7, 5)).unwrap();
+        let ord_12 = st2
+            .spell_child(CS_DISP_BASE_CHOICE + k_low, e_low)
+            .spell_child(CS_DISP_BASE_CHOICE + k_hi, e_hi);
+        let ord_21 = st2
+            .spell_child(CS_DISP_BASE_CHOICE + k_hi, e_hi)
+            .spell_child(CS_DISP_BASE_CHOICE + k_low, e_low);
+        assert!(!ord_12.is_invalid() && !ord_21.is_invalid());
+        assert_eq!(
+            ord_12.offer_alive, OFFER_MASK_BOTH,
+            "W43A-9b: (d1, d2) must keep offer_alive == 0b11"
+        );
+        assert_eq!(
+            ord_21.offer_alive, OFFER_MASK_BOTH,
+            "W43A-9b: (d2, d1) must ALSO keep offer_alive == 0b11 (order-independent!)"
+        );
+
+        // (c) CsNodeKey & PcbNodeKey include offer_alive while open (`done==0`) and normalize to 0 when done.
+        let mut ck_a = CsNodeKey::from_state(&ord_12, Kind::Inner, true).unwrap();
+        let mut ck_b = ck_a;
+        ck_a.offer_alive = OFFER_MASK_A;
+        ck_b.offer_alive = OFFER_MASK_B;
+        assert_ne!(ck_a, ck_b);
+        let mut pk_a = PcbNodeKey {
+            mask: 0,
+            necro_move: NO_MOVE,
+            pcb_done: 0,
+            offer_alive: OFFER_MASK_A,
+            spawns: [0; NUM_CELLS],
+        };
+        let mut pk_b = pk_a;
+        pk_b.offer_alive = OFFER_MASK_B;
+        assert_ne!(pk_a, pk_b);
+        assert_ne!(pk_a.hash64(), pk_b.hash64());
+        pk_a.offer_alive = OFFER_MASK_BOTH;
+        assert!(pk_a.is_ancestor_of(&pk_b));
+        assert!(!pk_b.is_ancestor_of(&pk_a));
+    }
+
+    #[test]
+    fn w43a_10_same_turn_board_reset_preserves_offer_on_both_plan() {
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // 2-point match (`points_to_win = 2`, scores = [0, 0]): base_hand={Fester:1},
+        // offered=(Dismember, Terraform). Friendly Skeleton (5 dmg) kills 5-HP-rem enemy Necro
+        // AND base-hand Fester (1 dmg) kills 1-HP-rem enemy Ghost -> spell-using `0b11` combat
+        // plan triggering same-turn board_reset MUST preserve offered=(Dismember, Terraform) and
+        // leave `pick_offer == 0`!
+        let mut base = make_clean_w43_board(
+            2,
+            &[(SpellId::Fester, 1)],
+            Some((SpellId::Dismember, SpellId::Terraform)),
+            0x43AA_0001,
+        );
+        base.points_to_win = 2;
+        base.scores = [0, 0];
+        let n0 = idx(1, 1);
+        let f1 = idx(3, 3);
+        let n1 = idx(3, 4);
+        let e_g = idx(7, 7);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[f1 as usize] = encode_cell(0, Unit::SKELETON);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[e_g as usize] = encode_cell(1, Unit::GHOST);
+        base.set_damage_on(n1, 2); // 5 HP rem -> Skeleton kills!
+        base.set_damage_on(e_g, 3); // 1 HP rem -> base-hand Fester kills!
+        base.money = [0, 0];
+        base.prime_nw_hist();
+
+        let mut st = StepState::begin(&base, 0x43AA);
+        while st.stage == Stage::Fates && !st.base.post_reset_same_turn && !st.is_invalid() {
+            let c = st.enemies[st.idx];
+            st = st.child(if c == n1 || c == e_g { TARGET_KILL } else { TARGET_STAY });
+        }
+        while st.stage == Stage::Moves && !st.base.post_reset_same_turn && !st.is_invalid() {
+            st = st.child(0);
+        }
+        assert!(!st.is_invalid(), "W43A-10: spell+Necro kill must be valid");
+        let next = &st.base;
+        assert!(
+            next.post_reset_same_turn,
+            "W43A-10: Necro kill for point 1/2 must trigger same-turn board_reset"
+        );
+        let done = st.done();
+        assert_eq!(
+            done.spells.pick_offer, 0,
+            "W43A-10: base-hand-only 0b11 Necro kill before same-turn reset must NOT commit pick_offer=1"
+        );
+        assert_eq!(
+            next.spells.as_deref().and_then(|sp| sp.cold.offered),
+            Some((SpellId::Dismember, SpellId::Terraform)),
+            "W43A-10: post-reset continuation must preserve offered=(Dismember, Terraform)!"
+        );
+    }
+
+    #[test]
+    fn w43a_11_s0_alt_card_repeat_disjoint_offer_branches_preserved() {
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // Counterexample from #1731: base_hand={Repeat:1}, offered=(Fester, Dismember), mana=5,
+        // 1-HP enemy fated Kill (unit cannot reach it): Repeat+Fester [0b01] and Repeat+Dismember
+        // [0b10] share `alt_vec={Repeat:1}` — BOTH post-turn hands ({Fester} and {Dismember}) MUST
+        // be reachable!
+        let mut base = make_clean_w43_board(
+            5,
+            &[(SpellId::Repeat, 1)],
+            Some((SpellId::Fester, SpellId::Dismember)),
+            0x43AB_0001,
+        );
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let e1 = idx(5, 5);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[e1 as usize] = encode_cell(1, Unit::GHOST);
+        base.set_damage_on(e1, 3); // 1 HP remaining, damaged -> valid target for both Fester & Dismember!
+        base.money = [0, 0];
+        base.prime_nw_hist();
+
+        let mut st = StepState::begin(&base, 0x43AB);
+        while st.stage == Stage::Fates && !st.is_invalid() {
+            let c = st.enemies[st.idx];
+            st = st.child(if c == e1 { TARGET_KILL } else { TARGET_STAY });
+        }
+        while st.stage == Stage::Moves && !st.is_invalid() {
+            st = st.child(0);
+        }
+        let sinks = collect_all_sinks(&st, 256);
+        let mut saw_keep_fester = false;
+        let mut saw_keep_dismember = false;
+        for (done, next_st) in &sinks {
+            if done.targets[e1 as usize] == TARGET_KILL {
+                let acts = turn_actions(&base, done).expect("Repeat+offered turn_actions");
+                let end = replay_legal(&base, &acts);
+                let end_c = if end.side == 1 { end.rotated() } else { end.clone() };
+                assert!(end_c.same_position(next_st));
+                // After EndPhase, side 0's remaining hand is in `end.spells.cold.hands[0]`!
+                let h0 = &end.spells.as_deref().unwrap().cold.hands[0];
+                if done.spells.pick_offer == 1 && h0[SpellId::Fester.index()] == 1 {
+                    saw_keep_fester = true;
+                }
+                if done.spells.pick_offer == 2 && h0[SpellId::Dismember.index()] == 1 {
+                    saw_keep_dismember = true;
+                }
+            }
+        }
+        assert!(
+            saw_keep_fester && saw_keep_dismember,
+            "W43A-11: S0_ALT_CARD must preserve BOTH Repeat->Fester (got {saw_keep_fester}) AND Repeat->Dismember (got {saw_keep_dismember})!"
+        );
+    }
+
+    #[test]
+    fn w43a_12_truncated_pareto_frontier_preserves_offer_alive_g5() {
+        struct MaxParetoGuard(usize);
+        impl Drop for MaxParetoGuard {
+            fn drop(&mut self) {
+                TEST_PARETO_MAX_OVERRIDE.with(|c| c.set(self.0));
+            }
+        }
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // Board where BOTH offered Fester (0b01) and offered Dismember (0b10) kill e1:
+        // with `TEST_PARETO_MAX_OVERRIDE = 1`, Pareto stops after 1 plan (`frontier_complete == false`),
+        // and `StepState` MUST keep `offer_alive == 0b11` (`W43-G5`)!
+        let mut base = make_clean_w43_board(
+            4,
+            &[],
+            Some((SpellId::Fester, SpellId::Dismember)),
+            0x43AC_0001,
+        );
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let e1 = idx(5, 5);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[e1 as usize] = encode_cell(1, Unit::GHOST);
+        base.set_damage_on(e1, 3); // 1 HP remaining, damaged -> both Fester (0b01) & Dismember (0b10) kill!
+        base.money = [0, 0];
+        base.prime_nw_hist();
+
+        let fixes = vec![
+            Fix::Fate {
+                cell: e1,
+                t: TARGET_KILL,
+            },
+            Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            },
+            Fix::Move { cell: n0, k: 0 },
+        ];
+        let prev = TEST_PARETO_MAX_OVERRIDE.with(|c| c.replace(1));
+        let _guard = MaxParetoGuard(prev);
+        let (plans, complete) = enumerate_combat_pareto_with_completeness(&base, &fixes);
+        assert_eq!(plans.len(), 1);
+        assert!(
+            !complete,
+            "W43A-12: capped Pareto enumeration must return frontier_complete == false"
+        );
+
+        let mut st = StepState::begin(&base, 0x43AC);
+        while st.stage == Stage::Fates {
+            let c = st.enemies[st.idx];
+            st = st.child(if c == e1 { TARGET_KILL } else { TARGET_STAY });
+        }
+        while st.stage == Stage::Moves {
+            st = st.child(0);
+        }
+        assert!(!st.is_invalid());
+        assert_eq!(
+            st.offer_alive, OFFER_MASK_BOTH,
+            "W43A-12 / W43-G5: truncated Pareto frontier must NEVER narrow offer_alive from 0b11!"
+        );
+    }
+
+    #[test]
+    fn w43a_13_identical_offer_pick2_collapses_to_idx0() {
+        let mut base = make_clean_w43_board(
+            2,
+            &[],
+            Some((SpellId::Shield, SpellId::Shield)),
+            0x43AD_0001,
+        );
+        let n0 = idx(1, 1);
+        let n1 = idx(8, 8);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.money = [0, 0];
+        base.prime_nw_hist();
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[n1 as usize] = TARGET_STAY;
+        spec.moves[n0 as usize] = 0;
+        spec.spells.pcb_mode = 1;
+        spec.spells.pick_offer = 2; // Non-canonical pick_offer=2 on identical (Shield, Shield)
+
+        let acts_pcb = realize_pcb_turn(&base, &spec).expect("realize_pcb_turn on (a,a) pick_offer=2");
+        assert_eq!(
+            acts_pcb.first(),
+            Some(&MinionsMove::PickSpell { idx: 0 }),
+            "W43A-13: identical offer (a,a) with pick_offer=2 must emit canonical PickSpell {{ idx: 0 }}"
+        );
+        let _ = replay_legal(&base, &acts_pcb);
+
+        let r = realize(&base, &spec);
+        assert_eq!(
+            r.actions.first(),
+            Some(&MinionsMove::PickSpell { idx: 0 }),
+            "W43A-13: turn::realize on (a,a) with pick_offer=2 must emit canonical PickSpell {{ idx: 0 }}"
+        );
+        let _ = replay_legal(&base, &r.actions);
     }
 }

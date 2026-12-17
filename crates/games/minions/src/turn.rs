@@ -80,7 +80,7 @@ use crate::legal::query_from as legal_query_from;
 use crate::direct_spell_dp::{
     direct_spell_dp_enabled, spell_combat_complete, try_solve_direct, DirectResult,
 };
-use crate::map::{cell_name, dist, rot, NO_CELL, NUM_CELLS};
+use crate::map::{cell_name, dist, rot, rot_bb, NO_CELL, NUM_CELLS};
 use crate::pcb::{pcb_enumerate_pareto, pcb_realize_to_moves, PcbCtx, PcbRealization};
 use crate::sat::{
     enumerate_combat_pareto, has_cached_pure_sat, has_cached_spell_sat, has_combat_spells,
@@ -88,10 +88,10 @@ use crate::sat::{
     SatResult,
 };
 use crate::spells::{
-    DurCast, EnemyDisp, PhiEval, SpellId, SpellTurnSpec, TerrainOp, MAX_CS_TERRAIN_OPS,
-    MAX_DUR_CASTS, NUM_SPELLS, SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1,
-    SPELL_TURN_SPEC_BYTES_W2, TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
-    TERRAIN_OP_TERRAFORM,
+    compat_offer_pick_idx, DurCast, EnemyDisp, PhiEval, SpellId, SpellTurnSpec, TerrainOp,
+    MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS, NUM_SPELLS, OFFER_MASK_A, OFFER_MASK_B,
+    SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1, SPELL_TURN_SPEC_BYTES_W2, TERRAIN_OP_NATIVE,
+    TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
 use crate::steps::{combat_core_masks, turn_actions};
 use crate::terrain_solve::{
@@ -1968,13 +1968,53 @@ fn replay_sat_order(
     base: &MinionsState,
     order: &[MinionsMove],
     hoist_spec: Option<&SpellTurnSpec>,
+    pick_idx_override: Option<u8>,
 ) -> Option<(MinionsState, Vec<MinionsMove>)> {
     let start_post_reset = base.post_reset_same_turn;
     let start_scores = base.scores;
     let mut s = base.clone();
-    let mut acts = Vec::with_capacity(order.len() + usize::from(hoist_spec.is_some()));
+    let mut acts = Vec::with_capacity(
+        order.len() + usize::from(hoist_spec.is_some()) + usize::from(pick_idx_override.is_some()),
+    );
+    // Wave 43 (`W43A-4`): Move-#0 `PickSpell` MUST ALWAYS precede `maybe_hoist_mana_well`!
+    let mut rest = order;
+    if let Some(&first @ MinionsMove::PickSpell { .. }) = order.first() {
+        if !Minions::is_legal(&s, &first) {
+            return None;
+        }
+        s.apply_in_place(&first);
+        acts.push(first);
+        rest = &order[1..];
+    } else if s.spells_enabled {
+        let offered = s.spells.as_deref().and_then(|sp| sp.cold.offered);
+        let need_mw_pick = hoist_spec.is_some_and(|sp| {
+            sp.use_mana_well != 0
+                && s.spells
+                    .as_deref()
+                    .is_some_and(|st_sp| st_sp.cold.hands[0][SpellId::ManaWell.index()] == 0)
+        });
+        let eff_pick = if let Some(idx) = pick_idx_override {
+            offered.map(|(oa, ob)| if oa == ob { 0 } else { idx })
+        } else if need_mw_pick {
+            match offered {
+                Some((SpellId::ManaWell, _)) => Some(0),
+                Some((_, SpellId::ManaWell)) => Some(1),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(idx) = eff_pick {
+            let mv = MinionsMove::PickSpell { idx };
+            if !Minions::is_legal(&s, &mv) {
+                return None;
+            }
+            s.apply_in_place(&mv);
+            acts.push(mv);
+        }
+    }
     if let Some(sp) = hoist_spec {
-        let order_has_mw = order.iter().any(|m| {
+        let order_has_mw = rest.iter().any(|m| {
             matches!(
                 m,
                 MinionsMove::CastSpell {
@@ -1987,7 +2027,7 @@ fn replay_sat_order(
             maybe_hoist_mana_well(&mut s, sp, None, &mut acts);
         }
     }
-    for &mv in order {
+    for &mv in rest {
         let reset = (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
         if s.winner != 0 || reset {
             break;
@@ -2057,14 +2097,18 @@ fn realize_combat_with_pure_sat(
                         None => slot.insert(base.clone()),
                     };
                     if let Some(sp) = s_pure.spells.as_deref_mut() {
-                        sp.cold_mut().hands[0] = [0; NUM_SPELLS];
+                        let cold = sp.cold_mut();
+                        cold.hands[0] = [0; NUM_SPELLS];
+                        cold.offered = None;
                         sp.repeat_spell = false;
                     }
                     try_solve_direct(s_pure, &fixes)
                 } else {
                     let mut s_pure = base.clone();
                     if let Some(sp) = s_pure.spells.as_deref_mut() {
-                        sp.cold_mut().hands[0] = [0; NUM_SPELLS];
+                        let cold = sp.cold_mut();
+                        cold.hands[0] = [0; NUM_SPELLS];
+                        cold.offered = None;
                         sp.repeat_spell = false;
                     }
                     try_solve_direct(&s_pure, &fixes)
@@ -2076,7 +2120,7 @@ fn realize_combat_with_pure_sat(
         match direct_res {
             DirectResult::Witness(w, order) => {
                 if sat_verify(base, &w, &order).is_ok() {
-                    if let Some((s, acts)) = replay_sat_order(base, &order, None) {
+                    if let Some((s, acts)) = replay_sat_order(base, &order, None, None) {
                         return SatRealizeOutcome::Realized(s, acts);
                     }
                 }
@@ -2095,7 +2139,7 @@ fn realize_combat_with_pure_sat(
     match pure_sat_complete(base, &fixes) {
         SatResult::Witness(w, order) => {
             if sat_verify(base, &w, &order).is_ok() {
-                if let Some((s, acts)) = replay_sat_order(base, &order, None) {
+                if let Some((s, acts)) = replay_sat_order(base, &order, None, None) {
                     return SatRealizeOutcome::Realized(s, acts);
                 }
             }
@@ -2166,7 +2210,20 @@ fn realize_combat_with_spells_sat(
             })
             .or_else(|| pareto.first());
         if let Some(plan) = chosen {
-            if let Some((s, acts)) = replay_sat_order(base, &plan.actions, Some(&spec.spells)) {
+            let offered = base.spells.as_deref().and_then(|sp| sp.cold.offered);
+            let pick_idx = if (spec.spells.pick_offer == 1 || spec.spells.pick_offer == 2)
+                && offered.is_some()
+            {
+                let (oa, ob) = offered.unwrap();
+                Some(if oa == ob { 0 } else { spec.spells.pick_offer - 1 })
+            } else if plan.offer_alive == OFFER_MASK_A || plan.offer_alive == OFFER_MASK_B {
+                compat_offer_pick_idx(offered, plan.offer_alive)
+            } else {
+                None
+            };
+            if let Some((s, acts)) =
+                replay_sat_order(base, &plan.actions, Some(&spec.spells), pick_idx)
+            {
                 return SatRealizeOutcome::Realized(s, acts);
             }
         }
@@ -2175,7 +2232,7 @@ fn realize_combat_with_spells_sat(
     match spell_combat_complete(base, &fixes) {
         SatResult::Witness(w, order) => {
             if sat_verify(base, &w, &order).is_ok() {
-                if let Some((s, acts)) = replay_sat_order(base, &order, Some(&spec.spells)) {
+                if let Some((s, acts)) = replay_sat_order(base, &order, Some(&spec.spells), None) {
                     return SatRealizeOutcome::Realized(s, acts);
                 }
             }
@@ -2201,6 +2258,7 @@ pub(crate) fn attack_part_combat_only_fast(
     let mut fc = *spec;
     fc.spawns = [0; NUM_CELLS];
     fc.spells = SpellTurnSpec::EMPTY;
+    fc.spells.pick_offer = spec.spells.pick_offer;
     if spec.spells.pcb_mode == 1 {
         let (combat_mask, _) = combat_mask_with_cspell_relocators(base, spec);
         for c in 0..NUM_CELLS {
@@ -2241,7 +2299,7 @@ pub(crate) fn attack_part_combat_only_no_spell_sat(
     base: &MinionsState,
     spec: &TurnSpec,
 ) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
-    attack_part_combat_only_inner(base, spec, false)
+    attack_part_combat_only_inner_with_mask(base, spec, false, None)
 }
 
 /// Realize only the `(Fates, CombatMoves)` attack phase of `spec` from `base`, stopping
@@ -2253,17 +2311,23 @@ pub fn attack_part_combat_only(
     base: &MinionsState,
     spec: &TurnSpec,
 ) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
-    attack_part_combat_only_inner(base, spec, true)
+    attack_part_combat_only_inner_with_mask(base, spec, true, None)
 }
 
-fn attack_part_combat_only_inner(
+fn attack_part_combat_only_inner_with_mask(
     base: &MinionsState,
     spec: &TurnSpec,
     allow_spell_sat: bool,
+    combat_mask_override: Option<Bb>,
 ) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
     if base.side == 1 {
-        let (s_rot, acts_rot) =
-            attack_part_combat_only_inner(&base.rotated(), &spec.rotated(), allow_spell_sat)?;
+        let cm_rot = combat_mask_override.map(rot_bb);
+        let (s_rot, acts_rot) = attack_part_combat_only_inner_with_mask(
+            &base.rotated(),
+            &spec.rotated(),
+            allow_spell_sat,
+            cm_rot,
+        )?;
         return Ok((
             s_rot.rotated(),
             acts_rot.iter().map(MinionsMove::rotated).collect(),
@@ -2273,8 +2337,10 @@ fn attack_part_combat_only_inner(
     let mut fc = *spec;
     fc.spawns = [0; NUM_CELLS];
     fc.spells = SpellTurnSpec::EMPTY;
+    fc.spells.pick_offer = spec.spells.pick_offer;
     if spec.spells.pcb_mode == 1 {
-        let (combat_mask, _) = combat_mask_with_cspell_relocators(base, spec);
+        let combat_mask = combat_mask_override
+            .unwrap_or_else(|| combat_mask_with_cspell_relocators(base, spec).0);
         for c in 0..NUM_CELLS {
             if !has(combat_mask, c as u8) {
                 fc.moves[c] = NO_MOVE;
@@ -3001,8 +3067,18 @@ pub fn realize_combat_with_cspell(
     base: &MinionsState,
     spec: &TurnSpec,
 ) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
+    realize_combat_with_cspell_with_mask(base, spec, None)
+}
+
+fn realize_combat_with_cspell_with_mask(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    combat_mask_override: Option<Bb>,
+) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
     if base.side == 1 {
-        let (s_rot, acts_rot) = realize_combat_with_cspell(&base.rotated(), &spec.rotated())?;
+        let cm_rot = combat_mask_override.map(rot_bb);
+        let (s_rot, acts_rot) =
+            realize_combat_with_cspell_with_mask(&base.rotated(), &spec.rotated(), cm_rot)?;
         return Ok((
             s_rot.rotated(),
             acts_rot.iter().map(MinionsMove::rotated).collect(),
@@ -3013,14 +3089,13 @@ pub fn realize_combat_with_cspell(
     let pick_mv = if base.spells_enabled
         && !base.necro_pick_pending[0]
         && (spec.spells.pick_offer == 1 || spec.spells.pick_offer == 2)
-        && base
-            .spells
-            .as_deref()
-            .is_some_and(|sp| sp.cold.offered.is_some())
     {
-        Some(MinionsMove::PickSpell {
-            idx: spec.spells.pick_offer - 1,
-        })
+        base.spells
+            .as_deref()
+            .and_then(|sp| sp.cold.offered)
+            .map(|(oa, ob)| MinionsMove::PickSpell {
+                idx: if oa == ob { 0 } else { spec.spells.pick_offer - 1 },
+            })
     } else {
         None
     };
@@ -3028,9 +3103,19 @@ pub fn realize_combat_with_cspell(
         if !Minions::is_legal(base, &mv) {
             return Err("illegal start-of-turn PickSpell");
         }
+        // Compute pre-`PickSpell` `combat_mask` on `base` BEFORE dropping the passed offered card
+        // so `combat_mask` stays 100% identical to `StepState`'s turn-start `combat_mask`!
+        let pre_cm = if spec.spells.pcb_mode == 1 {
+            Some(
+                combat_mask_override
+                    .unwrap_or_else(|| combat_mask_with_cspell_relocators(base, spec).0),
+            )
+        } else {
+            combat_mask_override
+        };
         let mut s_picked = base.clone();
         s_picked.apply_in_place(&mv);
-        let (s_after, rest) = realize_combat_with_cspell(&s_picked, spec)?;
+        let (s_after, rest) = realize_combat_with_cspell_with_mask(&s_picked, spec, pre_cm)?;
         let mut acts = Vec::with_capacity(1 + rest.len());
         acts.push(mv);
         acts.extend(rest);
@@ -3043,7 +3128,7 @@ pub fn realize_combat_with_cspell(
 
     // Zero-overhead fast path when no pre-PCB terrain ops and no ManaWell hoisting needed.
     if cs_ops.is_empty() && !hoist_well {
-        return attack_part_combat_only(base, spec);
+        return attack_part_combat_only_inner_with_mask(base, spec, true, combat_mask_override);
     }
 
     // Modified post-ManaWell / post-Normalize / relocated boards are one-shot relative to the turn
@@ -3078,6 +3163,7 @@ pub fn realize_combat_with_cspell(
     let mut fc = *spec;
     fc.spawns = [0; NUM_CELLS];
     fc.spells = SpellTurnSpec::EMPTY;
+    fc.spells.pick_offer = spec.spells.pick_offer;
     fc.spells.pcb_mode = spec.spells.pcb_mode;
     fc.spells.pcb_cards = spec.spells.pcb_cards;
     for &op in spec.spells.cs_terrain_ops_slice() {
@@ -3108,17 +3194,21 @@ pub fn realize_combat_with_cspell(
     fc.spells.combat_doom_ward_mana = spec.spells.combat_doom_ward_mana;
     fc.spells.cat2a_cards = spec.spells.cat2a_cards;
     fc.spells.use_mana_well = if hoist_well { 0 } else { spec.spells.use_mana_well };
-    if spec.spells.pcb_mode == 1 {
-        let (combat_mask, _) = combat_mask_with_cspell_relocators(base, spec);
+    let eff_cm: Option<Bb> = if spec.spells.pcb_mode == 1 {
+        let combat_mask = combat_mask_override
+            .unwrap_or_else(|| combat_mask_with_cspell_relocators(base, spec).0);
         for c in 0..NUM_CELLS {
             if !has(combat_mask, c as u8) {
                 fc.moves[c] = NO_MOVE;
             }
         }
-    }
+        Some(combat_mask)
+    } else {
+        None
+    };
     // Fast path: no relocations (only `ManaWell` / `Normalize`).
     if relocs.is_empty() {
-        let (s_after, combat_acts) = attack_part_combat_only(&s0, &fc)?;
+        let (s_after, combat_acts) = attack_part_combat_only_inner_with_mask(&s0, &fc, true, eff_cm)?;
         acts0.extend(combat_acts);
         if !verify_actions_legal(base, &acts0) {
             return Err("combat cspell trace failed is_legal");
@@ -3144,7 +3234,9 @@ pub fn realize_combat_with_cspell(
             batch_acts.push(mv);
         }
         if all_ok {
-            if let Ok((s_after, combat_acts)) = attack_part_combat_only(&s_batch, &fc) {
+            if let Ok((s_after, combat_acts)) =
+                attack_part_combat_only_inner_with_mask(&s_batch, &fc, true, eff_cm)
+            {
                 batch_acts.extend(combat_acts);
                 if verify_actions_legal(base, &batch_acts) {
                     return Ok((s_after, batch_acts));
@@ -3541,6 +3633,7 @@ where
 fn try_pcb_combat_cspell_fallback_candidates<T, F>(
     base: &MinionsState,
     spec: &TurnSpec,
+    combat_mask_override: Option<Bb>,
     mut accept: F,
 ) -> Result<T, &'static str>
 where
@@ -3562,6 +3655,7 @@ where
     let mut fc = *spec;
     fc.spawns = [0; NUM_CELLS];
     fc.spells = SpellTurnSpec::EMPTY;
+    fc.spells.pick_offer = spec.spells.pick_offer;
     fc.spells.pcb_mode = spec.spells.pcb_mode;
     fc.spells.pcb_cards = spec.spells.pcb_cards;
     for &op in cs_ops {
@@ -3577,14 +3671,18 @@ where
     fc.spells.combat_doom_ward_mana = spec.spells.combat_doom_ward_mana;
     fc.spells.cat2a_cards = spec.spells.cat2a_cards;
     fc.spells.use_mana_well = spec.spells.use_mana_well;
-    if spec.spells.pcb_mode == 1 {
-        let (combat_mask, _) = combat_mask_with_cspell_relocators(base, spec);
+    let eff_cm: Option<Bb> = if spec.spells.pcb_mode == 1 {
+        let combat_mask = combat_mask_override
+            .unwrap_or_else(|| combat_mask_with_cspell_relocators(base, spec).0);
         for c in 0..NUM_CELLS {
             if !has(combat_mask, c as u8) {
                 fc.moves[c] = NO_MOVE;
             }
         }
-    }
+        Some(combat_mask)
+    } else {
+        None
+    };
 
     let mut fc_pinned = fc;
     fc_pinned.spells = SpellTurnSpec::EMPTY;
@@ -3654,7 +3752,9 @@ where
 
         if has_explicit_combat_cards && solves_used < MAX_PCB_CSPELL_FALLBACK_SOLVES {
             solves_used += 1;
-            if let Ok((s_after, combat_acts)) = attack_part_combat_only(base, &fc) {
+            if let Ok((s_after, combat_acts)) =
+                attack_part_combat_only_inner_with_mask(base, &fc, true, eff_cm)
+            {
                 if let Some(res) = try_post_combat_ops_and_accept(
                     base,
                     &fc,
@@ -3676,7 +3776,7 @@ where
         if solves_used < MAX_PCB_CSPELL_FALLBACK_SOLVES {
             solves_used += 1;
             if let Ok((s_after, combat_acts)) =
-                attack_part_combat_only_no_spell_sat(base, &fc_pinned)
+                attack_part_combat_only_inner_with_mask(base, &fc_pinned, false, eff_cm)
             {
                 if let Some(res) = try_post_combat_ops_and_accept(
                     base,
@@ -3698,7 +3798,9 @@ where
 
         if !has_explicit_combat_cards && wants_cs && solves_used < MAX_PCB_CSPELL_FALLBACK_SOLVES {
             solves_used += 1;
-            if let Ok((s_after, combat_acts)) = attack_part_combat_only(base, &fc) {
+            if let Ok((s_after, combat_acts)) =
+                attack_part_combat_only_inner_with_mask(base, &fc, true, eff_cm)
+            {
                 if let Some(res) = try_post_combat_ops_and_accept(
                     base,
                     &fc,
@@ -3722,7 +3824,9 @@ where
             && solves_used < MAX_PCB_CSPELL_FALLBACK_SOLVES
         {
             solves_used += 1;
-            if let Ok((s_after, combat_acts)) = attack_part_combat_only(&s0, &fc_s2) {
+            if let Ok((s_after, combat_acts)) =
+                attack_part_combat_only_inner_with_mask(&s0, &fc_s2, true, eff_cm)
+            {
                 let mut cand_acts = acts0.clone();
                 cand_acts.extend(combat_acts);
                 if let Some(res) = try_post_combat_ops_and_accept(
@@ -3816,7 +3920,9 @@ where
             }
             if let Some((s_pre, pre_acts)) = try_apply_reloc_subset(&s0, &pre_ops) {
                 solves_used += 1;
-                if let Ok((s_mid, combat_acts)) = attack_part_combat_only(&s_pre, &fc_s2) {
+                if let Ok((s_mid, combat_acts)) =
+                    attack_part_combat_only_inner_with_mask(&s_pre, &fc_s2, true, eff_cm)
+                {
                     let mut cand_acts = acts0.clone();
                     cand_acts.extend_from_slice(&pre_acts);
                     cand_acts.extend(combat_acts);
@@ -3850,7 +3956,7 @@ fn realize_pcb_combat_cspell_fallback(
     base: &MinionsState,
     spec: &TurnSpec,
 ) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
-    try_pcb_combat_cspell_fallback_candidates(base, spec, |s_cs, acts| Ok((s_cs, acts)))
+    try_pcb_combat_cspell_fallback_candidates(base, spec, None, |s_cs, acts| Ok((s_cs, acts)))
 }
 
 /// Complete a `pcb_mode == 1` [`TurnSpec`] from a post-combat `(s_cs, acts)` state: guards
@@ -4094,8 +4200,16 @@ fn try_pcb_combat_pareto_recovery(
                 continue;
             }
             tried[pi] = true;
+            let offered_base = base.spells.as_deref().and_then(|sp| sp.cold.offered);
+            let pick_idx = if spec.spells.pick_offer == 1 || spec.spells.pick_offer == 2 {
+                offered_base.map(|(oa, ob)| if oa == ob { 0 } else { spec.spells.pick_offer - 1 })
+            } else if p.offer_alive == OFFER_MASK_A || p.offer_alive == OFFER_MASK_B {
+                compat_offer_pick_idx(offered_base, p.offer_alive)
+            } else {
+                None
+            };
             let Some((s_after, combat_acts)) =
-                replay_sat_order(base, &p.actions, Some(&spec.spells))
+                replay_sat_order(base, &p.actions, Some(&spec.spells), pick_idx)
             else {
                 continue;
             };
@@ -4173,6 +4287,14 @@ pub fn realize_pcb_turn(
     base: &MinionsState,
     spec: &TurnSpec,
 ) -> Result<Vec<MinionsMove>, &'static str> {
+    realize_pcb_turn_with_masks(base, spec, None)
+}
+
+fn realize_pcb_turn_with_masks(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    masks_override: Option<(Bb, Bb)>,
+) -> Result<Vec<MinionsMove>, &'static str> {
     if spec.necro_pick != NO_NECRO_PICK {
         let mv = MinionsMove::PickNecro(spec.necro_pick);
         if Minions::is_legal(base, &mv) {
@@ -4181,39 +4303,64 @@ pub fn realize_pcb_turn(
         return Err("illegal necro pick");
     }
     if base.side == 1 {
-        let acts_rot = realize_pcb_turn(&base.rotated(), &spec.rotated())?;
+        let m_rot = masks_override.map(|(cm, ccd)| (rot_bb(cm), rot_bb(ccd)));
+        let acts_rot = realize_pcb_turn_with_masks(&base.rotated(), &spec.rotated(), m_rot)?;
         return Ok(acts_rot.iter().map(MinionsMove::rotated).collect());
     }
 
+    let (combat_mask, committed_combat_dests) =
+        masks_override.unwrap_or_else(|| combat_mask_with_cspell_relocators(base, spec));
+
     // Wave 43 canonical Move #0: hoist `PickSpell` BEFORE combat / `ManaWell` / `Normalize` / PCB
     // whenever `spec.spells.pick_offer != 0` and an offer is pending on `base`.
+    // Preserve the pre-`PickSpell` `(combat_mask, committed_combat_dests)` so `StepState` and
+    // `realize_pcb_turn` agree 100% on `combat_units_alive` even when the passed offered card was
+    // `Cleave`/Cat-2a/`ManaWell`.
     if base.spells_enabled
         && !base.necro_pick_pending[0]
         && (spec.spells.pick_offer == 1 || spec.spells.pick_offer == 2)
-        && base
-            .spells
-            .as_deref()
-            .is_some_and(|sp| sp.cold.offered.is_some())
     {
-        let mv = MinionsMove::PickSpell {
-            idx: spec.spells.pick_offer - 1,
-        };
-        if !Minions::is_legal(base, &mv) {
-            return Err("illegal start-of-turn PickSpell");
+        if let Some((oa, ob)) = base.spells.as_deref().and_then(|sp| sp.cold.offered) {
+            let mv = MinionsMove::PickSpell {
+                idx: if oa == ob { 0 } else { spec.spells.pick_offer - 1 },
+            };
+            if !Minions::is_legal(base, &mv) {
+                return Err("illegal start-of-turn PickSpell");
+            }
+            let mut base_picked = base.clone();
+            base_picked.apply_in_place(&mv);
+            match realize_pcb_turn_with_masks(
+                &base_picked,
+                spec,
+                Some((combat_mask, committed_combat_dests)),
+            ) {
+                Ok(rest) => {
+                    let mut out = Vec::with_capacity(1 + rest.len());
+                    out.push(mv);
+                    out.extend(rest);
+                    return Ok(out);
+                }
+                Err(err) => {
+                    // Failure-only fallback on the ORIGINAL pre-`PickSpell` `base`: ensures
+                    // `enumerate_combat_pareto(base, &fixes)` hits the exact same CNF / `ATTACKED`
+                    // mask as `StepState::finish_combat_for_pcb` (e.g. `CAT3_RETREAT` after an
+                    // offered combat spell!).
+                    if let Some(full_acts) = try_pcb_combat_pareto_recovery(
+                        base,
+                        spec,
+                        combat_mask,
+                        committed_combat_dests,
+                    ) {
+                        return Ok(full_acts);
+                    }
+                    return Err(err);
+                }
+            }
         }
-        let mut base_picked = base.clone();
-        base_picked.apply_in_place(&mv);
-        let rest = realize_pcb_turn(&base_picked, spec)?;
-        let mut out = Vec::with_capacity(1 + rest.len());
-        out.push(mv);
-        out.extend(rest);
-        return Ok(out);
     }
 
-    let (combat_mask, committed_combat_dests) = combat_mask_with_cspell_relocators(base, spec);
-
     // Fast path (100% unchanged): `realize_combat_with_cspell` -> `finish_pcb_from_combat_state`.
-    let primary_err = match realize_combat_with_cspell(base, spec) {
+    let primary_err = match realize_combat_with_cspell_with_mask(base, spec, Some(combat_mask)) {
         Ok((s_cs, acts)) => {
             match finish_pcb_from_combat_state(base, spec, committed_combat_dests, s_cs, acts) {
                 Ok(full_acts) => return Ok(full_acts),
@@ -4230,16 +4377,19 @@ pub fn realize_pcb_turn(
         && spec.spells.use_mana_well != 0
         && !base.side_has_inf_mana(0);
     if !cs_ops.is_empty() || hoist_well {
-        if let Ok(full_acts) =
-            try_pcb_combat_cspell_fallback_candidates(base, spec, |s_cs, acts| {
+        if let Ok(full_acts) = try_pcb_combat_cspell_fallback_candidates(
+            base,
+            spec,
+            Some(combat_mask),
+            |s_cs, acts| {
                 let out =
                     finish_pcb_from_combat_state(base, spec, committed_combat_dests, s_cs, acts)?;
                 if !verify_actions_legal(base, &out) {
                     return Err("pcb recovery trace failed is_legal");
                 }
                 Ok(out)
-            })
-        {
+            },
+        ) {
             return Ok(full_acts);
         }
     }
@@ -4278,7 +4428,9 @@ pub fn realize_pcb_turn(
         }
         let start_post_reset = base.post_reset_same_turn;
         let start_scores = base.scores;
-        if let Ok((s_cs, acts)) = attack_part_combat_only_no_spell_sat(base, &fc_pinned) {
+        if let Ok((s_cs, acts)) =
+            attack_part_combat_only_inner_with_mask(base, &fc_pinned, false, Some(combat_mask))
+        {
             if verify_pcb_combat_fallback(
                 base,
                 &s_cs,
@@ -4384,20 +4536,16 @@ fn realize_canonical_into(
     // whenever `spec.spells.pick_offer` is explicitly `1` or `2` (never blindly picking under
     // `stop_at_spawn` or mid-turn Necro-kill specs where `pick_offer == 0`).
     let mut picked_offer = 0u8;
-    if s.spells_enabled
-        && (spec.spells.pick_offer == 1 || spec.spells.pick_offer == 2)
-        && s.spells
-            .as_deref()
-            .is_some_and(|sp| sp.cold.offered.is_some())
-    {
-        let mv = MinionsMove::PickSpell {
-            idx: spec.spells.pick_offer - 1,
-        };
-        if Minions::is_legal(&s, &mv) {
-            s.apply_in_place(&mv);
-            actions.push(mv);
-            picked_offer = spec.spells.pick_offer;
-            out.spells.pick_offer = picked_offer;
+    if s.spells_enabled && (spec.spells.pick_offer == 1 || spec.spells.pick_offer == 2) {
+        if let Some((oa, ob)) = s.spells.as_deref().and_then(|sp| sp.cold.offered) {
+            let idx = if oa == ob { 0 } else { spec.spells.pick_offer - 1 };
+            let mv = MinionsMove::PickSpell { idx };
+            if Minions::is_legal(&s, &mv) {
+                s.apply_in_place(&mv);
+                actions.push(mv);
+                picked_offer = idx + 1;
+                out.spells.pick_offer = picked_offer;
+            }
         }
     }
     let s_post_pick = if picked_offer != 0 {
@@ -9876,8 +10024,23 @@ mod w456_combat_turn_tests {
             }
             completed += 1;
             let spec = *st.done();
-            let acts_det = realize_pcb_turn(&det, &spec)
-                .unwrap_or_else(|e| panic!("PAIR20 sweep trial={trial} DET failed: {e}"));
+            let acts_det = realize_pcb_turn(&det, &spec).unwrap_or_else(|e| {
+                panic!(
+                    "PAIR20 sweep trial={trial} DET failed: {e} | offered={:?} mana={:?} pick={} mw={} ccards={:?} c2a={:?} disps={:?} cs_ops={:?} pcb_cards={:?} gold={} exiled={} durs={:?}",
+                    det.spells.as_deref().and_then(|sp| sp.cold.offered),
+                    det.spells.as_deref().map(|sp| sp.mana),
+                    spec.spells.pick_offer,
+                    spec.spells.use_mana_well,
+                    spec.spells.combat_cards,
+                    spec.spells.cat2a_cards,
+                    spec.spells.disps_slice(),
+                    spec.spells.cs_terrain_ops_slice(),
+                    spec.spells.pcb_cards,
+                    spec.spells.pcb_money_spent(),
+                    spec.spells.pcb_exiled_mask(),
+                    spec.spells.durs_slice(),
+                )
+            });
             assert!(verify_actions_legal(&det, &acts_det));
             let acts_real = realize_pcb_turn(&s, &spec)
                 .unwrap_or_else(|e| panic!("PAIR20 sweep trial={trial} REAL failed: {e}"));

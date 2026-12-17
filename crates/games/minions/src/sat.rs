@@ -703,6 +703,7 @@ struct ParetoMemoKey {
 struct ParetoMemoEntry {
     key: ParetoMemoKey,
     plans: Box<[CombatSpellPlan]>,
+    frontier_complete: bool,
 }
 
 thread_local! {
@@ -805,7 +806,7 @@ fn pareto_memo_slot(key: ParetoMemoKey) -> usize {
 }
 
 #[inline]
-fn pareto_memo_get(key: ParetoMemoKey) -> Option<Vec<CombatSpellPlan>> {
+fn pareto_memo_get(key: ParetoMemoKey) -> Option<(Vec<CombatSpellPlan>, bool)> {
     let idx = pareto_memo_slot(key);
     PARETO_MEMO.with(|cell| {
         let Ok(table) = cell.try_borrow() else {
@@ -817,7 +818,7 @@ fn pareto_memo_get(key: ParetoMemoKey) -> Option<Vec<CombatSpellPlan>> {
         if let Some(entry) = &table[idx] {
             if entry.key == key {
                 PARETO_MEMO_HITS.fetch_add(1, Ordering::Relaxed);
-                return Some(entry.plans.to_vec());
+                return Some((entry.plans.to_vec(), entry.frontier_complete));
             }
         }
         None
@@ -825,7 +826,7 @@ fn pareto_memo_get(key: ParetoMemoKey) -> Option<Vec<CombatSpellPlan>> {
 }
 
 #[inline]
-fn pareto_memo_put(key: ParetoMemoKey, plans: &[CombatSpellPlan]) {
+fn pareto_memo_put(key: ParetoMemoKey, plans: &[CombatSpellPlan], frontier_complete: bool) {
     let idx = pareto_memo_slot(key);
     PARETO_MEMO.with(|cell| {
         let Ok(mut table) = cell.try_borrow_mut() else {
@@ -837,6 +838,7 @@ fn pareto_memo_put(key: ParetoMemoKey, plans: &[CombatSpellPlan]) {
         table[idx] = Some(ParetoMemoEntry {
             key,
             plans: plans.to_vec().into_boxed_slice(),
+            frontier_complete,
         });
         PARETO_MEMO_STORES.fetch_add(1, Ordering::Relaxed);
     });
@@ -10310,8 +10312,20 @@ fn is_zero_spell_plan(plan: &CombatSpellPlan) -> bool {
 /// 2. Optional keep-in-hand `Repeat` bounce synthesis.
 /// 3. Canonical deterministic sort by `CombatSpellPlan::canonical_sort_key()`.
 pub fn enumerate_combat_pareto(base: &MinionsState, fixes: &[Fix]) -> Vec<CombatSpellPlan> {
+    enumerate_combat_pareto_with_completeness(base, fixes).0
+}
+
+/// Like [`enumerate_combat_pareto`], also returning `frontier_complete: bool` (`W43-G5` / `W43A-12`):
+/// `true` ONLY when the Pareto frontier was exhaustively proved (0-spell witness, static/SAT
+/// `Refuted`, or complete blocking-clause termination), and `false` whenever enumeration truncated
+/// on `MAX_COMBAT_PARETO`, `SatResult::Unknown`, or `verify_retries >= 16`.
+pub(crate) fn enumerate_combat_pareto_with_completeness(
+    base: &MinionsState,
+    fixes: &[Fix],
+) -> (Vec<CombatSpellPlan>, bool) {
     #[cfg(test)]
-    let bypass_memo = TEST_FORCE_VERIFY_FAILS.with(|c| c.get() > 0);
+    let bypass_memo = TEST_FORCE_VERIFY_FAILS.with(|c| c.get() > 0)
+        || TEST_PARETO_MAX_OVERRIDE.with(|c| c.get() > 0);
     #[cfg(not(test))]
     let bypass_memo = false;
     let memo_key = if bypass_memo {
@@ -10324,16 +10338,21 @@ pub fn enumerate_combat_pareto(base: &MinionsState, fixes: &[Fix]) -> Vec<Combat
             return cached;
         }
     }
-    let out = enumerate_combat_pareto_inner(base, fixes, false);
+    let (out, frontier_complete) = enumerate_combat_pareto_inner(base, fixes, false);
     if let Some(key) = memo_key {
-        pareto_memo_put(key, &out);
+        pareto_memo_put(key, &out, frontier_complete);
     }
-    out
+    (out, frontier_complete)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_PARETO_MAX_OVERRIDE: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 fn enumerate_combat_pareto_fresh_ref(base: &MinionsState, fixes: &[Fix]) -> Vec<CombatSpellPlan> {
-    enumerate_combat_pareto_inner(base, fixes, true)
+    enumerate_combat_pareto_inner(base, fixes, true).0
 }
 
 /// Canonicalize a verified SAT Pareto witness `(spec, plan, plan_end)` inside an explicit
@@ -11564,9 +11583,9 @@ fn enumerate_combat_pareto_inner(
     base: &MinionsState,
     fixes: &[Fix],
     force_fresh_unparam: bool,
-) -> Vec<CombatSpellPlan> {
+) -> (Vec<CombatSpellPlan>, bool) {
     if find_enemy_necro_kill_fix(base, fixes).is_some() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
 
     // 0. Fast ~2 us pure-unit 0-spell exit when `fixes` is a complete combat declaration.
@@ -11594,7 +11613,7 @@ fn enumerate_combat_pareto_inner(
         if all_pos && fixed_f == base.side_bb(0) && fixed_e == base.side_bb(1) {
             if let Ok((_, acts)) = attack_part_combat_only_fast(base, &fc_spec) {
                 if let Some(plan) = build_combat_spell_plan(base, acts) {
-                    return vec![plan];
+                    return (vec![plan], true);
                 }
             }
         }
@@ -11617,14 +11636,14 @@ fn enumerate_combat_pareto_inner(
                         if let Some(plan) = build_combat_spell_plan(base, order) {
                             if is_zero_spell_plan(&plan) {
                                 PARETO_DIRECT_WITNESSES.fetch_add(1, Ordering::Relaxed);
-                                return vec![plan];
+                                return (vec![plan], true);
                             }
                         }
                     }
                 }
                 DirectResult::Refuted(_) => {
                     PARETO_DIRECT_REFUTES.fetch_add(1, Ordering::Relaxed);
-                    return Vec::new();
+                    return (Vec::new(), true);
                 }
                 DirectResult::EscalateToSat => {}
             }
@@ -11632,6 +11651,7 @@ fn enumerate_combat_pareto_inner(
         return with_pure_sat_entry(base, |sat| {
             let (ta_buf, ta_len) = sat.build_terrain_assumps(base);
             let world_assumps = &ta_buf[..ta_len];
+            let mut pure_refuted = false;
             let witness = match sat.complete_for_base_with_extra_single_tagged(
                 base,
                 fixes,
@@ -11653,17 +11673,25 @@ fn enumerate_combat_pareto_inner(
                             sat.model_valid = false;
                             Some((spec, order))
                         }
-                        _ => None,
+                        SatResult::Refuted(_) => {
+                            pure_refuted = true;
+                            None
+                        }
+                        SatResult::Unknown => None,
                     }
                 }
-                SatResult::Refuted(_) | SatResult::Unknown => None,
+                SatResult::Refuted(_) => {
+                    pure_refuted = true;
+                    None
+                }
+                SatResult::Unknown => None,
             };
             let Some((mut spec, order)) = witness else {
-                return Vec::new();
+                return (Vec::new(), pure_refuted);
             };
             let Some((mut plan, mut plan_end)) = build_combat_spell_plan_with_state(base, order)
             else {
-                return Vec::new();
+                return (Vec::new(), false);
             };
             let mut unused_eb = None;
             let _ = canonicalize_pareto_model(
@@ -11679,7 +11707,7 @@ fn enumerate_combat_pareto_inner(
                 &mut plan_end,
                 &mut unused_eb,
             );
-            vec![plan]
+            (vec![plan], true)
         });
     }
 
@@ -11687,7 +11715,8 @@ fn enumerate_combat_pareto_inner(
     // whether `SPELL_SAT_CACHE` is warm or cold — faster than CaDiCaL `-any_spell` AND closes
     // warm-T1 vs cold-T2 0-spell witness divergence `#1135`!).
     #[cfg(test)]
-    let bypass_dp_fast = TEST_FORCE_VERIFY_FAILS.with(|c| c.get() > 0);
+    let bypass_dp_fast = TEST_FORCE_VERIFY_FAILS.with(|c| c.get() > 0)
+        || TEST_PARETO_MAX_OVERRIDE.with(|c| c.get() > 0);
     #[cfg(not(test))]
     let bypass_dp_fast = false;
     let mut zero_spell_proven_unsat = false;
@@ -11702,7 +11731,7 @@ fn enumerate_combat_pareto_inner(
                     if let Some(plan) = build_combat_spell_plan(base, order) {
                         if is_zero_spell_plan(&plan) {
                             PARETO_DIRECT_WITNESSES.fetch_add(1, Ordering::Relaxed);
-                            return vec![plan];
+                            return (vec![plan], true);
                         }
                     }
                 }
@@ -11780,7 +11809,7 @@ fn enumerate_combat_pareto_inner(
         match try_solve_direct_static_only(base, fixes) {
             DirectResult::Refuted(_) => {
                 PARETO_DIRECT_REFUTES.fetch_add(1, Ordering::Relaxed);
-                return Vec::new();
+                return (Vec::new(), true);
             }
             DirectResult::Witness(spec, order) => {
                 if verify(base, &spec, &order).is_ok() {
@@ -11796,7 +11825,7 @@ fn enumerate_combat_pareto_inner(
                         if let Some(plan) = build_combat_spell_plan(base, order) {
                             if is_zero_spell_plan(&plan) {
                                 PARETO_DIRECT_WITNESSES.fetch_add(1, Ordering::Relaxed);
-                                return vec![plan];
+                                return (vec![plan], true);
                             }
                         }
                     } else if let Some(dom) = extract_one_card_dominant(&spec, order) {
@@ -11812,7 +11841,7 @@ fn enumerate_combat_pareto_inner(
                 if let Some((sid, plan)) = pre_covered {
                     if sid == aff_ids[0] {
                         PARETO_DIRECT_WITNESSES.fetch_add(1, Ordering::Relaxed);
-                        return vec![plan];
+                        return (vec![plan], true);
                     }
                 }
             } else if aff_len <= 3 {
@@ -11900,7 +11929,7 @@ fn enumerate_combat_pareto_inner(
                 if all_decided && refuted_cnt <= 1 && !covered.is_empty() {
                     covered.sort_by_key(CombatSpellPlan::canonical_sort_key);
                     PARETO_DIRECT_WITNESSES.fetch_add(1, Ordering::Relaxed);
-                    return covered;
+                    return (covered, true);
                 }
             }
         }
@@ -11924,10 +11953,22 @@ fn enumerate_combat_pareto_inner(
     let mut zero_spell_plan: Option<CombatSpellPlan> = None;
     let mut need_fresh_canonical = false;
 
+    let max_pareto: usize = {
+        #[cfg(test)]
+        {
+            let ov = TEST_PARETO_MAX_OVERRIDE.with(Cell::get);
+            if ov > 0 { ov } else { MAX_COMBAT_PARETO }
+        }
+        #[cfg(not(test))]
+        {
+            MAX_COMBAT_PARETO
+        }
+    };
+
     let run_pareto_on_sat = |sat: &mut TurnSat,
                              out_entries: &mut Vec<ParetoEntry>,
                              out_zero: &mut Option<CombatSpellPlan>|
-     -> bool {
+     -> (bool, bool) {
         let (ta_buf, ta_len) = sat.build_terrain_assumps(base);
         let world_assumps = &ta_buf[..ta_len];
 
@@ -11983,7 +12024,7 @@ fn enumerate_combat_pareto_inner(
                         &mut unused_eb,
                     );
                     *out_zero = Some(plan);
-                    return canon_added;
+                    return (canon_added, true);
                 }
             }
         }
@@ -11996,8 +12037,9 @@ fn enumerate_combat_pareto_inner(
         let main_assumps = &main_assumps_buf[..ta_len + 1];
         let mut verify_retries = 0usize;
         let mut added_block = false;
+        let mut frontier_complete = false;
 
-        while out_entries.len() < MAX_COMBAT_PARETO {
+        while out_entries.len() < max_pareto {
             // Use the single-shot non-mutating solve path so CaDiCaL stays in `SATISFIED` state
             // for `sat.val(...)` reads below, and handle verify-retries directly under `act`
             // (avoiding nested `retry_act` deactivation SIGABRT and preserving the 16-retry budget).
@@ -12008,7 +12050,11 @@ fn enumerate_combat_pareto_inner(
                 SatCaller::ParetoLoop,
             ) {
                     SatResult::Witness(spec, order) => (spec, order),
-                    SatResult::Refuted(_) | SatResult::Unknown => break,
+                    SatResult::Refuted(_) => {
+                        frontier_complete = true;
+                        break;
+                    }
+                    SatResult::Unknown => break,
                 };
             let exact_model_block = |sat: &TurnSat, plan_offer_alive: Option<u8>| -> Vec<i32> {
                 let mut b = vec![-act];
@@ -12425,6 +12471,7 @@ fn enumerate_combat_pareto_inner(
             });
 
             if block.len() <= 1 {
+                frontier_complete = true;
                 break;
             }
             sat.clause(&block);
@@ -12433,18 +12480,21 @@ fn enumerate_combat_pareto_inner(
 
         // Permanently deactivate this call's blocking clauses on the solver.
         sat.clause(&[-act]);
-        added_block
+        (added_block, frontier_complete)
     };
 
+    let mut frontier_complete = false;
     if force_fresh_unparam {
         let mut fresh_sat = TurnSat::new_with_spells(base);
-        let _ = run_pareto_on_sat(&mut fresh_sat, &mut entries, &mut zero_spell_plan);
+        frontier_complete = run_pareto_on_sat(&mut fresh_sat, &mut entries, &mut zero_spell_plan).1;
     } else {
         with_spell_sat_entry(base, |sat, pareto_uses| {
             let was_fresh_unparam = sat.calls == 0 && !sat.is_parameterized();
-            let added_block = run_pareto_on_sat(sat, &mut entries, &mut zero_spell_plan);
+            let (added_block, complete) =
+                run_pareto_on_sat(sat, &mut entries, &mut zero_spell_plan);
+            frontier_complete = complete;
             if zero_spell_plan.is_none()
-                && entries.len() >= MAX_COMBAT_PARETO
+                && entries.len() >= max_pareto
                 && !was_fresh_unparam
             {
                 need_fresh_canonical = true;
@@ -12468,12 +12518,13 @@ fn enumerate_combat_pareto_inner(
             let mut fresh_sat = TurnSat::new_with_spells(base);
             entries.clear();
             zero_spell_plan = None;
-            let _ = run_pareto_on_sat(&mut fresh_sat, &mut entries, &mut zero_spell_plan);
+            frontier_complete =
+                run_pareto_on_sat(&mut fresh_sat, &mut entries, &mut zero_spell_plan).1;
         }
     }
 
     if let Some(plan) = zero_spell_plan {
-        return vec![plan];
+        return (vec![plan], true);
     }
 
     // Remove strictly dominated plans across ALL spent card categories (`combat_cards`, `repeat`,
@@ -12760,7 +12811,7 @@ fn enumerate_combat_pareto_inner(
             && a.sat_total_m == b.sat_total_m
             && a.use_mw == b.use_mw
     });
-    pruned.into_iter().map(|e| e.plan).collect()
+    (pruned.into_iter().map(|e| e.plan).collect(), frontier_complete)
 }
 
 /// Simultaneous moves `(origin, destination)` as legal actions: each one

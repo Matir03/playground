@@ -32792,8 +32792,8 @@ mod tests {
     }
 
     /// Randomized Wave-6 differential test for `is_pcb_move_legal` vs `Minions::is_legal`:
-    /// 2000 random Wave-6 states (heavily covering `PHASE_SPAWN`, plus `PHASE_ATTACK`, `PHASE_SETTLE`,
-    /// `necro_pick_pending`, and terminal edge cases) with water, all 4 terrains, blockades,
+    /// 2000 random Wave-6 states (heavily covering `PHASE_SPAWN`, plus `PHASE_ATTACK`,
+    /// `necro_pick_pending`, pending offers, and terminal edge cases) with water, all 4 terrains, blockades,
     /// `spawn_grants`, `turn_spawn_grant`, `spawn_locked`, Sticky adjacency, Lumbering/FreezeRay/
     /// Shackle/WingClip durations, flying & ground units, all 9 mounted/specialist necros,
     /// distinct/duplicate spell offers, and money/reinforcement/roster edge cases.

@@ -48,7 +48,9 @@ use crate::steps::{
     spell_hall_refute_core_spec, un_clearable_blocked_bb_for_stats,
     un_clearable_passable_bb_for_stats,
 };
-use crate::terrain_solve::{clear_mask_state, in_terrain_solve, TerrainClearInfo};
+use crate::terrain_solve::{
+    clear_mask_state, in_terrain_solve, plan_consumes_offered_card, TerrainClearInfo,
+};
 use crate::turn::{
     attack_part_combat_only_fast, move_dest_opt, offset_index, TurnSpec, MOVE_EXILE, NO_MOVE,
     TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
@@ -1777,17 +1779,11 @@ fn try_solve_direct_inner_uncached(
                     cm_b,
                 ) {
                     DirectInnerOutcome::Witness(mut spec, mut acts) => {
-                        let uses_spell = acts.iter().any(|m| {
-                            matches!(
-                                m,
-                                MinionsMove::CastSpell { .. }
-                                    | MinionsMove::CastSpell2 { .. }
-                                    | MinionsMove::CastSpell3 { .. }
-                            )
-                        });
-                        if uses_spell {
+                        if plan_consumes_offered_card(base, &acts) {
                             acts.insert(0, MinionsMove::PickSpell { idx: pick_idx });
                             spec.spells.pick_offer = pick_idx + 1;
+                        } else {
+                            spec.spells.pick_offer = 0;
                         }
                         DirectInnerOutcome::Witness(spec, acts)
                     }

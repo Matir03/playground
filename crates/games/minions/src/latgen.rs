@@ -19827,6 +19827,7 @@ mod spells_wave1_tests {
             mask: 0,
             necro_move: NO_MOVE,
             pcb_done: 0,
+            offer_alive: 0,
             spawns: [0; NUM_CELLS],
         });
         let dummy_sk: Option<SpellNodeKey> = None;
@@ -20211,6 +20212,7 @@ mod wave28_latgen_tests {
             disps: [EnemyDisp::EMPTY; MAX_ENEMY_DISPS],
             n_disps: 0,
             cs_done: 0,
+            offer_alive: 0,
         };
         let cs_deep = CsNodeKey {
             cs_terrain_ops: [TerrainOp::EMPTY; MAX_CS_TERRAIN_OPS],
@@ -20218,6 +20220,7 @@ mod wave28_latgen_tests {
             disps: [EnemyDisp::EMPTY; MAX_ENEMY_DISPS],
             n_disps: 1,
             cs_done: 0,
+            offer_alive: 0,
         };
         let cs_done = CsNodeKey::EMPTY_DONE;
 
@@ -20225,18 +20228,21 @@ mod wave28_latgen_tests {
             mask: 0,
             necro_move: NO_MOVE,
             pcb_done: 0,
+            offer_alive: 0,
             spawns: [0; NUM_CELLS],
         };
         let pcb_deep = PcbNodeKey {
             mask: bit(3) | bit(7),
             necro_move: 2,
             pcb_done: 0,
+            offer_alive: 0,
             spawns: [0; NUM_CELLS],
         };
         let pcb_done = PcbNodeKey {
             mask: bit(3) | bit(7),
             necro_move: 2,
             pcb_done: 1,
+            offer_alive: 0,
             spawns: [0; NUM_CELLS],
         };
 

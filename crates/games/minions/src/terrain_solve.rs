@@ -887,21 +887,28 @@ fn max_disp_radius_for_state(base: &MinionsState) -> u32 {
     };
     let act = sp.cold.active_mask;
     let hand = &sp.cold.hands[base.side as usize];
-    let cnt = |id: SpellId| -> u32 {
-        if (act & id.bit()) != 0 {
-            u32::from(hand[id.index()])
-        } else {
-            0
-        }
+    let radius_with = |extra: Option<SpellId>| -> u32 {
+        let cnt = |id: SpellId| -> u32 {
+            if (act & id.bit()) != 0 {
+                u32::from(hand[id.index()]) + u32::from(extra == Some(id))
+            } else {
+                0
+            }
+        };
+        let c_st = cnt(SpellId::Stumble);
+        let c_ds = cnt(SpellId::DoubleStumble);
+        let c_fb = cnt(SpellId::ForceBack);
+        let c_wc = cnt(SpellId::WildCard);
+        let c_tr = cnt(SpellId::Trap);
+        let c_rep = cnt(SpellId::Repeat).saturating_add(u32::from(sp.repeat_spell));
+        let rep_r: u32 = if c_ds > 0 || sp.repeat_spell { 2 } else { 1 };
+        c_st + c_fb + c_tr + c_wc + 2 * c_ds + rep_r * c_rep
     };
-    let c_st = cnt(SpellId::Stumble);
-    let c_ds = cnt(SpellId::DoubleStumble);
-    let c_fb = cnt(SpellId::ForceBack);
-    let c_wc = cnt(SpellId::WildCard);
-    let c_tr = cnt(SpellId::Trap);
-    let c_rep = cnt(SpellId::Repeat).saturating_add(u32::from(sp.repeat_spell));
-    let rep_r: u32 = if c_ds > 0 || sp.repeat_spell { 2 } else { 1 };
-    c_st + c_fb + c_tr + c_wc + 2 * c_ds + rep_r * c_rep
+    match sp.cold.offered {
+        None => radius_with(None),
+        Some((oa, ob)) if oa == ob => radius_with(Some(oa)),
+        Some((oa, ob)) => radius_with(Some(oa)).max(radius_with(Some(ob))),
+    }
 }
 
 /// Bitmask (`bits 0..4` = `TerrainKind::ALL`) of active terrains on `base` whose presence
@@ -956,9 +963,13 @@ pub(crate) fn relevant_combat_terrain_mask(base: &MinionsState) -> u8 {
         base.spells.as_deref().map_or((false, false), |sp| {
             let act = sp.cold.active_mask;
             let hand = &sp.cold.hands[me as usize];
-            let wc = (act & SpellId::WingClip.bit()) != 0 && hand[SpellId::WingClip.index()] > 0;
-            let sticky_card =
-                (act & SpellId::Sticky.bit()) != 0 && hand[SpellId::Sticky.index()] > 0;
+            let has_offered = |id: SpellId| -> bool {
+                sp.cold.offered.is_some_and(|(a, b)| a == id || b == id)
+            };
+            let wc = (act & SpellId::WingClip.bit()) != 0
+                && (hand[SpellId::WingClip.index()] > 0 || has_offered(SpellId::WingClip));
+            let sticky_card = (act & SpellId::Sticky.bit()) != 0
+                && (hand[SpellId::Sticky.index()] > 0 || has_offered(SpellId::Sticky));
             let sticky_unit =
                 sp.has_any_dur && cells(friends).any(|f| sp.unit_durs[f as usize].has_sticky());
             (wc, sticky_card || sticky_unit)
@@ -3022,6 +3033,57 @@ pub fn has_valid_reloc_schedule_with_query(
     }
 }
 
+/// True iff `s` (when active) can affect terrain-clearing or combat verdicts, including
+/// Cat-1/2a/2b (`0..=19`), friendly relocators (`20..=22` read by `has_friendly_reloc_spells`),
+/// `ManaWell`, `Repeat`, `WingClip`, and `Sticky` (`W43A-7`).
+#[inline]
+pub(crate) fn spell_touches_terrain_combat(active: u64, s: SpellId) -> bool {
+    (active & s.bit()) != 0
+        && (s.index() <= 22
+            || s == SpellId::ManaWell
+            || s == SpellId::Repeat
+            || s == SpellId::WingClip
+            || s == SpellId::Sticky)
+}
+
+/// True iff `actions` cannot legally replay from unpicked `base` without applying a leading
+/// `PickSpell` (i.e. at least one cast spell consumes the offered card, `W43A-7`).
+pub(crate) fn plan_consumes_offered_card(base: &MinionsState, actions: &[MinionsMove]) -> bool {
+    if !base.spells_enabled
+        || base
+            .spells
+            .as_deref()
+            .is_none_or(|sp| sp.cold.offered.is_none())
+    {
+        return false;
+    }
+    let has_spell_cast = actions.iter().any(|m| {
+        matches!(
+            m,
+            MinionsMove::CastSpell { .. }
+                | MinionsMove::CastSpell2 { .. }
+                | MinionsMove::CastSpell3 { .. }
+        )
+    });
+    if !has_spell_cast {
+        return false;
+    }
+    let mut s = base.clone();
+    for &mv in actions {
+        if matches!(mv, MinionsMove::PickSpell { .. }) {
+            continue;
+        }
+        if matches!(mv, MinionsMove::EndPhase) && s.spawn_locked {
+            continue;
+        }
+        if !Minions::is_legal(&s, &mv) {
+            return true;
+        }
+        s.apply_in_place(&mv);
+    }
+    false
+}
+
 /// Tri-state variant of [`has_valid_reloc_schedule_with_query`] distinguishing proven
 /// infeasibility (`Impossible`) from cold-SAT budget exhaustion (`Unknown`).
 pub fn has_valid_reloc_schedule_tri(
@@ -3036,24 +3098,26 @@ pub fn has_valid_reloc_schedule_tri(
         if let Some(sp) = base.spells.as_deref() {
             if let Some((oa, ob)) = sp.cold.offered {
                 let active = sp.cold.active_mask;
-                let touches_tc = |s: SpellId| -> bool {
-                    (active & s.bit()) != 0
-                        && (s.index() <= 19 || s == SpellId::ManaWell || s == SpellId::Repeat)
-                };
-                let ta = touches_tc(oa);
-                let tb = oa != ob && touches_tc(ob);
+                let ta = spell_touches_terrain_combat(active, oa);
+                let tb = oa != ob && spell_touches_terrain_combat(active, ob);
                 let run_pick = |pick_idx: u8| -> RelocScheduleVerdict {
                     let mut sb = base.clone();
                     sb.apply_in_place(&MinionsMove::PickSpell { idx: pick_idx });
                     match has_valid_reloc_schedule_tri(&sb, query_opt, wit, mask) {
                         RelocScheduleVerdict::Found(mut sched) => {
-                            if !matches!(sched.actions.first(), Some(MinionsMove::PickSpell { .. }))
-                            {
-                                sched
-                                    .actions
-                                    .insert(0, MinionsMove::PickSpell { idx: pick_idx });
+                            if plan_consumes_offered_card(base, &sched.actions) {
+                                if !matches!(
+                                    sched.actions.first(),
+                                    Some(MinionsMove::PickSpell { .. })
+                                ) {
+                                    sched
+                                        .actions
+                                        .insert(0, MinionsMove::PickSpell { idx: pick_idx });
+                                }
+                                sched.witness.spells.pick_offer = pick_idx + 1;
+                            } else {
+                                sched.witness.spells.pick_offer = 0;
                             }
-                            sched.witness.spells.pick_offer = pick_idx + 1;
                             RelocScheduleVerdict::Found(sched)
                         }
                         other => other,
@@ -3061,8 +3125,47 @@ pub fn has_valid_reloc_schedule_tri(
                 };
                 if ta && tb {
                     let va = run_pick(0);
-                    if matches!(va, RelocScheduleVerdict::Found(_)) {
-                        return va;
+                    if let RelocScheduleVerdict::Found(mut sched_a) = va {
+                        // W43A-8: if Branch 0 used MatchingSpell (or Terraform) and Branch 1 offers
+                        // the complementary Terraform (or MatchingSpell), probe Branch 1 so
+                        // `alt_ops` / `cs_tf_alt_mask` preserves both offer branches into S0!
+                        let may_have_tf_alt = sched_a.ops.iter().enumerate().any(|(i, op)| {
+                            sched_a.alt_ops.get(i).is_none_or(Option::is_none)
+                                && ((op.op == TERRAIN_OP_SPELL && ob == SpellId::Terraform)
+                                    || (op.op == TERRAIN_OP_TERRAFORM
+                                        && op
+                                            .terrain_kind()
+                                            .is_some_and(|k| ob == SpellId::from_terrain_kind(k))))
+                        });
+                        if may_have_tf_alt {
+                            if let RelocScheduleVerdict::Found(sched_b) = run_pick(1) {
+                                if sched_b.mask == sched_a.mask
+                                    && sched_b.ops.len() == sched_a.ops.len()
+                                {
+                                    for i in 0..sched_a.ops.len() {
+                                        let aop = sched_a.ops[i];
+                                        let bop = sched_b.ops[i];
+                                        if aop.kind == bop.kind && aop.dst == bop.dst {
+                                            if aop.op == TERRAIN_OP_SPELL
+                                                && bop.op == TERRAIN_OP_TERRAFORM
+                                            {
+                                                if let Some(slot) = sched_a.alt_ops.get_mut(i) {
+                                                    *slot = Some(bop);
+                                                }
+                                            } else if aop.op == TERRAIN_OP_TERRAFORM
+                                                && bop.op == TERRAIN_OP_SPELL
+                                            {
+                                                sched_a.ops[i] = bop;
+                                                if let Some(slot) = sched_a.alt_ops.get_mut(i) {
+                                                    *slot = Some(aop);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return RelocScheduleVerdict::Found(sched_a);
                     }
                     let vb = run_pick(1);
                     if matches!(vb, RelocScheduleVerdict::Found(_)) {
@@ -4571,12 +4674,8 @@ impl TerrainClearCtx {
             if let Some(sp) = base.spells.as_deref() {
                 if let Some((oa, ob)) = sp.cold.offered {
                     let active = sp.cold.active_mask;
-                    let touches_tc = |s: SpellId| -> bool {
-                        (active & s.bit()) != 0
-                            && (s.index() <= 19 || s == SpellId::ManaWell || s == SpellId::Repeat)
-                    };
-                    let ta = touches_tc(oa);
-                    let tb = oa != ob && touches_tc(ob);
+                    let ta = spell_touches_terrain_combat(active, oa);
+                    let tb = oa != ob && spell_touches_terrain_combat(active, ob);
                     if ta && tb {
                         let mut sa = base.clone();
                         sa.apply_in_place(&MinionsMove::PickSpell { idx: 0 });
@@ -4612,6 +4711,12 @@ impl TerrainClearCtx {
             offer_dom,
             offer_split,
         }
+    }
+
+    /// True iff `self` split an active distinct offer into two independent branch contexts.
+    #[inline]
+    pub fn has_offer_split(&self) -> bool {
+        self.offer_split.is_some()
     }
 
     /// Lazily fetch or build `Rc<Root>` for static state `clear_mask_state(&self.base, mask)`.
@@ -4738,7 +4843,11 @@ pub(crate) fn in_terrain_solve() -> bool {
 /// 3. For any mask requiring `>= 1` clearing/relocation (and crucially BEFORE returning `Accept`
 ///    whenever `|M| > c_normalize`), verifies [`has_valid_reloc_schedule_with_query`] so partial
 ///    `Stage::Moves` nodes never hit dead ends entering `Stage::CombatSpells`!
-fn prepend_pick_to_verdict(v: TerrainCombatVerdict, pick_idx: u8) -> TerrainCombatVerdict {
+fn prepend_pick_to_verdict(
+    base: &MinionsState,
+    v: TerrainCombatVerdict,
+    pick_idx: u8,
+) -> TerrainCombatVerdict {
     match v {
         TerrainCombatVerdict::Accept {
             mask,
@@ -4746,27 +4855,25 @@ fn prepend_pick_to_verdict(v: TerrainCombatVerdict, pick_idx: u8) -> TerrainComb
             mut schedule,
         } => {
             if let Some(ref mut sched) = schedule {
-                if !matches!(sched.actions.first(), Some(MinionsMove::PickSpell { .. })) {
-                    sched
-                        .actions
+                if plan_consumes_offered_card(base, &sched.actions) {
+                    if !matches!(sched.actions.first(), Some(MinionsMove::PickSpell { .. })) {
+                        sched
+                            .actions
+                            .insert(0, MinionsMove::PickSpell { idx: pick_idx });
+                    }
+                    sched.witness.spells.pick_offer = pick_idx + 1;
+                } else {
+                    sched.witness.spells.pick_offer = 0;
+                }
+            }
+            if plan_consumes_offered_card(base, &plan.actions) {
+                if !matches!(plan.actions.first(), Some(MinionsMove::PickSpell { .. })) {
+                    plan.actions
                         .insert(0, MinionsMove::PickSpell { idx: pick_idx });
                 }
-                sched.witness.spells.pick_offer = pick_idx + 1;
-            }
-            let plan_uses_spell = plan.actions.iter().any(|m| {
-                matches!(
-                    m,
-                    MinionsMove::CastSpell { .. }
-                        | MinionsMove::CastSpell2 { .. }
-                        | MinionsMove::CastSpell3 { .. }
-                )
-            });
-            if plan_uses_spell
-                && !matches!(plan.actions.first(), Some(MinionsMove::PickSpell { .. }))
-            {
-                plan.actions
-                    .insert(0, MinionsMove::PickSpell { idx: pick_idx });
                 plan.spec.spells.pick_offer = pick_idx + 1;
+            } else {
+                plan.spec.spells.pick_offer = 0;
             }
             TerrainCombatVerdict::Accept {
                 mask,
@@ -4778,18 +4885,35 @@ fn prepend_pick_to_verdict(v: TerrainCombatVerdict, pick_idx: u8) -> TerrainComb
     }
 }
 
+/// Evaluate `combat_decide_with_terrain` on a single explicit offer branch (`0` or `1`) of
+/// `ctx.offer_split` (`W43A-8`: used at complete combat realization so Branch 1 is not dropped
+/// when Branch 0 accepts).
+pub fn combat_decide_with_terrain_offer_branch(
+    ctx: &TerrainClearCtx,
+    q: &Query,
+    branch_idx: u8,
+) -> Option<TerrainCombatVerdict> {
+    let pair = ctx.offer_split.as_deref()?;
+    let sub = if branch_idx == 0 { &pair.0 } else { &pair.1 };
+    Some(prepend_pick_to_verdict(
+        &ctx.base,
+        combat_decide_with_terrain(sub, q),
+        branch_idx,
+    ))
+}
+
 pub fn combat_decide_with_terrain(ctx: &TerrainClearCtx, q: &Query) -> TerrainCombatVerdict {
     if let Some((dom_idx, sub)) = ctx.offer_dom.as_ref() {
-        return prepend_pick_to_verdict(combat_decide_with_terrain(sub, q), *dom_idx);
+        return prepend_pick_to_verdict(&ctx.base, combat_decide_with_terrain(sub, q), *dom_idx);
     }
     if let Some(pair) = ctx.offer_split.as_deref() {
         let va = combat_decide_with_terrain(&pair.0, q);
         if matches!(va, TerrainCombatVerdict::Accept { .. }) {
-            return prepend_pick_to_verdict(va, 0);
+            return prepend_pick_to_verdict(&ctx.base, va, 0);
         }
         let vb = combat_decide_with_terrain(&pair.1, q);
         if matches!(vb, TerrainCombatVerdict::Accept { .. }) {
-            return prepend_pick_to_verdict(vb, 1);
+            return prepend_pick_to_verdict(&ctx.base, vb, 1);
         }
         return match (va, vb) {
             (TerrainCombatVerdict::Undecided(r), _) | (_, TerrainCombatVerdict::Undecided(r)) => {
@@ -4849,6 +4973,7 @@ pub fn combat_decide_with_terrain_cleared_only_with_hint(
 ) -> TerrainCombatVerdict {
     if let Some((dom_idx, sub)) = ctx.offer_dom.as_ref() {
         return prepend_pick_to_verdict(
+            &ctx.base,
             combat_decide_with_terrain_cleared_only_with_hint(sub, q, None),
             *dom_idx,
         );
@@ -4856,11 +4981,11 @@ pub fn combat_decide_with_terrain_cleared_only_with_hint(
     if let Some(pair) = ctx.offer_split.as_deref() {
         let va = combat_decide_with_terrain_cleared_only_with_hint(&pair.0, q, None);
         if matches!(va, TerrainCombatVerdict::Accept { .. }) {
-            return prepend_pick_to_verdict(va, 0);
+            return prepend_pick_to_verdict(&ctx.base, va, 0);
         }
         let vb = combat_decide_with_terrain_cleared_only_with_hint(&pair.1, q, None);
         if matches!(vb, TerrainCombatVerdict::Accept { .. }) {
-            return prepend_pick_to_verdict(vb, 1);
+            return prepend_pick_to_verdict(&ctx.base, vb, 1);
         }
         return match (va, vb) {
             (TerrainCombatVerdict::Undecided(r), _) | (_, TerrainCombatVerdict::Undecided(r)) => {
