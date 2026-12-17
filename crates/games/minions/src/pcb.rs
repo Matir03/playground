@@ -508,6 +508,22 @@ impl PcbCtx {
         out
     }
 
+    /// Effective Cat-3 budget after collapsing `c_retreat` to `0` when no non-Necro, non-forced-stay
+    /// friendly unit on `s_cs` has `attacked == true`.
+    #[inline]
+    pub fn effective_budget(&self) -> Cat3Budget {
+        let mut b = self.budget;
+        if b.c_retreat > 0
+            && !self
+                .units
+                .iter()
+                .any(|u| !u.is_necro && u.attacked && !u.forced_stay)
+        {
+            b.c_retreat = 0;
+        }
+        b
+    }
+
     /// Monotonic context identifier used to safely key caches and downward-monotone PCB pruning.
     #[inline]
     pub fn ctx_id(&self) -> u64 {
@@ -20788,6 +20804,7 @@ fn solve_zero_portal_fixed_inner<'pr>(
         Some(pr) => pr.sols,
         None => &[],
     };
+    let eff_budget = ctx.effective_budget();
     let zero_cat3_fast = !ctx.budget.has_any_usable_cat3() && !full_pareto;
     let p0_weights = MatchWeights::default_fast(ctx.budget.c_repo);
     let mut p0_slots = [SolSlot::Owned(0); NUM_UNITS];
@@ -21513,6 +21530,7 @@ fn solve_zero_portal_fixed_inner<'pr>(
 
     // Only build secondary weight profiles and per-type Pareto fronts if Profile 0 failed or `full_pareto`.
     let mut profiles = build_weight_profiles(ctx, full_pareto);
+    let mut prof_truncated = false;
     if is_refined {
         let keep = if full_pareto {
             4
@@ -21526,7 +21544,7 @@ fn solve_zero_portal_fixed_inner<'pr>(
             3
         };
         if profiles.len() > keep {
-            *capped = true;
+            prof_truncated = true;
             profiles.truncate(keep);
         }
     }
@@ -21924,6 +21942,111 @@ fn solve_zero_portal_fixed_inner<'pr>(
                     };
                 }
                 let sub_refs = &sub_refs_arr[..sub_done];
+                // Exact 2D `(gold, repo)` knapsack lower-bound proof when `ExactLbCheck::Gold`
+                // alone summed `<= money_0` only because multiple active types independently
+                // relied on the shared `Reposition` budget (`sum_repo > r_cap_u8`).
+                // Uses mask-tight `r_cap_u8 = c_repo.min(phi_budget - n_spawn_cards)` strictly
+                // inside this DP (keeping `exact_w` and `ParentMultiSolCache` ctx-constant!).
+                let r_cap_u8 = ctx
+                    .budget
+                    .c_repo
+                    .min(ctx.budget.phi_budget.saturating_sub(n_spawn_cards));
+                if matches!(chk, ExactLbCheck::Gold)
+                    && eff_budget.c_retreat == 0
+                    && (1..=3).contains(&r_cap_u8)
+                {
+                    let sum_repo_gold: u8 = sub_refs
+                        .iter()
+                        .fold(0u8, |a, ts| a.saturating_add(ts.repo_steps));
+                    if sum_repo_gold > r_cap_u8 {
+                        let r_cap = r_cap_u8 as usize;
+                        let mut dp = [u16::MAX; 4];
+                        dp[0] = 0;
+                        let mut dp_complete = true;
+                        for (ord_i, &ti_u8) in eval_order[..ord_len].iter().enumerate() {
+                            let ut = active_types[ti_u8 as usize];
+                            let ts_full = sub_refs[ord_i];
+                            let mut g_t = [u16::MAX; 4];
+                            let ts_repo = ts_full.repo_steps as usize;
+                            let solve_hi = if ts_repo <= r_cap {
+                                for r in ts_repo..=r_cap {
+                                    g_t[r] = ts_full.gold_spent;
+                                }
+                                ts_repo
+                            } else {
+                                r_cap + 1
+                            };
+                            if solve_hi > 0 {
+                                let ns_empty = groups.s_slice(ut).is_empty();
+                                for r in 0..solve_hi {
+                                    if !ns_empty {
+                                        if *rem_subsolves == 0 {
+                                            dp_complete = false;
+                                            break;
+                                        }
+                                        *rem_subsolves -= 1;
+                                    }
+                                    let wr = MatchWeights::exact_min_gold(r as u8);
+                                    if let Some(ts_r) = solve_single_type(
+                                        ctx,
+                                        ut,
+                                        groups.w_slice(ut),
+                                        groups.s_slice(ut),
+                                        &cover,
+                                        spawn_grant_mask,
+                                        fixed_pos,
+                                        opt_reach,
+                                        &local_pinned,
+                                        perm_occ,
+                                        s_mask_all,
+                                        is_complete,
+                                        &wr,
+                                        &mut scratch.mcmf,
+                                        &mut scratch.type_sol_cache,
+                                    ) {
+                                        g_t[r] = ts_r.gold_spent;
+                                    }
+                                }
+                                if !dp_complete {
+                                    break;
+                                }
+                            }
+                            let mut next = [u16::MAX; 4];
+                            for used in 0..=r_cap {
+                                if dp[used] == u16::MAX {
+                                    continue;
+                                }
+                                for add in 0..=(r_cap - used) {
+                                    if g_t[add] == u16::MAX {
+                                        continue;
+                                    }
+                                    let v = dp[used].saturating_add(g_t[add]);
+                                    if v < next[used + add] {
+                                        next[used + add] = v;
+                                    }
+                                }
+                            }
+                            dp = next;
+                        }
+                        if dp_complete {
+                            let best_joint =
+                                dp[..=r_cap].iter().copied().min().unwrap_or(u16::MAX);
+                            if best_joint > ctx.money_0 {
+                                if let Some(cc) = save_cross_cache {
+                                    cc.store(
+                                        cover,
+                                        perm_occ,
+                                        local_pinned,
+                                        p0_refs,
+                                        p0_sol_pos,
+                                        local_multi,
+                                    );
+                                }
+                                return false;
+                            }
+                        }
+                    }
+                }
                 if sols_within_budget(ctx, spawn_grant_mask, sub_refs) {
                     match build_and_compile_plans(
                         ctx,
@@ -21956,6 +22079,9 @@ fn solve_zero_portal_fixed_inner<'pr>(
                 }
             }
         }
+    }
+    if prof_truncated {
+        *capped = true;
     }
     for (prof_off, &(kind, ref prof)) in profiles.as_slice()[1..].iter().enumerate() {
         if *rem_subsolves == 0 {
@@ -28128,6 +28254,24 @@ pub(crate) fn insert_pcb_feas_cache_for_test(
         0,
         false,
         !is_complete && verdict == PcbFeasVerdict::Feasible,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn insert_pcb_feas_cache_tier1_capped_for_test(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+) {
+    pcb_feas_cache_insert_full(
+        ctx,
+        necro_move,
+        spawns,
+        false,
+        PcbFeasVerdict::Capped,
+        1,
+        false,
+        false,
     );
 }
 
@@ -42529,11 +42673,14 @@ mod tests {
                     }
                 }
                 // Independent frozen `3bf4fdb` reference 2D `(gold, repo)` knapsack lower bound
-                // when `c_retreat == 0` and `1 <= max_repo_cap <= 3` (mirrors W42 `zero_portal_union_cover_possible`).
-                let max_repo_cap = ctx.budget.c_repo.min(ctx.budget.phi_budget);
+                // when `effective_budget().c_retreat == 0` and `1 <= max_repo_cap <= 3`.
+                let max_repo_cap = ctx
+                    .budget
+                    .c_repo
+                    .min(ctx.budget.phi_budget.saturating_sub(mask.count_ones() as u8));
                 if ctx.allow_spawn
                     && ctx.money_0 < u16::MAX
-                    && ctx.budget.c_retreat == 0
+                    && ctx.effective_budget().c_retreat == 0
                     && (1..=3).contains(&max_repo_cap)
                 {
                     let r_cap = max_repo_cap as usize;
@@ -51071,5 +51218,103 @@ mod tests {
             s_off / s_on.max(0.001),
             100.0 * (1.0 - (m_on as f64) / (m_off as f64).max(1.0)),
         );
+    }
+
+    /// Wave 45 `W45-1` regression (`#1784`/`#1786`/`#1787`):
+    /// With `c_repo=2`, `phi_budget=2`, `c_spawn=1`, `c_retreat=0`, and `>= 2` Necro candidates,
+    /// `solve_zero_portal` visits `(nf0, ∅) -> (nf0, {a}) -> (nf1, ∅)` sharing `cross_cache.multi`
+    /// (`ParentMultiSolCache`, keyed by `(ut, exact_slot)`). Under a mask-dependent `exact_w`
+    /// (`max_repo_cap = c_repo.min(phi - n_spawn) = 1` on `{a}`), an unaffordable distant unit `T`
+    /// needing 2 `Reposition` shifts cached `None` on `(nf0, {a})` and falsely refuted `(nf1, ∅)`
+    /// (`cap=2`). Verifies zero false `Infeasible` and clean legal move replay across both partial
+    /// and complete queries.
+    #[test]
+    fn w45_1_cross_combo_multi_cache_mask_repo_cap_no_false_infeas() {
+        let mut s = make_full46_state(
+            FULL_46_SPELL_MASK,
+            2,
+            0,
+            &[(SpellId::Reposition, 2), (SpellId::Spawn, 1)],
+            -1, // mana=-1 + hand_size=3 => phi_budget=2, c_repo=2, c_spawn=1
+        );
+        let n0 = idx(1, 1);
+        let anchor_a = idx(2, 2);
+        let beh_orig = idx(6, 6);
+        let beh_dst = idx(6, 3); // dist 3 from (6,6): speed 1 + 2 Reposition shifts, unaffordable (cost 3 > 2)
+        let zom_dst = idx(3, 1); // adjacent to nf1=(2,1) AND to anchor_a=(2,2), NOT to nf0=(1,1)
+        let extra_z_orig = idx(0, 6);
+        let extra_z_dst = idx(0, 5);
+
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 0, Unit::SKELETON, anchor_a);
+        place(&mut s, 0, Unit::SERPENT, beh_orig);
+        place(&mut s, 0, Unit::ZOMBIE, extra_z_orig);
+        // Place a second distant enemy far away so game isn't terminal.
+        place(&mut s, 1, Unit::NECROMANCER, idx(0, 0));
+
+        let ctx = PcbCtx::new(&s, &s, 0);
+        assert_eq!(ctx.budget.c_repo, 2);
+        assert_eq!(ctx.budget.c_spawn, 1);
+        assert_eq!(ctx.budget.c_retreat, 0);
+        assert_eq!(ctx.budget.phi_budget, 2);
+
+        // Two-type partial/complete board: Serpent needs 2 repos (0 gold), Zombie spawns at (3,1)
+        // for 2 gold (covered by nf1=(2,1) with 0 spawn cards, OR by {anchor_a} at nf0=(1,1) with
+        // 1 spawn card which exceeds phi_budget=2!).
+        let mut sp = [0u8; NUM_CELLS];
+        sp[beh_dst as usize] = Unit::SERPENT.0;
+        sp[zom_dst as usize] = Unit::ZOMBIE.0;
+        sp[extra_z_dst as usize] = Unit::ZOMBIE.0;
+
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        clear_type_sol_cache();
+        let (v_lazy, _) = pcb_partial_witness_lazy_tier1(&ctx, NO_MOVE, &sp);
+        assert_eq!(
+            v_lazy,
+            PcbFeasVerdict::Feasible,
+            "W45-1: (nf1, empty_mask) with 2 repos + 0 spawn cards must be Feasible, never poisoned by (nf0, {{a}})!"
+        );
+
+        // Also test a variant where `p0` on `(nf1, empty_mask)` triggers `BudgetExceeded` on gold
+        // (`ExactLbCheck::Gold`) so the cross-combo cache hit on `(Serpent, Gold)` is explicitly exercised!
+        let mut s2 = make_full46_state(
+            FULL_46_SPELL_MASK,
+            2,
+            0,
+            &[(SpellId::Reposition, 2), (SpellId::Spawn, 1)],
+            -1,
+        );
+        place(&mut s2, 0, Unit::NECROMANCER, n0);
+        place(&mut s2, 0, Unit::SKELETON, anchor_a);
+        place(&mut s2, 0, Unit::SERPENT, beh_orig);
+        place(&mut s2, 1, Unit::NECROMANCER, idx(0, 0));
+        let ctx2 = PcbCtx::new(&s2, &s2, 0);
+        let mut sp2 = [0u8; NUM_CELLS];
+        sp2[beh_dst as usize] = Unit::SERPENT.0;
+        sp2[zom_dst as usize] = Unit::ZOMBIE.0;
+        sp2[anchor_a as usize] = Unit::SKELETON.0;
+
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        clear_type_sol_cache();
+        let (v2_lazy, _) = pcb_partial_witness_lazy_tier1(&ctx2, NO_MOVE, &sp2);
+        assert_eq!(
+            v2_lazy,
+            PcbFeasVerdict::Feasible,
+            "W45-1 (variant 2): cross-combo cache must not poison (nf1, empty_mask) under ExactLbCheck"
+        );
+        let nm1 = offset_index(n0, idx(2, 1)).expect("offset n0 -> nf1");
+        let complete_ok = pcb_feasible_complete_checked(&s2, &ctx2, nm1, &sp2);
+        assert!(complete_ok, "W45-1: complete board at nf1 must be Feasible");
+        let pareto = pcb_enumerate_pareto(&s2, &ctx2, nm1, &sp2);
+        assert!(!pareto.is_empty());
+        let moves = pcb_realize_to_moves(&s2, &ctx2, nm1, &sp2, &pareto[0])
+            .expect("W45-1: must realize to legal moves");
+        let mut sim = s2.clone();
+        for mv in moves {
+            assert!(Minions::is_legal(&sim, &mv), "W45-1: illegal realized move");
+            sim = Minions::apply(&sim, &mv);
+        }
     }
 }
