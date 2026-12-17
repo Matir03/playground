@@ -632,8 +632,12 @@ function overlayMapOnDecodedBoard(
         : initialStandardMapBoard(spec, mapId, { turnCap: base.turnCap, pointsToWin: base.pointsToWin });
   return {
     ...base,
+    graveyardMask: mapped.graveyardMask,
+    waterMask: mapped.waterMask,
     isGraveyard: mapped.isGraveyard,
+    graveyardCells: mapped.graveyardCells,
     isWater: mapped.isWater,
+    waterCells: mapped.waterCells,
   };
 }
 
