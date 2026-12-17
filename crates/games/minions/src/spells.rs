@@ -1416,6 +1416,15 @@ pub struct SpellColdState {
 }
 
 impl SpellColdState {
+    /// Swap per-side arrays (`hands`, `passed`, `pub_passed_cnt`) for a 180-degree seat rotation.
+    pub fn rotated(&self) -> Self {
+        let mut out = self.clone();
+        out.hands.swap(0, 1);
+        out.passed.swap(0, 1);
+        out.pub_passed_cnt.swap(0, 1);
+        out
+    }
+
     /// Reshuffle `pub_spent + passed[0] + passed[1]` back into `deck_counts`
     /// while leaving `hands[0]`, `hands[1]`, and any in-flight `offered` card untouched.
     pub fn reshuffle(&mut self) {

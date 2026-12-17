@@ -255,6 +255,21 @@ enum Cmd {
         /// Default PIMC root determinizations averaged per turn on spell-enabled positions (default `4`).
         #[arg(long, default_value_t = 4)]
         spells_det_k: usize,
+        /// Optional Ply-1 PW chance widening coefficient (`c_ch1 > 0` activates unbounded PW chance nodes).
+        #[arg(long)]
+        c_ch1: Option<f32>,
+        /// Optional Ply-1 PW chance widening exponent (`alpha_ch1`).
+        #[arg(long)]
+        alpha_ch1: Option<f32>,
+        /// Optional Ply >= 2 PW chance widening coefficient (`c_ch > 0`).
+        #[arg(long)]
+        c_ch: Option<f32>,
+        /// Optional Ply >= 2 PW chance widening exponent (`alpha_ch`).
+        #[arg(long)]
+        alpha_ch: Option<f32>,
+        /// Enable flag-gated cross-turn public-state merging at Hero's turn starts (`chm=1`).
+        #[arg(long, default_value_t = false)]
+        chance_merge: bool,
     },
     SelfPlay {
         #[arg(long, default_value = "127.0.0.1:7105")]
@@ -1219,6 +1234,21 @@ enum Cmd {
         /// Number of PIMC root determinizations averaged per turn when `--spells-wave >= 1` (default `4`).
         #[arg(long, default_value_t = 4)]
         spells_det_k: usize,
+        /// Optional Ply-1 PW chance widening coefficient applied to match players when unset in `t1x`.
+        #[arg(long)]
+        c_ch1: Option<f32>,
+        /// Optional Ply-1 PW chance widening exponent applied to match players when unset in `t1x`.
+        #[arg(long)]
+        alpha_ch1: Option<f32>,
+        /// Optional Ply >= 2 PW chance widening coefficient applied to match players when unset in `t1x`.
+        #[arg(long)]
+        c_ch: Option<f32>,
+        /// Optional Ply >= 2 PW chance widening exponent applied to match players when unset in `t1x`.
+        #[arg(long)]
+        alpha_ch: Option<f32>,
+        /// Enable flag-gated cross-turn public-state merging (`chm=1`) when unset in `t1x`.
+        #[arg(long, default_value_t = false)]
+        chance_merge: bool,
         /// Pre-screen max `|bid - baseline|` in `steps-match --even-bid` (`0` = off).
         #[arg(long, default_value_t = 0)]
         eval_bid_max: i16,
@@ -2289,6 +2319,21 @@ struct LatticeGenArgs {
     /// Opt-in rooted T2 determinization count override (`0` = inherit `--spells-det-k`; `1` = single-world; `>= 2` = `K` paired-CRN worlds).
     #[arg(long, default_value_t = 0)]
     rooted_det_k: usize,
+    /// Ply-1 PW chance widening coefficient (`> 0.0` activates unbounded PW chance nodes; `0.0` = legacy fixed-K).
+    #[arg(long, default_value_t = 0.0)]
+    c_ch1: f32,
+    /// Ply-1 PW chance widening exponent (default `0.5`).
+    #[arg(long, default_value_t = 0.5)]
+    alpha_ch1: f32,
+    /// Ply >= 2 PW chance widening coefficient (`> 0.0` activates Ply >= 2 offer/merged PW chance nodes).
+    #[arg(long, default_value_t = 0.0)]
+    c_ch: f32,
+    /// Ply >= 2 PW chance widening exponent (default `0.5`).
+    #[arg(long, default_value_t = 0.5)]
+    alpha_ch: f32,
+    /// Enable flag-gated cross-turn public-state merging at Hero's turn starts (`chm=1`, default `false`).
+    #[arg(long, default_value_t = false)]
+    chance_merge: bool,
 }
 
 /// A match spec naming a lattice net directory (tier1.onnx + tier2.onnx):
@@ -2549,6 +2594,11 @@ async fn main() -> anyhow::Result<()> {
             lattice_http,
             spells_wave,
             spells_det_k,
+            c_ch1,
+            alpha_ch1,
+            c_ch,
+            alpha_ch,
+            chance_merge,
         } => {
             ensure!(
                 try_spell_mask_for_wave(spells_wave).is_some(),
@@ -2570,9 +2620,25 @@ async fn main() -> anyhow::Result<()> {
                 // A bare dir: the cycle's gate settings (start_cycle.sh's PW_SPEC, VPRIOR).
                 let spec = if spec.contains(':') { spec } else { format!("pw=16/0.5:vprior=100:{spec}") };
                 let (name, play, meta) = lattice_play_with_meta(&spec, lattice_n1, lattice_inflight)?;
-                let play = play.ok_or_else(|| anyhow!("{spec}: not a lattice player"))?;
+                let mut play = play.ok_or_else(|| anyhow!("{spec}: not a lattice player"))?;
+                if let Some(v) = c_ch1 {
+                    play.params.c_ch1 = v;
+                }
+                if let Some(v) = alpha_ch1 {
+                    play.params.alpha_ch1 = v;
+                }
+                if let Some(v) = c_ch {
+                    play.params.c_ch = v;
+                }
+                if let Some(v) = alpha_ch {
+                    play.params.alpha_ch = v;
+                }
+                if chance_merge {
+                    play.params.chance_merge = true;
+                }
                 eprintln!(
-                    "net seat: lattice player {name}, n1 {lattice_n1}, spells_wave {spells_wave}, spells_det_k {spells_det_k}"
+                    "net seat: lattice player {name}, n1 {lattice_n1}, spells_wave {spells_wave}, spells_det_k {spells_det_k}, c_ch1 {}, c_ch {}, chm {}",
+                    play.params.c_ch1, play.params.c_ch, play.params.chance_merge
                 );
                 configure_with_meta(play, meta);
                 let addr = lattice_http.clone();
@@ -3480,7 +3546,7 @@ async fn main() -> anyhow::Result<()> {
                 minions_engine::pickbench::pick(&pos, &lp, &cfg, std::path::Path::new(&out), std::path::Path::new(&refs))?;
             }
         }
-        Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings, random_maps, water_maps, std_map_frac, turn_cap, points_to_win, eval_rosters, eval_necros, necro_p0, necro_p1, adv_necro_sel, spells_wave, spells_det_k, eval_bid_max, eval_bid_tol, eval_screen_n1, eval_screen_tol, eval_screen_tries } => {
+        Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings, random_maps, water_maps, std_map_frac, turn_cap, points_to_win, eval_rosters, eval_necros, necro_p0, necro_p1, adv_necro_sel, spells_wave, spells_det_k, c_ch1, alpha_ch1, c_ch, alpha_ch, chance_merge, eval_bid_max, eval_bid_tol, eval_screen_n1, eval_screen_tol, eval_screen_tries } => {
             ensure!(
                 spells_wave <= MAX_SPELLS_WAVE,
                 "steps-match: --spells-wave must be in 0..={MAX_SPELLS_WAVE}, got {spells_wave}"
@@ -3558,7 +3624,32 @@ async fn main() -> anyhow::Result<()> {
             let player = |spec: &str, expansions: u64, power: f32, two: bool, n1: u32, inflight: usize| -> Result<Player> {
                 let params = BfsParams { heads, power, ..Default::default() };
                 let two_tier = two.then(|| tt.clone());
-                let (spec, lattice) = lattice_play(spec, n1, inflight)?;
+                let (spec, mut lattice) = lattice_play(spec, n1, inflight)?;
+                if let Some(lp) = lattice.as_mut() {
+                    if let Some(v) = c_ch1 {
+                        if lp.params.c_ch1 == 0.0 {
+                            lp.params.c_ch1 = v;
+                            if let Some(a) = alpha_ch1 {
+                                lp.params.alpha_ch1 = a;
+                            }
+                        }
+                    } else if let Some(a) = alpha_ch1 {
+                        lp.params.alpha_ch1 = a;
+                    }
+                    if let Some(v) = c_ch {
+                        if lp.params.c_ch == 0.0 {
+                            lp.params.c_ch = v;
+                            if let Some(a) = alpha_ch {
+                                lp.params.alpha_ch = a;
+                            }
+                        }
+                    } else if let Some(a) = alpha_ch {
+                        lp.params.alpha_ch = a;
+                    }
+                    if chance_merge {
+                        lp.params.chance_merge = true;
+                    }
+                }
                 let eval = resolve_step_eval(&spec, &ep, 1, lattice.is_some())?;
                 Ok(Player { eval, expansions, params, two_tier, lattice, solver: false })
             };
@@ -3676,7 +3767,7 @@ async fn main() -> anyhow::Result<()> {
             let LatticeGenArgs {
             out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
             temp1, temp1_min_frac, phase5, explore, pcr_prob, pcr_n1, pcr_fast_value, decided_n1, decided_margin, decided_spread, decided_skip_rooted, turn_cap, points_to_win, mp_probs, decided_min_turn, decided_skip_quota, t1_early_n1, t1_early_turns, pick_lcb_c, pick_lcb_min_n, latgen_core_pool_burst, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, open_turns_spread, open_turns_zero_frac, turns_left_median, open_money_jitter, t1_final, drain_games, carryover, carryover_in, carryover_out, var_out, var_per_turn, var_early_mult, var_t1_prob, var_t1_temp, var_t2_temp, var_dir_alpha, var_dir_frac, var_no_chosen, random_start_parity, free_root_widen, early_widen_stop, deep_workers, deep_games, deep_n1, deep_backup_p, deep_t2_backfill, even_open_tau, even_open_tol, secs,
-            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, keep_tree_protect_top, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_fates, rooted_cap_moves, rooted_cap_spawns, rooted_nodes_max, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to, random_map_frac, water_frac, std_map_frac, arb_roster, roster_mix, necro_mix, adv_necro_sel, necro_pick_start_prob, necro_used_sample_prob, spells_wave, spells_det_k, rooted_det_k,
+            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, keep_tree_protect_top, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_fates, rooted_cap_moves, rooted_cap_spawns, rooted_nodes_max, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to, random_map_frac, water_frac, std_map_frac, arb_roster, roster_mix, necro_mix, adv_necro_sel, necro_pick_start_prob, necro_used_sample_prob, spells_wave, spells_det_k, rooted_det_k, c_ch1, alpha_ch1, c_ch, alpha_ch, chance_merge,
             } = *lg;
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
             if cuda_graph {
@@ -3723,7 +3814,7 @@ async fn main() -> anyhow::Result<()> {
                 games,
                 n1,
                 inflight1: inflight,
-                t1: T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, quick_stages: stage_mask(&quick_stages)?, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, early_widen_stop, keep_tree_protect_top, pick_lcb_c, pick_lcb_min_n, if_ratio: env_var("LATTICE_IFR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), if_min: env_var("LATTICE_IFM").ok().and_then(|v| v.parse().ok()).unwrap_or(16), ..Default::default() },
+                t1: T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, quick_stages: stage_mask(&quick_stages)?, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, early_widen_stop, keep_tree_protect_top, pick_lcb_c, pick_lcb_min_n, c_ch1: if spells_wave >= 1 { c_ch1 } else { 0.0 }, alpha_ch1, c_ch: if spells_wave >= 1 { c_ch } else { 0.0 }, alpha_ch, chance_merge: spells_wave >= 1 && chance_merge, if_ratio: env_var("LATTICE_IFR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), if_min: env_var("LATTICE_IFM").ok().and_then(|v| v.parse().ok()).unwrap_or(16), ..Default::default() },
                 walk: minions_engine::lattice::WalkParams {
                     n2,
                     c2,

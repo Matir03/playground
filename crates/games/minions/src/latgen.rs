@@ -4627,7 +4627,7 @@ impl Worker<'_> {
     fn t1_params(&self) -> T1Params {
         let mut p = self.cfg.t1.clone();
         p.fv2_root_energy = true;
-        p.spells_det_k = if self.cfg.spells_wave >= 1 {
+        p.spells_det_k = if self.cfg.spells_wave >= 1 && p.c_ch1 == 0.0 {
             self.cfg.spells_det_k.max(1)
         } else {
             1
@@ -4696,8 +4696,9 @@ impl Worker<'_> {
         let (real_state, mut s, root_worlds) = if s.base.spells_enabled {
             let real = s.real_base();
             let det_seed: u64 = self.rng.gen();
+            let use_pw_chance = self.cfg.t1.c_ch1 > 0.0;
             let k = self.cfg.spells_det_k.max(1);
-            if k > 1 {
+            if !use_pw_chance && k > 1 {
                 let canon = real.canonical();
                 let worlds = canon.sample_spell_worlds(k, det_seed);
                 let det_canon = canon.with_spell_cold(&worlds[0]);
@@ -5533,7 +5534,7 @@ impl Worker<'_> {
                                 turns.push((sk, v));
                             }
                         }
-                        let mut t1 = Tier1::new(start, self.cfg.t1.clone());
+                        let mut t1 = Tier1::new(start, self.t1_params());
                         t1.nodes[0].lattice = Some(Box::new(lat));
                         t1.set_use_match_equity(self.use_match_equity);
                         t1.seed_root(&turns);
@@ -5640,6 +5641,12 @@ impl Worker<'_> {
             let worlds = lat.start.base.state.sample_spell_worlds(rk, seed);
             let keep_sinks = self.cfg.rooted_keep > 0 && self.cfg.rank_visits > 0;
             lat.set_spell_worlds(worlds, keep_sinks);
+        } else if self.cfg.rooted_keep > 0
+            && self.cfg.rank_visits > 0
+            && self.cfg.t1.c_ch1 > 0.0
+            && lat.start.base.spells_enabled
+        {
+            lat.keep_pre_done_sinks = true;
         }
         Ok(lat)
     }
