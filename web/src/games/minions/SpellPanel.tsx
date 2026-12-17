@@ -454,27 +454,29 @@ export function SpellPanel({
 
   return (
     <div
-      className="panel-card"
+      className="panel-card spell-panel"
       style={{
         display: "flex",
         flexDirection: "column",
-        gap: "0.45rem",
-        padding: "0.55rem 0.65rem",
+        gap: "0.28rem",
+        padding: "0.38rem 0.5rem",
         borderColor: "rgba(139, 92, 246, 0.35)",
       }}
     >
       {/* Header: Wave, Mana, Deck/Discard, Opp Hand, Reveal toggle */}
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.4rem", flexWrap: "wrap" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: "0.35rem", flexWrap: "wrap" }}>
-          <strong style={{ fontSize: "0.84rem", color: "#c4b5fd" }}>✦ Spells</strong>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.25rem", flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "0.24rem", flexWrap: "wrap" }}>
+          <strong style={{ fontSize: "0.78rem", color: "#c4b5fd" }}>✦ Spells</strong>
           {view && (
             <>
-              <span className="badge badge--accent" title={`Active spell wave (1..6)`}>
+              <span className="badge badge--accent" style={{ fontSize: "0.65rem", padding: "0.04rem 0.34rem" }} title={`Active spell wave (1..6)`}>
                 W{view.wave}
               </span>
               <span
                 className="badge"
                 style={{
+                  fontSize: "0.66rem",
+                  padding: "0.04rem 0.36rem",
                   background: view.manaDebt > 0 ? "rgba(239,68,68,0.18)" : "rgba(56,189,248,0.18)",
                   color: view.manaDebt > 0 ? "#fca5a5" : "#7dd3fc",
                   border: `1px solid ${view.manaDebt > 0 ? "rgba(239,68,68,0.4)" : "rgba(56,189,248,0.35)"}`,
@@ -482,46 +484,46 @@ export function SpellPanel({
                 }}
                 title="Active player's mana available this turn"
               >
-                {view.infMana ? "∞ Mana" : `Mana ${view.mana}`}
-                {view.manaDebt > 0 && ` (debt ${view.manaDebt})`}
+                {view.infMana ? "∞M" : `${view.mana}M`}
+                {view.manaDebt > 0 && ` −${view.manaDebt}`}
               </span>
               {view.manaWellUsed && (
-                <span className="badge badge--warn" title="Mana Well already used this turn">
-                  Well used
+                <span className="badge badge--warn" style={{ fontSize: "0.64rem", padding: "0.04rem 0.32rem" }} title="Mana Well already used this turn">
+                  Well
                 </span>
               )}
               {view.repeatSpell && (
-                <span className="badge badge--ok" title="Repeat active this turn">
+                <span className="badge badge--ok" style={{ fontSize: "0.64rem", padding: "0.04rem 0.32rem" }} title="Repeat active this turn">
                   Repeat
                 </span>
               )}
               {view.manaDrains[activeSide] > 0 && (
-                <span className="badge badge--danger" title="Mana drained on your next turn">
-                  Drained −{view.manaDrains[activeSide]}
+                <span className="badge badge--danger" style={{ fontSize: "0.64rem", padding: "0.04rem 0.32rem" }} title="Mana drained on your next turn">
+                  Drain −{view.manaDrains[activeSide]}
                 </span>
               )}
             </>
           )}
         </div>
         {view && (
-          <div style={{ display: "flex", alignItems: "center", gap: "0.35rem", fontSize: "0.73rem", flexWrap: "wrap" }}>
-            <span className="badge badge--muted" title="Cards remaining in shared spell deck">
+          <div style={{ display: "flex", alignItems: "center", gap: "0.22rem", fontSize: "0.67rem", flexWrap: "wrap" }}>
+            <span className="badge badge--muted" style={{ fontSize: "0.64rem", padding: "0.04rem 0.32rem" }} title="Cards remaining in shared spell deck">
               Deck {view.deckTotal}
             </span>
-            <span className="badge badge--muted" title="Publicly spent / discarded spell cards">
+            <span className="badge badge--muted" style={{ fontSize: "0.64rem", padding: "0.04rem 0.32rem" }} title="Publicly spent / discarded spell cards">
               Disc {view.discardTotal}
             </span>
-            <span className="badge badge--muted" title={`${SIDE_NAME[oppSide]}'s spell hand size`}>
+            <span className="badge badge--muted" style={{ fontSize: "0.64rem", padding: "0.04rem 0.32rem" }} title={`${SIDE_NAME[oppSide]}'s spell hand size`}>
               Opp ✦{view.oppHandCount}
             </span>
             <button
               type="button"
               className={`btn btn--sm${reveal ? " btn--active" : " btn--subtle"}`}
-              style={{ padding: "0.08rem 0.38rem", fontSize: "0.69rem" }}
+              style={{ padding: "0.04rem 0.3rem", fontSize: "0.64rem" }}
               onClick={onToggleReveal}
               title="Toggle analysis reveal (shows opponent's hidden spell hand & deck breakdown)"
             >
-              {reveal ? "👁 Revealed" : "👁 Reveal"}
+              {reveal ? "👁" : "👁"}
             </button>
           </div>
         )}
@@ -583,26 +585,26 @@ export function SpellPanel({
       {view && view.offerPending && view.offer && (
         <div
           style={{
-            padding: "0.45rem 0.55rem",
+            padding: "0.3rem 0.42rem",
             borderRadius: "var(--radius-sm)",
             background: "rgba(167, 139, 250, 0.14)",
             border: "1px solid rgba(167, 139, 250, 0.48)",
             display: "flex",
             flexDirection: "column",
-            gap: "0.35rem",
+            gap: "0.24rem",
           }}
         >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.4rem" }}>
-            <strong style={{ fontSize: "0.78rem", color: "#ddd6fe" }}>
-              {view.offerMustPick ? "Settle Turn: Pick 1 of 2 Offered Spells" : "Offered Spells (Pick 1 to finish turn)"}
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.3rem" }}>
+            <strong style={{ fontSize: "0.72rem", color: "#ddd6fe" }}>
+              {view.offerMustPick ? "Pick 1 of 2 Offered" : "Offered (Pick 1)"}
             </strong>
             {view.manaDebt > 0 && (
-              <span className="badge badge--danger" style={{ fontSize: "0.68rem" }}>
-                Pay {view.manaDebt} mana debt before picking
+              <span className="badge badge--danger" style={{ fontSize: "0.63rem", padding: "0.02rem 0.3rem" }}>
+                Pay {view.manaDebt}M debt first
               </span>
             )}
           </div>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "0.35rem" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "0.26rem" }}>
             {view.offer.map((item, idx) => {
               const meta = spellMetaById(item.id);
               const catStyle = meta ? SPELL_CATEGORY_STYLE[meta.category] : null;
@@ -616,27 +618,32 @@ export function SpellPanel({
                   onClick={() => pickMove && onExecuteMove(pickMove)}
                   style={{
                     display: "flex",
-                    flexDirection: "column",
-                    alignItems: "flex-start",
-                    gap: "0.15rem",
-                    padding: "0.38rem 0.5rem",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "0.22rem",
+                    padding: "0.22rem 0.38rem",
                     textAlign: "left",
                     borderLeft: catStyle ? `3px solid ${catStyle.color}` : undefined,
                   }}
-                  title={meta?.description ?? item.name}
+                  title={
+                    meta
+                      ? `${meta.label} (${meta.cost}M${meta.cantrip ? ", Cantrip" : ""}${meta.duration ? ", Duration" : ""}${meta.banner ? ", Banner" : ""})\n${meta.description}`
+                      : item.name
+                  }
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", width: "100%", gap: "0.25rem" }}>
-                    <strong style={{ fontSize: "0.78rem" }}>{meta?.label ?? formatSpellName(item.name)}</strong>
-                    <span className="badge badge--muted" style={{ fontSize: "0.66rem" }}>
+                  <strong style={{ fontSize: "0.73rem", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {meta?.label ?? formatSpellName(item.name)}
+                  </strong>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 3, flex: "0 0 auto" }}>
+                    {meta?.cantrip && (
+                      <span className="badge badge--ok" style={{ fontSize: "0.58rem", padding: "0 0.22rem" }} title="Cantrip (+1 mana)">
+                        C
+                      </span>
+                    )}
+                    <span className="badge badge--muted" style={{ fontSize: "0.62rem", padding: "0 0.24rem" }}>
                       {meta ? `${meta.cost}M` : ""}
                     </span>
-                  </div>
-                  {meta && (
-                    <span style={{ fontSize: "0.69rem", opacity: 0.78, lineHeight: 1.25 }}>
-                      {meta.cantrip ? "Cantrip · " : ""}
-                      {meta.description}
-                    </span>
-                  )}
+                  </span>
                 </button>
               );
             })}
@@ -693,14 +700,14 @@ export function SpellPanel({
 
       {/* Active Player's Spell Hand */}
       {view && (
-        <div style={{ display: "flex", flexDirection: "column", gap: "0.3rem" }}>
-          <div style={{ fontSize: "0.69rem", fontWeight: 700, letterSpacing: "0.05em", textTransform: "uppercase", opacity: 0.65 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.2rem" }}>
+          <div style={{ fontSize: "0.64rem", fontWeight: 700, letterSpacing: "0.05em", textTransform: "uppercase", opacity: 0.65 }}>
             {SIDE_NAME[activeSide]} Hand ({view.myHand.reduce((s, c) => s + c.count, 0)})
           </div>
           {view.myHand.length === 0 ? (
-            <div style={{ fontSize: "0.74rem", opacity: 0.6 }}>No spells in hand.</div>
+            <div style={{ fontSize: "0.71rem", opacity: 0.6 }}>No spells in hand.</div>
           ) : (
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(9.2rem, 1fr))", gap: "0.32rem" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(7.6rem, 1fr))", gap: "0.22rem" }}>
               {view.myHand.map((item) => {
                 const meta = spellMetaById(item.id);
                 const catStyle = meta ? SPELL_CATEGORY_STYLE[meta.category] : null;
@@ -712,9 +719,10 @@ export function SpellPanel({
                     key={item.id}
                     style={{
                       display: "flex",
-                      flexDirection: "column",
-                      gap: "0.18rem",
-                      padding: "0.34rem 0.44rem",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "0.2rem",
+                      padding: "0.2rem 0.34rem",
                       borderRadius: "var(--radius-sm)",
                       background: isSelected
                         ? "rgba(192, 132, 252, 0.22)"
@@ -727,43 +735,46 @@ export function SpellPanel({
                     }}
                     title={`${meta?.label ?? item.name} (${meta?.cost ?? 0}M${meta?.cantrip ? ", Cantrip" : ""}${meta?.duration ? ", Duration" : ""}${meta?.banner ? ", Banner" : ""})\n${meta?.targetHint ?? ""}\n${meta?.description ?? ""}`}
                   >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.2rem" }}>
-                      <button
-                        type="button"
-                        disabled={!canCast || busy}
-                        onClick={() => handleCardClick(item.id, item.name)}
-                        style={{
-                          background: "none",
-                          border: "none",
-                          padding: 0,
-                          color: "inherit",
-                          font: "inherit",
-                          fontWeight: 700,
-                          fontSize: "0.76rem",
-                          textAlign: "left",
-                          cursor: canCast && !busy ? "pointer" : "default",
-                          flex: "1 1 auto",
-                        }}
-                      >
-                        {meta?.label ?? formatSpellName(item.name)}
-                        {item.count > 1 && <span style={{ opacity: 0.72, marginLeft: 3 }}>×{item.count}</span>}
-                      </button>
+                    <button
+                      type="button"
+                      disabled={!canCast || busy}
+                      onClick={() => handleCardClick(item.id, item.name)}
+                      style={{
+                        background: "none",
+                        border: "none",
+                        padding: 0,
+                        color: "inherit",
+                        font: "inherit",
+                        fontWeight: 700,
+                        fontSize: "0.73rem",
+                        textAlign: "left",
+                        cursor: canCast && !busy ? "pointer" : "default",
+                        flex: "1 1 auto",
+                        minWidth: 0,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {meta?.label ?? formatSpellName(item.name)}
+                      {item.count > 1 && <span style={{ opacity: 0.72, marginLeft: 3 }}>×{item.count}</span>}
+                    </button>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 2, flex: "0 0 auto" }}>
+                      {meta?.cantrip && (
+                        <span className="badge badge--ok" style={{ fontSize: "0.58rem", padding: "0 0.2rem" }} title="Cantrip (+1 mana)">
+                          C
+                        </span>
+                      )}
                       <span
                         className="badge"
                         style={{
-                          fontSize: "0.64rem",
-                          padding: "0 0.28rem",
+                          fontSize: "0.61rem",
+                          padding: "0 0.24rem",
                           background: (meta?.cost ?? 0) > 0 ? "rgba(56,189,248,0.18)" : "rgba(148,163,184,0.16)",
                           color: (meta?.cost ?? 0) > 0 ? "#7dd3fc" : "var(--text-muted)",
                         }}
                       >
                         {meta?.cost ?? 0}M
-                      </span>
-                    </div>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.25rem", fontSize: "0.66rem" }}>
-                      <span style={{ opacity: 0.72, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {meta?.cantrip ? "Cantrip · " : ""}
-                        {meta?.targetHint ?? ""}
                       </span>
                       {discardMv && (
                         <button
@@ -774,13 +785,13 @@ export function SpellPanel({
                             onSelect(null);
                             onExecuteMove(discardMv);
                           }}
-                          style={{ padding: "0 0.28rem", fontSize: "0.63rem", flex: "0 0 auto" }}
+                          style={{ padding: "0 0.22rem", fontSize: "0.6rem", flex: "0 0 auto" }}
                           title={`Discard ${meta?.label ?? item.name} for +1 mana`}
                         >
-                          −✦ +1M
+                          +1M
                         </button>
                       )}
-                    </div>
+                    </span>
                   </div>
                 );
               })}

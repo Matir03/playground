@@ -1,22 +1,21 @@
-/** The game record, rendered as a clickable tree of whole turns.
+/** The game record, rendered as a clickable tree of whole turns grouped by
+ *  action type, with an interactive mini-board preview alongside it.
  *
  * Grouped by turn rather than by ply. A Minions turn is a sequence of actions —
- * several moves, some attacks, a buy, a spawn, an end — so a flat ply list is
- * unreadable and hides the only boundary that matters: whose turn it was and
- * what the whole turn amounted to.
+ * spells, moves, attacks, buys, spawns, and offer picks — so a flat ply list is
+ * hard to scan and hides the boundary that matters: whose turn it was and what
+ * the whole turn amounted to.
  *
- * The turn is also the unit you select. Its actions are listed inside one chip
- * that goes to the position after the turn; the positions between its actions
- * are not offered, because nothing — search, nets, analyser — is ever asked
- * about a half-played turn. See `isBoundary` in history.ts.
- *
- * Variations hang under the turn they branch from, indented with a rule. The
- * main line is always the first child, so promoting a variation is what makes
- * it "what happened" — nothing else in the record distinguishes them.
+ * Hovering any turn in the record previews that turn (with move/attack diff and
+ * spell target/arrow overlays) on the mini-board alongside the list; clicking
+ * jumps straight to that position.
  */
 
-import { memo, useLayoutEffect, useRef } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { tryDecodeBoard } from "./boardModel";
 import { type HNode, type History, type TurnInfo, isBoundary, moveLabel, node, tipOf } from "./history";
+import { formatSpellName, spellMetaById } from "./spells";
+import { TurnBoard } from "./TurnBoard";
 
 export interface LiveTurnDraft {
   turn: number;
@@ -51,45 +50,171 @@ export interface MoveListProps {
   embedded?: boolean;
   /** Fill the remaining vertical space of a fixed-height flex parent. */
   fill?: boolean;
+  /** Show an interactive mini-board preview alongside the turn list. */
+  showMiniBoard?: boolean;
+  /** Mirror live board flip on the mini-board preview. */
+  flipped?: boolean;
+  /** Mirror live board stat badges on the mini-board preview. */
+  showStats?: boolean;
 }
 
 const MAIN_ACCENT = "var(--accent)";
 const VAR_ACCENT = "#a78bfa";
 
-const CHIP: React.CSSProperties = {
-  font: "inherit",
-  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-  fontSize: "0.77rem",
-  padding: "2px 6px",
-  border: "1px solid transparent",
-  borderRadius: 4,
-  background: "none",
-  cursor: "pointer",
-  color: "var(--text)",
-  lineHeight: 1.4,
-  textAlign: "left",
-  display: "inline-flex",
-  flexWrap: "wrap",
-  alignItems: "baseline",
-  columnGap: "0.48rem",
-  rowGap: "0.1rem",
-  minWidth: 0,
-  flex: "1 1 auto",
+type ActionBucketKey = "spells" | "combat" | "moves" | "shop" | "settle";
+
+interface DisplayToken {
+  raw: string;
+  text: string;
+  bucket: ActionBucketKey;
+  kind?: "cast" | "discard" | "terrain" | "pick" | "exile" | "other";
+}
+
+interface ActionGroup {
+  key: ActionBucketKey;
+  glyph: string;
+  label: string;
+  tokens: DisplayToken[];
+}
+
+const GROUP_META: Record<ActionBucketKey, { glyph: string; label: string; color: string }> = {
+  spells: { glyph: "✦", label: "Spells", color: "#c4b5fd" },
+  moves: { glyph: "→", label: "Moves", color: "#93c5fd" },
+  combat: { glyph: "⚔", label: "Combat", color: "#fca5a5" },
+  shop: { glyph: "+", label: "Shop & Spawns", color: "#86efac" },
+  settle: { glyph: "◆", label: "Settle & Picks", color: "#fde68a" },
 };
 
-function tokenColor(tok: string, here: boolean): string | undefined {
-  if (here) return undefined;
-  if (tok.startsWith("✦") || tok.startsWith("cast")) return "#c4b5fd";
-  if (tok.startsWith("−✦") || tok.startsWith("discard")) return "#f9a8d4";
-  if (tok.startsWith("⛰") || tok.startsWith("terrain") || tok.startsWith("spawn_terrain")) return "#5eead4";
-  if (tok.startsWith("pick_spell") || tok.startsWith("pick ")) return "#fde68a";
-  return undefined;
+const BUCKET_ORDER: readonly ActionBucketKey[] = ["spells", "moves", "combat", "shop", "settle"];
+
+function prettySpellId(rawId: string): string {
+  const slug = rawId.trim().toLowerCase();
+  return formatSpellName(slug);
 }
+
+/** Resolve raw token text (including spell names & offered-spell picks from pre-move state)
+ *  and classify it into its action-type bucket. */
+function classifyToken(raw: string, prevNode?: HNode | null): DisplayToken {
+  const tok = raw.trim();
+  // Offered spell pick: `pick_spell 0` or `pick_spell 0 (shield)` -> `✦+Shield`
+  const pickSpell = /^pick_spell\s+(\d+)(?:\s*\(([a-z_]+)\))?$/i.exec(tok);
+  if (pickSpell) {
+    const idx = Number(pickSpell[1]);
+    let spName = pickSpell[2] ? prettySpellId(pickSpell[2]) : null;
+    if (!spName && prevNode) {
+      const prevBoard = tryDecodeBoard(prevNode.state.payload);
+      const offeredId = prevBoard?.spells?.offered?.[idx];
+      if (offeredId !== undefined) {
+        spName = spellMetaById(offeredId)?.label ?? formatSpellName(spellMetaById(offeredId)?.name ?? `spell_${offeredId}`);
+      }
+    }
+    return {
+      raw: tok,
+      text: spName ? `+${spName}` : `pick #${idx + 1}`,
+      bucket: "settle",
+      kind: "pick",
+    };
+  }
+  // Voluntary spell discard: `−✦fester` / `discard fester`
+  if (tok.startsWith("−✦") || tok.startsWith("-✦")) {
+    return { raw: tok, text: `−${prettySpellId(tok.slice(2))}`, bucket: "spells", kind: "discard" };
+  }
+  if (tok.startsWith("discard ")) {
+    return { raw: tok, text: `−${prettySpellId(tok.slice(8))}`, bucket: "spells", kind: "discard" };
+  }
+  // Native terrain spawn: `⛰firestorm@c2→d3` / `spawn_terrain firestorm c2 d3` / `terrain firestorm@c2→d3`
+  if (tok.startsWith("⛰")) {
+    const body = tok.slice(1);
+    const at = body.indexOf("@");
+    const text = at > 0 ? `⛰${prettySpellId(body.slice(0, at))} ${body.slice(at + 1)}` : tok;
+    return { raw: tok, text, bucket: "spells", kind: "terrain" };
+  }
+  if (tok.startsWith("spawn_terrain ") || tok.startsWith("terrain ")) {
+    const rest = tok.replace(/^(?:spawn_terrain|terrain)\s+/, "");
+    const parts = rest.split(/\s+/);
+    const text = parts.length >= 3 ? `⛰${prettySpellId(parts[0])} ${parts[1]}→${parts[2]}` : `⛰${rest}`;
+    return { raw: tok, text, bucket: "spells", kind: "terrain" };
+  }
+  // Cast spell: `✦shield@c2`, `✦reposition@c2→d3`, `✦wild_card@e4→damage`, `✦mana_well`, or `cast ...`
+  if (tok.startsWith("✦")) {
+    const body = tok.slice(1);
+    const at = body.indexOf("@");
+    if (at > 0) {
+      const sp = prettySpellId(body.slice(0, at));
+      const arg = body.slice(at + 1).replace("→damage", " dmg").replace("→unsummon", " uns");
+      return { raw: tok, text: `${sp} ${arg}`, bucket: "spells", kind: "cast" };
+    }
+    return { raw: tok, text: prettySpellId(body), bucket: "spells", kind: "cast" };
+  }
+  if (/^cast[23]?\s+/.test(tok)) {
+    const rest = tok.replace(/^cast[23]?\s+/, "");
+    const [spRaw, ...args] = rest.split(/\s+/);
+    const sp = prettySpellId(spRaw ?? rest);
+    return { raw: tok, text: args.length ? `${sp} ${args.join("→")}` : sp, bucket: "spells", kind: "cast" };
+  }
+  // Necro pick / resign / pass
+  if (tok.startsWith("pick ") || tok.startsWith("pick_necro ")) {
+    return { raw: tok, text: tok.replace(/^pick_necro\s+/, "necro "), bucket: "settle", kind: "pick" };
+  }
+  if (tok === "pass" || tok === "resign" || tok === "…") {
+    return { raw: tok, text: tok, bucket: "settle", kind: "other" };
+  }
+  // Shop buys (`+K`, `buy skeleton`) & spawns (`K@b1`, `spawn skeleton b1`)
+  if (tok.startsWith("+") || tok.startsWith("buy ") || /^[A-Z]@[a-j]\d$/i.test(tok) || tok.startsWith("spawn ")) {
+    return { raw: tok, text: tok, bucket: "shop", kind: "other" };
+  }
+  // Combat: attacks (`c2×d3`, `c2✕d3`, `attack ...`) & exiles (`✕c2`, `exile ...`)
+  if (tok.includes("×") || tok.includes("✕") || tok.startsWith("attack ") || tok.startsWith("exile ")) {
+    return {
+      raw: tok,
+      text: tok,
+      bucket: "combat",
+      kind: tok.startsWith("✕") || tok.startsWith("exile ") ? "exile" : "other",
+    };
+  }
+  // Moves (`c2–d3`, `Zc2→d3`, `move ...`) & cycles (`(a0 b0)`)
+  if (tok.includes("–") || tok.includes("→") || tok.includes("->") || tok.startsWith("(") || tok.startsWith("move ") || tok.startsWith("cycle ")) {
+    return { raw: tok, text: tok, bucket: "moves", kind: "other" };
+  }
+  return { raw: tok, text: tok, bucket: "settle", kind: "other" };
+}
+
+function groupTokens(tokens: DisplayToken[]): ActionGroup[] {
+  const map = new Map<ActionBucketKey, DisplayToken[]>();
+  for (const t of tokens) {
+    const arr = map.get(t.bucket);
+    if (arr) arr.push(t);
+    else map.set(t.bucket, [t]);
+  }
+  const groups: ActionGroup[] = [];
+  for (const key of BUCKET_ORDER) {
+    const arr = map.get(key);
+    if (arr && arr.length > 0) {
+      groups.push({ key, glyph: GROUP_META[key].glyph, label: GROUP_META[key].label, tokens: arr });
+    }
+  }
+  return groups;
+}
+
+function tokenStyleColor(tok: DisplayToken, here: boolean): string | undefined {
+  if (here) {
+    if (tok.kind === "discard") return "#fbcfe8";
+    if (tok.kind === "terrain") return "#99f6e4";
+    if (tok.bucket === "spells") return "#ede9fe";
+    return "#fff";
+  }
+  if (tok.kind === "discard") return "#f9a8d4";
+  if (tok.kind === "terrain") return "#5eead4";
+  return GROUP_META[tok.bucket].color;
+}
+
 interface Block {
   turn: number;
   side: number;
   /** True when this block is Phase B (fresh post-reset board within the same turn). */
   postReset: boolean;
+  /** Node immediately preceding this turn (for diff & offered-spell lookup). */
+  beforeId: number;
   nodes: HNode[];
   /** Starts partway through a turn: a variation that shares the turn's first
    *  actions with the line it branched from. */
@@ -107,17 +232,14 @@ function blocksFrom(hist: History, startId: number, info: MoveListProps["info"],
     const child = node(hist, next);
     if (!child) break;
     const last = out[out.length - 1];
-    // A new turn starts exactly where the position it is played from is a
-    // boundary, so the blocks and the selectable positions cannot disagree.
     if (last && !isBoundary(hist, cur.id, info)) last.nodes.push(child);
     else {
-      // Labelled by the position the turn was played *from*: it belongs to
-      // the side that was to move before it, not the side to move after.
       const { turn, side, postResetSameTurn } = info(cur.state);
       out.push({
         turn,
         side,
         postReset: !!postResetSameTurn,
+        beforeId: cur.id,
         nodes: [child],
         partial: !isBoundary(hist, cur.id, info),
       });
@@ -128,18 +250,55 @@ function blocksFrom(hist: History, startId: number, info: MoveListProps["info"],
   return out;
 }
 
-/** A turn's individual action tokens, omitting phase ends (`end`). */
-function turnParts(b: Block, done: boolean): string[] {
-  const raw = b.nodes
-    .filter((n) => !(n.kind === "move" && n.move?.[0] === 4))
-    .flatMap((n) => {
-      const s = moveLabel(n.move, n);
-      return n.kind === "turn" ? s.split(/\s{2,}/).filter(Boolean) : [s];
-    });
-  const tokens = raw.length ? raw : done ? ["pass"] : [];
-  const out = b.partial ? ["…", ...tokens] : [...tokens];
-  if (!done) out.push("…");
-  return out;
+/** Collect every block across the entire history tree (indexed by every node id in the block)
+ *  so hovering or selecting any turn immediately resolves its pre-turn & post-turn states. */
+function indexAllBlocks(hist: History, info: TurnInfo): Map<number, Block> {
+  const byNodeId = new Map<number, Block>();
+  const walk = (startId: number, first?: number) => {
+    const blocks = blocksFrom(hist, startId, info, first);
+    for (const b of blocks) {
+      for (const n of b.nodes) byNodeId.set(n.id, b);
+    }
+    for (const b of blocks) {
+      for (const n of b.nodes) {
+        const parent = n.parent !== null ? node(hist, n.parent) : undefined;
+        if (!parent || parent.children.length < 2 || parent.children[0] !== n.id) continue;
+        for (const vid of parent.children.slice(1)) {
+          walk(parent.id, vid);
+        }
+      }
+    }
+  };
+  walk(hist.root);
+  return byNodeId;
+}
+
+/** A turn's classified action tokens, omitting phase ends (`end`). */
+function blockTokens(hist: History, b: Block, done: boolean): { tokens: DisplayToken[]; rawLabels: string[] } {
+  const tokens: DisplayToken[] = [];
+  const rawLabels: string[] = [];
+  if (b.partial) tokens.push({ raw: "…", text: "…", bucket: "settle", kind: "other" });
+  for (const n of b.nodes) {
+    if (n.kind === "move" && n.move?.[0] === 4) continue;
+    const prevNode = n.parent !== null ? node(hist, n.parent) : null;
+    const s = moveLabel(n.move, n);
+    if (n.kind === "turn") {
+      rawLabels.push(s);
+      for (const part of s.split(/\s{2,}/).filter(Boolean)) {
+        tokens.push(classifyToken(part, prevNode));
+      }
+    } else {
+      rawLabels.push(s);
+      tokens.push(classifyToken(s, prevNode));
+    }
+  }
+  if (tokens.length === 0 && done) {
+    tokens.push({ raw: "pass", text: "pass", bucket: "settle", kind: "other" });
+  }
+  if (!done) {
+    tokens.push({ raw: "…", text: "…", bucket: "settle", kind: "other" });
+  }
+  return { tokens, rawLabels };
 }
 
 function Line({
@@ -147,11 +306,15 @@ function Line({
   first,
   depth,
   p,
+  hoveredId,
+  onHover,
 }: {
   startId: number;
   first?: number;
   depth: number;
   p: MoveListProps;
+  hoveredId: number | null;
+  onHover: (id: number | null) => void;
 }) {
   const blocks = blocksFrom(p.hist, startId, p.info, first);
   if (!blocks.length) return null;
@@ -167,23 +330,17 @@ function Line({
           return null;
         }
         const here = b.nodes.some((n) => n.id === p.hist.current);
-        const tokens = turnParts(b, done);
+        const hovered = hoveredId === end.id;
+        const { tokens } = blockTokens(p.hist, b, done);
+        const groups = groupTokens(tokens);
+        const hasSpells = groups.some((g) => g.key === "spells");
         return (
           <div
             key={`${b.turn}:${b.side}:${b.nodes[0].id}`}
-            style={{ display: "flex", gap: 6, alignItems: "baseline", padding: "1px 0" }}
+            className={`move-list-row${here ? " move-list-row--here" : ""}${hovered ? " move-list-row--hover" : ""}${hasSpells ? " move-list-row--spell" : ""}`}
           >
             <span
-              style={{
-                flex: "0 0 auto",
-                minWidth: "2.9rem",
-                fontFamily: "ui-monospace, monospace",
-                fontVariantNumeric: "tabular-nums",
-                fontSize: "0.72rem",
-                color: "var(--text-muted)",
-                textAlign: "right",
-                whiteSpace: "nowrap",
-              }}
+              className="move-list-turn-num"
               title={b.postReset ? `Turn ${b.turn} (post-reset continuation)` : `Turn ${b.turn}`}
             >
               T{b.turn}
@@ -195,31 +352,50 @@ function Line({
               data-current={here || undefined}
               aria-current={here ? "step" : undefined}
               onClick={() => p.onGoto(end.id)}
+              onMouseEnter={() => onHover(end.id)}
+              onFocus={() => onHover(end.id)}
+              className="move-list-turn-btn"
               style={{
-                ...CHIP,
-                background: here ? accent : "none",
+                background: here ? accent : hovered ? "rgba(96, 165, 250, 0.14)" : undefined,
+                borderColor: here ? "transparent" : hovered ? "rgba(96, 165, 250, 0.45)" : undefined,
                 color: here ? "#fff" : depth > 0 ? VAR_ACCENT : "var(--text)",
                 fontWeight: here ? 600 : 400,
                 fontStyle: done ? "normal" : "italic",
               }}
               title={
                 done
-                  ? "go to the position after this turn"
-                  : "this turn is still being played — the position the game is in"
+                  ? "Hover to preview on mini-board · Click to jump to the position after this turn"
+                  : "Turn in progress — click to jump to current live position"
               }
             >
-              {tokens.map((tok, i) => (
-                <span key={i} style={{ whiteSpace: "nowrap", color: tokenColor(tok, here) }}>
-                  {tok}
-                </span>
-              ))}
+              <span className="move-list-turn-groups">
+                {groups.map((g) => (
+                  <span key={g.key} className={`move-list-group move-list-group--${g.key}`} title={g.label}>
+                    <span
+                      className="move-list-group-tag"
+                      style={{ color: here ? "rgba(255,255,255,0.82)" : GROUP_META[g.key].color }}
+                      aria-label={g.label}
+                    >
+                      {g.glyph}
+                    </span>
+                    <span className="move-list-group-tokens">
+                      {g.tokens.map((tok, i) => (
+                        <span
+                          key={i}
+                          className={tok.bucket === "spells" ? "move-list-tok move-list-tok--spell" : "move-list-tok"}
+                          style={{ color: tokenStyleColor(tok, here) }}
+                        >
+                          {tok.text}
+                        </span>
+                      ))}
+                    </span>
+                  </span>
+                ))}
+              </span>
             </button>
           </div>
         );
       })}
-      {/* Branches, emitted after the line they leave so the main line reads
-          uninterrupted. Each is rendered from its branch point, down its own
-          child. */}
       {blocks.flatMap((b) =>
         b.nodes.flatMap((n) => {
           const parent = node(p.hist, n.parent!);
@@ -228,19 +404,17 @@ function Line({
             <div
               key={vid}
               style={{
-                // One shorthand: a `margin` after `marginLeft` used to reset the
-                // indent to 0, so every variation sat flush with the main line.
-                margin: `2px 0 4px ${12 + depth * 8}px`,
-                paddingLeft: 8,
+                margin: `2px 0 4px ${10 + depth * 8}px`,
+                paddingLeft: 7,
                 borderLeft: "2px solid rgba(124,58,237,0.35)",
               }}
             >
-              <Line startId={parent.id} first={vid} depth={depth + 1} p={p} />
-              <div style={{ display: "flex", gap: 4, paddingLeft: "2.9rem" }}>
+              <Line startId={parent.id} first={vid} depth={depth + 1} p={p} hoveredId={hoveredId} onHover={onHover} />
+              <div style={{ display: "flex", gap: 4, paddingLeft: "2.5rem" }}>
                 <button
                   type="button"
                   onClick={() => p.onPromote(vid)}
-                  style={{ ...CHIP, color: "var(--text-muted)", fontSize: "0.68rem" }}
+                  className="move-list-var-btn"
                   title="make this the main line"
                 >
                   ↑main
@@ -248,7 +422,7 @@ function Line({
                 <button
                   type="button"
                   onClick={() => p.onDrop(vid)}
-                  style={{ ...CHIP, color: "var(--danger)", fontSize: "0.68rem" }}
+                  className="move-list-var-btn move-list-var-btn--danger"
                   title="delete this variation"
                 >
                   ✕
@@ -269,10 +443,8 @@ export const MoveList = memo(function MoveList(props: MoveListProps) {
   const hasLiveTurn = !!liveTurn && liveTurn.parts.length > 0;
   const empty = (node(hist, hist.root)?.children.length ?? 0) === 0;
   const boxRef = useRef<HTMLDivElement>(null);
+  const [hoveredId, setHoveredId] = useState<number | null>(null);
 
-  // Keep the current/latest turn's chip in view as moves are played or the
-  // record is walked. Scrolls the list itself rather than calling
-  // `scrollIntoView`, which could scroll the page.
   useLayoutEffect(() => {
     const box = boxRef.current;
     if (!box) return;
@@ -290,7 +462,6 @@ export const MoveList = memo(function MoveList(props: MoveListProps) {
     const b = box.getBoundingClientRect();
     const r = el.getBoundingClientRect();
     if (atLineTip) {
-      // Anchor the latest move near the bottom so the last ~k moves stay visible.
       const delta = r.bottom - b.bottom + 8;
       if (delta > 0 || r.top < b.top) box.scrollTop += delta;
     } else if (r.top < b.top) {
@@ -302,6 +473,7 @@ export const MoveList = memo(function MoveList(props: MoveListProps) {
 
   const embedded = props.embedded ?? false;
   const fill = props.fill ?? false;
+  const showMiniBoard = props.showMiniBoard ?? false;
   const rootBlocks = empty ? [] : blocksFrom(hist, hist.root, props.info);
   const hasVisibleHistory =
     rootBlocks.some((b) => {
@@ -310,26 +482,48 @@ export const MoveList = memo(function MoveList(props: MoveListProps) {
       return done || liveTurn?.histNodeId === undefined || !b.nodes.some((n) => n.id === liveTurn.histNodeId);
     });
 
-  return (
-    <div
-      className={fill ? "move-list-container move-list-container--fill" : "move-list-container"}
-      style={{
-        border: "1px solid var(--border)",
-        borderRadius: embedded ? "var(--radius-sm)" : "var(--radius-md)",
-        ...(fill
-          ? { flex: "1 1 0", minHeight: 0, ...(props.maxHeight !== undefined ? { maxHeight: props.maxHeight } : null) }
-          : { maxHeight: props.maxHeight ?? 300 }),
-        background: embedded ? "var(--surface-subtle)" : "var(--surface)",
-        color: "var(--text)",
-        boxShadow: embedded ? undefined : "var(--shadow-sm)",
-      }}
-    >
+  const blockIndex = useMemo(() => (showMiniBoard ? indexAllBlocks(hist, props.info) : null), [showMiniBoard, hist, props.info]);
+
+  // Resolve the turn shown in the mini-board: hovered turn if hovering, else current turn.
+  const preview = useMemo(() => {
+    if (!showMiniBoard) return null;
+    const targetId = hoveredId !== null && hist.nodes.has(hoveredId) ? hoveredId : hist.current;
+    const targetNode = node(hist, targetId) ?? node(hist, hist.root);
+    if (!targetNode) return null;
+    const blk = targetId === hist.root ? undefined : blockIndex?.get(targetId);
+    const endNode = blk ? blk.nodes[blk.nodes.length - 1] : targetNode;
+    const beforeNode = blk ? node(hist, blk.beforeId) : undefined;
+    const done = blk ? isBoundary(hist, endNode.id, props.info) : true;
+    const parsed = blk ? blockTokens(hist, blk, done) : null;
+    const spellTokens = parsed ? parsed.tokens.filter((t) => t.bucket === "spells" || t.kind === "pick") : [];
+    return {
+      id: endNode.id,
+      isStart: !blk,
+      isHover: hoveredId !== null && hoveredId === endNode.id && hoveredId !== hist.current,
+      turn: blk?.turn ?? 0,
+      side: blk?.side ?? 0,
+      postReset: blk?.postReset ?? false,
+      pos: endNode.state.payload,
+      prevPos: beforeNode?.state.payload ?? null,
+      labels: parsed?.rawLabels ?? [],
+      spellTokens,
+    };
+  }, [showMiniBoard, hoveredId, hist, blockIndex, props.info]);
+
+  const liveGroups = useMemo(() => {
+    if (!hasLiveTurn || !liveTurn) return [];
+    return groupTokens(liveTurn.parts.map((tok) => classifyToken(tok)));
+  }, [hasLiveTurn, liveTurn]);
+
+  const listBody = (
+    <div className="move-list-pane">
       {(hasVisibleHistory || !hasLiveTurn || !!props.openingChip) && (
         <div
           ref={boxRef}
           className="move-list-scroll"
+          onMouseLeave={() => setHoveredId(null)}
           style={{
-            padding: embedded ? "0.3rem 0.45rem" : "0.45rem 0.6rem",
+            padding: embedded ? "0.28rem 0.36rem" : "0.45rem 0.6rem",
             flex: "1 1 0",
             minHeight: 0,
             overflowY: "auto",
@@ -342,12 +536,33 @@ export const MoveList = memo(function MoveList(props: MoveListProps) {
               <span className="move-list-opening-text">{props.openingChip.text}</span>
             </div>
           )}
+          {!empty && (
+            <div className={`move-list-row${hist.current === hist.root ? " move-list-row--here" : ""}`}>
+              <span className="move-list-turn-num">T0</span>
+              <button
+                type="button"
+                data-current={hist.current === hist.root || undefined}
+                onClick={() => props.onGoto(hist.root)}
+                onMouseEnter={() => setHoveredId(hist.root)}
+                onFocus={() => setHoveredId(hist.root)}
+                className="move-list-turn-btn"
+                style={{
+                  background: hist.current === hist.root ? MAIN_ACCENT : hoveredId === hist.root ? "rgba(96, 165, 250, 0.14)" : undefined,
+                  color: hist.current === hist.root ? "#fff" : "var(--text-muted)",
+                  fontWeight: hist.current === hist.root ? 600 : 400,
+                }}
+                title="Jump to initial Turn 0 opening position"
+              >
+                Start position
+              </button>
+            </div>
+          )}
           {empty && !hasLiveTurn ? (
-            <div style={{ color: "var(--text-muted)", fontSize: "0.78rem", padding: "2px 4px" }}>
+            <div style={{ color: "var(--text-muted)", fontSize: "0.76rem", padding: "2px 4px" }}>
               No moves yet
             </div>
           ) : (
-            <Line startId={hist.root} depth={0} p={props} />
+            <Line startId={hist.root} depth={0} p={props} hoveredId={hoveredId} onHover={setHoveredId} />
           )}
         </div>
       )}
@@ -357,32 +572,98 @@ export const MoveList = memo(function MoveList(props: MoveListProps) {
           aria-live="polite"
           title={`Turn ${liveTurn.turn} in progress`}
         >
-          <span
-            style={{
-              flex: "0 0 auto",
-              minWidth: "2.9rem",
-              fontFamily: "ui-monospace, monospace",
-              fontVariantNumeric: "tabular-nums",
-              fontSize: "0.72rem",
-              color: "var(--text)",
-              fontWeight: 700,
-              textAlign: "right",
-              whiteSpace: "nowrap",
-            }}
-          >
+          <span className="move-list-turn-num" style={{ color: "var(--text)", fontWeight: 700 }}>
             T{liveTurn.turn}{" "}
             <span style={{ color: props.sideFill[liveTurn.side], fontWeight: 700 }}>●</span>
           </span>
-          <div className="move-list-live-tokens">
-            {liveTurn.parts.map((tok, i) => (
-              <span key={i} className="move-list-live-token">
-                {tok}
+          <div className="move-list-turn-groups">
+            {liveGroups.map((g) => (
+              <span key={g.key} className={`move-list-group move-list-group--${g.key}`} title={g.label}>
+                <span className="move-list-group-tag" style={{ color: GROUP_META[g.key].color }}>
+                  {g.glyph}
+                </span>
+                <span className="move-list-group-tokens">
+                  {g.tokens.map((tok, i) => (
+                    <span
+                      key={i}
+                      className={tok.bucket === "spells" ? "move-list-tok move-list-tok--spell" : "move-list-tok"}
+                      style={{ color: tokenStyleColor(tok, false) }}
+                    >
+                      {tok.text}
+                    </span>
+                  ))}
+                </span>
               </span>
             ))}
-            <span className="move-list-live-ellipsis" aria-hidden>
-              …
-            </span>
           </div>
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <div
+      className={`${fill ? "move-list-container move-list-container--fill" : "move-list-container"}${showMiniBoard ? " move-list-container--split" : ""}`}
+      style={{
+        border: "1px solid var(--border)",
+        borderRadius: embedded ? "var(--radius-sm)" : "var(--radius-md)",
+        ...(fill
+          ? { flex: "1 1 0", minHeight: 0, ...(props.maxHeight !== undefined ? { maxHeight: props.maxHeight } : null) }
+          : { maxHeight: props.maxHeight ?? 300 }),
+        background: embedded ? "var(--surface-subtle)" : "var(--surface)",
+        color: "var(--text)",
+        boxShadow: embedded ? undefined : "var(--shadow-sm)",
+      }}
+    >
+      {listBody}
+      {showMiniBoard && preview && (
+        <div className="move-list-preview">
+          <div className="move-list-preview-header">
+            <span className="move-list-preview-title">
+              {preview.isStart ? (
+                "Start (T0)"
+              ) : (
+                <>
+                  T{preview.turn}
+                  {preview.postReset ? "↺" : ""}{" "}
+                  <span style={{ color: props.sideFill[preview.side] }}>●</span>{" "}
+                  {preview.side === 0 ? "Yellow" : "Blue"}
+                </>
+              )}
+            </span>
+            {preview.isHover ? (
+              <span className="move-list-preview-badge move-list-preview-badge--hover">preview</span>
+            ) : (
+              <span className="move-list-preview-badge">current</span>
+            )}
+          </div>
+          <div
+            className="move-list-preview-board"
+            onClick={() => props.onGoto(preview.id)}
+            title="Click mini-board to jump to this turn"
+          >
+            <TurnBoard
+              pos={preview.pos}
+              prevPos={preview.prevPos}
+              label={preview.labels}
+              flipped={props.flipped}
+              showStats={props.showStats}
+              compact
+            />
+          </div>
+          {preview.spellTokens.length > 0 && (
+            <div className="move-list-preview-spells" title="Spells & picks played on this turn">
+              {preview.spellTokens.map((tok, i) => (
+                <span
+                  key={i}
+                  className="move-list-preview-spell-chip"
+                  style={{ color: tokenStyleColor(tok, false) }}
+                >
+                  {tok.kind === "pick" ? `◆ ${tok.text}` : tok.kind === "terrain" ? tok.text : `✦ ${tok.text}`}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>

@@ -619,6 +619,24 @@ export interface MinionsTopBarProps {
   statusBadge?: ReactNode;
 }
 
+function overlayMapOnDecodedBoard(
+  base: DecodedBoard,
+  mapId: string,
+): DecodedBoard {
+  const spec = base.spec;
+  const mapped =
+    mapId === "random"
+      ? initialRandomMapBoard(spec, { withWater: true, turnCap: base.turnCap, pointsToWin: base.pointsToWin })
+      : mapId === "default"
+        ? initialBoard(spec, { turnCap: base.turnCap, pointsToWin: base.pointsToWin })
+        : initialStandardMapBoard(spec, mapId, { turnCap: base.turnCap, pointsToWin: base.pointsToWin });
+  return {
+    ...base,
+    isGraveyard: mapped.isGraveyard,
+    isWater: mapped.isWater,
+  };
+}
+
 export function MinionsBoard({
   client,
   topBar,
@@ -1315,11 +1333,17 @@ export function MinionsBoard({
     const ac = new AbortController();
     const bootClassic = () => {
       if (ac.signal.aborted) return;
-      void newGame(null, {
-        defaultTurnCap: selectedTurnCapRef.current,
-        defaultPointsToWin: selectedPointsToWinRef.current,
-        defaultBid: fixedBidRef.current,
-        openingGold: { mode: "fixed", bid: fixedBidRef.current },
+      const bid = Math.round(clampBid(fixedBidRef.current, BID_MIN, BID_MAX));
+      const rnd = withStartingBid(
+        initialRandomMapBoard(getBoardSpec(DEFAULT_N), {
+          withWater: true,
+          turnCap: selectedTurnCapRef.current,
+          pointsToWin: selectedPointsToWinRef.current,
+        }),
+        bid,
+      );
+      void newGame(bytesToHex(encodeBoard(rnd)), {
+        openingGold: { mode: "fixed", bid },
       });
     };
     fetch("/latapi/config", { cache: "no-store", signal: ac.signal })
@@ -1352,7 +1376,9 @@ export function MinionsBoard({
         const data = (await r.json()) as NewGameApiResponse & { error?: string };
         if (ac.signal.aborted) return;
         if (r.ok && data.state) {
-          void newGame(data.state, { openingGold: { mode: "fixed", bid } });
+          const decoded = tryDecodeBoard(data.state);
+          const hex = decoded ? bytesToHex(encodeBoard(overlayMapOnDecodedBoard(decoded, "random"))) : data.state;
+          void newGame(hex, { openingGold: { mode: "fixed", bid } });
         } else {
           bootClassic();
         }
@@ -3805,10 +3831,16 @@ export function MinionsBoard({
       !deepLinkStateHex
     ) {
       if (clamped > 0 && latticeAvail) {
-        void startSpellGame({ wave: clamped });
+        void startSpellGame({ wave: clamped, map: "random" });
       } else if (clamped === 0 && d.spellsEnabled) {
         const n = d?.n ?? DEFAULT_N;
-        startMapWithGold(initialBoard(getBoardSpec(n), { turnCap: selectedTurnCap, pointsToWin: selectedPointsToWin }));
+        startMapWithGold(
+          initialRandomMapBoard(getBoardSpec(n), {
+            withWater: true,
+            turnCap: selectedTurnCap,
+            pointsToWin: selectedPointsToWin,
+          }),
+        );
       }
     }
   };
@@ -3822,9 +3854,10 @@ export function MinionsBoard({
       void fetch(`/latapi/config?spells_det_k=${clamped}`).catch(() => {});
     }
   };
-  const startSpellGame = async (opts?: { roster?: string; wave?: number }) => {
+  const startSpellGame = async (opts?: { roster?: string; wave?: number; map?: string }) => {
     const bid = Math.round(clampBid(fixedBidRef.current, bidConfig.bidMin, bidConfig.bidMax));
     const wave = opts?.wave ?? spellsWave;
+    const mapId = opts?.map ?? "random";
     const q = new URLSearchParams({
       spells_wave: String(wave),
       bid: String(bid),
@@ -3839,20 +3872,18 @@ export function MinionsBoard({
       const data = (await r.json()) as NewGameApiResponse & { error?: string };
       if (!r.ok || !data.state) throw new Error(data.error ?? `HTTP ${r.status}`);
       if (tcOn) resetClock();
-      void newGame(data.state, { openingGold: { mode: "fixed", bid } });
+      const decoded = tryDecodeBoard(data.state);
+      const hex = decoded ? bytesToHex(encodeBoard(overlayMapOnDecodedBoard(decoded, mapId))) : data.state;
+      void newGame(hex, { openingGold: { mode: "fixed", bid } });
     } catch (e) {
       setError(`Failed to start spell game: ${errText(e)}`);
     }
   };
   const restart = () => {
     if (spellsWave > 0 && latticeAvail) {
-      void startSpellGame();
+      void startSpellGame({ map: "random" });
       return;
     }
-    const n = d?.n ?? DEFAULT_N;
-    startMapWithGold(initialBoard(getBoardSpec(n), { turnCap: selectedTurnCap, pointsToWin: selectedPointsToWin }));
-  };
-  const restartRandomMap = () => {
     const n = d?.n ?? DEFAULT_N;
     startMapWithGold(
       initialRandomMapBoard(getBoardSpec(n), {
@@ -3863,6 +3894,20 @@ export function MinionsBoard({
     );
   };
   const restartStandardMap = (mapId: string) => {
+    if (spellsWave > 0 && latticeAvail) {
+      void startSpellGame({ map: mapId });
+      return;
+    }
+    if (mapId === "random") {
+      startMapWithGold(
+        initialRandomMapBoard(getBoardSpec(10), {
+          withWater: true,
+          turnCap: selectedTurnCap,
+          pointsToWin: selectedPointsToWin,
+        }),
+      );
+      return;
+    }
     if (mapId === "default") {
       startMapWithGold(initialBoard(getBoardSpec(10), { turnCap: selectedTurnCap, pointsToWin: selectedPointsToWin }));
       return;
@@ -4152,18 +4197,9 @@ export function MinionsBoard({
             className="btn btn--sm btn--primary"
             onClick={restart}
             disabled={controlsLocked}
-            title="Start a new game on the default map"
-          >
-            New
-          </button>
-          <button
-            type="button"
-            className="btn btn--sm"
-            onClick={restartRandomMap}
-            disabled={controlsLocked}
             title="Start a new game on a freshly randomized symmetric map with water"
           >
-            Random
+            New
           </button>
           {d?.n === 10 && (
             <StandardMapPicker
@@ -4262,17 +4298,14 @@ export function MinionsBoard({
             <div style={{ fontSize: "0.84rem", opacity: 0.9 }}>{endReason(d, state.outcome)}</div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
-            <button type="button" className="btn btn--sm" onClick={restart} disabled={controlsLocked}>
-              New game
-            </button>
             <button
               type="button"
               className="btn btn--sm"
-              onClick={restartRandomMap}
+              onClick={restart}
               disabled={controlsLocked}
               title="Start a new game on a freshly randomized symmetric map with water"
             >
-              Random map
+              New game
             </button>
             {d.n === 10 && (
               <StandardMapPicker
@@ -4485,8 +4518,8 @@ export function MinionsBoard({
             onDoubleClick={() => resetPaneWidth("board")}
           />
 
-          {/* ── Col 2: Sealed Bid, Economy, Unit Inspector, Clocks, Turn & Game Record ─ */}
-          <div ref={colTurnRef} className="minions-col-turn">
+          {/* ── Col 2: Game Components (Sealed Bid, Economy, Spells, Unit Inspector, Unit Shop) ─ */}
+          <div ref={colTurnRef} className="minions-col-turn minions-col-game">
             {pendingAuction && (
               <SealedBidCard
                 bidInput={humanBidInput}
@@ -4521,33 +4554,6 @@ export function MinionsBoard({
               />
             )}
             <LiveUnitInspector d={d} selected={selected} inspectStore={inspectStore} />
-            <ClockPanel
-              on={tcOn}
-              setOn={setTcOnStable}
-              tc={tc}
-              setTc={setTc}
-              warmup={warmup}
-              setWarmup={setWarmup}
-              seats={seatsTuple}
-              clock={clock}
-              running={clockRunning}
-              turn={stateTurn?.turn ?? 0}
-              resetSeq={clockResetSeq}
-              onExpire={endTurnNow}
-            />
-            {formattedOpeningGold && (
-              <div className="opening-gold-strip" title={formattedOpeningGold.title}>
-                <span className="opening-gold-strip-text">{formattedOpeningGold.text}</span>
-                {formattedOpeningGold.approxHorizon && (
-                  <span
-                    className="opening-gold-horizon"
-                    title="~30t horizon: net value head sees at most 30 turns left, so bids for >30t or ∞ games are approximate."
-                  >
-                    ~30t
-                  </span>
-                )}
-              </div>
-            )}
             <div
               className={`panel-card turn-card${
                 boardLive && d.winner === 0 ? (d.side === 0 ? " turn-card--yellow" : " turn-card--blue") : ""
@@ -4752,79 +4758,16 @@ export function MinionsBoard({
                 </div>
               )}
             </div>
-
-            {hist && (
-              <div className="panel-card record-card">
-                <div className="record-card-header">
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                    <strong style={{ fontSize: "0.86rem" }}>Record</strong>
-                    {(syncing || !atTip) && (
-                      <span
-                        style={{ fontSize: "0.71rem", color: !atTip ? "#c4b5fd" : "var(--text-muted)", whiteSpace: "nowrap" }}
-                        title={
-                          !atTip
-                            ? "Playing or committing from here starts a variation. Engine seats wait until you return to the end of a line."
-                            : undefined
-                        }
-                      >
-                        {syncing ? "syncing…" : "history"}
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flex: "0 0 auto" }}>
-                    <span className="pill-toggle record-nav-pill" title="move through the record">
-                      <button type="button" onClick={goStart} disabled={!canBack} title="start (Home)" aria-label="start">
-                        <IconSkipStart />
-                      </button>
-                      <button type="button" onClick={goPrev} disabled={!canBack} title="back one turn (←)" aria-label="back one turn">
-                        <IconStepBack />
-                      </button>
-                      <button type="button" onClick={goNext} disabled={!canFwd} title="forward one turn (→)" aria-label="forward one turn">
-                        <IconStepFwd />
-                      </button>
-                      <button type="button" onClick={goEnd} disabled={!canFwd} title="end of this line (End)" aria-label="end of this line">
-                        <IconSkipEnd />
-                      </button>
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn--sm"
-                      style={{ padding: "0.14rem 0.44rem", fontSize: "0.73rem" }}
-                      onClick={() => {
-                        enterAnalysis();
-                        void startSession(0);
-                      }}
-                      disabled={analysing || syncing || !canAnalyse}
-                      title={canAnalyse ? "search this position, wherever it sits in the record" : "finish the turn first: analysis starts from whole turns"}
-                    >
-                      {analysing ? "analysing…" : "analyse"}
-                    </button>
-                  </div>
-                </div>
-                <MoveList
-                  hist={hist}
-                  info={turnInfo}
-                  onGoto={goto}
-                  onPromote={onPromote}
-                  onDrop={onDrop}
-                  sideFill={SIDE_FILL}
-                  openingChip={openingChip}
-                  liveTurn={liveTurn}
-                  embedded
-                  fill
-                />
-              </div>
-            )}
           </div>
 
-          {/* ── Col 3: Unified Lattice Search & Analysis ─────────────────── */}
+          {/* ── Optional Inspector: Unified Lattice Search & Analysis ─────── */}
           {hasRightCol && (
             <>
               <div
                 role="separator"
                 aria-orientation="vertical"
-                aria-label="Resize turn panel and lattice inspector"
-                title="Drag to resize turn and lattice inspector panes (double-click to reset)"
+                aria-label="Resize game panel and lattice inspector"
+                title="Drag to resize game and lattice inspector panes (double-click to reset)"
                 className={`pane-resizer pane-resizer--turn${resizingPane === "turn" ? " pane-resizer--active" : ""}`}
                 onPointerDown={(e) => startPaneResize("turn", true, e)}
                 onDoubleClick={() => resetPaneWidth("turn")}
@@ -5125,6 +5068,102 @@ export function MinionsBoard({
               </div>
             </>
           )}
+
+          {/* ── Right-aligned Meta Panel: Clock, Opening Gold & Record + Mini-board ─ */}
+          <div className="minions-col-meta">
+            <ClockPanel
+              on={tcOn}
+              setOn={setTcOnStable}
+              tc={tc}
+              setTc={setTc}
+              warmup={warmup}
+              setWarmup={setWarmup}
+              seats={seatsTuple}
+              clock={clock}
+              running={clockRunning}
+              turn={stateTurn?.turn ?? 0}
+              resetSeq={clockResetSeq}
+              onExpire={endTurnNow}
+            />
+            {formattedOpeningGold && (
+              <div className="opening-gold-strip" title={formattedOpeningGold.title}>
+                <span className="opening-gold-strip-text">{formattedOpeningGold.text}</span>
+                {formattedOpeningGold.approxHorizon && (
+                  <span
+                    className="opening-gold-horizon"
+                    title="~30t horizon: net value head sees at most 30 turns left, so bids for >30t or ∞ games are approximate."
+                  >
+                    ~30t
+                  </span>
+                )}
+              </div>
+            )}
+            {hist && (
+              <div className="panel-card record-card">
+                <div className="record-card-header">
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    <strong style={{ fontSize: "0.86rem" }}>Record</strong>
+                    {(syncing || !atTip) && (
+                      <span
+                        style={{ fontSize: "0.71rem", color: !atTip ? "#c4b5fd" : "var(--text-muted)", whiteSpace: "nowrap" }}
+                        title={
+                          !atTip
+                            ? "Playing or committing from here starts a variation. Engine seats wait until you return to the end of a line."
+                            : undefined
+                        }
+                      >
+                        {syncing ? "syncing…" : "history"}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flex: "0 0 auto" }}>
+                    <span className="pill-toggle record-nav-pill" title="move through the record">
+                      <button type="button" onClick={goStart} disabled={!canBack} title="start (Home)" aria-label="start">
+                        <IconSkipStart />
+                      </button>
+                      <button type="button" onClick={goPrev} disabled={!canBack} title="back one turn (←)" aria-label="back one turn">
+                        <IconStepBack />
+                      </button>
+                      <button type="button" onClick={goNext} disabled={!canFwd} title="forward one turn (→)" aria-label="forward one turn">
+                        <IconStepFwd />
+                      </button>
+                      <button type="button" onClick={goEnd} disabled={!canFwd} title="end of this line (End)" aria-label="end of this line">
+                        <IconSkipEnd />
+                      </button>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      style={{ padding: "0.14rem 0.44rem", fontSize: "0.73rem" }}
+                      onClick={() => {
+                        enterAnalysis();
+                        void startSession(0);
+                      }}
+                      disabled={analysing || syncing || !canAnalyse}
+                      title={canAnalyse ? "search this position, wherever it sits in the record" : "finish the turn first: analysis starts from whole turns"}
+                    >
+                      {analysing ? "analysing…" : "analyse"}
+                    </button>
+                  </div>
+                </div>
+                <MoveList
+                  hist={hist}
+                  info={turnInfo}
+                  onGoto={goto}
+                  onPromote={onPromote}
+                  onDrop={onDrop}
+                  sideFill={SIDE_FILL}
+                  openingChip={openingChip}
+                  liveTurn={liveTurn}
+                  embedded
+                  fill
+                  showMiniBoard
+                  flipped={flipped}
+                  showStats={showStats}
+                />
+              </div>
+            )}
+          </div>
           <FlipShortcut key={latticeOn ? "flip-lat" : "flip-base"} onFlip={toggleFlip} />
         </div>
       )}
@@ -6094,6 +6133,7 @@ function StandardMapPicker({
       <option value="" disabled hidden>
         {activeName ?? "Maps"}
       </option>
+      <option value="random">Random (Water)</option>
       <option value="default">Default (All land)</option>
       {STANDARD_MAPS_10.map((m) => (
         <option key={m.id} value={m.id}>
