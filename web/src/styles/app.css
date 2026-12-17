@@ -522,6 +522,9 @@ pre,
 }
 
 .minions-workspace {
+  --board-max-h: max(320px, calc(100vh - 134px));
+  --board-fit-w: calc(var(--board-max-h) * var(--board-ar, 0.63115));
+  --side-panel-max-w: 420px;
   display: grid;
   column-gap: 0;
   row-gap: 0.65rem;
@@ -530,18 +533,24 @@ pre,
 
 .minions-workspace--3col {
   grid-template-columns:
-    var(--pane-board-w, clamp(400px, 31vw, 590px))
+    var(--pane-board-w, minmax(280px, var(--board-fit-w)))
     12px
-    var(--pane-turn-w, clamp(305px, 19.5vw, 375px))
+    var(--pane-turn-w, clamp(305px, 21vw, var(--side-panel-max-w)))
     12px
     minmax(260px, 1fr);
 }
 
 .minions-workspace--2col {
   grid-template-columns:
-    var(--pane-board-w, clamp(460px, 40vw, 680px))
+    var(--pane-board-w, minmax(280px, var(--board-fit-w)))
     12px
     minmax(300px, 1fr);
+}
+
+.minions-workspace--2col > .minions-col-turn {
+  width: 100%;
+  max-width: var(--pane-turn-w, var(--side-panel-max-w));
+  justify-self: end;
 }
 
 .minions-workspace--resizing {
@@ -578,7 +587,8 @@ pre,
 }
 
 .minions-workspace--custom-board .minions-board-svg {
-  width: 100%;
+  width: min(100%, var(--board-fit-w, calc(max(320px, 100vh - 134px) * var(--board-ar, 0.63115))));
+  max-height: var(--board-max-h, max(320px, calc(100vh - 134px)));
 }
 
 .minions-col-board {
@@ -802,7 +812,8 @@ pre,
   font-size: 0.84rem;
   height: calc(100vh - 64px);
   min-height: 480px;
-  overflow: hidden;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .minions-col-right {
@@ -860,8 +871,9 @@ pre,
 
 .minions-board-svg {
   display: block;
-  width: min(100%, calc(max(320px, 100vh - 102px) * var(--board-ar, 0.63115)));
+  width: min(100%, var(--board-fit-w, calc(max(320px, 100vh - 134px) * var(--board-ar, 0.63115))));
   max-width: 100%;
+  max-height: var(--board-max-h, max(320px, calc(100vh - 134px)));
   height: auto;
   margin: 0 auto;
   background: #20242b;
@@ -1837,8 +1849,13 @@ pre,
     max-height: calc(100vh - 58px);
   }
 
+  .minions-workspace {
+    --board-max-h: max(280px, calc(100vh - 118px));
+  }
+
   .minions-board-svg {
-    width: min(100%, calc(max(280px, 100vh - 94px) * var(--board-ar, 0.63115)));
+    width: min(100%, var(--board-fit-w, calc(max(280px, 100vh - 118px) * var(--board-ar, 0.63115))));
+    max-height: var(--board-max-h, max(280px, calc(100vh - 118px)));
   }
 
   .unit-inspector.unit-inspector--live {
@@ -1872,8 +1889,13 @@ pre,
 }
 
 @media (max-height: 820px) {
+  .minions-workspace {
+    --board-max-h: max(240px, calc(100vh - 106px));
+  }
+
   .minions-board-svg {
-    width: min(100%, calc(max(240px, 100vh - 88px) * var(--board-ar, 0.63115)));
+    width: min(100%, var(--board-fit-w, calc(max(240px, 100vh - 106px) * var(--board-ar, 0.63115))));
+    max-height: var(--board-max-h, max(240px, calc(100vh - 106px)));
   }
 
   .hud-strip.hud-strip--stacked {
@@ -1989,6 +2011,11 @@ pre,
 
   .sticky-col {
     position: static;
+  }
+
+  .minions-workspace--2col > .minions-col-turn {
+    max-width: none;
+    justify-self: stretch;
   }
 
   .minions-col-turn {

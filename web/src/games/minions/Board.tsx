@@ -839,10 +839,10 @@ export function MinionsBoard({
     const raw = getUrlParam("state")?.trim() ?? "";
     return isValidStateHex(raw) ? raw : null;
   }, []);
-  // The lattice player's searches (engine started with --lattice-net): shown
-  // whenever that engine answers, unless hidden.
+  // The lattice player's searches (engine started with --lattice-net): hidden by
+  // default (toggle via the toolbar `Lattice` button), unless deep-linked via `?search=`.
   const [latticeAvail, setLatticeAvail] = useState(false);
-  const [latticeHidden, setLatticeHidden] = useState(false);
+  const [latticeHidden, setLatticeHidden] = useState(() => deepLinkSearchId === null);
   // Full-46 Spells Era state (synced with /latapi/spells/catalog, /latapi/config, /latapi/legal, /latapi/new).
   const [spellsWave, setSpellsWave] = useState<number>(() => {
     try {
@@ -1308,17 +1308,59 @@ export function MinionsBoard({
   }, [abortBid, clearSelection, client, commitHist, dropAnalysis, invalidateView, setBusy, setHandle, setOpeningGold, setPendingAuction]);
 
   useEffect(() => {
-    void newGame(
-      deepLinkStateHex,
-      deepLinkStateHex
-        ? undefined
-        : {
-            defaultTurnCap: selectedTurnCapRef.current,
-            defaultPointsToWin: selectedPointsToWinRef.current,
-            defaultBid: fixedBidRef.current,
-            openingGold: { mode: "fixed", bid: fixedBidRef.current },
-          },
-    );
+    if (deepLinkStateHex) {
+      void newGame(deepLinkStateHex);
+      return;
+    }
+    const ac = new AbortController();
+    const bootClassic = () => {
+      if (ac.signal.aborted) return;
+      void newGame(null, {
+        defaultTurnCap: selectedTurnCapRef.current,
+        defaultPointsToWin: selectedPointsToWinRef.current,
+        defaultBid: fixedBidRef.current,
+        openingGold: { mode: "fixed", bid: fixedBidRef.current },
+      });
+    };
+    fetch("/latapi/config", { cache: "no-store", signal: ac.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then(async (cfg: { spells_wave?: unknown; bid_min?: unknown; bid_max?: unknown } | null) => {
+        if (ac.signal.aborted) return;
+        const wave =
+          cfg && typeof cfg.spells_wave === "number" && Number.isInteger(cfg.spells_wave) && cfg.spells_wave > 0 && cfg.spells_wave <= MAX_SPELLS_WAVE
+            ? cfg.spells_wave
+            : 0;
+        if (wave <= 0) {
+          bootClassic();
+          return;
+        }
+        const rawMin = typeof cfg?.bid_min === "number" && Number.isFinite(cfg.bid_min) ? Math.trunc(cfg.bid_min) : BID_MIN;
+        const rawMax = typeof cfg?.bid_max === "number" && Number.isFinite(cfg.bid_max) ? Math.trunc(cfg.bid_max) : BID_MAX;
+        const bidMin = rawMin <= rawMax ? rawMin : BID_MIN;
+        const bidMax = rawMin <= rawMax ? rawMax : BID_MAX;
+        const bid = Math.round(clampBid(fixedBidRef.current, bidMin, bidMax));
+        const ptw = selectedPointsToWinRef.current;
+        const q = new URLSearchParams({
+          spells_wave: String(wave),
+          bid: String(bid),
+          points_to_win: String(ptw),
+          turn_cap: String(selectedTurnCapRef.current),
+          adv_necro_sel: ptw > 1 ? "1" : "0",
+          reveal: "0",
+        });
+        const r = await fetch(`/latapi/new?${q.toString()}`, { cache: "no-store", signal: ac.signal });
+        const data = (await r.json()) as NewGameApiResponse & { error?: string };
+        if (ac.signal.aborted) return;
+        if (r.ok && data.state) {
+          void newGame(data.state, { openingGold: { mode: "fixed", bid } });
+        } else {
+          bootClassic();
+        }
+      })
+      .catch(() => {
+        bootClassic();
+      });
+    return () => ac.abort();
   }, [newGame, deepLinkStateHex]);
 
   /** Move the board to a recorded position.
@@ -3749,6 +3791,26 @@ export function MinionsBoard({
     if (latticeAvail) {
       void fetch(`/latapi/config?spells_wave=${clamped}`).catch(() => {});
     }
+    if (
+      !busy &&
+      !thinking &&
+      !biddingBusy &&
+      hist &&
+      hist.nodes.size === 1 &&
+      d &&
+      isMatchStart(d) &&
+      d.ply === 0 &&
+      !compose &&
+      !walk &&
+      !deepLinkStateHex
+    ) {
+      if (clamped > 0 && latticeAvail) {
+        void startSpellGame({ wave: clamped });
+      } else if (clamped === 0 && d.spellsEnabled) {
+        const n = d?.n ?? DEFAULT_N;
+        startMapWithGold(initialBoard(getBoardSpec(n), { turnCap: selectedTurnCap, pointsToWin: selectedPointsToWin }));
+      }
+    }
   };
   const onChangeSpellsDetK = (k: number) => {
     const clamped = Math.max(1, Math.min(64, Math.trunc(k)));
@@ -3760,10 +3822,11 @@ export function MinionsBoard({
       void fetch(`/latapi/config?spells_det_k=${clamped}`).catch(() => {});
     }
   };
-  const startSpellGame = async (opts?: { roster?: string }) => {
+  const startSpellGame = async (opts?: { roster?: string; wave?: number }) => {
     const bid = Math.round(clampBid(fixedBidRef.current, bidConfig.bidMin, bidConfig.bidMax));
+    const wave = opts?.wave ?? spellsWave;
     const q = new URLSearchParams({
-      spells_wave: String(spellsWave),
+      spells_wave: String(wave),
       bid: String(bid),
       points_to_win: String(selectedPointsToWin),
       turn_cap: String(selectedTurnCap),
@@ -4250,6 +4313,7 @@ export function MinionsBoard({
           }${resizingPane ? " minions-workspace--resizing" : ""}`}
           style={
             {
+              "--board-ar": `${d.spec.svgW / d.spec.svgH}`,
               ...(paneWidths.board !== null ? { "--pane-board-w": `${paneWidths.board}px` } : {}),
               ...(paneWidths.turn !== null ? { "--pane-turn-w": `${paneWidths.turn}px` } : {}),
             } as CSSProperties
