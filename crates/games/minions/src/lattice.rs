@@ -27530,8 +27530,12 @@ impl Lattice {
         for u in cands {
             {
                 let un = &self.nodes[u as usize];
+                let node_live_or_taken = un.kind == Kind::Inner
+                    || self.taken_nodes.contains(&u)
+                    || (un.kind == Kind::Dead
+                        && un.kids.iter().any(|k| self.kid_live_or_taken(k)));
                 if un.stage != Stage::CardSettlement
-                    || un.kind != Kind::Inner
+                    || !node_live_or_taken
                     || !un.expanded
                     || un.kids.len() < 2
                 {
@@ -27557,7 +27561,7 @@ impl Lattice {
             let kid_specs: Vec<(u8, u8)> = self.nodes[u as usize]
                 .kids
                 .iter()
-                .filter(|k| !k.dead)
+                .filter(|k| self.kid_live_or_taken(k))
                 .map(|k| (k.cell, k.choice))
                 .collect();
             let mut qual: Vec<(u8, u8, u32, f32)> = Vec::with_capacity(kid_specs.len());
@@ -27710,30 +27714,38 @@ impl Lattice {
 
     /// Whether prepared node `n` has at least one non-forced decision (`>= 2` alive kids
     /// for some variable, or `>= 2` alive kids total under `canon_spawns`).
+    #[inline]
+    fn kid_live_or_taken(&self, k: &Kid) -> bool {
+        !k.dead
+            || self.taken_nodes.contains(&k.node)
+            || (k.node != NONE
+                && (self.taken_sinks.contains(&k.node) || {
+                    let cn = &self.nodes[k.node as usize];
+                    cn.kind == Kind::Dead
+                        && is_turn_sink_parts(
+                            self.start.stage,
+                            self.start.flipped,
+                            cn.stage,
+                            cn.flipped,
+                        )
+                }))
+    }
+
     pub fn has_non_forced_var(&self, n: u32) -> bool {
         let nd = &self.nodes[n as usize];
-        let alive = |k: &Kid| {
-            !k.dead
-                || self.taken_nodes.contains(&k.node)
-                || (k.node != NONE
-                    && (self.taken_sinks.contains(&k.node) || {
-                        let cn = &self.nodes[k.node as usize];
-                        cn.kind == Kind::Dead
-                            && is_turn_sink_parts(
-                                self.start.stage,
-                                self.start.flipped,
-                                cn.stage,
-                                cn.flipped,
-                            )
-                    }))
-        };
         if self.canon_at(nd) || nd.stage.is_joint_stage() {
-            return nd.kids.iter().filter(|k| alive(k)).take(2).count() >= 2;
+            return nd
+                .kids
+                .iter()
+                .filter(|k| self.kid_live_or_taken(k))
+                .take(2)
+                .count()
+                >= 2;
         }
         let mut prev = u8::MAX;
         let mut cnt = 0u32;
         for k in &nd.kids {
-            if !alive(k) {
+            if !self.kid_live_or_taken(k) {
                 continue;
             }
             if k.var == prev {

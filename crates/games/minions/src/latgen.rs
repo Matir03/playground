@@ -21428,7 +21428,18 @@ mod w47_card_settlement_t2_tests {
         );
 
         // 4. Multi-ply T1 harvest (`Q_A = 0.70, Q_B = 0.30`, total 18 >= 16, both done_n >= 2)
-        //    under simulated `LATTICE_EVICT=3` state eviction on `u_offer`!
+        //    under BOTH `--t2-take` (both sibling sinks taken -> `u_offer.kind == Kind::Dead`
+        //    and `k.dead == true`) AND simulated `LATTICE_EVICT=3` state eviction on `u_offer`!
+        lat.keep_taken_returns = true;
+        lat.take(sink_a).unwrap();
+        lat.take(sink_b).unwrap();
+        assert_eq!(
+            lat.nodes[u_offer as usize].kind,
+            Kind::Dead,
+            "taking both S3_OFFER sinks must cascade u_offer to Kind::Dead under --t2-take"
+        );
+        assert!(lat.nodes[u_offer as usize].kids[k_a].dead);
+        assert!(lat.nodes[u_offer as usize].kids[k_b].dead);
         let _ = lat.evict_state_for_test(u_offer);
         assert!(!lat.has_state_for_test(u_offer));
         let recs =

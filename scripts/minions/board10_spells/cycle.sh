@@ -40,7 +40,7 @@ export SPELLS_WAVE=${SPELLS_WAVE:-6}
 export SPELLS_RULES_TAG=${SPELLS_RULES_TAG:-w43}
 export SPELLS_DET_K=${SPELLS_DET_K:-${SPELL_DETS_EVAL:-4}}
 export SPELLS_SP_DET_K=${SPELLS_SP_DET_K:-4}
-export SPELLS_C_CH1=${SPELLS_C_CH1:-2.5}
+export SPELLS_C_CH1=${SPELLS_C_CH1:-3.5}
 export SPELLS_ALPHA_CH1=${SPELLS_ALPHA_CH1:-0.5}
 export SPELLS_C_CH=${SPELLS_C_CH:-1.0}
 export SPELLS_ALPHA_CH=${SPELLS_ALPHA_CH:-0.5}
@@ -213,8 +213,8 @@ if [ "$ROOTED_DET_K" != 0 ]; then
 fi
 export T2_RECORDS="${T2_RECORDS:---target-t1 $TARGET_T1 --rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-tasks $ROOTED_TASKS --rooted-inflight $ROOTED_INFLIGHT$ROOTED_EXTRA}"
 
-# Search recipe (qprp2 + Wave 46 COMBO2 spell-era sweep winners; '+' inside t1x= for steps-match)
-T2_PRIOR_FLOOR=${T2_PRIOR_FLOOR:-0.05}
+# Search recipe (qprp2 + Wave 47 COMBO3 spell-era sweep winners; '+' inside t1x= for steps-match)
+T2_PRIOR_FLOOR=${T2_PRIOR_FLOOR:-0.02}
 REUSE_P=${REUSE_P:-0.40}
 if [ "${SEARCH:-qprp2}" = qprp2 ]; then
   SEARCH_FLAGS_DEFAULT="--quick --quick-visited-plain --reuse-p $REUSE_P --reuse-level 2 --t2-take --t2-prior-floor $T2_PRIOR_FLOOR"
