@@ -6320,6 +6320,10 @@ pub struct Lattice {
     /// walks `parents[0]` up `<= 6` hops from `source_sink` to return an expanded
     /// `Stage::CardSettlement` ancestor with a live untaken sibling kid.
     pub spell_settle_mutant: bool,
+    /// Enable zero-SAT `Stage::EndDurations` target-mutant (`t1x emut=1`, default `false`):
+    /// walks `parents[0]` up `<= 6` hops from `source_sink` through `CardSettlement`/`EndDurations`
+    /// and selects a smart-prioritized live untaken `EndDurations` target sibling.
+    pub end_dur_mutant: bool,
     /// > 0: guide `fast_mutant_sink` candidate choice ordering by cached tier-2
     /// `logp` from `feed_expand` via Plackett-Luce (`logp + temp * Gumbel`).
     pub mutant_guide_temp: f32,
@@ -11073,6 +11077,7 @@ impl Lattice {
             fmut_followup: false,
             mutant_fast_hybrid: false,
             spell_settle_mutant: false,
+            end_dur_mutant: false,
             mutant_guide_temp: 0.0,
             var_priors_skip_inherit: false,
             var_priors: None,
@@ -13112,6 +13117,18 @@ impl Lattice {
     #[cfg(test)]
     pub(crate) fn prepare_for_test(&mut self, n: u32) -> Result<bool> {
         self.prepare(n)
+    }
+
+    /// Evict node `n`'s cached [`StepState`] via [`Self::evict_state`] for `LATTICE_EVICT=3` tests.
+    #[cfg(test)]
+    pub(crate) fn evict_state_for_test(&mut self, n: u32) -> bool {
+        self.evict_state(n)
+    }
+
+    /// True if node `n`'s [`StepState`] is currently resident (not evicted).
+    #[cfg(test)]
+    pub(crate) fn has_state_for_test(&self, n: u32) -> bool {
+        self.nodes[n as usize].st.is_some()
     }
 
     fn prepare(&mut self, n: u32) -> Result<bool> {
@@ -26835,6 +26852,14 @@ pub fn noisy_pick(
     n - 1
 }
 
+/// Minimum total multi-ply T1 completed visits across sibling root children of a
+/// `Stage::CardSettlement` node before harvesting a multi-ply T2 record (Wave 47).
+pub const T1_CS_MIN_TOTAL_VISITS: u32 = 16;
+
+/// Minimum completed T1 visits (`done_n >= 2`, i.e., at least one Ply-2 visit observing
+/// Hero's post-settlement hidden hand) required per harvested `Stage::CardSettlement` kid.
+pub const T1_CS_MIN_KID_VISITS: u32 = 2;
+
 /// A tier-2 training record: a node the walk locked a ply at, with its
 /// children's statistics (indirect visits included) at that time.
 pub struct T2Record {
@@ -27431,6 +27456,170 @@ impl Lattice {
             q: ret_mean(n, w),
             ns: n as f32,
         }))
+    }
+
+    /// Wave 47: Harvest real multi-ply `Stage::CardSettlement` [`T2Record`]s directly from
+    /// completed root Tier-1 sibling children `(sink, done_n, done_q_for_parent)` (root mover POV).
+    ///
+    /// Unlike 1-ply opponent-POV rooted T2 (whose `v1` is 100% blind to Hero's hidden
+    /// `PickOffer` / `Discard` / `ManaWell` choice via `observable_spell_view()`), root children
+    /// with `done_n >= 2` ran Ply-2 evaluations that actually saw Hero's settled hand.
+    /// Emits a `T2Record` matching [`Self::rooted_record_inner`]'s exact schema for every expanded
+    /// `Stage::CardSettlement` node `u` that has `>= 2` live kids with `kid_done_n >= 2` and
+    /// total distinct sibling visits `>= T1_CS_MIN_TOTAL_VISITS`, with zero Q-threshold bias.
+    pub fn t1_card_settlement_records(
+        &mut self,
+        turns: &[(u32, u32, f64)],
+        tau: f64,
+        mean: bool,
+    ) -> Vec<T2Record> {
+        let valid_turns: Vec<(u32, u32, f64)> = turns
+            .iter()
+            .copied()
+            .filter(|&(sink, dn, q)| {
+                sink != NONE
+                    && (sink as usize) < self.nodes.len()
+                    && dn >= T1_CS_MIN_KID_VISITS
+                    && q.is_finite()
+            })
+            .collect();
+        if valid_turns.len() < 2 {
+            return Vec::new();
+        }
+        let all_visits: u32 = valid_turns
+            .iter()
+            .fold(0u32, |acc, &(_, dn, _)| acc.saturating_add(dn));
+        if all_visits < T1_CS_MIN_TOTAL_VISITS {
+            return Vec::new();
+        }
+
+        // Collect all `Stage::CardSettlement` ancestor nodes reachable from valid multi-ply sinks
+        // (walking all DAG parents up to 8 hops so multi-discard transpositions are included).
+        let mut cands: Vec<u32> = Vec::new();
+        let mut seen_cand: HashSet<u32> = HashSet::new();
+        let mut stack: Vec<(u32, u8)> = Vec::new();
+        for &(sink, _, _) in &valid_turns {
+            stack.clear();
+            for &(p, _) in &self.nodes[sink as usize].parents {
+                if self.nodes[p as usize].stage == Stage::CardSettlement {
+                    stack.push((p, 1));
+                }
+            }
+            while let Some((u, depth)) = stack.pop() {
+                if !seen_cand.insert(u) {
+                    continue;
+                }
+                cands.push(u);
+                if depth < 8 {
+                    for &(p, _) in &self.nodes[u as usize].parents {
+                        if self.nodes[p as usize].stage == Stage::CardSettlement {
+                            stack.push((p, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+        cands.sort_unstable();
+
+        let eff_tau = tau
+            * match_equity_slope(
+                self.start.base.state.scores,
+                self.start.base.state.points_to_win,
+            );
+        let mut out = Vec::new();
+        for u in cands {
+            {
+                let un = &self.nodes[u as usize];
+                if un.stage != Stage::CardSettlement
+                    || un.kind != Kind::Inner
+                    || !un.expanded
+                    || un.kids.len() < 2
+                {
+                    continue;
+                }
+            }
+            let matching: Vec<(u32, u32, f64)> = valid_turns
+                .iter()
+                .copied()
+                .filter(|&(sink, _, _)| self.joint_node_is_ancestor(u, sink))
+                .collect();
+            if matching.len() < 2 {
+                continue;
+            }
+            let total_n: u32 = matching
+                .iter()
+                .fold(0u32, |acc, &(_, dn, _)| acc.saturating_add(dn));
+            if total_n < T1_CS_MIN_TOTAL_VISITS {
+                continue;
+            }
+            // Rebuild state if evicted under `LATTICE_EVICT=3` before reading offered/cloning.
+            self.ensure_state(u);
+            let kid_specs: Vec<(u8, u8)> = self.nodes[u as usize]
+                .kids
+                .iter()
+                .filter(|k| !k.dead)
+                .map(|k| (k.cell, k.choice))
+                .collect();
+            let mut qual: Vec<(u8, u8, u32, f32)> = Vec::with_capacity(kid_specs.len());
+            for (cell, choice) in kid_specs {
+                let mut kn = 0u32;
+                let mut kw = 0.0f64;
+                let mut kbest = f64::NEG_INFINITY;
+                for &(sink, dn, q) in &matching {
+                    if self.joint_kid_matches_node(u, choice, cell, sink) {
+                        kn = kn.saturating_add(dn);
+                        kw += f64::from(dn) * q;
+                        if q > kbest {
+                            kbest = q;
+                        }
+                    }
+                }
+                if kn >= T1_CS_MIN_KID_VISITS {
+                    let kq = if mean {
+                        (kw / f64::from(kn)) as f32
+                    } else {
+                        kbest as f32
+                    };
+                    qual.push((cell, choice, kn, kq));
+                }
+            }
+            if qual.len() < 2 {
+                continue;
+            }
+            let grp_best = qual
+                .iter()
+                .map(|x| x.3)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let kids: Vec<(u8, u8, f32, f32, f32)> = qual
+                .into_iter()
+                .map(|(cell, choice, kn, kq)| {
+                    let wt = if tau > 0.0 && eff_tau > 0.0 {
+                        (f64::from(kq - grp_best) / eff_tau).exp() as f32
+                    } else {
+                        kn as f32
+                    };
+                    (cell, choice, wt, kq, kn as f32)
+                })
+                .collect();
+            let total_w: f64 = matching
+                .iter()
+                .map(|&(_, dn, q)| f64::from(dn) * q)
+                .sum();
+            let n = total_n as f32;
+            let q = if mean {
+                (total_w / f64::from(total_n)) as f32
+            } else {
+                grp_best
+            };
+            out.push(T2Record {
+                node: self.nodes[u as usize].state().clone(),
+                kids,
+                n,
+                q,
+                ns: n,
+            });
+        }
+        out
     }
 
     /// Commit kid `k` of `at`: the child node, prepared. None: it is a dead
@@ -30625,6 +30814,7 @@ impl Lattice {
     }
 
     /// Collect up to 6 `Stage::CardSettlement` ancestor node ids walking `parents[0]` from `sink`.
+    #[cfg(test)]
     pub(crate) fn card_settle_ancestors(&self, sink: u32) -> ([u32; 6], usize) {
         let mut out = [NONE; 6];
         let mut n = 0usize;
@@ -30645,6 +30835,184 @@ impl Lattice {
             cur = un.parents.first().map(|&(p, _)| p);
         }
         (out, n)
+    }
+
+    /// Collect up to 8 spell-tail (`Stage::CardSettlement` and/or `Stage::EndDurations`) ancestor
+    /// node ids walking `parents[0]` from `sink` (`smut` / `emut`, Wave 47).
+    pub(crate) fn spell_tail_ancestors(
+        &self,
+        sink: u32,
+        include_cs: bool,
+        include_ed: bool,
+    ) -> ([u32; 8], usize) {
+        let mut out = [NONE; 8];
+        let mut n = 0usize;
+        if !include_cs && !include_ed {
+            return (out, 0);
+        }
+        let max_hops = if include_ed { 8 } else { 6 };
+        let mut cur = self
+            .nodes
+            .get(sink as usize)
+            .and_then(|nd| nd.parents.first().map(|&(p, _)| p));
+        for _ in 0..max_hops {
+            let Some(u) = cur else {
+                break;
+            };
+            let un = &self.nodes[u as usize];
+            let keep = match un.stage {
+                Stage::CardSettlement => include_cs,
+                Stage::EndDurations => {
+                    if !include_ed {
+                        break;
+                    }
+                    true
+                }
+                _ => break,
+            };
+            if keep {
+                out[n] = u;
+                n += 1;
+            }
+            cur = un.parents.first().map(|&(p, _)| p);
+        }
+        (out, n)
+    }
+
+    /// Whether mutant widening start node `wstart` originated from a `Stage::CardSettlement`
+    /// (`smut`) or `Stage::EndDurations` (`emut`, including a materialized child of an
+    /// `EndDurations` node) so `CorePool` bypasses parking its sibling behind its `core_key` twin.
+    pub(crate) fn is_spell_tail_mutant_start(&self, wstart: u32, smut: bool, emut: bool) -> bool {
+        let Some(nd) = self.nodes.get(wstart as usize) else {
+            return false;
+        };
+        if smut && nd.stage == Stage::CardSettlement {
+            return true;
+        }
+        if emut {
+            if nd.stage == Stage::EndDurations {
+                return true;
+            }
+            if nd
+                .parents
+                .iter()
+                .any(|&(p, _)| self.nodes[p as usize].stage == Stage::EndDurations)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Map a unit-targeted `Stage::EndDurations` `choice` to its [`SpellId`] (`None` for
+    /// `END_DUR_DONE`, `Drain`, `Blockade`, `Normalize`, or terrain placements).
+    #[inline]
+    fn end_dur_unit_spell(choice: u8) -> Option<SpellId> {
+        if (1..=10).contains(&choice) {
+            SpellId::from_u8(27 + (choice - 1))
+        } else if (END_DUR_W5_BASE_CHOICE..END_DUR_W5_BASE_CHOICE + 5).contains(&choice) {
+            SpellId::from_u8(38 + (choice - END_DUR_W5_BASE_CHOICE))
+        } else if choice == END_DUR_DOOM_CHOICE {
+            Some(SpellId::ImpendingDoom)
+        } else {
+            None
+        }
+    }
+
+    /// Zero-SAT, zero-PCB smart target priority score for a live untaken `Stage::EndDurations`
+    /// kid (`higher` tuple is preferred):
+    /// - Tier 4: `WingClip` on a strictly flying unit.
+    /// - Tier 3: Unit-targeted duration on a non-Zombie unit (higher cost, then frontline).
+    /// - Tier 2: Non-unit-targeted duration (`END_DUR_DONE`, `Drain`, `Blockade`, terrain) — ranked
+    ///   by prior above dumping buffs/debuffs onto Zombies.
+    /// - Tier 1: Unit-targeted duration on a Zombie (still prefers frontline over back-rank corner).
+    /// - Tier 0: `WingClip` on a grounded (non-flying) unit.
+    fn end_dur_kid_priority(post: Option<&MinionsState>, kid: &Kid) -> (u8, u8, u16, i32) {
+        let Some(spell) = Self::end_dur_unit_spell(kid.choice) else {
+            return (2, 0, 0, 0);
+        };
+        let Some(post) = post else {
+            return (2, 0, 0, 0);
+        };
+        let Some((sd, unit)) = post.piece_at(kid.cell) else {
+            return (2, 0, 0, 0);
+        };
+        let st = post.effective_stats_at(kid.cell);
+        let non_zombie = u8::from(unit != Unit::ZOMBIE);
+        let opp_bb = post.side_bb(1 - sd);
+        let d_opp = cells(opp_bb)
+            .map(|e| dist(kid.cell, e))
+            .min()
+            .unwrap_or(10);
+        let frontline = 16 - (d_opp as i32);
+        if spell == SpellId::WingClip {
+            let tier = if st.flying { 4 } else { 0 };
+            return (tier, non_zombie, st.cost, frontline);
+        }
+        let rel = if spell == SpellId::Lumbering {
+            u8::from(!st.lumbering && st.speed > 0) + 1
+        } else {
+            1
+        };
+        let tier = if non_zombie == 1 { 3 } else { 1 };
+        (tier, rel, st.cost, frontline)
+    }
+
+    /// Pick the highest-priority live untaken sibling kid of expanded `Stage::EndDurations`
+    /// node `u` (excluding `prev`) and materialize its child node with 0 SAT and 0 PCB calls.
+    fn fast_end_dur_mutant_pick_child(&mut self, u: u32, prev: u32) -> Option<u32> {
+        self.ensure_state(u);
+        let mut cands: Vec<((u8, u8, u16, i32), f32, usize)> = {
+            let un = &self.nodes[u as usize];
+            let post = un.state().post();
+            un.kids
+                .iter()
+                .enumerate()
+                .filter_map(|(k, kid)| {
+                    if kid.dead || (kid.node != NONE && kid.node == prev) {
+                        return None;
+                    }
+                    if kid.node != NONE {
+                        let kn = &self.nodes[kid.node as usize];
+                        if kn.kind == Kind::Dead
+                            || self.taken_sinks.contains(&kid.node)
+                            || self.taken_nodes.contains(&kid.node)
+                        {
+                            return None;
+                        }
+                    }
+                    let pri = Self::end_dur_kid_priority(post, kid);
+                    Some((pri, kid.logp, k))
+                })
+                .collect()
+        };
+        if cands.is_empty() {
+            return None;
+        }
+        cands.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        for &(_, _, k) in &cands {
+            let existing = self.nodes[u as usize].kids[k].node;
+            let cid = if existing != NONE {
+                existing
+            } else {
+                match self.child(u, k) {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                }
+            };
+            if cid != prev
+                && self.nodes[cid as usize].kind != Kind::Dead
+                && !self.taken_sinks.contains(&cid)
+                && !self.taken_nodes.contains(&cid)
+            {
+                return Some(cid);
+            }
+        }
+        None
     }
 
     /// Zero-SAT `Stage::CardSettlement` sibling mutant (`smut`, Wave 46):
@@ -30697,6 +31065,67 @@ impl Lattice {
         Some(cands[rng.gen_range(0..nc)])
     }
 
+    /// Combined zero-SAT `Stage::CardSettlement` (`smut`) + `Stage::EndDurations` (`emut`)
+    /// spell-tail sibling mutant (Wave 47): walks `parents[0]` up `<= 6` hops from `source_sink`
+    /// through `CardSettlement`/`EndDurations` ancestors; for `EndDurations` ancestors, applies
+    /// zero-SAT smart target prioritization via [`Self::fast_end_dur_mutant_pick_child`].
+    fn fast_spell_tail_mutant<R: Rng>(&mut self, source_sink: u32, rng: &mut R) -> Option<u32> {
+        let mut prev = source_sink;
+        let mut cur = self
+            .nodes
+            .get(source_sink as usize)
+            .and_then(|nd| nd.parents.first().map(|&(p, _)| p));
+        let mut cands = [(Stage::Terminal, 0u32, 0u32); 6];
+        let mut nc = 0usize;
+        for _ in 0..6 {
+            let Some(u) = cur else {
+                break;
+            };
+            let un = &self.nodes[u as usize];
+            let eligible_stage = match un.stage {
+                Stage::CardSettlement => self.spell_settle_mutant,
+                Stage::EndDurations => self.end_dur_mutant,
+                _ => break,
+            };
+            if eligible_stage
+                && un.kind == Kind::Inner
+                && un.expanded
+                && !self.taken_nodes.contains(&u)
+                && un.kids.iter().any(|kid| {
+                    if kid.dead || (kid.node != NONE && kid.node == prev) {
+                        return false;
+                    }
+                    if kid.node == NONE {
+                        true
+                    } else {
+                        let kn = &self.nodes[kid.node as usize];
+                        kn.kind != Kind::Dead
+                            && !self.taken_sinks.contains(&kid.node)
+                            && !self.taken_nodes.contains(&kid.node)
+                    }
+                })
+            {
+                cands[nc] = (un.stage, u, prev);
+                nc += 1;
+            }
+            prev = u;
+            cur = un.parents.first().map(|&(p, _)| p);
+        }
+        while nc > 0 {
+            let pick = rng.gen_range(0..nc);
+            let (stage, u, prev_id) = cands[pick];
+            nc -= 1;
+            cands[pick] = cands[nc];
+            if stage == Stage::CardSettlement {
+                return Some(u);
+            }
+            if let Some(cid) = self.fast_end_dur_mutant_pick_child(u, prev_id) {
+                return Some(cid);
+            }
+        }
+        None
+    }
+
     /// Fast single-commitment mutant of an existing sink turn: mutates one
     /// commitment (spawn, move, or fate) directly via `attack_part_fast` +
     /// spawn application and inserts the resulting legal turn as a direct
@@ -30706,10 +31135,13 @@ impl Lattice {
     /// using `fc_post_cache`.
     pub fn fast_mutant_sink<R: Rng>(&mut self, source_sink: u32, rng: &mut R) -> Option<u32> {
         if self.start.base.spells_enabled {
-            if !self.spell_settle_mutant {
+            if !self.spell_settle_mutant && !self.end_dur_mutant {
                 return None;
             }
-            return self.fast_spell_settle_mutant(source_sink, rng);
+            if !self.end_dur_mutant {
+                return self.fast_spell_settle_mutant(source_sink, rng);
+            }
+            return self.fast_spell_tail_mutant(source_sink, rng);
         }
         if self.mutant_fast_hybrid {
             if rng.gen_bool(0.70) {

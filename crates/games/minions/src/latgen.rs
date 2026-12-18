@@ -80,7 +80,7 @@ use crate::lattice::{
     keep_sink_trunks_at, necro_kill, noisy_pick, reclaim_mimalloc_heap, CarriedPcbNogoods,
     CsNodeKey, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need, PcbNodeKey, Pending,
     ReachFailDiag, Rooted, RootedParams, SinkTrunks, SpellNodeKey, T2Record, Trunk, Walk,
-    WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE,
+    WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE, T1_CS_MIN_KID_VISITS,
 };
 use crate::lattice_ort::{clear_ort_tls_caches, eval_arb_roster, eval_lview_v2_opt};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
@@ -1078,6 +1078,11 @@ pub struct GenConfig {
     pub spells_det_k: usize,
     /// Opt-in rooted T2 determinization count override (`0` = inherit `spells_det_k`; `1` = single-world; `>= 2` = `K` paired-CRN worlds).
     pub rooted_det_k: usize,
+    /// Wave 47: Harvest real multi-ply `Stage::CardSettlement` T2 policy targets from T1 root
+    /// sibling children (default `true` when `spells_enabled`; replaces 1-ply opponent-POV rooted T2).
+    pub t1_card_settle_t2: bool,
+    /// Wave 47: Enable zero-SAT `Stage::EndDurations` target-mutant (`emut`, default `false`).
+    pub end_dur_mutant: bool,
 }
 
 impl GenConfig {
@@ -2396,6 +2401,8 @@ pub struct GenCounters {
     /// [`GenConfig::free_root_widen`]: root widenings not counted as visits.
     pub free_widens: AtomicU64,
     pub t2_records: AtomicU64,
+    /// Wave 47: Multi-ply T1-harvested `Stage::CardSettlement` T2 records written directly to `t2/`.
+    pub t1_cs_t2_records: AtomicU64,
     pub energy_groups: AtomicU64,
     pub expansions: AtomicU64,
     pub kids: AtomicU64,
@@ -4641,6 +4648,9 @@ impl Worker<'_> {
         };
         if self.cfg.keep_tree_protect_top > 0 {
             p.keep_tree_protect_top = self.cfg.keep_tree_protect_top;
+        }
+        if self.cfg.end_dur_mutant && self.cfg.spells_wave >= 1 {
+            p.end_dur_mutant = true;
         }
         p
     }
@@ -7446,8 +7456,9 @@ impl Worker<'_> {
             let f = self.cfg.rooted_frac;
             let nodes: Vec<u32> = trail
                 .iter()
-                .filter(|&&(_, d)| {
-                    d && (lat.start.stage == Stage::PickNecro || self.rng.gen::<f64>() < f)
+                .filter(|&&(n, d)| {
+                    d && lat.nodes[n as usize].stage != Stage::CardSettlement
+                        && (lat.start.stage == Stage::PickNecro || self.rng.gen::<f64>() < f)
                 })
                 .map(|&(n, _)| n)
                 .collect();
@@ -7527,7 +7538,9 @@ impl Worker<'_> {
         let Some(mut lat) = t1.nodes[0].lattice.take() else {
             return Ok(None);
         };
-        let nodes = lat.path_to_filtered(target, self.cfg.rooted.skip_forced, &mut self.rng)?;
+        let mut nodes = lat.path_to_filtered(target, self.cfg.rooted.skip_forced, &mut self.rng)?;
+        // Wave 47: Never queue `Stage::CardSettlement` into 1-ply opponent-POV rooted T2.
+        nodes.retain(|&n| lat.nodes[n as usize].stage != Stage::CardSettlement);
         if nodes.is_empty() {
             return Ok(None);
         }
@@ -7886,6 +7899,56 @@ impl Worker<'_> {
             }
             cur
         }
+    }
+
+    /// Wave 47: Harvest real multi-ply `Stage::CardSettlement` T2 records directly from
+    /// completed root Tier-1 sibling children before dropping root's [`Lattice`].
+    fn harvest_t1_card_settlement(&mut self, lat: &mut Lattice, t1: &Tier1) -> Result<usize> {
+        let turns: Vec<(u32, u32, f64)> = t1.nodes[0]
+            .children
+            .iter()
+            .filter_map(|&c| {
+                let cn = &t1.nodes[c as usize];
+                if cn.sink == NONE || cn.is_synthetic() {
+                    return None;
+                }
+                let dn = cn.done_n();
+                if dn < T1_CS_MIN_KID_VISITS {
+                    return None;
+                }
+                let dq = cn.done_q_for_parent()?;
+                dq.is_finite().then_some((cn.sink, dn, dq))
+            })
+            .collect();
+        let recs = lat.t1_card_settlement_records(&turns, self.cfg.rooted.tau, false);
+        if recs.is_empty() {
+            return Ok(0);
+        }
+        let mean_recs = if self.cfg.rooted.mean_too && (self.t2m.is_some() || self.glog.is_some())
+        {
+            lat.t1_card_settlement_records(&turns, self.cfg.rooted.tau, true)
+        } else {
+            Vec::new()
+        };
+        for (i, rec) in recs.iter().enumerate() {
+            let mean_ref = mean_recs.get(i);
+            encode_t2(&lat.start, rec, &mut self.t2w, self.cfg.lview, self.lview_v2)?;
+            self.view_targets(rec)?;
+            self.c.t2_records.fetch_add(1, Relaxed);
+            self.c.t1_cs_t2_records.fetch_add(1, Relaxed);
+            if let (Some(mrec), Some(w)) = (mean_ref, self.t2m.as_mut()) {
+                encode_t2(&lat.start, mrec, w, self.cfg.lview, self.lview_v2)?;
+            }
+            if let Some(g) = self.glog.as_mut() {
+                g.t2_seen += 1;
+                if g.t2_seen % self.cfg.game_log_t2_every.max(1)
+                    == 1 % self.cfg.game_log_t2_every.max(1)
+                {
+                    writeln!(g.t2, "{}", t2_json(&lat.start, rec, mean_ref))?;
+                }
+            }
+        }
+        Ok(recs.len())
     }
 
     /// Must run BEFORE `t1.nodes[0].lattice.take()`.
@@ -8338,112 +8401,152 @@ impl Worker<'_> {
                     true
                 };
                 if queue_rooted {
-                    let target = t1.nodes[pick as usize].sink;
-                    if target != NONE {
-                        if let (Some(mut lat), Some(q)) = (t1.nodes[0].lattice.take(), self.rooted_q)
+                    if let Some(mut lat) = t1.nodes[0].lattice.take() {
+                        // Wave 47: Harvest REAL multi-ply `Stage::CardSettlement` T2 records
+                        // directly from completed T1 root sibling children (where Ply-2 actually
+                        // saw Hero's settled hand) before dropping `lat`.
+                        if self.cfg.t1_card_settle_t2
+                            && lat.start.base.spells_enabled
+                            && lat.start.stage != Stage::PickNecro
                         {
-                            let mut nodes = lat.path_to_filtered(
-                                target,
-                                self.cfg.rooted.skip_forced,
-                                &mut self.rng,
-                            )?;
-                            let f = self.cfg.rooted_frac;
-                            if lat.start.stage != Stage::PickNecro {
-                                nodes.retain(|_| self.rng.gen::<f64>() < f);
-                            }
-                            let mut keys = Vec::with_capacity(nodes.len());
-                            let mut stages = Vec::with_capacity(nodes.len());
-                            let mut seen_nodes: HashSet<u32> = HashSet::with_capacity(nodes.len());
-                            let mut seen_keys: HashSet<(
-                                Key,
-                                Option<CsNodeKey>,
-                                Option<PcbNodeKey>,
-                                Option<SpellNodeKey>,
-                            )> = HashSet::with_capacity(nodes.len());
-                            let wit = if !nodes.is_empty() {
-                                lat.ensure_state(target);
-                                let w = Some(Arc::new(*lat.nodes[target as usize].state().done()));
-                                for n in nodes {
-                                    let nd = &lat.nodes[n as usize];
-                                    let cs_k = lat.node_cs_key(n);
-                                    let pcb_k = lat.node_pcb_key(n);
-                                    let sp_k = lat.node_spell_key(n);
-                                    seen_nodes.insert(n);
-                                    if seen_keys.insert((nd.key, cs_k.clone(), pcb_k.clone(), sp_k.clone())) {
-                                        keys.push((nd.key, cs_k, pcb_k, sp_k, w.clone()));
-                                        stages.push(nd.stage);
-                                    }
-                                }
-                                w
-                            } else {
-                                None
-                            };
-                            // Wave 46: alongside the picked turn's path, scan the top-4 root
-                            // children by visits and also harvest any non-forced
-                            // `Stage::CardSettlement` / `Stage::CombatSpells` nodes on their paths
-                            // (deduped cleanly, each carrying its own exact sibling witness).
-                            if lat.start.base.spells_enabled && lat.start.stage != Stage::PickNecro {
-                                let mut top4: Vec<(u32, u32, u32)> = t1.nodes[0]
-                                    .children
-                                    .iter()
-                                    .filter_map(|&c| {
-                                        let cn = &t1.nodes[c as usize];
-                                        let csink = cn.sink;
-                                        if csink == NONE
-                                            || csink == target
-                                            || (csink as usize) >= lat.nodes.len()
-                                        {
-                                            return None;
-                                        }
-                                        let done_n = cn.n.saturating_sub(cn.inflight);
-                                        Some((done_n, cn.n, csink))
-                                    })
-                                    .collect();
-                                top4.sort_unstable_by(|a, b| {
-                                    b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2))
+                            self.harvest_t1_card_settlement(&mut lat, t1)?;
+                        }
+                        let target = t1.nodes[pick as usize].sink;
+                        if target != NONE {
+                            if let Some(q) = self.rooted_q {
+                                let mut nodes = lat.path_to_filtered(
+                                    target,
+                                    self.cfg.rooted.skip_forced,
+                                    &mut self.rng,
+                                )?;
+                                // Wave 47: NEVER push `Stage::CardSettlement` into 1-ply
+                                // opponent-POV rooted T2 (opponent's `v1` is 100% blind to
+                                // Hero's hidden hand change via `observable_spell_view()`).
+                                nodes.retain(|&n| {
+                                    lat.nodes[n as usize].stage != Stage::CardSettlement
                                 });
-                                top4.truncate(4);
-                                for (_, _, c_sink) in top4 {
-                                    let extra = lat.path_to_filtered(c_sink, true, &mut self.rng)?;
-                                    let mut spell_nodes: Vec<u32> = extra
-                                        .into_iter()
-                                        .filter(|&n| {
-                                            !seen_nodes.contains(&n)
-                                                && matches!(
-                                                    lat.nodes[n as usize].stage,
-                                                    Stage::CardSettlement | Stage::CombatSpells
-                                                )
-                                                && (f >= 1.0 || self.rng.gen::<f64>() < f)
-                                        })
-                                        .collect();
-                                    if spell_nodes.is_empty() {
-                                        continue;
-                                    }
-                                    lat.ensure_state(c_sink);
-                                    let wit_c = Some(Arc::new(*lat.nodes[c_sink as usize].state().done()));
-                                    for n in spell_nodes.drain(..) {
+                                let f = self.cfg.rooted_frac;
+                                if lat.start.stage != Stage::PickNecro {
+                                    nodes.retain(|_| self.rng.gen::<f64>() < f);
+                                }
+                                let mut keys = Vec::with_capacity(nodes.len());
+                                let mut stages = Vec::with_capacity(nodes.len());
+                                let mut seen_nodes: HashSet<u32> =
+                                    HashSet::with_capacity(nodes.len());
+                                let mut seen_keys: HashSet<(
+                                    Key,
+                                    Option<CsNodeKey>,
+                                    Option<PcbNodeKey>,
+                                    Option<SpellNodeKey>,
+                                )> = HashSet::with_capacity(nodes.len());
+                                let wit = if !nodes.is_empty() {
+                                    lat.ensure_state(target);
+                                    let w =
+                                        Some(Arc::new(*lat.nodes[target as usize].state().done()));
+                                    for n in nodes {
                                         let nd = &lat.nodes[n as usize];
                                         let cs_k = lat.node_cs_key(n);
                                         let pcb_k = lat.node_pcb_key(n);
                                         let sp_k = lat.node_spell_key(n);
                                         seen_nodes.insert(n);
-                                        if seen_keys.insert((nd.key, cs_k.clone(), pcb_k.clone(), sp_k.clone())) {
-                                            keys.push((nd.key, cs_k, pcb_k, sp_k, wit_c.clone()));
+                                        if seen_keys.insert((
+                                            nd.key,
+                                            cs_k.clone(),
+                                            pcb_k.clone(),
+                                            sp_k.clone(),
+                                        )) {
+                                            keys.push((nd.key, cs_k, pcb_k, sp_k, w.clone()));
                                             stages.push(nd.stage);
                                         }
                                     }
+                                    w
+                                } else {
+                                    None
+                                };
+                                // Alongside the picked turn's path, scan the top-4 root children
+                                // by visits and also harvest any non-forced `Stage::CombatSpells`
+                                // nodes on their paths (`CombatSpells` modifies the public board
+                                // and mana cleanly; `CardSettlement` is harvested from multi-ply
+                                // T1 above and excluded from 1-ply rooted T2).
+                                if lat.start.base.spells_enabled
+                                    && lat.start.stage != Stage::PickNecro
+                                {
+                                    let mut top4: Vec<(u32, u32, u32)> = t1.nodes[0]
+                                        .children
+                                        .iter()
+                                        .filter_map(|&c| {
+                                            let cn = &t1.nodes[c as usize];
+                                            let csink = cn.sink;
+                                            if csink == NONE
+                                                || csink == target
+                                                || (csink as usize) >= lat.nodes.len()
+                                            {
+                                                return None;
+                                            }
+                                            let done_n = cn.n.saturating_sub(cn.inflight);
+                                            Some((done_n, cn.n, csink))
+                                        })
+                                        .collect();
+                                    top4.sort_unstable_by(|a, b| {
+                                        b.0.cmp(&a.0)
+                                            .then_with(|| b.1.cmp(&a.1))
+                                            .then_with(|| a.2.cmp(&b.2))
+                                    });
+                                    top4.truncate(4);
+                                    for (_, _, c_sink) in top4 {
+                                        let extra =
+                                            lat.path_to_filtered(c_sink, true, &mut self.rng)?;
+                                        let mut spell_nodes: Vec<u32> = extra
+                                            .into_iter()
+                                            .filter(|&n| {
+                                                !seen_nodes.contains(&n)
+                                                    && lat.nodes[n as usize].stage
+                                                        == Stage::CombatSpells
+                                                    && (f >= 1.0 || self.rng.gen::<f64>() < f)
+                                            })
+                                            .collect();
+                                        if spell_nodes.is_empty() {
+                                            continue;
+                                        }
+                                        lat.ensure_state(c_sink);
+                                        let wit_c = Some(Arc::new(
+                                            *lat.nodes[c_sink as usize].state().done(),
+                                        ));
+                                        for n in spell_nodes.drain(..) {
+                                            let nd = &lat.nodes[n as usize];
+                                            let cs_k = lat.node_cs_key(n);
+                                            let pcb_k = lat.node_pcb_key(n);
+                                            let sp_k = lat.node_spell_key(n);
+                                            seen_nodes.insert(n);
+                                            if seen_keys.insert((
+                                                nd.key,
+                                                cs_k.clone(),
+                                                pcb_k.clone(),
+                                                sp_k.clone(),
+                                            )) {
+                                                keys.push((
+                                                    nd.key,
+                                                    cs_k,
+                                                    pcb_k,
+                                                    sp_k,
+                                                    wit_c.clone(),
+                                                ));
+                                                stages.push(nd.stage);
+                                            }
+                                        }
+                                    }
                                 }
-                            }
-                            if !keys.is_empty() {
-                                let grp_wit = wit.or_else(|| keys[0].4.clone());
-                                self.c.rooted_queued.fetch_add(keys.len() as u64, Relaxed);
-                                q.lock().unwrap().push(RootedGroup {
-                                    start: lat.start.clone(),
-                                    keys,
-                                    stages,
-                                    trunk: None,
-                                    witness: grp_wit,
-                                });
+                                if !keys.is_empty() {
+                                    let grp_wit = wit.or_else(|| keys[0].4.clone());
+                                    self.c.rooted_queued.fetch_add(keys.len() as u64, Relaxed);
+                                    q.lock().unwrap().push(RootedGroup {
+                                        start: lat.start.clone(),
+                                        keys,
+                                        stages,
+                                        trunk: None,
+                                        witness: grp_wit,
+                                    });
+                                }
                             }
                         }
                     }
@@ -12274,6 +12377,8 @@ mod tests {
             spells_wave: 0,
             spells_det_k: 1,
             rooted_det_k: 0,
+            t1_card_settle_t2: true,
+            end_dur_mutant: false,
         }
     }
 
@@ -21096,34 +21201,398 @@ mod w46_operational_tests {
         };
         let _ = wk.advance(&mut task).unwrap();
         let groups = rooted_q.into_inner().unwrap();
-        assert_eq!(groups.len(), 1, "expected 1 RootedGroup pushed to rooted_q");
-        let grp = &groups[0];
-        let cs_count = grp
-            .stages
-            .iter()
-            .filter(|&&stg| stg == Stage::CardSettlement)
-            .count();
-        assert!(
-            cs_count >= 2,
-            "top-4 harvest must queue CardSettlement nodes from multiple top-4 root children (got {cs_count})"
-        );
-        // Verify zero duplicate keys AND 100% reachability of every harvested key in a fresh Lattice!
-        let mut uniq = HashSet::new();
-        for (key, cs_k, pcb_k, sp_k, key_wit) in &grp.keys {
-            assert!(
-                uniq.insert((*key, cs_k.clone(), pcb_k.clone(), sp_k.clone())),
-                "harvested rooted_q keys must be cleanly deduped"
+        // Wave 47: 1-ply opponent-POV rooted T2 MUST NEVER queue `Stage::CardSettlement` nodes
+        // (opponent's `v1` is blind to Hero's hidden hand via `observable_spell_view()`); all
+        // remaining queued nodes (`EndDurations` / `CombatSpells` / etc.) stay cleanly deduped
+        // and 100% reachable with their exact witnesses.
+        for grp in &groups {
+            let cs_count = grp
+                .stages
+                .iter()
+                .filter(|&&stg| stg == Stage::CardSettlement)
+                .count();
+            assert_eq!(
+                cs_count, 0,
+                "Wave 47: 1-ply rooted_q must NEVER queue Stage::CardSettlement nodes (got {cs_count})"
             );
-            let mut fresh = Lattice::new(grp.start.clone()).unwrap();
-            let eff_wit = key_wit.as_deref().or(grp.witness.as_deref());
-            let reached = fresh
-                .reach_with_witness_full(key, cs_k.as_ref(), pcb_k.as_ref(), sp_k.as_ref(), eff_wit)
-                .unwrap();
+            let mut uniq = HashSet::new();
+            for (key, cs_k, pcb_k, sp_k, key_wit) in &grp.keys {
+                assert!(
+                    uniq.insert((*key, cs_k.clone(), pcb_k.clone(), sp_k.clone())),
+                    "harvested rooted_q keys must be cleanly deduped"
+                );
+                let mut fresh = Lattice::new(grp.start.clone()).unwrap();
+                let eff_wit = key_wit.as_deref().or(grp.witness.as_deref());
+                let reached = fresh
+                    .reach_with_witness_full(
+                        key,
+                        cs_k.as_ref(),
+                        pcb_k.as_ref(),
+                        sp_k.as_ref(),
+                        eff_wit,
+                    )
+                    .unwrap();
+                assert!(
+                    reached.is_some(),
+                    "every harvested non-CardSettlement key must be 100% reachable with its witness"
+                );
+            }
+        }
+        let _ = remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod w47_card_settlement_t2_tests {
+    use std::env::temp_dir;
+    use std::fs::{create_dir_all, read as fs_read, read_dir, read_to_string, remove_dir_all};
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::id as process_id;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::Mutex;
+
+    use serde_json::{from_str, Value};
+
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::lattice::{ExpandOut, Kind, Lattice, NONE};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{
+        SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS,
+    };
+    use crate::steps::{
+        Stage, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
+        SETTLE_PICK_OFFER_CHOICE,
+    };
+    use crate::tier1::{T1Params, Tier1};
+    use crate::turn::TARGET_STAY;
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+
+    use super::tests::base_cfg;
+    use super::{
+        make_worker_with, select_stage_balanced_6, DecidedState, GenCounters, RootedGroup, Task,
+    };
+
+    fn w47_tmp_dir(tag: &str) -> PathBuf {
+        let dir = temp_dir().join(format!("minions_w47_{tag}_{}", process_id()));
+        let _ = remove_dir_all(&dir);
+        create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn w47_card_settlement_excluded_from_rooted_t2_and_harvested_from_t1() {
+        // 1. Verify `select_stage_balanced_6` degrades cleanly when `Stage::CardSettlement` bucket
+        //    is empty (0 panics, 0 division-by-zero, full budget redistributed to active stages).
+        let mut items = Vec::new();
+        for i in 0..10usize {
+            items.push((i, Stage::Fates));
+            items.push((100 + i, Stage::Moves));
+            items.push((200 + i, Stage::Spawns));
+            items.push((300 + i, Stage::EndDurations));
+            items.push((400 + i, Stage::CombatSpells));
+        }
+        let (sel, take6, avail6) = select_stage_balanced_6(items, 25);
+        assert_eq!(avail6[4], 0);
+        assert_eq!(take6[4], 0);
+        assert_eq!(sel.len(), 25);
+        assert_eq!(take6.iter().sum::<usize>(), 25);
+        let (sel_empty, take_empty, _) = select_stage_balanced_6::<usize>(Vec::new(), 10);
+        assert!(sel_empty.is_empty());
+        assert_eq!(take_empty, [0; 6]);
+
+        // 2. Build a Wave-6 board reaching `Stage::CardSettlement` (`S3_OFFER`: ManaWell vs Drain)
+        //    with two sibling root sinks (`sink_a` = PickOffer(ManaWell), `sink_b` = PickOffer(Drain)).
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = true;
+        s.money = [0, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(2, 1) as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[idx(7, 7) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 0x4701_0001);
+        sp.mana = 2;
+        {
+            let c = sp.cold_mut();
+            c.hands[0] = [0; NUM_SPELLS];
+            c.hands[0][SpellId::Shield.index()] = 1;
+            c.offered = Some((SpellId::ManaWell, SpellId::Drain));
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+
+        let start = StepState::begin(&s, 0x4701_0002);
+        let mut lat = Lattice::new(start.clone()).unwrap();
+
+        // Walk cleanly to `S3_OFFER` and materialize BOTH sibling sinks (`ManaWell` and `Drain`).
+        let mut cur = 0u32;
+        let mut u_offer = None;
+        for _ in 0..32 {
+            if lat.nodes[cur as usize].kind == Kind::Sink {
+                break;
+            }
+            if !lat.nodes[cur as usize].prepared {
+                assert!(lat.prepare_for_test(cur).unwrap());
+            }
+            if !lat.nodes[cur as usize].expanded {
+                let nk = lat.nodes[cur as usize].kids.len();
+                lat.feed_expand(
+                    cur,
+                    &ExpandOut {
+                        logits: vec![0.0; nk],
+                        values: vec![0.5; nk],
+                        value: 0.5,
+                        energy: 0.0,
+                        trunk: None,
+                    },
+                );
+            }
+            let stg = lat.nodes[cur as usize].stage;
+            if stg == Stage::CardSettlement
+                && lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .any(|k| !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE)
+            {
+                u_offer = Some(cur);
+                break;
+            }
+            let ki = match stg {
+                Stage::Fates => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == TARGET_STAY)
+                    .unwrap(),
+                Stage::CombatSpells => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == CS_DONE_CHOICE)
+                    .unwrap(),
+                Stage::PostCombatBoard => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == PCB_DONE_CHOICE)
+                    .or_else(|| lat.nodes[cur as usize].kids.iter().position(|k| !k.dead))
+                    .unwrap(),
+                Stage::EndDurations => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == END_DUR_DONE_CHOICE)
+                    .unwrap(),
+                _ => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead)
+                    .unwrap(),
+            };
+            cur = lat.child(cur, ki).unwrap();
+        }
+        let u_offer = u_offer.expect("must reach S3_OFFER CardSettlement node");
+        let k_a = lat.nodes[u_offer as usize]
+            .kids
+            .iter()
+            .position(|k| {
+                !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE && k.cell == SpellId::ManaWell as u8
+            })
+            .expect("PickOffer(ManaWell) kid");
+        let k_b = lat.nodes[u_offer as usize]
+            .kids
+            .iter()
+            .position(|k| {
+                !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE && k.cell == SpellId::Drain as u8
+            })
+            .expect("PickOffer(Drain) kid");
+        let sink_a = lat.child(u_offer, k_a).unwrap();
+        let sink_b = lat.child(u_offer, k_b).unwrap();
+        assert_eq!(lat.nodes[sink_a as usize].kind, Kind::Sink);
+        assert_eq!(lat.nodes[sink_b as usize].kind, Kind::Sink);
+        assert_ne!(sink_a, sink_b);
+
+        // 3. Threshold gating: 1-ply blind kid (`done_n = 1`) or total visits `< 16` -> 0 records!
+        assert!(
+            lat.t1_card_settlement_records(&[(sink_a, 15, 0.70), (sink_b, 1, 0.30)], 0.02, false)
+                .is_empty(),
+            "kid with done_n < 2 (1-ply blind v1) must not emit CardSettlement record"
+        );
+        assert!(
+            lat.t1_card_settlement_records(&[(sink_a, 7, 0.70), (sink_b, 8, 0.30)], 0.02, false)
+                .is_empty(),
+            "total visits < 16 must not emit CardSettlement record"
+        );
+
+        // 4. Multi-ply T1 harvest (`Q_A = 0.70, Q_B = 0.30`, total 18 >= 16, both done_n >= 2)
+        //    under simulated `LATTICE_EVICT=3` state eviction on `u_offer`!
+        let _ = lat.evict_state_for_test(u_offer);
+        assert!(!lat.has_state_for_test(u_offer));
+        let recs =
+            lat.t1_card_settlement_records(&[(sink_a, 10, 0.70), (sink_b, 8, 0.30)], 0.02, false);
+        assert_eq!(recs.len(), 1, "expected exactly 1 multi-ply CardSettlement T2Record");
+        let r = &recs[0];
+        assert_eq!(r.node.stage, Stage::CardSettlement);
+        assert_eq!(r.kids.len(), 2);
+        assert_eq!(r.n, 18.0);
+        assert!((r.q - 0.70).abs() < 1e-5, "node q should be max 0.70, got {}", r.q);
+        let ka = r
+            .kids
+            .iter()
+            .find(|k| k.0 == SpellId::ManaWell as u8)
+            .expect("ManaWell kid");
+        let kb = r
+            .kids
+            .iter()
+            .find(|k| k.0 == SpellId::Drain as u8)
+            .expect("Drain kid");
+        assert!(
+            (ka.3 - kb.3).abs() > 0.39,
+            "targets must be strictly separated (got A={}, B={})",
+            ka.3,
+            kb.3
+        );
+        assert!((ka.3 - 0.70).abs() < 1e-5);
+        assert!((kb.3 - 0.30).abs() < 1e-5);
+        assert!(
+            ka.2 > kb.2 * 1000.0,
+            "softmax policy target must strongly prefer A (wt_a={}, wt_b={})",
+            ka.2,
+            kb.2
+        );
+        assert_eq!(ka.4, 10.0);
+        assert_eq!(kb.4, 8.0);
+
+        // 5. Full end-to-end `Worker::advance` check:
+        //    - Emits valid MLA2 + MLTK + MLRS binary files AND `games/t2_w00.jsonl` with real spell
+        //      labels (`"pick mana_well"` / `"pick drain"`) and strictly separated targets (`0.70` vs `0.30`).
+        //    - Pushes ZERO `Stage::CardSettlement` nodes into 1-ply `rooted_q`.
+        let dir = w47_tmp_dir("cs_t2");
+        let mut cfg = base_cfg(dir.clone());
+        cfg.rooted_frac = 1.0;
+        cfg.rooted.skip_forced = true;
+        cfg.rooted.tau = 0.02;
+        cfg.arb_roster = true;
+        cfg.spells_wave = 6;
+        cfg.game_log = true;
+        cfg.game_log_t2_every = 1;
+        cfg.t1_card_settle_t2 = true;
+        cfg.n1 = 18;
+        cfg.t1 = T1Params {
+            quick: false,
+            ..Default::default()
+        };
+
+        let mut t1 = Tier1::new(start, cfg.t1.clone());
+        lat.ensure_state(sink_a);
+        lat.ensure_state(sink_b);
+        let st_a = lat.nodes[sink_a as usize].state().clone();
+        let st_b = lat.nodes[sink_b as usize].state().clone();
+        t1.nodes[0].n = 18;
+        t1.nodes[0].w = 9.4;
+        t1.nodes[0].lattice = Some(Box::new(lat));
+
+        // Attach sibling root children (`same_side = false`, opponent POV -> `done_q_for_parent = 1 - w/n`).
+        let mut c1 = t1.nodes[0].clone_state_as_child(0, 0, 0);
+        c1.state = st_a.into();
+        c1.sink = sink_a;
+        c1.same_side = false;
+        c1.n = 10;
+        c1.w = 3.0; // opponent Q = 0.30 -> Hero `done_q_for_parent()` = 0.70!
+        t1.nodes.push(c1);
+        t1.nodes[0].children.push(1);
+
+        let mut c2 = t1.nodes[0].clone_state_as_child(0, 0, 0);
+        c2.state = st_b.into();
+        c2.sink = sink_b;
+        c2.same_side = false;
+        c2.n = 8;
+        c2.w = 5.6; // opponent Q = 0.70 -> Hero `done_q_for_parent()` = 0.30!
+        t1.nodes.push(c2);
+        t1.nodes[0].children.push(2);
+
+        let rooted_q: Mutex<Vec<RootedGroup>> = Mutex::new(Vec::new());
+        let c_cnt = GenCounters::default();
+        let t1_dir = dir.join("t1");
+        let t2_dir = dir.join("t2");
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
+        create_dir_all(dir.join("games")).unwrap();
+        let mut wk = make_worker_with(&cfg, 0, true, true, 0, &t1_dir, &t2_dir, &c_cnt);
+        wk.rooted_q = Some(&rooted_q);
+        let mut task = Task::Search {
+            t1,
+            real_state: Some(s.clone()),
+            started: cfg.n1,
+            vis: Vec::new(),
+            step: 0,
+            recorded: NONE,
+            cur: 0,
+            trail: Vec::new(),
+            rank: None,
+            full_turn: true,
+            decided: DecidedState::Pending,
+        };
+        let _ = wk.advance(&mut task).unwrap();
+        wk.t2w.flush().unwrap();
+        if let Some(g) = wk.glog.as_mut() {
+            g.t2.flush().unwrap();
+        }
+
+        // Verify 0 `Stage::CardSettlement` nodes in 1-ply `rooted_q`!
+        let groups = rooted_q.into_inner().unwrap();
+        for grp in &groups {
             assert!(
-                reached.is_some(),
-                "every harvested top-4 key must be 100% reachable with its sibling witness"
+                grp.stages.iter().all(|&stg| stg != Stage::CardSettlement),
+                "1-ply rooted_q must NEVER contain Stage::CardSettlement"
             );
         }
+
+        // Verify multi-ply `CardSettlement` T2 record was emitted to binary `t2/` AND JSONL log!
+        assert_eq!(c_cnt.t1_cs_t2_records.load(Relaxed), 1);
+        assert_eq!(c_cnt.t2_records.load(Relaxed), 1);
+
+        let bin_path = read_dir(&t2_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .find(|p| p.extension().is_some_and(|e| e == "bin"))
+            .expect("t2 chunk .bin must be written");
+        let bin_raw = fs_read(&bin_path).unwrap();
+        assert_eq!(&bin_raw[0..4], b"MLA2");
+        let count = u32::from_le_bytes(bin_raw[8..12].try_into().unwrap());
+        assert_eq!(count, 1);
+        assert_eq!(bin_raw[16 + 3], 5, "encoded T2Record stage_code must be 5 (CardSettlement)");
+
+        let kids_raw = fs_read(bin_path.with_extension("kids")).unwrap();
+        assert_eq!(&kids_raw[0..4], b"MLTK");
+        let k_count = u32::from_le_bytes(kids_raw[8..12].try_into().unwrap());
+        assert_eq!(k_count, 2);
+
+        let rosters_raw = fs_read(bin_path.with_extension("rosters")).unwrap();
+        assert_eq!(&rosters_raw[0..4], b"MLRS");
+
+        let jsonl = read_to_string(dir.join("games").join("t2_w00.jsonl")).unwrap();
+        let line = jsonl.lines().next().expect("t2_w00.jsonl must contain 1 record");
+        let v: Value = from_str(line).unwrap();
+        let kids_json = v["kids"].as_array().unwrap();
+        assert_eq!(kids_json.len(), 2);
+        let lbl0 = kids_json[0]["label"].as_str().unwrap();
+        let lbl1 = kids_json[1]["label"].as_str().unwrap();
+        assert!(
+            (lbl0 == "pick mana_well" && lbl1 == "pick drain")
+                || (lbl0 == "pick drain" && lbl1 == "pick mana_well"),
+            "T2 JSONL must print true spell names, got ({lbl0:?}, {lbl1:?})"
+        );
+        let t0 = kids_json[0]["target"].as_f64().unwrap();
+        let t1_v = kids_json[1]["target"].as_f64().unwrap();
+        assert!(
+            (t0 - t1_v).abs() > 0.39,
+            "T2 JSONL targets must be strictly separated (got {t0} vs {t1_v})"
+        );
+
         let _ = remove_dir_all(&dir);
     }
 }
