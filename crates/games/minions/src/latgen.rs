@@ -108,7 +108,9 @@ use crate::stepsp::{
 };
 use crate::t2route;
 use crate::tally::flush as flush_tally;
-use crate::tier1::{edge_v, Need1, SpecialTurn, T1Params, Tier1, Visit, XWORLD_SHARED_STATS};
+use crate::tier1::{
+    edge_v, ChanceKind, Need1, SpecialTurn, T1Params, Tier1, Visit, XWORLD_SHARED_STATS,
+};
 use crate::turn::{realize as realize_turn, TurnSpec, NO_MOVE};
 use crate::units::{
     sample_roster_for_wave, NecroKind, NecroSpec, RosterKind, RosterRef, ADV_NECROS_FULL,
@@ -118,6 +120,11 @@ use crate::units::{
 };
 
 pub const T2_VERSION: u32 = 1;
+
+/// Maximum spell-era interior T1 value targets emitted per `RootWorld` or `MergedWorld`
+/// chance parent (`Wave 48`): keeps at most one counterfactual sampled-hand/offer decision
+/// child per distinct board (deterministic tie-break: `(done_n desc, world_idx asc, node_idx asc)`).
+pub const MAX_SPELL_INTERIOR_PER_CHANCE: usize = 1;
 
 #[cfg(target_env = "gnu")]
 extern "C" {
@@ -2379,6 +2386,9 @@ pub struct GenCounters {
     /// Turns where `--mask-explore-dq` flushed pending `lv_t1_pending` outcomes as unlabeled.
     pub explore_outcome_masks: AtomicU64,
     pub t1_records: AtomicU64,
+    /// Interior (`i > 0`) tier-1 value records written via `--t1-min-visits` (`outcome == 0`).
+    /// Excluded from `--target-t1` stopping progress and `--rooted-per-t1` T2 quota scaling.
+    pub t1_interior_records: AtomicU64,
     /// `lview` root tier-1 records stamped with a finished game outcome vs flushed unfinished (`outcome == 0`).
     pub t1_outcomes_labeled: AtomicU64,
     pub t1_outcomes_unlabeled: AtomicU64,
@@ -6294,12 +6304,14 @@ impl Worker<'_> {
         skip_subtree: Option<u32>,
         allow_energy: bool,
     ) -> Result<()> {
-        if t1.nodes[0].state.base.spells_enabled {
-            // W4: Interior nodes (`i > 0`) live in the determinized world (hallucinated
-            // opponent hands & deck order) and must never be emitted as training targets.
+        let is_spells = t1.nodes[0].state.base.spells_enabled;
+        // Under spells, interior T1 harvesting requires active PW chance (`c_ch1 > 0.0`);
+        // legacy Wave-4 single-world determinization (`c_ch1 == 0.0`) must never emit
+        // interior training targets. Interior `t1e` energy groups stay OFF under spells.
+        if is_spells && t1.params.c_ch1 <= 0.0 {
             return Ok(());
         }
-        let want_e = allow_energy && self.cfg.lview && self.cfg.energy_min_visits > 0;
+        let want_e = !is_spells && allow_energy && self.cfg.lview && self.cfg.energy_min_visits > 0;
         let want_v = self.cfg.t1_min_visits > 0 && !self.cfg.harvest_t1;
         if (!want_e && !want_v) || t1.nodes.len() <= 1 {
             return Ok(());
@@ -6313,6 +6325,15 @@ impl Worker<'_> {
                     skip[ui] = true;
                     for &c in &t1.nodes[ui].children {
                         stack.push(c);
+                    }
+                    // Mirror `Tier1::reroot`: a `MergeProxy` inside `skip_subtree` carries its
+                    // canonical `MergedWorld` (and all its descendants) into the next turn, so
+                    // mark `canon_chance` skipped to prevent double-recording across turns.
+                    if t1.nodes[ui].chance_kind == ChanceKind::MergeProxy {
+                        let cc = t1.nodes[ui].canon_chance;
+                        if cc != NONE {
+                            stack.push(cc);
+                        }
                     }
                 }
             }
@@ -6333,21 +6354,119 @@ impl Worker<'_> {
             }
         }
         if want_v {
-            for (i, node) in t1.nodes.iter().enumerate().skip(1) {
-                if skip[i]
-                    || node.n < self.cfg.t1_min_visits
-                    || node.terminal.is_some()
-                    || node.state.is_terminal()
-                {
-                    continue;
+            if is_spells {
+                self.record_spell_interior_v(t1, &skip)?;
+            } else {
+                for (i, node) in t1.nodes.iter().enumerate().skip(1) {
+                    if skip[i]
+                        || node.n < self.cfg.t1_min_visits
+                        || node.terminal.is_some()
+                        || node.state.is_terminal()
+                    {
+                        continue;
+                    }
+                    let v = match (self.cfg.target_shrink, self.cfg.t1_turn_min) {
+                        (Some((a, b, m)), _) => t1.shrink_value(i as u32, a, b, m),
+                        (None, 0) => node.q(),
+                        (None, m) => t1.max_value_min(i as u32, m).unwrap_or_else(|| node.q()),
+                    };
+                    self.push_t1_direct(&node.state, v as f32, node.n)?;
+                    self.c.t1_records.fetch_add(1, Relaxed);
+                    self.c.t1_interior_records.fetch_add(1, Relaxed);
                 }
-                let v = match (self.cfg.target_shrink, self.cfg.t1_turn_min) {
-                    (Some((a, b, m)), _) => t1.shrink_value(i as u32, a, b, m),
-                    (None, 0) => node.q(),
-                    (None, m) => t1.max_value_min(i as u32, m).unwrap_or_else(|| node.q()),
-                };
-                self.push_t1_direct(&node.state, v as f32, node.n)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Wave 48: Spell-safe interior T1 value harvesting (`outcome == 0`).
+    ///
+    /// Emits ONLY expanded, non-chance, non-terminal, non-skipped interior decision nodes
+    /// (`done_n >= t1_min_visits`, `!children.is_empty()`, finite `done_q`) from three leak-free
+    /// buckets:
+    /// 1. Pre-chance Hero nodes (`!has_chance_ancestor(i)` and `node.state.flipped == root.flipped`,
+    ///    e.g. `PickNecro -> Turn 0` or `same_side` multi-point board resets).
+    /// 2. Ply-1 Opponent decision children of `ChanceKind::RootWorld` (`<= MAX_SPELL_INTERIOR_PER_CHANCE`
+    ///    per `RootWorld` parent, tie-broken by `(done_n desc, world_idx asc, node_idx asc)`).
+    /// 3. Ply-2 Hero decision children of `ChanceKind::MergedWorld` (`<= MAX_SPELL_INTERIOR_PER_CHANCE`
+    ///    per `MergedWorld` parent, same deterministic tie-break).
+    ///
+    /// Never emits `is_chance` nodes, `ChanceKind::OfferDraw` descendants, or `LegacyFixedK` children.
+    fn record_spell_interior_v(&mut self, t1: &Tier1, skip: &[bool]) -> Result<()> {
+        let min_visits = self.cfg.t1_min_visits;
+        let root_flipped = t1.nodes[0].state.flipped;
+        let mut pre_chance: Vec<(u32, u32, f64)> = Vec::new();
+        let mut by_chance_parent: HashMap<u32, Vec<(u32, u16, u32, f64)>> = HashMap::new();
+
+        for (i, node) in t1.nodes.iter().enumerate().skip(1) {
+            if skip[i]
+                || node.is_chance
+                || node.terminal.is_some()
+                || node.state.is_terminal()
+                || node.children.is_empty()
+            {
+                continue;
+            }
+            let done_n = node.done_n();
+            if done_n < min_visits {
+                continue;
+            }
+            let Some(q_done) = node.done_q() else {
+                continue;
+            };
+            let idx = i as u32;
+            let parent = node.parent;
+            let eligible_chance_parent = if parent != NONE {
+                matches!(
+                    t1.nodes[parent as usize].chance_kind,
+                    ChanceKind::RootWorld | ChanceKind::MergedWorld
+                )
+            } else {
+                false
+            };
+            let is_pre_chance_hero = !eligible_chance_parent
+                && !t1.has_chance_ancestor(idx)
+                && node.state.flipped == root_flipped;
+            if !eligible_chance_parent && !is_pre_chance_hero {
+                continue;
+            }
+            let v = match (self.cfg.target_shrink, self.cfg.t1_turn_min) {
+                (Some((a, b, m)), _) => t1.shrink_value(idx, a, b, m),
+                (None, 0) => q_done,
+                (None, m) => t1.max_value_min(idx, m).unwrap_or(q_done),
+            };
+            if !v.is_finite() {
+                continue;
+            }
+            if is_pre_chance_hero {
+                pre_chance.push((idx, done_n, v));
+            } else {
+                by_chance_parent
+                    .entry(parent)
+                    .or_default()
+                    .push((done_n, node.world_idx, idx, v));
+            }
+        }
+
+        for (idx, done_n, v) in pre_chance {
+            self.push_t1_direct(&t1.nodes[idx as usize].state, v as f32, done_n)?;
+            self.c.t1_records.fetch_add(1, Relaxed);
+            self.c.t1_interior_records.fetch_add(1, Relaxed);
+        }
+
+        let mut chance_parents: Vec<(u32, Vec<(u32, u16, u32, f64)>)> =
+            by_chance_parent.into_iter().collect();
+        chance_parents.sort_unstable_by_key(|&(par, _)| par);
+        for (_par, mut cands) in chance_parents {
+            cands.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            for (done_n, _wi, idx, v) in cands.into_iter().take(MAX_SPELL_INTERIOR_PER_CHANCE) {
+                self.push_t1_direct(&t1.nodes[idx as usize].state, v as f32, done_n)?;
                 self.c.t1_records.fetch_add(1, Relaxed);
+                self.c.t1_interior_records.fetch_add(1, Relaxed);
             }
         }
         Ok(())
@@ -9766,11 +9885,16 @@ fn effective_temp1_dir1(cfg: &GenConfig, turn: u32) -> (f64, f64) {
     (temp1, dir1_frac)
 }
 
-/// Progress toward `cfg.target_t1`: excludes decided-stopped turns when
-/// `cfg.decided_skip_quota` is set (preserving exact `t1_records` and carryover conservation).
+/// Progress toward `cfg.target_t1`: counts real root T1 turns (excluding bonus interior
+/// `--t1-min-visits` records so `--target-t1` never cuts real game turns short), and also
+/// excludes decided-stopped turns when `cfg.decided_skip_quota` is set (preserving exact
+/// `t1_records` and carryover conservation).
 #[inline]
 fn t1_quota_progress(cfg: &GenConfig, c: &GenCounters) -> u64 {
-    let total = c.t1_records.load(Relaxed);
+    let total = c
+        .t1_records
+        .load(Relaxed)
+        .saturating_sub(c.t1_interior_records.load(Relaxed));
     if cfg.decided_skip_quota {
         total.saturating_sub(c.decided_stops.load(Relaxed))
     } else {
@@ -10826,7 +10950,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 let ev = (c.eval_ns.load(Relaxed) + dc.eval_ns.load(Relaxed)) as f64;
                 let cpu = (c.cpu_ns.load(Relaxed) + dc.cpu_ns.load(Relaxed)) as f64;
                 eprintln!(
-                    "  {el:.0}s: games {} ({} pooled) turns {} (+{} opening, {} steps ({} off top), {} anchors), t1 {} ({} views, {} t1-harvested, {} t2 back-filled, {} harvested ({} exhausted, {} implicit, {} kid targets, {:.0}s), kept trees {} ({:.0} visits each), {} kid records, {} floor visits, {} kids stuck) t2 {} ({:.0}/s), expansions {:.0}/s ({:.1} kids), values {:.0}/s, eval share {:.0}%, rounds {}, widening descents {} ({:.1}% repeats)",
+                    "  {el:.0}s: games {} ({} pooled) turns {} (+{} opening, {} steps ({} off top), {} anchors), t1 {} ({} interior, {} views, {} t1-harvested, {} t2 back-filled, {} harvested ({} exhausted, {} implicit, {} kid targets, {:.0}s), kept trees {} ({:.0} visits each), {} kid records, {} floor visits, {} kids stuck) t2 {} ({:.0}/s), expansions {:.0}/s ({:.1} kids), values {:.0}/s, eval share {:.0}%, rounds {}, widening descents {} ({:.1}% repeats)",
                     c.games.load(Relaxed),
                     c.pooled.load(Relaxed),
                     c.turns.load(Relaxed),
@@ -10835,6 +10959,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     c.steps_off_top.load(Relaxed),
                     c.anchors.load(Relaxed),
                     c.t1_records.load(Relaxed),
+                    c.t1_interior_records.load(Relaxed),
                     c.view_records.load(Relaxed),
                     c.t1_harvested.load(Relaxed),
                     c.t2_backfilled.load(Relaxed),
@@ -11764,7 +11889,10 @@ fn rooted_phase_with(
         }
         handles.shuffle(&mut ChaCha8Rng::seed_from_u64(cfg.seed ^ 0x7007));
         let selected_handles: Vec<(usize, usize)> = if cfg.rooted_per_t1 > 0.0 {
-            let t1 = c.t1_records.load(Relaxed);
+            let t1 = c
+                .t1_records
+                .load(Relaxed)
+                .saturating_sub(c.t1_interior_records.load(Relaxed));
             let want = (cfg.rooted_per_t1 * t1 as f64).round() as usize;
             let queued_len = handles.len();
             if cfg.rooted_stage_balance {
@@ -21603,6 +21731,842 @@ mod w47_card_settlement_t2_tests {
             (t0 - t1_v).abs() > 0.39,
             "T2 JSONL targets must be strictly separated (got {t0} vs {t1_v})"
         );
+
+        let _ = remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod w48_spell_interior_t1_tests {
+    use std::env::temp_dir;
+    use std::fs::{create_dir_all, read as fs_read, read_dir, remove_dir_all};
+    use std::hash::{BuildHasher, Hash, Hasher};
+    use std::path::PathBuf;
+    use std::process::id as process_id;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex};
+
+    use anyhow::Result;
+    use foldhash::quality::FixedState;
+
+    use super::tests::base_cfg;
+    use super::{
+        make_worker_with, rooted_phase_with, t1_quota_progress, GenCounters, RootedGroup,
+        MAX_SPELL_INTERIOR_PER_CHANCE, MSTA_MAGIC, MSTA_REC_BYTES_V2,
+    };
+    use crate::game::{MinionsState, MAX_TURNS};
+    use crate::lattice::{ExpandOut, ExpandReq, Key, LatticeEval, ValueOut, NONE};
+    use crate::steps::{Stage, StepState};
+    use crate::tier1::{ChanceKind, T1Params, Tier1};
+    use crate::units::NECRO_BASIC;
+
+    fn w48_tmp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Relaxed);
+        let dir = temp_dir().join(format!("minions_w48_{tag}_{}_{id}", process_id()));
+        let _ = remove_dir_all(&dir);
+        create_dir_all(dir.join("t1")).unwrap();
+        create_dir_all(dir.join("t2")).unwrap();
+        create_dir_all(dir.join("t1e")).unwrap();
+        dir
+    }
+
+    struct SpellHashEval;
+
+    impl SpellHashEval {
+        fn mix(mut x: u64) -> u64 {
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            x ^ (x >> 33)
+        }
+
+        fn state_hash(s: &StepState) -> u64 {
+            let k = s.base.key();
+            let mut h = Self::mix((k as u64) ^ ((k >> 64) as u64));
+            if let Some(obs) = s.base.observable_spell_view() {
+                let mut hasher = FixedState::with_seed(0x5045_4C4C_4841_5348).build_hasher();
+                obs.my_hand.hash(&mut hasher);
+                obs.offered.hash(&mut hasher);
+                obs.mana.hash(&mut hasher);
+                obs.opp_hand_size.hash(&mut hasher);
+                h = Self::mix(h ^ hasher.finish());
+            }
+            h
+        }
+    }
+
+    impl LatticeEval for SpellHashEval {
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let e = reqs
+                .iter()
+                .map(|r| {
+                    let mut h = Self::state_hash(r.node);
+                    for chunk in r.node.spec.as_bytes().chunks(8) {
+                        let mut w = 0u64;
+                        for (j, &b) in chunk.iter().enumerate() {
+                            w |= u64::from(b) << (j * 8);
+                        }
+                        h = Self::mix(h ^ w);
+                    }
+                    let unit = |z: u64| (z % 1_000_000) as f32 / 1e6;
+                    let logits: Vec<f32> = r
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &(c, s))| {
+                            let sl = (u64::from(c) << 8) | u64::from(s);
+                            (unit(Self::mix(h ^ sl ^ (j as u64).wrapping_mul(17))) - 0.5) * 3.0
+                        })
+                        .collect();
+                    let values: Vec<f32> = r
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &(c, s))| {
+                            let sl = (u64::from(c) << 8) | u64::from(s);
+                            0.15
+                                + 0.70
+                                    * unit(Self::mix(
+                                        h ^ sl ^ (j as u64).wrapping_mul(31) ^ 0x3333,
+                                    ))
+                        })
+                        .collect();
+                    ExpandOut {
+                        logits,
+                        values,
+                        value: 0.15 + 0.70 * unit(Self::mix(h ^ 0x5555)),
+                        energy: (unit(Self::mix(h ^ 0x1234)) - 0.5) * 6.0,
+                        trunk: None,
+                    }
+                })
+                .collect();
+            let v = states
+                .iter()
+                .map(|s| {
+                    let h = Self::state_hash(s);
+                    let u = (Self::mix(h ^ 0xA5A5) % 1_000_000) as f32 / 1e6;
+                    ValueOut {
+                        v: 0.15 + 0.70 * u,
+                        trunk: None,
+                    }
+                })
+                .collect();
+            Ok((e, v))
+        }
+    }
+
+    fn read_msta_v2_records(t1_dir: &PathBuf) -> Vec<(u16, u16, u16, f32, f32)> {
+        let mut out = Vec::new();
+        let mut paths: Vec<PathBuf> = read_dir(t1_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "bin"))
+            .collect();
+        paths.sort();
+        for p in paths {
+            let raw = fs_read(&p).unwrap();
+            assert_eq!(&raw[0..4], MSTA_MAGIC);
+            let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+            let rec_bytes = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+            assert_eq!(rec_bytes, MSTA_REC_BYTES_V2);
+            assert_eq!(raw.len(), 16 + count * MSTA_REC_BYTES_V2);
+            for k in 0..count {
+                let b = &raw[16 + k * MSTA_REC_BYTES_V2..16 + (k + 1) * MSTA_REC_BYTES_V2];
+                let visits = u16::from_le_bytes(b[4..6].try_into().unwrap());
+                let turn = u16::from_le_bytes(b[6..8].try_into().unwrap());
+                let outcome = u16::from_le_bytes(b[8..10].try_into().unwrap());
+                let target = f32::from_le_bytes(b[12..16].try_into().unwrap());
+                let prior = f32::from_le_bytes(b[16..20].try_into().unwrap());
+                out.push((visits, turn, outcome, target, prior));
+            }
+        }
+        out
+    }
+
+    /// Add an unvisited dummy child to `parent` so `parent.children.is_empty() == false`.
+    fn attach_dummy_leaf(t1: &mut Tier1, parent: u32) -> u32 {
+        let id = t1.nodes.len() as u32;
+        let child_idx = t1.nodes[parent as usize].children.len() as u32;
+        let mut leaf = t1.nodes[parent as usize].clone_state_as_child(parent, child_idx, 0);
+        leaf.n = 1;
+        leaf.w = 0.5;
+        leaf.is_chance = false;
+        leaf.chance_kind = ChanceKind::None;
+        t1.nodes.push(leaf);
+        t1.nodes[parent as usize].children.push(id);
+        id
+    }
+
+    #[test]
+    fn w48_spell_interior_buckets_caps_exclusions_and_msta_v2_encoding() {
+        assert_eq!(MAX_SPELL_INTERIOR_PER_CHANCE, 1);
+        let dir = w48_tmp_dir("buckets");
+        let mut cfg = base_cfg(dir.clone());
+        cfg.arb_roster = true;
+        cfg.spells_wave = 6;
+        cfg.lview = true;
+        cfg.t1_min_visits = 3;
+        cfg.energy_min_visits = 1; // Must stay OFF under spells!
+        cfg.t1 = T1Params {
+            c_ch1: 3.5,
+            alpha_ch1: 0.5,
+            c_ch: 1.0,
+            alpha_ch: 0.5,
+            chance_merge: true,
+            backup_p: 16.0,
+            ..T1Params::default()
+        };
+
+        let mut base = MinionsState::with_map_and_bid(3, 0, 0).with_spells_wave6(0x4800_0001);
+        base.turn_cap = MAX_TURNS;
+        base.prime_nw_hist();
+        let root_st = StepState::begin(&base, 0x4800_0001);
+        let mut t1 = Tier1::new(root_st, cfg.t1.clone());
+        let root_flipped = t1.nodes[0].state.flipped;
+
+        // 1. Pre-chance Hero node (`!has_chance_ancestor`, `flipped == root_flipped`, expanded) -> EMIT!
+        let pre_hero = t1.nodes.len() as u32;
+        let mut n_pre_hero = t1.nodes[0].clone_state_as_child(0, 0, 0);
+        n_pre_hero.same_side = true;
+        n_pre_hero.n = 5;
+        n_pre_hero.pm = Some(0.62);
+        t1.nodes.push(n_pre_hero);
+        t1.nodes[0].children.push(pre_hero);
+        attach_dummy_leaf(&mut t1, pre_hero);
+        attach_dummy_leaf(&mut t1, pre_hero); // >= 2 children to verify want_e stays OFF!
+
+        // 2. Pre-chance Opponent node (`!has_chance_ancestor`, `flipped != root_flipped`) -> EXCLUDE!
+        let pre_opp = t1.nodes.len() as u32;
+        let mut n_pre_opp = t1.nodes[0].clone_state_as_child(0, 1, 0);
+        n_pre_opp.state.flipped = !root_flipped;
+        n_pre_opp.n = 8;
+        n_pre_opp.pm = Some(0.55);
+        t1.nodes.push(n_pre_opp);
+        t1.nodes[0].children.push(pre_opp);
+        attach_dummy_leaf(&mut t1, pre_opp);
+
+        // 3. Unexpanded pre-chance Hero leaf (`children.is_empty()`) -> EXCLUDE!
+        let pre_leaf = t1.nodes.len() as u32;
+        let mut n_pre_leaf = t1.nodes[0].clone_state_as_child(0, 2, 0);
+        n_pre_leaf.same_side = true;
+        n_pre_leaf.n = 10;
+        n_pre_leaf.pm = Some(0.41);
+        t1.nodes.push(n_pre_leaf);
+        t1.nodes[0].children.push(pre_leaf);
+
+        // 4. RootWorld #1 (`is_chance == true` -> EXCLUDE itself, cap children to 1 by (done_n desc, wi asc, id asc)).
+        let rw1 = t1.nodes.len() as u32;
+        let mut n_rw1 = t1.nodes[0].clone_state_as_child(0, 3, 0);
+        n_rw1.is_chance = true;
+        n_rw1.chance_kind = ChanceKind::RootWorld;
+        n_rw1.n = 24;
+        n_rw1.pm = Some(0.50);
+        t1.nodes.push(n_rw1);
+        t1.nodes[0].children.push(rw1);
+
+        let rw1_w0 = t1.nodes.len() as u32;
+        let mut n_rw1_w0 = t1.nodes[0].clone_state_as_child(rw1, 0, 0);
+        n_rw1_w0.state.flipped = !root_flipped;
+        n_rw1_w0.n = 4;
+        n_rw1_w0.pm = Some(0.31);
+        t1.nodes.push(n_rw1_w0);
+        t1.nodes[rw1 as usize].children.push(rw1_w0);
+        attach_dummy_leaf(&mut t1, rw1_w0);
+
+        // Highest done_n (6) and lowest world_idx (1 < 2) -> WINNER for rw1!
+        let rw1_w1 = t1.nodes.len() as u32;
+        let mut n_rw1_w1 = t1.nodes[0].clone_state_as_child(rw1, 1, 1);
+        n_rw1_w1.state.flipped = !root_flipped;
+        n_rw1_w1.n = 6;
+        n_rw1_w1.pm = Some(0.44);
+        t1.nodes.push(n_rw1_w1);
+        t1.nodes[rw1 as usize].children.push(rw1_w1);
+        attach_dummy_leaf(&mut t1, rw1_w1);
+
+        // Tied done_n (6) but higher world_idx (2 > 1) -> CAPPED OUT!
+        let rw1_w2 = t1.nodes.len() as u32;
+        let mut n_rw1_w2 = t1.nodes[0].clone_state_as_child(rw1, 2, 2);
+        n_rw1_w2.state.flipped = !root_flipped;
+        n_rw1_w2.n = 6;
+        n_rw1_w2.pm = Some(0.77);
+        t1.nodes.push(n_rw1_w2);
+        t1.nodes[rw1 as usize].children.push(rw1_w2);
+        attach_dummy_leaf(&mut t1, rw1_w2);
+
+        // High n (8) but inflight = 6 -> done_n = 2 < 3 -> EXCLUDE!
+        let rw1_inf = t1.nodes.len() as u32;
+        let mut n_rw1_inf = t1.nodes[0].clone_state_as_child(rw1, 3, 0);
+        n_rw1_inf.state.flipped = !root_flipped;
+        n_rw1_inf.n = 8;
+        n_rw1_inf.inflight = 6;
+        n_rw1_inf.pm = Some(0.99);
+        t1.nodes.push(n_rw1_inf);
+        t1.nodes[rw1 as usize].children.push(rw1_inf);
+        attach_dummy_leaf(&mut t1, rw1_inf);
+
+        // Unexpanded leaf (`children.is_empty()`) with n = 12 -> EXCLUDE!
+        let rw1_leaf = t1.nodes.len() as u32;
+        let mut n_rw1_leaf = t1.nodes[0].clone_state_as_child(rw1, 4, 3);
+        n_rw1_leaf.state.flipped = !root_flipped;
+        n_rw1_leaf.n = 12;
+        n_rw1_leaf.pm = Some(0.88);
+        t1.nodes.push(n_rw1_leaf);
+        t1.nodes[rw1 as usize].children.push(rw1_leaf);
+
+        // Terminal child with n = 12 -> EXCLUDE!
+        let rw1_term = t1.nodes.len() as u32;
+        let mut n_rw1_term = t1.nodes[0].clone_state_as_child(rw1, 5, 4);
+        n_rw1_term.state.flipped = !root_flipped;
+        n_rw1_term.n = 12;
+        n_rw1_term.terminal = Some(1.0);
+        t1.nodes.push(n_rw1_term);
+        t1.nodes[rw1 as usize].children.push(rw1_term);
+        attach_dummy_leaf(&mut t1, rw1_term);
+
+        // 5. RootWorld #2 with inflight virtual loss (`pm = None, n = 5, inflight = 1, w = 2.6`)
+        //    -> `done_n = 4`, `done_q = (2.6 - 1.0) / 4.0 = 0.40` (same_side = false)!
+        let rw2 = t1.nodes.len() as u32;
+        let mut n_rw2 = t1.nodes[0].clone_state_as_child(0, 4, 0);
+        n_rw2.is_chance = true;
+        n_rw2.chance_kind = ChanceKind::RootWorld;
+        n_rw2.n = 10;
+        t1.nodes.push(n_rw2);
+        t1.nodes[0].children.push(rw2);
+
+        let rw2_w1 = t1.nodes.len() as u32;
+        let mut n_rw2_w1 = t1.nodes[0].clone_state_as_child(rw2, 0, 1);
+        n_rw2_w1.state.flipped = !root_flipped;
+        n_rw2_w1.same_side = false;
+        n_rw2_w1.n = 5;
+        n_rw2_w1.inflight = 1;
+        n_rw2_w1.w = 2.6;
+        n_rw2_w1.pm = None;
+        t1.nodes.push(n_rw2_w1);
+        t1.nodes[rw2 as usize].children.push(rw2_w1);
+        attach_dummy_leaf(&mut t1, rw2_w1);
+
+        // 6. OfferDraw chance node + child + deep descendant -> ALL EXCLUDED!
+        let od = t1.nodes.len() as u32;
+        let mut n_od = t1.nodes[0].clone_state_as_child(rw1_w1, 1, 0);
+        n_od.is_chance = true;
+        n_od.chance_kind = ChanceKind::OfferDraw;
+        n_od.n = 15;
+        t1.nodes.push(n_od);
+        t1.nodes[rw1_w1 as usize].children.push(od);
+
+        let od_child = t1.nodes.len() as u32;
+        let mut n_od_c = t1.nodes[0].clone_state_as_child(od, 0, 0);
+        n_od_c.n = 9;
+        n_od_c.pm = Some(0.19);
+        t1.nodes.push(n_od_c);
+        t1.nodes[od as usize].children.push(od_child);
+        attach_dummy_leaf(&mut t1, od_child);
+
+        let od_deep = t1.nodes.len() as u32;
+        let mut n_od_d = t1.nodes[0].clone_state_as_child(od_child, 1, 0);
+        n_od_d.n = 9;
+        n_od_d.pm = Some(0.21);
+        t1.nodes.push(n_od_d);
+        t1.nodes[od_child as usize].children.push(od_deep);
+        attach_dummy_leaf(&mut t1, od_deep);
+
+        // 7. Canonical MergedWorld (`parent = NONE`) + MergeProxy under `rw1_w0`:
+        //    MergedWorld & MergeProxy EXCLUDED; decision child capped to 1 by (done_n desc, wi asc, id asc).
+        let mw = t1.nodes.len() as u32;
+        let mut n_mw = t1.nodes[0].clone_state_as_child(NONE, 0, 0);
+        n_mw.is_chance = true;
+        n_mw.chance_kind = ChanceKind::MergedWorld;
+        n_mw.n = 18;
+        t1.nodes.push(n_mw);
+
+        let px = t1.nodes.len() as u32;
+        let mut n_px = t1.nodes[0].clone_state_as_child(rw1_w0, 1, 0);
+        n_px.is_chance = true;
+        n_px.chance_kind = ChanceKind::MergeProxy;
+        n_px.canon_chance = mw;
+        n_px.n = 18;
+        t1.nodes.push(n_px);
+        t1.nodes[rw1_w0 as usize].children.push(px);
+
+        // Add world_idx = 2 BEFORE world_idx = 0 (tied done_n = 5) -> world_idx = 0 must win!
+        let mw_w2 = t1.nodes.len() as u32;
+        let mut n_mw_w2 = t1.nodes[0].clone_state_as_child(mw, 0, 2);
+        n_mw_w2.n = 5;
+        n_mw_w2.pm = Some(0.71);
+        t1.nodes.push(n_mw_w2);
+        t1.nodes[mw as usize].children.push(mw_w2);
+        attach_dummy_leaf(&mut t1, mw_w2);
+
+        let mw_w0 = t1.nodes.len() as u32;
+        let mut n_mw_w0 = t1.nodes[0].clone_state_as_child(mw, 1, 0);
+        n_mw_w0.n = 5;
+        n_mw_w0.pm = Some(0.83);
+        t1.nodes.push(n_mw_w0);
+        t1.nodes[mw as usize].children.push(mw_w0);
+        attach_dummy_leaf(&mut t1, mw_w0);
+
+        let mw_leaf = t1.nodes.len() as u32;
+        let mut n_mw_leaf = t1.nodes[0].clone_state_as_child(mw, 2, 1);
+        n_mw_leaf.n = 9;
+        n_mw_leaf.pm = Some(0.95);
+        t1.nodes.push(n_mw_leaf);
+        t1.nodes[mw as usize].children.push(mw_leaf);
+
+        let c = GenCounters::default();
+        let t1_dir = dir.join("t1");
+        let t2_dir = dir.join("t2");
+        let mut wk = make_worker_with(&cfg, 0, true, true, 0, &t1_dir, &t2_dir, &c);
+        wk.record_interior_skip_ex(&t1, None, true).unwrap();
+        wk.t1w.flush().unwrap();
+
+        assert_eq!(
+            c.energy_groups.load(Relaxed),
+            0,
+            "want_e must stay OFF under spells_enabled"
+        );
+        assert_eq!(c.t1_records.load(Relaxed), 4);
+        assert_eq!(c.t1_interior_records.load(Relaxed), 4);
+        assert_eq!(
+            t1_quota_progress(&cfg, &c),
+            0,
+            "interior records must contribute 0 to --target-t1 stopping progress"
+        );
+
+        let recs = read_msta_v2_records(&t1_dir);
+        assert_eq!(recs.len(), 4);
+        let expected: [(u16, f32); 4] = [
+            (5, 0.62), // pre_hero
+            (6, 0.44), // rw1_w1
+            (4, 0.40), // rw2_w1 (done_n = 5 - 1, done_q strips virtual loss)
+            (5, 0.83), // mw_w0 (world_idx 0 wins tie over world_idx 2)
+        ];
+        for (idx, &(ev, et)) in expected.iter().enumerate() {
+            let (vis, _turn, outcome, target, prior) = recs[idx];
+            assert_eq!(vis, ev, "record {idx} visits mismatch");
+            assert_eq!(outcome, 0, "record {idx} outcome must be 0 (unlabeled)");
+            assert_eq!(prior, 0.0, "record {idx} prior must be 0.0");
+            assert!(
+                (target - et).abs() < 1e-5,
+                "record {idx} target mismatch: got {target}, expected {et}"
+            );
+        }
+
+        let _ = remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w48_spell_interior_legacy_c_ch1_zero_and_legacy_fixed_k_excluded() {
+        let dir = w48_tmp_dir("legacy_guard");
+        let mut cfg = base_cfg(dir.clone());
+        cfg.arb_roster = true;
+        cfg.spells_wave = 6;
+        cfg.lview = true;
+        cfg.t1_min_visits = 2;
+
+        let mut base = MinionsState::with_map_and_bid(3, 0, 0).with_spells_wave6(0x4800_0002);
+        base.turn_cap = MAX_TURNS;
+        base.prime_nw_hist();
+        let st = StepState::begin(&base, 0x4800_0002);
+
+        // 1. Legacy single-world determinization (`c_ch1 == 0.0`) -> 0 records!
+        let mut t1_zero = Tier1::new(
+            st.clone(),
+            T1Params {
+                c_ch1: 0.0,
+                ..T1Params::default()
+            },
+        );
+        let ch = t1_zero.nodes.len() as u32;
+        let mut n_ch = t1_zero.nodes[0].clone_state_as_child(0, 0, 0);
+        n_ch.same_side = true;
+        n_ch.n = 10;
+        n_ch.pm = Some(0.60);
+        t1_zero.nodes.push(n_ch);
+        t1_zero.nodes[0].children.push(ch);
+        attach_dummy_leaf(&mut t1_zero, ch);
+
+        let c = GenCounters::default();
+        let mut wk = make_worker_with(
+            &cfg,
+            0,
+            true,
+            true,
+            0,
+            &dir.join("t1"),
+            &dir.join("t2"),
+            &c,
+        );
+        wk.record_interior_skip_ex(&t1_zero, None, true).unwrap();
+        assert_eq!(c.t1_records.load(Relaxed), 0);
+
+        // 2. LegacyFixedK parent even when `c_ch1 > 0.0` -> 0 records!
+        let mut t1_fk = Tier1::new(
+            st,
+            T1Params {
+                c_ch1: 3.5,
+                ..T1Params::default()
+            },
+        );
+        let lfk = t1_fk.nodes.len() as u32;
+        let mut n_lfk = t1_fk.nodes[0].clone_state_as_child(0, 0, 0);
+        n_lfk.is_chance = true;
+        n_lfk.chance_kind = ChanceKind::LegacyFixedK;
+        n_lfk.n = 12;
+        t1_fk.nodes.push(n_lfk);
+        t1_fk.nodes[0].children.push(lfk);
+
+        let fk_w0 = t1_fk.nodes.len() as u32;
+        let mut n_fk_w0 = t1_fk.nodes[0].clone_state_as_child(lfk, 0, 0);
+        n_fk_w0.n = 8;
+        n_fk_w0.pm = Some(0.55);
+        t1_fk.nodes.push(n_fk_w0);
+        t1_fk.nodes[lfk as usize].children.push(fk_w0);
+        attach_dummy_leaf(&mut t1_fk, fk_w0);
+
+        wk.record_interior_skip_ex(&t1_fk, None, true).unwrap();
+        assert_eq!(c.t1_records.load(Relaxed), 0);
+
+        let _ = remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w48_spell_interior_skip_subtree_and_merge_proxy_dedup() {
+        let dir = w48_tmp_dir("skip_merge");
+        let mut cfg = base_cfg(dir.clone());
+        cfg.arb_roster = true;
+        cfg.spells_wave = 6;
+        cfg.lview = true;
+        cfg.t1_min_visits = 3;
+        cfg.t1 = T1Params {
+            c_ch1: 3.5,
+            alpha_ch1: 0.5,
+            c_ch: 1.0,
+            alpha_ch: 0.5,
+            chance_merge: true,
+            backup_p: 16.0,
+            ..T1Params::default()
+        };
+
+        let mut base = MinionsState::with_map_and_bid(3, 0, 0).with_spells_wave6(0x4800_0003);
+        base.turn_cap = MAX_TURNS;
+        base.prime_nw_hist();
+        let st = StepState::begin(&base, 0x4800_0003);
+        let mut t1 = Tier1::new(st, cfg.t1.clone());
+        let root_flipped = t1.nodes[0].state.flipped;
+
+        // Branch A (`rw_keep`, to be skipped via `skip_subtree = Some(rw_keep)`).
+        let rw_keep = t1.nodes.len() as u32;
+        let mut n_rwk = t1.nodes[0].clone_state_as_child(0, 0, 0);
+        n_rwk.is_chance = true;
+        n_rwk.chance_kind = ChanceKind::RootWorld;
+        n_rwk.n = 20;
+        t1.nodes.push(n_rwk);
+        t1.nodes[0].children.push(rw_keep);
+
+        let rw_keep_w0 = t1.nodes.len() as u32;
+        let mut n_rwk_w0 = t1.nodes[0].clone_state_as_child(rw_keep, 0, 0);
+        n_rwk_w0.state.flipped = !root_flipped;
+        n_rwk_w0.n = 5;
+        n_rwk_w0.pm = Some(0.35);
+        t1.nodes.push(n_rwk_w0);
+        t1.nodes[rw_keep as usize].children.push(rw_keep_w0);
+        attach_dummy_leaf(&mut t1, rw_keep_w0);
+
+        // Branch B (`rw_prune`, NOT skipped).
+        let rw_prune = t1.nodes.len() as u32;
+        let mut n_rwp = t1.nodes[0].clone_state_as_child(0, 1, 0);
+        n_rwp.is_chance = true;
+        n_rwp.chance_kind = ChanceKind::RootWorld;
+        n_rwp.n = 15;
+        t1.nodes.push(n_rwp);
+        t1.nodes[0].children.push(rw_prune);
+
+        let rw_prune_w0 = t1.nodes.len() as u32;
+        let mut n_rwp_w0 = t1.nodes[0].clone_state_as_child(rw_prune, 0, 0);
+        n_rwp_w0.state.flipped = !root_flipped;
+        n_rwp_w0.n = 4;
+        n_rwp_w0.pm = Some(0.45);
+        t1.nodes.push(n_rwp_w0);
+        t1.nodes[rw_prune as usize].children.push(rw_prune_w0);
+        attach_dummy_leaf(&mut t1, rw_prune_w0);
+
+        // Shared `MergedWorld` referenced by BOTH `rw_keep_w0` AND `rw_prune_w0` via `MergeProxy`:
+        // must be SKIPPED when `skip_subtree = Some(rw_keep)` so reroot never double-records it!
+        let mw_shared = t1.nodes.len() as u32;
+        let mut n_mws = t1.nodes[0].clone_state_as_child(NONE, 0, 0);
+        n_mws.is_chance = true;
+        n_mws.chance_kind = ChanceKind::MergedWorld;
+        n_mws.n = 12;
+        t1.nodes.push(n_mws);
+
+        let mws_w0 = t1.nodes.len() as u32;
+        let mut n_mws_w0 = t1.nodes[0].clone_state_as_child(mw_shared, 0, 0);
+        n_mws_w0.n = 6;
+        n_mws_w0.pm = Some(0.72);
+        t1.nodes.push(n_mws_w0);
+        t1.nodes[mw_shared as usize].children.push(mws_w0);
+        attach_dummy_leaf(&mut t1, mws_w0);
+
+        let px_keep = t1.nodes.len() as u32;
+        let mut n_pxk = t1.nodes[0].clone_state_as_child(rw_keep_w0, 1, 0);
+        n_pxk.is_chance = true;
+        n_pxk.chance_kind = ChanceKind::MergeProxy;
+        n_pxk.canon_chance = mw_shared;
+        t1.nodes.push(n_pxk);
+        t1.nodes[rw_keep_w0 as usize].children.push(px_keep);
+
+        let px_prune_shared = t1.nodes.len() as u32;
+        let mut n_pxps = t1.nodes[0].clone_state_as_child(rw_prune_w0, 1, 0);
+        n_pxps.is_chance = true;
+        n_pxps.chance_kind = ChanceKind::MergeProxy;
+        n_pxps.canon_chance = mw_shared;
+        t1.nodes.push(n_pxps);
+        t1.nodes[rw_prune_w0 as usize].children.push(px_prune_shared);
+
+        // Pruned-only `MergedWorld` referenced ONLY by `rw_prune_w0`: MUST be harvested!
+        let mw_pruned = t1.nodes.len() as u32;
+        let mut n_mwp = t1.nodes[0].clone_state_as_child(NONE, 0, 0);
+        n_mwp.is_chance = true;
+        n_mwp.chance_kind = ChanceKind::MergedWorld;
+        n_mwp.n = 9;
+        t1.nodes.push(n_mwp);
+
+        let mwp_w0 = t1.nodes.len() as u32;
+        let mut n_mwp_w0 = t1.nodes[0].clone_state_as_child(mw_pruned, 0, 0);
+        n_mwp_w0.n = 4;
+        n_mwp_w0.pm = Some(0.66);
+        t1.nodes.push(n_mwp_w0);
+        t1.nodes[mw_pruned as usize].children.push(mwp_w0);
+        attach_dummy_leaf(&mut t1, mwp_w0);
+
+        let px_prune_only = t1.nodes.len() as u32;
+        let mut n_pxpo = t1.nodes[0].clone_state_as_child(rw_prune_w0, 2, 0);
+        n_pxpo.is_chance = true;
+        n_pxpo.chance_kind = ChanceKind::MergeProxy;
+        n_pxpo.canon_chance = mw_pruned;
+        t1.nodes.push(n_pxpo);
+        t1.nodes[rw_prune_w0 as usize].children.push(px_prune_only);
+
+        // 1. Without skip_subtree: all 4 qualifying nodes emit.
+        let t1_all = dir.join("t1_all");
+        create_dir_all(&t1_all).unwrap();
+        let c_all = GenCounters::default();
+        let mut wk_all = make_worker_with(&cfg, 0, true, true, 0, &t1_all, &dir.join("t2"), &c_all);
+        wk_all.record_interior_skip_ex(&t1, None, true).unwrap();
+        wk_all.t1w.flush().unwrap();
+        assert_eq!(c_all.t1_records.load(Relaxed), 4);
+
+        // 2. With `skip_subtree = Some(rw_keep)`: skips `rw_keep_w0` AND `mw_shared` (`mws_w0`),
+        //    emitting ONLY `rw_prune_w0` (0.45) and `mwp_w0` (0.66)!
+        let t1_skip = dir.join("t1_skip");
+        create_dir_all(&t1_skip).unwrap();
+        let c_skip = GenCounters::default();
+        let mut wk_skip =
+            make_worker_with(&cfg, 1, true, true, 0, &t1_skip, &dir.join("t2"), &c_skip);
+        wk_skip
+            .record_interior_skip_ex(&t1, Some(rw_keep), true)
+            .unwrap();
+        wk_skip.t1w.flush().unwrap();
+        assert_eq!(c_skip.t1_records.load(Relaxed), 2);
+        let recs = read_msta_v2_records(&t1_skip);
+        assert_eq!(recs.len(), 2);
+        assert!((recs[0].3 - 0.45).abs() < 1e-5 && recs[0].0 == 4);
+        assert!((recs[1].3 - 0.66).abs() < 1e-5 && recs[1].0 == 4);
+
+        let _ = remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w48_target_t1_and_rooted_per_t1_invariant_under_interior_harvest() {
+        let dir = w48_tmp_dir("quota");
+        let mut cfg = base_cfg(dir.clone());
+        cfg.arb_roster = true;
+        cfg.spells_wave = 6;
+        cfg.lview = true;
+        cfg.t1_min_visits = 3;
+        cfg.rooted_per_t1 = 1.0;
+        cfg.rooted.n = 2;
+        cfg.rooted.inflight = 1;
+        cfg.rooted_tasks = 1;
+        cfg.t1 = T1Params {
+            c_ch1: 3.5,
+            alpha_ch1: 0.5,
+            c_ch: 1.0,
+            alpha_ch: 0.5,
+            chance_merge: true,
+            backup_p: 16.0,
+            ..T1Params::default()
+        };
+
+        // 1. Direct quota math: 23 total t1_records = 3 real roots + 20 interior -> progress == 3!
+        let c = GenCounters::default();
+        c.t1_records.store(23, Relaxed);
+        c.t1_interior_records.store(20, Relaxed);
+        c.decided_stops.store(1, Relaxed);
+        assert_eq!(t1_quota_progress(&cfg, &c), 3);
+        cfg.decided_skip_quota = true;
+        assert_eq!(t1_quota_progress(&cfg, &c), 2);
+        cfg.decided_skip_quota = false;
+
+        // 2. End-to-end `record_turn_skip_ex`: 1 root + 2 interior => turns=1, t1_records=3,
+        //    t1_interior_records=2, t1_quota_progress=1!
+        let mut base = MinionsState::with_map_and_bid(3, 0, 0).with_spells_wave6(0x4800_0004);
+        base.turn_cap = MAX_TURNS;
+        base.prime_nw_hist();
+        let st = StepState::begin(&base, 0x4800_0004);
+        let mut t1 = Tier1::new(st.clone(), cfg.t1.clone());
+        t1.nodes[0].n = 20;
+        t1.nodes[0].pm = Some(0.52);
+
+        for k in 0..2u32 {
+            let rw = t1.nodes.len() as u32;
+            let mut n_rw = t1.nodes[0].clone_state_as_child(0, k, 0);
+            n_rw.is_chance = true;
+            n_rw.chance_kind = ChanceKind::RootWorld;
+            n_rw.n = 10;
+            t1.nodes.push(n_rw);
+            t1.nodes[0].children.push(rw);
+
+            let w0 = t1.nodes.len() as u32;
+            let mut n_w0 = t1.nodes[0].clone_state_as_child(rw, 0, 0);
+            n_w0.state.flipped = !t1.nodes[0].state.flipped;
+            n_w0.n = 4;
+            n_w0.pm = Some(0.40 + 0.05 * f64::from(k));
+            t1.nodes.push(n_w0);
+            t1.nodes[rw as usize].children.push(w0);
+            attach_dummy_leaf(&mut t1, w0);
+        }
+
+        let c_turn = GenCounters::default();
+        let mut wk = make_worker_with(
+            &cfg,
+            0,
+            true,
+            true,
+            0,
+            &dir.join("t1"),
+            &dir.join("t2"),
+            &c_turn,
+        );
+        wk.record_turn_skip_ex(&mut t1, None, false).unwrap();
+        assert_eq!(c_turn.turns.load(Relaxed), 1);
+        assert_eq!(c_turn.t1_interior_records.load(Relaxed), 2);
+        assert_eq!(c_turn.t1_records.load(Relaxed), 3);
+        assert_eq!(t1_quota_progress(&cfg, &c_turn), 1);
+
+        // 3. `rooted_phase_with` scales `want` by root turns (`t1_records - t1_interior_records = 1`),
+        //    NOT total `t1_records = 3`! Queue 5 identical rooted items and confirm <= 1 searched.
+        let q = Mutex::new(vec![RootedGroup {
+            start: st,
+            keys: vec![
+                (Key::default(), None, None, None, None),
+                (Key::default(), None, None, None, None),
+                (Key::default(), None, None, None, None),
+                (Key::default(), None, None, None, None),
+                (Key::default(), None, None, None, None),
+            ],
+            stages: vec![Stage::Fates; 5],
+            trunk: None,
+            witness: None,
+        }]);
+        rooted_phase_with(
+            &cfg,
+            3,
+            true,
+            true,
+            Arc::new(SpellHashEval),
+            &c_turn,
+            &q,
+            &dir.join("t1"),
+            &dir.join("t2"),
+        )
+        .unwrap();
+        assert_eq!(
+            c_turn.rooted_done.load(Relaxed),
+            1,
+            "rooted_per_t1 must scale on real root turns (1), not root + interior (3)"
+        );
+
+        let _ = remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w48_live_spell_tier1_search_harvests_clean_interior_records() {
+        let dir = w48_tmp_dir("live_search");
+        let mut cfg = base_cfg(dir.clone());
+        cfg.arb_roster = true;
+        cfg.spells_wave = 6;
+        cfg.lview = true;
+        cfg.t1_min_visits = 2;
+        cfg.t1 = T1Params {
+            c_puct: 1.0,
+            c_ch1: 3.5,
+            alpha_ch1: 0.5,
+            c_ch: 1.0,
+            alpha_ch: 0.5,
+            chance_merge: true,
+            backup_p: 16.0,
+            pw_c: 4.0,
+            pw_alpha: 0.5,
+            pw_c_deep: 2.0,
+            early_widen_stop: true,
+            ..T1Params::default()
+        };
+
+        // 1. Live Wave-6 normal turn search (`N1 = 80` with `pw_c = 4` concentrates visits into RootWorld).
+        let mut base = MinionsState::with_map_and_bid(3, 0, 0).with_spells_wave6(0x4800_0005);
+        base.turn_cap = MAX_TURNS;
+        base.prime_nw_hist();
+        let mut t1 = Tier1::new(StepState::begin(&base, 0x4800_0005), cfg.t1.clone());
+        t1.run(&SpellHashEval, 80).unwrap();
+
+        let c = GenCounters::default();
+        let t1_dir = dir.join("t1");
+        let mut wk = make_worker_with(&cfg, 0, true, true, 0, &t1_dir, &dir.join("t2"), &c);
+        wk.record_turn_skip_ex(&mut t1, None, false).unwrap();
+
+        // 2. Live Wave-6 `Stage::PickNecro` search -> harvests pre-chance Hero Turn-0 nodes!
+        let mut pn = MinionsState::with_map_and_bid(3, 0, 0)
+            .with_necros([NECRO_BASIC, NECRO_BASIC])
+            .with_spells_wave6(0x4800_0006);
+        pn.points_to_win = 2;
+        pn.adv_necro_sel = true;
+        pn.necro_pick_pending = [true, true];
+        pn.spawn_locked = true;
+        pn.turn_cap = MAX_TURNS;
+        pn.prime_nw_hist();
+        let pn_st = StepState::begin(&pn, 0x4800_0006);
+        assert_eq!(pn_st.stage, Stage::PickNecro);
+        let mut t1_pn = Tier1::new(pn_st, cfg.t1.clone());
+        t1_pn.run(&SpellHashEval, 64).unwrap();
+        wk.record_turn_skip_ex(&mut t1_pn, None, false).unwrap();
+
+        wk.t1w.flush().unwrap();
+
+        assert_eq!(c.turns.load(Relaxed), 2);
+        assert_eq!(t1_quota_progress(&cfg, &c), 2);
+        let n_int = c.t1_interior_records.load(Relaxed);
+        assert!(
+            n_int >= 2,
+            "expected live spell searches to harvest >= 2 interior records (got {n_int})"
+        );
+        assert_eq!(c.t1_records.load(Relaxed), 2 + n_int);
+
+        // Only interior records were written directly to `t1w` (roots remain in `lv_t1_pending`!).
+        let recs = read_msta_v2_records(&t1_dir);
+        assert_eq!(recs.len() as u64, n_int);
+        for (vis, _turn, outcome, target, prior) in recs {
+            assert!(vis >= cfg.t1_min_visits as u16);
+            assert_eq!(outcome, 0);
+            assert_eq!(prior, 0.0);
+            assert!(target.is_finite() && (0.0..=1.0).contains(&target));
+        }
 
         let _ = remove_dir_all(&dir);
     }
