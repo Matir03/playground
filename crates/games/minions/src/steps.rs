@@ -6759,7 +6759,7 @@ impl StepState {
             Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
-            | Stage::CombatSpells => self.spell_step_label(v, 0),
+            | Stage::CombatSpells => self.spell_step_label(v, self.idx as u8),
         }
     }
 
@@ -6999,11 +6999,14 @@ impl StepState {
             Stage::Fates => &mut s.enemies,
             Stage::Moves | Stage::PickNecro => &mut s.friends,
             Stage::Spawns => &mut s.spawn_cells,
-            Stage::Terminal
-            | Stage::EndDurations
+            Stage::Terminal => return s,
+            Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
-            | Stage::CombatSpells => return s,
+            | Stage::CombatSpells => {
+                s.idx = h as usize;
+                return s;
+            }
         };
         if let Some(j) = list[i..].iter().position(|&x| x == h) {
             list.swap(i, i + j);
@@ -55493,6 +55496,83 @@ mod wave43_deferred_offer_tests {
         assert!(
             !complete_retry,
             "W43-G5 (#1742): SatResult::Refuted after verify_retries > 0 MUST set frontier_complete = false!"
+        );
+    }
+}
+
+#[cfg(test)]
+mod w47_step_label_tests {
+    use super::{
+        Stage, StepState, SETTLE_ALT_CARD_CHOICE, SETTLE_DISCARD_CHOICE,
+        SETTLE_PICK_OFFER_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE, SETTLE_USE_WELL_CHOICE,
+        SPELL_PHASE_S1_WELL, SPELL_PHASE_S2_DEBT, SPELL_PHASE_S3_OFFER,
+    };
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::map::{cell_name, idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+
+    #[test]
+    fn w47_step_label_uses_true_spell_id_and_cell_for_joint_stages() {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = true;
+        s.money = [0, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 0x4703_0001);
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+
+        let mut st = StepState::begin(&s, 0x4703_0002);
+        st.stage = Stage::CardSettlement;
+        st.spell_phase = SPELL_PHASE_S3_OFFER;
+        assert_eq!(
+            st.with_next(SpellId::ManaWell as u8)
+                .step_label(SETTLE_PICK_OFFER_CHOICE),
+            "pick mana_well"
+        );
+        assert_eq!(
+            st.with_next(SpellId::Drain as u8)
+                .step_label(SETTLE_PICK_OFFER_CHOICE),
+            "pick drain"
+        );
+
+        st.spell_phase = SPELL_PHASE_S2_DEBT;
+        assert_eq!(
+            st.with_next(SpellId::Unsummon as u8)
+                .step_label(SETTLE_DISCARD_CHOICE),
+            "discard unsummon"
+        );
+        assert_eq!(
+            st.with_next(SpellId::Shield as u8)
+                .step_label(SETTLE_ALT_CARD_CHOICE),
+            "pcb alt shield"
+        );
+
+        st.spell_phase = SPELL_PHASE_S1_WELL;
+        assert_eq!(
+            st.with_next(0).step_label(SETTLE_USE_WELL_CHOICE),
+            "cast mana_well"
+        );
+        assert_eq!(
+            st.with_next(0).step_label(SETTLE_SKIP_OR_RANDOM_CHOICE),
+            "skip mana_well"
+        );
+
+        // Also verify `Stage::EndDurations` preserves the true target cell instead of hardcoded `a1`.
+        st.stage = Stage::EndDurations;
+        let target_cell = idx(4, 5);
+        assert_eq!(
+            st.with_next(target_cell).step_label(1),
+            format!("cast shield {}", cell_name(target_cell))
         );
     }
 }

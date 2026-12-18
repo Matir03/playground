@@ -885,6 +885,8 @@ pub struct T1Params {
     pub pw_init_k_deep: u16,
     /// Enable zero-SAT `Stage::CardSettlement` sibling mutant (`t1x smut=0|1`, default `false`).
     pub spell_settle_mutant: bool,
+    /// Enable zero-SAT `Stage::EndDurations` target-mutant (`t1x emut=0|1`, default `false`).
+    pub end_dur_mutant: bool,
 }
 
 impl T1Params {
@@ -1110,6 +1112,7 @@ impl Default for T1Params {
             pw_init_k: 1,
             pw_init_k_deep: 1,
             spell_settle_mutant: false,
+            end_dur_mutant: false,
         }
     }
 }
@@ -8225,15 +8228,17 @@ impl Tier1 {
     }
 
     /// Whether `CorePool[C]` progressive parking/promotion is active at tier-1 node `t`.
-    /// Whether `sink` (at root `t == 0`) is a `Stage::CardSettlement` sibling of one of the
-    /// top-4 root children by completed visits sharing the same `core_key` (`PickOffer(A)` vs
-    /// `PickOffer(B)`, `UseManaWell` vs `SkipManaWell`, `S0_ALT_CARD`), so `CorePool` does not
-    /// silently starve/park it behind its `core_key` twin (`smut`, Wave 46).
-    fn is_top4_card_settle_sibling(&self, sink: u32, core_key: u64) -> bool {
+    /// Whether `sink` (at root `t == 0`) is a `Stage::CardSettlement` (`smut`) or
+    /// `Stage::EndDurations` (`emut`) sibling of one of the top-4 root children by completed
+    /// visits sharing the same `core_key`, so `CorePool` does not silently starve/park it behind
+    /// its `core_key` twin (Wave 46 `smut` + Wave 47 `emut`).
+    fn is_top4_spell_tail_sibling(&self, sink: u32, core_key: u64) -> bool {
         let Some(l) = self.nodes[0].lattice.as_deref() else {
             return false;
         };
-        let (sink_ancs, n_sink) = l.card_settle_ancestors(sink);
+        let include_cs = self.params.spell_settle_mutant;
+        let include_ed = self.params.end_dur_mutant;
+        let (sink_ancs, n_sink) = l.spell_tail_ancestors(sink, include_cs, include_ed);
         if n_sink == 0 {
             return false;
         }
@@ -8271,7 +8276,7 @@ impl Tier1 {
             if cn.core_key != core_key || cn.sink == NONE || cn.sink == sink {
                 continue;
             }
-            let (c_ancs, n_c) = l.card_settle_ancestors(cn.sink);
+            let (c_ancs, n_c) = l.spell_tail_ancestors(cn.sink, include_cs, include_ed);
             for &sa in &sink_ancs[..n_sink] {
                 if c_ancs[..n_c].contains(&sa) {
                     return true;
@@ -10006,6 +10011,7 @@ impl Tier1 {
         l.fmut_followup = self.params.fmut_followup;
         l.mutant_fast_hybrid = self.params.mutant_fast_hybrid;
         l.spell_settle_mutant = self.params.spell_settle_mutant;
+        l.end_dur_mutant = self.params.end_dur_mutant;
         self.configure_lattice_pw_init(t, &mut l);
         l.r_synergy = self.params.t2_r_synergy;
         l.exp_credit = self.params.t2_exp_credit;
@@ -11838,6 +11844,7 @@ impl Tier1 {
         l.fmut_followup = self.params.fmut_followup;
         l.mutant_fast_hybrid = self.params.mutant_fast_hybrid;
         l.spell_settle_mutant = self.params.spell_settle_mutant;
+        l.end_dur_mutant = self.params.end_dur_mutant;
         self.configure_lattice_pw_init(0, &mut l);
         l.r_synergy = self.params.t2_r_synergy;
         l.exp_credit = self.params.t2_exp_credit;
@@ -12425,20 +12432,21 @@ impl Tier1 {
                             vis.widen = None;
                             self.nodes[wt as usize].widening -= 1;
                             if self.core_pool_active_at(wt) {
-                                let bypass_card_settle = self.params.spell_settle_mutant
+                                let bypass_spell_tail = (self.params.spell_settle_mutant
+                                    || self.params.end_dur_mutant)
                                     && ((vis.worigin == ORIGIN_MUTANT
                                         && vis.wstart != NONE
-                                        && self
-                                            .lattice(wt)
-                                            .nodes
-                                            .get(vis.wstart as usize)
-                                            .is_some_and(|nd| nd.stage == Stage::CardSettlement))
+                                        && self.lattice(wt).is_spell_tail_mutant_start(
+                                            vis.wstart,
+                                            self.params.spell_settle_mutant,
+                                            self.params.end_dur_mutant,
+                                        ))
                                         || (wt == 0
                                             && self
-                                                .is_top4_card_settle_sibling(sink, core.core_key)));
+                                                .is_top4_spell_tail_sibling(sink, core.core_key)));
                                 let (cnt_c, n_c, r_c) = self.node_core_stats(wt, core.core_key);
                                 let cap_c = self.core_pool_cap_for(n_c, r_c);
-                                if !bypass_card_settle && cnt_c >= cap_c {
+                                if !bypass_spell_tail && cnt_c >= cap_c {
                                     let pk = pos_key.unwrap_or_else(|| self.sink_pos_key(wt, sink));
                                     self.core_pool_park_at(
                                         wt,
@@ -14276,8 +14284,9 @@ impl Tier1 {
         let best_c = self.nodes[t as usize].children[best_idx];
         let sink = self.nodes[best_c as usize].sink;
         if self.params.mutant_fast {
-            let is_smut_root =
-                t == 0 && self.params.spell_settle_mutant && self.nodes[0].state.base.spells_enabled;
+            let is_smut_root = t == 0
+                && (self.params.spell_settle_mutant || self.params.end_dur_mutant)
+                && self.nodes[0].state.base.spells_enabled;
             let first = {
                 let l = self.nodes[t as usize].lattice.as_mut().expect("lattice");
                 l.fast_mutant_sink(sink, &mut self.rng)
@@ -27436,7 +27445,7 @@ mod w44_pw_chance_tests {
 
 #[cfg(test)]
 impl T1Node {
-    fn clone_state_as_child(&self, parent: u32, child_idx: u32, world_idx: u16) -> T1Node {
+    pub(crate) fn clone_state_as_child(&self, parent: u32, child_idx: u32, world_idx: u16) -> T1Node {
         T1Node {
             state: BoxedState::new(self.state.clone()),
             parent,
@@ -28380,10 +28389,253 @@ mod w46_wave46_tests {
         t1.nodes.push(c0);
         t1.nodes[0].children.push(1);
         assert!(
-            t1.is_top4_card_settle_sibling(sib_sink, ck_sib),
+            t1.is_top4_spell_tail_sibling(sib_sink, ck_sib),
             "smut CorePool bypass must recognize PickOffer(B) as CardSettlement sibling of top-4 root child"
         );
         // Also check ORIGIN_MUTANT from Stage::CardSettlement `u_offer` directly!
         let _ = ORIGIN_MUTANT;
+    }
+
+    #[test]
+    fn w47_emut_end_durations_smart_target_mutant_and_core_pool_bypass() {
+        // 1. Enemy `FreezeRay` & `WingClip` target prioritization + 0-SAT + LATTICE_EVICT safety:
+        //    Enemy army has a back-rank corner Zombie, a frontline high-cost Serpent (non-Zombie),
+        //    and a flying Ghost. Casting `FreezeRay` onto the back-rank Zombie should let `emut`
+        //    prioritize the frontline non-Zombie Serpent (NOT another Zombie or corner), and for
+        //    `WingClip` strictly prioritize the flying Ghost!
+        let build_ed_lattice = |spell: SpellId, seed: u64| {
+            let mut s = make_simple_offer_board(seed);
+            let f_necro = idx(1, 1);
+            let f_front = idx(2, 2);
+            let e_zombie_corner = idx(8, 0);
+            let e_serpent_front = idx(5, 5);
+            let e_ghost_fly = idx(6, 5);
+            let e_necro = idx(7, 7);
+            s.cells = [0; NUM_CELLS];
+            s.cells[f_necro as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[f_front as usize] = encode_cell(0, Unit::SERPENT);
+            s.cells[e_necro as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[e_zombie_corner as usize] = encode_cell(1, Unit::ZOMBIE);
+            s.cells[e_serpent_front as usize] = encode_cell(1, Unit::SERPENT);
+            s.cells[e_ghost_fly as usize] = encode_cell(1, Unit::GHOST);
+            {
+                let sp = s.spells.as_deref_mut().unwrap();
+                sp.mana = 5;
+                let c = sp.cold_mut();
+                c.hands[0] = [0; NUM_SPELLS];
+                c.hands[0][spell.index()] = 1;
+                // Cat-4d offer so `u_ed` has ONLY `spell` targets + `END_DUR_DONE`,
+                // while still keeping an active `S3_OFFER` `Stage::CardSettlement` below `u_ed`.
+                c.offered = Some((SpellId::ManaWell, SpellId::Repeat));
+            }
+            s.prime_nw_hist();
+            let start = StepState::begin(&s, seed ^ 1);
+            let mut lat = Lattice::new(start.clone()).unwrap();
+            lat.take_mode = true;
+
+            // Walk to a sink that dumps `spell` onto the back-rank corner Enemy Zombie!
+            let mut cur = 0u32;
+            let mut ed_node = None;
+            let mut cast_done = false;
+            for _ in 0..40 {
+                if lat.nodes[cur as usize].kind == Kind::Sink {
+                    break;
+                }
+                if !lat.nodes[cur as usize].prepared {
+                    assert!(lat.prepare_for_test(cur).unwrap());
+                }
+                if !lat.nodes[cur as usize].expanded {
+                    let nk = lat.nodes[cur as usize].kids.len();
+                    lat.feed_expand(
+                        cur,
+                        &ExpandOut {
+                            logits: vec![0.0; nk],
+                            values: vec![0.5; nk],
+                            value: 0.5,
+                            energy: 0.0,
+                            trunk: None,
+                        },
+                    );
+                }
+                let stg = lat.nodes[cur as usize].stage;
+                let ki = match stg {
+                    Stage::Fates => lat.nodes[cur as usize]
+                        .kids
+                        .iter()
+                        .position(|k| !k.dead && k.choice == TARGET_STAY)
+                        .unwrap(),
+                    Stage::Moves => lat.nodes[cur as usize]
+                        .kids
+                        .iter()
+                        .position(|k| !k.dead && k.choice == 0)
+                        .or_else(|| lat.nodes[cur as usize].kids.iter().position(|k| !k.dead))
+                        .unwrap(),
+                    Stage::CombatSpells => lat.nodes[cur as usize]
+                        .kids
+                        .iter()
+                        .position(|k| !k.dead && k.choice == CS_DONE_CHOICE)
+                        .unwrap(),
+                    Stage::PostCombatBoard => lat.nodes[cur as usize]
+                        .kids
+                        .iter()
+                        .position(|k| !k.dead && k.choice == PCB_DONE_CHOICE)
+                        .or_else(|| lat.nodes[cur as usize].kids.iter().position(|k| !k.dead))
+                        .unwrap(),
+                    Stage::EndDurations => {
+                        if !cast_done {
+                            ed_node = Some(cur);
+                            cast_done = true;
+                            lat.nodes[cur as usize]
+                                .kids
+                                .iter()
+                                .position(|k| {
+                                    !k.dead
+                                        && k.choice != END_DUR_DONE_CHOICE
+                                        && k.cell == e_zombie_corner
+                                })
+                                .expect("spell on corner zombie must be legal")
+                        } else {
+                            lat.nodes[cur as usize]
+                                .kids
+                                .iter()
+                                .position(|k| !k.dead && k.choice == END_DUR_DONE_CHOICE)
+                                .unwrap()
+                        }
+                    }
+                    Stage::CardSettlement => lat.nodes[cur as usize]
+                        .kids
+                        .iter()
+                        .position(|k| !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE)
+                        .or_else(|| lat.nodes[cur as usize].kids.iter().position(|k| !k.dead))
+                        .unwrap(),
+                    _ => lat.nodes[cur as usize]
+                        .kids
+                        .iter()
+                        .position(|k| !k.dead)
+                        .unwrap(),
+                };
+                cur = lat.child(cur, ki).unwrap();
+            }
+            assert_eq!(lat.nodes[cur as usize].kind, Kind::Sink);
+            (
+                start,
+                lat,
+                cur,
+                ed_node.expect("must visit EndDurations"),
+                e_serpent_front,
+                e_ghost_fly,
+            )
+        };
+
+        // Case A: FreezeRay on corner Zombie -> emut picks frontline non-Zombie Serpent (cost 4 > Ghost cost 3)!
+        let (start_fr, mut lat_fr, sink_fr, u_ed_fr, e_serpent, _e_ghost) =
+            build_ed_lattice(SpellId::FreezeRay, 0x4702_0001);
+        let mut rng = ChaCha8Rng::seed_from_u64(0x4702_9999);
+
+        // Bit-identity check: with `emut == false && smut == false`, returns None.
+        assert!(lat_fr.fast_mutant_sink(sink_fr, &mut rng).is_none());
+        // With `smut == true && emut == false`, returns ONLY CardSettlement (never EndDurations).
+        lat_fr.spell_settle_mutant = true;
+        let hit_smut_only = lat_fr
+            .fast_mutant_sink(sink_fr, &mut rng)
+            .expect("smut must find S3_OFFER");
+        assert_eq!(lat_fr.nodes[hit_smut_only as usize].stage, Stage::CardSettlement);
+
+        // Enable `emut == true, smut == false` and evict `u_ed_fr`'s state (`LATTICE_EVICT=3` safety!).
+        lat_fr.spell_settle_mutant = false;
+        lat_fr.end_dur_mutant = true;
+        lat_fr.evict_state_for_test(u_ed_fr);
+        assert!(!lat_fr.has_state_for_test(u_ed_fr));
+
+        let sat_before = thread_exact_counts();
+        let picked_fr = lat_fr
+            .fast_mutant_sink(sink_fr, &mut rng)
+            .expect("emut must pick smart EndDurations target sibling");
+        assert_eq!(
+            thread_exact_counts(),
+            sat_before,
+            "emut fast_mutant_sink must make 0 SAT calls"
+        );
+        lat_fr.ensure_state(picked_fr);
+        let durs_fr = lat_fr.nodes[picked_fr as usize].state().spec.spells.durs_slice();
+        assert_eq!(durs_fr.len(), 1);
+        assert_eq!(durs_fr[0].spell_id(), Some(SpellId::FreezeRay));
+        assert_eq!(
+            durs_fr[0].target, e_serpent,
+            "emut FreezeRay must prefer higher-value frontline non-Zombie Serpent over Ghost/Zombie"
+        );
+        assert!(
+            lat_fr.is_spell_tail_mutant_start(picked_fr, false, true),
+            "emut CorePool bypass must recognize child materialized from EndDurations"
+        );
+
+        // Walk `picked_fr` to a sink and verify `is_top4_spell_tail_sibling` CorePool bypass!
+        let mut ed_sib_sink = picked_fr;
+        for _ in 0..10 {
+            if lat_fr.nodes[ed_sib_sink as usize].kind == Kind::Sink {
+                break;
+            }
+            if !lat_fr.nodes[ed_sib_sink as usize].prepared {
+                assert!(lat_fr.prepare_for_test(ed_sib_sink).unwrap());
+            }
+            let ki = lat_fr.nodes[ed_sib_sink as usize]
+                .kids
+                .iter()
+                .position(|k| !k.dead)
+                .unwrap();
+            ed_sib_sink = lat_fr.child(ed_sib_sink, ki).unwrap();
+        }
+        assert_eq!(lat_fr.nodes[ed_sib_sink as usize].kind, Kind::Sink);
+        assert_ne!(ed_sib_sink, sink_fr);
+        let ck_orig = lat_fr.sink_core_info(&[], sink_fr).core_key;
+        let ck_sib = lat_fr.sink_core_info(&[], ed_sib_sink).core_key;
+        assert_eq!(ck_orig, ck_sib, "EndDurations target siblings share core_key");
+        let mut params = T1Params {
+            core_pool: true,
+            core_pool_c: 0.0,
+            spell_settle_mutant: false,
+            end_dur_mutant: true,
+            mutant_fast: true,
+            mutant_p: 1.0,
+            ..Default::default()
+        };
+        params.quick = false;
+        let mut t1 = Tier1::new(start_fr, params);
+        t1.nodes[0].lattice = Some(Box::new(lat_fr));
+        let mut c0 = t1.nodes[0].clone_state_as_child(0, 0, 0);
+        c0.sink = sink_fr;
+        c0.core_key = ck_orig;
+        c0.n = 12;
+        c0.w = 7.0;
+        c0.origin = ORIGIN_LATTICE;
+        t1.nodes.push(c0);
+        t1.nodes[0].children.push(1);
+        assert!(
+            t1.is_top4_spell_tail_sibling(ed_sib_sink, ck_sib),
+            "emut CorePool bypass must recognize EndDurations sibling of top-4 root child"
+        );
+        t1.params.end_dur_mutant = false;
+        assert!(
+            !t1.is_top4_spell_tail_sibling(ed_sib_sink, ck_sib),
+            "with smut=false && emut=false, is_top4_spell_tail_sibling must return false"
+        );
+
+        // Case B: WingClip on grounded corner Zombie -> emut strictly picks flying Ghost over grounded Serpent!
+        let (_start_wc, mut lat_wc, sink_wc, _u_ed_wc, _e_serpent_wc, e_ghost_wc) =
+            build_ed_lattice(SpellId::WingClip, 0x4702_0002);
+        lat_wc.end_dur_mutant = true;
+        let sat_before_wc = thread_exact_counts();
+        let picked_wc = lat_wc
+            .fast_mutant_sink(sink_wc, &mut rng)
+            .expect("emut must pick flying WingClip target");
+        assert_eq!(thread_exact_counts(), sat_before_wc);
+        lat_wc.ensure_state(picked_wc);
+        let durs_wc = lat_wc.nodes[picked_wc as usize].state().spec.spells.durs_slice();
+        assert_eq!(durs_wc.len(), 1);
+        assert_eq!(durs_wc[0].spell_id(), Some(SpellId::WingClip));
+        assert_eq!(
+            durs_wc[0].target, e_ghost_wc,
+            "emut WingClip must strictly prioritize flying Ghost over grounded Serpent/Zombie"
+        );
     }
 }
