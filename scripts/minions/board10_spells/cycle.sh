@@ -74,7 +74,7 @@ export GEN_SECS=${GEN_SECS:-0} N1=${N1:-400} N2=${N2:-20}
 export LR=${LR:-1.5e-4} EPOCHS=${EPOCHS:-0.5}
 export WINDOW=${WINDOW:-12} MIN_WINDOW=${MIN_WINDOW:-2} DATA_MIN_GEN=${DATA_MIN_GEN:-1}
 export T1_ARCH=${T1_ARCH:-pos:128x10} T2_ARCH=${T2_ARCH:-48x6}
-export T1_BATCH=${T1_BATCH:-256} T2_BATCH=${T2_BATCH:-512}
+export T1_BATCH=${T1_BATCH:-512} T2_BATCH=${T2_BATCH:-512}
 export CHAIN=${CHAIN:-1} SP_CHAMP=${SP_CHAMP:-0}
 export KEEP_DATA=${KEEP_DATA:-16} KEEP_TRT_CACHES=${KEEP_TRT_CACHES:-4}
 export ENERGY_MAX_GENS=${ENERGY_MAX_GENS:-4}
@@ -460,7 +460,7 @@ RAMP_SECS=${RAMP_SECS:-2}
 LATTICE_SESSIONS=${LATTICE_SESSIONS:-2}
 REFILL_SESSIONS=${REFILL_SESSIONS:-2}
 T2_CACHE_MB=${T2_CACHE_MB:-1024}
-T1_MIN_VISITS=${T1_MIN_VISITS:-0}
+T1_MIN_VISITS=${T1_MIN_VISITS:-3}
 TEMP1=${TEMP1:-0.15}
 TEMP1_MIN_FRAC=${TEMP1_MIN_FRAC:-0.0}
 TEMP1_EARLY=${TEMP1_EARLY:-0.9}
@@ -516,6 +516,7 @@ export OPEN_FLAGS="${OPEN_FLAGS:---even-open-tau 0.02 --even-open-tol 0.1 --rand
 # Learner recipe (exact match to live board10 & gens0/opt.pt compat: NO --vhead-res, YES --freeze-bn + cosine)
 OUTCOME_WEIGHT=${OUTCOME_WEIGHT:-0.2}
 OUTCOME_DISCOUNT=${OUTCOME_DISCOUNT:-1}
+T1_VISIT_N0=${T1_VISIT_N0:-16}
 ENERGY_WEIGHT=${ENERGY_WEIGHT:-0.2}
 ENERGY_ARCH=${ENERGY_ARCH:-conv3x3_pool}
 ENERGY_TARGET=${ENERGY_TARGET:-pairwise_ver}
@@ -550,6 +551,9 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
   if [ "$OUTCOME_WEIGHT" != 0 ] && [ "$OUTCOME_WEIGHT" != "0.0" ]; then
     LEARN_FLAGS="$LEARN_FLAGS --outcome-weight $OUTCOME_WEIGHT"
     if [ "$OUTCOME_DISCOUNT" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --outcome-discount"; fi
+  fi
+  if [ "$T1_VISIT_N0" != 0 ] && [ "$T1_VISIT_N0" != "0.0" ]; then
+    LEARN_FLAGS="$LEARN_FLAGS --t1-visit-n0 $T1_VISIT_N0"
   fi
   LEARN_FLAGS="$LEARN_FLAGS --energy-weight $ENERGY_WEIGHT --energy-arch $ENERGY_ARCH --energy-target $ENERGY_TARGET --energy-tau $ENERGY_TAU --energy-min-group-visits $ENERGY_MIN_GROUP_VISITS --energy-chunk-kids $ENERGY_CHUNK_KIDS --energy-batch $ENERGY_BATCH"
   if [ "$ENERGY_STRAT_TOP" != 0 ]; then LEARN_FLAGS="$LEARN_FLAGS --energy-strat-top $ENERGY_STRAT_TOP"; fi
