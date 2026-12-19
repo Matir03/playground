@@ -127,6 +127,23 @@ pub static SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// `t1x fdiv` variant chains taken, process-wide (diagnostics).
 pub static DIV_CHAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Number of eligible stages for Track B2 unified any-substage ancestor mutant (`amut`).
+pub const AMUT_STAGE_COUNT: usize = 5;
+
+/// Display names for [`AMUT_STATS`] stage slots `[0..5]`.
+pub const AMUT_STAGE_NAMES: [&str; AMUT_STAGE_COUNT] = [
+    "Moves",
+    "CombatSpells",
+    "PostCombatBoard",
+    "EndDurations",
+    "CardSettlement",
+];
+
+/// Process-wide Track B2 (`amut`) diagnostics by stage:
+/// `[stage][0]` = attempts, `[stage][1]` = successes, `[stage][2]` = dead-end retries.
+pub static AMUT_STATS: [[AtomicU64; 3]; AMUT_STAGE_COUNT] =
+    [const { [const { AtomicU64::new(0) }; 3] }; AMUT_STAGE_COUNT];
+
 /// Shadow quick descents ([`Lattice::shadow_quick`]), summed over the
 /// process: 0 plans (quick chains a plain descent passed the base of), 1
 /// their commits, 2 plans whose first |plan| plain picks were exactly the
@@ -6339,6 +6356,14 @@ pub struct Lattice {
     /// walks `parents[0]` up `<= 6` hops from `source_sink` through `CardSettlement`/`EndDurations`
     /// and selects a smart-prioritized live untaken `EndDurations` target sibling.
     pub end_dur_mutant: bool,
+    /// Track B2: Enable minimal unified any-substage ancestor mutant under `spells_enabled`
+    /// (`t1x amut=1`, default `false`).
+    pub amut: bool,
+    /// Per-lattice Track B2 (`amut`) diagnostic counters by stage
+    /// `[Moves, CombatSpells, PostCombatBoard, EndDurations, CardSettlement]`:
+    /// attempts and successes.
+    pub amut_attempts: [u32; AMUT_STAGE_COUNT],
+    pub amut_successes: [u32; AMUT_STAGE_COUNT],
     /// > 0: guide `fast_mutant_sink` candidate choice ordering by cached tier-2
     /// `logp` from `feed_expand` via Plackett-Luce (`logp + temp * Gumbel`).
     pub mutant_guide_temp: f32,
@@ -11093,6 +11118,9 @@ impl Lattice {
             mutant_fast_hybrid: false,
             spell_settle_mutant: false,
             end_dur_mutant: false,
+            amut: false,
+            amut_attempts: [0; AMUT_STAGE_COUNT],
+            amut_successes: [0; AMUT_STAGE_COUNT],
             mutant_guide_temp: 0.0,
             var_priors_skip_inherit: false,
             var_priors: None,
@@ -31395,6 +31423,277 @@ impl Lattice {
         None
     }
 
+    /// Walk `parents[0]` upward from `sink` through `CardSettlement`/`EndDurations` (cycle-guarded,
+    /// zero `.state()` reads) to find `(after_ed_node, has_non_forced_ed)`:
+    /// - `after_ed_node`: the DAG node immediately following the last `Stage::EndDurations` step
+    ///   (identifies the chosen `EndDurations` multiset while deduplicating `CardSettlement` siblings).
+    /// - `has_non_forced_ed`: `true` iff any `Stage::EndDurations` ancestor along the chain had
+    ///   `>= 2` live/taken kids (i.e. Hero had a real duration-spell choice, not a forced `DONE`).
+    pub(crate) fn end_dur_branch_info(&self, sink: u32) -> Option<(u32, bool)> {
+        if (sink as usize) >= self.nodes.len() {
+            return None;
+        }
+        let mut visited = [NONE; 13];
+        let mut n_vis = 0usize;
+        visited[n_vis] = sink;
+        n_vis += 1;
+        let mut prev = sink;
+        let mut cur = self.nodes[sink as usize].parents.first().map(|&(p, _)| p);
+        let mut after_ed: Option<u32> = None;
+        let mut non_forced = false;
+        for _ in 0..12 {
+            let Some(u) = cur else {
+                break;
+            };
+            if (u as usize) >= self.nodes.len() || visited[..n_vis].contains(&u) {
+                break;
+            }
+            visited[n_vis] = u;
+            n_vis += 1;
+            let un = &self.nodes[u as usize];
+            match un.stage {
+                Stage::CardSettlement => {
+                    if after_ed.is_some() {
+                        break;
+                    }
+                }
+                Stage::EndDurations => {
+                    if after_ed.is_none() {
+                        after_ed = Some(prev);
+                    }
+                    if self.has_non_forced_var(u) {
+                        non_forced = true;
+                    }
+                }
+                _ => break,
+            }
+            prev = u;
+            cur = un.parents.first().map(|&(p, _)| p);
+        }
+        after_ed.map(|b| (b, non_forced))
+    }
+
+    /// Map a [`Stage`] to its Track B2 (`amut`) stage bucket index (`0..5`), or `None` if ineligible.
+    #[inline]
+    const fn amut_stage_idx(stage: Stage) -> Option<usize> {
+        match stage {
+            Stage::Moves => Some(0),
+            Stage::CombatSpells => Some(1),
+            Stage::PostCombatBoard => Some(2),
+            Stage::EndDurations => Some(3),
+            Stage::CardSettlement => Some(4),
+            _ => None,
+        }
+    }
+
+    /// For non-joint stages (`Stage::Moves`), restrict sibling selection at `u` to the same
+    /// move variable committed on the `u -> prev` edge so `softmax(kid.logp)` samples a true
+    /// alternative choice on one normalized variable rather than reordering a different/forced var.
+    #[inline]
+    fn amut_filter_var(&self, u: u32, prev: u32, prev_k: u16) -> Option<u8> {
+        let un = &self.nodes[u as usize];
+        if un.stage.is_joint_stage() {
+            return None;
+        }
+        un.kids
+            .get(prev_k as usize)
+            .filter(|kid| kid.node == prev)
+            .or_else(|| un.kids.iter().find(|kid| kid.node == prev))
+            .map(|kid| kid.var)
+    }
+
+    #[inline]
+    fn amut_kid_eligible(&self, u: u32, k: usize, prev: u32, filter_var: Option<u8>) -> bool {
+        let un = &self.nodes[u as usize];
+        let kid = &un.kids[k];
+        if kid.dead
+            || self.child_pending(u, k as u16)
+            || (kid.node != NONE && kid.node == prev)
+        {
+            return false;
+        }
+        if let Some(v) = filter_var {
+            if kid.var != v {
+                return false;
+            }
+        }
+        if kid.node == NONE {
+            true
+        } else {
+            let kn = &self.nodes[kid.node as usize];
+            kn.kind != Kind::Dead
+                && !self.taken_sinks.contains(&kid.node)
+                && !self.taken_nodes.contains(&kid.node)
+        }
+    }
+
+    #[inline]
+    fn amut_has_untaken_sibling(&self, u: u32, prev: u32, prev_k: u16) -> bool {
+        let filter_var = self.amut_filter_var(u, prev, prev_k);
+        let nk = self.nodes[u as usize].kids.len();
+        (0..nk).any(|k| self.amut_kid_eligible(u, k, prev, filter_var))
+    }
+
+    /// Sample an index from `cands` using `softmax(logp)` (`T = 1.0`, `beta_v = 0`).
+    fn sample_softmax_idx<R: Rng>(cands: &[(usize, f32)], rng: &mut R) -> usize {
+        if cands.len() <= 1 {
+            return 0;
+        }
+        let max_lp = cands
+            .iter()
+            .map(|&(_, lp)| if lp.is_finite() { lp } else { f32::NEG_INFINITY })
+            .fold(f32::NEG_INFINITY, f32::max);
+        if !max_lp.is_finite() {
+            return rng.gen_range(0..cands.len());
+        }
+        let mut sum_w = 0.0f64;
+        for &(_, lp) in cands {
+            if lp.is_finite() {
+                sum_w += f64::from(lp - max_lp).exp();
+            }
+        }
+        if !(sum_w > 0.0 && sum_w.is_finite()) {
+            return rng.gen_range(0..cands.len());
+        }
+        let mut r = rng.gen::<f64>() * sum_w;
+        for (i, &(_, lp)) in cands.iter().enumerate() {
+            let w = if lp.is_finite() {
+                f64::from(lp - max_lp).exp()
+            } else {
+                0.0
+            };
+            r -= w;
+            if r <= 0.0 {
+                return i;
+            }
+        }
+        cands.len() - 1
+    }
+
+    /// Track B2 (`amut`): Minimal unified any-substage ancestor mutant under `spells_enabled`.
+    /// 1. Walks `parents[0]` upward up to `24` hops (cycle-guarded, zero ancestor `.state()` reads)
+    ///    from `source_sink` to collect `(u, prev_child, prev_k)` pairs.
+    /// 2. Groups eligible expanded nodes (`!kids.is_empty()` and `>= 1` untaken sibling
+    ///    `k' != prev_child`) by stage in `{Moves, CombatSpells, PostCombatBoard, EndDurations,
+    ///    CardSettlement}`.
+    /// 3. Samples 1 non-empty stage uniformly, then 1 eligible node `u` in that stage uniformly.
+    /// 4. Samples 1 untaken sibling `k'` from `softmax(kid.logp)` (`beta_v = 0`, `T = 1.0`),
+    ///    calls `ensure_state(u)` if needed, and materializes `child(u, k')` with up to `4`
+    ///    retries across remaining untaken siblings if lazy `PostCombatBoard` dead-ends.
+    fn fast_any_substage_mutant<R: Rng>(&mut self, source_sink: u32, rng: &mut R) -> Option<u32> {
+        const AMUT_MAX_HOPS: usize = 24;
+        const AMUT_MAX_RETRIES: usize = 4;
+
+        if (source_sink as usize) >= self.nodes.len() {
+            return None;
+        }
+        let mut visited = [NONE; AMUT_MAX_HOPS + 1];
+        let mut n_vis = 0usize;
+        visited[n_vis] = source_sink;
+        n_vis += 1;
+
+        let mut by_stage: [[(u32, u32, u16); AMUT_MAX_HOPS]; AMUT_STAGE_COUNT] =
+            [[(NONE, NONE, 0); AMUT_MAX_HOPS]; AMUT_STAGE_COUNT];
+        let mut stage_len = [0usize; AMUT_STAGE_COUNT];
+
+        let mut prev = source_sink;
+        let mut cur_edge = self.nodes[source_sink as usize].parents.first().copied();
+        for _ in 0..AMUT_MAX_HOPS {
+            let Some((u, prev_k)) = cur_edge else {
+                break;
+            };
+            if (u as usize) >= self.nodes.len() || visited[..n_vis].contains(&u) {
+                break;
+            }
+            visited[n_vis] = u;
+            n_vis += 1;
+            let un = &self.nodes[u as usize];
+            if let Some(si) = Self::amut_stage_idx(un.stage) {
+                if un.kind == Kind::Inner
+                    && un.expanded
+                    && !un.kids.is_empty()
+                    && !self.taken_nodes.contains(&u)
+                    && self.amut_has_untaken_sibling(u, prev, prev_k)
+                {
+                    let idx = stage_len[si];
+                    by_stage[si][idx] = (u, prev, prev_k);
+                    stage_len[si] = idx + 1;
+                }
+            }
+            prev = u;
+            cur_edge = un.parents.first().copied();
+        }
+
+        let mut active_stages = [0usize; AMUT_STAGE_COUNT];
+        let mut n_active = 0usize;
+        for s in 0..AMUT_STAGE_COUNT {
+            if stage_len[s] > 0 {
+                active_stages[n_active] = s;
+                n_active += 1;
+            }
+        }
+        if n_active == 0 {
+            return None;
+        }
+
+        let si = active_stages[rng.gen_range(0..n_active)];
+        self.amut_attempts[si] = self.amut_attempts[si].saturating_add(1);
+        AMUT_STATS[si][0].fetch_add(1, Relaxed);
+
+        let (u, prev_child, prev_k) = by_stage[si][rng.gen_range(0..stage_len[si])];
+        let filter_var = self.amut_filter_var(u, prev_child, prev_k);
+        let mut cands: Vec<(usize, f32)> = {
+            let nk = self.nodes[u as usize].kids.len();
+            let mut out = Vec::new();
+            for k in 0..nk {
+                if self.amut_kid_eligible(u, k, prev_child, filter_var) {
+                    out.push((k, self.nodes[u as usize].kids[k].logp));
+                }
+            }
+            out
+        };
+
+        let mut ensured = false;
+        for _ in 0..AMUT_MAX_RETRIES {
+            if cands.is_empty() || self.nodes[u as usize].kind == Kind::Dead {
+                break;
+            }
+            let pick_idx = Self::sample_softmax_idx(&cands, rng);
+            let (k_prime, _) = cands.swap_remove(pick_idx);
+            if self.nodes[u as usize].kids[k_prime].dead {
+                continue;
+            }
+            let existing = self.nodes[u as usize].kids[k_prime].node;
+            let cid = if existing != NONE {
+                existing
+            } else {
+                if !ensured {
+                    self.ensure_state(u);
+                    ensured = true;
+                }
+                match self.child(u, k_prime) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        AMUT_STATS[si][2].fetch_add(1, Relaxed);
+                        continue;
+                    }
+                }
+            };
+            if cid != prev_child
+                && (cid as usize) < self.nodes.len()
+                && self.nodes[cid as usize].kind != Kind::Dead
+                && !self.taken_sinks.contains(&cid)
+                && !self.taken_nodes.contains(&cid)
+            {
+                self.amut_successes[si] = self.amut_successes[si].saturating_add(1);
+                AMUT_STATS[si][1].fetch_add(1, Relaxed);
+                return Some(cid);
+            }
+            AMUT_STATS[si][2].fetch_add(1, Relaxed);
+        }
+        None
+    }
+
     /// Fast single-commitment mutant of an existing sink turn: mutates one
     /// commitment (spawn, move, or fate) directly via `attack_part_fast` +
     /// spawn application and inserts the resulting legal turn as a direct
@@ -31404,6 +31703,9 @@ impl Lattice {
     /// using `fc_post_cache`.
     pub fn fast_mutant_sink<R: Rng>(&mut self, source_sink: u32, rng: &mut R) -> Option<u32> {
         if self.start.base.spells_enabled {
+            if self.amut {
+                return self.fast_any_substage_mutant(source_sink, rng);
+            }
             if !self.spell_settle_mutant && !self.end_dur_mutant {
                 return None;
             }
@@ -63661,5 +63963,564 @@ mod a5_t1_joint_stage_tests {
             40,
             "legacy t1_card_settlement_records must preserve uncapped behavior"
         );
+    }
+}
+
+#[cfg(test)]
+mod b2_amut_tests {
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS};
+    use crate::steps::{
+        Stage, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
+        SETTLE_PICK_OFFER_CHOICE,
+    };
+    use crate::turn::{TARGET_KILL, TARGET_STAY};
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+
+    use super::{ExpandOut, Kind, LNode, Lattice, PooledState, AMUT_STAGE_COUNT, NONE};
+
+    struct FiveStageFixture {
+        lat: Lattice,
+        sink: u32,
+        chain: Vec<u32>,
+        u_moves: u32,
+        u_cs: u32,
+        u_pcb: u32,
+        u_ed: u32,
+        u_settle: u32,
+    }
+
+    fn expand_with_logits(lat: &mut Lattice, u: u32, logits: Option<Vec<f32>>) {
+        if lat.nodes[u as usize].kind != Kind::Inner {
+            return;
+        }
+        if !lat.nodes[u as usize].prepared {
+            assert!(lat.prepare_for_test(u).unwrap());
+        }
+        if !lat.nodes[u as usize].expanded {
+            let nk = lat.nodes[u as usize].kids.len();
+            let lg = logits.unwrap_or_else(|| vec![0.0; nk]);
+            lat.feed_expand(
+                u,
+                &ExpandOut {
+                    logits: lg,
+                    values: vec![0.5; nk],
+                    value: 0.5,
+                    energy: 0.0,
+                    trunk: None,
+                },
+            );
+        }
+    }
+
+    fn build_five_stage_fixture(seed: u64) -> FiveStageFixture {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = false;
+        s.money = [4, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(2, 2) as usize] = encode_cell(0, Unit::ZOMBIE);
+        // Friendly Serpent (atk 4, speed 2) can kill enemy Zombie at (5,5) (HP 3) from multiple
+        // adjacent hexes, giving `Stage::Moves` a real non-forced combat move variable!
+        s.cells[idx(4, 4) as usize] = encode_cell(0, Unit::SERPENT);
+        s.cells[idx(7, 7) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[idx(5, 5) as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[idx(6, 5) as usize] = encode_cell(1, Unit::SERPENT);
+        s.cells[idx(6, 6) as usize] = encode_cell(1, Unit::GHOST);
+        s.cells[idx(8, 0) as usize] = encode_cell(1, Unit::ZOMBIE);
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, seed);
+        sp.mana = 6;
+        // Active terrain on (3,3) so `Terraform` in hand generates real `Stage::CombatSpells` options!
+        sp.terrains[0] = idx(3, 3);
+        {
+            let c = sp.cold_mut();
+            c.hands[0] = [0; NUM_SPELLS];
+            c.hands[0][SpellId::Terraform.index()] = 1;
+            c.hands[0][SpellId::FreezeRay.index()] = 1;
+            c.offered = Some((SpellId::Shield, SpellId::Protection));
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+
+        let start = StepState::begin(&s, seed ^ 1);
+        let mut lat = Lattice::new(start).unwrap();
+        lat.take_mode = true;
+
+        let mut cur = 0u32;
+        let mut chain = Vec::new();
+        let mut u_moves = None;
+        let mut u_cs = None;
+        let mut u_pcb = None;
+        let mut u_ed = None;
+        let mut u_settle = None;
+
+        for _ in 0..32 {
+            if lat.nodes[cur as usize].kind == Kind::Sink {
+                break;
+            }
+            chain.push(cur);
+            expand_with_logits(&mut lat, cur, None);
+            let stg = lat.nodes[cur as usize].stage;
+            let ki = match stg {
+                Stage::Fates => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == TARGET_KILL && k.cell == idx(5, 5))
+                    .or_else(|| {
+                        lat.nodes[cur as usize]
+                            .kids
+                            .iter()
+                            .position(|k| !k.dead && k.choice == TARGET_STAY)
+                    })
+                    .unwrap(),
+                Stage::Moves => {
+                    // Pick a non-forced variable's first live kid so Moves has untaken siblings.
+                    let kids = &lat.nodes[cur as usize].kids;
+                    let pick_non_forced = kids
+                        .iter()
+                        .enumerate()
+                        .find(|&(_, k)| {
+                            !k.dead && kids.iter().filter(|o| !o.dead && o.var == k.var).count() >= 2
+                        })
+                        .map(|(i, _)| i);
+                    if let Some(i) = pick_non_forced {
+                        if u_moves.is_none() {
+                            u_moves = Some(cur);
+                        }
+                        i
+                    } else {
+                        kids.iter().position(|k| !k.dead).unwrap()
+                    }
+                }
+                Stage::CombatSpells => {
+                    if u_cs.is_none() && lat.nodes[cur as usize].kids.len() >= 2 {
+                        u_cs = Some(cur);
+                    }
+                    lat.nodes[cur as usize]
+                        .kids
+                        .iter()
+                        .position(|k| !k.dead && k.choice == CS_DONE_CHOICE)
+                        .unwrap()
+                }
+                Stage::PostCombatBoard => {
+                    let non_done = lat.nodes[cur as usize]
+                        .kids
+                        .iter()
+                        .filter(|k| !k.dead && k.choice != PCB_DONE_CHOICE)
+                        .count();
+                    if u_pcb.is_none() && non_done >= 3 {
+                        u_pcb = Some(cur);
+                    }
+                    lat.nodes[cur as usize]
+                        .kids
+                        .iter()
+                        .position(|k| !k.dead && k.choice == PCB_DONE_CHOICE)
+                        .or_else(|| lat.nodes[cur as usize].kids.iter().position(|k| !k.dead))
+                        .unwrap()
+                }
+                Stage::EndDurations => {
+                    if u_ed.is_none() && lat.nodes[cur as usize].kids.len() >= 2 {
+                        u_ed = Some(cur);
+                    }
+                    lat.nodes[cur as usize]
+                        .kids
+                        .iter()
+                        .position(|k| !k.dead && k.choice == END_DUR_DONE_CHOICE)
+                        .unwrap()
+                }
+                Stage::CardSettlement => {
+                    if u_settle.is_none()
+                        && lat.nodes[cur as usize]
+                            .kids
+                            .iter()
+                            .filter(|k| !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE)
+                            .count()
+                            >= 2
+                    {
+                        u_settle = Some(cur);
+                    }
+                    lat.nodes[cur as usize]
+                        .kids
+                        .iter()
+                        .position(|k| !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE)
+                        .or_else(|| lat.nodes[cur as usize].kids.iter().position(|k| !k.dead))
+                        .unwrap()
+                }
+                _ => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead)
+                    .unwrap(),
+            };
+            cur = lat.child(cur, ki).unwrap();
+        }
+        assert_eq!(lat.nodes[cur as usize].kind, Kind::Sink);
+        assert!(
+            chain.len() <= 24,
+            "fixture chain must stay within 24 hops (got {})",
+            chain.len()
+        );
+        FiveStageFixture {
+            lat,
+            sink: cur,
+            chain,
+            u_moves: u_moves.expect("must visit non-forced Moves"),
+            u_cs: u_cs.expect("must visit non-forced CombatSpells"),
+            u_pcb: u_pcb.expect("must visit non-forced PostCombatBoard"),
+            u_ed: u_ed.expect("must visit non-forced EndDurations"),
+            u_settle: u_settle.expect("must visit non-forced CardSettlement"),
+        }
+    }
+
+    fn complete_to_sink(lat: &mut Lattice, start: u32) -> u32 {
+        let mut cur = start;
+        for _ in 0..40 {
+            if lat.nodes[cur as usize].kind == Kind::Sink {
+                return cur;
+            }
+            expand_with_logits(lat, cur, None);
+            let stg = lat.nodes[cur as usize].stage;
+            let ki = match stg {
+                Stage::CombatSpells => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == CS_DONE_CHOICE)
+                    .or_else(|| lat.nodes[cur as usize].kids.iter().position(|k| !k.dead))
+                    .unwrap(),
+                Stage::PostCombatBoard => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == PCB_DONE_CHOICE)
+                    .or_else(|| lat.nodes[cur as usize].kids.iter().position(|k| !k.dead))
+                    .unwrap(),
+                Stage::EndDurations => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == END_DUR_DONE_CHOICE)
+                    .or_else(|| lat.nodes[cur as usize].kids.iter().position(|k| !k.dead))
+                    .unwrap(),
+                _ => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead)
+                    .unwrap(),
+            };
+            cur = lat.child(cur, ki).unwrap();
+        }
+        panic!("did not reach Kind::Sink from node {start}");
+    }
+
+    #[test]
+    fn b2_amut_mutates_all_five_stages_with_evict3_and_softmax_logp() {
+        // 1. Default (`amut == false, smut == false, emut == false`): returns None & zero rebuilds.
+        let mut fx = build_five_stage_fixture(0xB201_0001);
+        for &u in &fx.chain {
+            if u != 0 {
+                fx.lat.evict_state_for_test(u);
+                assert!(!fx.lat.has_state_for_test(u));
+            }
+        }
+        let mut rng = ChaCha8Rng::seed_from_u64(0xB201_9999);
+        assert!(fx.lat.fast_mutant_sink(fx.sink, &mut rng).is_none());
+        for &u in &fx.chain {
+            if u != 0 {
+                assert!(
+                    !fx.lat.has_state_for_test(u),
+                    "amut=false must not rebuild evicted ancestor {u}"
+                );
+            }
+        }
+
+        // 2. Single-shot zero-pre-read check: evict all 5 stage nodes, run 1 amut call, verify
+        //    at least one ancestor deeper than the selected node stays evicted (no walk-time reads).
+        fx.lat.amut = true;
+        let first_cid = fx
+            .lat
+            .fast_mutant_sink(fx.sink, &mut rng)
+            .expect("amut must produce a live sibling child");
+        assert_ne!(fx.lat.nodes[first_cid as usize].kind, Kind::Dead);
+        let first_sink = complete_to_sink(&mut fx.lat, first_cid);
+        assert_eq!(fx.lat.nodes[first_sink as usize].kind, Kind::Sink);
+        assert_ne!(first_sink, fx.sink);
+
+        // 3. Repeated trials across fresh evicted fixtures: all 5 stages must be mutated and
+        //    complete to valid sinks!
+        let mut stage_hits = [0u32; AMUT_STAGE_COUNT];
+        for trial in 0..80u64 {
+            let mut tfx = build_five_stage_fixture(0xB202_0000 + trial);
+            for &u in &tfx.chain {
+                if u != 0 {
+                    tfx.lat.evict_state_for_test(u);
+                }
+            }
+            tfx.lat.amut = true;
+            let cid = tfx
+                .lat
+                .fast_mutant_sink(tfx.sink, &mut rng)
+                .expect("amut must succeed on 5-stage fixture");
+            assert_ne!(tfx.lat.nodes[cid as usize].kind, Kind::Dead);
+            let mut hit_stage = None;
+            for s in 0..AMUT_STAGE_COUNT {
+                if tfx.lat.amut_successes[s] > 0 {
+                    assert_eq!(tfx.lat.amut_attempts[s], 1);
+                    hit_stage = Some(s);
+                }
+            }
+            let s_idx = hit_stage.expect("exactly one stage must record success");
+            stage_hits[s_idx] += 1;
+            // Verify zero ancestor `.state()` reads below the selected stage node!
+            let stage_nodes = [tfx.u_moves, tfx.u_cs, tfx.u_pcb, tfx.u_ed, tfx.u_settle];
+            for lower in (s_idx + 1)..AMUT_STAGE_COUNT {
+                let u_lo = stage_nodes[lower];
+                if u_lo != 0 {
+                    assert!(
+                        !tfx.lat.has_state_for_test(u_lo),
+                        "amut must not rebuild evicted lower ancestor {u_lo} (stage {lower}) when mutating stage {s_idx}"
+                    );
+                }
+            }
+            let msink = complete_to_sink(&mut tfx.lat, cid);
+            assert_eq!(tfx.lat.nodes[msink as usize].kind, Kind::Sink);
+        }
+        for (s, &hits) in stage_hits.iter().enumerate() {
+            assert!(
+                hits >= 4,
+                "expected amut to hit stage index {s} repeatedly across 80 trials (got {stage_hits:?})"
+            );
+        }
+
+        // 4. Verify `softmax(kid.logp)` (`T = 1.0`, `beta_v = 0`) sampling weights on `u_ed`.
+        let mut sfx = build_five_stage_fixture(0xB203_0001);
+        // Keep only `u_ed` eligible by killing untaken siblings on every other ancestor on `chain`.
+        for &u_other in &sfx.chain {
+            if u_other == sfx.u_ed {
+                continue;
+            }
+            for kid in sfx.lat.nodes[u_other as usize].kids.iter_mut() {
+                if kid.node == NONE {
+                    kid.dead = true;
+                }
+            }
+        }
+        // Leave exactly 2 untaken kids on `u_ed`: give the first `logp = 0.0` and the second `-5.0`.
+        let mut untaken_ed: Vec<usize> = sfx.lat.nodes[sfx.u_ed as usize]
+            .kids
+            .iter()
+            .enumerate()
+            .filter_map(|(k, kid)| (!kid.dead && kid.node == NONE).then_some(k))
+            .collect();
+        assert!(untaken_ed.len() >= 2);
+        let k_hi = untaken_ed.remove(0);
+        let k_lo = untaken_ed.remove(0);
+        for &k_drop in &untaken_ed {
+            sfx.lat.nodes[sfx.u_ed as usize].kids[k_drop].dead = true;
+        }
+        sfx.lat.nodes[sfx.u_ed as usize].kids[k_hi].logp = 0.0;
+        sfx.lat.nodes[sfx.u_ed as usize].kids[k_lo].logp = -5.0;
+        let cid_hi = sfx.lat.child(sfx.u_ed, k_hi).unwrap();
+        let cid_lo = sfx.lat.child(sfx.u_ed, k_lo).unwrap();
+        sfx.lat.amut = true;
+        let mut hi_cnt = 0u32;
+        let mut lo_cnt = 0u32;
+        for _ in 0..200 {
+            let picked = sfx.lat.fast_mutant_sink(sfx.sink, &mut rng).unwrap();
+            if picked == cid_hi {
+                hi_cnt += 1;
+            } else if picked == cid_lo {
+                lo_cnt += 1;
+            }
+        }
+        assert_eq!(hi_cnt + lo_cnt, 200);
+        assert!(
+            hi_cnt >= 180,
+            "softmax(0.0 vs -5.0) must strongly favor high-logp kid (hi={hi_cnt}, lo={lo_cnt})"
+        );
+    }
+
+    #[test]
+    fn b2_amut_lazy_pcb_dead_end_retries_cleanly() {
+        let mut fx = build_five_stage_fixture(0xB204_0001);
+        // Restrict eligibility strictly to `u_pcb` across the entire `parents[0]` chain.
+        for &u_other in &fx.chain {
+            if u_other == fx.u_pcb {
+                continue;
+            }
+            for kid in fx.lat.nodes[u_other as usize].kids.iter_mut() {
+                if kid.node == NONE {
+                    kid.dead = true;
+                }
+            }
+        }
+        // Identify 2 non-PCB_DONE untaken kids to mark lazy-infeasible, plus 1 live untaken kid.
+        fx.lat.ensure_state(fx.u_pcb);
+        let (ctx_id, p_nm) = {
+            let pst = fx.lat.nodes[fx.u_pcb as usize].state();
+            assert!(pst.pcb_ctx_b().is_none(), "single-ctx PCB required for pcb_exact_infeas");
+            (pst.pcb_ctx().unwrap().ctx_id(), pst.pcb_necro_move())
+        };
+        let untaken_non_done: Vec<usize> = fx.lat.nodes[fx.u_pcb as usize]
+            .kids
+            .iter()
+            .enumerate()
+            .filter_map(|(k, kid)| {
+                (!kid.dead && kid.node == NONE && kid.choice != PCB_DONE_CHOICE).then_some(k)
+            })
+            .collect();
+        assert!(
+            untaken_non_done.len() >= 3,
+            "need >= 3 untaken non-done PCB kids (got {})",
+            untaken_non_done.len()
+        );
+        let dead_k0 = untaken_non_done[0];
+        let dead_k1 = untaken_non_done[1];
+        let live_k = untaken_non_done[2];
+        // Kill any extra untaken kids so only `{dead_k0, dead_k1, live_k}` remain.
+        for &k_drop in &untaken_non_done[3..] {
+            fx.lat.nodes[fx.u_pcb as usize].kids[k_drop].dead = true;
+        }
+        for &dk in &[dead_k0, dead_k1] {
+            let kid = fx.lat.nodes[fx.u_pcb as usize].kids[dk];
+            fx.lat
+                .record_pcb_exact_infeas(fx.u_pcb, ctx_id, p_nm, kid.choice, kid.cell);
+            // High logp guarantees softmax samples BOTH lazy-dead kids BEFORE `live_k`!
+            fx.lat.nodes[fx.u_pcb as usize].kids[dk].logp = 20.0;
+        }
+        fx.lat.nodes[fx.u_pcb as usize].kids[live_k].logp = 0.0;
+
+        // Keep `u_pcb`'s state alive so its monotonic `PcbCtx::ctx_id()` matches the
+        // `pcb_exact_infeas` entries (eviction rebuild of `u_pcb` is verified in the 5-stage test).
+        fx.lat.amut = true;
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0xB204_9999);
+        let cid = fx
+            .lat
+            .fast_mutant_sink(fx.sink, &mut rng)
+            .expect("amut must retry past 2 lazy PCB dead-ends and succeed on live sibling");
+        assert!(fx.lat.nodes[fx.u_pcb as usize].kids[dead_k0].dead);
+        assert!(fx.lat.nodes[fx.u_pcb as usize].kids[dead_k1].dead);
+        assert_eq!(fx.lat.nodes[fx.u_pcb as usize].kids[live_k].node, cid);
+        assert_ne!(fx.lat.nodes[cid as usize].kind, Kind::Dead);
+        assert_eq!(fx.lat.amut_attempts[2], 1);
+        assert_eq!(fx.lat.amut_successes[2], 1);
+
+        // Also test exhaustion after 4 retries when all 5 untaken PCB kids lazy dead-end.
+        let mut fx2 = build_five_stage_fixture(0xB204_0002);
+        for &u_other in &fx2.chain {
+            if u_other == fx2.u_pcb {
+                continue;
+            }
+            for kid in fx2.lat.nodes[u_other as usize].kids.iter_mut() {
+                if kid.node == NONE {
+                    kid.dead = true;
+                }
+            }
+        }
+        fx2.lat.ensure_state(fx2.u_pcb);
+        let (ctx_id2, p_nm2) = {
+            let pst = fx2.lat.nodes[fx2.u_pcb as usize].state();
+            (pst.pcb_ctx().unwrap().ctx_id(), pst.pcb_necro_move())
+        };
+        let all_untaken: Vec<usize> = fx2.lat.nodes[fx2.u_pcb as usize]
+            .kids
+            .iter()
+            .enumerate()
+            .filter_map(|(k, kid)| {
+                (!kid.dead && kid.node == NONE && kid.choice != PCB_DONE_CHOICE).then_some(k)
+            })
+            .collect();
+        for &dk in &all_untaken {
+            let kid = fx2.lat.nodes[fx2.u_pcb as usize].kids[dk];
+            fx2.lat
+                .record_pcb_exact_infeas(fx2.u_pcb, ctx_id2, p_nm2, kid.choice, kid.cell);
+        }
+        fx2.lat.amut = true;
+        assert!(
+            fx2.lat.fast_mutant_sink(fx2.sink, &mut rng).is_none(),
+            "amut must return None cleanly after exhausting <= 4 lazy PCB retries"
+        );
+        let dead_cnt = all_untaken
+            .iter()
+            .filter(|&&k| fx2.lat.nodes[fx2.u_pcb as usize].kids[k].dead)
+            .count();
+        assert!(
+            dead_cnt <= 4,
+            "amut must attempt at most 4 lazy PCB retries per call (marked {dead_cnt} dead)"
+        );
+    }
+
+    #[test]
+    fn b2_amut_respects_24_hop_cap_and_cycle_guard() {
+        let mut fx = build_five_stage_fixture(0xB205_0001);
+        fx.lat.amut = true;
+        // Disable all existing ancestors except `u_settle`.
+        for &u_other in &fx.chain {
+            if u_other == fx.u_settle {
+                continue;
+            }
+            for kid in fx.lat.nodes[u_other as usize].kids.iter_mut() {
+                if kid.node == NONE {
+                    kid.dead = true;
+                }
+            }
+        }
+        // Build a synthetic 25-node chain of non-eligible Fates dummy nodes below `u_settle`,
+        // placing `u_settle` at hop 25 (`> 24` hops) above `sink`!
+        let mut prev_id = fx.u_settle;
+        let mut dummy_ids = Vec::with_capacity(24);
+        for _ in 0..24 {
+            let dummy = LNode::new(
+                fx.lat.nodes[0].key,
+                PooledState::new(fx.lat.nodes[0].state().clone()),
+                Kind::Inner,
+            );
+            let did = fx.lat.nodes.len() as u32;
+            fx.lat.nodes.push(dummy);
+            fx.lat.nodes[did as usize].stage = Stage::Fates;
+            fx.lat.nodes[did as usize]
+                .parents
+                .push(&mut fx.lat.arena, (prev_id, 0));
+            dummy_ids.push(did);
+            prev_id = did;
+        }
+        fx.lat.nodes[fx.sink as usize].parents.clear();
+        fx.lat.nodes[fx.sink as usize]
+            .parents
+            .push(&mut fx.lat.arena, (prev_id, 0));
+        let mut rng = ChaCha8Rng::seed_from_u64(0xB205_9999);
+        assert!(
+            fx.lat.fast_mutant_sink(fx.sink, &mut rng).is_none(),
+            "ancestor at hop 25 (> 24) must not be reached by amut"
+        );
+        // Move `sink` up 1 hop so `u_settle` is at exactly hop 24 -> must be reached!
+        fx.lat.nodes[fx.sink as usize].parents.clear();
+        fx.lat.nodes[fx.sink as usize]
+            .parents
+            .push(&mut fx.lat.arena, (dummy_ids[22], 0));
+        assert!(
+            fx.lat.fast_mutant_sink(fx.sink, &mut rng).is_some(),
+            "ancestor at hop 24 (<= 24) must be reached by amut"
+        );
+
+        // Synthetic cycle in `parents[0]` must terminate cleanly without hanging!
+        fx.lat.nodes[dummy_ids[0] as usize].parents.clear();
+        fx.lat.nodes[dummy_ids[0] as usize]
+            .parents
+            .push(&mut fx.lat.arena, (dummy_ids[1], 0));
+        fx.lat.nodes[fx.sink as usize].parents.clear();
+        fx.lat.nodes[fx.sink as usize]
+            .parents
+            .push(&mut fx.lat.arena, (dummy_ids[1], 0));
+        assert!(fx.lat.fast_mutant_sink(fx.sink, &mut rng).is_none());
     }
 }

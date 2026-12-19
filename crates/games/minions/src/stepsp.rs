@@ -1994,6 +1994,8 @@ pub fn apply_t1x(params: &mut T1Params, t1x: &[(String, f32)]) -> Result<()> {
             "chik2" => params.pw_init_k_deep = v.max(1.0) as u16,
             "smut" => params.spell_settle_mutant = *v != 0.0,
             "emut" => params.end_dur_mutant = *v != 0.0,
+            "stbc" => params.spell_tail_bypass_cap = v.max(0.0) as u32,
+            "amut" => params.amut = *v != 0.0,
             _ => bail!("t1x: unknown key {k}"),
         }
     }
@@ -4338,6 +4340,18 @@ mod tests {
         assert_eq!(p.pw_init_k_deep, 1);
         assert!(!p.spell_settle_mutant);
         assert!(!p.end_dur_mutant);
+
+        // Track B1/B2 keys (`stbc`, `amut`): defaults 0, false; round-trip stbc=2, amut=1.
+        assert_eq!(p_def.spell_tail_bypass_cap, 0);
+        assert!(!p_def.amut);
+        apply_t1x_spec(&mut p, "stbc=2+amut=1").unwrap();
+        assert_eq!(p.spell_tail_bypass_cap, 2);
+        assert!(p.amut);
+        apply_t1x_spec(&mut p, "stbc=0+amut=0").unwrap();
+        assert_eq!(p.spell_tail_bypass_cap, 0);
+        assert!(!p.amut);
+        apply_t1x_spec(&mut p, "stbc=-3").unwrap();
+        assert_eq!(p.spell_tail_bypass_cap, 0);
     }
 
     #[test]

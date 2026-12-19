@@ -80,7 +80,8 @@ use crate::lattice::{
     keep_sink_trunks_at, necro_kill, noisy_pick, reclaim_mimalloc_heap, CarriedPcbNogoods,
     CsNodeKey, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need, PcbNodeKey, Pending,
     ReachFailDiag, Rooted, RootedParams, SinkTrunks, SpellNodeKey, T2Record, Trunk, Walk,
-    WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE, T1_CS_MIN_KID_VISITS, T1_CS_MIN_TOTAL_VISITS,
+    WalkParams, AMUT_STAGE_NAMES, AMUT_STATS, DEATH_CAUSE, KTH_KID_BYTES, NONE,
+    T1_CS_MIN_KID_VISITS, T1_CS_MIN_TOTAL_VISITS,
 };
 use crate::lattice_ort::{clear_ort_tls_caches, eval_arb_roster, eval_lview_v2_opt};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
@@ -2424,6 +2425,13 @@ pub struct GenCounters {
     pub t2_records: AtomicU64,
     /// Wave 47: Multi-ply T1-harvested `Stage::CardSettlement` T2 records written directly to `t2/`.
     pub t1_cs_t2_records: AtomicU64,
+    /// Track B1/B2 diagnostics: top-2 root Cores with non-forced `EndDurations`,
+    /// distinct active (`done_n >= 1`) and visited (`done_n >= 2`) ED siblings across those Cores,
+    /// and bounded `CorePool` spell-tail bypass admissions (`stbc > 0`).
+    pub amut_top2_ed_cores: AtomicU64,
+    pub amut_top2_ed_sibs_active: AtomicU64,
+    pub amut_top2_ed_sibs_visited: AtomicU64,
+    pub stbc_bypasses: AtomicU64,
     pub energy_groups: AtomicU64,
     pub expansions: AtomicU64,
     pub kids: AtomicU64,
@@ -8889,6 +8897,24 @@ impl Worker<'_> {
         let mut out = Vec::with_capacity(2);
         self.log_turn(t1, pick, !full_turn);
         if full_turn {
+            if (self.cfg.t1.amut || self.cfg.t1.spell_tail_bypass_cap > 0)
+                && t1.nodes[0].state.base.spells_enabled
+                && t1.nodes[0].state.stage != Stage::PickNecro
+            {
+                let (ed_cores, ed_act, ed_vis) = t1.top2_core_ed_sibling_stats();
+                self.c
+                    .amut_top2_ed_cores
+                    .fetch_add(u64::from(ed_cores), Relaxed);
+                self.c
+                    .amut_top2_ed_sibs_active
+                    .fetch_add(u64::from(ed_act), Relaxed);
+                self.c
+                    .amut_top2_ed_sibs_visited
+                    .fetch_add(u64::from(ed_vis), Relaxed);
+                self.c
+                    .stbc_bypasses
+                    .fetch_add(t1.stats.core_pool_spell_tail_bypasses, Relaxed);
+            }
             self.record_turn_skip_ex(t1, keep_pick.then_some(pick), decided_stopped)?;
             if self.cfg.anchor {
                 if let Some(task) = self.anchor_task(t1, pick)? {
@@ -11777,6 +11803,39 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                 telem
                     .cs_ply2
                     .summary_line("CardSettlement ply2_n>=2", telem.turns_checked)
+            );
+        }
+    }
+    if cfg.t1.spell_tail_bypass_cap > 0 || cfg.t1.amut {
+        let ed_cores = c.amut_top2_ed_cores.load(Relaxed);
+        let ed_act = c.amut_top2_ed_sibs_active.load(Relaxed);
+        let ed_vis = c.amut_top2_ed_sibs_visited.load(Relaxed);
+        let stbc_byp = c.stbc_bypasses.load(Relaxed);
+        let denom = ed_cores.max(1) as f64;
+        if cfg.t1.amut {
+            let stage_str = AMUT_STAGE_NAMES
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let att = AMUT_STATS[i][0].load(Relaxed);
+                    let ok = AMUT_STATS[i][1].load(Relaxed);
+                    let ret = AMUT_STATS[i][2].load(Relaxed);
+                    format!("{name}={ok}/{att}(r={ret})")
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            eprintln!(
+                "  amut (stbc={}): {stage_str} | top2_ed_cores={ed_cores} ed_sibs_active/core={:.2} ed_sibs_visited(n>=2)/core={:.2} stbc_bypasses={stbc_byp}",
+                cfg.t1.spell_tail_bypass_cap,
+                ed_act as f64 / denom,
+                ed_vis as f64 / denom,
+            );
+        } else {
+            eprintln!(
+                "  stbc={}: stbc_bypasses={stbc_byp} | top2_ed_cores={ed_cores} ed_sibs_active/core={:.2} ed_sibs_visited(n>=2)/core={:.2}",
+                cfg.t1.spell_tail_bypass_cap,
+                ed_act as f64 / denom,
+                ed_vis as f64 / denom,
             );
         }
     }
