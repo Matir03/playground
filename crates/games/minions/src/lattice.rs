@@ -27584,50 +27584,91 @@ impl Lattice {
             return Vec::new();
         }
 
-        // Upward BFS pre-filter from T1-visited root sinks capped at `depth <= max_depth` and
-        // `<= max_nodes` candidate nodes per turn. Seed highest-visit sinks first so any cap
-        // prioritizes the best-supported branches while leaving `valid_turns` order untouched.
-        let target_rank = stage_discriminant(stage);
-        let mut seed_idx: Vec<usize> = (0..valid_turns.len()).collect();
-        seed_idx.sort_unstable_by(|&a, &b| {
-            valid_turns[b]
-                .1
-                .cmp(&valid_turns[a].1)
-                .then_with(|| valid_turns[a].0.cmp(&valid_turns[b].0))
-        });
+        // Candidate discovery:
+        // - Legacy `t1_card_settlement_records` (`max_nodes == usize::MAX && eb_n0 == 0.0`) keeps
+        //   the exact pre-Track-A5 DFS stack walk in `valid_turns` order so default `flags = off`
+        //   is 100% byte-identical even on depth-8 multi-discard chains.
+        // - Generalized `t1_joint_stage_records` uses an upward BFS pre-filter from T1-visited
+        //   root sinks capped at `depth <= max_depth` and `<= max_nodes` candidate nodes per turn,
+        //   seeding highest-visit sinks first while leaving `valid_turns` order untouched.
         let mut cands: Vec<u32> = Vec::new();
-        let mut seen_visit: HashSet<u32> = HashSet::new();
-        let mut queue: VecDeque<(u32, u8)> = VecDeque::new();
-        for idx in seed_idx {
-            let sink = valid_turns[idx].0;
-            for &(p, _) in &self.nodes[sink as usize].parents {
-                if stage_discriminant(self.nodes[p as usize].stage) >= target_rank
-                    && seen_visit.insert(p)
-                {
-                    queue.push_back((p, 1));
+        if max_nodes == usize::MAX && stage == Stage::CardSettlement && eb_n0 == 0.0 {
+            let mut seen_cand: HashSet<u32> = HashSet::new();
+            let mut stack: Vec<(u32, u8)> = Vec::new();
+            for &(sink, _, _) in &valid_turns {
+                stack.clear();
+                for &(p, _) in &self.nodes[sink as usize].parents {
+                    if self.nodes[p as usize].stage == Stage::CardSettlement {
+                        stack.push((p, 1));
+                    }
                 }
-            }
-        }
-        while let Some((u, depth)) = queue.pop_front() {
-            let un = &self.nodes[u as usize];
-            if un.stage == stage {
-                let node_live_or_taken = un.kind == Kind::Inner
-                    || self.taken_nodes.contains(&u)
-                    || (un.kind == Kind::Dead
-                        && un.kids.iter().any(|k| self.kid_live_or_taken(k)));
-                if node_live_or_taken && un.expanded && un.kids.len() >= 2 {
-                    cands.push(u);
-                    if cands.len() >= max_nodes {
-                        break;
+                while let Some((u, depth)) = stack.pop() {
+                    if !seen_cand.insert(u) {
+                        continue;
+                    }
+                    let un = &self.nodes[u as usize];
+                    let node_live_or_taken = un.kind == Kind::Inner
+                        || self.taken_nodes.contains(&u)
+                        || (un.kind == Kind::Dead
+                            && un.kids.iter().any(|k| self.kid_live_or_taken(k)));
+                    if un.stage == Stage::CardSettlement
+                        && node_live_or_taken
+                        && un.expanded
+                        && un.kids.len() >= 2
+                    {
+                        cands.push(u);
+                    }
+                    if depth < max_depth {
+                        for &(p, _) in &self.nodes[u as usize].parents {
+                            if self.nodes[p as usize].stage == Stage::CardSettlement {
+                                stack.push((p, depth + 1));
+                            }
+                        }
                     }
                 }
             }
-            if depth < max_depth {
-                for &(p, _) in &self.nodes[u as usize].parents {
+        } else {
+            let target_rank = stage_discriminant(stage);
+            let mut seed_idx: Vec<usize> = (0..valid_turns.len()).collect();
+            seed_idx.sort_unstable_by(|&a, &b| {
+                valid_turns[b]
+                    .1
+                    .cmp(&valid_turns[a].1)
+                    .then_with(|| valid_turns[a].0.cmp(&valid_turns[b].0))
+            });
+            let mut seen_visit: HashSet<u32> = HashSet::new();
+            let mut queue: VecDeque<(u32, u8)> = VecDeque::new();
+            for idx in seed_idx {
+                let sink = valid_turns[idx].0;
+                for &(p, _) in &self.nodes[sink as usize].parents {
                     if stage_discriminant(self.nodes[p as usize].stage) >= target_rank
                         && seen_visit.insert(p)
                     {
-                        queue.push_back((p, depth + 1));
+                        queue.push_back((p, 1));
+                    }
+                }
+            }
+            while let Some((u, depth)) = queue.pop_front() {
+                let un = &self.nodes[u as usize];
+                if un.stage == stage {
+                    let node_live_or_taken = un.kind == Kind::Inner
+                        || self.taken_nodes.contains(&u)
+                        || (un.kind == Kind::Dead
+                            && un.kids.iter().any(|k| self.kid_live_or_taken(k)));
+                    if node_live_or_taken && un.expanded && un.kids.len() >= 2 {
+                        cands.push(u);
+                        if cands.len() >= max_nodes {
+                            break;
+                        }
+                    }
+                }
+                if depth < max_depth {
+                    for &(p, _) in &self.nodes[u as usize].parents {
+                        if stage_discriminant(self.nodes[p as usize].stage) >= target_rank
+                            && seen_visit.insert(p)
+                        {
+                            queue.push_back((p, depth + 1));
+                        }
                     }
                 }
             }

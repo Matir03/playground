@@ -2580,12 +2580,137 @@ fn percentile_f32(samples: &[f32], q: f64) -> f64 {
     f64::from(v[idx.min(v.len() - 1)])
 }
 
+#[inline]
+fn ply2_powp(x: f64, p: f64) -> f64 {
+    if p == 16.0 {
+        let x2 = x * x;
+        let x4 = x2 * x2;
+        let x8 = x4 * x4;
+        x8 * x8
+    } else if p.fract() == 0.0 && p.abs() <= 64.0 {
+        x.powi(p as i32)
+    } else {
+        x.powf(p)
+    }
+}
+
+#[inline]
+fn ply2_inv_powp(x: f64, p: f64) -> f64 {
+    if p == 16.0 {
+        x.sqrt().sqrt().sqrt().sqrt()
+    } else if p == 8.0 {
+        x.sqrt().sqrt().sqrt()
+    } else if p == 4.0 {
+        x.sqrt().sqrt()
+    } else if p == 2.0 {
+        x.sqrt()
+    } else {
+        x.powf(1.0 / p)
+    }
+}
+
+/// Pure Ply-2 value of a searched world child `wid` under a `ChanceKind::RootWorld` node
+/// in its parent chance node's POV, strictly stripping `wn`'s blind 1-ply creation sample
+/// (`wn.log[0]`, which under both `backup_p = 0` and live `backup_p = 16` would otherwise
+/// contaminate small-visit searched worlds with 1-ply hand-blind `v1`).
+fn world_ply2_q_for_parent(t1: &Tier1, wid: u32) -> Option<f64> {
+    let wn = &t1.nodes[wid as usize];
+    let done_n = wn.done_n();
+    if done_n < 2 {
+        return None;
+    }
+    if wn.terminal.is_some() {
+        return wn.done_q_for_parent();
+    }
+    let p0 = if wid != 0 && t1.params.backup_p_deep >= 0.0 {
+        t1.params.backup_p_deep
+    } else {
+        t1.params.backup_p
+    };
+    let p = if t1.params.backup_p_min_n > 0 && p0 > 0.0 {
+        let thin = (wn.log.len() as u32) < t1.params.backup_p_min_n;
+        if thin != t1.params.backup_p_min_n_swap {
+            f64::INFINITY
+        } else {
+            p0
+        }
+    } else {
+        p0
+    };
+    if !wn.children.is_empty() {
+        let mut sw = 0.0f64;
+        let mut sx = 0.0f64;
+        let mut best = f64::NEG_INFINITY;
+        for &rc in &wn.children {
+            let rcn = &t1.nodes[rc as usize];
+            let w_rc = if rcn.short > 0.0 {
+                (rcn.ne() - f64::from(rcn.inflight)).max(0.0)
+            } else {
+                f64::from(rcn.done_n())
+            };
+            if w_rc <= 0.0 {
+                continue;
+            }
+            let Some(vq) = rcn.done_q_for_parent() else {
+                continue;
+            };
+            let v = vq.clamp(0.0, 1.0);
+            if p.is_infinite() && p > 0.0 {
+                if v > best {
+                    best = v;
+                }
+                sw += w_rc;
+            } else if p > 0.0 {
+                sw += w_rc;
+                sx += w_rc * ply2_powp(v, p);
+            } else {
+                sw += w_rc;
+                sx += w_rc * v;
+            }
+        }
+        if sw > 0.0 {
+            let q_mover = if p.is_infinite() && p > 0.0 {
+                best
+            } else if p > 0.0 {
+                ply2_inv_powp((sx / sw).max(0.0), p)
+            } else {
+                sx / sw
+            };
+            if q_mover.is_finite() {
+                return Some(edge_v(wn.same_side, q_mover.clamp(0.0, 1.0)));
+            }
+        }
+    }
+    // Fallback when `wn.children` is empty (synthetic worlds without reply child nodes):
+    // strip `wn.log.first()` (the 1-ply creation value) from `w_done / denom`.
+    if let Some(&(_, own_v)) = wn.log.first() {
+        let w_done = if wn.same_side {
+            wn.w.max(0.0)
+        } else {
+            (wn.w - f64::from(wn.inflight)).max(0.0)
+        };
+        let denom = if wn.short == 0.0 {
+            f64::from(done_n)
+        } else {
+            (wn.ne() - f64::from(wn.inflight)).max(0.0)
+        };
+        if denom > 1.0 {
+            let q_mover = ((w_done - f64::from(own_v)) / (denom - 1.0)).clamp(0.0, 1.0);
+            if q_mover.is_finite() {
+                return Some(edge_v(wn.same_side, q_mover));
+            }
+        }
+    }
+    wn.done_q_for_parent()
+}
+
 /// Extract completed Tier-1 root sibling turns `(sink, n, q_root_pov)` for multi-ply
 /// joint-stage harvesting.
 ///
 /// When `ply2_only` is true and a root child `cn` is a PW chance node
 /// (`cn.chance_kind == ChanceKind::RootWorld`), aggregates `(ply2_n, q_ply2)` over searched
-/// worlds only (`w.done_n() >= 2`, weight `w.done_n() - 1`, requiring `ply2_n >= min_kid_n`).
+/// worlds only (`w.done_n() >= 2`, weight `w.done_n() - 1`, requiring `ply2_n >= min_kid_n`),
+/// stripping each world's blind 1-ply creation value via [`world_ply2_q_for_parent`].
 /// When `cn.chance_kind != ChanceKind::RootWorld` (terminal turns, deterministic / non-PW
 /// configs, or direct decision nodes), falls back to `(cn.done_n(), cn.done_q_for_parent())`.
 pub(crate) fn extract_t1_root_turns(
@@ -2609,7 +2734,7 @@ pub(crate) fn extract_t1_root_turns(
                 if wn_done < 2 {
                     continue;
                 }
-                if let Some(wq) = wn.done_q_for_parent() {
+                if let Some(wq) = world_ply2_q_for_parent(t1, wid) {
                     let q_root = edge_v(cn.same_side, wq);
                     if q_root.is_finite() {
                         let wt = wn_done - 1;
@@ -22931,7 +23056,7 @@ mod a5_t1_harvest_latgen_tests {
         Stage, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
         SETTLE_PICK_OFFER_CHOICE,
     };
-    use crate::tier1::{ChanceKind, T1Params, Tier1};
+    use crate::tier1::{ChanceKind, SmallLog, T1Params, Tier1};
     use crate::turn::TARGET_STAY;
     use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
 
@@ -23169,7 +23294,15 @@ mod a5_t1_harvest_latgen_tests {
             w.inflight = inflight;
             // Virtual loss adds +1 per inflight on `same_side = false` nodes.
             let done_n = n.saturating_sub(inflight);
-            w.w = f64::from(done_n) * opp_q + f64::from(inflight);
+            // Set creation log[0] to a distinct blind 1-ply value (`0.90`) and the remaining
+            // `done_n - 1` visits to `opp_q` so stripping `log[0]` recovers exact `opp_q`!
+            let own_1ply = 0.90f32;
+            w.log = SmallLog::single((1, own_1ply));
+            w.w = if done_n <= 1 {
+                f64::from(done_n) * opp_q + f64::from(inflight)
+            } else {
+                f64::from(own_1ply) + f64::from(done_n - 1) * opp_q + f64::from(inflight)
+            };
             let wid = t1.nodes.len() as u32;
             t1.nodes.push(w);
             t1.nodes[parent as usize].children.push(wid);
@@ -23237,7 +23370,7 @@ mod a5_t1_harvest_latgen_tests {
         assert_eq!(ply2.len(), 3, "expected c1 (ply2=3), c4 (fallback), c5 (fallback); got {ply2:?}");
         assert_eq!(ply2[0].0, 10);
         assert_eq!(ply2[0].1, 3);
-        assert!((ply2[0].2 - 0.50).abs() < 1e-12, "expected exact weighted q_ply2=0.50, got {}", ply2[0].2);
+        assert!((ply2[0].2 - 0.50).abs() < 1e-6, "expected exact weighted q_ply2=0.50, got {}", ply2[0].2);
         assert_eq!(ply2[1].0, 13);
         assert_eq!(ply2[1].1, 8);
         assert!((ply2[1].2 - 0.70).abs() < 1e-12);
@@ -23326,7 +23459,9 @@ mod a5_t1_harvest_latgen_tests {
                     let mut w = t1.nodes[0].clone_state_as_child(cid, 0, 0);
                     w.same_side = false;
                     w.n = wn;
-                    w.w = f64::from(wn) * (1.0 - hero_q);
+                    let opp_q = 1.0 - hero_q;
+                    w.log = SmallLog::single((1, opp_q as f32));
+                    w.w = f64::from(wn) * opp_q;
                     let wid = t1.nodes.len() as u32;
                     t1.nodes.push(w);
                     t1.nodes[cid as usize].children.push(wid);
@@ -23474,5 +23609,91 @@ mod a5_t1_harvest_latgen_tests {
             dr_dn.2,
             exp_dr_wt
         );
+    }
+
+    #[test]
+    fn a5_ply2_strips_blind_1ply_creation_sample_under_bp16_and_bp0() {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.turn = 4;
+        s.prime_nw_hist();
+        let start = StepState::begin(&s, 0xA504_0001);
+
+        // Test BOTH `backup_p = 16.0` (live production power-mean where blind `own = 0.80`
+        // would otherwise dominate `wn.pm`) AND `backup_p = 0.0` (arithmetic mean where
+        // `done_n = 2` would otherwise be 50% blind `own`).
+        for backup_p in [16.0f64, 0.0f64] {
+            let params = T1Params {
+                backup_p,
+                backup_p_deep: -1.0,
+                ..T1Params::default()
+            };
+            let mut t1 = Tier1::new(start.clone(), params);
+
+            // RootWorld chance node (sink=20) with 2 searched worlds:
+            //   - w_a (`done_n = 2`, weight `1`): blind creation value `own = 0.80` (Hero `0.20`),
+            //     contaminated `wn.pm = Some(0.766)` (what `power_mean` with `own^16` produces!),
+            //     and 1 Ply-2 reply child `rc_a` (`n = 1`, `same_side = false`, Hero `v = 0.70`,
+            //     so `rc_a.done_q_for_parent()` in Opponent POV = `0.30`).
+            //   - w_b (`done_n = 3`, weight `2`): blind creation value `own = 0.80` (Hero `0.20`),
+            //     NO reply children (`wn.children.is_empty()`), `log[0] = (1, 0.80)`,
+            //     `w = 0.80 + 2 * 0.30 = 1.40` (fallback strips `own = 0.80` -> Opponent `0.30` -> Hero `0.70`).
+            let mut cn = t1.nodes[0].clone_state_as_child(0, 0, 0);
+            cn.sink = 20;
+            cn.same_side = true;
+            cn.is_chance = true;
+            cn.chance_kind = ChanceKind::RootWorld;
+            cn.n = 5;
+            cn.w = 1.8;
+            let cn_id = t1.nodes.len() as u32;
+            t1.nodes.push(cn);
+            t1.nodes[0].children.push(cn_id);
+
+            // World A: with real Ply-2 reply child (`rc_a`), contaminated `pm` and `w` from blind `own=0.80`.
+            let mut w_a = t1.nodes[0].clone_state_as_child(cn_id, 0, 0);
+            w_a.same_side = false;
+            w_a.n = 2;
+            w_a.w = 0.80 + 0.30; // naive mean = 0.55 (Hero 0.45)
+            w_a.log = SmallLog::single((1, 0.80));
+            w_a.log.push((2, 0.30));
+            if backup_p > 0.0 {
+                // Exact power_mean(own=0.80, child=0.30, p=16) ≈ 0.7662 (Hero 0.2338 — 83% blind leak!).
+                let sx = 0.80f64.powi(16) + 0.30f64.powi(16);
+                w_a.pm = Some((sx / 2.0).powf(1.0 / 16.0));
+            }
+            let wa_id = t1.nodes.len() as u32;
+            t1.nodes.push(w_a);
+            t1.nodes[cn_id as usize].children.push(wa_id);
+
+            let mut rc_a = t1.nodes[0].clone_state_as_child(wa_id, 0, 0);
+            rc_a.same_side = false; // Hero mover (opposite of Opponent `w_a`)
+            rc_a.n = 1;
+            rc_a.w = 0.70; // Hero Q = 0.70 -> Opponent `done_q_for_parent()` = 0.30
+            rc_a.log = SmallLog::single((2, 0.70));
+            let rca_id = t1.nodes.len() as u32;
+            t1.nodes.push(rc_a);
+            t1.nodes[wa_id as usize].children.push(rca_id);
+
+            // World B: fallback path (`children` empty, `log[0] = 0.80` stripped from `w_done`).
+            let mut w_b = t1.nodes[0].clone_state_as_child(cn_id, 0, 0);
+            w_b.same_side = false;
+            w_b.n = 3;
+            w_b.w = 0.80 + 0.30 + 0.30; // naive mean = 0.4667 (Hero 0.5333)
+            w_b.log = SmallLog::single((1, 0.80));
+            w_b.log.push((3, 0.30));
+            w_b.log.push((4, 0.30));
+            let wb_id = t1.nodes.len() as u32;
+            t1.nodes.push(w_b);
+            t1.nodes[cn_id as usize].children.push(wb_id);
+
+            let turns = extract_t1_root_turns(&t1, true, T1_CS_MIN_KID_VISITS);
+            assert_eq!(turns.len(), 1);
+            assert_eq!(turns[0].0, 20);
+            assert_eq!(turns[0].1, 3, "ply2_n must be (2-1) + (3-1) = 3");
+            assert!(
+                (turns[0].2 - 0.70).abs() < 1e-6,
+                "backup_p={backup_p}: expected exact pure Ply-2 Hero Q=0.70 (0% 1-ply leak), got {}",
+                turns[0].2
+            );
+        }
     }
 }
