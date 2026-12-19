@@ -38,7 +38,7 @@ use serde_json::{json, Value};
 
 use crate::bfs::{Evaluator, Params, SearchStats, Tree};
 use crate::bitboard::Bb;
-use crate::game::{Minions, MinionsState, BID_MAX, BID_MIN, MAX_TURNS};
+use crate::game::{Minions, MinionsMove, MinionsState, BID_MAX, BID_MIN, MAX_TURNS};
 use crate::latgen::{
     lattice_bid_on_map_cap, parse_necro_mix, pick_ordinal, sample_necro_mix_for_wave,
     NecroMixRegime,
@@ -51,8 +51,8 @@ use crate::map::{generate_random_map, StandardMap, DEFAULT_GRAVEYARD_BB, STANDAR
 use crate::selfplay::random_opening_on_map;
 use crate::spells::MAX_SPELLS_WAVE;
 use crate::steps::{
-    exact_sat_fallback_count, finish_moves_fail_count, set_dp_tl, set_no_handoff_tl, Stage,
-    StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16,
+    attack_part, exact_sat_fallback_count, finish_moves_fail_count, set_dp_tl, set_no_handoff_tl,
+    Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16,
 };
 use crate::tier1::{set_t1_nnue_tl, SpecialTurn, T1Params, Tier1};
 use crate::turn::{realize, TurnSpec};
@@ -2083,6 +2083,50 @@ pub fn match_spells_det_k() -> usize {
     MATCH_SPELLS_DET_K.load(Ordering::Relaxed).max(1)
 }
 
+static SPELLS_EMPTY_ROOT_RETRIES: AtomicU64 = AtomicU64::new(0);
+static SPELLS_EMPTY_ROOT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Replay an immediate `necro_kill` found on a determinized state onto ground-truth `real`,
+/// preserving `real`'s hidden `SpellColdState` and rotating back when `real.side == 1`.
+fn realize_necro_kill_on_real(
+    real: &MinionsState,
+    start: &StepState,
+    end: &StepState,
+) -> (MinionsState, Option<Value>) {
+    let canon = real.canonical();
+    let mut cur = attack_part(&canon, end.done())
+        .filter(|s| s.winner != 0)
+        .unwrap_or_else(|| realize(&canon, end.done()).next);
+    if real.side == 1 {
+        cur = cur.rotated();
+    }
+    let log = match_logging().then(|| {
+        json!({
+            "necro_kill": true,
+            "played": turn_label(start, end),
+        })
+    });
+    (cur, log)
+}
+
+/// Guaranteed-legal fallback turn on ground-truth `real` (handles `PickNecro` and normal
+/// Spell-Era pass + EOT offer/settlement) used only if both primary and conservative Tier-1
+/// searches return an empty root.
+fn legal_fallback_turn(real: &MinionsState) -> MinionsState {
+    let canon = real.canonical();
+    let mut cur = if canon.necro_pick_pending[0] {
+        let avail = canon.avail_adv_necros_mask(0);
+        let slot = avail.trailing_zeros() as u8;
+        Minions::apply(&canon, &MinionsMove::PickNecro(slot))
+    } else {
+        realize(&canon, &TurnSpec::empty()).next
+    };
+    if real.side == 1 {
+        cur = cur.rotated();
+    }
+    cur
+}
+
 /// Paired-CRN `K`-world root chance-node search for `spells_enabled` match play (`A2`):
 /// runs ONE unified `Tier1` tree at the full `lp.n1` budget over `K` paired worlds
 /// `w_0..w_{K-1}` (exact unweighted `p=1` expectation across worlds, zero majority-vote
@@ -2113,6 +2157,14 @@ fn lattice_turn_spells_det(
         (real.determinize_for_mover(det_seed), Vec::new())
     };
     let st = StepState::begin(&det_real, det_seed);
+    // Check immediate match-ending necromancer kill on the determinized `st` before constructing
+    // `Tier1` (zero hidden-opponent RNG leak and prevents `Lattice::new` from setting
+    // `root.terminal = Some(1.0)` with 0 children).
+    if !st.is_terminal() {
+        if let Ok(end) = necro_kill(&st) {
+            return Ok(realize_necro_kill_on_real(real, &st, &end));
+        }
+    }
     let mut params = lp.params.clone();
     params.spells_det_k = if use_pw_chance { 1 } else { k };
 
@@ -2125,42 +2177,95 @@ fn lattice_turn_spells_det(
     } else {
         t.run_inflight(lp.eval.as_ref(), lp.n1, lp.inflight)?;
     }
+    // If `Tier1::new`'s re-determinized root still hit `Lattice::new`'s `necro_kill` terminal
+    // shortcut, recover the winning kill directly instead of retrying with an empty root.
+    if t.nodes[0].terminal.is_some() {
+        let root_st = t.nodes[0].state.clone();
+        if !root_st.is_terminal() {
+            if let Ok(end) = necro_kill(&root_st) {
+                return Ok(realize_necro_kill_on_real(real, &root_st, &end));
+            }
+        }
+    }
     if t.best_child().is_none() {
+        let retry_n = SPELLS_EMPTY_ROOT_RETRIES.fetch_add(1, Relaxed) + 1;
+        let r0 = &t.nodes[0];
+        eprintln!(
+            "[ALARM] spells empty root #{retry_n}: turn={} side={} root_n={} kids={} widen_done={} term={:?} t1_nodes={} det_seed={:#x} pos={}",
+            real.turn,
+            real.side,
+            r0.n,
+            r0.children.len(),
+            r0.widen_done,
+            r0.terminal,
+            t.nodes.len(),
+            det_seed,
+            board_hex(real),
+        );
         let mut p = params;
         p.no_handoff = Some(false);
+        p.quick = false;
+        p.t2_take = false;
+        p.amut = false;
+        p.spell_tail_bypass_cap = 0;
+        p.core_pool = false;
         t = Tier1::new(st, p);
         if !worlds.is_empty() {
             t.set_root_spell_worlds(worlds);
         }
-        t.run_inflight(lp.eval.as_ref(), lp.n1, lp.inflight)?;
+        t.run_inflight(lp.eval.as_ref(), lp.n1.max(16), 1)?;
+        if t.nodes[0].terminal.is_some() {
+            let root_st = t.nodes[0].state.clone();
+            if !root_st.is_terminal() {
+                if let Ok(end) = necro_kill(&root_st) {
+                    return Ok(realize_necro_kill_on_real(real, &root_st, &end));
+                }
+            }
+        }
     }
 
-    let picked_id = t
-        .best_child()
-        .ok_or_else(|| anyhow!("spells determinized search found no legal turn\n{}", real.render()))?;
-    let chosen_node = &t.nodes[picked_id as usize];
-    let chosen_spec = *chosen_node.state.done();
-    let chosen_special = chosen_node.special_turn.clone();
+    let (next, fallback_used) = if let Some(picked_id) = t.best_child() {
+        let chosen_node = &t.nodes[picked_id as usize];
+        let chosen_spec = *chosen_node.state.done();
+        let chosen_special = chosen_node.special_turn.clone();
 
-    let next = if let Some(special) = chosen_special {
-        let acts = match special {
-            SpecialTurn::NecroReset(a) | SpecialTurn::Resign(a) => a,
-        };
-        let mut cur = real.canonical();
-        for mv in &acts {
-            cur = Minions::apply(&cur, mv);
-        }
-        if real.side == 1 {
-            cur.rotated()
+        let nxt = if let Some(special) = chosen_special {
+            let acts = match special {
+                SpecialTurn::NecroReset(a) | SpecialTurn::Resign(a) => a,
+            };
+            let mut cur = real.canonical();
+            for mv in &acts {
+                cur = Minions::apply(&cur, mv);
+            }
+            if real.side == 1 {
+                cur.rotated()
+            } else {
+                cur
+            }
         } else {
+            let mut cur = realize(&real.canonical(), &chosen_spec).next;
+            if real.side == 1 {
+                cur = cur.rotated();
+            }
             cur
-        }
+        };
+        (nxt, false)
     } else {
-        let mut cur = realize(&real.canonical(), &chosen_spec).next;
-        if real.side == 1 {
-            cur = cur.rotated();
-        }
-        cur
+        let fb_n = SPELLS_EMPTY_ROOT_FALLBACKS.fetch_add(1, Relaxed) + 1;
+        let r0 = &t.nodes[0];
+        eprintln!(
+            "[ALARM] spells empty root fallback #{fb_n} after conservative retry: turn={} side={} root_n={} kids={} widen_done={} term={:?} t1_nodes={} det_seed={:#x} pos={}",
+            real.turn,
+            real.side,
+            r0.n,
+            r0.children.len(),
+            r0.widen_done,
+            r0.terminal,
+            t.nodes.len(),
+            det_seed,
+            board_hex(real),
+        );
+        (legal_fallback_turn(real), true)
     };
 
     let log = match_logging().then(|| {
@@ -2174,7 +2279,10 @@ fn lattice_turn_spells_det(
             "kids": root0.children.len(),
             "value": t.root_value(),
             "secs": t0.elapsed().as_secs_f64(),
-            "played": if use_pw_chance {
+            "empty_root_fallback": fallback_used,
+            "played": if fallback_used {
+                format!("empty_root_fallback turn={}", root0.state.base.turn)
+            } else if use_pw_chance {
                 format!("pw_ch1={} turn={}", lp.params.c_ch1, root0.state.base.turn)
             } else {
                 format!("spells_det_k={k} turn={}", root0.state.base.turn)
@@ -2219,15 +2327,17 @@ pub fn lattice_turn_logged(
     lp: &LatticePlay,
     salt: u64,
 ) -> Result<(MinionsState, Option<Value>)> {
-    let start = StepState::begin(real, salt);
     // This player's hand-off setting for everything below on this thread (2026-11-04: it leaked from the other player).
     set_no_handoff_tl(lp.params.no_handoff);
     set_dp_tl(lp.params.dp);
     set_spawn_inherit_tl(lp.params.spawn_inherit);
     set_nnue_walk_tl(lp.params.nnue_walk);
     set_t1_nnue_tl(lp.params.t1_nnue);
-    // The mover kills the enemy necromancer: that ends the game immediately in the mover's own
-    // Attack phase using only visible board + mover's hand (100% zero-leak for Spell Era too).
+    if real.spells_enabled {
+        return lattice_turn_spells_det(real, lp, salt);
+    }
+    let start = StepState::begin(real, salt);
+    // The mover kills the enemy necromancer: that ends the game immediately.
     if !start.is_terminal() {
         if let Ok(end) = necro_kill(&start) {
             let log = match_logging().then(|| {
@@ -2238,9 +2348,6 @@ pub fn lattice_turn_logged(
             });
             return Ok((end.real_base(), log));
         }
-    }
-    if real.spells_enabled {
-        return lattice_turn_spells_det(real, lp, salt);
     }
     if let Some(cc) = &lp.cheap {
         match crate::cheap::search(&start, cc, lp.eval.as_ref(), lp.n1, lp.inflight) {
@@ -4482,25 +4589,28 @@ mod rmap_match_tests {
     #[cfg(feature = "board10")]
     use std::collections::HashMap;
     use std::collections::HashSet;
+    use std::sync::atomic::Ordering::Relaxed;
     use std::sync::{Arc, Mutex};
 
     use anyhow::Result;
+    use playground_core::Game;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
     use super::{
         build_match_start, build_match_start_screened, build_starts_parallel,
         eval_roster_for_pair, eval_roster_for_pair_wave, eval_roster_label, lattice_even_bid,
-        lattice_even_bid_with_val, lattice_turn_logged, parse_eval_necros, parse_eval_rosters,
-        plan_pair_maps, plan_pair_necros, plan_pair_rosters, play_match, play_match_with_rosters,
+        lattice_even_bid_with_val, lattice_turn_logged, lattice_turn_spells_det,
+        legal_fallback_turn, parse_eval_necros, parse_eval_rosters, plan_pair_maps,
+        plan_pair_necros, plan_pair_rosters, play_match, play_match_with_rosters,
         play_match_with_rosters_necros_screened, play_match_with_rosters_screened,
         resolve_bid_on_map_state_wave, resolve_match_start, short_opening_from,
         stamp_opening_turn_cap_wave, with_money_bid, EvalScreenConfig, LatticePlay, MatchStart,
-        NecroMixRegime, PairMapSpec, Player,
+        NecroMixRegime, PairMapSpec, Player, SPELLS_EMPTY_ROOT_RETRIES,
     };
     use crate::bfs::{Evaluator, Params};
-    use crate::bitboard::{cells, Bb};
-    use crate::game::{encode_cell, MinionsState, MAX_TURNS};
+    use crate::bitboard::{bit, cells, Bb};
+    use crate::game::{encode_cell, Minions, MinionsState, MAX_TURNS};
     use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut};
     #[cfg(feature = "board10")]
     use crate::map::STANDARD_MAPS;
@@ -4512,7 +4622,7 @@ mod rmap_match_tests {
     use crate::tier1::T1Params;
     use crate::units::{
         RosterKind, TerrainKind, Unit, NECRO_ARCANE, NECRO_BASIC, NECRO_CATALOG_WAVE3,
-        NECRO_DEADLY, NECRO_FLURRY, NECRO_MANA, NECRO_TERRAIN, NECRO_ZOMBIE,
+        NECRO_DEADLY, NECRO_FLURRY, NECRO_MANA, NECRO_RANGED, NECRO_TERRAIN, NECRO_ZOMBIE,
     };
 
     /// Deterministic map-sensitive evaluator whose even-bid point depends on the graveyard layout
@@ -5669,5 +5779,231 @@ mod rmap_match_tests {
         let (next, _) = lattice_turn_logged(&s, &lp, 42)
             .expect("ptw=1 spell-enabled immediate necro_kill must succeed without error");
         assert_eq!(next.winner, 1, "side 0 must win immediately via necro_kill");
+    }
+
+    struct UniformDummyLatEval;
+
+    impl LatticeEval for UniformDummyLatEval {
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let exps = reqs
+                .iter()
+                .map(|r| ExpandOut {
+                    logits: vec![0.0; r.slots.len()],
+                    values: vec![0.5; r.slots.len()],
+                    value: 0.5,
+                    energy: 0.0,
+                    trunk: None,
+                })
+                .collect();
+            let vals = states
+                .iter()
+                .map(|_| ValueOut {
+                    v: 0.5,
+                    trunk: None,
+                })
+                .collect();
+            Ok((exps, vals))
+        }
+    }
+
+    fn stack_confirm_t1_params() -> T1Params {
+        let mut params = T1Params::default();
+        params.quick = true;
+        params.t2_take = true;
+        params.core_pool = true;
+        params.c_ch1 = 2.0;
+        params.alpha_ch1 = 0.5;
+        params.c_ch = 1.0;
+        params.alpha_ch = 0.5;
+        params.chance_merge = true;
+        params.spell_settle_mutant = true;
+        params.spell_tail_bypass_cap = 2;
+        params.amut = true;
+        params.combat_split = true;
+        params
+    }
+
+    #[test]
+    fn lattice_turn_spells_det_handles_root_terminal_necro_kill_both_sides() {
+        for mover_side in [0u8, 1u8] {
+            let opp_side = 1 - mover_side;
+            let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+                .with_points_to_win(1)
+                .with_spells_wave(6, 0xDEAD_BEEF_0200 + u64::from(mover_side));
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.water = 0;
+            s.side = mover_side;
+            s.cells[idx(3, 3) as usize] = encode_cell(mover_side, Unit::NECROMANCER);
+            s.cells[idx(3, 4) as usize] = encode_cell(opp_side, Unit::NECROMANCER);
+            s.cells[idx(4, 3) as usize] = encode_cell(mover_side, Unit::WARG);
+            s.set_damage_on(idx(3, 4), 5);
+            let orig_opp_hand = s.spells.as_deref().unwrap().cold.hands[opp_side as usize];
+            let orig_deck_seed = s.spells.as_deref().unwrap().cold.deck_seed;
+
+            let lp = LatticePlay {
+                eval: Arc::new(UniformDummyLatEval),
+                n1: 16,
+                inflight: 4,
+                params: stack_confirm_t1_params(),
+                secs: 0.0,
+                cheap: None,
+            };
+            // Direct call to `lattice_turn_spells_det` previously crashed with
+            // `Error: spells determinized search found no legal turn` because `Lattice::new`
+            // set `root.terminal = Some(1.0)` with 0 children and `best_child()` returned `None`.
+            let (next, _) = lattice_turn_spells_det(&s, &lp, 404_317)
+                .expect("lattice_turn_spells_det must recover root terminal necro_kill");
+            assert_eq!(
+                next.winner,
+                mover_side + 1,
+                "side {mover_side} must win immediately via necro_kill"
+            );
+            assert_eq!(
+                next.spells.as_deref().unwrap().cold.hands[opp_side as usize],
+                orig_opp_hand,
+                "ground-truth opponent hand must be preserved on necro_kill"
+            );
+            assert_eq!(
+                next.spells.as_deref().unwrap().cold.deck_seed,
+                orig_deck_seed,
+                "ground-truth deck_seed must be preserved on necro_kill"
+            );
+        }
+    }
+
+    #[test]
+    fn lattice_turn_spells_det_recovers_from_empty_root_retry_and_fallback() {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_points_to_win(1)
+            .with_necros([NECRO_RANGED, NECRO_RANGED])
+            .with_spells_wave(6, 0x4043_1738);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = bit(idx(0, 3)) | bit(idx(1, 2));
+        s.graveyards = bit(idx(1, 1)) | bit(idx(4, 1));
+        s.side = 1;
+        s.turn = 35;
+        s.money = [4, 12];
+        // Pair-38-like threatened mover Necromancer (`side = 1` lowercase `n`) surrounded by
+        // enemy (`side = 0` uppercase `K`/`G`) units, with safe enemy Necromancer `N`.
+        s.cells[idx(4, 5) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[idx(2, 5) as usize] = encode_cell(1, Unit::SKELETON);
+        s.cells[idx(2, 4) as usize] = encode_cell(1, Unit::SKELETON);
+        s.cells[idx(3, 4) as usize] = encode_cell(1, Unit::SKELETON);
+        s.cells[idx(4, 4) as usize] = encode_cell(1, Unit::SKELETON);
+        s.cells[idx(5, 3) as usize] = encode_cell(1, Unit::SKELETON);
+        s.cells[idx(1, 5) as usize] = encode_cell(1, Unit::WARG);
+        s.cells[idx(4, 6) as usize] = encode_cell(0, Unit::GHOST);
+        s.cells[idx(5, 6) as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[idx(5, 5) as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[idx(6, 5) as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[idx(6, 4) as usize] = encode_cell(0, Unit::NECROMANCER);
+
+        // 1. Force primary search to leave an empty root (`n1 = 0`): conservative retry
+        //    (`n1.max(16), inflight = 1, quick = false, t2_take = false, amut = false, stbc = 0`)
+        //    must recover cleanly and increment `SPELLS_EMPTY_ROOT_RETRIES`.
+        let retries_before = SPELLS_EMPTY_ROOT_RETRIES.load(Relaxed);
+        let lp_zero = LatticePlay {
+            eval: Arc::new(UniformDummyLatEval),
+            n1: 0,
+            inflight: 4,
+            params: stack_confirm_t1_params(),
+            secs: 0.0,
+            cheap: None,
+        };
+        let (next_retry, _) = lattice_turn_logged(&s, &lp_zero, 404_317)
+            .expect("empty primary root must recover via conservative retry");
+        assert!(
+            SPELLS_EMPTY_ROOT_RETRIES.load(Relaxed) > retries_before,
+            "empty primary root must bump SPELLS_EMPTY_ROOT_RETRIES"
+        );
+        assert!(
+            Minions::outcome(&next_retry).is_terminal() || next_retry.side != s.side,
+            "conservative retry must make legal turn progress"
+        );
+
+        // 2. Normal `cch1=2.0 + stbc=2 + amut=1 + take=1 + cpool=1` search on the same board.
+        let lp_norm = LatticePlay {
+            eval: Arc::new(UniformDummyLatEval),
+            n1: 16,
+            inflight: 4,
+            params: stack_confirm_t1_params(),
+            secs: 0.0,
+            cheap: None,
+        };
+        let (next_norm, _) = lattice_turn_logged(&s, &lp_norm, 404_317)
+            .expect("normal stack-confirm search on Pair-38-like board must succeed");
+        assert!(
+            Minions::outcome(&next_norm).is_terminal() || next_norm.side != s.side,
+            "normal stack-confirm search must make legal turn progress"
+        );
+
+        // 3. `legal_fallback_turn` produces legal progress for both Attack phase and PickNecro.
+        let fb_attack = legal_fallback_turn(&s);
+        assert_ne!(fb_attack.side, s.side, "fallback must advance turn from Attack phase");
+        let mut s_pick = s.clone();
+        s_pick.adv_necro_sel = true;
+        s_pick.necro_pick_pending[1] = true;
+        let fb_pick = legal_fallback_turn(&s_pick);
+        assert!(
+            !fb_pick.necro_pick_pending[1],
+            "fallback must resolve pending PickNecro cleanly"
+        );
+    }
+
+    #[test]
+    fn lattice_turn_logged_spells_zero_hidden_state_rng_leak() {
+        let mut s1 = MinionsState::with_map_and_bid(0, DEFAULT_GRAVEYARD_BB, 0)
+            .with_points_to_win(1)
+            .with_spells_wave(6, 0xFACE_0001);
+        s1.side = 0;
+        let mut s2 = s1.clone();
+        {
+            let c = s2.spells.as_deref_mut().unwrap().cold_mut();
+            c.deck_seed ^= 0x1234_5678_9ABC_DEF0;
+            // Mutate hidden opponent hand only (keeping identical mover-observable view).
+            let opp_cards: Vec<usize> = c.deck_counts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &cnt)| (cnt > 0).then_some(i))
+                .collect();
+            if let Some(&first_i) = opp_cards.first() {
+                c.deck_counts[first_i] -= 1;
+                c.hands[1][first_i] += 1;
+                // Keep opp_hand_size identical by moving one card back if another existed.
+                if let Some(&other_i) = opp_cards.get(1) {
+                    c.hands[1][first_i] -= 1;
+                    c.deck_counts[first_i] += 1;
+                    c.deck_counts[other_i] -= 1;
+                    c.hands[1][other_i] += 1;
+                    // Also swap one card into s1's opp hand so both have opp_hand_size == 1.
+                    let c1 = s1.spells.as_deref_mut().unwrap().cold_mut();
+                    c1.deck_counts[first_i] -= 1;
+                    c1.hands[1][first_i] += 1;
+                }
+            }
+        }
+        assert_eq!(
+            s1.observable_spell_view(),
+            s2.observable_spell_view(),
+            "test fixture must share exact mover-observable spell view"
+        );
+        let lp = LatticePlay {
+            eval: Arc::new(UniformDummyLatEval),
+            n1: 12,
+            inflight: 1,
+            params: stack_confirm_t1_params(),
+            secs: 0.0,
+            cheap: None,
+        };
+        let (n1, _) = lattice_turn_logged(&s1, &lp, 999).expect("s1 turn");
+        let (n2, _) = lattice_turn_logged(&s2, &lp, 999).expect("s2 turn");
+        assert_eq!(n1.cells, n2.cells, "chosen board cells must not depend on hidden opp state");
+        assert_eq!(n1.money, n2.money, "chosen money must not depend on hidden opp state");
     }
 }
