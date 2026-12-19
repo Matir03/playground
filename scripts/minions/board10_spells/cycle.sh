@@ -40,12 +40,19 @@ export SPELLS_WAVE=${SPELLS_WAVE:-6}
 export SPELLS_RULES_TAG=${SPELLS_RULES_TAG:-w43}
 export SPELLS_DET_K=${SPELLS_DET_K:-${SPELL_DETS_EVAL:-4}}
 export SPELLS_SP_DET_K=${SPELLS_SP_DET_K:-4}
-export SPELLS_C_CH1=${SPELLS_C_CH1:-3.5}
+export SPELLS_C_CH1=${SPELLS_C_CH1:-2.0}
 export SPELLS_ALPHA_CH1=${SPELLS_ALPHA_CH1:-0.5}
 export SPELLS_C_CH=${SPELLS_C_CH:-1.0}
 export SPELLS_ALPHA_CH=${SPELLS_ALPHA_CH:-0.5}
 export SPELLS_CHANCE_MERGE=${SPELLS_CHANCE_MERGE:-1}
 export SPELL_SETTLE_MUTANT=${SPELL_SETTLE_MUTANT:-1}
+export SPELL_TAIL_BYPASS_CAP=${SPELL_TAIL_BYPASS_CAP:-2}
+export SPELL_ANY_MUTANT=${SPELL_ANY_MUTANT:-1}
+export T1_JOINT_TELEMETRY=${T1_JOINT_TELEMETRY:-1}
+export T1_CS_PLY2_EB=${T1_CS_PLY2_EB:-0}
+export T1_CS_EB_N0=${T1_CS_EB_N0:-8.0}
+export T1_ED_TO_T2=${T1_ED_TO_T2:-0}
+export ROOTED_EXCLUDE_ED=${ROOTED_EXCLUDE_ED:-0}
 export OOM_ADJ=${OOM_ADJ:-300}
 export TMPDIR="${TMPDIR:-$D/tmp}"
 
@@ -210,6 +217,23 @@ if [ "$ROOTED_SEARCH_MAX_SECS" != 0 ] && [ "$ROOTED_SEARCH_MAX_SECS" != "0.0" ];
 fi
 if [ "$ROOTED_DET_K" != 0 ]; then
   ROOTED_EXTRA="$ROOTED_EXTRA --rooted-det-k $ROOTED_DET_K"
+fi
+if [ "$ROOTED_EXCLUDE_ED" = 1 ]; then
+  ROOTED_EXTRA="$ROOTED_EXTRA --rooted-exclude-ed"
+fi
+if [ "$T1_JOINT_TELEMETRY" = 1 ]; then
+  ROOTED_EXTRA="$ROOTED_EXTRA --t1-joint-telemetry"
+fi
+if [ "$T1_CS_PLY2_EB" = 1 ]; then
+  ROOTED_EXTRA="$ROOTED_EXTRA --t1-cs-ply2-eb"
+fi
+if [ "$T1_ED_TO_T2" = 1 ]; then
+  ROOTED_EXTRA="$ROOTED_EXTRA --t1-ed-to-t2"
+fi
+if [ "$T1_JOINT_TELEMETRY" = 1 ] || [ "$T1_CS_PLY2_EB" = 1 ] || [ "$T1_ED_TO_T2" = 1 ]; then
+  if [ -n "${T1_CS_EB_N0:-}" ]; then
+    ROOTED_EXTRA="$ROOTED_EXTRA --t1-cs-eb-n0 $T1_CS_EB_N0"
+  fi
 fi
 export T2_RECORDS="${T2_RECORDS:---target-t1 $TARGET_T1 --rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-tasks $ROOTED_TASKS --rooted-inflight $ROOTED_INFLIGHT$ROOTED_EXTRA}"
 
@@ -447,6 +471,16 @@ if [ "$SPELL_SETTLE_MUTANT" = 1 ]; then
   SEARCH_T1X="${SEARCH_T1X}+smut=1"
   GATE_T1X="${GATE_T1X}+smut=1"
 fi
+if [ "$SPELL_TAIL_BYPASS_CAP" != 0 ]; then
+  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --spell-tail-bypass-cap $SPELL_TAIL_BYPASS_CAP"
+  SEARCH_T1X="${SEARCH_T1X}+stbc=$SPELL_TAIL_BYPASS_CAP"
+  GATE_T1X="${GATE_T1X}+stbc=$SPELL_TAIL_BYPASS_CAP"
+fi
+if [ "$SPELL_ANY_MUTANT" = 1 ]; then
+  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --amut"
+  SEARCH_T1X="${SEARCH_T1X}+amut=1"
+  GATE_T1X="${GATE_T1X}+amut=1"
+fi
 export SEARCH_FLAGS="${SEARCH_FLAGS:-$SEARCH_FLAGS_DEFAULT}"
 export PW_SPEC="${PW_SPEC:-pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:}"
 
@@ -530,6 +564,7 @@ ENERGY_WITHIN_FATE_WEIGHT=${ENERGY_WITHIN_FATE_WEIGHT:-0.3}
 ENERGY_WITHIN_FATE_DQ=${ENERGY_WITHIN_FATE_DQ:-0.006}
 ENERGY_DETACH=${ENERGY_DETACH:-1}
 T2_STAGE_WEIGHTS=${T2_STAGE_WEIGHTS:-1.0,1.0,1.0}
+T2_STAGE_TAU=${T2_STAGE_TAU:-0,0,0,0,0,0,0,0}
 SWA_START=${SWA_START:-0.5}
 OPT_WARM_SCHEDULE=${OPT_WARM_SCHEDULE:-cosine}
 AMP=${AMP:-auto}
@@ -565,6 +600,9 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
   if [ "$ENERGY_MAX_GENS" != 0 ]; then LEARN_FLAGS="$LEARN_FLAGS --energy-max-gens $ENERGY_MAX_GENS"; fi
   LEARN_FLAGS="$LEARN_FLAGS --hash-holdout --holdout-energy-max 512 --skip-holdout-before"
   LEARN_FLAGS="$LEARN_FLAGS --t2-per-record-norm --t2-stage-weights $T2_STAGE_WEIGHTS"
+  if [ -n "${T2_STAGE_TAU:-}" ] && [ "$T2_STAGE_TAU" != "0,0,0,0,0,0,0,0" ] && [ "$T2_STAGE_TAU" != "0" ]; then
+    LEARN_FLAGS="$LEARN_FLAGS --t2-stage-tau $T2_STAGE_TAU"
+  fi
   if [ "$SWA_START" != 0 ] && [ "$SWA_START" != "0.0" ]; then
     LEARN_FLAGS="$LEARN_FLAGS --swa-start $SWA_START"
   fi
