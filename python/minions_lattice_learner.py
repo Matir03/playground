@@ -7642,8 +7642,10 @@ ENERGY_TARGET = {
     "strat_top": 0,
     "pair_rel": False,
     "l2": 0.0,
+    "var_l2": 0.0,
     "within_fate_weight": 0.0,
     "within_fate_dq": 0.006,
+    "within_fate_min_visits": 0,
     "v0_distill_weight": 0.0,
     "v0_tau": 0.05,
 }
@@ -7870,9 +7872,11 @@ def _pairwise_ver_chunk_loss(
     tau2_all=None,
     wf_weight=0.0,
     wf_dq=0.006,
+    wf_min_visits=0,
     planes=None,
     nflags=None,
     energy_l2=0.0,
+    energy_var_l2=0.0,
     v0_w=0.0,
     v0_tau=0.05,
     vis_all=None,
@@ -7924,6 +7928,11 @@ def _pairwise_ver_chunk_loss(
         for wi in range(1, fg_w.shape[-1]):
             same_fate &= fg_w[:, :, None, wi] == fg_w[:, None, :, wi]
         wf_mask = vv_valid & same_fate & (dq > wf_dq)
+        if wf_min_visits > 0:
+            if vis_all is None:
+                raise ValueError("wf_min_visits > 0 requires vis_all")
+            nv_ok = vis_all[v_idx] >= float(wf_min_visits)
+            wf_mask = wf_mask & nv_ok[:, :, None] & nv_ok[:, None, :]
         if pair_rel:
             w_wf = torch.where(wf_mask, dq / rel_denom, 0.0)
         else:
@@ -7962,6 +7971,11 @@ def _pairwise_ver_chunk_loss(
     if energy_l2 > 0.0:
         ev_sq_mean = torch.where(v_mask, ev.pow(2), 0.0).sum(dim=1) / nv_t.clamp(min=1).float()
         lg = lg + energy_l2 * ev_sq_mean
+    if energy_var_l2 > 0.0:
+        nv_f = nv_t.clamp(min=1).float()
+        ev_mean = torch.where(v_mask, ev, 0.0).sum(dim=1) / nv_f
+        ev_var = torch.where(v_mask, (ev - ev_mean[:, None]).pow(2), 0.0).sum(dim=1) / nv_f
+        lg = lg + energy_var_l2 * ev_var
 
     c_ce = lg.sum() / ng
 
@@ -8123,9 +8137,11 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
                     pair_rel = bool(ENERGY_TARGET.get("pair_rel", False))
                     wf_weight = float(ENERGY_TARGET.get("within_fate_weight", 0.0))
                     wf_dq = float(ENERGY_TARGET.get("within_fate_dq", 0.006))
+                    wf_min_visits = int(ENERGY_TARGET.get("within_fate_min_visits", 0))
+                    energy_var_l2 = float(ENERGY_TARGET.get("var_l2", 0.0))
                     q_all = es.q[rows_dev].float()
                     e_all = e.float()
-                    vis_all = es.visits[rows_dev].float() if (pair_rel or v0_w > 0.0) else None
+                    vis_all = es.visits[rows_dev].float() if (pair_rel or v0_w > 0.0 or (wf_weight > 0.0 and wf_min_visits > 0)) else None
                     sv_all = es.sv[rows_dev].float() if v0_w > 0.0 else None
                     tau2_all = (0.032 / (vis_all - 1.0).clamp(min=1.0).pow(0.53)) if pair_rel else None
                     c_ce = _pairwise_ver_chunk_loss(
@@ -8139,8 +8155,10 @@ def energy_loss(trunk, t2, es, g, grad_trunk=True, max_kids=None, backward_scale
                         tau2_all=tau2_all,
                         wf_weight=wf_weight,
                         wf_dq=wf_dq,
+                        wf_min_visits=wf_min_visits,
                         planes=planes if wf_weight > 0.0 else None,
                         energy_l2=energy_l2,
+                        energy_var_l2=energy_var_l2,
                         v0_w=v0_w,
                         v0_tau=v0_tau,
                         vis_all=vis_all,
@@ -8698,7 +8716,7 @@ def arb_board_state_holdout_mask(roster_ids, rboard, rterr, rreinf, rscal, holdo
     )
 
 
-def load_t1_arb(dirs, bank, n_scalars=N_GLOBAL_SCALARS):
+def load_t1_arb(dirs, bank, n_scalars=N_GLOBAL_SCALARS, int_min_visits=0):
     """Load `MSTA` (`t1/chunk_*.bin`, s18, s22, or s36) + companion `.rosters` (`MLRS` v1 or v2) into `bank`.
     Reads chunk files and `.rosters` in parallel into preallocated buffers, then registers rosters
     sequentially for deterministic global `int32` IDs (and fills mover-relative `necro_sel_pad` on
@@ -8749,6 +8767,12 @@ def load_t1_arb(dirs, bank, n_scalars=N_GLOBAL_SCALARS):
         pad_tbl = bank.necro_sel_pad_numpy()
         for a, b in legacy_s36_slices:
             recs["rscal"][a:b, N_GLOBAL_SCALARS_S22:N_GLOBAL_SCALARS_S36] = pad_tbl[g_rids[a:b]]
+    if int_min_visits > 0 and len(recs):
+        n_before = len(recs)
+        keep = ((recs["outcome"] & 3) != 0) | (recs["visits"] >= int_min_visits)
+        recs = recs[keep]
+        g_rids = g_rids[keep]
+        print(f"t1_int_min_visits={int_min_visits}: kept {len(recs)}/{n_before} T1 records (dropped {n_before - len(recs)} shallow outcome==0 interior records)")
     return recs, g_rids, len(files)
 
 
@@ -9716,9 +9740,11 @@ def energy_loss_arb(t0_net, trunk, t2, es, g, grad_trunk=True, max_kids=None, ba
                     pair_rel = bool(ENERGY_TARGET.get("pair_rel", False))
                     wf_weight = float(ENERGY_TARGET.get("within_fate_weight", 0.0))
                     wf_dq = float(ENERGY_TARGET.get("within_fate_dq", 0.006))
+                    wf_min_visits = int(ENERGY_TARGET.get("within_fate_min_visits", 0))
+                    energy_var_l2 = float(ENERGY_TARGET.get("var_l2", 0.0))
                     q_all = es.q[rows_dev].float()
                     e_all = e.float()
-                    vis_all = es.visits[rows_dev].float() if (pair_rel or v0_w > 0.0) else None
+                    vis_all = es.visits[rows_dev].float() if (pair_rel or v0_w > 0.0 or (wf_weight > 0.0 and wf_min_visits > 0)) else None
                     sv_all = es.sv[rows_dev].float() if v0_w > 0.0 else None
                     tau2_all = (0.032 / (vis_all - 1.0).clamp(min=1.0).pow(0.53)) if pair_rel else None
                     c_ce = _pairwise_ver_chunk_loss(
@@ -9732,8 +9758,10 @@ def energy_loss_arb(t0_net, trunk, t2, es, g, grad_trunk=True, max_kids=None, ba
                         tau2_all=tau2_all,
                         wf_weight=wf_weight,
                         wf_dq=wf_dq,
+                        wf_min_visits=wf_min_visits,
                         nflags=nflags_c if wf_weight > 0.0 else None,
                         energy_l2=energy_l2,
+                        energy_var_l2=energy_var_l2,
                         v0_w=v0_w,
                         v0_tau=v0_tau,
                         vis_all=vis_all,
@@ -10646,11 +10674,17 @@ def _run_arb_roster_main(
         if args.energy_within_fate_weight > 0.0:
             extra_meta["energy_within_fate_weight"] = args.energy_within_fate_weight
             extra_meta["energy_within_fate_dq"] = args.energy_within_fate_dq
+            if args.energy_wf_min_visits > 0:
+                extra_meta["energy_wf_min_visits"] = args.energy_wf_min_visits
         if args.energy_v0_distill_weight > 0.0:
             extra_meta["energy_v0_distill_weight"] = args.energy_v0_distill_weight
             extra_meta["energy_v0_tau"] = args.energy_v0_tau
         if args.energy_l2 > 0.0:
             extra_meta["energy_l2"] = args.energy_l2
+        if args.energy_var_l2 > 0.0:
+            extra_meta["energy_var_l2"] = args.energy_var_l2
+        if args.t1_int_min_visits > 0:
+            extra_meta["t1_int_min_visits"] = args.t1_int_min_visits
         if args.t2_per_record_norm:
             extra_meta["t2_per_record_norm"] = True
         if t2_stage_weights is not None:
@@ -10724,7 +10758,7 @@ def _run_arb_roster_main(
     if prior_share < args.min_prior_share and not args.energy_only and not args.average:
         sys.exit(f"only {prior_share:.2%} of tier-2 records have prior targets (< --min-prior-share {args.min_prior_share})")
 
-    r1, t1_rids, nf1 = load_t1_arb(args.data, bank, n_scalars=n_global_scalars)
+    r1, t1_rids, nf1 = load_t1_arb(args.data, bank, n_scalars=n_global_scalars, int_min_visits=args.t1_int_min_visits)
     if len(r1):
         keep1 = np.isin(r1["stage"], (0, 3))
         r1 = r1[keep1]
@@ -11225,6 +11259,12 @@ def _run_arb_roster_main(
         "swa_start": args.swa_start, "ema_decay": args.ema_decay, "adam_no_decay_1d": args.adam_no_decay_1d,
         "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub,
     }
+    if args.energy_wf_min_visits > 0:
+        sig["energy_wf_min_visits"] = args.energy_wf_min_visits
+    if args.energy_var_l2 > 0.0:
+        sig["energy_var_l2"] = args.energy_var_l2
+    if args.t1_int_min_visits > 0:
+        sig["t1_int_min_visits"] = args.t1_int_min_visits
     gn_sum = torch.zeros((), device=dev, dtype=torch.float32)
     gn_max = torch.zeros((), device=dev, dtype=torch.float32)
     gn_cnt = torch.zeros((), device=dev, dtype=torch.int64)
@@ -11631,14 +11671,17 @@ def main():
     ap.add_argument("--energy-pair-rel", action="store_true", help="pairwise_ver: weight each valid pair (a, b) by dq / sqrt(tau2(n_a) + tau2(n_b) + 0.04^2) where tau2(n) = 0.032 / max(n-1, 1)^0.53")
     ap.add_argument("--energy-within-fate-weight", type=float, default=0.0, help="pairwise_ver: blend weight w in [0, 1] on within-Fate pairs (exact lview planes 13..16) with dq > --energy-within-fate-dq: (1-w)*loss_all + w*loss_within_fate (0 = legacy)")
     ap.add_argument("--energy-within-fate-dq", type=float, default=0.006, help="pairwise_ver: minimum dq threshold for within-Fate pairs when --energy-within-fate-weight > 0 (default 0.006)")
+    ap.add_argument("--energy-wf-min-visits", type=int, default=0, help="pairwise_ver: require min(n_i, n_j) >= K visits on within-Fate pairs when --energy-within-fate-weight > 0 (0 = off / legacy)")
     ap.add_argument("--energy-v0-distill-weight", type=float, default=0.0, help="additive listwise KL(softmax(sv / --energy-v0-tau) || softmax(e)) distillation weight on all n==1 kids with finite sv per t1e group (0 = off / legacy)")
     ap.add_argument("--energy-v0-tau", type=float, default=0.05, help="temperature for --energy-v0-distill-weight target softmax(sv / tau) (default 0.05)")
     ap.add_argument("--energy-l2", type=float, default=0.0, help="L2 regularization weight W * e_ver.pow(2).mean() inside energy_loss (0 = off)")
+    ap.add_argument("--energy-var-l2", type=float, default=0.0, help="pairwise_ver: shift-invariant within-group centered variance penalty W * ((e_ver - e_ver_mean)^2).mean() anchoring e_sd without fighting arbitrary DC logit offset (0 = off / legacy)")
     ap.add_argument("--energy-bn-recal", type=int, default=100, help="cumulative BatchNorm re-estimate batches for t2.ehead alone when --energy-only or fresh ehead under --freeze-bn (0 = off)")
     ap.add_argument("--energy-recal-kids", type=int, default=0, help="the same for the BatchNorm re-estimate (no gradients; 0 = one pass)")
     ap.add_argument("--energy-recal-batch", type=int, default=0,
                     help="energy groups per BatchNorm re-estimate pass (0 = --energy-batch); large-tree groups (~700 children) need fewer")
     ap.add_argument("--t1-min-visits", type=int, default=0, help="train tier 1 only on value targets searched at least this deep (the holdout keeps them all)")
+    ap.add_argument("--t1-int-min-visits", type=int, default=0, help="drop outcome==0 interior T1 records with visits < K at load time (0 = off / legacy; fixed holdout unaffected)")
     ap.add_argument("--t1-visit-n0", type=float, default=0.0, help="when > 0, weight per-sample t1 loss by mean-normalized w = n / (n + n0) using t1 record visits (0 = off)")
     ap.add_argument("--node-visit-n0", type=float, default=0.0, help="when > 0, weight per-sample t2_node loss by mean-normalized w = n / (n + n0) using t2 root visits (0 = off)")
     ap.add_argument("--t1-root-visits", type=int, default=600, help="holdout also reports tier 1 on targets at least this deep (searched roots)")
@@ -11725,10 +11768,16 @@ def main():
         sys.exit(f"--energy-strat-top must be >= 0, got {args.energy_strat_top}")
     if args.energy_l2 < 0.0:
         sys.exit(f"--energy-l2 must be >= 0, got {args.energy_l2}")
+    if args.energy_var_l2 < 0.0 or not math.isfinite(args.energy_var_l2):
+        sys.exit(f"--energy-var-l2 must be finite and >= 0, got {args.energy_var_l2}")
     if not (0.0 <= args.energy_within_fate_weight <= 1.0):
         sys.exit(f"--energy-within-fate-weight must be in [0, 1], got {args.energy_within_fate_weight}")
     if args.energy_within_fate_dq < 0.0:
         sys.exit(f"--energy-within-fate-dq must be >= 0, got {args.energy_within_fate_dq}")
+    if args.energy_wf_min_visits < 0:
+        sys.exit(f"--energy-wf-min-visits must be >= 0, got {args.energy_wf_min_visits}")
+    if args.t1_int_min_visits < 0:
+        sys.exit(f"--t1-int-min-visits must be >= 0, got {args.t1_int_min_visits}")
     if args.energy_v0_distill_weight < 0.0 or not math.isfinite(args.energy_v0_distill_weight):
         sys.exit(f"--energy-v0-distill-weight must be finite and >= 0, got {args.energy_v0_distill_weight}")
     if args.energy_v0_tau <= 0.0 or not math.isfinite(args.energy_v0_tau):
@@ -11776,8 +11825,10 @@ def main():
         strat_top=args.energy_strat_top,
         pair_rel=args.energy_pair_rel,
         l2=args.energy_l2,
+        var_l2=args.energy_var_l2,
         within_fate_weight=args.energy_within_fate_weight,
         within_fate_dq=args.energy_within_fate_dq,
+        within_fate_min_visits=args.energy_wf_min_visits,
         v0_distill_weight=args.energy_v0_distill_weight,
         v0_tau=args.energy_v0_tau,
     )
@@ -12019,11 +12070,17 @@ def main():
             if args.energy_within_fate_weight > 0.0:
                 extra_meta["energy_within_fate_weight"] = args.energy_within_fate_weight
                 extra_meta["energy_within_fate_dq"] = args.energy_within_fate_dq
+                if args.energy_wf_min_visits > 0:
+                    extra_meta["energy_wf_min_visits"] = args.energy_wf_min_visits
             if args.energy_v0_distill_weight > 0.0:
                 extra_meta["energy_v0_distill_weight"] = args.energy_v0_distill_weight
                 extra_meta["energy_v0_tau"] = args.energy_v0_tau
             if args.energy_l2 > 0.0:
                 extra_meta["energy_l2"] = args.energy_l2
+            if args.energy_var_l2 > 0.0:
+                extra_meta["energy_var_l2"] = args.energy_var_l2
+        if args.t1_int_min_visits > 0:
+            extra_meta["t1_int_min_visits"] = args.t1_int_min_visits
         if args.t2_per_record_norm:
             extra_meta["t2_per_record_norm"] = True
         if t2_stage_weights is not None:
@@ -12185,7 +12242,8 @@ def main():
     if args.t2_per_record_norm or t2_stage_weights is not None:
         print(f"t2 loss norm: per_record={args.t2_per_record_norm} stage_weights={t2_stage_weights[:3] if t2_stage_weights is not None else 'uniform'} min_cell_support={args.min_cell_support}")
     if args.lview and args.energy_within_fate_weight > 0.0:
-        print(f"energy within_fate: weight={args.energy_within_fate_weight} dq={args.energy_within_fate_dq} (target={args.energy_target}, pair_rel={args.energy_pair_rel})")
+        wf_mv_note = f" min_visits={args.energy_wf_min_visits}" if args.energy_wf_min_visits > 0 else ""
+        print(f"energy within_fate: weight={args.energy_within_fate_weight} dq={args.energy_within_fate_dq}{wf_mv_note} (target={args.energy_target}, pair_rel={args.energy_pair_rel})")
     dsk = None
     hok = None
     if args.kid_rank_sub:
@@ -12221,6 +12279,10 @@ def main():
         return tr[torch.randint(len(tr), (args.batch,), device=dev)]
     r1, _, nf1 = load_chunks([os.path.join(d, "t1") for d in args.data], n_scalars=n_scalars)
     keep = turn_records(r1)
+    if args.t1_int_min_visits > 0 and len(r1):
+        n_turn = int(keep.sum())
+        keep &= ((r1["outcome"] & 3) != 0) | (r1["visits"] >= args.t1_int_min_visits)
+        print(f"t1_int_min_visits={args.t1_int_min_visits}: kept {int(keep.sum())}/{n_turn} turn-start T1 records (dropped {n_turn - int(keep.sum())} shallow outcome==0 interior records)")
     print(f"t1: {len(r1)} records, {keep.sum()} turn starts kept")
     r1 = r1[keep]
     t1_ho_mask_np = board_state_holdout_mask(r1["active"], r1["n_active"], r1["scalars"], args.holdout_every) if args.hash_holdout else None
@@ -12546,6 +12608,7 @@ def main():
                     sh_np = np.zeros(7, dtype=np.float64)
                     wf_ho_w = args.energy_within_fate_weight
                     wf_ho_dq = args.energy_within_fate_dq
+                    wf_ho_min_v = args.energy_wf_min_visits
                     wf_loss_sum = wf_acc_sum = 0.0
                     wf_grp_cnt = 0
                     v0_ho_w = args.energy_v0_distill_weight
@@ -12595,7 +12658,11 @@ def main():
                                     fk = _lview_fates_key(pg[vidx])
                                     same_f = (fk[:, None, :] == fk[None, :, :]).all(dim=-1)
                                     dq = qv[:, None] - qv[None, :]
-                                    w_wf = torch.where(same_f & (dq > wf_ho_dq), dq, 0.0)
+                                    wf_m = same_f & (dq > wf_ho_dq)
+                                    if wf_ho_min_v > 0:
+                                        v_ok = vg[vidx] >= float(wf_ho_min_v)
+                                        wf_m = wf_m & v_ok[:, None] & v_ok[None, :]
+                                    w_wf = torch.where(wf_m, dq, 0.0)
                                     w_wf_s = w_wf.sum()
                                     if float(w_wf_s.item()) > 0.0:
                                         de = ev[:, None] - ev[None, :]
@@ -12932,6 +12999,12 @@ def main():
            "adam_no_decay_1d": args.adam_no_decay_1d, "opt_init": os.path.abspath(args.opt_init) if args.opt_init else "",
            "opt_warm_schedule": args.opt_warm_schedule,
            "amp": amp_mode, "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub, "teacher": args.teacher}
+    if args.energy_wf_min_visits > 0:
+        sig["energy_wf_min_visits"] = args.energy_wf_min_visits
+    if args.energy_var_l2 > 0.0:
+        sig["energy_var_l2"] = args.energy_var_l2
+    if args.t1_int_min_visits > 0:
+        sig["t1_int_min_visits"] = args.t1_int_min_visits
     gn_sum = torch.zeros((), device=dev, dtype=torch.float32)
     gn_max = torch.zeros((), device=dev, dtype=torch.float32)
     gn_cnt = torch.zeros((), device=dev, dtype=torch.int64)
