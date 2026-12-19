@@ -1007,6 +1007,26 @@ def parse_stage_weights(spec):
     return (vals[0], vals[1], vals[2], vals[3] if len(vals) == 4 else 1.0)
 
 
+def parse_stage_tau(spec):
+    """Parse --t2-stage-tau 'tau_0,tau_1,...,tau_7' (8 floats for stages 0..7; 0 = disabled) -> 8-tuple or None."""
+    if not spec:
+        return None
+    parts = [p.strip() for p in spec.split(",")]
+    if len(parts) != 8:
+        raise ValueError(
+            f"--t2-stage-tau must have 8 comma-separated floats for stages 0..7, got {spec!r}"
+        )
+    vals = []
+    for p in parts:
+        v = float(p)
+        if not np.isfinite(v) or v < 0.0:
+            raise ValueError(f"--t2-stage-tau entries must be finite and >= 0, got {spec!r}")
+        vals.append(v)
+    if not any(v > 0.0 for v in vals):
+        return None
+    return tuple(vals)
+
+
 _LVIEW_FATE_OFF_BY_PLANES = {
     3 * D_UNIT_LEGACY + 8: 2 * D_UNIT_LEGACY + 2,             # 47 -> 28
     3 * D_UNIT + 8: 2 * D_UNIT + 2,                           # 53 -> 32
@@ -1235,6 +1255,8 @@ def read_chunk(path, magic, dtype):
 
 # Per record of the last load_t2 call: from a t2h/ (harvested) chunk.
 LOAD_T2_HARVESTED = np.zeros(0, bool)
+# Per record of the last load_t2_arb call: from a t2/ (sub == "t2") chunk.
+LOAD_T2_IS_T2 = np.zeros(0, bool)
 # Per record of the last load_t2 call: its rank targets (lattice-gen --rank-visits, `.rank` side files of t2r/: the
 # searched values of the turns found below the node, descending; NaN beyond those), or None if no chunk had any.
 RANKS = 512
@@ -8736,13 +8758,14 @@ def load_t2_arb(dirs, bank, sub="t2", min_turns=0, drop_t2h_kids=False, n_scalar
     registering rosters sequentially in deterministic chunk order (and filling mover-relative `necro_sel_pad` on
     legacy `s18`/`s22` chunks upgraded to `s36`).
     Returns `(recs, kids: KID_DTYPE, global_rids: int32[N])` normalized to `n_scalars`."""
-    global LOAD_T2_HARVESTED, LOAD_T2_RANKS, LOAD_T2_KTH, LOAD_T2_ORIGIN
+    global LOAD_T2_HARVESTED, LOAD_T2_IS_T2, LOAD_T2_RANKS, LOAD_T2_KTH, LOAD_T2_ORIGIN
     ns = int(n_scalars)
     assert ns in VALID_ARB_N_SCALARS, ns
     out_dt = _MLA2_DTYPE_BY_NS[ns]
     path_dirs = [(d, p) for d in dirs for sb in sub.split(",") for p in sorted(glob.glob(os.path.join(d, sb, "chunk_*.bin")))]
     if not path_dirs:
         LOAD_T2_HARVESTED = np.zeros(0, bool)
+        LOAD_T2_IS_T2 = np.zeros(0, bool)
         LOAD_T2_RANKS = None
         LOAD_T2_KTH = None
         LOAD_T2_ORIGIN = []
@@ -8757,8 +8780,10 @@ def load_t2_arb(dirs, bank, sub="t2", min_turns=0, drop_t2h_kids=False, n_scalar
             MLA2_REC_BYTES_S50,
         )
         nk = _read_header(p[:-4] + ".kids", b"MLTK", KID_DTYPE.itemsize)
-        is_t2h = os.path.basename(os.path.dirname(p)) == "t2h"
-        meta.append((d, p, nr, rec_b, nk, is_t2h, tot_r, tot_k))
+        sb_name = os.path.basename(os.path.dirname(p))
+        is_t2h = sb_name == "t2h"
+        is_t2 = sb_name == "t2"
+        meta.append((d, p, nr, rec_b, nk, is_t2h, is_t2, tot_r, tot_k))
         tot_r += nr
         tot_k += nk
     rosters_list = [None] * len(meta)
@@ -8768,12 +8793,14 @@ def load_t2_arb(dirs, bank, sub="t2", min_turns=0, drop_t2h_kids=False, n_scalar
         kids = np.empty(tot_k, KID_DTYPE)
         g_rids = np.empty(tot_r, np.int32)
         harv = np.empty(tot_r, bool)
+        is_t2_arr = np.empty(tot_r, bool)
 
         def _read_chunk(idx):
-            _, p, nr, rec_b, nk, is_t2h, ra, ka = meta[idx]
+            _, p, nr, rec_b, nk, is_t2h, is_t2, ra, ka = meta[idx]
             if nr > 0:
                 _read_mla2_into(p, recs[ra : ra + nr], rec_b, ns)
                 harv[ra : ra + nr] = is_t2h
+                is_t2_arr[ra : ra + nr] = is_t2
             if nk > 0:
                 _read_into(p[:-4] + ".kids", kids[ka : ka + nk], KID_DTYPE.itemsize)
                 if drop_t2h_kids and is_t2h:
@@ -8788,7 +8815,7 @@ def load_t2_arb(dirs, bank, sub="t2", min_turns=0, drop_t2h_kids=False, n_scalar
             _read_chunk(0)
         origins = []
         legacy_s36_slices = []
-        for (d, _, nr, rec_b, _, _, ra, _), rosters_i in zip(meta, rosters_list):
+        for (d, _, nr, rec_b, _, _, _, ra, _), rosters_i in zip(meta, rosters_list):
             pair_ids = bank.add_mlrs_array(rosters_i)
             if nr > 0:
                 sl = recs[ra : ra + nr]
@@ -8803,6 +8830,7 @@ def load_t2_arb(dirs, bank, sub="t2", min_turns=0, drop_t2h_kids=False, n_scalar
                 recs["rscal"][a:b, N_GLOBAL_SCALARS_S22:N_GLOBAL_SCALARS_S36] = p_ab
                 recs["nscal"][a:b, N_GLOBAL_SCALARS_S22:N_GLOBAL_SCALARS_S36] = p_ab
         LOAD_T2_HARVESTED = harv
+        LOAD_T2_IS_T2 = is_t2_arr
         LOAD_T2_RANKS = None
         LOAD_T2_KTH = None
         LOAD_T2_ORIGIN = origins
@@ -8812,7 +8840,7 @@ def load_t2_arb(dirs, bank, sub="t2", min_turns=0, drop_t2h_kids=False, n_scalar
     chunks_k = [None] * len(meta)
 
     def _read_chunk_filt(idx):
-        _, p, nr, rec_b, nk, is_t2h, _, _ = meta[idx]
+        _, p, nr, rec_b, nk, is_t2h, _, _, _ = meta[idx]
         r = np.empty(nr, out_dt)
         k = np.empty(nk, KID_DTYPE)
         _read_mla2_into(p, r, rec_b, ns)
@@ -8827,9 +8855,9 @@ def load_t2_arb(dirs, bank, sub="t2", min_turns=0, drop_t2h_kids=False, n_scalar
             list(ex.map(_read_chunk_filt, range(len(meta))))
     else:
         _read_chunk_filt(0)
-    recs_l, kids_l, rids_l, harv_l, origins = [], [], [], [], []
+    recs_l, kids_l, rids_l, harv_l, is_t2_l, origins = [], [], [], [], [], []
     legacy_s36_flags = []
-    for (d, _, _, rec_b, _, is_t2h, _, _), r, k, rosters_i in zip(meta, chunks_r, chunks_k, rosters_list):
+    for (d, _, _, rec_b, _, is_t2h, is_t2, _, _), r, k, rosters_i in zip(meta, chunks_r, chunks_k, rosters_list):
         pair_ids = bank.add_mlrs_array(rosters_i)
         g_rids_i = bank.map_records(pair_ids, r["roster_idx"], r["side"])
         if is_t2h and len(r):
@@ -8845,6 +8873,7 @@ def load_t2_arb(dirs, bank, sub="t2", min_turns=0, drop_t2h_kids=False, n_scalar
         rids_l.append(g_rids_i)
         legacy_s36_flags.append(ns in (N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50) and rec_b in (MLA2_REC_BYTES_S18, MLA2_REC_BYTES_S22))
         harv_l.append(np.full(len(r), is_t2h, dtype=bool))
+        is_t2_l.append(np.full(len(r), is_t2, dtype=bool))
         origins.append((d, len(r)))
     if any(legacy_s36_flags):
         pad_tbl = bank.necro_sel_pad_numpy()
@@ -8854,6 +8883,7 @@ def load_t2_arb(dirs, bank, sub="t2", min_turns=0, drop_t2h_kids=False, n_scalar
                 r["rscal"][:, N_GLOBAL_SCALARS_S22:N_GLOBAL_SCALARS_S36] = p_i
                 r["nscal"][:, N_GLOBAL_SCALARS_S22:N_GLOBAL_SCALARS_S36] = p_i
     LOAD_T2_HARVESTED = np.concatenate(harv_l) if harv_l else np.zeros(0, bool)
+    LOAD_T2_IS_T2 = np.concatenate(is_t2_l) if is_t2_l else np.zeros(0, bool)
     LOAD_T2_RANKS = None
     LOAD_T2_KTH = None
     LOAD_T2_ORIGIN = origins
@@ -8905,7 +8935,7 @@ class ArbT1Set:
 class ArbT2Set:
     """Compact `MLA2` tier-2 records and kids on device with CSR offsets and global `int32` roster IDs."""
 
-    def __init__(self, recs, kids, global_rids, bank, dev, all_visit_targets=False, lv_slots=None):
+    def __init__(self, recs, kids, global_rids, bank, dev, all_visit_targets=False, lv_slots=None, is_t2=None, sub=None):
         if lv_slots is None:
             ns_rec = int(recs["nscal"].shape[1]) if recs.dtype.names and "nscal" in recs.dtype.names else N_GLOBAL_SCALARS
             lv_slots = resolve_arb_lv_slots(ns_rec)
@@ -8951,12 +8981,22 @@ class ArbT2Set:
         self.kn = tk(kids["n"], np.float32)
         self.kq = tk(kids["q"], np.float32)
         ok = (recs["sink"] == 1) | all_visit_targets
+        self.sink = t(recs["sink"] == 1)
         self.qok = t(ok & (recs["q"] >= 0))
         kqok = np.repeat(ok, recs["kids"].astype(np.int64)) & (kids["q"] >= 0)
         self.kqok_frac = float(kqok.mean()) if len(kqok) else 0.0
         self.kqok = tk(kqok)
         self.stage = recs["stage"]
         self.stage_t = t(recs["stage"], np.uint8)
+        self.sub = sub
+        if is_t2 is not None:
+            is_t2_arr = np.asarray(is_t2, dtype=bool)
+            if len(is_t2_arr) != len(recs):
+                raise ValueError(f"ArbT2Set: is_t2 length {len(is_t2_arr)} != len(recs) {len(recs)}")
+            self.is_t2 = t(is_t2_arr)
+        else:
+            self.is_t2 = None
+        self.stage_tau = None
         self.n = len(recs)
         self.ranks = None
         self.kth = None
@@ -9389,7 +9429,7 @@ class ArbESet:
 
 
 def losses_arb(t0_net, trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=None, aux=None, rank=None,
-               node_visit_n0=0.0, per_record_norm=None, stage_weights=None):
+               node_visit_n0=0.0, per_record_norm=None, stage_weights=None, stage_tau=None, sub=None):
     """Joint `T0 -> T1 -> T2` tier-2 loss on `ArbT2Set`."""
     rids = ds.rids[idx]
     rboard = ds.rboard[idx].to(torch.int32)
@@ -9429,6 +9469,53 @@ def losses_arb(t0_net, trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=
         kn = ds.kn[kid]
         tot = torch.zeros(ng, device=lg.device).index_add_(0, group, kn)
         tgt = kn / tot[group].clamp(min=1e-9)
+        tau_spec = getattr(ds, "stage_tau", None) if stage_tau is None else stage_tau
+        if tau_spec is not None:
+            if len(tau_spec) != 8:
+                raise ValueError(f"stage_tau must have 8 entries for stages 0..7, got {tau_spec!r}")
+            if any((not math.isfinite(float(v))) or float(v) < 0.0 for v in tau_spec):
+                raise ValueError(f"stage_tau entries must be finite and >= 0, got {tau_spec!r}")
+            if not any(float(v) > 0.0 for v in tau_spec):
+                tau_spec = None
+        if tau_spec is not None:
+            nb_tau = len(idx)
+            tau_key = (tuple(float(x) for x in tau_spec), str(lg.device))
+            tau_cache = getattr(ds, "_tau_tbl_cache", None)
+            if tau_cache is not None and tau_cache[0] == tau_key:
+                tau_tbl = tau_cache[1]
+            else:
+                tau_tbl = torch.tensor(tau_key[0], device=lg.device, dtype=torch.float32)
+                ds._tau_tbl_cache = (tau_key, tau_tbl)
+            if sub is not None:
+                rec_is_t2 = torch.full((nb_tau,), sub == "t2", dtype=torch.bool, device=lg.device)
+            elif getattr(ds, "is_t2", None) is not None:
+                rec_is_t2 = ds.is_t2[idx]
+            else:
+                rec_is_t2 = torch.full((nb_tau,), getattr(ds, "sub", None) == "t2", dtype=torch.bool, device=lg.device)
+            ds_sink = getattr(ds, "sink", None)
+            if ds_sink is not None:
+                rec_sink = ds_sink[idx]
+            else:
+                rec_sink = torch.zeros(nb_tau, dtype=torch.bool, device=lg.device)
+            stage_l = stage_b_u8.long()
+            tau_rec = torch.where(
+                stage_l < 8,
+                tau_tbl[stage_l.clamp(0, 7)],
+                torch.zeros(nb_tau, device=lg.device, dtype=torch.float32),
+            )
+            retau_rec = rec_is_t2 & rec_sink & (tau_rec > 0.0)
+            retau_kid = retau_rec[rec_of]
+            pos = kn > 0
+            retau_pos = retau_kid & pos
+            tau_k = torch.where(retau_kid, tau_rec[rec_of], torch.ones_like(kn, dtype=torch.float32))
+            log_w = (0.02 / tau_k) * torch.log(kn.float().clamp(min=1e-37))
+            log_w = torch.where(retau_pos, log_w, torch.full_like(log_w, float("-inf")))
+            m = torch.full((ng,), float("-inf"), device=lg.device, dtype=torch.float32).scatter_reduce(0, group, log_w, "amax")
+            m_safe = torch.where(torch.isfinite(m), m, torch.zeros_like(m))
+            w = torch.where(retau_pos, torch.exp(log_w - m_safe[group]), torch.zeros_like(log_w))
+            s = torch.zeros(ng, device=lg.device, dtype=torch.float32).index_add_(0, group, w)
+            tgt_retau = w / s[group].clamp(min=1e-9)
+            tgt = torch.where(retau_kid, tgt_retau, tgt)
         supp = torch.zeros(ng, device=lg.device).index_add_(0, group, (kn > 0).float())
         cell_ok = (tot > 0) & (supp >= getattr(ds, "min_support", 1))
         tgt = tgt * cell_ok[group]
@@ -10348,7 +10435,7 @@ def _global_grad_norm(param_list):
 def _run_arb_roster_main(
     args, dev, amp_mode, use_amp, amp_ctx, scaler, mem, _sl,
     hex_planes, t1_rich_head, pos_tf, vhead_res, kid_move_gather, kid_adv,
-    t2_stage_weights, use_ow_ramp,
+    t2_stage_weights, use_ow_ramp, t2_stage_tau=None,
 ):
     """Full joint `T0 -> T1 -> T2` training/averaging/export pipeline for `--arb-roster`."""
     args.lview = True
@@ -10621,6 +10708,7 @@ def _run_arb_roster_main(
         n_scalars=n_global_scalars,
     )
     harvested = torch.from_numpy(LOAD_T2_HARVESTED.copy()) if len(LOAD_T2_HARVESTED) == len(recs) else torch.zeros(len(recs), dtype=torch.bool)
+    is_t2_sub = LOAD_T2_IS_T2.copy() if len(LOAD_T2_IS_T2) == len(recs) else np.zeros(len(recs), dtype=bool)
     nk_ = recs["kids"].astype(np.int64)
     if len(recs):
         nz = kids["n"] > 0
@@ -10649,10 +10737,13 @@ def _run_arb_roster_main(
     roster_crcs = bank.crc_numpy()
     print(f"RosterBank: {len(bank)} unique oriented rosters (int32 IDs)")
 
-    ds = ArbT2Set(recs, kids, t2_rids, bank, dev, args.all_visit_targets, lv_slots=lv_slots)
+    ds = ArbT2Set(recs, kids, t2_rids, bank, dev, args.all_visit_targets, lv_slots=lv_slots, is_t2=is_t2_sub, sub=args.t2_sub)
     ds.min_support = args.min_cell_support
     ds.per_record_norm = args.t2_per_record_norm
     ds.stage_weights = t2_stage_weights
+    ds.stage_tau = t2_stage_tau
+    if t2_stage_tau is not None:
+        print(f"t2 policy re-tau enabled (sub=='t2' & sink==1): stage_tau={list(t2_stage_tau)} (eligible_t2_recs={int((is_t2_sub & (recs['sink'] == 1)).sum())}/{len(recs)})")
     xs1 = ArbT1Set(r1, t1_rids, bank, dev)
     t1_cal_source[0] = xs1
     ys1 = torch.from_numpy(r1["target"].astype(np.float32)).to(dev)
@@ -11554,6 +11645,7 @@ def main():
     ap.add_argument("--min-cell-support", type=int, default=1, help="prior targets only for cells where at least this many kids have visits")
     ap.add_argument("--t2-per-record-norm", action="store_true", help="normalize T2 l_prior per active record (mean over active cells of each record, then mean over active records) and l_val per record (mean over valid kids of each record, then mean over active records)")
     ap.add_argument("--t2-stage-weights", default="", help="comma-separated Fates,Moves,Spawns loss weights applied per record in l_prior, l_val, and l_node (e.g. '1.5,1.5,0.5'; empty = uniform 1,1,1)")
+    ap.add_argument("--t2-stage-tau", default="0,0,0,0,0,0,0,0", help="8 comma-separated policy target re-tempering taus for stages 0..7 (recomputed from stored tau=0.02 weights in FP32 log-space, strictly gated on sub=='t2' & sink==1 & tau_s>0; default all zeros = disabled)")
     ap.add_argument("--value-weight", type=float, default=1.0, help="tier-2 child and node values")
     ap.add_argument("--value-loss", choices=("bce", "mse"), default="mse", help="loss on every soft value target (tier-2 kid and node values, tier 1, teachers); mse is scaled by --mse-scale (see vloss); the CDF head stays BCE")
     ap.add_argument("--mse-scale", type=float, default=2.5)
@@ -11643,6 +11735,10 @@ def main():
         sys.exit(f"--energy-v0-tau must be finite and > 0, got {args.energy_v0_tau}")
     try:
         t2_stage_weights = parse_stage_weights(args.t2_stage_weights)
+    except ValueError as e:
+        sys.exit(str(e))
+    try:
+        t2_stage_tau = parse_stage_tau(args.t2_stage_tau)
     except ValueError as e:
         sys.exit(str(e))
     if args.t1_visit_n0 < 0.0:
@@ -11747,8 +11843,10 @@ def main():
         return _run_arb_roster_main(
             args, dev, amp_mode, use_amp, amp_ctx, scaler, mem, _sl,
             hex_planes, t1_rich_head, pos_tf, vhead_res, kid_move_gather, kid_adv,
-            t2_stage_weights, use_ow_ramp,
+            t2_stage_weights, use_ow_ramp, t2_stage_tau=t2_stage_tau,
         )
+    if t2_stage_tau is not None:
+        sys.exit("--t2-stage-tau requires --arb-roster")
     if args.t1_int8:
         sys.exit("--t1-int8 requires --arb-roster")
     if args.t1_split_world:
