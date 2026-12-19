@@ -2476,6 +2476,8 @@ pub struct GenCounters {
     pub rooted_timed_out: AtomicU64,
     /// Rooted T2 per-task lattice errors (logged with key/context; must be 0 in gate runs).
     pub rooted_errors: AtomicU64,
+    /// Self-play games aborted in `finish_turn_inner` due to a non-terminal root with zero children.
+    pub empty_root_aborts: AtomicU64,
     /// Energy-weighted rooted targets: sums of `Rooted::ediag`, of |weighted
     /// minus per-descent node value|, and the searches counted.
     pub rooted_ediag: Mutex<[f64; 11]>,
@@ -8845,6 +8847,36 @@ impl Worker<'_> {
             self.board_start_turn.remove(&salt);
             return Ok(Next::Replace(self.fresh()?));
         }
+        if t1.nodes[0].children.is_empty() {
+            let aborts = self.c.empty_root_aborts.fetch_add(1, Relaxed) + 1;
+            let root = &t1.nodes[0];
+            let owned_pos;
+            let pos = match real_state {
+                Some(r) => r,
+                None => {
+                    owned_pos = root.state.real_base();
+                    &owned_pos
+                }
+            };
+            eprintln!(
+                "[ALARM] latgen non-terminal empty root #{aborts}: turn={} side={} root_n={} t1_nodes={} board_hex={}",
+                pos.turn,
+                pos.side,
+                root.n,
+                t1.nodes.len(),
+                board_hex(pos),
+            );
+            // Discard all per-game buffered/log state so no corrupt/half records are written
+            // and carryover pause assertions see no orphaned entries.
+            self.lv_t1_pending.remove(&salt);
+            self.pending.remove(&salt);
+            if let Some(g) = self.glog.as_mut() {
+                g.live.remove(&salt);
+            }
+            self.carryover_age.remove(&salt);
+            self.board_start_turn.remove(&salt);
+            return Ok(Next::Replace(self.fresh()?));
+        }
         let root = &t1.nodes[0];
         let eq_slope =
             match_equity_slope(root.state.base.scores, root.state.base.points_to_win);
@@ -11195,6 +11227,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         !(cfg.drain_games && cfg.carryover_out.is_some()),
         "--drain-games and --carryover-out are mutually exclusive"
     );
+    if cfg.rooted_exclude_ed && !cfg.t1_ed_to_t2 {
+        eprintln!(
+            "WARNING: lattice-gen --rooted-exclude-ed without --t1-ed-to-t2 drops all Stage::EndDurations T2 records"
+        );
+    }
     let bid = match cfg.handicap {
         Some(h) => h,
         None => lattice_bid_on_map_cap(eval.as_ref(), DEFAULT_GRAVEYARD_BB, 0, cfg.turn_cap)?,
@@ -11836,6 +11873,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         c.turns.load(Relaxed),
         c.games.load(Relaxed)
     );
+    let empty_root_aborts =
+        c.empty_root_aborts.load(Relaxed) + dc.empty_root_aborts.load(Relaxed);
+    if empty_root_aborts > 0 {
+        eprintln!("  [ALARM] latgen non-terminal empty-root game aborts: {empty_root_aborts}");
+    }
     if cfg.free_root_widen {
         eprintln!("  root widenings not counted as visits (--free-root-widen): {}", c.free_widens.load(Relaxed));
     }
@@ -20690,6 +20732,113 @@ mod tests {
         let mut counts: Vec<usize> = merged.iter().map(|g| g.keys.len()).collect();
         counts.sort_unstable();
         assert_eq!(counts, vec![1, 1, 2]);
+    }
+
+    #[test]
+    fn non_terminal_empty_root_aborts_and_replaces_cleanly() {
+        let dir = tempdir().unwrap();
+        let t1_dir = dir.path().join("t1");
+        let t2_dir = dir.path().join("t2");
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
+
+        let mut cfg = base_cfg(dir.path().to_path_buf());
+        cfg.from_start = true;
+        cfg.lview = true;
+        cfg.t1_final = false;
+        cfg.game_log = true;
+        cfg.temp1 = 0.0;
+        cfg.dir1_frac = 0.0;
+        cfg.t1.pick_lcb_c = 1.0;
+
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 0, true, 0, &t1_dir, &t2_dir, &c);
+
+        let pos = MinionsState::with_bid(0);
+        let salt = 424_242u64;
+        let other_salt = 999_999u64;
+
+        let mut t1 = Tier1::new(StepState::begin(&pos, salt), cfg.t1.clone());
+        assert!(t1.nodes[0].terminal.is_none());
+        assert!(t1.nodes[0].children.is_empty());
+
+        // Populate every per-game state map for both the aborted game and an unrelated active game.
+        wk.push_lv_t1_pending(&t1.nodes[0].state, 0.5, 10);
+        wk.pending
+            .insert(salt, vec![(t1.nodes[0].state.clone(), 10)]);
+        wk.carryover_age.insert(salt, 2);
+        wk.board_start_turn.insert(salt, 4);
+        wk.glog
+            .as_mut()
+            .unwrap()
+            .live
+            .insert(salt, vec![json!({"turn": 0})]);
+
+        let other_state = StepState::begin(&pos, other_salt);
+        wk.push_lv_t1_pending(&other_state, 0.6, 12);
+        wk.pending
+            .insert(other_salt, vec![(other_state.clone(), 12)]);
+        wk.carryover_age.insert(other_salt, 1);
+        wk.board_start_turn.insert(other_salt, 2);
+        wk.glog
+            .as_mut()
+            .unwrap()
+            .live
+            .insert(other_salt, vec![json!({"turn": 0})]);
+
+        let next = wk
+            .finish_turn_with_real(&mut t1, Some(&pos), true, false)
+            .unwrap();
+        assert_eq!(c.empty_root_aborts.load(Relaxed), 1);
+        assert_eq!(c.turns.load(Relaxed), 0);
+        assert_eq!(c.t1_records.load(Relaxed), 0);
+        assert_eq!(c.t1_outcomes_labeled.load(Relaxed), 0);
+        assert_eq!(c.t1_outcomes_unlabeled.load(Relaxed), 0);
+        assert!(wk.t1w.buf.is_empty(), "aborted game must not emit T1 bytes");
+        assert!(!wk.lv_t1_pending.contains_key(&salt));
+        assert!(!wk.pending.contains_key(&salt));
+        assert!(!wk.carryover_age.contains_key(&salt));
+        assert!(!wk.board_start_turn.contains_key(&salt));
+        assert!(!wk.glog.as_ref().unwrap().live.contains_key(&salt));
+
+        // Unrelated game's buffered state must remain untouched.
+        assert_eq!(wk.lv_t1_pending.get(&other_salt).map(Vec::len), Some(1));
+        assert_eq!(wk.pending.get(&other_salt).map(Vec::len), Some(1));
+        assert_eq!(wk.carryover_age.get(&other_salt).copied(), Some(1));
+        assert_eq!(wk.board_start_turn.get(&other_salt).copied(), Some(2));
+        assert_eq!(
+            wk.glog
+                .as_ref()
+                .unwrap()
+                .live
+                .get(&other_salt)
+                .map(Vec::len),
+            Some(1)
+        );
+
+        let Next::Replace(tasks) = next else {
+            panic!("expected Next::Replace from non-terminal empty-root guard");
+        };
+        assert_eq!(
+            tasks.len(),
+            1,
+            "non-draining worker must replace aborted game with one fresh game"
+        );
+
+        // Also verify draining + decided_stopped=true path (no real_state) cleanly returns empty Replace.
+        wk.draining = true;
+        let mut t1_drain = Tier1::new(StepState::begin(&pos, salt + 1), cfg.t1.clone());
+        assert!(t1_drain.nodes[0].terminal.is_none());
+        assert!(t1_drain.nodes[0].children.is_empty());
+        let next_drain = wk.finish_turn_ex(&mut t1_drain, true, true).unwrap();
+        assert_eq!(c.empty_root_aborts.load(Relaxed), 2);
+        let Next::Replace(drain_tasks) = next_drain else {
+            panic!("expected Next::Replace while draining");
+        };
+        assert!(
+            drain_tasks.is_empty(),
+            "draining worker must discard aborted game without spawning a new one"
+        );
     }
 }
 
