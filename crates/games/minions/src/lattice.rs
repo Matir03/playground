@@ -24,7 +24,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::env::{self, var as env_var};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::mem::{align_of, needs_drop, replace, size_of, take, MaybeUninit};
@@ -26875,6 +26875,16 @@ pub const T1_CS_MIN_TOTAL_VISITS: u32 = 16;
 /// Hero's post-settlement hidden hand) required per harvested `Stage::CardSettlement` kid.
 pub const T1_CS_MIN_KID_VISITS: u32 = 2;
 
+/// Maximum upward BFS hop depth from T1-visited root sinks when harvesting multi-ply
+/// joint-stage T2 records (`t1_joint_stage_records`).
+pub const T1_JOINT_MAX_DEPTH: u8 = 8;
+
+/// Maximum candidate nodes evaluated per turn in `t1_joint_stage_records` (`< 0.3s/gen` CPU).
+pub const T1_JOINT_MAX_NODES: usize = 32;
+
+/// Default Empirical-Bayes shrinkage pseudocount `n0` for multi-ply joint-stage policy weights.
+pub const T1_JOINT_DEFAULT_EB_N0: f64 = 8.0;
+
 /// A tier-2 training record: a node the walk locked a ply at, with its
 /// children's statistics (indirect visits included) at that time.
 pub struct T2Record {
@@ -27488,13 +27498,79 @@ impl Lattice {
         tau: f64,
         mean: bool,
     ) -> Vec<T2Record> {
+        self.t1_joint_stage_records_inner(
+            Stage::CardSettlement,
+            turns,
+            tau,
+            mean,
+            T1_CS_MIN_KID_VISITS,
+            T1_CS_MIN_TOTAL_VISITS,
+            0.0,
+            T1_JOINT_MAX_DEPTH,
+            usize::MAX,
+        )
+    }
+
+    /// Track A5: Generalize multi-ply T1 joint-stage harvesting to any single-variable joint
+    /// stage (`EndDurations`, `CardSettlement`, `PostCombatBoard`, `CombatSpells`).
+    ///
+    /// - Uses an upward BFS pre-filter from T1-visited root sinks capped at
+    ///   `depth <= T1_JOINT_MAX_DEPTH` (`8`) and `<= T1_JOINT_MAX_NODES` (`32`) candidate nodes
+    ///   per turn (`< 0.3s/gen` CPU).
+    /// - Calls [`Self::ensure_state`] on every candidate node before reading node state or
+    ///   matching kids (safe under `LATTICE_EVICT=3`).
+    /// - When `eb_n0 > 0.0`, applies Empirical-Bayes shrinkage
+    ///   `kq_hat_i = q_bar + (kn_i / (kn_i + eb_n0)) * (kq_i - q_bar)` (where `q_bar` is the
+    ///   visit-weighted mean across qualifying kids) to the policy softmax weight `wt` ONLY,
+    ///   while keeping the unshrunk `kq_i` in `MLTK` `q` so value targets stay unbiased and
+    ///   log-space re-tempering composes identically.
+    pub fn t1_joint_stage_records(
+        &mut self,
+        stage: Stage,
+        turns: &[(u32, u32, f64)],
+        tau: f64,
+        mean: bool,
+        min_kid_n: u32,
+        min_total_n: u32,
+        eb_n0: f64,
+    ) -> Vec<T2Record> {
+        self.t1_joint_stage_records_inner(
+            stage,
+            turns,
+            tau,
+            mean,
+            min_kid_n,
+            min_total_n,
+            eb_n0,
+            T1_JOINT_MAX_DEPTH,
+            T1_JOINT_MAX_NODES,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn t1_joint_stage_records_inner(
+        &mut self,
+        stage: Stage,
+        turns: &[(u32, u32, f64)],
+        tau: f64,
+        mean: bool,
+        min_kid_n: u32,
+        min_total_n: u32,
+        eb_n0: f64,
+        max_depth: u8,
+        max_nodes: usize,
+    ) -> Vec<T2Record> {
+        if !stage.is_joint_stage() || max_nodes == 0 {
+            return Vec::new();
+        }
+        let min_kid_n = min_kid_n.max(1);
         let valid_turns: Vec<(u32, u32, f64)> = turns
             .iter()
             .copied()
             .filter(|&(sink, dn, q)| {
                 sink != NONE
                     && (sink as usize) < self.nodes.len()
-                    && dn >= T1_CS_MIN_KID_VISITS
+                    && dn >= min_kid_n
                     && q.is_finite()
             })
             .collect();
@@ -27504,32 +27580,54 @@ impl Lattice {
         let all_visits: u32 = valid_turns
             .iter()
             .fold(0u32, |acc, &(_, dn, _)| acc.saturating_add(dn));
-        if all_visits < T1_CS_MIN_TOTAL_VISITS {
+        if all_visits < min_total_n {
             return Vec::new();
         }
 
-        // Collect all `Stage::CardSettlement` ancestor nodes reachable from valid multi-ply sinks
-        // (walking all DAG parents up to 8 hops so multi-discard transpositions are included).
+        // Upward BFS pre-filter from T1-visited root sinks capped at `depth <= max_depth` and
+        // `<= max_nodes` candidate nodes per turn. Seed highest-visit sinks first so any cap
+        // prioritizes the best-supported branches while leaving `valid_turns` order untouched.
+        let target_rank = stage_discriminant(stage);
+        let mut seed_idx: Vec<usize> = (0..valid_turns.len()).collect();
+        seed_idx.sort_unstable_by(|&a, &b| {
+            valid_turns[b]
+                .1
+                .cmp(&valid_turns[a].1)
+                .then_with(|| valid_turns[a].0.cmp(&valid_turns[b].0))
+        });
         let mut cands: Vec<u32> = Vec::new();
-        let mut seen_cand: HashSet<u32> = HashSet::new();
-        let mut stack: Vec<(u32, u8)> = Vec::new();
-        for &(sink, _, _) in &valid_turns {
-            stack.clear();
+        let mut seen_visit: HashSet<u32> = HashSet::new();
+        let mut queue: VecDeque<(u32, u8)> = VecDeque::new();
+        for idx in seed_idx {
+            let sink = valid_turns[idx].0;
             for &(p, _) in &self.nodes[sink as usize].parents {
-                if self.nodes[p as usize].stage == Stage::CardSettlement {
-                    stack.push((p, 1));
+                if stage_discriminant(self.nodes[p as usize].stage) >= target_rank
+                    && seen_visit.insert(p)
+                {
+                    queue.push_back((p, 1));
                 }
             }
-            while let Some((u, depth)) = stack.pop() {
-                if !seen_cand.insert(u) {
-                    continue;
+        }
+        while let Some((u, depth)) = queue.pop_front() {
+            let un = &self.nodes[u as usize];
+            if un.stage == stage {
+                let node_live_or_taken = un.kind == Kind::Inner
+                    || self.taken_nodes.contains(&u)
+                    || (un.kind == Kind::Dead
+                        && un.kids.iter().any(|k| self.kid_live_or_taken(k)));
+                if node_live_or_taken && un.expanded && un.kids.len() >= 2 {
+                    cands.push(u);
+                    if cands.len() >= max_nodes {
+                        break;
+                    }
                 }
-                cands.push(u);
-                if depth < 8 {
-                    for &(p, _) in &self.nodes[u as usize].parents {
-                        if self.nodes[p as usize].stage == Stage::CardSettlement {
-                            stack.push((p, depth + 1));
-                        }
+            }
+            if depth < max_depth {
+                for &(p, _) in &self.nodes[u as usize].parents {
+                    if stage_discriminant(self.nodes[p as usize].stage) >= target_rank
+                        && seen_visit.insert(p)
+                    {
+                        queue.push_back((p, depth + 1));
                     }
                 }
             }
@@ -27541,22 +27639,9 @@ impl Lattice {
                 self.start.base.state.scores,
                 self.start.base.state.points_to_win,
             );
+        let use_eb = eb_n0.is_finite() && eb_n0 > 0.0;
         let mut out = Vec::new();
         for u in cands {
-            {
-                let un = &self.nodes[u as usize];
-                let node_live_or_taken = un.kind == Kind::Inner
-                    || self.taken_nodes.contains(&u)
-                    || (un.kind == Kind::Dead
-                        && un.kids.iter().any(|k| self.kid_live_or_taken(k)));
-                if un.stage != Stage::CardSettlement
-                    || !node_live_or_taken
-                    || !un.expanded
-                    || un.kids.len() < 2
-                {
-                    continue;
-                }
-            }
             let matching: Vec<(u32, u32, f64)> = valid_turns
                 .iter()
                 .copied()
@@ -27568,7 +27653,7 @@ impl Lattice {
             let total_n: u32 = matching
                 .iter()
                 .fold(0u32, |acc, &(_, dn, _)| acc.saturating_add(dn));
-            if total_n < T1_CS_MIN_TOTAL_VISITS {
+            if total_n < min_total_n {
                 continue;
             }
             // Rebuild state if evicted under `LATTICE_EVICT=3` before reading offered/cloning.
@@ -27579,7 +27664,7 @@ impl Lattice {
                 .filter(|k| self.kid_live_or_taken(k))
                 .map(|k| (k.cell, k.choice))
                 .collect();
-            let mut qual: Vec<(u8, u8, u32, f32)> = Vec::with_capacity(kid_specs.len());
+            let mut qual: Vec<(u8, u8, u32, f64, f32)> = Vec::with_capacity(kid_specs.len());
             for (cell, choice) in kid_specs {
                 let mut kn = 0u32;
                 let mut kw = 0.0f64;
@@ -27593,13 +27678,13 @@ impl Lattice {
                         }
                     }
                 }
-                if kn >= T1_CS_MIN_KID_VISITS {
-                    let kq = if mean {
-                        (kw / f64::from(kn)) as f32
+                if kn >= min_kid_n {
+                    let kq_f64 = if mean {
+                        kw / f64::from(kn)
                     } else {
-                        kbest as f32
+                        kbest
                     };
-                    qual.push((cell, choice, kn, kq));
+                    qual.push((cell, choice, kn, kq_f64, kq_f64 as f32));
                 }
             }
             if qual.len() < 2 {
@@ -27607,19 +27692,52 @@ impl Lattice {
             }
             let grp_best = qual
                 .iter()
-                .map(|x| x.3)
+                .map(|x| x.4)
                 .fold(f32::NEG_INFINITY, f32::max);
-            let kids: Vec<(u8, u8, f32, f32, f32)> = qual
-                .into_iter()
-                .map(|(cell, choice, kn, kq)| {
-                    let wt = if tau > 0.0 && eff_tau > 0.0 {
-                        (f64::from(kq - grp_best) / eff_tau).exp() as f32
-                    } else {
-                        kn as f32
-                    };
-                    (cell, choice, wt, kq, kn as f32)
-                })
-                .collect();
+            let kids: Vec<(u8, u8, f32, f32, f32)> = if use_eb {
+                let mut sum_kn = 0.0f64;
+                let mut sum_kn_q = 0.0f64;
+                for &(_, _, kn, kq_f64, _) in &qual {
+                    let w = f64::from(kn);
+                    sum_kn += w;
+                    sum_kn_q += w * kq_f64;
+                }
+                let q_bar = if sum_kn > 0.0 {
+                    sum_kn_q / sum_kn
+                } else {
+                    0.5
+                };
+                let hats: Vec<f64> = qual
+                    .iter()
+                    .map(|&(_, _, kn, kq_f64, _)| {
+                        let n_f = f64::from(kn);
+                        q_bar + (n_f / (n_f + eb_n0)) * (kq_f64 - q_bar)
+                    })
+                    .collect();
+                let max_hat = hats.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                qual.into_iter()
+                    .zip(hats)
+                    .map(|((cell, choice, kn, _, kq_f32), kq_hat)| {
+                        let wt = if tau > 0.0 && eff_tau > 0.0 {
+                            ((kq_hat - max_hat) / eff_tau).exp() as f32
+                        } else {
+                            kn as f32
+                        };
+                        (cell, choice, wt, kq_f32, kn as f32)
+                    })
+                    .collect()
+            } else {
+                qual.into_iter()
+                    .map(|(cell, choice, kn, _, kq_f32)| {
+                        let wt = if tau > 0.0 && eff_tau > 0.0 {
+                            (f64::from(kq_f32 - grp_best) / eff_tau).exp() as f32
+                        } else {
+                            kn as f32
+                        };
+                        (cell, choice, wt, kq_f32, kn as f32)
+                    })
+                    .collect()
+            };
             let total_w: f64 = matching
                 .iter()
                 .map(|&(_, dn, q)| f64::from(dn) * q)
@@ -63026,5 +63144,481 @@ mod sink_prefix_bugfix_tests {
         let c3 = lat.root_chain_of(&full_path, 79);
         assert!(matches!(c3, RootChain::Heap(_)));
         assert_eq!(c3.as_slice(), expected_full.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod a5_t1_joint_stage_tests {
+    use crate::game::{encode_cell, match_equity_slope, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS};
+    use crate::steps::{
+        Stage, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
+        SETTLE_PICK_OFFER_CHOICE,
+    };
+    use crate::turn::TARGET_STAY;
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+
+    use super::{
+        ExpandOut, Kind, LNode, Lattice, PooledState, NONE, T1_CS_MIN_KID_VISITS,
+        T1_CS_MIN_TOTAL_VISITS, T1_JOINT_DEFAULT_EB_N0, T1_JOINT_MAX_DEPTH, T1_JOINT_MAX_NODES,
+    };
+
+    fn expand_uniform(lat: &mut Lattice, u: u32) {
+        if lat.nodes[u as usize].kind != Kind::Inner {
+            return;
+        }
+        if !lat.nodes[u as usize].prepared {
+            assert!(lat.prepare_for_test(u).unwrap());
+        }
+        if !lat.nodes[u as usize].expanded {
+            let nk = lat.nodes[u as usize].kids.len();
+            lat.feed_expand(
+                u,
+                &ExpandOut {
+                    logits: vec![0.0; nk],
+                    values: vec![0.5; nk],
+                    value: 0.5,
+                    energy: 0.0,
+                    trunk: None,
+                },
+            );
+        }
+    }
+
+    fn walk_to_s3_offer_sinks(lat: &mut Lattice, start: u32) -> (u32, u32, u32) {
+        let mut cur = start;
+        let mut u_offer = None;
+        for _ in 0..32 {
+            if lat.nodes[cur as usize].kind == Kind::Sink {
+                break;
+            }
+            expand_uniform(lat, cur);
+            let stg = lat.nodes[cur as usize].stage;
+            if stg == Stage::CardSettlement
+                && lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .any(|k| !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE)
+            {
+                u_offer = Some(cur);
+                break;
+            }
+            let ki = match stg {
+                Stage::EndDurations => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == END_DUR_DONE_CHOICE)
+                    .unwrap(),
+                _ => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead)
+                    .unwrap(),
+            };
+            cur = lat.child(cur, ki).unwrap();
+        }
+        let u_offer = u_offer.expect("must reach S3_OFFER CardSettlement node");
+        let k_mw = lat.nodes[u_offer as usize]
+            .kids
+            .iter()
+            .position(|k| {
+                !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE && k.cell == SpellId::ManaWell as u8
+            })
+            .expect("PickOffer(ManaWell)");
+        let k_dr = lat.nodes[u_offer as usize]
+            .kids
+            .iter()
+            .position(|k| {
+                !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE && k.cell == SpellId::Drain as u8
+            })
+            .expect("PickOffer(Drain)");
+        let sink_mw = lat.child(u_offer, k_mw).unwrap();
+        let sink_dr = lat.child(u_offer, k_dr).unwrap();
+        assert_eq!(lat.nodes[sink_mw as usize].kind, Kind::Sink);
+        assert_eq!(lat.nodes[sink_dr as usize].kind, Kind::Sink);
+        (u_offer, sink_mw, sink_dr)
+    }
+
+    struct EdCsFixture {
+        lat: Lattice,
+        u_ed: u32,
+        ed_shield_choice: u8,
+        ed_shield_cell: u8,
+        u_cs_shield: u32,
+        u_cs_done: u32,
+        sink_shield_mw: u32,
+        sink_shield_dr: u32,
+        sink_done_mw: u32,
+        sink_done_dr: u32,
+    }
+
+    fn build_ed_and_cs_fixture() -> EdCsFixture {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = true;
+        s.money = [0, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(2, 1) as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[idx(7, 7) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 0xA501_0001);
+        sp.mana = 2;
+        {
+            let c = sp.cold_mut();
+            c.hands[0] = [0; NUM_SPELLS];
+            c.hands[0][SpellId::Shield.index()] = 1;
+            c.offered = Some((SpellId::ManaWell, SpellId::Drain));
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+
+        let start = StepState::begin(&s, 0xA501_0002);
+        let mut lat = Lattice::new(start).unwrap();
+        let mut cur = 0u32;
+        let mut u_ed = None;
+        for _ in 0..32 {
+            expand_uniform(&mut lat, cur);
+            let stg = lat.nodes[cur as usize].stage;
+            if stg == Stage::EndDurations {
+                u_ed = Some(cur);
+                break;
+            }
+            let ki = match stg {
+                Stage::Fates => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == TARGET_STAY)
+                    .unwrap(),
+                Stage::CombatSpells => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == CS_DONE_CHOICE)
+                    .unwrap(),
+                Stage::PostCombatBoard => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == PCB_DONE_CHOICE)
+                    .or_else(|| lat.nodes[cur as usize].kids.iter().position(|k| !k.dead))
+                    .unwrap(),
+                _ => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead)
+                    .unwrap(),
+            };
+            cur = lat.child(cur, ki).unwrap();
+        }
+        let u_ed = u_ed.expect("must reach Stage::EndDurations");
+        let k_shield_idx = lat.nodes[u_ed as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.choice != END_DUR_DONE_CHOICE)
+            .expect("must have Shield cast kid in EndDurations");
+        let k_done_idx = lat.nodes[u_ed as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.choice == END_DUR_DONE_CHOICE)
+            .expect("must have END_DUR_DONE_CHOICE kid");
+        let ed_shield_choice = lat.nodes[u_ed as usize].kids[k_shield_idx].choice;
+        let ed_shield_cell = lat.nodes[u_ed as usize].kids[k_shield_idx].cell;
+
+        let after_shield = lat.child(u_ed, k_shield_idx).unwrap();
+        let after_done = lat.child(u_ed, k_done_idx).unwrap();
+        let (u_cs_shield, sink_shield_mw, sink_shield_dr) =
+            walk_to_s3_offer_sinks(&mut lat, after_shield);
+        let (u_cs_done, sink_done_mw, sink_done_dr) = walk_to_s3_offer_sinks(&mut lat, after_done);
+
+        EdCsFixture {
+            lat,
+            u_ed,
+            ed_shield_choice,
+            ed_shield_cell,
+            u_cs_shield,
+            u_cs_done,
+            sink_shield_mw,
+            sink_shield_dr,
+            sink_done_mw,
+            sink_done_dr,
+        }
+    }
+
+    fn clone_joint_node_for_cap_test(lat: &mut Lattice, template: u32) -> u32 {
+        lat.ensure_state(template);
+        let key = lat.nodes[template as usize].key;
+        let st = lat.nodes[template as usize].state().clone();
+        let cs_id = lat.nodes[template as usize].cs_id;
+        let kids_copy: Vec<_> = lat.nodes[template as usize].kids.iter().copied().collect();
+        let pcb_kid = lat.pcb_key_id_of(template);
+        let sp_kid = lat.spell_key_id_of(template);
+
+        let mut node = LNode::new(key, PooledState::new(st), Kind::Inner);
+        node.cs_id = cs_id;
+        node.prepared = true;
+        node.expanded = true;
+        for k in kids_copy {
+            node.kids.push(&mut lat.arena, k);
+        }
+        let id = lat.nodes.len() as u32;
+        lat.push_node(node);
+        if lat.pcb_key_id.len() <= id as usize {
+            lat.pcb_key_id.resize(id as usize + 1, NONE);
+        }
+        lat.pcb_key_id[id as usize] = pcb_kid;
+        if lat.spell_key_id.len() <= id as usize {
+            lat.spell_key_id.resize(id as usize + 1, NONE);
+        }
+        lat.spell_key_id[id as usize] = sp_kid;
+        id
+    }
+
+    #[test]
+    fn a5_eb_shrinkage_shifts_wt_only_keeps_unshrunk_mean_q() {
+        let mut fx = build_ed_and_cs_fixture();
+        let tau = 0.05;
+        let eff_tau = tau
+            * match_equity_slope(
+                fx.lat.start.base.state.scores,
+                fx.lat.start.base.state.points_to_win,
+            );
+
+        // 1. Asymmetric-visit CardSettlement: low-visit outlier (kn=2, q=0.80) vs solid baseline (kn=20, q=0.50).
+        let turns_cs = [(fx.sink_done_mw, 2u32, 0.80f64), (fx.sink_done_dr, 20u32, 0.50f64)];
+        let recs_no_eb = fx.lat.t1_joint_stage_records(
+            Stage::CardSettlement,
+            &turns_cs,
+            tau,
+            true,
+            T1_CS_MIN_KID_VISITS,
+            T1_CS_MIN_TOTAL_VISITS,
+            0.0,
+        );
+        let recs_eb = fx.lat.t1_joint_stage_records(
+            Stage::CardSettlement,
+            &turns_cs,
+            tau,
+            true,
+            T1_CS_MIN_KID_VISITS,
+            T1_CS_MIN_TOTAL_VISITS,
+            T1_JOINT_DEFAULT_EB_N0,
+        );
+        assert_eq!(recs_no_eb.len(), 1);
+        assert_eq!(recs_eb.len(), 1);
+        let r0 = &recs_no_eb[0];
+        let r8 = &recs_eb[0];
+        let mw0 = r0.kids.iter().find(|k| k.0 == SpellId::ManaWell as u8).unwrap();
+        let dr0 = r0.kids.iter().find(|k| k.0 == SpellId::Drain as u8).unwrap();
+        let mw8 = r8.kids.iter().find(|k| k.0 == SpellId::ManaWell as u8).unwrap();
+        let dr8 = r8.kids.iter().find(|k| k.0 == SpellId::Drain as u8).unwrap();
+
+        // Stored MLTK `q` (tuple .3) and node `q` MUST stay exact unshrunk visit-weighted means!
+        assert!((mw8.3 - 0.80).abs() < 1e-6, "unshrunk q_mw expected 0.80, got {}", mw8.3);
+        assert!((dr8.3 - 0.50).abs() < 1e-6, "unshrunk q_dr expected 0.50, got {}", dr8.3);
+        assert_eq!(mw8.3.to_bits(), mw0.3.to_bits());
+        assert_eq!(dr8.3.to_bits(), dr0.3.to_bits());
+        let expected_node_q = (2.0 * 0.80 + 20.0 * 0.50) / 22.0;
+        assert!((f64::from(r8.q) - expected_node_q).abs() < 1e-6);
+
+        // Policy weights `wt` MUST match exact analytical EB shrinkage toward q_bar!
+        let q_bar = expected_node_q;
+        let hat_mw = q_bar + (2.0 / (2.0 + 8.0)) * (0.80 - q_bar);
+        let hat_dr = q_bar + (20.0 / (20.0 + 8.0)) * (0.50 - q_bar);
+        let expected_dr_wt = ((hat_dr - hat_mw) / eff_tau).exp();
+        assert!((mw8.2 - 1.0).abs() < 1e-6);
+        assert!(
+            (f64::from(dr8.2) - expected_dr_wt).abs() < 1e-5,
+            "EB wt mismatch: got {}, expected {}",
+            dr8.2,
+            expected_dr_wt
+        );
+        assert!(
+            dr8.2 > dr0.2 * 50.0,
+            "EB n0=8 must strongly temper low-visit outlier policy weight (dr8={} vs dr0={})",
+            dr8.2,
+            dr0.2
+        );
+
+        // 2. Multi-sink EndDurations kid: verify `mean=true` stores unshrunk visit-weighted mean
+        //    (NOT `kbest`), while `eb_n0=8` shrinks low-visit kid's `wt` toward `q_bar`.
+        let turns_ed = [
+            (fx.sink_shield_mw, 4u32, 0.80f64),
+            (fx.sink_shield_dr, 12u32, 0.40f64), // shield kid: kn=16, mean=(3.2+4.8)/16 = 0.50, kbest=0.80
+            (fx.sink_done_mw, 3u32, 0.70f64),
+            (fx.sink_done_dr, 3u32, 0.70f64), // done kid: kn=6, mean=0.70
+        ];
+        let ed_recs = fx.lat.t1_joint_stage_records(
+            Stage::EndDurations,
+            &turns_ed,
+            tau,
+            true,
+            T1_CS_MIN_KID_VISITS,
+            T1_CS_MIN_TOTAL_VISITS,
+            T1_JOINT_DEFAULT_EB_N0,
+        );
+        assert_eq!(ed_recs.len(), 1);
+        let ed = &ed_recs[0];
+        assert_eq!(ed.node.stage, Stage::EndDurations);
+        let k_sh = ed
+            .kids
+            .iter()
+            .find(|k| k.1 == fx.ed_shield_choice && k.0 == fx.ed_shield_cell)
+            .expect("Shield kid");
+        let k_dn = ed
+            .kids
+            .iter()
+            .find(|k| k.1 == END_DUR_DONE_CHOICE)
+            .expect("Done kid");
+        assert!((k_sh.3 - 0.50).abs() < 1e-6, "mean=true must use 0.50, not kbest 0.80 (got {})", k_sh.3);
+        assert!((k_dn.3 - 0.70).abs() < 1e-6);
+        assert_eq!(k_sh.4, 16.0);
+        assert_eq!(k_dn.4, 6.0);
+        let q_bar_ed = (16.0 * 0.50 + 6.0 * 0.70) / 22.0;
+        let hat_sh = q_bar_ed + (16.0 / 24.0) * (0.50 - q_bar_ed);
+        let hat_dn = q_bar_ed + (6.0 / 14.0) * (0.70 - q_bar_ed);
+        let exp_sh_wt = ((hat_sh - hat_dn) / eff_tau).exp();
+        assert!((k_dn.2 - 1.0).abs() < 1e-6);
+        assert!((f64::from(k_sh.2) - exp_sh_wt).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a5_end_durations_and_card_settlement_under_evict3_and_take() {
+        let mut fx = build_ed_and_cs_fixture();
+        fx.lat.keep_taken_returns = true;
+        fx.lat.take(fx.sink_shield_mw).unwrap();
+        fx.lat.take(fx.sink_shield_dr).unwrap();
+        fx.lat.take(fx.sink_done_mw).unwrap();
+        fx.lat.take(fx.sink_done_dr).unwrap();
+
+        // Simulate `LATTICE_EVICT=3` state eviction on both EndDurations and CardSettlement nodes.
+        let _ = fx.lat.evict_state_for_test(fx.u_ed);
+        let _ = fx.lat.evict_state_for_test(fx.u_cs_shield);
+        let _ = fx.lat.evict_state_for_test(fx.u_cs_done);
+        assert!(!fx.lat.has_state_for_test(fx.u_ed));
+        assert!(!fx.lat.has_state_for_test(fx.u_cs_shield));
+        assert!(!fx.lat.has_state_for_test(fx.u_cs_done));
+
+        let turns = [
+            (fx.sink_shield_mw, 10u32, 0.75f64),
+            (fx.sink_shield_dr, 8u32, 0.35f64),
+            (fx.sink_done_mw, 9u32, 0.65f64),
+            (fx.sink_done_dr, 9u32, 0.25f64),
+        ];
+        let ed_recs = fx.lat.t1_joint_stage_records(
+            Stage::EndDurations,
+            &turns,
+            0.02,
+            true,
+            T1_CS_MIN_KID_VISITS,
+            T1_CS_MIN_TOTAL_VISITS,
+            T1_JOINT_DEFAULT_EB_N0,
+        );
+        assert_eq!(ed_recs.len(), 1);
+        assert_eq!(ed_recs[0].node.stage, Stage::EndDurations);
+        assert!(fx.lat.has_state_for_test(fx.u_ed), "ensure_state must rebuild evicted u_ed");
+
+        let cs_recs = fx.lat.t1_joint_stage_records(
+            Stage::CardSettlement,
+            &turns,
+            0.02,
+            true,
+            T1_CS_MIN_KID_VISITS,
+            T1_CS_MIN_TOTAL_VISITS,
+            T1_JOINT_DEFAULT_EB_N0,
+        );
+        assert_eq!(cs_recs.len(), 2, "must emit both S3_OFFER CardSettlement nodes");
+        assert!(fx.lat.has_state_for_test(fx.u_cs_shield));
+        assert!(fx.lat.has_state_for_test(fx.u_cs_done));
+    }
+
+    #[test]
+    fn a5_bfs_caps_depth_8_and_max_32_nodes_and_non_joint_guard() {
+        let mut fx = build_ed_and_cs_fixture();
+        let turns = [(fx.sink_done_mw, 10u32, 0.70f64), (fx.sink_done_dr, 8u32, 0.30f64)];
+
+        // Non-joint stages must immediately return empty.
+        for non_joint in [Stage::Fates, Stage::Moves, Stage::Spawns, Stage::PickNecro] {
+            assert!(
+                fx.lat
+                    .t1_joint_stage_records(non_joint, &turns, 0.02, true, 2, 16, 8.0)
+                    .is_empty()
+            );
+        }
+
+        // 1. Depth cap (`depth <= 8`): chain 10 CardSettlement ancestors above the two sinks.
+        let mut chain = Vec::with_capacity(10);
+        for _ in 0..10 {
+            chain.push(clone_joint_node_for_cap_test(&mut fx.lat, fx.u_cs_done));
+        }
+        for i in 0..9 {
+            let child = chain[i];
+            let par = chain[i + 1];
+            fx.lat.nodes[child as usize].parents.push(&mut fx.lat.arena, (par, 0));
+        }
+        fx.lat.nodes[fx.sink_done_mw as usize].parents.clear();
+        fx.lat.nodes[fx.sink_done_dr as usize].parents.clear();
+        fx.lat.nodes[fx.sink_done_mw as usize]
+            .parents
+            .push(&mut fx.lat.arena, (chain[0], 0));
+        fx.lat.nodes[fx.sink_done_dr as usize]
+            .parents
+            .push(&mut fx.lat.arena, (chain[0], 1));
+
+        let depth_recs = fx.lat.t1_joint_stage_records(
+            Stage::CardSettlement,
+            &turns,
+            0.02,
+            true,
+            T1_CS_MIN_KID_VISITS,
+            T1_CS_MIN_TOTAL_VISITS,
+            T1_JOINT_DEFAULT_EB_N0,
+        );
+        assert_eq!(
+            depth_recs.len(),
+            T1_JOINT_MAX_DEPTH as usize,
+            "upward BFS must cap strictly at depth <= 8 (got {})",
+            depth_recs.len()
+        );
+
+        // 2. Node cap (`<= 32` nodes/turn): attach 40 depth-1 CardSettlement parents to the sinks.
+        let mut fx2 = build_ed_and_cs_fixture();
+        let turns2 = [(fx2.sink_done_mw, 10u32, 0.70f64), (fx2.sink_done_dr, 8u32, 0.30f64)];
+        fx2.lat.nodes[fx2.sink_done_mw as usize].parents.clear();
+        fx2.lat.nodes[fx2.sink_done_dr as usize].parents.clear();
+        for _ in 0..40 {
+            let nid = clone_joint_node_for_cap_test(&mut fx2.lat, fx2.u_cs_done);
+            fx2.lat.nodes[fx2.sink_done_mw as usize]
+                .parents
+                .push(&mut fx2.lat.arena, (nid, 0));
+            fx2.lat.nodes[fx2.sink_done_dr as usize]
+                .parents
+                .push(&mut fx2.lat.arena, (nid, 1));
+        }
+        let capped = fx2.lat.t1_joint_stage_records(
+            Stage::CardSettlement,
+            &turns2,
+            0.02,
+            true,
+            T1_CS_MIN_KID_VISITS,
+            T1_CS_MIN_TOTAL_VISITS,
+            T1_JOINT_DEFAULT_EB_N0,
+        );
+        assert_eq!(
+            capped.len(),
+            T1_JOINT_MAX_NODES,
+            "t1_joint_stage_records must cap strictly at <= 32 nodes/turn (got {})",
+            capped.len()
+        );
+        let legacy_uncapped = fx2.lat.t1_card_settlement_records(&turns2, 0.02, false);
+        assert_eq!(
+            legacy_uncapped.len(),
+            40,
+            "legacy t1_card_settlement_records must preserve uncapped behavior"
+        );
     }
 }

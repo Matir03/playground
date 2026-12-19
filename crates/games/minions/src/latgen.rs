@@ -41,7 +41,7 @@ use std::collections::{HashMap, HashSet};
 use std::env::{self, var as env_var};
 #[cfg(target_env = "gnu")]
 use std::ffi::c_int;
-use std::fs::{self, write as fs_write, OpenOptions};
+use std::fs::{self, create_dir_all, write as fs_write, OpenOptions};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::{ErrorKind, Write};
 use std::mem::{self, replace, swap, take};
@@ -80,7 +80,7 @@ use crate::lattice::{
     keep_sink_trunks_at, necro_kill, noisy_pick, reclaim_mimalloc_heap, CarriedPcbNogoods,
     CsNodeKey, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need, PcbNodeKey, Pending,
     ReachFailDiag, Rooted, RootedParams, SinkTrunks, SpellNodeKey, T2Record, Trunk, Walk,
-    WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE, T1_CS_MIN_KID_VISITS,
+    WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE, T1_CS_MIN_KID_VISITS, T1_CS_MIN_TOTAL_VISITS,
 };
 use crate::lattice_ort::{clear_ort_tls_caches, eval_arb_roster, eval_lview_v2_opt};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
@@ -1088,6 +1088,17 @@ pub struct GenConfig {
     /// Wave 47: Harvest real multi-ply `Stage::CardSettlement` T2 policy targets from T1 root
     /// sibling children (default `true` when `spells_enabled`; replaces 1-ply opponent-POV rooted T2).
     pub t1_card_settle_t2: bool,
+    /// Track A5 (Phase 1a): Write multi-ply T1 joint-stage (`EndDurations` + diagnostic
+    /// `CardSettlement`) telemetry records to non-trained `t2j/` and log `done_n >= 2` vs
+    /// `ply2_n >= 2` summary lines (default `false`; strictly 0 change to live `t2/` or search).
+    pub t1_joint_telemetry: bool,
+    /// Track A5 (Phase 1b): Switch live `t2/` `CardSettlement` harvest from legacy
+    /// `mean=false` (`kbest`) + `done_n >= 2` to `mean=true` + `ply2_n >= 2` searched-world Q +
+    /// Empirical-Bayes policy shrinkage (default `false`).
+    pub t1_cs_ply2_eb: bool,
+    /// Track A5: Empirical-Bayes shrinkage pseudocount `n0` for `--t1-cs-ply2-eb` /
+    /// `--t1-joint-telemetry` (default `8.0`).
+    pub t1_cs_eb_n0: f64,
     /// Wave 47: Enable zero-SAT `Stage::EndDurations` target-mutant (`emut`, default `false`).
     pub end_dur_mutant: bool,
 }
@@ -2449,7 +2460,183 @@ pub struct GenCounters {
     pub rooted_errors: AtomicU64,
     /// Energy-weighted rooted targets: sums of `Rooted::ediag`, of |weighted
     /// minus per-descent node value|, and the searches counted.
-    pub rooted_ediag: std::sync::Mutex<[f64; 11]>,
+    pub rooted_ediag: Mutex<[f64; 11]>,
+    /// Track A5: Multi-ply T1 joint-stage telemetry (`--t1-joint-telemetry`).
+    pub t1_joint_telem: Mutex<T1JointTelemetry>,
+}
+
+const T1_JOINT_SAMPLE_CAP: usize = 65_536;
+
+#[derive(Default)]
+pub struct T1JointBucketStats {
+    pub records: u64,
+    pub turns_with_rec: u64,
+    pub rec_n_sum: f64,
+    /// `[<24, 24..40, 40..80, 80..160, >=160]`.
+    pub rec_n_bins: [u64; 5],
+    pub rec_n_samples: Vec<f32>,
+    pub q_spr_sum: f64,
+    pub q_spr_samples: Vec<f32>,
+    pub snr_sum: f64,
+    pub snr_samples: Vec<f32>,
+    pub snr_ge_1: u64,
+}
+
+impl T1JointBucketStats {
+    fn record_batch(&mut self, recs: &[T2Record]) {
+        if recs.is_empty() {
+            return;
+        }
+        self.turns_with_rec += 1;
+        for rec in recs {
+            self.records += 1;
+            self.rec_n_sum += f64::from(rec.n);
+            let bin = if rec.n < 24.0 {
+                0
+            } else if rec.n < 40.0 {
+                1
+            } else if rec.n < 80.0 {
+                2
+            } else if rec.n < 160.0 {
+                3
+            } else {
+                4
+            };
+            self.rec_n_bins[bin] += 1;
+            if self.rec_n_samples.len() < T1_JOINT_SAMPLE_CAP {
+                self.rec_n_samples.push(rec.n);
+            }
+            let mut max_q = f32::NEG_INFINITY;
+            let mut max_n = 1.0f32;
+            let mut min_q = f32::INFINITY;
+            let mut min_n = 1.0f32;
+            for &(_, _, _, kq, kn) in &rec.kids {
+                if kq > max_q {
+                    max_q = kq;
+                    max_n = kn.max(1.0);
+                }
+                if kq < min_q {
+                    min_q = kq;
+                    min_n = kn.max(1.0);
+                }
+            }
+            if max_q.is_finite() && min_q.is_finite() {
+                let q_spr = (max_q - min_q).max(0.0);
+                let se = (0.25 * (1.0 / f64::from(max_n) + 1.0 / f64::from(min_n))).sqrt();
+                let snr = if se > 0.0 { f64::from(q_spr) / se } else { 0.0 };
+                self.q_spr_sum += f64::from(q_spr);
+                self.snr_sum += snr;
+                if snr >= 1.0 {
+                    self.snr_ge_1 += 1;
+                }
+                if self.q_spr_samples.len() < T1_JOINT_SAMPLE_CAP {
+                    self.q_spr_samples.push(q_spr);
+                    self.snr_samples.push(snr as f32);
+                }
+            }
+        }
+    }
+
+    fn summary_line(&self, label: &str, turns: u64) -> String {
+        let recs = self.records;
+        let denom_r = recs.max(1) as f64;
+        let denom_t = turns.max(1) as f64;
+        let rec_n_mean = self.rec_n_sum / denom_r;
+        let rec_n_p50 = percentile_f32(&self.rec_n_samples, 0.50);
+        let rec_n_p90 = percentile_f32(&self.rec_n_samples, 0.90);
+        let q_spr_mean = self.q_spr_sum / denom_r;
+        let q_spr_p50 = percentile_f32(&self.q_spr_samples, 0.50);
+        let snr_mean = self.snr_sum / denom_r;
+        let snr_p50 = percentile_f32(&self.snr_samples, 0.50);
+        let snr_ge_1_pct = 100.0 * (self.snr_ge_1 as f64) / denom_r;
+        let turn_hit_pct = 100.0 * (self.turns_with_rec as f64) / denom_t;
+        format!(
+            "    {label}: recs={recs} ({:.3}/turn, {} turns {:.1}%) | rec_n mean={rec_n_mean:.1} p50={rec_n_p50:.1} p90={rec_n_p90:.1} bins[16..24/24..40/40..80/80..160/160+]={:?} | qSpr mean={q_spr_mean:.4} p50={q_spr_p50:.4} snr_mean={snr_mean:.3} snr_p50={snr_p50:.3} snr>=1={snr_ge_1_pct:.1}%",
+            (recs as f64) / denom_t,
+            self.turns_with_rec,
+            turn_hit_pct,
+            self.rec_n_bins,
+        )
+    }
+}
+
+#[derive(Default)]
+pub struct T1JointTelemetry {
+    pub turns_checked: u64,
+    pub t2j_written: u64,
+    pub ed_done: T1JointBucketStats,
+    pub ed_ply2: T1JointBucketStats,
+    pub cs_done: T1JointBucketStats,
+    pub cs_ply2: T1JointBucketStats,
+}
+
+fn percentile_f32(samples: &[f32], q: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut v = samples.to_vec();
+    v.sort_unstable_by(|a, b| a.total_cmp(b));
+    let idx = (((v.len() - 1) as f64) * q.clamp(0.0, 1.0)).round() as usize;
+    f64::from(v[idx.min(v.len() - 1)])
+}
+
+/// Extract completed Tier-1 root sibling turns `(sink, n, q_root_pov)` for multi-ply
+/// joint-stage harvesting.
+///
+/// When `ply2_only` is true and a root child `cn` is a PW chance node
+/// (`cn.chance_kind == ChanceKind::RootWorld`), aggregates `(ply2_n, q_ply2)` over searched
+/// worlds only (`w.done_n() >= 2`, weight `w.done_n() - 1`, requiring `ply2_n >= min_kid_n`).
+/// When `cn.chance_kind != ChanceKind::RootWorld` (terminal turns, deterministic / non-PW
+/// configs, or direct decision nodes), falls back to `(cn.done_n(), cn.done_q_for_parent())`.
+pub(crate) fn extract_t1_root_turns(
+    t1: &Tier1,
+    ply2_only: bool,
+    min_kid_n: u32,
+) -> Vec<(u32, u32, f64)> {
+    let min_kid_n = min_kid_n.max(1);
+    let mut turns = Vec::new();
+    for &c in &t1.nodes[0].children {
+        let cn = &t1.nodes[c as usize];
+        if cn.sink == NONE || cn.is_synthetic() {
+            continue;
+        }
+        if ply2_only && cn.chance_kind == ChanceKind::RootWorld {
+            let mut ply2_n = 0u32;
+            let mut ply2_w = 0.0f64;
+            for &wid in &cn.children {
+                let wn = &t1.nodes[wid as usize];
+                let wn_done = wn.done_n();
+                if wn_done < 2 {
+                    continue;
+                }
+                if let Some(wq) = wn.done_q_for_parent() {
+                    let q_root = edge_v(cn.same_side, wq);
+                    if q_root.is_finite() {
+                        let wt = wn_done - 1;
+                        ply2_n = ply2_n.saturating_add(wt);
+                        ply2_w += f64::from(wt) * q_root;
+                    }
+                }
+            }
+            if ply2_n >= min_kid_n {
+                let q_ply2 = ply2_w / f64::from(ply2_n);
+                if q_ply2.is_finite() {
+                    turns.push((cn.sink, ply2_n, q_ply2));
+                }
+            }
+        } else {
+            let dn = cn.done_n();
+            if dn < min_kid_n {
+                continue;
+            }
+            if let Some(dq) = cn.done_q_for_parent() {
+                if dq.is_finite() {
+                    turns.push((cn.sink, dn, dq));
+                }
+            }
+        }
+    }
+    turns
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3573,6 +3760,8 @@ struct Worker<'a> {
     t2w: ChunkWriter,
     /// Rooted records with mean targets (`RootedParams::mean_too`), in t2m/.
     t2m: Option<ChunkWriter>,
+    /// Multi-ply T1 joint-stage telemetry records (`--t1-joint-telemetry`), in non-trained t2j/.
+    t2j: Option<ChunkWriter>,
     /// [`GenConfig::rooted_keep`]'s variant records, in t2x/, t2y/, t2r/.
     t2x: Option<ChunkWriter>,
     t2y: Option<ChunkWriter>,
@@ -6206,6 +6395,9 @@ impl Worker<'_> {
         if let Some(w) = self.t2m.as_mut() {
             w.flush()?;
         }
+        if let Some(w) = self.t2j.as_mut() {
+            w.flush()?;
+        }
         for w in self
             .t2l
             .iter_mut()
@@ -8020,37 +8212,49 @@ impl Worker<'_> {
         }
     }
 
-    /// Wave 47: Harvest real multi-ply `Stage::CardSettlement` T2 records directly from
-    /// completed root Tier-1 sibling children before dropping root's [`Lattice`].
+    /// Wave 47 / Track A5 Phase 1b: Harvest real multi-ply `Stage::CardSettlement` T2 records
+    /// directly from completed root Tier-1 sibling children before dropping root's [`Lattice`].
+    ///
+    /// When `self.cfg.t1_cs_ply2_eb` is false (default), uses exact legacy `mean=false` (`kbest`)
+    /// + `done_n >= 2` (100% bit-identical to pre-Track-A5). When `self.cfg.t1_cs_ply2_eb` is
+    /// true, switches live `t2/` harvest to `mean=true` + searched-world `ply2_n >= 2` Q +
+    /// Empirical-Bayes shrinkage (`self.cfg.t1_cs_eb_n0`) on policy weight `wt` only.
     fn harvest_t1_card_settlement(&mut self, lat: &mut Lattice, t1: &Tier1) -> Result<usize> {
-        let turns: Vec<(u32, u32, f64)> = t1.nodes[0]
-            .children
-            .iter()
-            .filter_map(|&c| {
-                let cn = &t1.nodes[c as usize];
-                if cn.sink == NONE || cn.is_synthetic() {
-                    return None;
-                }
-                let dn = cn.done_n();
-                if dn < T1_CS_MIN_KID_VISITS {
-                    return None;
-                }
-                let dq = cn.done_q_for_parent()?;
-                dq.is_finite().then_some((cn.sink, dn, dq))
-            })
-            .collect();
-        let recs = lat.t1_card_settlement_records(&turns, self.cfg.rooted.tau, false);
+        let (recs, mean_recs) = if self.cfg.t1_cs_ply2_eb {
+            let turns = extract_t1_root_turns(t1, true, T1_CS_MIN_KID_VISITS);
+            let recs = lat.t1_joint_stage_records(
+                Stage::CardSettlement,
+                &turns,
+                self.cfg.rooted.tau,
+                true,
+                T1_CS_MIN_KID_VISITS,
+                T1_CS_MIN_TOTAL_VISITS,
+                self.cfg.t1_cs_eb_n0,
+            );
+            (recs, Vec::new())
+        } else {
+            let turns = extract_t1_root_turns(t1, false, T1_CS_MIN_KID_VISITS);
+            let recs = lat.t1_card_settlement_records(&turns, self.cfg.rooted.tau, false);
+            let mean_recs = if !recs.is_empty()
+                && self.cfg.rooted.mean_too
+                && (self.t2m.is_some() || self.glog.is_some())
+            {
+                lat.t1_card_settlement_records(&turns, self.cfg.rooted.tau, true)
+            } else {
+                Vec::new()
+            };
+            (recs, mean_recs)
+        };
         if recs.is_empty() {
             return Ok(0);
         }
-        let mean_recs = if self.cfg.rooted.mean_too && (self.t2m.is_some() || self.glog.is_some())
-        {
-            lat.t1_card_settlement_records(&turns, self.cfg.rooted.tau, true)
-        } else {
-            Vec::new()
-        };
+        let need_mean_side = self.cfg.rooted.mean_too && (self.t2m.is_some() || self.glog.is_some());
         for (i, rec) in recs.iter().enumerate() {
-            let mean_ref = mean_recs.get(i);
+            let mean_ref = if self.cfg.t1_cs_ply2_eb {
+                need_mean_side.then_some(rec)
+            } else {
+                mean_recs.get(i)
+            };
             encode_t2(&lat.start, rec, &mut self.t2w, self.cfg.lview, self.lview_v2)?;
             self.view_targets(rec)?;
             self.c.t2_records.fetch_add(1, Relaxed);
@@ -8068,6 +8272,70 @@ impl Worker<'_> {
             }
         }
         Ok(recs.len())
+    }
+
+    /// Track A5 Phase 1a: Harvest multi-ply T1 joint-stage (`EndDurations` + diagnostic
+    /// `CardSettlement`) telemetry records into non-trained `t2j/` and accumulate `done_n >= 2`
+    /// vs `ply2_n >= 2` summary statistics — with strictly ZERO change to live `t2/` or search.
+    fn harvest_t1_joint_telemetry(&mut self, lat: &mut Lattice, t1: &Tier1) -> Result<usize> {
+        let done_turns = extract_t1_root_turns(t1, false, T1_CS_MIN_KID_VISITS);
+        let ply2_turns = extract_t1_root_turns(t1, true, T1_CS_MIN_KID_VISITS);
+        let tau = self.cfg.rooted.tau;
+        let eb_n0 = self.cfg.t1_cs_eb_n0;
+
+        let ed_done = lat.t1_joint_stage_records(
+            Stage::EndDurations,
+            &done_turns,
+            tau,
+            true,
+            T1_CS_MIN_KID_VISITS,
+            T1_CS_MIN_TOTAL_VISITS,
+            eb_n0,
+        );
+        let ed_ply2 = lat.t1_joint_stage_records(
+            Stage::EndDurations,
+            &ply2_turns,
+            tau,
+            true,
+            T1_CS_MIN_KID_VISITS,
+            T1_CS_MIN_TOTAL_VISITS,
+            eb_n0,
+        );
+        let cs_done = lat.t1_joint_stage_records(
+            Stage::CardSettlement,
+            &done_turns,
+            tau,
+            true,
+            T1_CS_MIN_KID_VISITS,
+            T1_CS_MIN_TOTAL_VISITS,
+            eb_n0,
+        );
+        let cs_ply2 = lat.t1_joint_stage_records(
+            Stage::CardSettlement,
+            &ply2_turns,
+            tau,
+            true,
+            T1_CS_MIN_KID_VISITS,
+            T1_CS_MIN_TOTAL_VISITS,
+            eb_n0,
+        );
+
+        let mut written = 0usize;
+        if let Some(w) = self.t2j.as_mut() {
+            for rec in ed_ply2.iter().chain(cs_ply2.iter()) {
+                encode_t2(&lat.start, rec, w, self.cfg.lview, self.lview_v2)?;
+                written += 1;
+            }
+        }
+        if let Ok(mut telem) = self.c.t1_joint_telem.lock() {
+            telem.turns_checked += 1;
+            telem.t2j_written += written as u64;
+            telem.ed_done.record_batch(&ed_done);
+            telem.ed_ply2.record_batch(&ed_ply2);
+            telem.cs_done.record_batch(&cs_done);
+            telem.cs_ply2.record_batch(&cs_ply2);
+        }
+        Ok(written)
     }
 
     /// Must run BEFORE `t1.nodes[0].lattice.take()`.
@@ -8529,6 +8797,12 @@ impl Worker<'_> {
                             && lat.start.stage != Stage::PickNecro
                         {
                             self.harvest_t1_card_settlement(&mut lat, t1)?;
+                        }
+                        if self.cfg.t1_joint_telemetry
+                            && lat.start.base.spells_enabled
+                            && lat.start.stage != Stage::PickNecro
+                        {
+                            self.harvest_t1_joint_telemetry(&mut lat, t1)?;
                         }
                         let target = t1.nodes[pick as usize].sink;
                         if target != NONE {
@@ -9067,6 +9341,9 @@ impl Worker<'_> {
         self.t1w.flush()?;
         self.t1e.flush()?;
         if let Some(w) = self.t2m.as_mut() {
+            w.flush()?;
+        }
+        if let Some(w) = self.t2j.as_mut() {
             w.flush()?;
         }
         for w in self
@@ -10370,6 +10647,15 @@ fn make_worker_with<'a>(
                 spells_v2,
             )
         }),
+        t2j: cfg.t1_joint_telemetry.then(|| {
+            make_t2_writer(
+                t2_dir.with_file_name("t2j"),
+                w,
+                cfg.chunk_records,
+                arb_data,
+                spells_v2,
+            )
+        }),
         t2k: (cfg.kid_floor > 0).then(|| {
             make_t2_writer(
                 t2_dir.with_file_name("t2k"),
@@ -10567,6 +10853,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         "lattice-gen: --necro-used-sample-prob must be in [0, 1], got {}",
         cfg.necro_used_sample_prob
     );
+    ensure!(
+        cfg.t1_cs_eb_n0.is_finite() && cfg.t1_cs_eb_n0 >= 0.0,
+        "lattice-gen: --t1-cs-eb-n0 must be finite and >= 0, got {}",
+        cfg.t1_cs_eb_n0
+    );
     if env::var("STEPS_EXACT_DUP").is_ok() {
         let _ = crate::steps::EXACT_DUP.set(Default::default());
     }
@@ -10576,6 +10867,9 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     std::fs::create_dir_all(&t2_dir)?;
     if cfg.rooted.mean_too {
         std::fs::create_dir_all(cfg.out.join("t2m"))?;
+    }
+    if cfg.t1_joint_telemetry {
+        create_dir_all(cfg.out.join("t2j"))?;
     }
     if cfg.rooted_keep > 0 {
         std::fs::create_dir_all(cfg.out.join("t2x"))?;
@@ -11321,6 +11615,45 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             c.final_games.load(Relaxed),
             c.final_dropped.load(Relaxed)
         );
+    }
+    if cfg.t1_cs_ply2_eb {
+        eprintln!(
+            "  t1-cs-ply2-eb (--t1-cs-ply2-eb, eb_n0={:.2}): {} live CardSettlement T2 records written to t2/",
+            cfg.t1_cs_eb_n0,
+            c.t1_cs_t2_records.load(Relaxed)
+        );
+    }
+    if cfg.t1_joint_telemetry {
+        if let Ok(telem) = c.t1_joint_telem.lock() {
+            eprintln!(
+                "  t1-joint-telemetry (--t1-joint-telemetry, turns={}, t2j_written={}, eb_n0={:.2}):",
+                telem.turns_checked, telem.t2j_written, cfg.t1_cs_eb_n0
+            );
+            eprintln!(
+                "{}",
+                telem
+                    .ed_done
+                    .summary_line("EndDurations   done_n>=2", telem.turns_checked)
+            );
+            eprintln!(
+                "{}",
+                telem
+                    .ed_ply2
+                    .summary_line("EndDurations   ply2_n>=2", telem.turns_checked)
+            );
+            eprintln!(
+                "{}",
+                telem
+                    .cs_done
+                    .summary_line("CardSettlement done_n>=2", telem.turns_checked)
+            );
+            eprintln!(
+                "{}",
+                telem
+                    .cs_ply2
+                    .summary_line("CardSettlement ply2_n>=2", telem.turns_checked)
+            );
+        }
     }
     eprintln!(
         "  fast-realizer memo: {} hits, {} misses",
@@ -12277,6 +12610,7 @@ mod tests {
     use crate::lattice::{
         keep_sink_trunks_at, noisy_pick, ExpandOut, ExpandReq, Key, Lattice, LatticeEval, Need,
         Pending, Rooted, RootedParams, Trunk, ValueOut, Walk, WalkParams, INHERIT_STATS, NONE,
+        T1_JOINT_DEFAULT_EB_N0,
     };
     use crate::lattice_ort::{
         eval_lview_v2, eval_lview_v2_opt, set_probe_arb_roster, set_probe_lview_v2,
@@ -12506,6 +12840,9 @@ mod tests {
             spells_det_k: 1,
             rooted_det_k: 0,
             t1_card_settle_t2: true,
+            t1_joint_telemetry: false,
+            t1_cs_ply2_eb: false,
+            t1_cs_eb_n0: T1_JOINT_DEFAULT_EB_N0,
             end_dur_mutant: false,
         }
     }
@@ -21035,6 +21372,7 @@ mod wave28_latgen_tests {
     }
 }
 
+
 #[cfg(test)]
 mod w46_operational_tests {
     use std::collections::HashSet;
@@ -21369,6 +21707,7 @@ mod w46_operational_tests {
         let _ = remove_dir_all(&dir);
     }
 }
+
 
 #[cfg(test)]
 mod w47_card_settlement_t2_tests {
@@ -21735,6 +22074,7 @@ mod w47_card_settlement_t2_tests {
         let _ = remove_dir_all(&dir);
     }
 }
+
 
 #[cfg(test)]
 mod w48_spell_interior_t1_tests {
@@ -22569,5 +22909,570 @@ mod w48_spell_interior_t1_tests {
         }
 
         let _ = remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod a5_t1_harvest_latgen_tests {
+    use std::env::temp_dir;
+    use std::fs::{create_dir_all, read as fs_read, read_dir, remove_dir_all};
+    use std::path::{Path, PathBuf};
+    use std::process::id as process_id;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::Mutex;
+
+    use crate::game::{encode_cell, match_equity_slope, MinionsState, PHASE_ATTACK};
+    use crate::lattice::{
+        ExpandOut, Kind, Lattice, NONE, T1_CS_MIN_KID_VISITS, T1_JOINT_DEFAULT_EB_N0,
+    };
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS};
+    use crate::steps::{
+        Stage, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
+        SETTLE_PICK_OFFER_CHOICE,
+    };
+    use crate::tier1::{ChanceKind, T1Params, Tier1};
+    use crate::turn::TARGET_STAY;
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+
+    use super::tests::base_cfg;
+    use super::{
+        extract_t1_root_turns, make_worker_with, DecidedState, GenCounters, RootedGroup, Task,
+    };
+
+    fn a5_tmp_dir(tag: &str) -> PathBuf {
+        let dir = temp_dir().join(format!("minions_a5_{tag}_{}", process_id()));
+        let _ = remove_dir_all(&dir);
+        create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn expand_uniform(lat: &mut Lattice, u: u32) {
+        if lat.nodes[u as usize].kind != Kind::Inner {
+            return;
+        }
+        if !lat.nodes[u as usize].prepared {
+            assert!(lat.prepare_for_test(u).unwrap());
+        }
+        if !lat.nodes[u as usize].expanded {
+            let nk = lat.nodes[u as usize].kids.len();
+            lat.feed_expand(
+                u,
+                &ExpandOut {
+                    logits: vec![0.0; nk],
+                    values: vec![0.5; nk],
+                    value: 0.5,
+                    energy: 0.0,
+                    trunk: None,
+                },
+            );
+        }
+    }
+
+    fn walk_to_s3_offer_sinks(lat: &mut Lattice, start: u32) -> (u32, u32, u32) {
+        let mut cur = start;
+        let mut u_offer = None;
+        for _ in 0..32 {
+            if lat.nodes[cur as usize].kind == Kind::Sink {
+                break;
+            }
+            expand_uniform(lat, cur);
+            let stg = lat.nodes[cur as usize].stage;
+            if stg == Stage::CardSettlement
+                && lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .any(|k| !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE)
+            {
+                u_offer = Some(cur);
+                break;
+            }
+            let ki = match stg {
+                Stage::EndDurations => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == END_DUR_DONE_CHOICE)
+                    .unwrap(),
+                _ => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead)
+                    .unwrap(),
+            };
+            cur = lat.child(cur, ki).unwrap();
+        }
+        let u_offer = u_offer.expect("must reach S3_OFFER CardSettlement node");
+        let k_mw = lat.nodes[u_offer as usize]
+            .kids
+            .iter()
+            .position(|k| {
+                !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE && k.cell == SpellId::ManaWell as u8
+            })
+            .expect("PickOffer(ManaWell)");
+        let k_dr = lat.nodes[u_offer as usize]
+            .kids
+            .iter()
+            .position(|k| {
+                !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE && k.cell == SpellId::Drain as u8
+            })
+            .expect("PickOffer(Drain)");
+        let sink_mw = lat.child(u_offer, k_mw).unwrap();
+        let sink_dr = lat.child(u_offer, k_dr).unwrap();
+        (u_offer, sink_mw, sink_dr)
+    }
+
+    fn build_ed_cs_board() -> (MinionsState, StepState, Lattice, u32, u32, u32, [u32; 4]) {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = true;
+        s.money = [0, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(2, 1) as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[idx(7, 7) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 0xA502_0001);
+        sp.mana = 2;
+        {
+            let c = sp.cold_mut();
+            c.hands[0] = [0; NUM_SPELLS];
+            c.hands[0][SpellId::Shield.index()] = 1;
+            c.offered = Some((SpellId::ManaWell, SpellId::Drain));
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+
+        let start = StepState::begin(&s, 0xA502_0002);
+        let mut lat = Lattice::new(start.clone()).unwrap();
+        let mut cur = 0u32;
+        let mut u_ed = None;
+        for _ in 0..32 {
+            expand_uniform(&mut lat, cur);
+            let stg = lat.nodes[cur as usize].stage;
+            if stg == Stage::EndDurations {
+                u_ed = Some(cur);
+                break;
+            }
+            let ki = match stg {
+                Stage::Fates => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == TARGET_STAY)
+                    .unwrap(),
+                Stage::CombatSpells => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == CS_DONE_CHOICE)
+                    .unwrap(),
+                Stage::PostCombatBoard => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == PCB_DONE_CHOICE)
+                    .or_else(|| lat.nodes[cur as usize].kids.iter().position(|k| !k.dead))
+                    .unwrap(),
+                _ => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead)
+                    .unwrap(),
+            };
+            cur = lat.child(cur, ki).unwrap();
+        }
+        let u_ed = u_ed.expect("must reach Stage::EndDurations");
+        let k_shield = lat.nodes[u_ed as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.choice != END_DUR_DONE_CHOICE)
+            .expect("Shield kid");
+        let k_done = lat.nodes[u_ed as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.choice == END_DUR_DONE_CHOICE)
+            .expect("Done kid");
+        let after_shield = lat.child(u_ed, k_shield).unwrap();
+        let after_done = lat.child(u_ed, k_done).unwrap();
+        let (u_cs_shield, s_sh_mw, s_sh_dr) = walk_to_s3_offer_sinks(&mut lat, after_shield);
+        let (u_cs_done, s_dn_mw, s_dn_dr) = walk_to_s3_offer_sinks(&mut lat, after_done);
+        (
+            s,
+            start,
+            lat,
+            u_ed,
+            u_cs_shield,
+            u_cs_done,
+            [s_sh_mw, s_sh_dr, s_dn_mw, s_dn_dr],
+        )
+    }
+
+    fn read_bin_and_kids(dir: &Path) -> (Vec<u8>, Vec<u8>) {
+        let bin_path = read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .find(|p| p.extension().is_some_and(|e| e == "bin"))
+            .expect("chunk .bin must exist");
+        let bin_raw = fs_read(&bin_path).unwrap();
+        let kids_raw = fs_read(bin_path.with_extension("kids")).unwrap();
+        (bin_raw, kids_raw)
+    }
+
+    fn parse_mltk(kids_raw: &[u8]) -> Vec<(u8, u8, f32, f32)> {
+        assert_eq!(&kids_raw[0..4], b"MLTK");
+        let count = u32::from_le_bytes(kids_raw[8..12].try_into().unwrap()) as usize;
+        let rec_bytes = u32::from_le_bytes(kids_raw[12..16].try_into().unwrap()) as usize;
+        assert_eq!(rec_bytes, 12);
+        assert_eq!(kids_raw.len(), 16 + count * 12);
+        let mut out = Vec::with_capacity(count);
+        for chunk in kids_raw[16..].chunks_exact(12) {
+            let cell = chunk[0];
+            let slot = chunk[1];
+            let wt = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let q = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
+            out.push((cell, slot, wt, q));
+        }
+        out
+    }
+
+    #[test]
+    fn a5_extract_t1_root_turns_ply2_excludes_1ply_and_weights_by_done_n_minus_1() {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.turn = 4;
+        s.prime_nw_hist();
+        let start = StepState::begin(&s, 0xA503_0001);
+        let mut t1 = Tier1::new(start, T1Params::default());
+
+        // Child 1 (`RootWorld`, sink=10):
+        //   - w1: done_n=1 (1-ply blind outlier Hero Q=0.95) -> MUST BE EXCLUDED
+        //   - w2: n=2, inflight=1 -> done_n=1 (1-ply blind!) -> MUST BE EXCLUDED
+        //   - w3: done_n=3 (weight 2), opp Q=0.40 -> Hero Q=0.60
+        //   - w4: done_n=2 (weight 1), opp Q=0.70 -> Hero Q=0.30
+        //   => ply2_n = 2 + 1 = 3, q_ply2 = (2*0.60 + 1*0.30) / 3 = 0.50.
+        let mut c1 = t1.nodes[0].clone_state_as_child(0, 0, 0);
+        c1.sink = 10;
+        c1.same_side = true;
+        c1.is_chance = true;
+        c1.chance_kind = ChanceKind::RootWorld;
+        c1.n = 7;
+        c1.w = 5.6; // done_q = 0.80 (inflated by 1-ply worlds)
+        let c1_id = t1.nodes.len() as u32;
+        t1.nodes.push(c1);
+        t1.nodes[0].children.push(c1_id);
+
+        let push_world = |t1: &mut Tier1, parent: u32, n: u32, inflight: u32, opp_q: f64| {
+            let mut w = t1.nodes[0].clone_state_as_child(parent, 0, 0);
+            w.same_side = false;
+            w.n = n;
+            w.inflight = inflight;
+            // Virtual loss adds +1 per inflight on `same_side = false` nodes.
+            let done_n = n.saturating_sub(inflight);
+            w.w = f64::from(done_n) * opp_q + f64::from(inflight);
+            let wid = t1.nodes.len() as u32;
+            t1.nodes.push(w);
+            t1.nodes[parent as usize].children.push(wid);
+        };
+        push_world(&mut t1, c1_id, 1, 0, 0.05); // done_n=1 -> excluded
+        push_world(&mut t1, c1_id, 2, 1, 0.05); // done_n=1 -> excluded
+        push_world(&mut t1, c1_id, 3, 0, 0.40); // weight 2, Hero Q=0.60
+        push_world(&mut t1, c1_id, 2, 0, 0.70); // weight 1, Hero Q=0.30
+
+        // Child 2 (`RootWorld`, sink=11): 6 worlds all with done_n=1 -> ply2_n=0 (excluded in ply2, included in done_n!).
+        let mut c2 = t1.nodes[0].clone_state_as_child(0, 0, 0);
+        c2.sink = 11;
+        c2.same_side = true;
+        c2.is_chance = true;
+        c2.chance_kind = ChanceKind::RootWorld;
+        c2.n = 6;
+        c2.w = 3.0;
+        let c2_id = t1.nodes.len() as u32;
+        t1.nodes.push(c2);
+        t1.nodes[0].children.push(c2_id);
+        for _ in 0..6 {
+            push_world(&mut t1, c2_id, 1, 0, 0.50);
+        }
+
+        // Child 3 (`RootWorld`, sink=12): 1 world with done_n=2 (weight 1) + 4 worlds done_n=1 -> ply2_n=1 < 2 (excluded!).
+        let mut c3 = t1.nodes[0].clone_state_as_child(0, 0, 0);
+        c3.sink = 12;
+        c3.same_side = true;
+        c3.is_chance = true;
+        c3.chance_kind = ChanceKind::RootWorld;
+        c3.n = 6;
+        c3.w = 3.6;
+        let c3_id = t1.nodes.len() as u32;
+        t1.nodes.push(c3);
+        t1.nodes[0].children.push(c3_id);
+        push_world(&mut t1, c3_id, 2, 0, 0.25);
+        for _ in 0..4 {
+            push_world(&mut t1, c3_id, 1, 0, 0.50);
+        }
+
+        // Child 4 (`ChanceKind::None`, sink=13): non-RootWorld fallback -> preserved in BOTH modes!
+        let mut c4 = t1.nodes[0].clone_state_as_child(0, 0, 0);
+        c4.sink = 13;
+        c4.same_side = false;
+        c4.chance_kind = ChanceKind::None;
+        c4.n = 8;
+        c4.w = 2.4; // opp Q=0.30 -> Hero Q=0.70
+        let c4_id = t1.nodes.len() as u32;
+        t1.nodes.push(c4);
+        t1.nodes[0].children.push(c4_id);
+
+        // Child 5 (`ChanceKind::LegacyFixedK`, sink=14): non-RootWorld fallback -> preserved in BOTH modes!
+        let mut c5 = t1.nodes[0].clone_state_as_child(0, 0, 0);
+        c5.sink = 14;
+        c5.same_side = true;
+        c5.is_chance = true;
+        c5.chance_kind = ChanceKind::LegacyFixedK;
+        c5.n = 6;
+        c5.w = 3.6; // Hero Q=0.60
+        let c5_id = t1.nodes.len() as u32;
+        t1.nodes.push(c5);
+        t1.nodes[0].children.push(c5_id);
+
+        let ply2 = extract_t1_root_turns(&t1, true, T1_CS_MIN_KID_VISITS);
+        assert_eq!(ply2.len(), 3, "expected c1 (ply2=3), c4 (fallback), c5 (fallback); got {ply2:?}");
+        assert_eq!(ply2[0].0, 10);
+        assert_eq!(ply2[0].1, 3);
+        assert!((ply2[0].2 - 0.50).abs() < 1e-12, "expected exact weighted q_ply2=0.50, got {}", ply2[0].2);
+        assert_eq!(ply2[1].0, 13);
+        assert_eq!(ply2[1].1, 8);
+        assert!((ply2[1].2 - 0.70).abs() < 1e-12);
+        assert_eq!(ply2[2].0, 14);
+        assert_eq!(ply2[2].1, 6);
+        assert!((ply2[2].2 - 0.60).abs() < 1e-12);
+
+        let legacy_done = extract_t1_root_turns(&t1, false, T1_CS_MIN_KID_VISITS);
+        assert_eq!(legacy_done.len(), 5, "done_n>=2 mode must include all 5 root children");
+        assert_eq!(legacy_done[0].1, 7);
+        assert!((legacy_done[0].2 - 0.80).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a5_telemetry_t2j_zero_change_to_live_t2_and_phase1b_live_switch() {
+        let run_case = |tag: &str, t1_joint_telemetry: bool, t1_cs_ply2_eb: bool| {
+            let (s, start, mut lat, u_ed, u_cs_shield, u_cs_done, sinks) = build_ed_cs_board();
+            let [s_sh_mw, s_sh_dr, s_dn_mw, s_dn_dr] = sinks;
+            let dir = a5_tmp_dir(tag);
+            let mut cfg = base_cfg(dir.clone());
+            cfg.rooted_frac = 1.0;
+            cfg.rooted.skip_forced = true;
+            cfg.rooted.tau = 0.05;
+            cfg.arb_roster = true;
+            cfg.spells_wave = 6;
+            cfg.t1_card_settle_t2 = true;
+            cfg.t1_joint_telemetry = t1_joint_telemetry;
+            cfg.t1_cs_ply2_eb = t1_cs_ply2_eb;
+            cfg.t1_cs_eb_n0 = T1_JOINT_DEFAULT_EB_N0;
+            cfg.n1 = 60;
+            cfg.t1 = T1Params {
+                quick: false,
+                ..Default::default()
+            };
+
+            let mut t1 = Tier1::new(start, cfg.t1.clone());
+            for &sk in &sinks {
+                lat.ensure_state(sk);
+            }
+            let st_sinks: Vec<StepState> = sinks
+                .iter()
+                .map(|&sk| lat.nodes[sk as usize].state().clone())
+                .collect();
+
+            // Evict state on EndDurations & CardSettlement nodes to verify LATTICE_EVICT=3 safety.
+            let _ = lat.evict_state_for_test(u_ed);
+            let _ = lat.evict_state_for_test(u_cs_shield);
+            let _ = lat.evict_state_for_test(u_cs_done);
+            assert!(!lat.has_state_for_test(u_ed));
+            assert!(!lat.has_state_for_test(u_cs_shield));
+            assert!(!lat.has_state_for_test(u_cs_done));
+
+            t1.nodes[0].n = 60;
+            t1.nodes[0].w = 30.0;
+            t1.nodes[0].lattice = Some(Box::new(lat));
+
+            // Helper to attach a `RootWorld` root child with 1-ply blind worlds + searched Ply-2 worlds.
+            let attach_rw = |t1: &mut Tier1,
+                             sink: u32,
+                             st: StepState,
+                             cn_done_q: f64,
+                             blind_1ply_n: u32,
+                             ply2_worlds: &[(u32, f64)]| {
+                let mut cn = t1.nodes[0].clone_state_as_child(0, 0, 0);
+                cn.state = st.into();
+                cn.sink = sink;
+                cn.same_side = true;
+                cn.is_chance = true;
+                cn.chance_kind = ChanceKind::RootWorld;
+                let total_n = blind_1ply_n + ply2_worlds.iter().map(|&(n, _)| n).sum::<u32>();
+                cn.n = total_n;
+                cn.w = f64::from(total_n) * cn_done_q;
+                let cid = t1.nodes.len() as u32;
+                t1.nodes.push(cn);
+                t1.nodes[0].children.push(cid);
+                for _ in 0..blind_1ply_n {
+                    let mut w = t1.nodes[0].clone_state_as_child(cid, 0, 0);
+                    w.same_side = false;
+                    w.n = 1;
+                    w.w = 0.05; // 1-ply blind outlier Hero Q=0.95 (excluded under ply2!)
+                    let wid = t1.nodes.len() as u32;
+                    t1.nodes.push(w);
+                    t1.nodes[cid as usize].children.push(wid);
+                }
+                for &(wn, hero_q) in ply2_worlds {
+                    let mut w = t1.nodes[0].clone_state_as_child(cid, 0, 0);
+                    w.same_side = false;
+                    w.n = wn;
+                    w.w = f64::from(wn) * (1.0 - hero_q);
+                    let wid = t1.nodes.len() as u32;
+                    t1.nodes.push(w);
+                    t1.nodes[cid as usize].children.push(wid);
+                }
+            };
+
+            // Shield branch:
+            //   - s_sh_mw: ply2_n = (5-1) + (5-1) = 8, Hero Q_ply2 = 0.75 (legacy done_n=14, done_q=0.82)
+            //   - s_sh_dr: ply2_n = (5-1) + (5-1) = 8, Hero Q_ply2 = 0.35 (legacy done_n=14, done_q=0.45)
+            // Done branch:
+            //   - s_dn_mw: ply2_n = (3-1) = 2, Hero Q_ply2 = 0.80 (low-visit EB test! legacy done_n=8, done_q=0.90)
+            //   - s_dn_dr: ply2_n = (11-1)+(11-1) = 20, Hero Q_ply2 = 0.50 (legacy done_n=24, done_q=0.52)
+            attach_rw(&mut t1, s_sh_mw, st_sinks[0].clone(), 0.82, 4, &[(5, 0.75), (5, 0.75)]);
+            attach_rw(&mut t1, s_sh_dr, st_sinks[1].clone(), 0.45, 4, &[(5, 0.35), (5, 0.35)]);
+            attach_rw(&mut t1, s_dn_mw, st_sinks[2].clone(), 0.90, 5, &[(3, 0.80)]);
+            attach_rw(&mut t1, s_dn_dr, st_sinks[3].clone(), 0.52, 2, &[(11, 0.50), (11, 0.50)]);
+
+            let rooted_q: Mutex<Vec<RootedGroup>> = Mutex::new(Vec::new());
+            let c_cnt = GenCounters::default();
+            let t1_dir = dir.join("t1");
+            let t2_dir = dir.join("t2");
+            create_dir_all(&t1_dir).unwrap();
+            create_dir_all(&t2_dir).unwrap();
+            if t1_joint_telemetry {
+                create_dir_all(dir.join("t2j")).unwrap();
+            }
+            let mut wk = make_worker_with(&cfg, 0, true, true, 0, &t1_dir, &t2_dir, &c_cnt);
+            wk.rooted_q = Some(&rooted_q);
+            let mut task = Task::Search {
+                t1,
+                real_state: Some(s.clone()),
+                started: cfg.n1,
+                vis: Vec::new(),
+                step: 0,
+                recorded: NONE,
+                cur: 0,
+                trail: Vec::new(),
+                rank: None,
+                full_turn: true,
+                decided: DecidedState::Pending,
+            };
+            let _ = wk.advance(&mut task).unwrap();
+            wk.t2w.flush().unwrap();
+            if let Some(w) = wk.t2j.as_mut() {
+                w.flush().unwrap();
+            }
+            let (t2_bin, t2_kids) = read_bin_and_kids(&t2_dir);
+            let t2j_exists = dir.join("t2j").exists();
+            let t2j_data = if t2j_exists {
+                Some(read_bin_and_kids(&dir.join("t2j")))
+            } else {
+                None
+            };
+            let t2_cnt = c_cnt.t2_records.load(Relaxed);
+            let cs_cnt = c_cnt.t1_cs_t2_records.load(Relaxed);
+            let (turns_checked, t2j_written, ed_done_recs, ed_ply2_recs, cs_done_recs, cs_ply2_recs) = {
+                let telem = c_cnt.t1_joint_telem.lock().unwrap();
+                (
+                    telem.turns_checked,
+                    telem.t2j_written,
+                    telem.ed_done.records,
+                    telem.ed_ply2.records,
+                    telem.cs_done.records,
+                    telem.cs_ply2.records,
+                )
+            };
+            let _ = remove_dir_all(&dir);
+            (
+                t2_bin,
+                t2_kids,
+                t2j_exists,
+                t2j_data,
+                t2_cnt,
+                cs_cnt,
+                turns_checked,
+                t2j_written,
+                ed_done_recs,
+                ed_ply2_recs,
+                cs_done_recs,
+                cs_ply2_recs,
+                match_equity_slope(s.scores, s.points_to_win),
+            )
+        };
+
+        // Run A: both flags off (default).
+        let a = run_case("off", false, false);
+        assert!(!a.2, "t2j/ must not exist when --t1-joint-telemetry is off");
+        assert_eq!(a.4, 2);
+        assert_eq!(a.5, 2);
+        assert_eq!(a.6, 0);
+
+        // Run B: Phase 1a `--t1-joint-telemetry` ON, `--t1-cs-ply2-eb` OFF -> ZERO change to live `t2/`!
+        let b = run_case("telem", true, false);
+        assert_eq!(b.0, a.0, "live t2/ .bin MUST be 100% bit-identical with --t1-joint-telemetry");
+        assert_eq!(b.1, a.1, "live t2/ .kids MUST be 100% bit-identical with --t1-joint-telemetry");
+        assert_eq!(b.4, a.4);
+        assert_eq!(b.5, a.5);
+        assert!(b.2, "t2j/ must exist when --t1-joint-telemetry is on");
+        assert_eq!(b.6, 1, "turns_checked must be 1");
+        assert_eq!(b.8, 1, "ed_done must yield 1 EndDurations record");
+        assert_eq!(b.9, 1, "ed_ply2 must yield 1 EndDurations record");
+        assert_eq!(b.10, 2, "cs_done must yield 2 CardSettlement records");
+        assert_eq!(b.11, 2, "cs_ply2 must yield 2 CardSettlement records");
+        assert_eq!(b.7, 3, "t2j_written must be 1 EndDurations + 2 CardSettlement = 3 records");
+
+        let (t2j_bin, t2j_kids) = b.3.expect("t2j binary chunks");
+        assert_eq!(&t2j_bin[0..4], b"MLA2");
+        let t2j_count = u32::from_le_bytes(t2j_bin[8..12].try_into().unwrap());
+        let t2j_rec_bytes = u32::from_le_bytes(t2j_bin[12..16].try_into().unwrap()) as usize;
+        assert_eq!(t2j_count, 3);
+        let stages: Vec<u8> = (0..3)
+            .map(|i| t2j_bin[16 + i * t2j_rec_bytes + 3])
+            .collect();
+        assert_eq!(stages, vec![4, 5, 5], "t2j/ must contain 1 EndDurations (4) + 2 CardSettlement (5)");
+        let parsed_t2j_kids = parse_mltk(&t2j_kids);
+        assert_eq!(parsed_t2j_kids.len(), 6);
+
+        // Run C: Phase 1b `--t1-cs-ply2-eb` ON -> live `t2/` switches to ply2_n>=2 + mean=true + EB n0=8!
+        let c = run_case("phase1b", false, true);
+        assert!(!c.2, "t2j/ must not exist when --t1-joint-telemetry is off");
+        assert_eq!(c.4, 2);
+        assert_eq!(c.5, 2);
+        assert_ne!(c.1, a.1, "live t2/ .kids must reflect ply2_n>=2 + EB n0=8 when --t1-cs-ply2-eb is on");
+        let kids_c = parse_mltk(&c.1);
+        assert_eq!(kids_c.len(), 4);
+        // Find the Done-branch CardSettlement pair (q = 0.80 vs 0.50, ply2_n = 2 vs 20) and verify
+        // unshrunk MLTK q AND exact EB n0=8 wt!
+        let mw_dn = kids_c
+            .iter()
+            .find(|&&(cell, _, _, q)| cell == SpellId::ManaWell as u8 && (q - 0.80).abs() < 1e-5)
+            .expect("Done-branch ManaWell kid with unshrunk ply2 q=0.80 (not legacy done_q=0.90!)");
+        let dr_dn = kids_c
+            .iter()
+            .find(|&&(cell, _, _, q)| cell == SpellId::Drain as u8 && (q - 0.50).abs() < 1e-5)
+            .expect("Done-branch Drain kid with unshrunk ply2 q=0.50 (not legacy done_q=0.52!)");
+        let eff_tau = 0.05 * c.12;
+        let q_bar = (2.0 * 0.80 + 20.0 * 0.50) / 22.0;
+        let hat_mw = q_bar + (2.0 / 10.0) * (0.80 - q_bar);
+        let hat_dr = q_bar + (20.0 / 28.0) * (0.50 - q_bar);
+        let exp_dr_wt = ((hat_dr - hat_mw) / eff_tau).exp();
+        assert!((mw_dn.2 - 1.0).abs() < 1e-6);
+        assert!(
+            (f64::from(dr_dn.2) - exp_dr_wt).abs() < 1e-5,
+            "Phase 1b live t2/ MLTK wt mismatch: got {}, expected {}",
+            dr_dn.2,
+            exp_dr_wt
+        );
     }
 }
