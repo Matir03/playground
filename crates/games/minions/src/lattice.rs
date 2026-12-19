@@ -27,7 +27,6 @@ use std::collections::hash_map::Entry;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::env::{self, var as env_var};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::iter::once;
 use std::mem::{align_of, needs_drop, replace, size_of, take, MaybeUninit};
 use std::ops::{Index, IndexMut, Range};
 use std::ptr::{
@@ -2646,6 +2645,22 @@ impl Default for CoreInfo {
             core_key: 0,
             fates_key: 0,
             core_v2: None,
+        }
+    }
+}
+
+/// Stack-allocated root-to-sink node chain (`[u32; 64]` fast path, spilling to `Vec` if depth > 64).
+enum RootChain {
+    Stack([u32; 64], usize),
+    Heap(Vec<u32>),
+}
+
+impl RootChain {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Stack(buf, len) => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
         }
     }
 }
@@ -30400,9 +30415,66 @@ impl Lattice {
         None
     }
 
-    /// Query `(Fates, CombatMoves)` Core metadata for a sink reached along `path`
-    /// (which may be empty for mutant/burst sinks — backfilled in O(1) via `find(&fc_key)`).
-    pub fn sink_core_info(&self, path: &[(u32, u16)], sink: u32) -> CoreInfo {
+    /// Walk `parents[0]` upwards from the start of `path` (or `sink` when `path` is empty)
+    /// to stitch a root-to-`sink` node chain `[top, ..., head, ..., sink]`.
+    /// Stack-allocated (`[u32; 64]`) for depth <= 64, spilling safely to `Vec` if depth > 64.
+    fn root_chain_of(&self, path: &[(u32, u16)], sink: u32) -> RootChain {
+        let head = path.first().map_or(sink, |&(u, _)| u);
+        let mut buf = [NONE; 64];
+        let mut len = 0usize;
+        let mut heap: Vec<u32> = Vec::new();
+        let max_steps = self.nodes.len();
+        let mut cur = head;
+        let mut steps = 0usize;
+        while steps < max_steps {
+            let Some(&(p, _)) = self
+                .nodes
+                .get(cur as usize)
+                .and_then(|nd| nd.parents.first())
+            else {
+                break;
+            };
+            if p == cur {
+                break;
+            }
+            if heap.is_empty() && len < buf.len() {
+                buf[len] = p;
+                len += 1;
+            } else {
+                if heap.is_empty() {
+                    heap.extend_from_slice(&buf[..len]);
+                }
+                heap.push(p);
+            }
+            cur = p;
+            steps += 1;
+        }
+        if heap.is_empty() {
+            buf[..len].reverse();
+            let suffix_len = path.len() + 1;
+            if len + suffix_len <= buf.len() {
+                for &(u, _) in path {
+                    buf[len] = u;
+                    len += 1;
+                }
+                buf[len] = sink;
+                len += 1;
+                return RootChain::Stack(buf, len);
+            }
+            heap.reserve(len + suffix_len);
+            heap.extend_from_slice(&buf[..len]);
+        } else {
+            heap.reverse();
+            heap.reserve(path.len() + 1);
+        }
+        for &(u, _) in path {
+            heap.push(u);
+        }
+        heap.push(sink);
+        RootChain::Heap(heap)
+    }
+
+    fn sink_core_info_with_chain(&self, chain: &[u32], sink: u32) -> CoreInfo {
         let spec = self.nodes[sink as usize].state().done();
         let (fc_key, ..) = self.fc_core_of_spec(spec);
         let core_key = fc_key.hash64();
@@ -30420,32 +30492,39 @@ impl Lattice {
                 core_v2: None,
             };
         }
-        let mut boundary = path
-            .iter()
-            .map(|e| e.0)
-            .chain(once(sink))
-            .find(|&x| self.nodes[x as usize].key == fc_key);
+        let rooted = chain.first() == Some(&0);
+        let mut boundary = if rooted {
+            chain
+                .iter()
+                .copied()
+                .find(|&x| self.nodes[x as usize].key == fc_key)
+        } else {
+            None
+        };
         if boundary.is_none() {
             boundary = self.find(&fc_key);
         }
         if boundary.is_none() {
             // 0 non-combat movers + forced empty spawns auto-zeroed directly into sink:
-            // read free value from the Spawns/Terminal/Sink entry node if present on path.
-            boundary = path
-                .iter()
-                .map(|e| e.0)
-                .chain(once(sink))
-                .find(|&x| {
-                    matches!(
-                        self.nodes[x as usize].stage,
-                        Stage::Spawns
-                            | Stage::PostCombatBoard
-                            | Stage::EndDurations
-                            | Stage::CardSettlement
-                            | Stage::Terminal
-                    )
-                })
-                .or(Some(sink));
+            // read free value from the Spawns/Terminal/Sink entry node if present on chain.
+            boundary = if rooted {
+                chain
+                    .iter()
+                    .copied()
+                    .find(|&x| {
+                        matches!(
+                            self.nodes[x as usize].stage,
+                            Stage::Spawns
+                                | Stage::PostCombatBoard
+                                | Stage::EndDurations
+                                | Stage::CardSettlement
+                                | Stage::Terminal
+                        )
+                    })
+                    .or(Some(sink))
+            } else {
+                Some(sink)
+            };
         }
         let core_v2 = boundary.and_then(|x| self.core_v2_of(x));
         let prefix_combat = match boundary {
@@ -30461,30 +30540,49 @@ impl Lattice {
         }
     }
 
+    /// Query `(Fates, CombatMoves)` Core metadata for a sink reached along `path`
+    /// (which may be empty or start below root for mutant/reused sinks — reconstructed via
+    /// `root_chain_of` and backfilled via `find(&fc_key)` for parentless direct sinks).
+    pub fn sink_core_info(&self, path: &[(u32, u16)], sink: u32) -> CoreInfo {
+        if !self.combat_split && !self.use_pcb {
+            return self.sink_core_info_with_chain(&[], sink);
+        }
+        let chain = self.root_chain_of(path, sink);
+        self.sink_core_info_with_chain(chain.as_slice(), sink)
+    }
+
     /// Return `[prefix_fates, prefix_moves, prefix_combat]` for a sink reached
-    /// along `path` (backfilling all 3 slots in O(1) via `find` for mutant/burst
-    /// sinks or reused descents whose `path` started past earlier boundaries).
+    /// along `path` (reconstructing the root-to-sink chain via `root_chain_of` for
+    /// reused/mutant descents and backfilling via `find` for parentless direct sinks).
     pub fn sink_prefixes(&self, path: &[(u32, u16)], sink: u32) -> [u32; 3] {
         if self.start.stage == Stage::PickNecro {
             return [NONE; 3];
         }
+        let chain = self.root_chain_of(path, sink);
+        let nodes = chain.as_slice();
+        let rooted = nodes.first() == Some(&0);
         let mut out = [NONE; 3];
-        for x in path.iter().map(|e| e.0).chain(once(sink)) {
-            let st = self.nodes[x as usize].stage;
-            if out[0] == NONE && st != Stage::Fates {
-                out[0] = x;
-            }
-            if out[1] == NONE
-                && matches!(
-                    st,
-                    Stage::Spawns
-                        | Stage::PostCombatBoard
-                        | Stage::EndDurations
-                        | Stage::CardSettlement
-                        | Stage::Terminal
-                )
-            {
-                out[1] = x;
+        if rooted {
+            for &x in nodes {
+                let st = self.nodes[x as usize].stage;
+                if out[0] == NONE && st != Stage::Fates {
+                    out[0] = x;
+                }
+                if out[1] == NONE
+                    && matches!(
+                        st,
+                        Stage::Spawns
+                            | Stage::PostCombatBoard
+                            | Stage::EndDurations
+                            | Stage::CardSettlement
+                            | Stage::Terminal
+                    )
+                {
+                    out[1] = x;
+                }
+                if out[0] != NONE && out[1] != NONE {
+                    break;
+                }
             }
         }
         if out[0] == NONE || out[1] == NONE {
@@ -30507,7 +30605,7 @@ impl Lattice {
                 }
             }
         }
-        out[2] = self.sink_core_info(path, sink).prefix_combat;
+        out[2] = self.sink_core_info_with_chain(nodes, sink).prefix_combat;
         out
     }
 
@@ -62381,5 +62479,552 @@ mod w45_dual_pcb_tests {
             picked.is_some(),
             "W45-4a/4b: ctx_a cached Infeasible / ProvenInfeasible must NOT kill dual-PCB node when ctx_b is alive & Feasible"
         );
+    }
+}
+
+#[cfg(test)]
+mod sink_prefix_bugfix_tests {
+    use anyhow::Result;
+
+    use super::{
+        CoreInfo, Cursor, ExpandOut, ExpandReq, Key, Kind, LNode, Lattice, LatticeEval, Need,
+        PooledState, RootChain, Stage, ValueOut, NONE,
+    };
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::steps::{
+        StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
+    };
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+
+    struct FixedEval;
+
+    impl LatticeEval for FixedEval {
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let outs = reqs
+                .iter()
+                .map(|r| {
+                    let n = r.slots.len();
+                    ExpandOut {
+                        logits: vec![0.0; n],
+                        values: vec![0.37; n],
+                        value: 0.37,
+                        energy: 0.0,
+                        trunk: None,
+                    }
+                })
+                .collect();
+            let vals = states
+                .iter()
+                .map(|_| ValueOut {
+                    v: 0.37,
+                    trunk: None,
+                })
+                .collect();
+            Ok((outs, vals))
+        }
+    }
+
+    fn assert_core_info_eq(a: CoreInfo, b: CoreInfo, ctx: &str) {
+        assert_eq!(a.prefix_combat, b.prefix_combat, "{ctx}: prefix_combat mismatch");
+        assert_eq!(a.fc_key, b.fc_key, "{ctx}: fc_key mismatch");
+        assert_eq!(a.core_key, b.core_key, "{ctx}: core_key mismatch");
+        assert_eq!(a.fates_key, b.fates_key, "{ctx}: fates_key mismatch");
+        assert_eq!(
+            a.core_v2.map(f32::to_bits),
+            b.core_v2.map(f32::to_bits),
+            "{ctx}: core_v2 mismatch ({:?} vs {:?})",
+            a.core_v2,
+            b.core_v2
+        );
+    }
+
+    fn expand_node(lat: &mut Lattice, n: u32) {
+        if lat.nodes[n as usize].expanded || lat.nodes[n as usize].kind != Kind::Inner {
+            return;
+        }
+        if !lat.nodes[n as usize].prepared {
+            let live = lat.prepare(n).expect("prepare");
+            assert!(live, "node {n} unexpectedly dead on prepare");
+        }
+        let (slots, st) = lat.request(n);
+        let req = ExpandReq {
+            root: &lat.start,
+            node: st,
+            slots: &slots,
+            trunk: None,
+        };
+        let out = FixedEval.expand(&[req]).unwrap().pop().unwrap();
+        lat.feed_expand(n, &out);
+    }
+
+    fn descend_from_with_path(lat: &mut Lattice, start: u32) -> Option<(Vec<(u32, u16)>, u32)> {
+        let mut cur = Cursor::at(start, 0.0);
+        for _ in 0..5000 {
+            match lat.advance(&mut cur, 1.5).unwrap() {
+                Need::Expand(n) => {
+                    let (slots, st) = lat.request(n);
+                    let req = ExpandReq {
+                        root: &lat.start,
+                        node: st,
+                        slots: &slots,
+                        trunk: None,
+                    };
+                    let out = FixedEval.expand(&[req]).unwrap().pop().unwrap();
+                    lat.feed_expand(n, &out);
+                }
+                Need::Value(n) => {
+                    lat.ensure_state(n);
+                    let out = FixedEval.value1(lat.nodes[n as usize].state()).unwrap();
+                    lat.feed_value(n, &out);
+                }
+                Need::Done { sink, .. } => return Some((cur.path, sink)),
+                Need::Dead => return None,
+                Need::Wait | Need::Prepare(_) | Need::Child(_, _) => {}
+            }
+        }
+        None
+    }
+
+    fn make_four_stage_spell_board() -> MinionsState {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.money = [6, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        // Friendly Necromancer at (0, 4) with clear spawn ring for PostCombatBoard diamonds.
+        s.cells[idx(0, 4) as usize] = encode_cell(0, Unit::NECROMANCER);
+        // Friendly Zombie C at (3, 4) vs Enemy Zombie at (4, 4) (def 1) -> root is Stage::Fates (n_f >= 1).
+        s.cells[idx(3, 4) as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[idx(4, 4) as usize] = encode_cell(1, Unit::ZOMBIE);
+        // Two friendly Zombies adjacent to two enemy Ghosts (def 4) -> commuting combat moves +
+        // two surviving enemies for commuting CombatSpells Stumble displacements.
+        s.cells[idx(1, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[idx(2, 0) as usize] = encode_cell(1, Unit::GHOST);
+        s.cells[idx(1, 2) as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[idx(2, 2) as usize] = encode_cell(1, Unit::GHOST);
+        s.cells[idx(6, 6) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 913);
+        sp.mana = 8;
+        {
+            let c = sp.cold_mut();
+            c.hands[0][SpellId::Stumble.index()] = 2;
+            c.hands[0][SpellId::Shield.index()] = 2;
+            c.hands[0][SpellId::Protection.index()] = 1;
+            c.hands[0][SpellId::Weaken.index()] = 2;
+            c.hands[0][SpellId::Nerf.index()] = 1;
+            c.hands[0][SpellId::Drain.index()] = 2;
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s
+    }
+
+    fn is_done_choice(stage: Stage, choice: u8) -> bool {
+        match stage {
+            Stage::CombatSpells => choice == CS_DONE_CHOICE,
+            Stage::PostCombatBoard => choice == PCB_DONE_CHOICE,
+            Stage::EndDurations => choice == END_DUR_DONE_CHOICE,
+            _ => false,
+        }
+    }
+
+    /// Deterministically construct a transposed diamond `base -> (c_a, c_b) -> join`
+    /// inside `stage` where `c_a != c_b` and `join.parents.len() >= 2`.
+    fn build_transposed_diamond(
+        lat: &mut Lattice,
+        base: u32,
+        stage: Stage,
+    ) -> Option<(u16, u32, u16, u32, u16, u16, u32)> {
+        expand_node(lat, base);
+        let n_kids = lat.nodes[base as usize].kids.len();
+        let mut cands: Vec<usize> = Vec::new();
+        let mut per_bucket = [0u8; 256];
+        for k in 0..n_kids {
+            let kid = lat.nodes[base as usize].kids[k];
+            if kid.dead || is_done_choice(stage, kid.choice) {
+                continue;
+            }
+            let bucket = match stage {
+                Stage::Moves => kid.var as usize,
+                Stage::CombatSpells | Stage::PostCombatBoard => kid.cell as usize,
+                _ => kid.choice as usize,
+            };
+            if per_bucket[bucket] >= 3 {
+                continue;
+            }
+            per_bucket[bucket] += 1;
+            cands.push(k);
+            if cands.len() >= 24 {
+                break;
+            }
+        }
+        for i in 0..cands.len() {
+            let ka = cands[i];
+            let kid_a = lat.nodes[base as usize].kids[ka];
+            let Ok(ca) = lat.child(base, ka) else {
+                continue;
+            };
+            if lat.nodes[ca as usize].kind != Kind::Inner || lat.nodes[ca as usize].stage != stage {
+                continue;
+            }
+            expand_node(lat, ca);
+            for &kb in cands.iter().skip(i + 1) {
+                let kid_b = lat.nodes[base as usize].kids[kb];
+                if stage == Stage::Moves && kid_a.var == kid_b.var {
+                    continue;
+                }
+                if stage != Stage::Moves
+                    && kid_a.choice == kid_b.choice
+                    && kid_a.cell == kid_b.cell
+                {
+                    continue;
+                }
+                let Ok(cb) = lat.child(base, kb) else {
+                    continue;
+                };
+                if cb == ca
+                    || lat.nodes[cb as usize].kind != Kind::Inner
+                    || lat.nodes[cb as usize].stage != stage
+                {
+                    continue;
+                }
+                expand_node(lat, cb);
+                let kab_opt = lat.nodes[ca as usize].kids.iter().position(|k| {
+                    !k.dead
+                        && if stage == Stage::Moves {
+                            k.var == kid_b.var && k.choice == kid_b.choice
+                        } else {
+                            k.choice == kid_b.choice && k.cell == kid_b.cell
+                        }
+                });
+                let kba_opt = lat.nodes[cb as usize].kids.iter().position(|k| {
+                    !k.dead
+                        && if stage == Stage::Moves {
+                            k.var == kid_a.var && k.choice == kid_a.choice
+                        } else {
+                            k.choice == kid_a.choice && k.cell == kid_a.cell
+                        }
+                });
+                let (Some(kab), Some(kba)) = (kab_opt, kba_opt) else {
+                    continue;
+                };
+                let Ok(m1) = lat.child(ca, kab) else {
+                    continue;
+                };
+                let Ok(m2) = lat.child(cb, kba) else {
+                    continue;
+                };
+                if m1 == m2
+                    && lat.nodes[m1 as usize].kind == Kind::Inner
+                    && lat.nodes[m1 as usize].parents.len() >= 2
+                {
+                    return Some((ka as u16, ca, kb as u16, cb, kab as u16, kba as u16, m1));
+                }
+            }
+        }
+        None
+    }
+
+    fn verify_diamond_sink_parity(
+        lat: &mut Lattice,
+        prefix_to_base: &[(u32, u16)],
+        base: u32,
+        stage: Stage,
+    ) {
+        let (ka, ca, kb, cb, kab, kba, join) = build_transposed_diamond(lat, base, stage)
+            .unwrap_or_else(|| {
+                let kids_dbg: Vec<(u8, u8, u8, bool, u32)> = lat.nodes[base as usize]
+                    .kids
+                    .iter()
+                    .take(12)
+                    .map(|k| (k.var, k.choice, k.cell, k.dead, k.node))
+                    .collect();
+                panic!(
+                    "expected transposed diamond in {stage:?} at node {base} (kids={kids_dbg:?})"
+                )
+            });
+        assert_ne!(ca, cb, "{stage:?}: diamond branches must be distinct nodes");
+        assert!(
+            lat.nodes[join as usize].parents.len() >= 2,
+            "{stage:?}: join node {join} must have >= 2 parents"
+        );
+        match stage {
+            Stage::CombatSpells => assert_ne!(
+                lat.nodes[join as usize].cs_id, 0,
+                "CombatSpells join node must live in cs_index"
+            ),
+            Stage::PostCombatBoard => assert_ne!(
+                lat.pcb_key_id_of(join),
+                NONE,
+                "PostCombatBoard join node must live in pcb_index"
+            ),
+            Stage::EndDurations => assert_ne!(
+                lat.spell_key_id_of(join),
+                NONE,
+                "EndDurations join node must live in spell_index"
+            ),
+            _ => {}
+        }
+
+        let (tail_path, sink) = descend_from_with_path(lat, join)
+            .unwrap_or_else(|| panic!("{stage:?}: failed to descend from join {join} to sink"));
+        assert_eq!(tail_path[0].0, join);
+        assert_eq!(lat.nodes[sink as usize].kind, Kind::Sink);
+
+        let mut full_a = prefix_to_base.to_vec();
+        full_a.push((base, ka));
+        full_a.push((ca, kab));
+        full_a.extend_from_slice(&tail_path);
+
+        let mut full_b = prefix_to_base.to_vec();
+        full_b.push((base, kb));
+        full_b.push((cb, kba));
+        full_b.extend_from_slice(&tail_path);
+
+        assert_eq!(full_a[0].0, 0);
+        assert_eq!(full_b[0].0, 0);
+
+        // Evict intermediate ancestor states to verify LATTICE_EVICT=3 safety, then ensure sink state.
+        for &(u, _) in full_a.iter().skip(1) {
+            lat.evict_state(u);
+        }
+        for &(u, _) in full_b.iter().skip(1) {
+            lat.evict_state(u);
+        }
+        lat.ensure_state(sink);
+
+        let pf_a = lat.sink_prefixes(&full_a, sink);
+        let pf_b = lat.sink_prefixes(&full_b, sink);
+        let ci_a = lat.sink_core_info(&full_a, sink);
+        let ci_b = lat.sink_core_info(&full_b, sink);
+
+        assert_eq!(pf_a, pf_b, "{stage:?}: full paths through diamond must match");
+        assert_core_info_eq(ci_a, ci_b, &format!("{stage:?} full_a vs full_b"));
+        assert_eq!(pf_a[2], ci_a.prefix_combat);
+        assert_ne!(pf_a[0], NONE, "{stage:?}: prefix_fates must be populated");
+        assert_ne!(pf_a[1], NONE, "{stage:?}: prefix_moves must be populated");
+        assert_ne!(pf_a[2], NONE, "{stage:?}: prefix_combat must be populated");
+        assert_ne!(
+            lat.nodes[pf_a[1] as usize].stage,
+            Stage::CombatSpells,
+            "{stage:?}: prefix[1] must keep Stage::CombatSpells unchanged (not CombatSpells)"
+        );
+        assert_ne!(
+            pf_a[0], join,
+            "{stage:?}: prefix_fates must not be poisoned by diamond join {join}"
+        );
+        if matches!(stage, Stage::PostCombatBoard | Stage::EndDurations) {
+            assert_ne!(
+                pf_a[1], join,
+                "{stage:?}: prefix_moves must point to PostCombatBoard entry, not diamond join {join}"
+            );
+        }
+        if matches!(
+            stage,
+            Stage::CombatSpells | Stage::PostCombatBoard | Stage::EndDurations
+        ) {
+            assert_ne!(
+                pf_a[2], join,
+                "{stage:?}: prefix_combat must point to earliest fc_key entry, not diamond join {join}"
+            );
+        }
+
+        // Check every short suffix (simulating vis.wstart != 0 reused/mutant descents) + empty path.
+        for i in 1..full_a.len() {
+            let short_a = &full_a[i..];
+            assert_eq!(
+                lat.sink_prefixes(short_a, sink),
+                pf_a,
+                "{stage:?}: short_a[{i}..] (wstart={}) sink_prefixes mismatch",
+                short_a[0].0
+            );
+            assert_core_info_eq(
+                lat.sink_core_info(short_a, sink),
+                ci_a,
+                &format!("{stage:?} short_a[{i}..]"),
+            );
+        }
+        for i in 1..full_b.len() {
+            let short_b = &full_b[i..];
+            assert_eq!(
+                lat.sink_prefixes(short_b, sink),
+                pf_a,
+                "{stage:?}: short_b[{i}..] (wstart={}) sink_prefixes mismatch",
+                short_b[0].0
+            );
+            assert_core_info_eq(
+                lat.sink_core_info(short_b, sink),
+                ci_a,
+                &format!("{stage:?} short_b[{i}..]"),
+            );
+        }
+        assert_eq!(
+            lat.sink_prefixes(&[], sink),
+            pf_a,
+            "{stage:?}: empty-path sink_prefixes mismatch"
+        );
+        assert_core_info_eq(
+            lat.sink_core_info(&[], sink),
+            ci_a,
+            &format!("{stage:?} empty-path"),
+        );
+    }
+
+    /// Transposed diamonds in Moves, CombatSpells, PostCombatBoard, and EndDurations:
+    /// `sink_prefixes(&short_path, sink) == sink_prefixes(&full_root_path, sink)` and
+    /// `sink_core_info` parity across both diamond arms, all `wstart != 0` suffixes, and `&[]`.
+    #[test]
+    fn sink_prefixes_and_core_info_transposed_diamonds_all_four_stages() {
+        let s = make_four_stage_spell_board();
+        let start = StepState::begin(&s, 913);
+        let mut lat = Lattice::new(start).expect("lattice");
+        assert!(lat.use_pcb, "four-stage test board must use_pcb");
+        assert!(lat.start.base.spells_enabled);
+        assert_eq!(
+            lat.nodes[0].stage,
+            Stage::Fates,
+            "four-stage test board root must start in Stage::Fates"
+        );
+
+        let (base_path, base_sink) = descend_from_with_path(&mut lat, 0).expect("initial descent");
+        assert_eq!(base_path[0].0, 0);
+        lat.ensure_state(base_sink);
+
+        // Locate the entry node for each of the 4 stages along the root-to-sink path.
+        for target_stage in [
+            Stage::Moves,
+            Stage::CombatSpells,
+            Stage::PostCombatBoard,
+            Stage::EndDurations,
+        ] {
+            let pos = base_path
+                .iter()
+                .position(|&(u, _)| lat.nodes[u as usize].stage == target_stage)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "initial descent did not visit {target_stage:?}; stages={:?}",
+                        base_path
+                            .iter()
+                            .map(|&(u, _)| (u, lat.nodes[u as usize].stage))
+                            .collect::<Vec<_>>()
+                    )
+                });
+            let base_node = base_path[pos].0;
+            verify_diamond_sink_parity(&mut lat, &base_path[..pos], base_node, target_stage);
+        }
+    }
+
+    /// Real reused descents (`vis.wstart != 0`) starting from Moves, CombatSpells, PostCombatBoard,
+    /// and EndDurations nodes reach fresh sibling sinks with unpoisoned `sink_prefixes` and exact
+    /// `sink_core_info` parity against reconstructed root paths and `&[]`.
+    #[test]
+    fn sink_prefixes_and_core_info_reused_wstart_unpoisoned_under_spells() {
+        let s = make_four_stage_spell_board();
+        let start = StepState::begin(&s, 914);
+        let mut lat = Lattice::new(start).expect("lattice");
+        lat.take_mode = true;
+
+        let (root_path, root_sink) = descend_from_with_path(&mut lat, 0).expect("root descent");
+        lat.ensure_state(root_sink);
+        let root_pf = lat.sink_prefixes(&root_path, root_sink);
+        let root_ci = lat.sink_core_info(&root_path, root_sink);
+        assert_eq!(lat.sink_prefixes(&[], root_sink), root_pf);
+        assert_core_info_eq(lat.sink_core_info(&[], root_sink), root_ci, "root empty");
+        lat.take(root_sink).expect("take root_sink");
+
+        let mut checked_reused = 0usize;
+        for (idx_pos, &(wstart, _)) in root_path.iter().enumerate().skip(1) {
+            if lat.nodes[wstart as usize].kind != Kind::Inner {
+                continue;
+            }
+            let Some((short_path, sib_sink)) = descend_from_with_path(&mut lat, wstart) else {
+                continue;
+            };
+            assert_eq!(short_path[0].0, wstart);
+            lat.ensure_state(sib_sink);
+
+            let mut full_path = root_path[..idx_pos].to_vec();
+            full_path.extend_from_slice(&short_path);
+            assert_eq!(full_path[0].0, 0);
+
+            let pf_full = lat.sink_prefixes(&full_path, sib_sink);
+            let pf_short = lat.sink_prefixes(&short_path, sib_sink);
+            let pf_empty = lat.sink_prefixes(&[], sib_sink);
+            assert_eq!(
+                pf_short, pf_full,
+                "wstart={wstart} ({:?}): short path must match full root path",
+                lat.nodes[wstart as usize].stage
+            );
+            assert_eq!(
+                pf_empty, pf_full,
+                "wstart={wstart} ({:?}): empty path must match full root path",
+                lat.nodes[wstart as usize].stage
+            );
+            assert_core_info_eq(
+                lat.sink_core_info(&short_path, sib_sink),
+                lat.sink_core_info(&full_path, sib_sink),
+                "reused wstart short vs full",
+            );
+            assert_core_info_eq(
+                lat.sink_core_info(&[], sib_sink),
+                lat.sink_core_info(&full_path, sib_sink),
+                "reused wstart empty vs full",
+            );
+            checked_reused += 1;
+            let _ = lat.take(sib_sink);
+        }
+        assert!(
+            checked_reused >= 3,
+            "expected >= 3 reused wstart != 0 descents, got {checked_reused}"
+        );
+    }
+
+    /// `root_chain_of` uses the stack `[u32; 64]` fast path for depth <= 64 and spills cleanly
+    /// to `Vec` without panic or truncation when depth > 64.
+    #[test]
+    fn root_chain_of_handles_depth_gt_64_safely() {
+        let s = make_four_stage_spell_board();
+        let start = StepState::begin(&s, 915);
+        let mut lat = Lattice::new(start.clone()).expect("lattice");
+        for i in 1..80u32 {
+            let mut node = LNode::new(Key::default(), PooledState::new(start.clone()), Kind::Inner);
+            node.parents.push(&mut lat.arena, (i - 1, 0));
+            lat.push_node(node);
+        }
+        let expected_full: Vec<u32> = (0..80u32).collect();
+
+        let stack_chain = lat.root_chain_of(&[], 10);
+        assert!(matches!(stack_chain, RootChain::Stack(_, 11)));
+        assert_eq!(stack_chain.as_slice(), &(0..=10u32).collect::<Vec<_>>()[..]);
+
+        let empty_deep = lat.root_chain_of(&[], 79);
+        assert!(matches!(empty_deep, RootChain::Heap(_)));
+        assert_eq!(empty_deep.as_slice(), expected_full.as_slice());
+
+        let short_anc_overflow: Vec<(u32, u16)> = (70..79u32).map(|u| (u, 0)).collect();
+        let c1 = lat.root_chain_of(&short_anc_overflow, 79);
+        assert!(matches!(c1, RootChain::Heap(_)));
+        assert_eq!(c1.as_slice(), expected_full.as_slice());
+
+        let short_suffix_overflow: Vec<(u32, u16)> = (50..79u32).map(|u| (u, 0)).collect();
+        let c2 = lat.root_chain_of(&short_suffix_overflow, 79);
+        assert!(matches!(c2, RootChain::Heap(_)));
+        assert_eq!(c2.as_slice(), expected_full.as_slice());
+
+        let full_path: Vec<(u32, u16)> = (0..79u32).map(|u| (u, 0)).collect();
+        let c3 = lat.root_chain_of(&full_path, 79);
+        assert!(matches!(c3, RootChain::Heap(_)));
+        assert_eq!(c3.as_slice(), expected_full.as_slice());
     }
 }
