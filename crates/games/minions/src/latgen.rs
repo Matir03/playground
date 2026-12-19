@@ -8913,7 +8913,7 @@ impl Worker<'_> {
                     .fetch_add(u64::from(ed_vis), Relaxed);
                 self.c
                     .stbc_bypasses
-                    .fetch_add(t1.stats.core_pool_spell_tail_bypasses, Relaxed);
+                    .fetch_add(t1.root_spell_tail_bypasses(), Relaxed);
             }
             self.record_turn_skip_ex(t1, keep_pick.then_some(pick), decided_stopped)?;
             if self.cfg.anchor {

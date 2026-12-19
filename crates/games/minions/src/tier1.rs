@@ -8339,6 +8339,14 @@ impl Tier1 {
         (ed_cores, active_sum, visited_sum)
     }
 
+    /// Current root `CorePool` bounded spell-tail bypass count (`<= 4 * B`), for per-turn diagnostics.
+    #[inline]
+    pub fn root_spell_tail_bypasses(&self) -> u64 {
+        self.core_pool
+            .as_ref()
+            .map_or(0, |p| u64::from(p.spell_tail_bypasses))
+    }
+
     /// Whether `CorePool[C]` progressive parking/promotion is active at tier-1 node `t`.
     /// Whether `sink` (at root `t == 0`) is a `Stage::CardSettlement` (`smut`) or
     /// `Stage::EndDurations` (`emut` / `amut`) sibling of one of the top-4 root children/cores
@@ -8350,10 +8358,6 @@ impl Tier1 {
         };
         let include_cs = self.params.spell_settle_mutant || self.params.amut;
         let include_ed = self.params.end_dur_mutant || self.params.amut;
-        let (sink_ancs, n_sink) = l.spell_tail_ancestors(sink, include_cs, include_ed);
-        if n_sink == 0 {
-            return false;
-        }
         let cap = self.params.spell_tail_bypass_cap;
         if cap > 0 {
             let root_wide_cap = cap.saturating_mul(4);
@@ -8364,31 +8368,57 @@ impl Tier1 {
             if !top4.iter().any(|&(ck, dn, _)| dn >= 4 && ck == core_key) {
                 return false;
             }
-            let mut anc_counts = [0u32; 8];
-            for &c in &self.nodes[0].children {
-                let cn = &self.nodes[c as usize];
-                if cn.core_key != core_key || cn.sink == NONE || cn.sink == sink {
-                    continue;
-                }
-                let (c_ancs, n_c) = l.spell_tail_ancestors(cn.sink, include_cs, include_ed);
-                for i in 0..n_sink {
-                    if c_ancs[..n_c].contains(&sink_ancs[i]) {
-                        anc_counts[i] += 1;
+            let (sink_ancs, n_sink) =
+                l.spell_tail_ancestors_with_branch(sink, include_cs, include_ed);
+            if n_sink == 0 {
+                return false;
+            }
+            // Locate the deepest (smallest `i`) spell-tail ancestor `(u_i, branch_i)` of `sink`
+            // visited by `>= 1` active root child of `core_key`, and count distinct outgoing
+            // branches taken out of `u_i` (so downstream `CardSettlement` siblings sharing the
+            // same outgoing `EndDurations` branch do not starve upstream `EndDurations` slots).
+            for &(u_i, branch_i) in &sink_ancs[..n_sink] {
+                let mut branches = [NONE; 16];
+                let mut n_br = 0usize;
+                let mut overflow = false;
+                let mut same_branch = false;
+                for &c in &self.nodes[0].children {
+                    let cn = &self.nodes[c as usize];
+                    if cn.core_key != core_key || cn.sink == NONE || cn.sink == sink {
+                        continue;
+                    }
+                    let (c_ancs, n_c) =
+                        l.spell_tail_ancestors_with_branch(cn.sink, include_cs, include_ed);
+                    if let Some(&(_, br_c)) = c_ancs[..n_c].iter().find(|&&(au, _)| au == u_i) {
+                        if br_c == branch_i {
+                            same_branch = true;
+                            break;
+                        }
+                        if !branches[..n_br].contains(&br_c) {
+                            if n_br < branches.len() {
+                                branches[n_br] = br_c;
+                                n_br += 1;
+                            } else {
+                                overflow = true;
+                                break;
+                            }
+                        }
                     }
                 }
-            }
-            let mut has_shared = false;
-            for &cnt in &anc_counts[..n_sink] {
-                if cnt > 0 {
-                    has_shared = true;
-                    // `cnt` includes the base root child; extra siblings sharing this ancestor
-                    // must be strictly `< cap` (`< B`).
-                    if cnt - 1 >= cap {
-                        return false;
-                    }
+                if same_branch {
+                    return false;
+                }
+                if n_br > 0 {
+                    // `n_br` counts distinct active branches out of `u_i` (1 base + `n_br - 1`
+                    // extra siblings). Admit iff `!overflow` and `n_br <= cap` (`n_br - 1 < B`).
+                    return !overflow && (n_br as u32) <= cap;
                 }
             }
-            return has_shared;
+            return false;
+        }
+        let (sink_ancs, n_sink) = l.spell_tail_ancestors(sink, include_cs, include_ed);
+        if n_sink == 0 {
+            return false;
         }
         // Legacy uncapped mode (`spell_tail_bypass_cap == 0`): top-4 root children by completed
         // visits (ties broken by Q for parent).
@@ -29128,15 +29158,16 @@ mod w46_wave46_tests {
         assert!(t1.should_bypass_spell_tail(0, sinks[2], ck, ORIGIN_MUTANT, u_ed));
         push_root_child(&mut t1, sinks[2], ck, 2, 1.0);
         t1.core_pool_or_insert(0).spell_tail_bypasses += 1;
-        // 2 existing extra siblings sharing `u_ed` -> 3rd sibling REJECTED (`!(2 < 2)`)!
+        // 2 existing extra distinct branches at `u_ed` -> 3rd ED sibling REJECTED (`!(2 < 2)`)!
         assert!(
             !t1.should_bypass_spell_tail(0, sinks[3], ck, ORIGIN_MUTANT, u_ed),
             "B=2 must cap per-ancestor bypass strictly at < 2 extra siblings"
         );
-        // `cs_sib_sink` also shares `u_ed` (which already has 2 extra siblings) -> REJECTED!
+        // `cs_sib_sink` diverges at `u_offer` (where only 1 branch `sinks[0]` exists), so it is
+        // NOT blocked by upstream `u_ed`'s 2 extra ED branches!
         assert!(
-            !t1.should_bypass_spell_tail(0, cs_sib_sink, ck, ORIGIN_MUTANT, u_offer),
-            "B=2 must not bypass past u_ed cap via CardSettlement child"
+            t1.should_bypass_spell_tail(0, cs_sib_sink, ck, ORIGIN_MUTANT, u_offer),
+            "B=2 must evaluate per-ancestor branch cap at deepest divergence ancestor u_offer"
         );
 
         // 5. Verify root-wide bypass cap `<= 4 * B = 8`:
@@ -29153,6 +29184,221 @@ mod w46_wave46_tests {
             !t1.should_bypass_spell_tail(0, sinks[1], ck_other, ORIGIN_MUTANT, u_ed),
             "8 == 4*B root-wide bypasses must strictly reject any 9th bypass"
         );
+    }
+
+    #[test]
+    fn b1_cs_siblings_do_not_starve_ed_bypass_slots() {
+        // Regression test for Carbon's #1944 finding: on a capped top-4 Core (`done_n >= 4`)
+        // with `c_0 = (ED=Done, Offer=A)` + `c_1 = (ED=Done, Offer=B)` already active,
+        // `stbc = 2, amut = 1` must STILL admit 2 distinct EndDurations mutations (`c_2, c_3`)
+        // yielding 3 distinct ED branches in `top2_core_ed_sibling_stats`, and park `c_4`!
+        let mut s = make_simple_offer_board(0xB144_0001);
+        s.cells = [0; NUM_CELLS];
+        s.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(7, 7) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[idx(5, 5) as usize] = encode_cell(1, Unit::SERPENT);
+        s.cells[idx(6, 5) as usize] = encode_cell(1, Unit::GHOST);
+        s.cells[idx(8, 0) as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[idx(7, 0) as usize] = encode_cell(1, Unit::ZOMBIE);
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.mana = 5;
+            let c = sp.cold_mut();
+            c.hands[0] = [0; NUM_SPELLS];
+            c.hands[0][SpellId::FreezeRay.index()] = 1;
+            c.offered = Some((SpellId::ManaWell, SpellId::Repeat));
+        }
+        s.prime_nw_hist();
+        let start = StepState::begin(&s, 0xB144_0002);
+        let mut lat = Lattice::new(start.clone()).unwrap();
+        lat.take_mode = true;
+
+        // Walk to `u_ed` (EndDurations).
+        let mut cur = 0u32;
+        for _ in 0..24 {
+            if !lat.nodes[cur as usize].prepared {
+                assert!(lat.prepare_for_test(cur).unwrap());
+            }
+            if !lat.nodes[cur as usize].expanded {
+                let nk = lat.nodes[cur as usize].kids.len();
+                lat.feed_expand(
+                    cur,
+                    &ExpandOut {
+                        logits: vec![0.0; nk],
+                        values: vec![0.5; nk],
+                        value: 0.5,
+                        energy: 0.0,
+                        trunk: None,
+                    },
+                );
+            }
+            if lat.nodes[cur as usize].stage == Stage::EndDurations {
+                break;
+            }
+            let stg = lat.nodes[cur as usize].stage;
+            let ki = match stg {
+                Stage::Fates => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == TARGET_STAY)
+                    .unwrap(),
+                Stage::CombatSpells => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == CS_DONE_CHOICE)
+                    .unwrap(),
+                Stage::PostCombatBoard => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == PCB_DONE_CHOICE)
+                    .or_else(|| lat.nodes[cur as usize].kids.iter().position(|k| !k.dead))
+                    .unwrap(),
+                _ => lat.nodes[cur as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead)
+                    .unwrap(),
+            };
+            cur = lat.child(cur, ki).unwrap();
+        }
+        let u_ed = cur;
+        assert_eq!(lat.nodes[u_ed as usize].stage, Stage::EndDurations);
+
+        let k_done = lat.nodes[u_ed as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.choice == END_DUR_DONE_CHOICE)
+            .expect("END_DUR_DONE_CHOICE");
+        let cast_kids: Vec<usize> = lat.nodes[u_ed as usize]
+            .kids
+            .iter()
+            .enumerate()
+            .filter_map(|(k, kid)| (!kid.dead && kid.choice != END_DUR_DONE_CHOICE).then_some(k))
+            .collect();
+        assert!(cast_kids.len() >= 3, "need >= 3 FreezeRay target kids");
+
+        let walk_ed_kid_to_offer = |lat: &mut Lattice, ed_k: usize| -> (u32, u32) {
+            let mut node = lat.child(u_ed, ed_k).unwrap();
+            let mut u_offer = None;
+            for _ in 0..16 {
+                if lat.nodes[node as usize].kind == Kind::Sink {
+                    break;
+                }
+                if !lat.nodes[node as usize].prepared {
+                    assert!(lat.prepare_for_test(node).unwrap());
+                }
+                let stg = lat.nodes[node as usize].stage;
+                let ki = match stg {
+                    Stage::EndDurations => lat.nodes[node as usize]
+                        .kids
+                        .iter()
+                        .position(|k| !k.dead && k.choice == END_DUR_DONE_CHOICE)
+                        .unwrap(),
+                    Stage::CardSettlement => {
+                        if u_offer.is_none()
+                            && lat.nodes[node as usize]
+                                .kids
+                                .iter()
+                                .filter(|k| !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE)
+                                .count()
+                                >= 2
+                        {
+                            u_offer = Some(node);
+                        }
+                        lat.nodes[node as usize]
+                            .kids
+                            .iter()
+                            .position(|k| !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE)
+                            .or_else(|| lat.nodes[node as usize].kids.iter().position(|k| !k.dead))
+                            .unwrap()
+                    }
+                    _ => lat.nodes[node as usize]
+                        .kids
+                        .iter()
+                        .position(|k| !k.dead)
+                        .unwrap(),
+                };
+                node = lat.child(node, ki).unwrap();
+            }
+            assert_eq!(lat.nodes[node as usize].kind, Kind::Sink);
+            (node, u_offer.expect("must visit S3_OFFER"))
+        };
+
+        // c_0 = (ED=Done, Offer=A), c_1 = (ED=Done, Offer=B)
+        let (c0_sink, u_offer_done) = walk_ed_kid_to_offer(&mut lat, k_done);
+        let k_offer_b = lat.nodes[u_offer_done as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.choice == SETTLE_PICK_OFFER_CHOICE && k.node != c0_sink)
+            .expect("Offer B kid");
+        let c1_sink = lat.child(u_offer_done, k_offer_b).unwrap();
+        assert_eq!(lat.nodes[c1_sink as usize].kind, Kind::Sink);
+
+        // c_2, c_3, c_4 = 3 distinct EndDurations mutations (`FreezeRay` on 3 distinct enemies)
+        let (c2_sink, _) = walk_ed_kid_to_offer(&mut lat, cast_kids[0]);
+        let (c3_sink, _) = walk_ed_kid_to_offer(&mut lat, cast_kids[1]);
+        let (c4_sink, _) = walk_ed_kid_to_offer(&mut lat, cast_kids[2]);
+
+        let ck = lat.sink_core_info(&[], c0_sink).core_key;
+        for &sk in &[c1_sink, c2_sink, c3_sink, c4_sink] {
+            assert_eq!(lat.sink_core_info(&[], sk).core_key, ck);
+        }
+
+        let mut params = T1Params {
+            core_pool: true,
+            core_pool_c: 0.0,
+            spell_tail_bypass_cap: 2,
+            amut: true,
+            ..Default::default()
+        };
+        params.quick = false;
+        let mut t1 = Tier1::new(start, params);
+        t1.nodes[0].lattice = Some(Box::new(lat));
+
+        let push_child = |t1: &mut Tier1, sink: u32, n: u32| {
+            let id = t1.nodes.len() as u32;
+            let mut ch = t1.nodes[0].clone_state_as_child(0, 0, 0);
+            ch.sink = sink;
+            ch.core_key = ck;
+            ch.n = n;
+            ch.w = 0.5 * f64::from(n);
+            ch.origin = ORIGIN_LATTICE;
+            t1.nodes.push(ch);
+            t1.nodes[0].children.push(id);
+        };
+
+        // Pre-populate c_0 = (ED=Done, Offer=A) and c_1 = (ED=Done, Offer=B) on top-4 Core (`done_n >= 4`).
+        push_child(&mut t1, c0_sink, 6);
+        push_child(&mut t1, c1_sink, 4);
+        assert_eq!(t1.root_spell_tail_bypasses(), 0);
+
+        // Both c_2 and c_3 MUST bypass CorePool (not starved by c_0 + c_1 sharing the ED=Done branch!).
+        assert!(
+            t1.should_bypass_spell_tail(0, c2_sink, ck, ORIGIN_MUTANT, u_ed),
+            "c_2 (1st ED mutation) must NOT be starved by CS siblings c_0 + c_1"
+        );
+        push_child(&mut t1, c2_sink, 3);
+        t1.core_pool_or_insert(0).spell_tail_bypasses += 1;
+
+        assert!(
+            t1.should_bypass_spell_tail(0, c3_sink, ck, ORIGIN_MUTANT, u_ed),
+            "c_3 (2nd ED mutation) must NOT be starved by CS siblings c_0 + c_1"
+        );
+        push_child(&mut t1, c3_sink, 3);
+        t1.core_pool_or_insert(0).spell_tail_bypasses += 1;
+        assert_eq!(t1.root_spell_tail_bypasses(), 2);
+
+        // c_4 (3rd ED mutation) MUST be parked (3 distinct ED branches already exist at `u_ed`).
+        assert!(
+            !t1.should_bypass_spell_tail(0, c4_sink, ck, ORIGIN_MUTANT, u_ed),
+            "c_4 (3rd ED mutation) must be parked once 1 base + 2 extra ED branches exist"
+        );
+
+        // Verify `top2_core_ed_sibling_stats` reports 1 Core with 3 distinct ED branches (both active and visited).
+        let (ed_cores, ed_act, ed_vis) = t1.top2_core_ed_sibling_stats();
+        assert_eq!(ed_cores, 1);
+        assert_eq!(ed_act, 3, "must count 3 distinct ED branches (deduping c_0 + c_1)");
+        assert_eq!(ed_vis, 3, "all 3 distinct ED branches have done_n >= 2");
     }
 
     #[test]

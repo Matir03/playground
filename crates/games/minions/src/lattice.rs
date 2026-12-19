@@ -31176,6 +31176,52 @@ impl Lattice {
         (out, n)
     }
 
+    /// Collect up to 8 `(ancestor, child_branch)` pairs along `parents[0]` from `sink` through
+    /// `Stage::CardSettlement` and/or `Stage::EndDurations` (`stbc` / `amut`), where
+    /// `child_branch` is the immediate child node taken out of `ancestor` toward `sink`
+    /// (`0` `.state()` reads, safe under `LATTICE_EVICT=3`).
+    pub(crate) fn spell_tail_ancestors_with_branch(
+        &self,
+        sink: u32,
+        include_cs: bool,
+        include_ed: bool,
+    ) -> ([(u32, u32); 8], usize) {
+        let mut out = [(NONE, NONE); 8];
+        let mut n = 0usize;
+        if !include_cs && !include_ed {
+            return (out, 0);
+        }
+        let max_hops = if include_ed { 8 } else { 6 };
+        let mut prev = sink;
+        let mut cur = self
+            .nodes
+            .get(sink as usize)
+            .and_then(|nd| nd.parents.first().map(|&(p, _)| p));
+        for _ in 0..max_hops {
+            let Some(u) = cur else {
+                break;
+            };
+            let un = &self.nodes[u as usize];
+            let keep = match un.stage {
+                Stage::CardSettlement => include_cs,
+                Stage::EndDurations => {
+                    if !include_ed {
+                        break;
+                    }
+                    true
+                }
+                _ => break,
+            };
+            if keep {
+                out[n] = (u, prev);
+                n += 1;
+            }
+            prev = u;
+            cur = un.parents.first().map(|&(p, _)| p);
+        }
+        (out, n)
+    }
+
     /// Whether mutant widening start node `wstart` originated from a `Stage::CardSettlement`
     /// (`smut`) or `Stage::EndDurations` (`emut`, including a materialized child of an
     /// `EndDurations` node) so `CorePool` bypasses parking its sibling behind its `core_key` twin.
