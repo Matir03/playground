@@ -2,63 +2,60 @@ import MinionsRealize.SpellPipelineComplete
 import MinionsRealize.SpellAlgorithmComplexity
 
 /-!
-# Wave 43: Deferred Start-of-Turn Playable 1-from-2 Offer (Zero Root Branching)
+# Wave 43 & N-Offer Generalization: Deferred Start-of-Turn Playable 1-from-`n` Offer (Zero Root Branching)
 
 Formal Lean 4 soundness, completeness, and exact step-counted complexity proofs for Wave 43's
-**Zero-Root-Branching Deferred Offer** architecture in `minions-engine`:
+**Zero-Root-Branching Deferred Offer** architecture in `minions-engine`, generalized from
+2-card `OfferPair` (`OfferIdx`, 2-bit `OfferMask`) to arbitrary `n`-card offer rows
+(`OfferRow n`, `n`-bit `OfferMaskN n`, matching Rust `OfferPool` / `offer_alive : u32` for `n ≤ 24`):
 
-1. **Section 1 — Wave 43 Offer Model & 2-Bit `OfferMask` (`offer_alive : u8`):**
-   - `OfferIdx` (`pickA` / `pickB`), `OfferPair` (`cardA`, `cardB`), `withOfferPick`.
-   - `OfferMask` (`aliveA`, `aliveB`) with exact bijection `toU8 : OfferMask → Fin 4` (`0b00..0b11`),
-     immediate `A == B` auto-collapse (`initOfferMask_collapse_eq`), monotone narrowing
-     (`narrowMask_submask`), `forcedIdx` (0 NN branching on `0b01`/`0b10`), and `needsNNBranch`
-     (NN choice ONLY when `0b11` survives to `CardSettlement`).
+1. **Section 1 — Offer Model, `OfferRow n`, `OfferMaskN n` (`offer_alive : u32`) & `n = 2` Specialization:**
+   - 2-card `OfferIdx` / `OfferPair` / `OfferMask` (`toU8 : OfferMask → Fin 4`) preserved for
+     backwards compatibility, plus exact `n = 2` specialization bridges.
+   - General `OfferRow (n : ℕ) := Fin n → SpellId` and `OfferMaskN (n : ℕ) := Fin n → Bool` with
+     exact bijection `OfferMaskN.toBits : OfferMaskN n → Fin (2 ^ n)` / `OfferMaskN.ofBits`,
+     canonical deduplication `OfferRow.canonIdx`, automatic duplicate-card collapse `initOfferMaskN`
+     (with `(initOfferMaskN r).popcount = (Finset.univ.image r).card`), `isSingleton`, `forcedIdx`,
+     `needsNNBranch`, and monotone `narrow`.
 
 2. **Section 2 — Operational Mid-Turn `PickSpell` Semantics & Canonical Move-#0 Commutation:**
-   - Models the exact Wave 43 game rule (`OfferTurnSt`, `OfferTurnAct`, `OfferExec`):
-     `PickSpell(idx)` is legal anytime during the turn while `offered = some (A, B)` (moving
-     `kept` into `hand` and `passed` into `passed`, setting `offered = none` without ending the
-     phase), and `EndPhase` requires `offered = none ∧ LegalEndTurn`.
-   - Proves exact hand-monotonicity & commutation (`fullExec_add_hand`) across ALL 46 spells and
-     non-spell actions.
-   - **Theorem 1 (`midTurn_pickSpell_iff_move0_pickSpell`):** A legal turn with `PickSpell(idx)` at
-     ANY position in the turn exists and reaches `s_end` **iff** the canonical `TurnSpec` move-#0
-     replay `[PickSpell(idx), m_1, ..., m_k]` is legal and reaches the exact same `s_end`
-     (and `pickA`/`pickB` are identical when `A == B`).
+   - Reuses `fullExec_add_hand` across ALL 46 spells and non-spell actions verbatim.
+   - Generalizes `passed` to the `(n - 1)`-card multiset
+     `OfferRow.passed (r : OfferRow n) (idx : Fin n) : Multiset SpellId := (Finset.univ.erase idx).val.map r`
+     (invariant under duplicate collapse: `r.passed (r.canonIdx idx) = r.passed idx`).
+   - **Theorem 1 (`midTurn_pickSpell_iff_move0_pickSpell` & `midTurn_pickSpell_iff_move0_pickSpell_N`):**
+     A legal turn with `PickSpell(idx)` at ANY position exists and reaches `s_end` **iff** the
+     canonical `TurnSpec` move-#0 replay `[PickSpell(idx), m_1, ..., m_k]` is legal and reaches
+     the exact same `s_end` with `s_end.passed = r.passed idx`.
 
-3. **Section 3 — Exact Spell-Count, `ManaWell`, `Repeat`, Cantrip/Non-Cantrip Discard Economy & `TurnSat` `pick_b` Equivalence:**
-   - Exact per-spell copy requirement `reqCopies` accounting for `Repeat` non-duration bounces
-     (`max ((casts s - bounced s) + discards s) (if 0 < casts s then 1 else 0)` — catching the
-     1-bounced-cast edge case where `casts = bounced = 1` still requires `1` copy in hand!).
-   - Exact non-truncating `ℤ` non-cantrip voluntary-discard headroom identity (`availNonCantrip_eq`),
-     handling cantrip vs non-cantrip offers, `ManaWell` offered vs in hand, and `Repeat`-bounced
-     offered cards (including bounce-then-discard).
-   - **Theorem 2 (`turnSat_pickB_iff_offer_feasible` & `turnSat_offer_clause_overhead_O1`):**
-     Exact `↔` equivalence between the `TurnSat` single-boolean-switch `pick_b` constraint system
-     and offer-hand feasibility under `h + {kept}`, with strictly `O(1)` clause overhead (`≤ 5`
-     offer-specific clauses regardless of board size or all 46 spells).
+3. **Section 3 — Exact Spell-Count, `ManaWell`, `Repeat`, Discard Economy & `TurnSat` `N`-Offer Equivalence:**
+   - Exact per-spell copy requirement `reqCopies` and non-truncating `ℤ` non-cantrip headroom
+     identity (`availNonCantrip_int_identity`, `availNonCantrip_int_identity_N`).
+   - Replaces single boolean `pickB : Bool` with selector `x : Fin n → Bool` (exactly-one,
+     `mask i = true`, duplicate symmetry, OR-of-slot-literals `offerSpellPicked` for duplicate spells).
+   - **Theorem 2 (`turnSat_pickB_iff_offer_feasible`, `turnSat_offerN_iff_feasible` &
+     `turnSat_offerN_clause_overhead`):** Exact `↔` equivalence with `O(d)` clause overhead where
+     `d ≤ min n 46` is the number of distinct SAT-relevant spells in `r` (sequential-counter
+     at-most-one `≤ 3d` + mask `≤ 1` + `d` count bounds + `1` headroom `≤ 4d + 1`; collapses to
+     `≤ 5` when `d ≤ 2`).
 
 4. **Section 4 — Deferred `offer_alive` 4-Stage Pipeline (`Combat -> PCB -> EndDurations -> CardSettlement`):**
-   - Exact monotone narrowing of `offer_alive` across the 4 T2 stages (`offer_alive_monotone_narrowing`),
-     sound immediate pruning when `offer_alive == 0b00` (`prune_zero_mask_sound`).
-   - **Theorem 3 (`deferred_offer_exact_iff`):** Exact `↔` soundness and completeness of the
-     deferred `offer_alive` pipeline for any fixed declaration / move trace `[PickSpell(idx), m_1, ..., m_k]`.
-   - **Theorem 4 (`deferred_offer_pipeline6_dominance_complete`):** Lifting
-     `Minions.SpellPipelineComplete.pipeline_6stage_dominance_complete` to Wave 43 offers: every
-     legal Wave 43 operational turn (with `PickSpell` anywhere) is dominated by a valid 6-stage
-     deferred-offer realization reaching `CardSettlement` with its canonical bit alive (zero
-     premature pruning, and `idx` uniquely forced with zero NN branching whenever `m₃.isSingleton`).
+   - Monotone narrowing (`offer_alive_monotone_narrowing_N`), sound immediate pruning on empty
+     mask (`prune_zero_mask_sound_N`), zero NN branching on singleton `m3` (`cardSettlement_nn_branch_exact_N`).
+   - **Theorem 4 (`deferred_offer_pipeline6_dominance_complete_N` &
+     `legal_offer_turn_exists_iff_deferred_pipeline_admits_N`):** Lifting
+     `Minions.SpellPipelineComplete.pipeline_6stage_dominance_complete` to arbitrary `n`-card offers.
 
-5. **Section 5 — Zero-Wasted-Branching Theorem & Exact Step-Counted Complexity Bound (`StepM`):**
-   - Executable step-counted `evalStageDeferred` over `StepM` (`Minions.SpellAlgorithmComplexity.StepM`).
-   - Proves exactness (`evalStageDeferred_exact`) using hand-monotonicity, `0` work on dead mask,
-     `1x` work on singleton mask / `A == B` / stage-irrelevant `{A, B}` / base-feasible single-relevant
-     offer, and `≤ 2x` stage-local check work unconditionally (`evalStageDeferred_steps_le_two`).
-   - **Theorem 5 (`deferred_tree_zero_root_branching`):** Exact search-tree node & check-cost
-     comparison against naive root splitting: **0 root branching** (`1x` vs `2x` root factor and
-     `1x` vs `2x` internal tree nodes across Combat/PCB/EndDurations), `1x` check work on every
-     stage where `{A, B}` don't conflict, and `≤ 2x` stage-local check only when both `A` and `B`
-     belong to that stage's spell class.
+5. **Section 5 — Zero-Wasted-Branching Theorem & Mandatory `baseCheck`-First Short-Circuit (`StepM`):**
+   - Executable step-counted `evalStageDeferred_N` over `StepM` mandating **`baseCheck` FIRST
+     whenever `popcount m ≥ 2` (for any `k_rel ≥ 1`)**: if `baseCheck == true`, hand-monotonicity
+     (`enabled_add_hand` / `fullExec_add_hand`) proves all alive bits survive in **1 solver call**
+     (`1x` work for ANY `n`); per-offer checks run *only* when `baseCheck == false` (worst-case
+     `≤ 1 + k_rel` checks).
+   - **Theorem 5 (`deferred_tree_zero_root_branching_N`):** Exact search-tree node & check-cost
+     comparison against naive root splitting for arbitrary `n`-card rows (`0` root branching,
+     `d×` fewer internal pre-settlement nodes, `1x` work on every base-feasible or stage-irrelevant
+     node).
    - Exact `decide`-verified taxonomy counts over all `46 × 46 = 2116` real `SpellId` offer pairs.
 
 All theorems are proved with zero `sorry`, zero `admit`, zero `native_decide`, and only the
@@ -280,6 +277,471 @@ theorem OfferMask.nonempty_cases (m : OfferMask) (h : m.nonempty = true) :
     (∃ idx, m.forcedIdx = some idx) ∨ m = OfferMask.both := by
   rcases m with ⟨a, b⟩
   cases a <;> cases b <;> simp [OfferMask.nonempty, OfferMask.forcedIdx, OfferMask.both] at h ⊢
+
+/-! ### Generalized `n`-Card Offer Row (`OfferRow n`) & `n`-Bit Mask (`OfferMaskN n`) -/
+
+/-- Start-of-turn 1-from-`n` spell offer row (`B + 1 + k` cards; `n ≤ 24` in Rust `OfferPool`). -/
+abbrev OfferRow (n : ℕ) := Fin n → SpellId
+
+/-- `n`-bit `offer_alive` mask (`offer_alive : u32` in Rust for `n ≤ 24`). -/
+abbrev OfferMaskN (n : ℕ) := Fin n → Bool
+
+/-- Card added to `hands[me]` when choosing slot `idx` from `r`. -/
+def OfferRow.kept {n : ℕ} (r : OfferRow n) (idx : Fin n) : SpellId := r idx
+
+/-- The `(n - 1)`-card multiset moved to `passed[me]` when choosing slot `idx` from `r`. -/
+def OfferRow.passed {n : ℕ} (r : OfferRow n) (idx : Fin n) : Multiset SpellId :=
+  (Finset.univ.erase idx).val.map r
+
+theorem OfferRow.passed_card {n : ℕ} (r : OfferRow n) (idx : Fin n) :
+    (r.passed idx).card = n - 1 := by
+  unfold OfferRow.passed
+  rw [Multiset.card_map, Finset.card_val, Finset.card_erase_of_mem (Finset.mem_univ idx),
+      Finset.card_univ, Fintype.card_fin]
+
+theorem OfferRow.cons_passed {n : ℕ} (r : OfferRow n) (idx : Fin n) :
+    r idx ::ₘ r.passed idx = (Finset.univ : Finset (Fin n)).val.map r := by
+  unfold OfferRow.passed
+  rw [← Multiset.map_cons]
+  congr 1
+  exact Multiset.cons_erase (Finset.mem_val.mpr (Finset.mem_univ idx))
+
+theorem OfferRow.passed_eq_of_kept_eq {n : ℕ} (r : OfferRow n) {i j : Fin n}
+    (hEq : r i = r j) : r.passed i = r.passed j := by
+  have hi := r.cons_passed i
+  have hj := r.cons_passed j
+  have hcomb : r i ::ₘ r.passed i = r i ::ₘ r.passed j := by
+    rw [hi, ← hj, hEq]
+  exact (Multiset.cons_inj_right (r i)).mp hcomb
+
+/-- Canonical index collapsing duplicate cards in `r`: smallest `j ≤ i` with `r j = r i`. -/
+def OfferRow.canonIdx {n : ℕ} (r : OfferRow n) (i : Fin n) : Fin n :=
+  (Finset.univ.filter (fun j : Fin n => r j = r i)).min' ⟨i, by simp⟩
+
+theorem OfferRow.kept_canonIdx {n : ℕ} (r : OfferRow n) (i : Fin n) :
+    r (r.canonIdx i) = r i := by
+  have hmem : r.canonIdx i ∈ Finset.univ.filter (fun j : Fin n => r j = r i) :=
+    Finset.min'_mem _ ⟨i, by simp⟩
+  exact (Finset.mem_filter.mp hmem).2
+
+theorem OfferRow.canonIdx_le {n : ℕ} (r : OfferRow n) (i : Fin n) :
+    r.canonIdx i ≤ i :=
+  Finset.min'_le _ i (by simp)
+
+theorem OfferRow.canonIdx_minimal {n : ℕ} (r : OfferRow n) (i : Fin n) :
+    ∀ j : Fin n, j < r.canonIdx i → r j ≠ r (r.canonIdx i) := by
+  intro j hlt hEq
+  rw [r.kept_canonIdx] at hEq
+  have hle : r.canonIdx i ≤ j := Finset.min'_le _ j (by simp [hEq])
+  exact not_lt_of_ge hle hlt
+
+theorem OfferRow.passed_canonIdx {n : ℕ} (r : OfferRow n) (i : Fin n) :
+    r.passed (r.canonIdx i) = r.passed i :=
+  r.passed_eq_of_kept_eq (r.kept_canonIdx i)
+
+theorem OfferRow.canonIdx_eq_of_kept_eq {n : ℕ} (r : OfferRow n) {i j : Fin n}
+    (hEq : r i = r j) : r.canonIdx i = r.canonIdx j := by
+  unfold OfferRow.canonIdx
+  simp only [hEq]
+
+/-- Board instance obtained by committing `PickSpell(idx)` at move #0 (`hands[me] + {r idx}`). -/
+def withOfferPickN {U E S H T : Type}
+    [Fintype U] [Fintype E] [Fintype S] [Fintype H] [Fintype T]
+    [DecidableEq U] [DecidableEq E] [DecidableEq S] [DecidableEq H] [DecidableEq T]
+    (I : FullTurnInst U E S H T) {n : ℕ} (r : OfferRow n) (idx : Fin n) :
+    FullTurnInst U E S H T :=
+  { I with initHand := r idx ::ₘ I.initHand }
+
+theorem withOfferPickN_eq_of_card_eq {U E S H T : Type}
+    [Fintype U] [Fintype E] [Fintype S] [Fintype H] [Fintype T]
+    [DecidableEq U] [DecidableEq E] [DecidableEq S] [DecidableEq H] [DecidableEq T]
+    (I : FullTurnInst U E S H T) {n : ℕ} (r : OfferRow n) {i j : Fin n} (hEq : r i = r j) :
+    withOfferPickN I r i = withOfferPickN I r j := by
+  simp [withOfferPickN, hEq]
+
+private theorem sum_pow2_lt (n : ℕ) (m : Fin n → Bool) :
+    (∑ i : Fin n, if m i then 2 ^ i.val else 0) < 2 ^ n := by
+  induction n with
+  | zero => simp
+  | succ k ih =>
+    rw [Fin.sum_univ_castSucc]
+    have hlt := ih (fun i => m i.castSucc)
+    simp only [Fin.val_castSucc, Fin.val_last]
+    have hlast : (if m (Fin.last k) then 2 ^ k else 0) ≤ 2 ^ k := by
+      split_ifs <;> simp
+    have hpow : 2 ^ (k + 1) = 2 ^ k + 2 ^ k := by ring
+    omega
+
+/-- Exact `n`-bit integer encoding matching Rust `offer_alive: u32` (`bit i` = slot `i` alive). -/
+def OfferMaskN.toBits {n : ℕ} (m : OfferMaskN n) : Fin (2 ^ n) :=
+  ⟨∑ i : Fin n, if m i then 2 ^ i.val else 0, sum_pow2_lt n m⟩
+
+/-- Inverse bit-decoding from `Fin (2 ^ n)` back to `OfferMaskN n`. -/
+def OfferMaskN.ofBits {n : ℕ} (x : Fin (2 ^ n)) : OfferMaskN n :=
+  fun i => decide ((x.val / 2 ^ i.val) % 2 = 1)
+
+private theorem div_pow2_add_mul_two_mod2 (a c d : ℕ) (hd : 0 < d) :
+    ((a + c * (2 * d)) / d) % 2 = (a / d) % 2 := by
+  have hmul : a + c * (2 * d) = a + (2 * c) * d := by ring
+  rw [hmul, Nat.add_mul_div_right _ _ hd]
+  omega
+
+private theorem pow2_split_of_lt {j k : ℕ} (hjk : j < k) :
+    ∃ c : ℕ, 2 ^ k = c * (2 * 2 ^ j) := by
+  refine ⟨2 ^ (k - 1 - j), ?_⟩
+  have hexp : k = (k - 1 - j) + (1 + j) := by omega
+  conv_lhs => rw [hexp, pow_add, pow_add, pow_one]
+
+private theorem ofBits_toBits_aux (n : ℕ) (m : Fin n → Bool) (i : Fin n) :
+    ((∑ j : Fin n, if m j then 2 ^ j.val else 0) / 2 ^ i.val) % 2 = 1 ↔ m i = true := by
+  induction n with
+  | zero => exact Fin.elim0 i
+  | succ k ih =>
+    rw [Fin.sum_univ_castSucc]
+    simp only [Fin.val_castSucc]
+    set mLo : Fin k → Bool := fun j => m j.castSucc
+    set sLo : ℕ := ∑ j : Fin k, if mLo j then 2 ^ j.val else 0
+    have hsLo : sLo < 2 ^ k := sum_pow2_lt k mLo
+    refine Fin.lastCases ?_ ?_ i
+    · simp only [Fin.val_last]
+      cases hlast : m (Fin.last k)
+      · simp only [Bool.false_eq_true, ↓reduceIte, add_zero]
+        change (sLo / 2 ^ k) % 2 = 1 ↔ False
+        rw [Nat.div_eq_of_lt hsLo]
+        simp
+      · simp only [↓reduceIte]
+        change ((sLo + 2 ^ k) / 2 ^ k) % 2 = 1 ↔ True
+        have hpos : 0 < 2 ^ k := Nat.two_pow_pos k
+        have hdiv : (sLo + 2 ^ k) / 2 ^ k = 1 := by
+          rw [Nat.add_div_right _ hpos, Nat.div_eq_of_lt hsLo]
+        rw [hdiv]
+        simp
+    · intro j
+      simp only [Fin.val_castSucc]
+      obtain ⟨c, hc⟩ := pow2_split_of_lt j.isLt
+      have hhi : (if m (Fin.last k) then 2 ^ (Fin.last k).val else 0) =
+          (if m (Fin.last k) then c else 0) * (2 * 2 ^ j.val) := by
+        simp only [Fin.val_last]
+        cases m (Fin.last k) <;> simp [hc]
+      change ((sLo + (if m (Fin.last k) then 2 ^ (Fin.last k).val else 0)) / 2 ^ j.val) % 2 = 1 ↔ mLo j = true
+      rw [hhi, div_pow2_add_mul_two_mod2 sLo _ (2 ^ j.val) (Nat.two_pow_pos j.val)]
+      exact ih mLo j
+
+theorem OfferMaskN.ofBits_toBits {n : ℕ} (m : OfferMaskN n) :
+    OfferMaskN.ofBits m.toBits = m := by
+  funext i
+  unfold OfferMaskN.ofBits OfferMaskN.toBits
+  dsimp only
+  cases hmi : m i with
+  | true =>
+    rw [decide_eq_true_eq]
+    exact (ofBits_toBits_aux n m i).mpr hmi
+  | false =>
+    rw [decide_eq_false_iff_not]
+    intro h
+    have ht := (ofBits_toBits_aux n m i).mp h
+    rw [hmi] at ht; cases ht
+
+private theorem toBits_ofBits_aux (n : ℕ) (v : ℕ) (hv : v < 2 ^ n) :
+    (∑ i : Fin n, if (v / 2 ^ i.val) % 2 = 1 then 2 ^ i.val else 0) = v := by
+  induction n generalizing v with
+  | zero =>
+    simp only [pow_zero] at hv
+    simp [show v = 0 by omega]
+  | succ k ih =>
+    rw [Fin.sum_univ_castSucc]
+    simp only [Fin.val_castSucc, Fin.val_last]
+    set q := v / 2 ^ k
+    set rem := v % 2 ^ k
+    have hpow : 2 ^ (k + 1) = 2 * 2 ^ k := by ring
+    have hpos : 0 < 2 ^ k := Nat.two_pow_pos k
+    have hrem : rem < 2 ^ k := Nat.mod_lt v hpos
+    have hq : q < 2 := by
+      have : v < 2 * 2 ^ k := by omega
+      exact (Nat.div_lt_iff_lt_mul hpos).mpr (by omega)
+    have hv_eq : v = rem + q * 2 ^ k := by
+      have hdm := Nat.div_add_mod v (2 ^ k)
+      dsimp only [q, rem]
+      linarith
+    have hlo : (∑ j : Fin k, if (v / 2 ^ j.val) % 2 = 1 then 2 ^ j.val else 0) =
+        (∑ j : Fin k, if (rem / 2 ^ j.val) % 2 = 1 then 2 ^ j.val else 0) := by
+      apply Finset.sum_congr rfl
+      intro j _
+      obtain ⟨c, hc⟩ := pow2_split_of_lt j.isLt
+      have hterm : v = rem + (q * c) * (2 * 2 ^ j.val) := by
+        calc v = rem + q * 2 ^ k := hv_eq
+          _ = rem + q * (c * (2 * 2 ^ j.val)) := by rw [hc]
+          _ = rem + (q * c) * (2 * 2 ^ j.val) := by ring
+      have hmod : (v / 2 ^ j.val) % 2 = (rem / 2 ^ j.val) % 2 := by
+        rw [hterm]
+        exact div_pow2_add_mul_two_mod2 rem (q * c) (2 ^ j.val) (Nat.two_pow_pos j.val)
+      simp only [hmod]
+    rw [hlo, ih rem hrem]
+    have hlast : (if q % 2 = 1 then 2 ^ k else 0) = q * 2 ^ k := by
+      have hq01 : q = 0 ∨ q = 1 := by
+        generalize q = q' at hq
+        omega
+      rcases hq01 with h0 | h1
+      · simp [h0]
+      · simp [h1]
+    change rem + (if q % 2 = 1 then 2 ^ k else 0) = v
+    rw [hlast]
+    omega
+
+theorem OfferMaskN.toBits_ofBits {n : ℕ} (x : Fin (2 ^ n)) :
+    (OfferMaskN.ofBits x).toBits = x := by
+  apply Fin.ext
+  rcases x with ⟨v, hv⟩
+  unfold OfferMaskN.toBits OfferMaskN.ofBits
+  dsimp only
+  simpa only [decide_eq_true_eq] using toBits_ofBits_aux n v hv
+
+/-- Any `OfferMaskN n` with `n ≤ 24` fits strictly inside Rust `offer_alive: u32` (`< 2^24`). -/
+theorem OfferMaskN.toBits_lt_u24 {n : ℕ} (hn : n ≤ 24) (m : OfferMaskN n) :
+    m.toBits.val < 2 ^ 24 :=
+  lt_of_lt_of_le m.toBits.isLt (Nat.pow_le_pow_right (by omega) hn)
+
+/-- Empty `n`-bit mask (`0`, prune immediately). -/
+def OfferMaskN.zero {n : ℕ} : OfferMaskN n := fun _ => false
+
+/-- All-alive `n`-bit mask (`(1 << n) - 1`). -/
+def OfferMaskN.all {n : ℕ} : OfferMaskN n := fun _ => true
+
+/-- Singleton `n`-bit mask (`1 << idx`). -/
+def OfferMaskN.singleton {n : ℕ} (idx : Fin n) : OfferMaskN n :=
+  fun i => decide (i = idx)
+
+/-- Membership of slot `idx` in `OfferMaskN n`. -/
+def OfferMaskN.mem {n : ℕ} (m : OfferMaskN n) (idx : Fin n) : Bool := m idx
+
+/-- Alive slot finset `{ i : Fin n | m i = true }`. -/
+def OfferMaskN.aliveSet {n : ℕ} (m : OfferMaskN n) : Finset (Fin n) :=
+  Finset.univ.filter (fun i => m i = true)
+
+/-- Exact bit-count (`0 .. n`). -/
+def OfferMaskN.popcount {n : ℕ} (m : OfferMaskN n) : ℕ := m.aliveSet.card
+
+/-- Non-emptiness (`offer_alive != 0`). -/
+def OfferMaskN.nonempty {n : ℕ} (m : OfferMaskN n) : Bool := decide (0 < m.popcount)
+
+/-- Exactly one bit alive: uniquely forces `idx` with zero NN branching. -/
+def OfferMaskN.isSingleton {n : ℕ} (m : OfferMaskN n) : Bool := decide (m.popcount = 1)
+
+/-- At least two bits alive: the ONLY case requiring an NN choice at `CardSettlement`. -/
+def OfferMaskN.needsNNBranch {n : ℕ} (m : OfferMaskN n) : Bool := decide (1 < m.popcount)
+
+/-- Unique forced offer choice when `m` is a singleton (`popcount == 1`). -/
+def OfferMaskN.forcedIdx {n : ℕ} (m : OfferMaskN n) : Option (Fin n) :=
+  if h : m.aliveSet.card = 1 then
+    some (m.aliveSet.min' (Finset.card_pos.mp (by omega)))
+  else
+    none
+
+/-- Bitwise submask ordering (`m₁ ⊆ m₂`, i.e. `m₁ & ~m₂ == 0`). -/
+def OfferMaskN.submask {n : ℕ} (m₁ m₂ : OfferMaskN n) : Prop :=
+  ∀ idx : Fin n, m₁ idx = true → m₂ idx = true
+
+/-- Bitwise intersection (`m₁ & m₂`). -/
+def OfferMaskN.inter {n : ℕ} (m₁ m₂ : OfferMaskN n) : OfferMaskN n :=
+  fun i => m₁ i && m₂ i
+
+/-- Exact stage narrowing given per-slot feasibility boolean `feas : Fin n → Bool`. -/
+def OfferMaskN.narrow {n : ℕ} (m : OfferMaskN n) (feas : Fin n → Bool) : OfferMaskN n :=
+  fun i => m i && feas i
+
+/-- Initial `offer_alive` mask at turn root for an `n`-card offer row `r`:
+bit `i` is alive iff `r i` is the first occurrence of that spell in `r`, automatically
+collapsing all duplicate cards in `r` to their unique canonical slot `r.canonIdx i`. -/
+def initOfferMaskN {n : ℕ} (r : OfferRow n) : OfferMaskN n :=
+  fun i => decide (∀ j : Fin n, j < i → r j ≠ r i)
+
+theorem initOfferMaskN_mem_canonIdx {n : ℕ} (r : OfferRow n) (i : Fin n) :
+    initOfferMaskN r (r.canonIdx i) = true := by
+  unfold initOfferMaskN
+  rw [decide_eq_true_eq]
+  exact r.canonIdx_minimal i
+
+theorem initOfferMaskN_duplicate_false {n : ℕ} (r : OfferRow n) {i j : Fin n}
+    (hlt : j < i) (hEq : r j = r i) : initOfferMaskN r i = false := by
+  unfold initOfferMaskN
+  rw [decide_eq_false_iff_not]
+  intro h
+  exact h j hlt hEq
+
+theorem initOfferMaskN_popcount_eq_distinct {n : ℕ} (r : OfferRow n) :
+    (initOfferMaskN r).popcount = (Finset.univ.image r).card := by
+  unfold OfferMaskN.popcount OfferMaskN.aliveSet
+  set S := Finset.univ.filter (fun i : Fin n => initOfferMaskN r i = true)
+  have hinj : Set.InjOn r (S : Set (Fin n)) := by
+    intro i hi j hj hEq
+    have hi' : ∀ k : Fin n, k < i → r k ≠ r i := by
+      have := (Finset.mem_filter.mp hi).2
+      simpa [initOfferMaskN] using this
+    have hj' : ∀ k : Fin n, k < j → r k ≠ r j := by
+      have := (Finset.mem_filter.mp hj).2
+      simpa [initOfferMaskN] using this
+    rcases lt_trichotomy i j with hlt | rfl | hgt
+    · exact absurd hEq (hj' i hlt)
+    · rfl
+    · exact absurd hEq.symm (hi' j hgt)
+  have himg : S.image r = Finset.univ.image r := by
+    ext s
+    simp only [Finset.mem_image, Finset.mem_univ, true_and]
+    constructor
+    · rintro ⟨i, _, rfl⟩; exact ⟨i, rfl⟩
+    · rintro ⟨i, rfl⟩
+      refine ⟨r.canonIdx i, ?_, r.kept_canonIdx i⟩
+      exact Finset.mem_filter.mpr ⟨Finset.mem_univ _, initOfferMaskN_mem_canonIdx r i⟩
+  rw [← himg, Finset.card_image_of_injOn hinj]
+
+theorem initOfferMaskN_collapse_all_eq {n : ℕ} (hn : 0 < n) (r : OfferRow n)
+    (hAll : ∀ i j : Fin n, r i = r j) :
+    initOfferMaskN r = OfferMaskN.singleton ⟨0, hn⟩ ∧ (initOfferMaskN r).isSingleton = true := by
+  have hmask : initOfferMaskN r = OfferMaskN.singleton ⟨0, hn⟩ := by
+    funext i
+    unfold initOfferMaskN OfferMaskN.singleton
+    by_cases h0 : i = ⟨0, hn⟩
+    · subst h0
+      simp only [decide_true, decide_eq_true_eq]
+      intro j hlt
+      exact absurd hlt (Nat.not_lt_zero j.val)
+    · have hpos : (⟨0, hn⟩ : Fin n) < i := by
+        change 0 < i.val
+        have : i.val ≠ 0 := fun hv => h0 (Fin.ext hv)
+        omega
+      simp only [h0, decide_false, decide_eq_false_iff_not]
+      intro h
+      exact h ⟨0, hn⟩ hpos (hAll ⟨0, hn⟩ i)
+  refine ⟨hmask, ?_⟩
+  rw [hmask]
+  unfold OfferMaskN.isSingleton OfferMaskN.popcount OfferMaskN.aliveSet OfferMaskN.singleton
+  have hfilt : Finset.univ.filter (fun i : Fin n => decide (i = ⟨0, hn⟩) = true) = {⟨0, hn⟩} := by
+    ext i; simp
+  rw [hfilt]
+  simp
+
+theorem OfferMaskN.mem_narrow {n : ℕ} (m : OfferMaskN n) (feas : Fin n → Bool) (idx : Fin n) :
+    (m.narrow feas) idx = (m idx && feas idx) := rfl
+
+theorem OfferMaskN.narrow_submask {n : ℕ} (m : OfferMaskN n) (feas : Fin n → Bool) :
+    (m.narrow feas).submask m := by
+  intro idx h
+  rw [OfferMaskN.mem_narrow, Bool.and_eq_true] at h
+  exact h.1
+
+theorem OfferMaskN.submask_refl {n : ℕ} (m : OfferMaskN n) : m.submask m :=
+  fun _ h => h
+
+theorem OfferMaskN.submask_trans {n : ℕ} {m₁ m₂ m₃ : OfferMaskN n}
+    (h₁₂ : m₁.submask m₂) (h₂₃ : m₂.submask m₃) : m₁.submask m₃ :=
+  fun idx h => h₂₃ idx (h₁₂ idx h)
+
+theorem OfferMaskN.popcount_le_of_submask {n : ℕ} {m₁ m₂ : OfferMaskN n}
+    (hsub : m₁.submask m₂) : m₁.popcount ≤ m₂.popcount := by
+  apply Finset.card_le_card
+  intro i hi
+  simp only [OfferMaskN.aliveSet, Finset.mem_filter, Finset.mem_univ, true_and] at hi ⊢
+  exact hsub i hi
+
+theorem OfferMaskN.nonempty_iff {n : ℕ} (m : OfferMaskN n) :
+    m.nonempty = true ↔ ∃ idx : Fin n, m idx = true := by
+  unfold OfferMaskN.nonempty OfferMaskN.popcount OfferMaskN.aliveSet
+  rw [decide_eq_true_eq, Finset.card_pos]
+  constructor
+  · rintro ⟨i, hi⟩; exact ⟨i, (Finset.mem_filter.mp hi).2⟩
+  · rintro ⟨i, hi⟩; exact ⟨i, Finset.mem_filter.mpr ⟨Finset.mem_univ i, hi⟩⟩
+
+theorem OfferMaskN.nonempty_false_iff_zero {n : ℕ} (m : OfferMaskN n) :
+    m.nonempty = false ↔ m = OfferMaskN.zero := by
+  constructor
+  · intro h
+    funext i
+    cases hi : m i with
+    | false => rfl
+    | true =>
+      have hne := (OfferMaskN.nonempty_iff m).mpr ⟨i, hi⟩
+      rw [h] at hne; cases hne
+  · intro h; subst h
+    unfold OfferMaskN.nonempty OfferMaskN.popcount OfferMaskN.aliveSet OfferMaskN.zero
+    simp
+
+theorem OfferMaskN.forcedIdx_unique {n : ℕ} {m : OfferMaskN n} {idx : Fin n}
+    (h : m.forcedIdx = some idx) :
+    m idx = true ∧ ∀ idx' : Fin n, m idx' = true → idx' = idx := by
+  unfold OfferMaskN.forcedIdx at h
+  split_ifs at h with hcard
+  · injection h with hidx
+    subst hidx
+    have hmem : m.aliveSet.min' (Finset.card_pos.mp (by omega)) ∈ m.aliveSet :=
+      Finset.min'_mem _ _
+    refine ⟨(Finset.mem_filter.mp hmem).2, ?_⟩
+    intro idx' hi'
+    have hmem' : idx' ∈ m.aliveSet := Finset.mem_filter.mpr ⟨Finset.mem_univ _, hi'⟩
+    exact Finset.card_le_one.mp (le_of_eq hcard) idx' hmem' _ hmem
+
+theorem OfferMaskN.singleton_iff_forcedIdx {n : ℕ} (m : OfferMaskN n) :
+    m.isSingleton = true ↔ ∃ idx : Fin n, m.forcedIdx = some idx := by
+  unfold OfferMaskN.isSingleton OfferMaskN.popcount OfferMaskN.forcedIdx
+  by_cases hcard : m.aliveSet.card = 1
+  · simp [hcard]
+  · simp [hcard]
+
+theorem OfferMaskN.nonempty_cases {n : ℕ} (m : OfferMaskN n) (h : m.nonempty = true) :
+    (∃ idx : Fin n, m.forcedIdx = some idx) ∨ m.needsNNBranch = true := by
+  unfold OfferMaskN.nonempty at h
+  unfold OfferMaskN.needsNNBranch
+  rw [decide_eq_true_eq] at h
+  by_cases h1 : m.popcount = 1
+  · left
+    exact (OfferMaskN.singleton_iff_forcedIdx m).mp (by simp [OfferMaskN.isSingleton, h1])
+  · right
+    rw [decide_eq_true_eq]
+    omega
+
+/-! ### Clean `n = 2` Specialization Bridge (`OfferPair` ↔ `OfferRow 2`, `OfferMask` ↔ `OfferMaskN 2`) -/
+
+def OfferPair.toOfferRow (p : OfferPair) : OfferRow 2 :=
+  fun i => if i.val = 0 then p.cardA else p.cardB
+
+def OfferMask.toOfferMaskN (m : OfferMask) : OfferMaskN 2 :=
+  fun i => if i.val = 0 then m.aliveA else m.aliveB
+
+theorem OfferPair.toOfferRow_kept (p : OfferPair) (idx : OfferIdx) :
+    p.toOfferRow idx.toFin2 = p.kept idx := by
+  cases idx <;> rfl
+
+theorem OfferPair.toOfferRow_passed (p : OfferPair) (idx : OfferIdx) :
+    p.toOfferRow.passed idx.toFin2 = {p.passed idx} := by
+  have huniv : (Finset.univ : Finset (Fin 2)).val = ⟨0, by omega⟩ ::ₘ {⟨1, by omega⟩} := by decide
+  cases idx with
+  | pickA =>
+    have hcons := OfferRow.cons_passed p.toOfferRow OfferIdx.pickA.toFin2
+    rw [huniv] at hcons
+    simp only [Multiset.map_cons, Multiset.map_singleton, OfferPair.toOfferRow,
+               OfferIdx.toFin2, ↓reduceIte, Nat.one_ne_zero] at hcons
+    exact (Multiset.cons_inj_right p.cardA).mp hcons
+  | pickB =>
+    have hcons := OfferRow.cons_passed p.toOfferRow OfferIdx.pickB.toFin2
+    rw [huniv] at hcons
+    simp only [Multiset.map_cons, Multiset.map_singleton, OfferPair.toOfferRow,
+               OfferIdx.toFin2, ↓reduceIte, Nat.one_ne_zero] at hcons
+    have hswap : p.cardA ::ₘ ({p.cardB} : Multiset SpellId) = p.cardB ::ₘ ({p.cardA} : Multiset SpellId) :=
+      Multiset.cons_swap p.cardA p.cardB 0
+    rw [hswap] at hcons
+    exact (Multiset.cons_inj_right p.cardB).mp hcons
+
+theorem initOfferMaskN_toOfferRow (p : OfferPair) :
+    initOfferMaskN p.toOfferRow = (initOfferMask p).toOfferMaskN := by
+  funext i
+  fin_cases i
+  · simp [initOfferMaskN, initOfferMask, OfferMask.toOfferMaskN]
+  · simp [initOfferMaskN, initOfferMask, OfferMask.toOfferMaskN, OfferPair.toOfferRow]
+
+theorem OfferMaskN.toBits_toOfferMaskN (m : OfferMask) :
+    m.toOfferMaskN.toBits = m.toU8 := by
+  apply Fin.ext
+  rcases m with ⟨a, b⟩
+  cases a <;> cases b <;> rfl
 
 /-! ## Section 2: Operational Mid-Turn `PickSpell` Semantics & Canonical Move-#0 Commutation -/
 
@@ -809,6 +1271,176 @@ theorem move0_collapse_of_card_eq (I : FullTurnInst U E S H T) (p : OfferPair)
   | cons hen htl =>
     exact .cons hen (by simpa [offerApply, initOfferSt, hkept, hpass] using htl)
 
+/-! ### Generalized `n`-Card Operational Turn Semantics & Canonical Move-#0 Commutation -/
+
+/-- Generalized `n`-card offer turn state: full board/hand state plus `offered : Option (OfferRow n)`
+and the accumulated `passed` multiset (receiving the `(n - 1)` unchosen cards on `PickSpell`). -/
+@[ext]
+structure OfferTurnStN (n : ℕ) (U E S H T : Type) where
+  st : FullTurnSt U E S H T
+  offered : Option (OfferRow n)
+  passed : Multiset SpellId
+
+/-- Start-of-turn state with `offered = some r` and `passed = 0`. -/
+def initOfferStN (I : FullTurnInst U E S H T) {n : ℕ} (r : OfferRow n) :
+    OfferTurnStN n U E S H T where
+  st := initSt I
+  offered := some r
+  passed := 0
+
+/-- Generalized `n`-card operational action: any base turn action or `PickSpell { idx : Fin n }`. -/
+inductive OfferTurnActN (n : ℕ) (U E S H T : Type)
+  | base (a : FullAct U E S H T)
+  | pickSpell (idx : Fin n)
+
+/-- Exact `n`-card legality: `PickSpell(idx)` is legal anytime while `offered.is_some()`. -/
+def offerEnabledN (I : FullTurnInst U E S H T) {n : ℕ} (s : OfferTurnStN n U E S H T) :
+    OfferTurnActN n U E S H T → Prop
+  | .base a => SpellPipelineComplete.enabled I s.st a
+  | .pickSpell _ => s.offered.isSome = true
+
+/-- Exact `n`-card state update: `PickSpell(idx)` adds `r idx` to `hands[me]`, adds the
+`(n - 1)`-card multiset `r.passed idx` to `passed[me]`, and clears `offered = none`. -/
+def offerApplyN (I : FullTurnInst U E S H T) {n : ℕ} (s : OfferTurnStN n U E S H T) :
+    OfferTurnActN n U E S H T → OfferTurnStN n U E S H T
+  | .base a => { s with st := SpellPipelineComplete.apply I s.st a }
+  | .pickSpell idx =>
+      match s.offered with
+      | some r =>
+          { st := { s.st with hand := r idx ::ₘ s.st.hand }
+            offered := none
+            passed := r.passed idx + s.passed }
+      | none => s
+
+/-- Multi-step `n`-card operational execution. -/
+inductive OfferExecN (I : FullTurnInst U E S H T) {n : ℕ} :
+    OfferTurnStN n U E S H T → List (OfferTurnActN n U E S H T) → OfferTurnStN n U E S H T → Prop
+  | nil (s : OfferTurnStN n U E S H T) : OfferExecN I s [] s
+  | cons {s s_end : OfferTurnStN n U E S H T} {a : OfferTurnActN n U E S H T}
+      {tl : List (OfferTurnActN n U E S H T)} :
+      offerEnabledN I s a →
+      OfferExecN I (offerApplyN I s a) tl s_end →
+      OfferExecN I s (a :: tl) s_end
+
+/-- `EndPhase` precondition for an `n`-card offer turn: `offered = none` and settled mana. -/
+def LegalOfferEndTurnN {n : ℕ} (s : OfferTurnStN n U E S H T) : Prop :=
+  s.offered = none ∧ LegalEndTurn s.st
+
+theorem offerExecN_of_fullExec (I : FullTurnInst U E S H T) {n : ℕ}
+    {s₁ s₂ : FullTurnSt U E S H T} {acts : List (FullAct U E S H T)}
+    (off : Option (OfferRow n)) (pass : Multiset SpellId)
+    (hex : FullExec I s₁ acts s₂) :
+    OfferExecN I ⟨s₁, off, pass⟩ (acts.map .base) ⟨s₂, off, pass⟩ := by
+  induction hex with
+  | nil _ => exact .nil _
+  | cons hen _ ih => exact .cons hen ih
+
+theorem offerExecN_none_eq_fullExec (I : FullTurnInst U E S H T) {n : ℕ}
+    {s₁ s₂ : FullTurnSt U E S H T} {pass₁ pass₂ : Multiset SpellId}
+    {acts : List (OfferTurnActN n U E S H T)} {off₂ : Option (OfferRow n)}
+    (hex : OfferExecN I ⟨s₁, none, pass₁⟩ acts ⟨s₂, off₂, pass₂⟩) :
+    ∃ baseActs : List (FullAct U E S H T),
+      acts = baseActs.map .base ∧ off₂ = none ∧ pass₂ = pass₁ ∧ FullExec I s₁ baseActs s₂ := by
+  generalize hS1 : (⟨s₁, none, pass₁⟩ : OfferTurnStN n U E S H T) = st₁ at hex
+  generalize hS2 : (⟨s₂, off₂, pass₂⟩ : OfferTurnStN n U E S H T) = st₂ at hex
+  induction hex generalizing s₁ pass₁ with
+  | nil s =>
+    cases hS1; cases hS2
+    exact ⟨[], rfl, rfl, rfl, .nil _⟩
+  | @cons s _ a tl hen htl ih =>
+    subst hS1
+    cases a with
+    | pickSpell idx => simp [offerEnabledN] at hen
+    | base b =>
+      obtain ⟨baseActs, hmap, hoff, hpass, hfe⟩ := ih rfl hS2
+      exact ⟨b :: baseActs, by simp [hmap], hoff, hpass, .cons hen hfe⟩
+
+theorem offerExecN_split_pick (I : FullTurnInst U E S H T) {n : ℕ} (r : OfferRow n)
+    {s₁ s₂ : FullTurnSt U E S H T} {pass₁ pass₂ : Multiset SpellId}
+    {acts : List (OfferTurnActN n U E S H T)}
+    (hex : OfferExecN I ⟨s₁, some r, pass₁⟩ acts ⟨s₂, none, pass₂⟩) :
+    ∃ (idx : Fin n) (pre post : List (FullAct U E S H T)) (s_mid : FullTurnSt U E S H T),
+      acts = pre.map .base ++ [.pickSpell idx] ++ post.map .base ∧
+      FullExec I s₁ pre s_mid ∧
+      FullExec I { s_mid with hand := r idx ::ₘ s_mid.hand } post s₂ ∧
+      pass₂ = r.passed idx + pass₁ := by
+  generalize hS1 : (⟨s₁, some r, pass₁⟩ : OfferTurnStN n U E S H T) = st₁ at hex
+  generalize hS2 : (⟨s₂, none, pass₂⟩ : OfferTurnStN n U E S H T) = st₂ at hex
+  induction hex generalizing s₁ pass₁ with
+  | nil s =>
+    cases hS1; cases hS2
+  | @cons s _ a tl hen htl ih =>
+    subst hS1
+    cases a with
+    | pickSpell idx =>
+      subst hS2
+      simp only [offerApplyN] at htl
+      obtain ⟨post, hmap, _, hpass, hfe⟩ := offerExecN_none_eq_fullExec I htl
+      exact ⟨idx, [], post, s₁, by simp [hmap], .nil _, hfe, hpass⟩
+    | base b =>
+      obtain ⟨idx, pre, post, s_mid, hsplit, hpre, hpost, hpass⟩ := ih rfl hS2
+      exact ⟨idx, b :: pre, post, s_mid, by simp [hsplit], .cons hen hpre, hpost, hpass⟩
+
+/-- **Theorem 1N (`midTurn_pickSpell_iff_move0_pickSpell_N`)**:
+Reusing `fullExec_add_hand` verbatim: a legal `n`-card offer turn from `initOfferStN I r` with
+`PickSpell(idx)` occurring ANYWHERE before `EndPhase` exists and reaches `s_end` **if and only if**
+the canonical `TurnSpec` move-#0 replay `[.pickSpell idx] ++ baseActs.map .base` is legal and
+reaches the EXACT same `s_end` (with `s_end.passed = r.passed idx`, the `(n - 1)`-card multiset
+of unchosen offer cards). -/
+theorem midTurn_pickSpell_iff_move0_pickSpell_N (I : FullTurnInst U E S H T) {n : ℕ}
+    (r : OfferRow n) (s_end : OfferTurnStN n U E S H T) (hleg : LegalOfferEndTurnN s_end) :
+    (∃ acts, OfferExecN I (initOfferStN I r) acts s_end) ↔
+      ∃ (idx : Fin n) (baseActs : List (FullAct U E S H T)),
+        OfferExecN I (initOfferStN I r) (.pickSpell idx :: baseActs.map .base) s_end ∧
+        FullExec (withOfferPickN I r idx) (initSt (withOfferPickN I r idx)) baseActs s_end.st ∧
+        s_end.passed = r.passed idx := by
+  constructor
+  · rintro ⟨acts, hex⟩
+    rcases s_end with ⟨st_end, off_end, pass_end⟩
+    obtain ⟨rfl, _⟩ := hleg
+    obtain ⟨idx, pre, post, s_mid, _, hpre, hpost, hpass⟩ :=
+      offerExecN_split_pick I r hex
+    have hpre_add := fullExec_add_hand I {r idx} hpre
+    have hinit_eq : ({ initSt I with hand := (initSt I).hand + {r idx} } : FullTurnSt U E S H T) =
+        { initSt I with hand := r idx ::ₘ (initSt I).hand } := by
+      rw [add_comm, Multiset.singleton_add]
+    have hmid_eq : ({ s_mid with hand := s_mid.hand + {r idx} } : FullTurnSt U E S H T) =
+        { s_mid with hand := r idx ::ₘ s_mid.hand } := by
+      rw [add_comm, Multiset.singleton_add]
+    rw [hinit_eq, hmid_eq] at hpre_add
+    have hfull : FullExec I { initSt I with hand := r idx ::ₘ (initSt I).hand } (pre ++ post) st_end :=
+      fullExec_append hpre_add hpost
+    have hpass' : pass_end = r.passed idx := by simpa using hpass
+    refine ⟨idx, pre ++ post, ?_, ?_, hpass'⟩
+    · refine .cons (by simp [offerEnabledN, initOfferStN]) ?_
+      simp only [offerApplyN, initOfferStN, add_zero]
+      simpa [hpass'] using offerExecN_of_fullExec I none (r.passed idx) hfull
+    · have hst_eq : initSt (withOfferPickN I r idx) =
+          { initSt I with hand := r idx ::ₘ (initSt I).hand } := rfl
+      rw [hst_eq]
+      exact (fullExec_initHand_irrel I (r idx ::ₘ I.initHand)).mpr hfull
+  · rintro ⟨idx, baseActs, hex, _, _⟩
+    exact ⟨.pickSpell idx :: baseActs.map .base, hex⟩
+
+/-- Duplicate-card collapse for arbitrary `n`-card offer rows: whenever `r i = r j`, choosing
+slot `i` vs slot `j` at move #0 produces identical executions and identical `(n - 1)`-card
+`passed` multisets. -/
+theorem move0_collapse_of_row_eq (I : FullTurnInst U E S H T) {n : ℕ} (r : OfferRow n)
+    {i j : Fin n} (hEq : r i = r j) (baseActs : List (FullAct U E S H T))
+    (s_end : OfferTurnStN n U E S H T) :
+    OfferExecN I (initOfferStN I r) (.pickSpell i :: baseActs.map .base) s_end ↔
+      OfferExecN I (initOfferStN I r) (.pickSpell j :: baseActs.map .base) s_end := by
+  have hpass : r.passed i = r.passed j := r.passed_eq_of_kept_eq hEq
+  constructor <;> intro hex <;> cases hex with
+  | cons hen htl =>
+    exact .cons hen (by simpa [offerApplyN, initOfferStN, hEq, hpass] using htl)
+
+theorem move0_collapse_canonIdx (I : FullTurnInst U E S H T) {n : ℕ} (r : OfferRow n)
+    (idx : Fin n) (baseActs : List (FullAct U E S H T)) (s_end : OfferTurnStN n U E S H T) :
+    OfferExecN I (initOfferStN I r) (.pickSpell idx :: baseActs.map .base) s_end ↔
+      OfferExecN I (initOfferStN I r) (.pickSpell (r.canonIdx idx) :: baseActs.map .base) s_end :=
+  move0_collapse_of_row_eq I r (r.kept_canonIdx idx).symm baseActs s_end
+
 end Wave43Operational
 
 /-! ## Section 3: Exact Spell-Count, `ManaWell`, `Repeat`, Cantrip/Non-Cantrip Economy & `TurnSat` `pick_b` Equivalence -/
@@ -1164,6 +1796,368 @@ theorem turnSat_offer_clause_overhead_O1 (p : OfferPair) :
     turnSatOfferClauseCount p ≤ 5 := by
   unfold turnSatOfferClauseCount
   split_ifs <;> omega
+
+/-! ### Generalized `n`-Card `TurnSat` Encoding (`x : Fin n → Bool`, OR-of-Slot-Literals, `O(d)` Clauses) -/
+
+/-- Exact offer-augmented copy count of `s` in `h + {r idx}` for an `n`-card offer row `r`. -/
+def offerHandCountN (h : Multiset SpellId) {n : ℕ} (r : OfferRow n) (idx : Fin n)
+    (s : SpellId) : ℕ :=
+  h.count s + (if s = r idx then 1 else 0)
+
+theorem offerHandCountN_eq_count_cons (h : Multiset SpellId) {n : ℕ} (r : OfferRow n)
+    (idx : Fin n) (s : SpellId) :
+    offerHandCountN h r idx s = (r idx ::ₘ h).count s := by
+  unfold offerHandCountN
+  by_cases hs : s = r idx
+  · subst hs; simp [Multiset.count_cons_self]
+  · simp [hs, Multiset.count_cons_of_ne hs]
+
+/-- Direct feasibility of `pl` under hand `h + {r idx}` and initial mana `m₀`. -/
+def SpellPlan.FeasibleUnderN (pl : SpellPlan) (m₀ : ℤ) (h : Multiset SpellId)
+    {n : ℕ} (r : OfferRow n) (idx : Fin n) : Prop :=
+  pl.WellFormed ∧
+  (∀ s : SpellId, pl.reqCopies s ≤ offerHandCountN h r idx s) ∧
+  0 ≤ m₀ + (pl.cantripGain : ℤ) - (pl.effManaCost : ℤ) + (pl.discardGain : ℤ)
+
+/-- **Generalized exact non-truncating `ℤ` non-cantrip headroom identity (`n`-card row)**:
+for ANY `n` and ANY slot `idx : Fin n`, the remaining discardable non-cantrip cards after casts is
+`nonCantripHandCount h + 1[!(r idx).isCantrip] - nonCantripCastConsumed pl` in `ℤ`. -/
+theorem availNonCantrip_int_identity_N (h : Multiset SpellId) {n : ℕ} (r : OfferRow n)
+    (idx : Fin n) (pl : SpellPlan) (hcount : ∀ s, pl.castConsumed s ≤ offerHandCountN h r idx s) :
+    (∑ s : SpellId, if !s.isCantrip then ((offerHandCountN h r idx s - pl.castConsumed s : ℕ) : ℤ) else 0) =
+      (nonCantripHandCount h : ℤ) + (if !(r idx).isCantrip then (1 : ℤ) else 0) -
+        (pl.nonCantripCastConsumed : ℤ) := by
+  have h1 : (∑ s : SpellId, if !s.isCantrip then ((offerHandCountN h r idx s - pl.castConsumed s : ℕ) : ℤ) else 0) =
+      (∑ s : SpellId, if !s.isCantrip then ((offerHandCountN h r idx s : ℤ) - (pl.castConsumed s : ℤ)) else 0) := by
+    apply Finset.sum_congr rfl
+    intro s _
+    split_ifs
+    · exact Nat.cast_sub (hcount s)
+    · rfl
+  rw [h1]
+  have h2 : (∑ s : SpellId, if !s.isCantrip then ((offerHandCountN h r idx s : ℤ) - (pl.castConsumed s : ℤ)) else 0) =
+      (∑ s : SpellId, if !s.isCantrip then (offerHandCountN h r idx s : ℤ) else 0) -
+        (∑ s : SpellId, if !s.isCantrip then (pl.castConsumed s : ℤ) else 0) := by
+    rw [← Finset.sum_sub_distrib]
+    apply Finset.sum_congr rfl
+    intro s _
+    split_ifs <;> ring
+  rw [h2]
+  have h3 : (∑ s : SpellId, if !s.isCantrip then (offerHandCountN h r idx s : ℤ) else 0) =
+      (∑ s : SpellId, if !s.isCantrip then (h.count s : ℤ) else 0) +
+        (∑ s : SpellId, if !s.isCantrip then (if s = r idx then (1 : ℤ) else 0) else 0) := by
+    rw [← Finset.sum_add_distrib]
+    apply Finset.sum_congr rfl
+    intro s _
+    unfold offerHandCountN
+    split_ifs <;> push_cast <;> ring
+  rw [h3]
+  have h4 : (∑ s : SpellId, if !s.isCantrip then (if s = r idx then (1 : ℤ) else 0) else 0) =
+      if !(r idx).isCantrip then (1 : ℤ) else 0 := by
+    rw [Finset.sum_eq_single (r idx)]
+    · simp
+    · intro s _ hne; simp [hne]
+    · intro hnot; exact absurd (Finset.mem_univ _) hnot
+  rw [h4]
+  unfold nonCantripHandCount SpellPlan.nonCantripCastConsumed
+  push_cast
+  rfl
+
+/-- Exactly-one constraint on boolean selector `x : Fin n → Bool`. -/
+def isExactlyOne {n : ℕ} (x : Fin n → Bool) : Prop :=
+  (∑ i : Fin n, if x i then (1 : ℕ) else 0) = 1
+
+theorem isExactlyOne_iff {n : ℕ} (x : Fin n → Bool) :
+    isExactlyOne x ↔ ∃ idx : Fin n, ∀ i : Fin n, x i = decide (i = idx) := by
+  unfold isExactlyOne
+  constructor
+  · intro hsum
+    have hcard : (Finset.univ.filter (fun i : Fin n => x i = true)).card = 1 := by
+      rw [Finset.card_filter]
+      exact hsum
+    obtain ⟨idx, hfilt⟩ := Finset.card_eq_one.mp hcard
+    refine ⟨idx, fun i => ?_⟩
+    have hmem : i ∈ Finset.univ.filter (fun j : Fin n => x j = true) ↔ i = idx := by
+      rw [hfilt, Finset.mem_singleton]
+    simp only [Finset.mem_filter, Finset.mem_univ, true_and] at hmem
+    cases hxi : x i <;> simp [hxi] at hmem ⊢
+    · exact hmem
+    · exact hmem
+  · rintro ⟨idx, hx⟩
+    rw [Finset.sum_eq_single idx]
+    · simp [hx idx]
+    · intro i _ hne; simp [hx i, hne]
+    · intro hnot; exact absurd (Finset.mem_univ idx) hnot
+
+/-- OR-of-slot-literals for spell `s`: true iff some selected slot `i` holds spell `s`
+(models Rust `sat.rs` `t.or_var` over all alive offer slots holding `s`, cleanly handling
+duplicate cards in the offer row across combat, `Repeat`, and `ManaWell` pools). -/
+def offerSpellPicked {n : ℕ} (r : OfferRow n) (x : Fin n → Bool) (s : SpellId) : Bool :=
+  decide (∃ i : Fin n, r i = s ∧ x i = true)
+
+theorem offerSpellPicked_of_oneHot {n : ℕ} (r : OfferRow n) (x : Fin n → Bool) (idx : Fin n)
+    (hx : ∀ i : Fin n, x i = decide (i = idx)) (s : SpellId) :
+    offerSpellPicked r x s = decide (s = r idx) := by
+  unfold offerSpellPicked
+  by_cases hs : s = r idx
+  · subst hs
+    simp only [decide_true, decide_eq_true_eq]
+    exact ⟨idx, rfl, by simp [hx idx]⟩
+  · simp only [hs, decide_false, decide_eq_false_iff_not]
+    rintro ⟨i, hri, hxi⟩
+    rw [hx i, decide_eq_true_eq] at hxi
+    subst hxi
+    exact hs hri.symm
+
+theorem nonCantripDelta_of_oneHot {n : ℕ} (r : OfferRow n) (x : Fin n → Bool) (idx : Fin n)
+    (hx : ∀ i : Fin n, x i = decide (i = idx)) :
+    (∑ i : Fin n, if x i && !(r i).isCantrip then (1 : ℤ) else 0) =
+      if !(r idx).isCantrip then (1 : ℤ) else 0 := by
+  rw [Finset.sum_eq_single idx]
+  · simp [hx idx]
+  · intro i _ hne; simp [hx i, hne]
+  · intro hnot; exact absurd (Finset.mem_univ idx) hnot
+
+/-- **`TurnSat` Generalized `n`-Offer Constraint System (`x : Fin n → Bool`)**:
+- Exactly-one selector `isExactlyOne x`,
+- Alive-mask restriction `∀ i, x i = true → mask i = true`,
+- Duplicate symmetry breaking `∀ i j, j < i → r j = r i → x i = false`,
+- Base spells not in `r`: `reqNoDisc s ≤ h.count s` (0 offer clauses!),
+- Offered spells `s ∈ Finset.univ.image r`: `reqNoDisc s ≤ h.count s + 1[offerSpellPicked r x s]`
+  using OR-of-slot-literals `offerSpellPicked`,
+- Exact `ℤ` non-cantrip headroom inequality with `∑ i, 1[x i && !(r i).isCantrip]`. -/
+def TurnSatOfferNSat (m₀ : ℤ) (h : Multiset SpellId) {n : ℕ} (r : OfferRow n)
+    (mask : OfferMaskN n) (pl : SpellPlan) (x : Fin n → Bool) : Prop :=
+  let reqNoDisc : SpellId → ℕ := fun s => max (pl.castConsumed s) (if 0 < pl.casts s then 1 else 0)
+  pl.WellFormed ∧
+  (∀ s, pl.discards s = 0) ∧
+  isExactlyOne x ∧
+  (∀ i : Fin n, x i = true → mask i = true) ∧
+  (∀ i j : Fin n, j < i → r j = r i → x i = false) ∧
+  (∀ s : SpellId, (∀ i : Fin n, r i ≠ s) → reqNoDisc s ≤ h.count s) ∧
+  (∀ s ∈ Finset.univ.image r,
+      reqNoDisc s ≤ h.count s + (if offerSpellPicked r x s then 1 else 0)) ∧
+  0 ≤ m₀ + (pl.cantripGain : ℤ) - (pl.effManaCost : ℤ) +
+        ((nonCantripHandCount h : ℤ) +
+          (∑ i : Fin n, if x i && !(r i).isCantrip then (1 : ℤ) else 0) -
+          (pl.nonCantripCastConsumed : ℤ))
+
+/-- **Theorem 2N (`turnSat_offerN_iff_feasible`)**:
+For any `n`-card offer row `r`, mask `mask : OfferMaskN n`, cast/bounce plan `pl` (with
+`pl.discards = 0`), and selector `x : Fin n → Bool`, `TurnSatOfferNSat` holds **if and only if**
+`x` selects a unique canonical alive slot `idx : Fin n` (one-hot `x i = decide (i = idx)`,
+`mask idx = true`, `initOfferMaskN r idx = true`) for which there exists a valid non-cantrip
+voluntary-discard vector `d` making `{ pl with discards := d }` feasible under `h + {r idx}`. -/
+theorem turnSat_offerN_iff_feasible (m₀ : ℤ) (h : Multiset SpellId) {n : ℕ} (r : OfferRow n)
+    (mask : OfferMaskN n) (pl : SpellPlan) (hnoDisc : ∀ s, pl.discards s = 0)
+    (x : Fin n → Bool) :
+    TurnSatOfferNSat m₀ h r mask pl x ↔
+      ∃ idx : Fin n,
+        (∀ i : Fin n, x i = decide (i = idx)) ∧
+        mask idx = true ∧
+        initOfferMaskN r idx = true ∧
+        ∃ d : SpellId → ℕ, { pl with discards := d }.FeasibleUnderN m₀ h r idx := by
+  constructor
+  · rintro ⟨hwf, _, heo, hmask, hsym, hother, hoffer, hhead⟩
+    obtain ⟨idx, hx⟩ := (isExactlyOne_iff x).mp heo
+    have hmask_idx : mask idx = true := hmask idx (by simp [hx idx])
+    have hcanon_idx : initOfferMaskN r idx = true := by
+      unfold initOfferMaskN
+      rw [decide_eq_true_eq]
+      intro j hlt hEq
+      have hf := hsym idx j hlt hEq
+      rw [hx idx] at hf
+      simp at hf
+    have hall : ∀ s : SpellId,
+        max (pl.castConsumed s) (if 0 < pl.casts s then 1 else 0) ≤ offerHandCountN h r idx s := by
+      intro s
+      by_cases himg : s ∈ Finset.univ.image r
+      · have hs := hoffer s himg
+        rw [offerSpellPicked_of_oneHot r x idx hx s] at hs
+        simpa [offerHandCountN] using hs
+      · have hne_all : ∀ i : Fin n, r i ≠ s := by
+          intro i hri; exact himg (Finset.mem_image.mpr ⟨i, Finset.mem_univ i, hri⟩)
+        have hne_idx : s ≠ r idx := fun hEq => hne_all idx hEq.symm
+        simpa [offerHandCountN, hne_idx] using hother s hne_all
+    have hcastLe : ∀ s, pl.castConsumed s ≤ offerHandCountN h r idx s :=
+      fun s => le_trans (le_max_left _ _) (hall s)
+    rw [nonCantripDelta_of_oneHot r x idx hx] at hhead
+    have hid := availNonCantrip_int_identity_N h r idx pl hcastLe
+    let cap : SpellId → ℕ := fun s =>
+      if !s.isCantrip then offerHandCountN h r idx s - pl.castConsumed s else 0
+    have hcapSum : (∑ s : SpellId, cap s : ℤ) =
+        (nonCantripHandCount h : ℤ) + (if !(r idx).isCantrip then (1 : ℤ) else 0) -
+          (pl.nonCantripCastConsumed : ℤ) := by
+      rw [← hid]
+      apply Finset.sum_congr rfl
+      intro s _
+      dsimp only [cap]
+      split_ifs <;> simp
+    set debt : ℤ := -(m₀ + (pl.cantripGain : ℤ) - (pl.effManaCost : ℤ))
+    set need : ℕ := Int.toNat debt
+    have hneedLe : need ≤ ∑ s : SpellId, cap s := by
+      have hcapInt : ((∑ s : SpellId, cap s : ℕ) : ℤ) =
+          (nonCantripHandCount h : ℤ) + (if !(r idx).isCantrip then (1 : ℤ) else 0) -
+            (pl.nonCantripCastConsumed : ℤ) := by
+        simpa [Nat.cast_sum] using hcapSum
+      have hneedInt : (need : ℤ) ≤ ((∑ s : SpellId, cap s : ℕ) : ℤ) := by
+        rw [hcapInt]
+        have hcapNonneg : (0 : ℤ) ≤
+            (nonCantripHandCount h : ℤ) + (if !(r idx).isCantrip then (1 : ℤ) else 0) -
+              (pl.nonCantripCastConsumed : ℤ) := by
+          rw [← hcapInt]; exact Nat.cast_nonneg _
+        dsimp only [need, debt]
+        omega
+      exact_mod_cast hneedInt
+    obtain ⟨d, hdle, hdsum⟩ := exists_bounded_sum_le cap need hneedLe
+    refine ⟨idx, hx, hmask_idx, hcanon_idx, d, ?_, ?_, ?_⟩
+    · refine ⟨hwf.1, hwf.2.1, hwf.2.2.1, ?_, hwf.2.2.2.2⟩
+      intro s hds
+      have hcapPos : 0 < cap s := lt_of_lt_of_le hds (hdle s)
+      dsimp only [cap] at hcapPos
+      cases hc : s.isCantrip
+      · rfl
+      · simp [hc] at hcapPos
+    · intro s
+      unfold SpellPlan.reqCopies SpellPlan.netUsed
+      dsimp only
+      apply max_le
+      · have hle := hdle s
+        dsimp only [cap] at hle
+        have hc := hcastLe s
+        change pl.castConsumed s + d s ≤ offerHandCountN h r idx s
+        split_ifs at hle <;> omega
+      · exact le_trans (le_max_right _ _) (hall s)
+    · have hdg : ({ pl with discards := d } : SpellPlan).discardGain = need := hdsum
+      have hcg : ({ pl with discards := d } : SpellPlan).cantripGain = pl.cantripGain := rfl
+      have hmc : ({ pl with discards := d } : SpellPlan).effManaCost = pl.effManaCost := rfl
+      rw [hdg, hcg, hmc]
+      dsimp only [need, debt]
+      omega
+  · rintro ⟨idx, hx, hmask_idx, hcanon_idx, d, hwf_d, hreq_d, hmana_d⟩
+    have hwf : pl.WellFormed :=
+      ⟨hwf_d.1, hwf_d.2.1, hwf_d.2.2.1, fun s hs => by simp [hnoDisc s] at hs, hwf_d.2.2.2.2⟩
+    have heo : isExactlyOne x := (isExactlyOne_iff x).mpr ⟨idx, hx⟩
+    have hmask : ∀ i : Fin n, x i = true → mask i = true := by
+      intro i hxi
+      rw [hx i, decide_eq_true_eq] at hxi
+      subst hxi; exact hmask_idx
+    have hsym : ∀ i j : Fin n, j < i → r j = r i → x i = false := by
+      intro i j hlt hEq
+      rw [hx i]
+      by_cases hi : i = idx
+      · subst hi
+        have hmin : ∀ k : Fin n, k < i → r k ≠ r i := by
+          simpa [initOfferMaskN] using hcanon_idx
+        exact absurd hEq (hmin j hlt)
+      · simp [hi]
+    have hall : ∀ s : SpellId,
+        max (pl.castConsumed s) (if 0 < pl.casts s then 1 else 0) ≤ offerHandCountN h r idx s := by
+      intro s
+      have hle := hreq_d s
+      unfold SpellPlan.reqCopies SpellPlan.netUsed at hle
+      dsimp only at hle
+      exact le_trans (max_le_max (Nat.le_add_right _ _) le_rfl) hle
+    have hcastLe : ∀ s, pl.castConsumed s ≤ offerHandCountN h r idx s :=
+      fun s => le_trans (le_max_left _ _) (hall s)
+    have hdiscBound : ((∑ s : SpellId, d s : ℕ) : ℤ) ≤
+        (nonCantripHandCount h : ℤ) + (if !(r idx).isCantrip then (1 : ℤ) else 0) -
+          (pl.nonCantripCastConsumed : ℤ) := by
+      rw [← availNonCantrip_int_identity_N h r idx pl hcastLe, Nat.cast_sum]
+      apply Finset.sum_le_sum
+      intro s _
+      by_cases hds : 0 < d s
+      · have hnc : s.isCantrip = false := hwf_d.2.2.2.1 s hds
+        simp only [hnc, Bool.not_false, ↓reduceIte]
+        have hle := le_trans (le_max_left _ _) (hreq_d s)
+        have hle' : pl.castConsumed s + d s ≤ offerHandCountN h r idx s := hle
+        exact_mod_cast (show d s ≤ offerHandCountN h r idx s - pl.castConsumed s by omega)
+      · have hd0 : d s = 0 := by omega
+        rw [hd0]
+        split_ifs <;> simp
+    refine ⟨hwf, hnoDisc, heo, hmask, hsym, ?_, ?_, ?_⟩
+    · intro s hne_all
+      have hne_idx : s ≠ r idx := fun hEq => hne_all idx hEq.symm
+      simpa [offerHandCountN, hne_idx] using hall s
+    · intro s _
+      rw [offerSpellPicked_of_oneHot r x idx hx s]
+      simpa [offerHandCountN] using hall s
+    · rw [nonCantripDelta_of_oneHot r x idx hx]
+      have hdg : ({ pl with discards := d } : SpellPlan).discardGain = ∑ s : SpellId, d s := rfl
+      have hcg : ({ pl with discards := d } : SpellPlan).cantripGain = pl.cantripGain := rfl
+      have hmc : ({ pl with discards := d } : SpellPlan).effManaCost = pl.effManaCost := rfl
+      rw [hdg, hcg, hmc] at hmana_d
+      linarith
+
+/-- Existential corollary over selector `x : Fin n → Bool`. -/
+theorem turnSat_offerN_exists_iff_feasible (m₀ : ℤ) (h : Multiset SpellId) {n : ℕ}
+    (r : OfferRow n) (mask : OfferMaskN n) (pl : SpellPlan) (hnoDisc : ∀ s, pl.discards s = 0) :
+    (∃ x : Fin n → Bool, TurnSatOfferNSat m₀ h r mask pl x) ↔
+      ∃ idx : Fin n,
+        mask idx = true ∧
+        initOfferMaskN r idx = true ∧
+        ∃ d : SpellId → ℕ, { pl with discards := d }.FeasibleUnderN m₀ h r idx := by
+  constructor
+  · rintro ⟨x, hsat⟩
+    obtain ⟨idx, _, hm, hc, d, hfeas⟩ := (turnSat_offerN_iff_feasible m₀ h r mask pl hnoDisc x).mp hsat
+    exact ⟨idx, hm, hc, d, hfeas⟩
+  · rintro ⟨idx, hm, hc, d, hfeas⟩
+    refine ⟨fun i => decide (i = idx), ?_⟩
+    exact (turnSat_offerN_iff_feasible m₀ h r mask pl hnoDisc (fun i => decide (i = idx))).mpr
+      ⟨idx, fun _ => rfl, hm, hc, d, hfeas⟩
+
+/-- Distinct SAT-relevant spells present in offer row `r` (`d ≤ min n 46`). -/
+def distinctSatRelCount {n : ℕ} (r : OfferRow n) (satRel : SpellId → Bool) : ℕ :=
+  ((Finset.univ.image r).filter (fun s => satRel s = true)).card
+
+/-- At-most-one clause count over `d` distinct SAT-relevant offer literals
+(pairwise for `d ≤ 3`, Sinz sequential counter `3d - 4 ≤ 3d` for `d ≥ 4`). -/
+def amoClauseCount (d : ℕ) : ℕ :=
+  if d ≤ 1 then 0
+  else if d = 2 then 1
+  else if d = 3 then 3
+  else 3 * d - 4
+
+/-- Total offer-specific `TurnSat` clause overhead for an `n`-card offer row `r`:
+- sequential-counter / pairwise at-most-one (`amoClauseCount d ≤ 3d`),
+- offer-alive / at-least-one restriction (`1` if `0 < d`, else `0`),
+- `d` per-spell count bounds (one per distinct SAT-relevant spell in `r`),
+- `1` non-cantrip headroom delta term. -/
+def turnSatOfferNClauseCount {n : ℕ} (r : OfferRow n) (satRel : SpellId → Bool) : ℕ :=
+  let d := distinctSatRelCount r satRel
+  amoClauseCount d + (if 0 < d then 1 else 0) + d + 1
+
+/-- **O(d) Clause Overhead Bound (`turnSat_offerN_clause_overhead`)**:
+For any `n`-card offer row `r` and SAT-relevance predicate `satRel`, let
+`d = distinctSatRelCount r satRel` be the number of distinct SAT-relevant spells in `r`:
+1. `d ≤ n` and `d ≤ 46`,
+2. `amoClauseCount d ≤ 3 * d` (sequential counter / pairwise at-most-one),
+3. `turnSatOfferNClauseCount r satRel ≤ 4 * d + 1` (strictly `O(d) ⊆ O(n)`),
+4. Collapses to `≤ 5` whenever `d ≤ 2` (recovering `turnSat_offer_clause_overhead_O1`)! -/
+theorem turnSat_offerN_clause_overhead {n : ℕ} (r : OfferRow n) (satRel : SpellId → Bool) :
+    let d := distinctSatRelCount r satRel
+    d ≤ n ∧
+    d ≤ 46 ∧
+    amoClauseCount d ≤ 3 * d ∧
+    turnSatOfferNClauseCount r satRel ≤ 4 * d + 1 ∧
+    (d ≤ 2 → turnSatOfferNClauseCount r satRel ≤ 5) := by
+  dsimp only
+  set d := distinctSatRelCount r satRel
+  have hd_n : d ≤ n := by
+    calc d = ((Finset.univ.image r).filter (fun s => satRel s = true)).card := rfl
+      _ ≤ (Finset.univ.image r).card := Finset.card_filter_le _ _
+      _ ≤ (Finset.univ : Finset (Fin n)).card := Finset.card_image_le
+      _ = n := by rw [Finset.card_univ, Fintype.card_fin]
+  have hd_46 : d ≤ 46 := by
+    calc d ≤ (Finset.univ : Finset SpellId).card := Finset.card_le_univ _
+      _ = 46 := by rw [Finset.card_univ, spellId_card]
+  refine ⟨hd_n, hd_46, ?_, ?_, ?_⟩
+  · unfold amoClauseCount; split_ifs <;> omega
+  · change amoClauseCount d + (if 0 < d then 1 else 0) + d + 1 ≤ 4 * d + 1
+    unfold amoClauseCount; split_ifs <;> omega
+  · intro hd2
+    change amoClauseCount d + (if 0 < d then 1 else 0) + d + 1 ≤ 5
+    unfold amoClauseCount; split_ifs <;> omega
 
 end TurnSatEconomy
 
@@ -1573,6 +2567,386 @@ theorem legal_offer_turn_exists_iff_deferred_pipeline_admits (I : FullTurnInst U
 
 end OperationalBridge
 
+/-! ### Generalized `n`-Card Deferred `offer_alive` 4-Stage Pipeline -/
+
+section DeferredPipelineN
+
+/-- Abstract 4-stage T2 feasibility predicates (`Combat -> PCB -> EndDurations -> CardSettlement`)
+indexed by slot `idx : Fin n`. -/
+structure StageFeasPredsN (n : ℕ) (D1 D2 D3 D4 : Type*) where
+  combat : D1 → Fin n → Bool
+  pcb : D1 → D2 → Fin n → Bool
+  endDur : D1 → D2 → D3 → Fin n → Bool
+  settle : D1 → D2 → D3 → D4 → Fin n → Bool
+
+/-- Exact 4-stage deferred `n`-bit `offer_alive` mask progression. -/
+structure DeferredMaskTraceN (n : ℕ) where
+  m0 : OfferMaskN n
+  m1 : OfferMaskN n
+  m2 : OfferMaskN n
+  m3 : OfferMaskN n
+  m4 : OfferMaskN n
+
+/-- Compute the exact `n`-bit `offer_alive` mask trace for a 4-stage declaration `(d1, d2, d3, d4)`. -/
+def runDeferredMasksN {n : ℕ} {D1 D2 D3 D4 : Type*} (F : StageFeasPredsN n D1 D2 D3 D4)
+    (r : OfferRow n) (d1 : D1) (d2 : D2) (d3 : D3) (d4 : D4) : DeferredMaskTraceN n :=
+  let m0 := initOfferMaskN r
+  let m1 := m0.narrow (F.combat d1)
+  let m2 := m1.narrow (F.pcb d1 d2)
+  let m3 := m2.narrow (F.endDur d1 d2 d3)
+  let m4 := m3.narrow (F.settle d1 d2 d3 d4)
+  ⟨m0, m1, m2, m3, m4⟩
+
+/-- **Theorem 3aN (`offer_alive_monotone_narrowing_N`)**:
+`offer_alive : OfferMaskN n` narrows monotonically across
+`Root → Combat → PCB → EndDurations → CardSettlement`, and at EVERY stage `k`, slot `idx` is
+alive iff `idx` survived `initOfferMaskN r` and all stages `1..k`. -/
+theorem offer_alive_monotone_narrowing_N {n : ℕ} {D1 D2 D3 D4 : Type*}
+    (F : StageFeasPredsN n D1 D2 D3 D4) (r : OfferRow n) (d1 : D1) (d2 : D2) (d3 : D3) (d4 : D4) :
+    let tr := runDeferredMasksN F r d1 d2 d3 d4
+    tr.m4.submask tr.m3 ∧ tr.m3.submask tr.m2 ∧ tr.m2.submask tr.m1 ∧ tr.m1.submask tr.m0 ∧
+    (∀ idx : Fin n, tr.m1 idx = true ↔
+      initOfferMaskN r idx = true ∧ F.combat d1 idx = true) ∧
+    (∀ idx : Fin n, tr.m2 idx = true ↔
+      initOfferMaskN r idx = true ∧ F.combat d1 idx = true ∧ F.pcb d1 d2 idx = true) ∧
+    (∀ idx : Fin n, tr.m3 idx = true ↔
+      initOfferMaskN r idx = true ∧ F.combat d1 idx = true ∧ F.pcb d1 d2 idx = true ∧
+      F.endDur d1 d2 d3 idx = true) ∧
+    (∀ idx : Fin n, tr.m4 idx = true ↔
+      initOfferMaskN r idx = true ∧ F.combat d1 idx = true ∧ F.pcb d1 d2 idx = true ∧
+      F.endDur d1 d2 d3 idx = true ∧ F.settle d1 d2 d3 d4 idx = true) := by
+  dsimp only [runDeferredMasksN]
+  refine ⟨OfferMaskN.narrow_submask _ _, OfferMaskN.narrow_submask _ _,
+          OfferMaskN.narrow_submask _ _, OfferMaskN.narrow_submask _ _, ?_, ?_, ?_, ?_⟩
+  · intro idx; simp [OfferMaskN.mem_narrow]
+  · intro idx; simp [OfferMaskN.mem_narrow, and_assoc]
+  · intro idx; simp [OfferMaskN.mem_narrow, and_assoc]
+  · intro idx; simp [OfferMaskN.mem_narrow, and_assoc]
+
+/-- **Theorem 3bN (`prune_zero_mask_sound_N`)**:
+Pruning immediately whenever `offer_alive == 0` at ANY stage (`m1`, `m2`, or `m3`) is 100% sound
+for arbitrary `n`: no completion `(d2, d3, d4)` can ever revive a dead bit. -/
+theorem prune_zero_mask_sound_N {n : ℕ} {D1 D2 D3 D4 : Type*}
+    (F : StageFeasPredsN n D1 D2 D3 D4) (r : OfferRow n) (d1 : D1) (d2 : D2) (d3 : D3) (d4 : D4) :
+    let tr := runDeferredMasksN F r d1 d2 d3 d4
+    (tr.m1.nonempty = false → tr.m4 = OfferMaskN.zero) ∧
+    (tr.m2.nonempty = false → tr.m4 = OfferMaskN.zero) ∧
+    (tr.m3.nonempty = false → tr.m4 = OfferMaskN.zero) := by
+  have hmono := offer_alive_monotone_narrowing_N F r d1 d2 d3 d4
+  dsimp only at hmono ⊢
+  set tr := runDeferredMasksN F r d1 d2 d3 d4
+  have hzero_of_sub : ∀ {m : OfferMaskN n}, tr.m4.submask m → m.nonempty = false → tr.m4 = OfferMaskN.zero := by
+    intro m hsub hne
+    funext idx
+    cases h4 : tr.m4 idx with
+    | false => rfl
+    | true =>
+      have hm1 := (OfferMaskN.nonempty_iff m).mpr ⟨idx, hsub idx h4⟩
+      rw [hne] at hm1; cases hm1
+  refine ⟨hzero_of_sub (OfferMaskN.submask_trans hmono.1 (OfferMaskN.submask_trans hmono.2.1 hmono.2.2.1)),
+          hzero_of_sub (OfferMaskN.submask_trans hmono.1 hmono.2.1),
+          hzero_of_sub hmono.1⟩
+
+/-- **Theorem 3cN (`cardSettlement_nn_branch_exact_N`)**:
+At `CardSettlement` entry (mask `m3` after `Combat -> PCB -> EndDurations`):
+- If `m3.isSingleton = true` (`m3.forcedIdx = some idx`), `idx` is uniquely forced — ZERO NN
+  branching needed!
+- ONLY when `m3.needsNNBranch = true` (which forces `2 ≤ (Finset.univ.image r).card`, i.e. at
+  least 2 distinct spells in `r`) can multiple offer choices reach `CardSettlement`. -/
+theorem cardSettlement_nn_branch_exact_N {n : ℕ} {D1 D2 D3 D4 : Type*}
+    (F : StageFeasPredsN n D1 D2 D3 D4) (r : OfferRow n) (d1 : D1) (d2 : D2) (d3 : D3) (d4 : D4) :
+    let tr := runDeferredMasksN F r d1 d2 d3 d4
+    (∀ idx : Fin n, tr.m3.forcedIdx = some idx →
+      ∀ idx' : Fin n, tr.m4 idx' = true → idx' = idx) ∧
+    (tr.m3.needsNNBranch = true → 2 ≤ (Finset.univ.image r).card) := by
+  have hmono := offer_alive_monotone_narrowing_N F r d1 d2 d3 d4
+  dsimp only at hmono ⊢
+  set tr := runDeferredMasksN F r d1 d2 d3 d4
+  refine ⟨?_, ?_⟩
+  · intro idx hforced idx' hmem4
+    exact (OfferMaskN.forcedIdx_unique hforced).2 idx' (hmono.1 idx' hmem4)
+  · intro hnn
+    have hsub30 : tr.m3.submask tr.m0 :=
+      OfferMaskN.submask_trans hmono.2.1 (OfferMaskN.submask_trans hmono.2.2.1 hmono.2.2.2.1)
+    have hlt : 1 < tr.m3.popcount := by simpa [OfferMaskN.needsNNBranch] using hnn
+    have hle : tr.m3.popcount ≤ tr.m0.popcount := OfferMaskN.popcount_le_of_submask hsub30
+    have hm0 : tr.m0.popcount = (Finset.univ.image r).card := initOfferMaskN_popcount_eq_distinct r
+    omega
+
+section OperationalBridgeN
+
+variable {U E S H T : Type}
+variable [Fintype U] [Fintype E] [Fintype S] [Fintype H] [Fintype T]
+variable [DecidableEq U] [DecidableEq E] [DecidableEq S] [DecidableEq H] [DecidableEq T]
+
+/-- Noncomputable exact 4-stage feasibility predicates on `FullTurnInst` + `Pipeline6Decl` for
+arbitrary `n`-card offer rows `r : OfferRow n`. -/
+noncomputable def pipelineStagePredsN (I : FullTurnInst U E S H T) {n : ℕ} (r : OfferRow n) :
+    StageFeasPredsN n
+      ((E → EnemyFate) × Finset U × (Terrain4 → Option H))
+      (H → Option T)
+      (Stage5EndDurationsDecl E H)
+      Stage6SettlementDecl where
+  combat d1 idx :=
+    let I' := withOfferPickN I r idx
+    let (fates, C, terr3) := d1
+    @decide
+      (∃ (t_pre t_combat t_cspell : List (FullAct U E S H T))
+         (s1 s2 s3 : FullTurnSt U E S H T),
+        FullExec I' (initSt I') t_pre s1 ∧
+        FullExec I' s1 t_combat s2 ∧
+        FullExec I' s2 t_cspell s3 ∧
+        (t_pre = [] ∨ t_pre = [.castManaWell] ∨ t_pre = [.castRepeat, .castManaWell]) ∧
+        (∀ a ∈ t_combat, IsStage2CombatAct fates C a) ∧
+        (∀ a ∈ t_cspell, IsStage3CombatSpellAct a) ∧
+        s2.eFate = fates ∧ s3.eFate = fates ∧
+        CombatSplitInvariant I' C s2 ∧ CombatSplitInvariant I' C s3 ∧
+        s3.terrains = terr3)
+      (Classical.propDecidable _)
+  pcb d1 d2 idx :=
+    let I' := withOfferPickN I r idx
+    let (fates, C, terr3) := d1
+    @decide
+      (∃ (t_pre t_combat t_cspell t_pcb : List (FullAct U E S H T))
+         (s1 s2 s3 s4 : FullTurnSt U E S H T),
+        FullExec I' (initSt I') t_pre s1 ∧
+        FullExec I' s1 t_combat s2 ∧
+        FullExec I' s2 t_cspell s3 ∧
+        FullExec I' s3 t_pcb s4 ∧
+        (t_pre = [] ∨ t_pre = [.castManaWell] ∨ t_pre = [.castRepeat, .castManaWell]) ∧
+        (∀ a ∈ t_combat, IsStage2CombatAct fates C a) ∧
+        (∀ a ∈ t_cspell, IsStage3CombatSpellAct a) ∧
+        (∀ a ∈ t_pcb, IsStage4PCBAct a) ∧
+        Stage2CausallyMinimal I' s1 s2 s3 s4 t_combat t_cspell t_pcb ∧
+        s2.eFate = fates ∧ s3.eFate = fates ∧ s4.eFate = fates ∧
+        CombatSplitInvariant I' C s2 ∧ CombatSplitInvariant I' C s3 ∧
+        s3.terrains = terr3 ∧
+        (∀ h, friendlyHexType s4 h = d2 h))
+      (Classical.propDecidable _)
+  endDur d1 d2 d3 idx :=
+    let I' := withOfferPickN I r idx
+    let (fates, C, terr3) := d1
+    @decide
+      (∃ (t_pre t_combat t_cspell t_pcb t_end : List (FullAct U E S H T))
+         (s1 s2 s3 s4 s5 : FullTurnSt U E S H T),
+        FullExec I' (initSt I') t_pre s1 ∧
+        FullExec I' s1 t_combat s2 ∧
+        FullExec I' s2 t_cspell s3 ∧
+        FullExec I' s3 t_pcb s4 ∧
+        FullExec I' s4 t_end s5 ∧
+        (t_pre = [] ∨ t_pre = [.castManaWell] ∨ t_pre = [.castRepeat, .castManaWell]) ∧
+        (∀ a ∈ t_combat, IsStage2CombatAct fates C a) ∧
+        (∀ a ∈ t_cspell, IsStage3CombatSpellAct a) ∧
+        (∀ a ∈ t_pcb, IsStage4PCBAct a) ∧
+        (∀ a ∈ t_end, IsStage5EndDurAct a) ∧
+        Stage2CausallyMinimal I' s1 s2 s3 s4 t_combat t_cspell t_pcb ∧
+        s2.eFate = fates ∧ s3.eFate = fates ∧ s4.eFate = fates ∧ s5.eFate = fates ∧
+        CombatSplitInvariant I' C s2 ∧ CombatSplitInvariant I' C s3 ∧
+        s3.terrains = terr3 ∧
+        (∀ h, friendlyHexType s4 h = d2 h) ∧
+        (∀ h, friendlyHexType s5 h = d2 h) ∧
+        s5.terrains = d3.terrainsFinal ∧
+        s5.blockades = d3.blockades ∧
+        s5.oppManaDrains = d3.oppManaDrains ∧
+        s5.eDur = d3.eDur ∧
+        (∀ e, s5.eFate e = .keep → s5.ePos e = d3.ePosFinal e))
+      (Classical.propDecidable _)
+  settle d1 d2 d3 d4 idx :=
+    let I' := withOfferPickN I r idx
+    let D : Pipeline6Decl U E H T :=
+      { stage1_fates := d1.1
+        stage2_combatSet := d1.2.1
+        stage3_combatSpells_terrains := d1.2.2
+        stage4_postCombatBoard := d2
+        stage5_endDurations := d3
+        stage6_settlement := d4 }
+    @decide
+      (∃ (t_pre t_combat t_cspell t_pcb t_end t_settle : List (FullAct U E S H T))
+         (s1 s2 s3 s4 s5 s6 : FullTurnSt U E S H T),
+        Pipeline6Realizes I' D t_pre t_combat t_cspell t_pcb t_end t_settle s1 s2 s3 s4 s5 s6)
+      (Classical.propDecidable _)
+
+noncomputable def pipelineDeferredTraceN (I : FullTurnInst U E S H T) {n : ℕ} (r : OfferRow n)
+    (D : Pipeline6Decl U E H T) : DeferredMaskTraceN n :=
+  runDeferredMasksN (pipelineStagePredsN I r) r
+    (D.stage1_fates, D.stage2_combatSet, D.stage3_combatSpells_terrains)
+    D.stage4_postCombatBoard D.stage5_endDurations D.stage6_settlement
+
+/-- **Theorem 4aN (`deferred_pipeline_sound_and_exact_iff_N`)**:
+For ANY `n`-card offer row `r`, `Pipeline6Decl` `D`, and canonical slot `idx : Fin n`
+(`initOfferMaskN r idx = true`), the deferred 4-stage `offer_alive` pipeline reaches
+`CardSettlement` with bit `idx` alive (`tr.m4 idx = true`) **if and only if** `D` has a full
+legal 6-stage operational realization under `withOfferPickN I r idx`. -/
+theorem deferred_pipeline_sound_and_exact_iff_N (I : FullTurnInst U E S H T) {n : ℕ}
+    (r : OfferRow n) (D : Pipeline6Decl U E H T) (idx : Fin n)
+    (hinit : initOfferMaskN r idx = true) :
+    (pipelineDeferredTraceN I r D).m4 idx = true ↔
+      ∃ (t_pre t_combat t_cspell t_pcb t_end t_settle : List (FullAct U E S H T))
+        (s1 s2 s3 s4 s5 s6 : FullTurnSt U E S H T),
+        Pipeline6Realizes (withOfferPickN I r idx) D
+          t_pre t_combat t_cspell t_pcb t_end t_settle s1 s2 s3 s4 s5 s6 := by
+  have hmono := offer_alive_monotone_narrowing_N (pipelineStagePredsN I r) r
+    (D.stage1_fates, D.stage2_combatSet, D.stage3_combatSpells_terrains)
+    D.stage4_postCombatBoard D.stage5_endDurations D.stage6_settlement
+  dsimp only [pipelineDeferredTraceN] at hmono ⊢
+  rw [hmono.2.2.2.2.2.2.2 idx]
+  constructor
+  · rintro ⟨_, _, _, _, hset⟩
+    simpa [pipelineStagePredsN] using hset
+  · rintro ⟨t_pre, t_combat, t_cspell, t_pcb, t_end, t_settle, s1, s2, s3, s4, s5, s6, hreal⟩
+    obtain ⟨he1, he2, he3, he4, he5, he6,
+            hmwF, hmwT,
+            ha2, ha3, ha4, ha5,
+            hmin2,
+            hsetEq, hsetNC, hsetLen, hrepEq, hleg6,
+            hf2, hf3, hf4, hf5, hf6,
+            hcs2, hcs3, hterr3,
+            hft4, hft5, hft6,
+            hterr5, hblk5, hmd5, hedur5, hepos5, hfri6⟩ := hreal
+    have hpre_disj : t_pre = [] ∨ t_pre = [.castManaWell] ∨ t_pre = [.castRepeat, .castManaWell] := by
+      cases hmw : D.stage6_settlement.usedManaWell
+      · exact Or.inl (hmwF hmw)
+      · exact Or.inr (hmwT hmw)
+    refine ⟨hinit, ?_, ?_, ?_, ?_⟩
+    · simp only [pipelineStagePredsN, decide_eq_true_eq]
+      exact ⟨t_pre, t_combat, t_cspell, s1, s2, s3,
+             he1, he2, he3, hpre_disj, ha2, ha3, hf2, hf3, hcs2, hcs3, hterr3⟩
+    · simp only [pipelineStagePredsN, decide_eq_true_eq]
+      exact ⟨t_pre, t_combat, t_cspell, t_pcb, s1, s2, s3, s4,
+             he1, he2, he3, he4, hpre_disj, ha2, ha3, ha4, hmin2,
+             hf2, hf3, hf4, hcs2, hcs3, hterr3, hft4⟩
+    · simp only [pipelineStagePredsN, decide_eq_true_eq]
+      exact ⟨t_pre, t_combat, t_cspell, t_pcb, t_end, s1, s2, s3, s4, s5,
+             he1, he2, he3, he4, he5, hpre_disj, ha2, ha3, ha4, ha5, hmin2,
+             hf2, hf3, hf4, hf5, hcs2, hcs3, hterr3, hft4, hft5,
+             hterr5, hblk5, hmd5, hedur5, hepos5⟩
+    · simp only [pipelineStagePredsN, decide_eq_true_eq]
+      exact ⟨t_pre, t_combat, t_cspell, t_pcb, t_end, t_settle, s1, s2, s3, s4, s5, s6,
+             he1, he2, he3, he4, he5, he6,
+             hmwF, hmwT, ha2, ha3, ha4, ha5, hmin2,
+             hsetEq, hsetNC, hsetLen, hrepEq, hleg6,
+             hf2, hf3, hf4, hf5, hf6, hcs2, hcs3, hterr3,
+             hft4, hft5, hft6, hterr5, hblk5, hmd5, hedur5, hepos5, hfri6⟩
+
+/-- Soundness corollary for arbitrary `n`: any surviving `(D, idx)` at `CardSettlement`
+(`tr.m4 idx = true`) yields a legal canonical move-#0 operational turn reaching
+`⟨s6, none, r.passed idx⟩` with `LegalOfferEndTurnN`. -/
+theorem deferred_pipeline_sound_to_offerExec_N (I : FullTurnInst U E S H T) {n : ℕ}
+    (r : OfferRow n) (D : Pipeline6Decl U E H T) (idx : Fin n)
+    (hsurv : (pipelineDeferredTraceN I r D).m4 idx = true) :
+    ∃ (baseActs : List (FullAct U E S H T)) (s6 : FullTurnSt U E S H T),
+      OfferExecN I (initOfferStN I r) (.pickSpell idx :: baseActs.map .base) ⟨s6, none, r.passed idx⟩ ∧
+      LegalOfferEndTurnN (⟨s6, none, r.passed idx⟩ : OfferTurnStN n U E S H T) := by
+  have hmono := offer_alive_monotone_narrowing_N (pipelineStagePredsN I r) r
+    (D.stage1_fates, D.stage2_combatSet, D.stage3_combatSpells_terrains)
+    D.stage4_postCombatBoard D.stage5_endDurations D.stage6_settlement
+  have hinit : initOfferMaskN r idx = true := (hmono.2.2.2.2.2.2.2 idx).mp hsurv |>.1
+  obtain ⟨t_pre, t_combat, t_cspell, t_pcb, t_end, t_settle, s1, s2, s3, s4, s5, s6, hreal⟩ :=
+    (deferred_pipeline_sound_and_exact_iff_N I r D idx hinit).mp hsurv
+  let allActs := t_pre ++ t_combat ++ t_cspell ++ t_pcb ++ t_end ++ t_settle
+  have hfe' : FullExec (withOfferPickN I r idx) (initSt (withOfferPickN I r idx)) allActs s6 :=
+    fullExec_append
+      (fullExec_append
+        (fullExec_append
+          (fullExec_append
+            (fullExec_append hreal.1 hreal.2.1) hreal.2.2.1)
+          hreal.2.2.2.1)
+        hreal.2.2.2.2.1)
+      hreal.2.2.2.2.2.1
+  have hfe : FullExec I { initSt I with hand := r idx ::ₘ (initSt I).hand } allActs s6 :=
+    (fullExec_initHand_irrel I (r idx ::ₘ I.initHand)).mp hfe'
+  refine ⟨allActs, s6, ?_, ⟨rfl, hreal.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1⟩⟩
+  refine .cons (by simp [offerEnabledN, initOfferStN]) ?_
+  simpa [offerApplyN, initOfferStN, add_zero] using offerExecN_of_fullExec I none (r.passed idx) hfe
+
+/-- **Theorem 4bN (`deferred_offer_pipeline6_dominance_complete_N`)**:
+Full `n`-Offer Soundness + Dominance-Completeness lifting `pipeline_6stage_dominance_complete`:
+For **EVERY** legal `n`-card operational turn `acts` from `initOfferStN I r` to `s_end` with
+`LegalOfferEndTurnN s_end` (with `PickSpell` occurring ANYWHERE in the turn), there exist a
+canonical slot `idx' : Fin n` (`initOfferMaskN r idx' = true`), a `Pipeline6Decl` `D`, and a
+canonical move-#0 operational realization reaching `s6` such that:
+1. All 4 deferred masks `m1, m2, m3, m4` remain nonempty (`bit idx'` survives every stage — ZERO
+   premature pruning!),
+2. `OfferExecN I (initOfferStN I r) (.pickSpell idx' :: baseActs.map .base) ⟨s6, none, s_end.passed⟩`,
+3. `Dominates (eotSummary I s6) (eotSummary I s_end.st)`! -/
+theorem deferred_offer_pipeline6_dominance_complete_N (I : FullTurnInst U E S H T) {n : ℕ}
+    (r : OfferRow n) {acts : List (OfferTurnActN n U E S H T)} {s_end : OfferTurnStN n U E S H T}
+    (hex : OfferExecN I (initOfferStN I r) acts s_end)
+    (hleg : LegalOfferEndTurnN s_end) :
+    ∃ (idx' : Fin n) (D : Pipeline6Decl U E H T)
+      (baseActs : List (FullAct U E S H T)) (s6 : FullTurnSt U E S H T),
+      let tr := pipelineDeferredTraceN I r D
+      tr.m1.nonempty = true ∧ tr.m2.nonempty = true ∧ tr.m3.nonempty = true ∧
+      tr.m4 idx' = true ∧
+      OfferExecN I (initOfferStN I r) (.pickSpell idx' :: baseActs.map .base) ⟨s6, none, s_end.passed⟩ ∧
+      LegalOfferEndTurnN (⟨s6, none, s_end.passed⟩ : OfferTurnStN n U E S H T) ∧
+      Dominates (eotSummary I s6) (eotSummary I s_end.st) := by
+  obtain ⟨idx, origActs, _, hfull_orig, hpass_eq⟩ :=
+    (midTurn_pickSpell_iff_move0_pickSpell_N I r s_end hleg).mp ⟨acts, hex⟩
+  set idx' := r.canonIdx idx
+  have hinit' : initOfferMaskN r idx' = true := initOfferMaskN_mem_canonIdx r idx
+  have hinst_eq : withOfferPickN I r idx' = withOfferPickN I r idx := by
+    simp [withOfferPickN, idx', OfferRow.kept_canonIdx]
+  have hpass' : s_end.passed = r.passed idx' := by
+    rw [hpass_eq, OfferRow.passed_canonIdx]
+  rw [← hinst_eq] at hfull_orig
+  obtain ⟨D, t_pre, t_combat, t_cspell, t_pcb, t_end, t_settle, s1, s2, s3, s4, s5, s6, hreal, hdom⟩ :=
+    pipeline_6stage_dominance_complete (withOfferPickN I r idx') hfull_orig hleg.2
+  have hsurv : (pipelineDeferredTraceN I r D).m4 idx' = true :=
+    (deferred_pipeline_sound_and_exact_iff_N I r D idx' hinit').mpr
+      ⟨t_pre, t_combat, t_cspell, t_pcb, t_end, t_settle, s1, s2, s3, s4, s5, s6, hreal⟩
+  have hmono := offer_alive_monotone_narrowing_N (pipelineStagePredsN I r) r
+    (D.stage1_fates, D.stage2_combatSet, D.stage3_combatSpells_terrains)
+    D.stage4_postCombatBoard D.stage5_endDurations D.stage6_settlement
+  have hm3 : (pipelineDeferredTraceN I r D).m3.nonempty = true :=
+    (OfferMaskN.nonempty_iff _).mpr ⟨idx', hmono.1 idx' hsurv⟩
+  have hm2 : (pipelineDeferredTraceN I r D).m2.nonempty = true :=
+    (OfferMaskN.nonempty_iff _).mpr ⟨idx', hmono.2.1 idx' (hmono.1 idx' hsurv)⟩
+  have hm1 : (pipelineDeferredTraceN I r D).m1.nonempty = true :=
+    (OfferMaskN.nonempty_iff _).mpr ⟨idx', hmono.2.2.1 idx' (hmono.2.1 idx' (hmono.1 idx' hsurv))⟩
+  let allActs := t_pre ++ t_combat ++ t_cspell ++ t_pcb ++ t_end ++ t_settle
+  have hfe' : FullExec (withOfferPickN I r idx') (initSt (withOfferPickN I r idx')) allActs s6 :=
+    fullExec_append
+      (fullExec_append
+        (fullExec_append
+          (fullExec_append
+            (fullExec_append hreal.1 hreal.2.1) hreal.2.2.1)
+          hreal.2.2.2.1)
+        hreal.2.2.2.2.1)
+      hreal.2.2.2.2.2.1
+  have hfe : FullExec I { initSt I with hand := r idx' ::ₘ (initSt I).hand } allActs s6 :=
+    (fullExec_initHand_irrel I (r idx' ::ₘ I.initHand)).mp hfe'
+  have heot_eq : ∀ st, eotSummary (withOfferPickN I r idx') st = eotSummary I st := fun _ => rfl
+  rw [heot_eq, heot_eq] at hdom
+  refine ⟨idx', D, allActs, s6, hm1, hm2, hm3, hsurv, ?_, ⟨rfl, hreal.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1⟩, hdom⟩
+  refine .cons (by simp [offerEnabledN, initOfferStN]) ?_
+  rw [hpass']
+  simpa [offerApplyN, initOfferStN, add_zero] using offerExecN_of_fullExec I none (r.passed idx') hfe
+
+/-- Top-level soundness & completeness equivalence for arbitrary `n`-card offer rows. -/
+theorem legal_offer_turn_exists_iff_deferred_pipeline_admits_N (I : FullTurnInst U E S H T)
+    {n : ℕ} (r : OfferRow n) :
+    (∃ (idx : Fin n) (baseActs : List (FullAct U E S H T)) (s_end : OfferTurnStN n U E S H T),
+        OfferExecN I (initOfferStN I r) (.pickSpell idx :: baseActs.map .base) s_end ∧
+        LegalOfferEndTurnN s_end) ↔
+      (∃ (D : Pipeline6Decl U E H T) (idx' : Fin n),
+        let tr := pipelineDeferredTraceN I r D
+        tr.m1.nonempty = true ∧ tr.m2.nonempty = true ∧ tr.m3.nonempty = true ∧
+        tr.m4 idx' = true) := by
+  constructor
+  · rintro ⟨idx, baseActs, s_end, hex, hleg⟩
+    obtain ⟨idx', D, _, _, hm1, hm2, hm3, hsurv, _, _, _⟩ :=
+      deferred_offer_pipeline6_dominance_complete_N I r hex hleg
+    exact ⟨D, idx', hm1, hm2, hm3, hsurv⟩
+  · rintro ⟨D, idx', _, _, _, hsurv⟩
+    obtain ⟨baseActs, s6, hex, hleg⟩ :=
+      deferred_pipeline_sound_to_offerExec_N I r D idx' hsurv
+    exact ⟨idx', baseActs, ⟨s6, none, r.passed idx'⟩, hex, hleg⟩
+
+end OperationalBridgeN
+
+end DeferredPipelineN
+
 end DeferredPipeline
 
 /-! ## Section 5: Zero-Wasted-Branching Theorem & Exact Step-Counted Complexity (`StepM`) -/
@@ -1865,6 +3239,396 @@ theorem offer_pair_collapse_and_nonconflict_counts :
   · rw [card_pair_not_both (fun s => (spellStageRel s).combat), spellId_combat_rel_count]
   · rw [card_pair_not_both (fun s => (spellStageRel s).pcb), spellId_pcb_rel_count]
   · rw [card_pair_not_both (fun s => (spellStageRel s).endDur), spellId_endDur_rel_count]
+
+/-! ### Generalized `n`-Offer `evalStageDeferred_N` (Mandatory `baseCheck`-First Short-Circuit) & `deferred_tree_zero_root_branching_N` -/
+
+/-- Active stage-relevant slots in `m`: `k_rel = (aliveRelSet m rel).card`. -/
+def aliveRelSet {n : ℕ} (m : OfferMaskN n) (rel : Fin n → Bool) : Finset (Fin n) :=
+  Finset.univ.filter (fun i => m i && rel i)
+
+/-- Step-counted evaluation of `checkOffer i` restricted strictly to alive stage-relevant slots
+`i ∈ xs` with `m i && rel i = true`. -/
+def evalRelevantList {n : ℕ} (m : OfferMaskN n) (rel : Fin n → Bool)
+    (checkOffer : Fin n → StepM Bool) : List (Fin n) → StepM (OfferMaskN n)
+  | [] => StepM.pure OfferMaskN.zero
+  | i :: rest =>
+    if m i && rel i then
+      (checkOffer i).bind fun ok =>
+        (evalRelevantList m rel checkOffer rest).map fun acc =>
+          fun j => if j = i then ok else acc j
+    else
+      evalRelevantList m rel checkOffer rest
+
+theorem evalRelevantList_val {n : ℕ} (m : OfferMaskN n) (rel : Fin n → Bool)
+    (checkOffer : Fin n → StepM Bool) (xs : List (Fin n)) (j : Fin n) :
+    (evalRelevantList m rel checkOffer xs).val j =
+      if j ∈ xs ∧ m j = true ∧ rel j = true then (checkOffer j).val else false := by
+  induction xs with
+  | nil => simp [evalRelevantList, OfferMaskN.zero]
+  | cons i rest ih =>
+    unfold evalRelevantList
+    cases hir : (m i && rel i) with
+    | true =>
+      simp only [↓reduceIte]
+      dsimp only [StepM.bind, StepM.map]
+      by_cases hji : j = i
+      · subst hji
+        rw [Bool.and_eq_true] at hir
+        simp [hir.1, hir.2]
+      · simp only [hji, ↓reduceIte, List.mem_cons, false_or]
+        exact ih
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      rw [ih]
+      by_cases hji : j = i
+      · subst hji
+        have hnot : ¬(m j = true ∧ rel j = true) := by
+          rintro ⟨hm, hr⟩; simp [hm, hr] at hir
+        simp [hnot]
+      · simp [hji]
+
+theorem evalRelevantList_steps {n : ℕ} (m : OfferMaskN n) (rel : Fin n → Bool)
+    (checkOffer : Fin n → StepM Bool) (xs : List (Fin n)) (C : ℕ)
+    (hCOffer : ∀ i : Fin n, (checkOffer i).steps ≤ C) :
+    (evalRelevantList m rel checkOffer xs).steps ≤
+      (xs.filter (fun i => m i && rel i)).length * C := by
+  induction xs with
+  | nil => simp [evalRelevantList]
+  | cons i rest ih =>
+    unfold evalRelevantList
+    cases hir : (m i && rel i) with
+    | true =>
+      simp only [↓reduceIte]
+      dsimp only [StepM.bind, StepM.map]
+      simp only [List.filter_cons, hir, ↓reduceIte, List.length_cons]
+      have hi := hCOffer i
+      calc (checkOffer i).steps + (evalRelevantList m rel checkOffer rest).steps
+          ≤ C + (rest.filter (fun i => m i && rel i)).length * C := Nat.add_le_add hi ih
+        _ = ((rest.filter (fun i => m i && rel i)).length + 1) * C := by ring
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte, List.filter_cons, hir]
+      exact ih
+
+private theorem finRange_filter_length_eq_card {n : ℕ} (p : Fin n → Bool) :
+    ((List.finRange n).filter p).length = (Finset.univ.filter (fun i : Fin n => p i = true)).card := by
+  have hnd : ((List.finRange n).filter p).Nodup := (List.nodup_finRange n).filter p
+  have hset : ((List.finRange n).filter p).toFinset = Finset.univ.filter (fun i : Fin n => p i = true) := by
+    ext i
+    simp
+  rw [← hset, List.toFinset_card_of_nodup hnd]
+
+/-- **Executable `n`-Offer Stage Evaluator (`evalStageDeferred_N`) with Mandatory `baseCheck`-First Short-Circuit**:
+- `m = 0`: `0` solver calls (`0` steps).
+- `m.forcedIdx = some idx` (singleton mask, including all-duplicate rows): `1` solver call (`checkOffer idx`).
+- `popcount m ≥ 2` (for ANY `k_rel ≥ 0`, including `k_rel ≥ 1`!):
+  **ALWAYS runs `baseCheck` FIRST!**
+  - If `baseCheck == true` (~90% of nodes), hand-monotonicity (`enabled_add_hand`) proves **ALL
+    alive bits in `m` survive in 1 solver call (`1x` work for ANY `n`!)** — zero per-offer calls!
+  - Only when `baseCheck == false` do we evaluate `checkOffer i` on the `k_rel` alive relevant slots
+    (worst-case `≤ 1 + k_rel` calls; `0` extra calls when `k_rel = 0`). -/
+def evalStageDeferred_N {n : ℕ} (m : OfferMaskN n) (rel : Fin n → Bool)
+    (baseCheck : StepM Bool) (checkOffer : Fin n → StepM Bool) : StepM (OfferMaskN n) :=
+  if m.nonempty = false then
+    StepM.pure OfferMaskN.zero
+  else
+    match m.forcedIdx with
+    | some idx =>
+        (checkOffer idx).map fun ok => fun j => if j = idx then ok else false
+    | none =>
+        baseCheck.bind fun okBase =>
+          if okBase then StepM.pure m
+          else evalRelevantList m rel checkOffer (List.finRange n)
+
+/-- Operational hand-monotonicity justification (directly via `fullExec_add_hand` / `enabled_add_hand`):
+any base-hand execution prefix `acts` remains legally executable after adding ANY offer slot `r idx`
+to `I.initHand`! -/
+theorem base_prefix_feas_implies_offer {U E S H T : Type}
+    [Fintype U] [Fintype E] [Fintype S] [Fintype H] [Fintype T]
+    [DecidableEq U] [DecidableEq E] [DecidableEq S] [DecidableEq H] [DecidableEq T]
+    (I : FullTurnInst U E S H T) {n : ℕ} (r : OfferRow n) (idx : Fin n)
+    {acts : List (FullAct U E S H T)} {s₂ : FullTurnSt U E S H T}
+    (hex : FullExec I (initSt I) acts s₂) :
+    FullExec (withOfferPickN I r idx) (initSt (withOfferPickN I r idx)) acts
+      { s₂ with hand := r idx ::ₘ s₂.hand } := by
+  have hadd := fullExec_add_hand I {r idx} hex
+  have h1 : ({ initSt I with hand := (initSt I).hand + {r idx} } : FullTurnSt U E S H T) =
+      initSt (withOfferPickN I r idx) := by
+    change { initSt I with hand := (initSt I).hand + {r idx} } =
+      { initSt I with hand := r idx ::ₘ (initSt I).hand }
+    rw [add_comm, Multiset.singleton_add]
+  have h2 : ({ s₂ with hand := s₂.hand + {r idx} } : FullTurnSt U E S H T) =
+      { s₂ with hand := r idx ::ₘ s₂.hand } := by
+    rw [add_comm, Multiset.singleton_add]
+  rw [h1, h2] at hadd
+  exact (fullExec_initHand_irrel I (r idx ::ₘ I.initHand)).mpr hadd
+
+/-- **Exactness of `evalStageDeferred_N`**:
+Under hand-monotonicity (`baseCheck.val = true → ∀ i, (checkOffer i).val = true`, justified
+operationally by `enabled_add_hand` / `base_prefix_feas_implies_offer`) and stage-irrelevance
+(`rel i = false → (checkOffer i).val = baseCheck.val`), `evalStageDeferred_N` computes the EXACT
+narrowed `OfferMaskN n` (`m.narrow (fun i => (checkOffer i).val)`) for arbitrary `n`! -/
+theorem evalStageDeferred_N_exact {n : ℕ} (m : OfferMaskN n) (rel : Fin n → Bool)
+    (baseCheck : StepM Bool) (checkOffer : Fin n → StepM Bool)
+    (hmono : ∀ i : Fin n, baseCheck.val = true → (checkOffer i).val = true)
+    (hirrel : ∀ i : Fin n, rel i = false → (checkOffer i).val = baseCheck.val) :
+    (evalStageDeferred_N m rel baseCheck checkOffer).val =
+      m.narrow (fun i => (checkOffer i).val) := by
+  unfold evalStageDeferred_N
+  cases hne : m.nonempty with
+  | false =>
+    simp only [↓reduceIte]
+    have hm0 := (OfferMaskN.nonempty_false_iff_zero m).mp hne
+    funext j
+    simp [hm0, OfferMaskN.zero, OfferMaskN.narrow]
+  | true =>
+    simp only [Bool.true_eq_false, ↓reduceIte]
+    cases hforced : m.forcedIdx with
+    | some idx =>
+      dsimp only [StepM.map]
+      obtain ⟨hidx, huniq⟩ := OfferMaskN.forcedIdx_unique hforced
+      funext j
+      by_cases hji : j = idx
+      · subst hji; simp [OfferMaskN.narrow, hidx]
+      · have hmj : m j = false := by
+          cases hm : m j
+          · rfl
+          · exact absurd (huniq j hm) hji
+        simp [OfferMaskN.narrow, hji, hmj]
+    | none =>
+      dsimp only [StepM.bind]
+      cases hbase : baseCheck.val with
+      | true =>
+        dsimp only [StepM.pure]
+        funext j
+        simp [OfferMaskN.narrow, hmono j hbase]
+      | false =>
+        funext j
+        change (evalRelevantList m rel checkOffer (List.finRange n)).val j = _
+        rw [evalRelevantList_val]
+        simp only [List.mem_finRange, true_and, OfferMaskN.narrow]
+        cases hmj : m j with
+        | false => simp
+        | true =>
+          cases hrj : rel j with
+          | true => simp
+          | false => simp [hirrel j hrj, hbase]
+
+/-- **Exact Step Bounds of `evalStageDeferred_N`**:
+For any `n`-card offer mask `m`, relevance `rel`, and per-check cost bound `C`, let
+`k_rel = (aliveRelSet m rel).card`:
+1. `m = OfferMaskN.zero → res.steps = 0` (zero work on dead mask),
+2. `m.isSingleton = true → res.steps ≤ C` (`1` call on singleton / all-duplicate mask),
+3. `k_rel = 0 → res.steps ≤ C` (`1` call when no alive offer touches this stage),
+4. `baseCheck.val = true → res.steps ≤ C` (**`1` call for ANY `n` and ANY `k_rel ≥ 1` via
+   mandatory `baseCheck`-first short-circuit!**),
+5. `res.steps ≤ (1 + k_rel) * C` unconditionally (and `≤ (1 + m.popcount) * C ≤ (1 + n) * C`). -/
+theorem evalStageDeferred_N_step_bounds {n : ℕ} (m : OfferMaskN n) (rel : Fin n → Bool)
+    (baseCheck : StepM Bool) (checkOffer : Fin n → StepM Bool) (C : ℕ)
+    (hCbase : baseCheck.steps ≤ C) (hCOffer : ∀ i : Fin n, (checkOffer i).steps ≤ C) :
+    let res := evalStageDeferred_N m rel baseCheck checkOffer
+    let k_rel := (aliveRelSet m rel).card
+    (m = OfferMaskN.zero → res.steps = 0) ∧
+    (m.isSingleton = true → res.steps ≤ C) ∧
+    (k_rel = 0 → res.steps ≤ C) ∧
+    (baseCheck.val = true → res.steps ≤ C) ∧
+    res.steps ≤ (1 + k_rel) * C ∧
+    res.steps ≤ (1 + m.popcount) * C ∧
+    res.steps ≤ (1 + n) * C := by
+  dsimp only
+  set k_rel := (aliveRelSet m rel).card
+  have hrel_len : ((List.finRange n).filter (fun i => m i && rel i)).length = k_rel :=
+    finRange_filter_length_eq_card (fun i => m i && rel i)
+  have hk_le_pop : k_rel ≤ m.popcount := by
+    apply Finset.card_le_card
+    intro i hi
+    simp only [aliveRelSet, OfferMaskN.aliveSet, Finset.mem_filter, Finset.mem_univ,
+               true_and, Bool.and_eq_true] at hi ⊢
+    exact hi.1
+  have hpop_le_n : m.popcount ≤ n := by
+    calc m.popcount ≤ (Finset.univ : Finset (Fin n)).card := Finset.card_le_univ _
+      _ = n := by rw [Finset.card_univ, Fintype.card_fin]
+  have hbound : (evalStageDeferred_N m rel baseCheck checkOffer).steps ≤ (1 + k_rel) * C := by
+    unfold evalStageDeferred_N
+    cases hne : m.nonempty with
+    | false => simp only [↓reduceIte, StepM.pure_steps]; omega
+    | true =>
+      simp only [Bool.true_eq_false, ↓reduceIte]
+      cases hforced : m.forcedIdx with
+      | some idx =>
+        dsimp only [StepM.map]
+        calc (checkOffer idx).steps ≤ C := hCOffer idx
+          _ = 1 * C := by ring
+          _ ≤ (1 + k_rel) * C := Nat.mul_le_mul_right C (by omega)
+      | none =>
+        dsimp only [StepM.bind]
+        cases hbase : baseCheck.val with
+        | true =>
+          dsimp only [StepM.pure]
+          simp only [↓reduceIte, add_zero]
+          calc baseCheck.steps ≤ C := hCbase
+            _ = 1 * C := by ring
+            _ ≤ (1 + k_rel) * C := Nat.mul_le_mul_right C (by omega)
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          have hlist := evalRelevantList_steps m rel checkOffer (List.finRange n) C hCOffer
+          rw [hrel_len] at hlist
+          calc baseCheck.steps + (evalRelevantList m rel checkOffer (List.finRange n)).steps
+              ≤ C + k_rel * C := Nat.add_le_add hCbase hlist
+            _ = (1 + k_rel) * C := by ring
+  refine ⟨?_, ?_, ?_, ?_, hbound, ?_, ?_⟩
+  · intro hm0
+    have hne : m.nonempty = false := (OfferMaskN.nonempty_false_iff_zero m).mpr hm0
+    simp [evalStageDeferred_N, hne]
+  · intro hsing
+    obtain ⟨idx, hforced⟩ := (OfferMaskN.singleton_iff_forcedIdx m).mp hsing
+    have hne : m.nonempty = true :=
+      (OfferMaskN.nonempty_iff m).mpr ⟨idx, (OfferMaskN.forcedIdx_unique hforced).1⟩
+    simp [evalStageDeferred_N, hne, hforced]
+    exact hCOffer idx
+  · intro hk0
+    simpa [hk0] using hbound
+  · intro hbase
+    unfold evalStageDeferred_N
+    cases hne : m.nonempty with
+    | false => simp only [↓reduceIte, StepM.pure_steps]; omega
+    | true =>
+      simp only [Bool.true_eq_false, ↓reduceIte]
+      cases hforced : m.forcedIdx with
+      | some idx => dsimp only [StepM.map]; exact hCOffer idx
+      | none => dsimp only [StepM.bind]; simp [hbase]; exact hCbase
+  · exact le_trans hbound (Nat.mul_le_mul_right C (by omega))
+  · exact le_trans hbound (Nat.mul_le_mul_right C (by omega))
+
+/-- Naive root branching factor for an `n`-card offer row `r` (even after collapsing duplicate
+cards at the root): equals the number of distinct offered spells `d = (Finset.univ.image r).card`. -/
+def naiveRootBranchFactorN {n : ℕ} (r : OfferRow n) : ℕ :=
+  (Finset.univ.image r).card
+
+/-- Deferred `offer_alive` root branching factor: ALWAYS `1` (**zero root branching** for any `n`!). -/
+def deferredRootBranchFactorN {n : ℕ} (_r : OfferRow n) : ℕ := 1
+
+/-- Number of distinct stage-relevant offered spells in `r` (`k_rel ≤ d ≤ n`). -/
+def stageRelCountN {n : ℕ} (r : OfferRow n) (stageRel : SpellId → Bool) : ℕ :=
+  (aliveRelSet (initOfferMaskN r) (fun i => stageRel (r i))).card
+
+theorem stageRelCountN_le_distinct {n : ℕ} (r : OfferRow n) (stageRel : SpellId → Bool) :
+    stageRelCountN r stageRel ≤ naiveRootBranchFactorN r := by
+  unfold stageRelCountN naiveRootBranchFactorN
+  rw [← initOfferMaskN_popcount_eq_distinct r]
+  apply Finset.card_le_card
+  intro i hi
+  simp only [aliveRelSet, OfferMaskN.aliveSet, Finset.mem_filter, Finset.mem_univ,
+             true_and, Bool.and_eq_true] at hi ⊢
+  exact hi.1
+
+/-- Per-node stage check multiplier for `evalStageDeferred_N`:
+- `1` when `d ≤ 1` (singleton / all-duplicate row), OR `baseFeas = true` (`baseCheck`-first
+  short-circuit!), OR `k_rel = 0` (no relevant offer card);
+- `1 + k_rel` only on base-failing nodes when `d ≥ 2` and `k_rel ≥ 1`. -/
+def stageCheckMultN (d k_rel : ℕ) (baseFeas : Bool) : ℕ :=
+  if d ≤ 1 ∨ baseFeas = true ∨ k_rel = 0 then 1 else 1 + k_rel
+
+/-- **Theorem 5N (`deferred_tree_zero_root_branching_N`)**:
+Exact tree-level node & check-cost comparison between **Naive Root Splitting** (`d`-way branch
+at T2 root, where `d = (Finset.univ.image r).card` distinct spells in an `n`-card offer row `r`)
+and **Generalized Deferred `offer_alive` with Mandatory `baseCheck`-First Short-Circuit**:
+1. **Zero root branching**: `deferredRootBranchFactorN r = 1` for ANY `n` (vs `d` for naive root
+   splitting, with `1 ≤ d ≤ n` whenever `0 < n`);
+2. **Exact `d×` reduction in internal pre-settlement T2 nodes**: `naiveNodes = d * defNodes`;
+3. **Mandatory `baseCheck`-first `1x` fast path**: on EVERY base-feasible node (regardless of `n`
+   or `k_rel ≥ 1`), `stageCheckMultN d k_rel true = 1` (`d×` speedup over naive splitting!);
+4. **Stage-irrelevance & all-duplicate `1x` fast paths**: `stageCheckMultN d 0 f = 1` and
+   `stageCheckMultN 1 k_rel f = 1`;
+5. **Unconditional worst-case per-node bound**: `stageCheckMultN d k_rel f ≤ 1 + k_rel ≤ 1 + d ≤ 1 + n`;
+6. **Exact aggregate stage check cost**: splitting a stage's `N = N_ok + N_fail` nodes into
+   `N_ok` base-feasible and `N_fail` base-failing nodes:
+   - Whenever `k_rel < d` (at least one distinct offered card is irrelevant to that stage),
+     deferred check cost is **UNCONDITIONALLY `≤` naive root splitting** even at `0%` base-feasible;
+   - Even when `k_rel = d` (all `d` distinct offered cards touch the stage), deferred check cost
+     is `≤` naive root splitting whenever `N_fail ≤ N_ok * (d - 1)` (i.e. base-feasible rate
+     `≥ 1 / d`, e.g. `≥ 17%` for `d = 6`, vs ~`90%` in practice!). -/
+theorem deferred_tree_zero_root_branching_N {n : ℕ} (hn : 0 < n) (r : OfferRow n)
+    (N_c N_p N_e : ℕ) :
+    let d := naiveRootBranchFactorN r
+    let k_c := stageRelCountN r (fun s => (spellStageRel s).combat)
+    let k_p := stageRelCountN r (fun s => (spellStageRel s).pcb)
+    let k_e := stageRelCountN r (fun s => (spellStageRel s).endDur)
+    let naiveNodes := d * (N_c + N_p + N_e)
+    let defNodes := deferredRootBranchFactorN r * (N_c + N_p + N_e)
+    -- (1) Zero root branching & bounds on d
+    deferredRootBranchFactorN r = 1 ∧
+    1 ≤ d ∧ d ≤ n ∧
+    -- (2) Exact d× reduction in internal pre-settlement tree nodes
+    naiveNodes = d * defNodes ∧
+    -- (3) Relevant counts bounded by d
+    k_c ≤ d ∧ k_p ≤ d ∧ k_e ≤ d ∧
+    -- (4) Mandatory baseCheck-first 1x fast path for ANY k_rel ≥ 0 and ANY n
+    (∀ k : ℕ, stageCheckMultN d k true = 1) ∧
+    -- (5) Stage-irrelevance & all-duplicate 1x fast paths
+    (∀ f : Bool, stageCheckMultN d 0 f = 1) ∧
+    (∀ k : ℕ, ∀ f : Bool, stageCheckMultN 1 k f = 1) ∧
+    -- (6) Worst-case per-node bound ≤ 1 + k_rel ≤ 1 + d ≤ 1 + n
+    (∀ k : ℕ, k ≤ d → ∀ f : Bool, stageCheckMultN d k f ≤ 1 + k ∧ 1 + k ≤ 1 + d ∧ 1 + d ≤ 1 + n) ∧
+    -- (7) Aggregate stage check cost dominance (k_rel < d unconditionally; k_rel = d when N_fail ≤ N_ok * (d - 1))
+    (∀ (k N_ok N_fail C : ℕ),
+      let defStageCost := (N_ok * stageCheckMultN d k true + N_fail * stageCheckMultN d k false) * C
+      let naiveStageCost := (d * (N_ok + N_fail)) * C
+      (k < d → defStageCost ≤ naiveStageCost) ∧
+      (k ≤ d → N_fail ≤ N_ok * (d - 1) → defStageCost ≤ naiveStageCost)) := by
+  dsimp only [deferredRootBranchFactorN]
+  set d := naiveRootBranchFactorN r
+  have hd_pos : 1 ≤ d := by
+    unfold d naiveRootBranchFactorN
+    exact Finset.card_pos.mpr ⟨r ⟨0, hn⟩, Finset.mem_image.mpr ⟨⟨0, hn⟩, Finset.mem_univ _, rfl⟩⟩
+  have hd_le_n : d ≤ n := by
+    unfold d naiveRootBranchFactorN
+    calc (Finset.univ.image r).card ≤ (Finset.univ : Finset (Fin n)).card := Finset.card_image_le
+      _ = n := by rw [Finset.card_univ, Fintype.card_fin]
+  refine ⟨rfl, hd_pos, hd_le_n, by ring,
+          stageRelCountN_le_distinct r _, stageRelCountN_le_distinct r _, stageRelCountN_le_distinct r _,
+          ?_, ?_, ?_, ?_, ?_⟩
+  · intro k; simp [stageCheckMultN]
+  · intro f; simp [stageCheckMultN]
+  · intro k f; simp [stageCheckMultN]
+  · intro k hkd f
+    refine ⟨?_, by omega, by omega⟩
+    unfold stageCheckMultN
+    split_ifs <;> omega
+  · intro k N_ok N_fail C
+    constructor
+    · intro hklt
+      apply Nat.mul_le_mul_right C
+      have htrue : stageCheckMultN d k true = 1 := by simp [stageCheckMultN]
+      have hfalse : stageCheckMultN d k false ≤ d := by
+        unfold stageCheckMultN
+        split_ifs <;> omega
+      rw [htrue]
+      have h1 : N_ok * 1 ≤ d * N_ok := by
+        calc N_ok * 1 = 1 * N_ok := by ring
+          _ ≤ d * N_ok := Nat.mul_le_mul_right N_ok hd_pos
+      have h2 : N_fail * stageCheckMultN d k false ≤ d * N_fail := by
+        calc N_fail * stageCheckMultN d k false
+            ≤ N_fail * d := Nat.mul_le_mul_left N_fail hfalse
+          _ = d * N_fail := by ring
+      linarith
+    · intro hkle hratio
+      apply Nat.mul_le_mul_right C
+      have htrue : stageCheckMultN d k true = 1 := by simp [stageCheckMultN]
+      have hfalse : stageCheckMultN d k false ≤ 1 + d := by
+        unfold stageCheckMultN
+        split_ifs <;> omega
+      rw [htrue]
+      have hsub : N_ok + N_ok * (d - 1) = d * N_ok := by
+        have hle1 : N_ok ≤ N_ok * d := Nat.le_mul_of_pos_right N_ok hd_pos
+        rw [Nat.mul_sub_left_distrib, mul_one, Nat.add_sub_of_le hle1, Nat.mul_comm]
+      have h2 : N_fail * stageCheckMultN d k false ≤ N_fail * (1 + d) :=
+        Nat.mul_le_mul_left N_fail hfalse
+      by_cases hd1 : d = 1
+      · have hf1 : stageCheckMultN d k false = 1 := by simp [stageCheckMultN, hd1]
+        rw [hf1, hd1]; ring_nf; exact le_rfl
+      · have hlhs : N_ok * 1 + N_fail * (1 + d) = N_ok + N_fail + d * N_fail := by ring
+        have hrhs : d * (N_ok + N_fail) = d * N_ok + d * N_fail := by ring
+        linarith
 
 end ZeroWastedBranching
 

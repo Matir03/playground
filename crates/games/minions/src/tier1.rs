@@ -31,6 +31,7 @@ use std::time::Instant;
 
 use anyhow::{bail, Result};
 use foldhash::fast::FixedState;
+use half::f16;
 use playground_core::Game;
 use rand::{Error as RngError, Rng, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -40,7 +41,10 @@ use serde_json::json;
 
 use crate::bitboard::Bb;
 use crate::cdf::Dist;
-
+use crate::cgt::{
+    accumulate_node_ev, compose_integer_dp, solve_offer_matching, AbstractMetaState, EbmCandidate,
+    EvMode, D_EMB, DEFAULT_MIN_FEAS, REGIME_ME_WIN, REGIME_NONE, REGIME_OPP_WIN,
+};
 use crate::game::{match_equity_state, Minions, MinionsMove, MinionsState, MAX_TURNS};
 use crate::lattice::{
     child_compute, keep_sink_trunks_at, necro_kill_min_rebate, prep_compute,
@@ -48,17 +52,26 @@ use crate::lattice::{
     step_terminal_value, Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut,
     NONE, T1_LATTICES,
 };
+use crate::lattice_ort::{
+    set_gen_ctx_pair_tl, set_gen_ctx_tl, BoardEbmEvalIn, BoardEbmEvalOut, BoardPropIn,
+    BoardPropOut, GenCoreGroupIn, GenCoreOut, OrtLatticeEval, GEN_CTX_DIM,
+};
 use crate::lattice_ui::board_hex;
-use crate::lview::decl_state;
+use crate::lview::{arb_turn_inputs, decl_state, roster_tbl_of_20, D_UNIT_SPELLS_FULL};
+use crate::multiboard::{BoardDelta, MatchState, PendingSpellReveal, TurnPhase, B_MAX};
 use crate::sat::SAT_UNKNOWN;
 use crate::spells::{
-    splitmix64_next, SpellColdState, SpellId, SpellTurnSpec, NUM_SPELLS, TERRAIN_OP_NORMALIZE,
-    TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
+    multiset_total, splitmix64_next, OfferPool, SpellColdState, SpellId, SpellTurnSpec,
+    DUR_DOOM_SHIFT, MAX_OFFER, NUM_SPELLS, RSPELL_CHANNELS, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
+    TERRAIN_OP_TERRAFORM,
 };
 use crate::steps::{
     apply_spell_turn_spec, set_dp_tl, set_no_handoff_tl, PooledState, Stage, StepState, TurnBase,
 };
-use crate::turn::TurnSpec;
+use crate::techline::{
+    GeneralingMove, SpecialTech, TechSlot, TechlineConfig, TechlineState, MAX_TECHLINE,
+};
+use crate::turn::{realize, TurnSpec};
 
 /// Child node origin tags (`T1Node::origin`), always populated for UI diagnostics.
 pub(crate) const ORIGIN_LATTICE: u8 = 0;
@@ -130,6 +143,55 @@ impl ChanceKind {
             self,
             ChanceKind::RootWorld | ChanceKind::OfferDraw | ChanceKind::MergedWorld
         )
+    }
+}
+
+/// Unified Tier-1 search node kind covering exact single-board turns, sequential Stage-1
+/// generaling (techline) sub-commits, mover-own-deck spell reveal chance nodes, Ply 3+ abstract
+/// EBM board transitions, and between-turn chance nodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum T1NodeKind {
+    /// Exact board-play decision node (default — bit-identical to legacy `--generaling off`).
+    #[default]
+    BoardExact = 0,
+    /// Generaling (techline) decision node at `abstract_depth` (`0` = exact Ply 1/2, `1..=2` = Ply 3+).
+    Generaling { abstract_depth: u8 } = 1,
+    /// Mover-own-deck spell reveal chance node (`BuyExtraCredit` / `ActivateMetamagic`).
+    SpellRevealChance = 2,
+    /// Abstract Ply 3+ board node evaluated via `BoardProposalNet` + `CurriedBoardEbm`.
+    BoardAbstract { abstract_depth: u8 } = 3,
+    /// Between-turn chance node wrapping [`ChanceKind`].
+    BetweenTurnChance(ChanceKind) = 4,
+}
+
+impl T1NodeKind {
+    /// Stable lowercase diagnostic label for UI / JSON telemetry.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            T1NodeKind::BoardExact => "board_exact",
+            T1NodeKind::Generaling { .. } => "generaling",
+            T1NodeKind::SpellRevealChance => "spell_reveal_chance",
+            T1NodeKind::BoardAbstract { .. } => "board_abstract",
+            T1NodeKind::BetweenTurnChance(_) => "between_turn_chance",
+        }
+    }
+
+    /// Abstract hop depth (`0` for all exact nodes, `1..=2` for Ply 3+ abstract nodes).
+    #[inline]
+    pub const fn abstract_depth(self) -> u8 {
+        match self {
+            T1NodeKind::Generaling { abstract_depth }
+            | T1NodeKind::BoardAbstract { abstract_depth } => abstract_depth,
+            _ => 0,
+        }
+    }
+
+    /// Whether this node is an abstract Ply 3+ node (value authority = `GenT1`).
+    #[inline]
+    pub const fn is_abstract(self) -> bool {
+        self.abstract_depth() > 0 || matches!(self, T1NodeKind::BoardAbstract { .. })
     }
 }
 
@@ -1521,6 +1583,8 @@ pub struct T1Node {
     pub is_chance: bool,
     /// Concrete chance-node kind (`ChanceKind::None` for decision nodes).
     pub chance_kind: ChanceKind,
+    /// Generalized Tier-1 node kind (`BoardExact` by default when `--generaling off`).
+    pub node_kind: T1NodeKind,
     /// Paired spell world index (`0..K`) for chance-world children and all their descendants
     /// (Trap 3: keyed into `ply_dedup` so distinct worlds never alias at depth >= 2).
     pub world_idx: u16,
@@ -2560,6 +2624,118 @@ pub(crate) fn same_opp_board_base(a: &MinionsState, b: &MinionsState) -> bool {
     }
 }
 
+/// Generalized Ply-2 opponent-turn board-base equality for Stage-1 generaling (`SharedTurnPool`):
+/// masks out Hero's `money[1]` (non-mover money in opponent's canonical frame), `nw_hist`, and
+/// Hero's pending `avail[1]` (which is only synced at EOT and cannot affect opponent's Ply-2 turn
+/// legality!), enabling Ply-2 opponent turns to be shared across Stage-1 generaling cost siblings.
+pub(crate) fn same_opp_board_base_generaling(a: &MinionsState, b: &MinionsState) -> bool {
+    if a.cells != b.cells
+        || a.pstate != b.pstate
+        || a.money[0] != b.money[0]
+        || a.reinforcements != b.reinforcements
+        || a.graveyards != b.graveyards
+        || a.water != b.water
+        || a.side != b.side
+        || a.phase != b.phase
+        || a.turn != b.turn
+        || a.winner != b.winner
+        || a.scores != b.scores
+        || a.points_to_win != b.points_to_win
+        || a.necros != b.necros
+        || a.necro_pick_pending != b.necro_pick_pending
+        || a.avail[0] != b.avail[0]
+        || a.post_reset_same_turn != b.post_reset_same_turn
+        || a.spawn_locked != b.spawn_locked
+        || a.roster.hash64 != b.roster.hash64
+        || a.spells_enabled != b.spells_enabled
+    {
+        return false;
+    }
+    match (a.spells.as_deref(), b.spells.as_deref()) {
+        (Some(sa), Some(sb)) => {
+            sa.unit_durs == sb.unit_durs
+                && sa.dmg_hi == sb.dmg_hi
+                && sa.mana == sb.mana
+                && sa.inf_mana == sb.inf_mana
+                && sa.mana_drains == sb.mana_drains
+                && sa.has_any_dur == sb.has_any_dur
+                && sa.turn_spawn_grant == sb.turn_spawn_grant
+                && sa.n_spawn_grants == sb.n_spawn_grants
+                && sa.spawn_grants_slice() == sb.spawn_grants_slice()
+                && sa.next_grant_order == sb.next_grant_order
+                && sa.terrains == sb.terrains
+                && sa.blockades == sb.blockades
+                && sa.terrain_necro_just_picked == sb.terrain_necro_just_picked
+                && sa.repeat_spell == sb.repeat_spell
+                && sa.crit_stacks == sb.crit_stacks
+                && sa.last_attack_target == sb.last_attack_target
+                && sa.force_backed == sb.force_backed
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Generalized Ply-2 opponent turn pool (`SharedTurnPool`) sharing concrete opponent reply
+/// action sequences across sibling Stage-1 generaling branches whose Ply-2 opponent board agrees
+/// under [`same_opp_board_base_generaling`] (masking out Hero's `money[opp]`, `nw_hist`, and
+/// pending `avail[opp]`).
+///
+/// Strictly shares **reply turns (actions)** and NEVER caches or blends another sibling's value:
+/// each sibling replays the shared opponent actions onto its own exact board (preserving its own
+/// Hero money/avail/techline) and evaluates the resulting post-reply position under its own
+/// exact `film_gb`.
+#[derive(Default)]
+pub struct SharedTurnPool {
+    entries: Vec<(MinionsState, Vec<MinionsMove>)>,
+}
+
+impl SharedTurnPool {
+    /// Construct an empty Ply-2 shared turn pool.
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Record a concrete canonical opponent Ply-2 reply `(opp_canon_board, opp_canon_actions)`.
+    pub fn publish(&mut self, opp_canon: MinionsState, actions: Vec<MinionsMove>) {
+        if self
+            .entries
+            .iter()
+            .any(|(b, a)| same_opp_board_base_generaling(b, &opp_canon) && *a == actions)
+        {
+            return;
+        }
+        if self.entries.len() >= MAX_SHARED_OPP_TURNS {
+            self.entries.remove(0);
+        }
+        self.entries.push((opp_canon, actions));
+    }
+
+    /// Look up cached canonical opponent Ply-2 reply action sequences whose base matches
+    /// `opp_canon` under [`same_opp_board_base_generaling`].
+    pub fn matching_replies(&self, opp_canon: &MinionsState) -> Vec<&[MinionsMove]> {
+        self.entries
+            .iter()
+            .filter(|(b, _)| same_opp_board_base_generaling(b, opp_canon))
+            .map(|(_, acts)| acts.as_slice())
+            .collect()
+    }
+
+    /// Number of stored opponent reply turns.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the pool is empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Exact card multiset required in turn-start `hands[0]` to legally execute `sp`
 /// (excluding `Repeat` / `settle_random`, which are not published into `ChanceTurnPool`).
 pub(crate) fn spell_turn_required_cards(sp: &SpellTurnSpec) -> ([u8; NUM_SPELLS], u16) {
@@ -2693,34 +2869,30 @@ fn spell_cards_subset_with_extra(
 fn shared_turn_pick_idx(
     hand_j: &[u8; NUM_SPELLS],
     hand_mask: u64,
-    offered_j: Option<(SpellId, SpellId)>,
+    offered_j: Option<OfferPool>,
     shared: &SharedOppTurn,
 ) -> Option<Option<u8>> {
     match offered_j {
         None => spell_cards_subset(hand_j, hand_mask, &shared.req_cards, shared.req_mask)
             .then_some(None),
-        Some((a, b)) => {
-            if spell_cards_subset_with_extra(
-                hand_j,
-                hand_mask,
-                Some(a),
-                &shared.req_cards,
-                shared.req_mask,
-            ) {
-                Some(Some(0))
-            } else if b != a
-                && spell_cards_subset_with_extra(
-                    hand_j,
-                    hand_mask,
-                    Some(b),
-                    &shared.req_cards,
-                    shared.req_mask,
-                )
-            {
-                Some(Some(1))
-            } else {
-                None
+        Some(pool) => {
+            let mut cm = pool.canon_mask();
+            while cm != 0 {
+                let i = cm.trailing_zeros() as usize;
+                cm &= cm - 1;
+                if let Some(sp) = pool.get(i) {
+                    if spell_cards_subset_with_extra(
+                        hand_j,
+                        hand_mask,
+                        Some(sp),
+                        &shared.req_cards,
+                        shared.req_mask,
+                    ) {
+                        return Some(Some(i as u8));
+                    }
+                }
             }
+            None
         }
     }
 }
@@ -2797,7 +2969,7 @@ fn shared_turn_matches_hand(
     mana_j: i8,
     inf_mana_j: bool,
     hand_size_j: u16,
-    offered_j: Option<(SpellId, SpellId)>,
+    offered_j: Option<OfferPool>,
     hand_j: &[u8; NUM_SPELLS],
     hand_mask: u64,
     shared: &SharedOppTurn,
@@ -3208,6 +3380,7 @@ impl Tier1 {
             pending_synth: Vec::new(),
             is_chance: false,
             chance_kind: ChanceKind::None,
+            node_kind: T1NodeKind::BoardExact,
             world_idx: 0,
             chance_rr: 0,
             canon_chance: NONE,
@@ -7165,6 +7338,7 @@ impl Tier1 {
             pending_synth: Vec::new(),
             is_chance: false,
             chance_kind: ChanceKind::None,
+            node_kind: T1NodeKind::BoardExact,
             world_idx: w_world_idx,
             chance_rr: 0,
             canon_chance: NONE,
@@ -10077,6 +10251,7 @@ impl Tier1 {
                 pending_synth: Vec::new(),
                 is_chance: false,
                 chance_kind: ChanceKind::None,
+            node_kind: T1NodeKind::BoardExact,
                 world_idx: wi,
                 chance_rr: 0,
                 canon_chance: NONE,
@@ -10531,6 +10706,7 @@ impl Tier1 {
                     pending_synth: Vec::new(),
                     is_chance: true,
                     chance_kind: ChanceKind::MergedWorld,
+                    node_kind: T1NodeKind::BetweenTurnChance(ChanceKind::MergedWorld),
                     world_idx: 0,
                     chance_rr: 0,
                     canon_chance: NONE,
@@ -10608,6 +10784,7 @@ impl Tier1 {
                 pending_synth: Vec::new(),
                 is_chance: true,
                 chance_kind: ChanceKind::MergeProxy,
+                node_kind: T1NodeKind::BetweenTurnChance(ChanceKind::MergeProxy),
                 world_idx: c_wi,
                 chance_rr: 0,
                 canon_chance: canon_id,
@@ -10696,6 +10873,7 @@ impl Tier1 {
             pending_synth: Vec::new(),
             is_chance: true,
             chance_kind: kind,
+            node_kind: T1NodeKind::BetweenTurnChance(kind),
             world_idx: c_wi,
             chance_rr: 0,
             canon_chance: NONE,
@@ -10878,6 +11056,7 @@ impl Tier1 {
                     pending_synth: Vec::new(),
                     is_chance: false,
                     chance_kind: ChanceKind::None,
+            node_kind: T1NodeKind::BoardExact,
                     world_idx: wi as u16,
                     chance_rr: 0,
                     canon_chance: NONE,
@@ -10944,6 +11123,7 @@ impl Tier1 {
                 pending_synth: Vec::new(),
                 is_chance: true,
                 chance_kind: ChanceKind::LegacyFixedK,
+                node_kind: T1NodeKind::BetweenTurnChance(ChanceKind::LegacyFixedK),
                 world_idx: 0,
                 chance_rr: 0,
                 canon_chance: NONE,
@@ -11063,6 +11243,7 @@ impl Tier1 {
                             pending_synth: Vec::new(),
                             is_chance: true,
                             chance_kind: ChanceKind::MergedWorld,
+                    node_kind: T1NodeKind::BetweenTurnChance(ChanceKind::MergedWorld),
                             world_idx: 0,
                             chance_rr: 0,
                             canon_chance: NONE,
@@ -11119,6 +11300,7 @@ impl Tier1 {
                             pending_synth: Vec::new(),
                             is_chance: false,
                             chance_kind: ChanceKind::None,
+            node_kind: T1NodeKind::BoardExact,
                             world_idx: 0,
                             chance_rr: 0,
                             canon_chance: NONE,
@@ -11199,6 +11381,7 @@ impl Tier1 {
                     pending_synth: Vec::new(),
                     is_chance: true,
                     chance_kind: ChanceKind::MergeProxy,
+                node_kind: T1NodeKind::BetweenTurnChance(ChanceKind::MergeProxy),
                     world_idx: parent_world_idx,
                     chance_rr: 0,
                     canon_chance: canon_id,
@@ -11319,6 +11502,7 @@ impl Tier1 {
                     pending_synth: Vec::new(),
                     is_chance: false,
                     chance_kind: ChanceKind::None,
+            node_kind: T1NodeKind::BoardExact,
                     world_idx: w0_wi,
                     chance_rr: 0,
                     canon_chance: NONE,
@@ -11389,6 +11573,7 @@ impl Tier1 {
                     pending_synth: Vec::new(),
                     is_chance: true,
                     chance_kind: kind,
+            node_kind: T1NodeKind::BetweenTurnChance(kind),
                     world_idx: parent_world_idx,
                     chance_rr: 0,
                     canon_chance: NONE,
@@ -11449,6 +11634,7 @@ impl Tier1 {
                 pending_synth: Vec::new(),
                 is_chance: false,
                 chance_kind: ChanceKind::None,
+            node_kind: T1NodeKind::BoardExact,
                 world_idx: parent_world_idx,
                 chance_rr: 0,
                 canon_chance: NONE,
@@ -11697,6 +11883,7 @@ impl Tier1 {
             pending_synth: Vec::new(),
             is_chance: false,
             chance_kind: ChanceKind::None,
+            node_kind: T1NodeKind::BoardExact,
             world_idx: parent_world_idx,
             chance_rr: 0,
             canon_chance: NONE,
@@ -11918,6 +12105,7 @@ impl Tier1 {
                             pending_synth: Vec::new(),
                             is_chance: false,
                             chance_kind: ChanceKind::None,
+            node_kind: T1NodeKind::BoardExact,
                             world_idx: wi as u16,
                             chance_rr: 0,
                             canon_chance: NONE,
@@ -15447,6 +15635,3675 @@ impl Tier1 {
     }
 }
 
+// =============================================================================
+// Factored Two-Stage Generaling (Techline) + Multi-Board Search (Components 4 & 5)
+// =============================================================================
+
+/// Exact `rscal` indices canonicalized by `--t1-split-global` (`GLOBAL_RSCAL_IDX` in
+/// `python/minions_generaling_nets.py`).
+pub const GLOBAL_RSCAL_IDX: [usize; 8] = [0, 1, 4, 13, 14, 15, 16, 17];
+
+/// Techline slot feature dimension (`[unit_stats(20), is_special(3), tier_idx/24, me_1, me_2, opp_1, opp_2]`).
+pub const TECH_SLOT_DIM: usize = 28;
+
+/// Generaling global scalar vector dimension (`GEN_SCAL_DIM` in `python/minions_generaling_nets.py`).
+pub const GEN_SCAL_DIM: usize = 28;
+
+/// Sibling `MLGC` v1 sidecar header magic (`<stem>.gctx` next to Stage-2 `t1/`, `t2/`, `t1e/` chunks).
+pub const MLGC_MAGIC: &[u8; 4] = b"MLGC";
+
+/// Sibling `MLGC` v1 sidecar binary format version.
+pub const MLGC_VERSION: u32 = 1;
+
+/// Exact per-record byte length of `MLGC` v1: `tech_slots: f16[24 * 28]` (1,344 B, row-major)
+/// followed by `gen_scal: f16[28]` (56 B) = `1,400` bytes.
+pub const MLGC_REC_BYTES: usize = MAX_TECHLINE * TECH_SLOT_DIM * 2 + GEN_SCAL_DIM * 2;
+
+/// Encode one `MLGC` v1 sidecar record (`1,400` bytes: `tech_slots: f16[24 * 28]` row-major +
+/// `gen_scal: f16[28]`) in absolute side `abs_side`'s perspective, matching `compute_side_pair_gen_core`
+/// so training recomputes live `techline_enc(tech_slots, gen_scal).detach()` with zero latent drift.
+pub fn encode_mlgc_record_for_side(
+    ms: &MatchState,
+    abs_side: u8,
+    roster_board: &MinionsState,
+) -> [u8; MLGC_REC_BYTES] {
+    let tl = ms.techline.unwrap_or_else(|| TechlineState::from_order(&[]));
+    let me_money = if abs_side == ms.side {
+        ms.m_eff_rem.saturating_sub(ms.r_doom_total)
+    } else {
+        ms.money[abs_side as usize]
+    };
+    let opp_money = if (1 - abs_side) == ms.side {
+        ms.m_eff_rem.saturating_sub(ms.r_doom_total)
+    } else {
+        ms.money[(1 - abs_side) as usize]
+    };
+    let m_eff_for_side = if abs_side == ms.side {
+        ms.m_eff_rem
+    } else {
+        ms.money[abs_side as usize]
+    };
+    let r_doom_for_side = if abs_side == ms.side {
+        ms.r_doom_total
+    } else {
+        0
+    };
+    let tech_slots = encode_tech_slots(&tl, abs_side, roster_board);
+    let gen_scal = encode_gen_scal_parts(
+        &tl,
+        [
+            if abs_side == 0 { me_money } else { opp_money },
+            if abs_side == 1 { me_money } else { opp_money },
+        ],
+        m_eff_for_side,
+        r_doom_for_side,
+        ms.scores,
+        ms.points_to_win,
+        ms.num_boards,
+        ms.turn,
+        ms.turn_cap,
+        abs_side,
+        false,
+        0,
+    );
+    let mut buf = [0u8; MLGC_REC_BYTES];
+    let mut off = 0usize;
+    for row in &tech_slots {
+        for &x in row {
+            let b = f16::from_f32(x).to_le_bytes();
+            buf[off] = b[0];
+            buf[off + 1] = b[1];
+            off += 2;
+        }
+    }
+    for &x in &gen_scal {
+        let b = f16::from_f32(x).to_le_bytes();
+        buf[off] = b[0];
+        buf[off + 1] = b[1];
+        off += 2;
+    }
+    debug_assert_eq!(off, MLGC_REC_BYTES);
+    buf
+}
+
+/// Generaling candidate move delta vector dimension (`CAND_DELTA_DIM` in `python/minions_generaling_nets.py`).
+pub const CAND_DELTA_DIM: usize = 36;
+
+/// Pool summary dimension emitted by `tier1_board.onnx` (`[GAP(128), GMP(128)]`).
+pub const POOL_H128_DIM: usize = 256;
+
+/// Per-row post-cache FiLM dimension (`[gamma(48), beta(48)]`, computed in-graph inside
+/// `tier1_world_head` / `tier2` / `tier2_energy` from `(row_global_scal[8], ctx_128[128])`).
+pub const FILM_DIM: usize = 96;
+
+/// Pack per-board `ctx_128 = [other_boards_b (0..64), techline_ctx (64..128)]` matching
+/// `PostCacheFiLM.forward(global_scal, other_boards_b, techline_ctx)` (`minions_generaling_nets.py`).
+#[inline]
+fn pack_gen_ctx_128(
+    other_boards: &[[f32; D_EMB]; B_MAX],
+    techline_ctx: &[f32; D_EMB],
+) -> [[f32; GEN_CTX_DIM]; B_MAX] {
+    let mut out = [[0.0f32; GEN_CTX_DIM]; B_MAX];
+    for b in 0..B_MAX {
+        out[b][..D_EMB].copy_from_slice(&other_boards[b]);
+        out[b][D_EMB..GEN_CTX_DIM].copy_from_slice(techline_ctx);
+    }
+    out
+}
+
+/// Engine 2 proposal spend / income / rebate discrete bin counts (matching `minions_generaling_nets.py`).
+const EBM_M_BINS: usize = 32;
+const EBM_INC_BINS: usize = 14;
+const EBM_REB_BINS: usize = 16;
+
+/// Abstract evaluator interface decoupling Stage-1/Stage-2 generaling search from TRT/ORT so
+/// both production GPU `OrtLatticeEval` and deterministic CPU unit tests run identically.
+pub trait GeneralingEval: Send + Sync {
+    fn t1_split_global(&self) -> bool;
+    fn has_gen_core(&self) -> bool;
+    fn has_board_ebm(&self) -> bool;
+    fn set_active_ctx(&self, ctx: Option<[f32; GEN_CTX_DIM]>);
+    fn set_active_ctx_pair(&self, pair: Option<[[f32; GEN_CTX_DIM]; 2]>);
+    fn eval_pool_h128_batch(&self, states: &[&StepState]) -> Result<Vec<[f32; POOL_H128_DIM]>>;
+    fn eval_values_with_ctx(
+        &self,
+        states: &[&StepState],
+        ctx_128: &[[f32; GEN_CTX_DIM]],
+    ) -> Result<Vec<f32>>;
+    fn eval_techline_ctx(
+        &self,
+        tech_slots: &[[f32; TECH_SLOT_DIM]; MAX_TECHLINE],
+        gen_scal: &[f32; GEN_SCAL_DIM],
+    ) -> Result<[f32; D_EMB]>;
+    fn eval_gen_core_batch(
+        &self,
+        groups: &[GenCoreGroupIn],
+        grp: &[i32],
+        cand_delta: &[[f32; CAND_DELTA_DIM]],
+    ) -> Result<GenCoreOut>;
+    fn eval_board_ebm_batch(
+        &self,
+        props: &[BoardPropIn],
+        evals: &[BoardEbmEvalIn],
+    ) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)>;
+    fn pub_board_cache_stats(&self) -> Option<(u64, u64, u64)> {
+        None
+    }
+    fn t0_cache_stats(&self) -> Option<(u64, u64, u64)> {
+        None
+    }
+}
+
+impl GeneralingEval for OrtLatticeEval {
+    fn t1_split_global(&self) -> bool {
+        OrtLatticeEval::t1_split_global(self)
+    }
+
+    fn has_gen_core(&self) -> bool {
+        OrtLatticeEval::has_gen_core(self)
+    }
+
+    fn has_board_ebm(&self) -> bool {
+        OrtLatticeEval::has_board_ebm(self)
+    }
+
+    fn set_active_ctx(&self, ctx: Option<[f32; GEN_CTX_DIM]>) {
+        set_gen_ctx_tl(ctx);
+    }
+
+    fn set_active_ctx_pair(&self, pair: Option<[[f32; GEN_CTX_DIM]; 2]>) {
+        set_gen_ctx_pair_tl(pair);
+    }
+
+    fn eval_pool_h128_batch(&self, states: &[&StepState]) -> Result<Vec<[f32; POOL_H128_DIM]>> {
+        OrtLatticeEval::eval_pool_h128_batch(self, states)
+    }
+
+    fn eval_values_with_ctx(
+        &self,
+        states: &[&StepState],
+        ctx_128: &[[f32; GEN_CTX_DIM]],
+    ) -> Result<Vec<f32>> {
+        OrtLatticeEval::eval_values_with_ctx(self, states, ctx_128)
+    }
+
+    fn eval_techline_ctx(
+        &self,
+        tech_slots: &[[f32; TECH_SLOT_DIM]; MAX_TECHLINE],
+        gen_scal: &[f32; GEN_SCAL_DIM],
+    ) -> Result<[f32; D_EMB]> {
+        OrtLatticeEval::eval_techline_ctx(self, tech_slots, gen_scal)
+    }
+
+    fn eval_gen_core_batch(
+        &self,
+        groups: &[GenCoreGroupIn],
+        grp: &[i32],
+        cand_delta: &[[f32; CAND_DELTA_DIM]],
+    ) -> Result<GenCoreOut> {
+        OrtLatticeEval::eval_gen_core_batch(self, groups, grp, cand_delta)
+    }
+
+    fn eval_board_ebm_batch(
+        &self,
+        props: &[BoardPropIn],
+        evals: &[BoardEbmEvalIn],
+    ) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)> {
+        OrtLatticeEval::eval_board_ebm_batch(self, props, evals)
+    }
+
+    fn pub_board_cache_stats(&self) -> Option<(u64, u64, u64)> {
+        OrtLatticeEval::pub_board_cache_stats(self)
+    }
+
+    fn t0_cache_stats(&self) -> Option<(u64, u64, u64)> {
+        OrtLatticeEval::t0_cache_stats(self)
+    }
+}
+
+/// RAII guard setting active thread-local per-side `ctx_128` pair (`[side0, side1]`, where each
+/// entry is `[other_boards_b (0..64), techline_ctx (64..128)]`) for Stage-2 per-board search
+/// (`StepState::flipped == false => side0`, `true => side1`) and restoring `None` (zeros)
+/// unconditionally on drop.
+struct GenCtxGuard<'a> {
+    eval: Option<&'a dyn GeneralingEval>,
+}
+
+impl<'a> GenCtxGuard<'a> {
+    fn enter_pair(
+        eval: Option<&'a dyn GeneralingEval>,
+        pair: Option<[[f32; GEN_CTX_DIM]; 2]>,
+    ) -> Self {
+        if let Some(ev) = eval {
+            ev.set_active_ctx_pair(pair);
+        } else {
+            set_gen_ctx_pair_tl(pair);
+        }
+        Self { eval }
+    }
+}
+
+impl Drop for GenCtxGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ev) = self.eval {
+            ev.set_active_ctx_pair(None);
+        } else {
+            set_gen_ctx_pair_tl(None);
+        }
+    }
+}
+
+/// Lightweight roster-agnostic CPU [`LatticeEval`] for unit tests and `--onnx dummy`
+/// smoke tests (supports arbitrary 24-slot techline rosters and Spell Era waves without
+/// invoking legacy classic-only sparse `View::features`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DummyBoardEval;
+
+impl LatticeEval for DummyBoardEval {
+    fn both(
+        &self,
+        reqs: &[ExpandReq],
+        states: &[&StepState],
+    ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+        let mut ex = Vec::with_capacity(reqs.len());
+        for r in reqs {
+            let k = r.slots.len();
+            ex.push(ExpandOut {
+                logits: vec![0.0; k],
+                values: vec![0.5; k],
+                value: 0.5,
+                energy: f32::NAN,
+                trunk: None,
+            });
+        }
+        let mut vs = Vec::with_capacity(states.len());
+        for s in states {
+            let v = step_terminal_value(s).unwrap_or_else(|| {
+                let base = &s.base.state;
+                let dm = (base.board_material(0) as f32 - base.board_material(1) as f32) * 0.03
+                    + (f32::from(base.money[0]) - f32::from(base.money[1])) * 0.04;
+                (1.0 / (1.0 + (-dm).exp())).clamp(0.02, 0.98)
+            });
+            vs.push(ValueOut { v, trunk: None });
+        }
+        Ok((ex, vs))
+    }
+
+    fn use_match_equity_wrapper(&self) -> bool {
+        false
+    }
+}
+
+/// Deterministic lightweight CPU [`GeneralingEval`] used for unit tests and `--generaling`
+/// fallback when an older net directory lacks `gen_core.onnx` / `board_ebm.onnx`.
+#[derive(Clone, Debug)]
+pub struct DummyGenEval {
+    pub enable_ebm: bool,
+}
+
+impl Default for DummyGenEval {
+    fn default() -> Self {
+        Self { enable_ebm: true }
+    }
+}
+
+impl GeneralingEval for DummyGenEval {
+    fn t1_split_global(&self) -> bool {
+        true
+    }
+
+    fn has_gen_core(&self) -> bool {
+        true
+    }
+
+    fn has_board_ebm(&self) -> bool {
+        self.enable_ebm
+    }
+
+    fn set_active_ctx(&self, ctx: Option<[f32; GEN_CTX_DIM]>) {
+        set_gen_ctx_tl(ctx);
+    }
+
+    fn set_active_ctx_pair(&self, pair: Option<[[f32; GEN_CTX_DIM]; 2]>) {
+        set_gen_ctx_pair_tl(pair);
+    }
+
+    fn eval_pool_h128_batch(&self, states: &[&StepState]) -> Result<Vec<[f32; POOL_H128_DIM]>> {
+        let mut out = Vec::with_capacity(states.len());
+        for s in states {
+            let mut pool = [0.0f32; POOL_H128_DIM];
+            let base = &s.base.state;
+            let mat_me = base.board_material(0) as f32 * 0.05;
+            let mat_opp = base.board_material(1) as f32 * 0.05;
+            pool[0] = mat_me;
+            pool[1] = mat_opp;
+            pool[2] = f32::from(base.money[0]) * 0.1;
+            pool[3] = f32::from(base.money[1]) * 0.1;
+            pool[4] = (mat_me - mat_opp).tanh();
+            out.push(pool);
+        }
+        Ok(out)
+    }
+
+    fn eval_values_with_ctx(
+        &self,
+        states: &[&StepState],
+        ctx_128: &[[f32; GEN_CTX_DIM]],
+    ) -> Result<Vec<f32>> {
+        let mut out = Vec::with_capacity(states.len());
+        for (i, s) in states.iter().enumerate() {
+            if let Some(tv) = step_terminal_value(s) {
+                out.push(tv);
+                continue;
+            }
+            let base = &s.base.state;
+            let dm = (base.board_material(0) as f32 - base.board_material(1) as f32) * 0.03
+                + (f32::from(base.money[0]) - f32::from(base.money[1])) * 0.04;
+            let ctx_bias = ctx_128
+                .get(i)
+                .map_or(0.0f32, |c| c[0] * 0.01 + c[D_EMB] * 0.01);
+            let v = (1.0 / (1.0 + (-(dm + ctx_bias)).exp())).clamp(0.02, 0.98);
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    fn eval_techline_ctx(
+        &self,
+        tech_slots: &[[f32; TECH_SLOT_DIM]; MAX_TECHLINE],
+        gen_scal: &[f32; GEN_SCAL_DIM],
+    ) -> Result<[f32; D_EMB]> {
+        let mut ctx = [0.0f32; D_EMB];
+        let mut me_c = 0.0f32;
+        let mut opp_c = 0.0f32;
+        for slot in tech_slots {
+            me_c += slot[24] + slot[25];
+            opp_c += slot[26] + slot[27];
+        }
+        ctx[0] = (me_c - opp_c) * 0.05;
+        for i in 0..GEN_SCAL_DIM.min(D_EMB - 1) {
+            ctx[i + 1] = gen_scal[i].clamp(-4.0, 4.0);
+        }
+        Ok(ctx)
+    }
+
+    fn eval_gen_core_batch(
+        &self,
+        groups: &[GenCoreGroupIn],
+        grp: &[i32],
+        cand_delta: &[[f32; CAND_DELTA_DIM]],
+    ) -> Result<GenCoreOut> {
+        let g_len = groups.len();
+        let m_len = grp.len();
+        let mut techline_ctx = Vec::with_capacity(g_len);
+        let mut z_boards = Vec::with_capacity(g_len);
+        let mut z_union = Vec::with_capacity(g_len);
+        let mut other_boards = Vec::with_capacity(g_len);
+        let mut film_gb = Vec::with_capacity(g_len);
+        let mut v_g1 = Vec::with_capacity(g_len);
+
+        for g in groups {
+            let tctx = self.eval_techline_ctx(&g.tech_slots, &g.gen_scal)?;
+            let mut zb_arr = [[0.0f32; D_EMB]; B_MAX];
+            let mut zu = [0.0f32; D_EMB];
+            let mut active_cnt = 0.0f32;
+            for b in 0..B_MAX {
+                if g.board_mask[b] > 0.5 {
+                    active_cnt += 1.0;
+                    if let Some(z_ovr) = g.z_override {
+                        zb_arr[b] = z_ovr[b];
+                    } else {
+                        for d in 0..D_EMB {
+                            zb_arr[b][d] = g.pool_h128[b][d];
+                        }
+                    }
+                    for d in 0..D_EMB {
+                        zu[d] += zb_arr[b][d];
+                    }
+                }
+            }
+            if active_cnt > 0.0 {
+                for d in 0..D_EMB {
+                    zu[d] /= active_cnt;
+                }
+            }
+            let mut ob_arr = [[0.0f32; D_EMB]; B_MAX];
+            if active_cnt > 1.0 {
+                for b in 0..B_MAX {
+                    if g.board_mask[b] > 0.5 {
+                        for d in 0..D_EMB {
+                            ob_arr[b][d] = (zu[d] * active_cnt - zb_arr[b][d]) / (active_cnt - 1.0);
+                        }
+                    }
+                }
+            }
+            let mut fg_arr = [[0.0f32; FILM_DIM]; B_MAX];
+            for b in 0..B_MAX {
+                if g.board_mask[b] > 0.5 {
+                    fg_arr[b][0] = (g.global_scal[0] - g.global_scal[1]) * 0.05;
+                    fg_arr[b][48] = ob_arr[b][0] * 0.05 + tctx[0] * 0.05;
+                }
+            }
+            let score = tctx[0]
+                + zu[4] * 0.5
+                + (g.gen_scal[0] - g.gen_scal[1]) * 0.4
+                + (g.gen_scal[6]) * 0.8;
+            let v = (1.0 / (1.0 + (-score).exp())).clamp(0.05, 0.95);
+            techline_ctx.push(tctx);
+            z_boards.push(zb_arr);
+            z_union.push(zu);
+            other_boards.push(ob_arr);
+            film_gb.push(fg_arr);
+            v_g1.push(v);
+        }
+
+        let mut energy_g = Vec::with_capacity(m_len);
+        let mut v_g2 = Vec::with_capacity(m_len);
+        for (i, &gi) in grp.iter().enumerate() {
+            let cd = &cand_delta[i];
+            let base_v = v_g1.get(gi as usize).copied().unwrap_or(0.5);
+            // Mild preference for Tech completion > March > BuyExtraCredit > EndGeneraling
+            let e = cd[1] * 0.6 + cd[0] * 0.4 + cd[2] * 0.25 + cd[3] * 0.35 + cd[4] * 0.3
+                - cd[7] * 0.15
+                + cd[8] * 0.2
+                + cd[16] * 0.05;
+            energy_g.push(e);
+            v_g2.push((base_v + e * 0.04).clamp(0.02, 0.98));
+        }
+
+        Ok(GenCoreOut {
+            techline_ctx,
+            z_boards,
+            z_union,
+            other_boards,
+            film_gb,
+            v_g1,
+            energy_g,
+            v_g2,
+        })
+    }
+
+    fn eval_board_ebm_batch(
+        &self,
+        props: &[BoardPropIn],
+        evals: &[BoardEbmEvalIn],
+    ) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)> {
+        let mut prop_outs = Vec::with_capacity(props.len());
+        for p in props {
+            let cap = (p.m_eff_rem.max(0.0) as usize).min(EBM_M_BINS - 1);
+            let mut logits_m = [[-1.0e4f32; EBM_M_BINS]; 3];
+            let mut logits_inc = [[0.0f32; EBM_INC_BINS]; 3];
+            let mut logits_reb = [[0.0f32; EBM_REB_BINS]; 3];
+            for r in 0..3 {
+                for m in 0..=cap {
+                    logits_m[r][m] = -((m as f32 - (cap as f32 * 0.5)).abs()) * 0.25;
+                }
+                for inc in 0..EBM_INC_BINS {
+                    logits_inc[r][inc] = -((inc as f32 - 4.0).abs()) * 0.4;
+                }
+                for reb in 0..EBM_REB_BINS {
+                    logits_reb[r][reb] = -(reb as f32) * 0.35;
+                }
+            }
+            prop_outs.push(BoardPropOut {
+                logits_c: [1.5, -0.8, -1.2],
+                logits_m,
+                logits_inc,
+                logits_reb,
+            });
+        }
+
+        let mut eval_outs = Vec::with_capacity(evals.len());
+        for ev in evals {
+            // Structurally monotone in u = (-m_b_adj, +inc_me, -reb_opp)
+            let m_adj = ev.e_b[0];
+            let inc = ev.e_b[1];
+            let reb = ev.e_b[2];
+            let reg_bias = if ev.c_b[1] > 0.5 {
+                -1.1
+            } else if ev.c_b[2] > 0.5 {
+                -1.4
+            } else {
+                1.2
+            };
+            let logit_f = reg_bias + 1.5 * m_adj - 2.0 * inc + 1.0 * reb;
+            let feas_f = 1.0 / (1.0 + (-logit_f).exp());
+            let mut z_next = [0.0f32; D_EMB];
+            // Flip board perspective roughly
+            z_next[0] = ev.z_b[1];
+            z_next[1] = ev.z_b[0] + m_adj * 0.5;
+            z_next[2] = ev.z_b[3] + reb * 0.5;
+            z_next[3] = ev.z_b[2] + inc * 0.5;
+            z_next[4] = -ev.z_b[4];
+            eval_outs.push(BoardEbmEvalOut {
+                feas_f,
+                logit_f,
+                z_next,
+            });
+        }
+
+        Ok((prop_outs, eval_outs))
+    }
+}
+
+/// Encode the 24x28 techline slot tensor from `side`'s perspective (matching `TECH_SLOT_DIM = 28`
+/// in `python/minions_generaling_nets.py`).
+pub fn encode_tech_slots(
+    tl: &TechlineState,
+    side: u8,
+    roster_board: &MinionsState,
+) -> [[f32; TECH_SLOT_DIM]; MAX_TECHLINE] {
+    let mut out = [[0.0f32; TECH_SLOT_DIM]; MAX_TECHLINE];
+    let tbl20 = roster_tbl_of_20(roster_board.roster);
+    let me = side as usize;
+    let opp = 1 - me;
+    let len = (tl.len as usize).min(MAX_TECHLINE);
+    for idx in 0..len {
+        let row = &mut out[idx];
+        match tl.order[idx] {
+            TechSlot::Unit(u) if u >= 2 => {
+                let slot_i = (u - 2) as usize;
+                if slot_i < MAX_TECHLINE {
+                    row[..D_UNIT_SPELLS_FULL].copy_from_slice(&tbl20[slot_i]);
+                }
+            }
+            TechSlot::Special(sp) => {
+                row[20 + sp.index()] = 1.0;
+            }
+            _ => {}
+        }
+        row[23] = (idx as f32) / (MAX_TECHLINE as f32);
+        row[24] = f32::from(u8::from(tl.credits[me][idx] >= 1));
+        row[25] = f32::from(u8::from(tl.credits[me][idx] >= 2));
+        row[26] = f32::from(u8::from(tl.credits[opp][idx] >= 1));
+        row[27] = f32::from(u8::from(tl.credits[opp][idx] >= 2));
+    }
+    out
+}
+
+/// Encode the 28-element `gen_scal` vector from `side`'s perspective (matching `GEN_SCAL_DIM = 28`
+/// in `python/minions_generaling_nets.py`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gen_scal_parts(
+    tl: &TechlineState,
+    money: [u16; 2],
+    m_eff_rem: u16,
+    r_doom_total: u16,
+    scores: [u8; 2],
+    points_to_win: u8,
+    num_boards: u8,
+    turn: u16,
+    turn_cap: u16,
+    side: u8,
+    hand_is_sample: bool,
+    abs_depth: u8,
+) -> [f32; GEN_SCAL_DIM] {
+    let mut s = [0.0f32; GEN_SCAL_DIM];
+    let me = side as usize;
+    let opp = 1 - me;
+    let turns_left = if turn_cap == 0 {
+        MAX_TURNS
+    } else {
+        turn_cap.saturating_sub(turn)
+    };
+    let pts_left_me = points_to_win.saturating_sub(scores[me]);
+    let pts_left_opp = points_to_win.saturating_sub(scores[opp]);
+    let pts_diff = i32::from(scores[me]) - i32::from(scores[opp]);
+    s[0] = f32::from(money[me]) / 10.0;
+    s[1] = f32::from(money[opp]) / 10.0;
+    s[2] = f32::from(m_eff_rem) / 10.0;
+    s[3] = f32::from(r_doom_total) / 10.0;
+    s[4] = f32::from(pts_left_me) / 3.0;
+    s[5] = f32::from(pts_left_opp) / 3.0;
+    s[6] = (pts_diff as f32) / 3.0;
+    s[7] = f32::from(points_to_win) / 5.0;
+    s[8] = f32::from(num_boards) / (B_MAX as f32);
+    s[9] = f32::from(turns_left.min(MAX_TURNS)) / f32::from(MAX_TURNS);
+    s[10] = f32::from(tl.march_frontier[me]) / (MAX_TECHLINE as f32);
+    s[11] = f32::from(tl.march_frontier[opp]) / (MAX_TECHLINE as f32);
+    s[12] = ((tl.teched[me] & !tl.avail_this_turn[me]).count_ones() as f32) / 8.0;
+    s[13] = ((tl.teched[opp] & !tl.avail_this_turn[opp]).count_ones() as f32) / 8.0;
+    s[14] = (tl.avail_this_turn[me].count_ones() as f32) / 20.0;
+    s[15] = (tl.avail_this_turn[opp].count_ones() as f32) / 20.0;
+    s[16] = f32::from(tl.credits_left) / 4.0;
+    s[17] = f32::from(u8::from(tl.free_credit_left));
+    s[18] = f32::from(tl.extra_credits_bought) / 4.0;
+    s[19] = f32::from(tl.completions_this_turn) / 4.0;
+    s[20] = f32::from(tl.must_complete_count) / 4.0;
+    s[21] = f32::from(u8::from(tl.thaumaturgy_active[me]));
+    s[22] = f32::from(u8::from(tl.thaumaturgy_active[opp]));
+    s[23] = f32::from(u8::from(tl.has_special(side, SpecialTech::Copycat)));
+    s[24] = f32::from(u8::from(tl.has_special(side, SpecialTech::Metamagic)));
+    s[25] = f32::from(u8::from(tl.has_special(side, SpecialTech::Thaumaturgy)));
+    s[26] = f32::from(u8::from(hand_is_sample));
+    s[27] = f32::from(abs_depth) / 2.0;
+    s
+}
+
+/// Encode `gen_scal` directly from a [`MatchState`].
+pub fn encode_gen_scal(ms: &MatchState, hand_is_sample: bool, abs_depth: u8) -> [f32; GEN_SCAL_DIM] {
+    let tl = ms.techline.unwrap_or_else(|| TechlineState::from_order(&[]));
+    encode_gen_scal_parts(
+        &tl,
+        ms.money,
+        ms.m_eff_rem,
+        ms.r_doom_total,
+        ms.scores,
+        ms.points_to_win,
+        ms.num_boards,
+        ms.turn,
+        ms.turn_cap,
+        ms.side,
+        hand_is_sample,
+        abs_depth,
+    )
+}
+
+/// Encode the 8-element `global_scal` vector matching `GLOBAL_RSCAL_IDX = [0, 1, 4, 13, 14, 15, 16, 17]`.
+pub fn encode_global_scal_parts(
+    money_me: u16,
+    money_opp: u16,
+    scores: [u8; 2],
+    points_to_win: u8,
+    turn: u16,
+    turn_cap: u16,
+    side: u8,
+) -> [f32; 8] {
+    let me = side as usize;
+    let opp = 1 - me;
+    let turns_left = if turn_cap == 0 {
+        MAX_TURNS
+    } else {
+        turn_cap.saturating_sub(turn)
+    };
+    let pts_left_me = points_to_win.saturating_sub(scores[me]);
+    let pts_left_opp = points_to_win.saturating_sub(scores[opp]);
+    let pts_diff = i32::from(scores[me]) - i32::from(scores[opp]);
+    [
+        f32::from(money_me) / 10.0,
+        f32::from(money_opp) / 10.0,
+        f32::from(turns_left.min(MAX_TURNS)) / f32::from(MAX_TURNS),
+        f32::from(pts_left_me) / 3.0,
+        f32::from(pts_left_opp) / 3.0,
+        (pts_diff as f32) / 3.0,
+        f32::from(u8::from(pts_left_me > 1)),
+        f32::from(u8::from(pts_left_opp > 1)),
+    ]
+}
+
+/// Encode `global_scal` from a [`MatchState`] (using current remaining cash `m_eff_rem - r_doom_total`
+/// for mover money so `PostCacheFiLM` sees exact post-generaling remaining money).
+pub fn encode_global_scal(ms: &MatchState) -> [f32; 8] {
+    let rem_cash = ms.m_eff_rem.saturating_sub(ms.r_doom_total);
+    let opp_money = ms.money[(1 - ms.side) as usize];
+    encode_global_scal_parts(
+        rem_cash,
+        opp_money,
+        ms.scores,
+        ms.points_to_win,
+        ms.turn,
+        ms.turn_cap,
+        ms.side,
+    )
+}
+
+/// Encode per-board `[5, 4, 46]` `hand_b` spell tensors + `[5]` active `board_mask` from a
+/// specific absolute `perspective_side` (`0` or `1`).
+pub fn encode_match_hands_and_mask_for_side(
+    ms: &MatchState,
+    perspective_side: u8,
+) -> ([[[u8; NUM_SPELLS]; RSPELL_CHANNELS]; B_MAX], [f32; B_MAX]) {
+    let mut hands = [[[0u8; NUM_SPELLS]; RSPELL_CHANNELS]; B_MAX];
+    let mut mask = [0.0f32; B_MAX];
+    for b in 0..(ms.num_boards as usize).min(B_MAX) {
+        if let Some(ref board) = ms.boards[b] {
+            mask[b] = 1.0;
+            let mut b_view = board.clone();
+            b_view.side = perspective_side;
+            let canon = b_view.canonical();
+            let ti = arb_turn_inputs(&canon);
+            hands[b] = ti.rspell;
+        }
+    }
+    (hands, mask)
+}
+
+/// Encode per-board `[5, 4, 46]` `hand_b` spell tensors + `[5]` active `board_mask` for a
+/// [`MatchState`] from the current mover's perspective (`ms.side`).
+pub fn encode_match_hands_and_mask(
+    ms: &MatchState,
+) -> ([[[u8; NUM_SPELLS]; RSPELL_CHANNELS]; B_MAX], [f32; B_MAX]) {
+    encode_match_hands_and_mask_for_side(ms, ms.side)
+}
+
+/// Compute exact absolute-side pair `([ctx_side0[b], ctx_side1[b]])` + `techline_ctx` + `z_boards`
+/// for both sides (`0` and `1`) in a single batched `GenCore` call, guaranteeing that every
+/// `StepState` row evaluated during Stage-1 or Stage-2 receives the `ctx_128`
+/// (`[other_boards_b (0..64), techline_ctx (64..128)]`) matching its own absolute mover side
+/// (`usize::from(state.flipped)`), while in-graph `PostCacheFiLM` injects live per-row `global_scal`.
+fn compute_side_pair_gen_core(
+    ms: &MatchState,
+    pools_by_side: &[[[f32; POOL_H128_DIM]; B_MAX]; 2],
+    roster_board: &MinionsState,
+    gen_eval: &dyn GeneralingEval,
+) -> Result<(
+    [[[f32; GEN_CTX_DIM]; B_MAX]; 2],
+    [[f32; D_EMB]; 2],
+    [[[f32; D_EMB]; B_MAX]; 2],
+)> {
+    let tl = ms.techline.unwrap_or_else(|| TechlineState::from_order(&[]));
+    let mut groups = Vec::with_capacity(2);
+    for abs_side in 0..2u8 {
+        let (hb, bm) = encode_match_hands_and_mask_for_side(ms, abs_side);
+        let me_money = if abs_side == ms.side {
+            ms.m_eff_rem.saturating_sub(ms.r_doom_total)
+        } else {
+            ms.money[abs_side as usize]
+        };
+        let opp_money = if (1 - abs_side) == ms.side {
+            ms.m_eff_rem.saturating_sub(ms.r_doom_total)
+        } else {
+            ms.money[(1 - abs_side) as usize]
+        };
+        let m_eff_for_side = if abs_side == ms.side {
+            ms.m_eff_rem
+        } else {
+            ms.money[abs_side as usize]
+        };
+        let r_doom_for_side = if abs_side == ms.side {
+            ms.r_doom_total
+        } else {
+            0
+        };
+        let gen_scal = encode_gen_scal_parts(
+            &tl,
+            [
+                if abs_side == 0 { me_money } else { opp_money },
+                if abs_side == 1 { me_money } else { opp_money },
+            ],
+            m_eff_for_side,
+            r_doom_for_side,
+            ms.scores,
+            ms.points_to_win,
+            ms.num_boards,
+            ms.turn,
+            ms.turn_cap,
+            abs_side,
+            false,
+            0,
+        );
+        let global_scal = encode_global_scal_parts(
+            me_money,
+            opp_money,
+            ms.scores,
+            ms.points_to_win,
+            ms.turn,
+            ms.turn_cap,
+            abs_side,
+        );
+        groups.push(GenCoreGroupIn {
+            tech_slots: encode_tech_slots(&tl, abs_side, roster_board),
+            gen_scal,
+            pool_h128: pools_by_side[abs_side as usize],
+            hand_b: hb,
+            board_mask: bm,
+            global_scal,
+            z_override: None,
+        });
+    }
+    let out = gen_eval.eval_gen_core_batch(&groups, &[], &[])?;
+    let ob0 = out
+        .other_boards
+        .first()
+        .copied()
+        .unwrap_or([[0.0; D_EMB]; B_MAX]);
+    let ob1 = out
+        .other_boards
+        .get(1)
+        .copied()
+        .unwrap_or([[0.0; D_EMB]; B_MAX]);
+    let t0 = out.techline_ctx.first().copied().unwrap_or([0.0; D_EMB]);
+    let t1 = out.techline_ctx.get(1).copied().unwrap_or([0.0; D_EMB]);
+    let c0 = pack_gen_ctx_128(&ob0, &t0);
+    let c1 = pack_gen_ctx_128(&ob1, &t1);
+    let z0 = out.z_boards.first().copied().unwrap_or([[0.0; D_EMB]; B_MAX]);
+    let z1 = out.z_boards.get(1).copied().unwrap_or([[0.0; D_EMB]; B_MAX]);
+    Ok(([c0, c1], [t0, t1], [z0, z1]))
+}
+
+/// Encode a 36-element `cand_delta` vector for a [`GeneralingMove`].
+pub fn encode_cand_delta(
+    ms: &MatchState,
+    mv: GeneralingMove,
+    roster_board: &MinionsState,
+) -> [f32; CAND_DELTA_DIM] {
+    let mut cd = [0.0f32; CAND_DELTA_DIM];
+    let tbl20 = roster_tbl_of_20(roster_board.roster);
+    let tl = ms.techline.unwrap_or_else(|| TechlineState::from_order(&[]));
+    let cfg = ms.techline_cfg.unwrap_or(TechlineConfig::LOCKED);
+    let me = ms.side as usize;
+
+    match mv {
+        GeneralingMove::March => {
+            cd[0] = 1.0;
+            let idx = tl.march_frontier[me] as usize;
+            cd[6] = (idx as f32) / (MAX_TECHLINE as f32);
+            if idx < tl.len as usize {
+                if let TechSlot::Unit(u) = tl.order[idx] {
+                    if u >= 2 && ((u - 2) as usize) < MAX_TECHLINE {
+                        cd[16..36].copy_from_slice(&tbl20[(u - 2) as usize]);
+                    }
+                }
+            }
+        }
+        GeneralingMove::Tech(idx_u8) => {
+            cd[1] = 1.0;
+            let idx = idx_u8 as usize;
+            cd[6] = (idx as f32) / (MAX_TECHLINE as f32);
+            let refund = if tl.must_complete_count > 0 {
+                0
+            } else {
+                cfg.completion_refund(ms.num_boards)
+            };
+            cd[8] = f32::from(refund) / 10.0;
+            if idx < tl.len as usize {
+                match tl.order[idx] {
+                    TechSlot::Unit(u) => {
+                        cd[10] = 1.0;
+                        if u >= 2 && ((u - 2) as usize) < MAX_TECHLINE {
+                            cd[16..36].copy_from_slice(&tbl20[(u - 2) as usize]);
+                        }
+                    }
+                    TechSlot::Special(sp) => {
+                        cd[11 + sp.index()] = 1.0;
+                    }
+                }
+            }
+        }
+        GeneralingMove::BuyExtraCredit => {
+            cd[2] = 1.0;
+            let (_, uses_pre) = tl.buy_extra_credit_eligibility(
+                cfg,
+                ms.side,
+                ms.num_boards,
+                ms.m_eff_rem,
+                ms.can_draw_extra_credit_spell(),
+            );
+            let cost = if uses_pre {
+                cfg.discounted_credit_cost(ms.num_boards)
+            } else {
+                cfg.extra_credit_cost(ms.num_boards)
+            };
+            cd[7] = f32::from(cost) / 10.0;
+            cd[9] = f32::from(u8::from(uses_pre));
+        }
+        GeneralingMove::ActivateMetamagic => {
+            cd[3] = 1.0;
+        }
+        GeneralingMove::ActivateThaumaturgy => {
+            cd[4] = 1.0;
+        }
+        GeneralingMove::EndGeneraling => {
+            cd[5] = 1.0;
+        }
+    }
+    cd
+}
+
+/// Encode a 36-element `cand_delta` vector for rescoring a Phase 2 multi-board composite
+/// allocation through `BoardAgg -> GenT2`.
+pub fn encode_composite_delta(
+    total_adjusted_spend: u16,
+    total_inc_me: u16,
+    total_reb_opp: u16,
+    d_points_me: u8,
+    d_points_opp: u8,
+    joint_feas: f32,
+) -> [f32; CAND_DELTA_DIM] {
+    let mut cd = [0.0f32; CAND_DELTA_DIM];
+    cd[5] = 1.0; // BoardPlay composite completion
+    cd[14] = 1.0; // is_composite_rescore flag
+    cd[15] = f32::from(total_adjusted_spend) / 10.0;
+    cd[16] = f32::from(total_inc_me) / 10.0;
+    cd[17] = f32::from(total_reb_opp) / 10.0;
+    cd[18] = f32::from(d_points_me) / (B_MAX as f32);
+    cd[19] = f32::from(d_points_opp) / (B_MAX as f32);
+    cd[20] = joint_feas.clamp(0.0, 1.0);
+    cd
+}
+
+/// Concrete **Greedy-Techline Baseline** (`--greedy-techline`) for Phase 1.0 head-to-head gating:
+/// - Buy extra credit iff current remaining unspent cash `>= 9 * num_boards` and `BuyExtraCredit`
+///   is legal (`money >= 9` at `B = 1`).
+/// - Else complete the cheapest affordable unit on the marched frontier (`Tech(idx)` for
+///   `TechSlot::Unit(u)` minimizing unit cost, tie-breaking by lowest `idx`).
+/// - Else `March` if legal.
+/// - Else any remaining legal `Tech(idx)` (e.g. special tech if frontier is exhausted or
+///   `must_complete_count > 0`).
+/// - Else `EndGeneraling`.
+pub fn select_greedy_techline_move(ms: &MatchState) -> Option<GeneralingMove> {
+    let legal = ms.legal_generaling_moves();
+    if legal.is_empty() {
+        return None;
+    }
+    let rem_cash = ms.m_eff_rem.saturating_sub(ms.r_doom_total);
+    let buy_thresh = 9u16.saturating_mul(u16::from(ms.num_boards.max(1)));
+    if rem_cash >= buy_thresh && legal.contains(&GeneralingMove::BuyExtraCredit) {
+        return Some(GeneralingMove::BuyExtraCredit);
+    }
+
+    let tl = ms.techline?;
+    let roster = ms.boards[0].as_ref().map(|b| b.roster);
+
+    let mut best_unit_tech: Option<(u16, u8)> = None;
+    let mut first_any_tech: Option<u8> = None;
+    for &mv in &legal {
+        if let GeneralingMove::Tech(idx) = mv {
+            if first_any_tech.is_none() {
+                first_any_tech = Some(idx);
+            }
+            if let TechSlot::Unit(u) = tl.order[idx as usize] {
+                let cost = roster
+                    .map(|r| u16::from(r.stats[u as usize].cost))
+                    .unwrap_or(u16::from(u));
+                let better = match best_unit_tech {
+                    None => true,
+                    Some((bc, bi)) => cost < bc || (cost == bc && idx < bi),
+                };
+                if better {
+                    best_unit_tech = Some((cost, idx));
+                }
+            }
+        }
+    }
+
+    if let Some((_, idx)) = best_unit_tech {
+        return Some(GeneralingMove::Tech(idx));
+    }
+    if tl.must_complete_count > 0 {
+        if let Some(idx) = first_any_tech {
+            return Some(GeneralingMove::Tech(idx));
+        }
+    }
+    if legal.contains(&GeneralingMove::March) {
+        return Some(GeneralingMove::March);
+    }
+    if let Some(idx) = first_any_tech {
+        return Some(GeneralingMove::Tech(idx));
+    }
+    if legal.contains(&GeneralingMove::EndGeneraling) {
+        return Some(GeneralingMove::EndGeneraling);
+    }
+    Some(legal[0])
+}
+
+/// Configuration for [`Tier1::run_two_stage`].
+#[derive(Clone, Debug)]
+pub struct TwoStageConfig {
+    pub t1_params: T1Params,
+    /// Stage-1 generaling MCTS visits per sub-commit decision.
+    pub n1_stage1: u32,
+    /// Stage-2 board search Tier-1 visits per board.
+    pub n1_stage2: u32,
+    /// Shared Ply-1 Money Menu screening visits per board (configurable; default `64` for Phase 1.0).
+    pub menu_visits: u32,
+    /// Maximum distinct sinks retained in each board's shared Ply-1 Money Menu (default `16`).
+    pub menu_max_sinks: usize,
+    /// In-flight visits during Stage-2 `Tier1` search.
+    pub inflight: usize,
+    /// Mean-centered energy temperature `(E - mean(E)) / tau_gen` on `Generaling` nodes.
+    pub tau_gen: f32,
+    /// PUCT exploration constant on `Generaling` nodes.
+    pub c_gen: f32,
+    /// Visit threshold gating sequential nested `BuyExtraCredit` expansion (`buy j+1` opens at `n >= c_buy`).
+    pub c_buy: u32,
+    /// Tight PW coefficient (`0.5..=1.0`) on `SpellRevealChance` nodes.
+    pub c_rev: f32,
+    /// Visit-1 multi-draw CV probe count (`pw_init_k = 4`) on `SpellRevealChance` nodes.
+    pub pw_init_k_rev: u16,
+    /// Density-free EV mode for Phase 1.1 Ply 3+ abstract nodes.
+    pub ev_mode: EvMode,
+    /// Enable Phase 1.1 Ply 3+ continuous curried EBM (`<= 2` abstract hops).
+    pub ply3_ebm: bool,
+    /// Max L1-distinct integer candidates sampled per board by `BoardProposalNet` (`<= 6`).
+    pub ebm_k: usize,
+    /// Max abstract hops at Ply 3+ (`<= 2`).
+    pub ebm_max_hops: u8,
+    /// Top-`L` joint composites rescored via `BoardAgg -> GenT2` in Phase 2 (`<= 4`).
+    pub top_l_rescore: usize,
+    /// Use the concrete Greedy-Techline Baseline for Stage 1.
+    pub greedy_techline: bool,
+    /// Self-play mode: enforces `>= 4` min visits per root generaling sibling + Boltzmann/epsilon
+    /// played-move exploration with outcome masking.
+    pub self_play: bool,
+    /// Boltzmann-Q exploration temperature over root generaling siblings in self-play.
+    pub gen_explore_temp: f64,
+    /// Uniform epsilon exploration probability over root generaling siblings in self-play.
+    pub gen_explore_eps: f64,
+    /// Minimum visits forced on every legal root generaling sibling in self-play (`>= 4`).
+    pub gen_min_sib_visits: u32,
+    /// Outcome masking Q-drop threshold for off-policy generaling exploration.
+    pub mask_explore_dq: f32,
+    /// Per-turn PRNG seed.
+    pub seed: u64,
+}
+
+impl Default for TwoStageConfig {
+    fn default() -> Self {
+        Self {
+            t1_params: T1Params::default(),
+            n1_stage1: 64,
+            n1_stage2: 200,
+            menu_visits: 64,
+            menu_max_sinks: 16,
+            inflight: 16,
+            tau_gen: 1.0,
+            c_gen: 1.0,
+            c_buy: 8,
+            c_rev: 0.75,
+            pw_init_k_rev: 4,
+            ev_mode: EvMode::ChainComonotone,
+            ply3_ebm: false,
+            ebm_k: 6,
+            ebm_max_hops: 2,
+            top_l_rescore: 4,
+            greedy_techline: false,
+            self_play: false,
+            gen_explore_temp: 0.05,
+            gen_explore_eps: 0.05,
+            gen_min_sib_visits: 4,
+            mask_explore_dq: 0.04,
+            seed: 1,
+        }
+    }
+}
+
+/// Harvested `MLG1` record payload (converted to exact binary `MLG1` chunk by `latgen.rs`).
+#[derive(Clone, Debug)]
+pub struct Mlg1Sample {
+    pub turn: u16,
+    pub num_boards: u8,
+    pub abs_depth: u8,
+    pub hand_is_sample: u8,
+    pub visits: u32,
+    pub search_q: f32,
+    pub t1_world_v: f32,
+    pub mover_side: u8,
+    pub tech_slots: [[f32; TECH_SLOT_DIM]; MAX_TECHLINE],
+    pub gen_scal: [f32; GEN_SCAL_DIM],
+    pub board_mask: [f32; B_MAX],
+    pub pool_h128: [[f32; POOL_H128_DIM]; B_MAX],
+    pub hand_b: [[[u8; NUM_SPELLS]; RSPELL_CHANNELS]; B_MAX],
+    pub explore_masked: bool,
+}
+
+/// Harvested `MLG2` sibling payload linked to `local_root_idx` within the same turn's `mlg1_samples`.
+#[derive(Clone, Debug)]
+pub struct Mlg2Sample {
+    pub local_root_idx: usize,
+    pub visits: u32,
+    pub multi_ply_q: f32,
+    pub cand_delta: [f32; CAND_DELTA_DIM],
+}
+
+/// Harvested `MLBD` Pareto positive/negative payload for `CurriedBoardEbm` + `BoardProposalNet`.
+#[derive(Clone, Debug)]
+pub struct MlbdSample {
+    pub turn: u16,
+    pub regime_c: u8,
+    pub is_pos: u8,
+    pub visits: u32,
+    pub m_b_adj: u16,
+    pub inc_me: u16,
+    pub reb_opp: u16,
+    pub m_eff_rem: u16,
+    pub q_sink: f32,
+    pub pool_h128: [f32; POOL_H128_DIM],
+    pub hand_b: [[u8; NUM_SPELLS]; RSPELL_CHANNELS],
+    pub tech_ctx: [f32; D_EMB],
+    pub next_pool_h128: [f32; POOL_H128_DIM],
+    pub next_hand_b: [[u8; NUM_SPELLS]; RSPELL_CHANNELS],
+}
+
+/// Complete output of one full turn played by [`Tier1::run_two_stage`].
+pub struct TwoStageTurnOut {
+    pub generaling_moves: Vec<GeneralingMove>,
+    pub deltas: Vec<BoardDelta>,
+    pub stage1_gen_v: f32,
+    pub stage2_board_v: f32,
+    pub explore_masked: bool,
+    pub mlg1_samples: Vec<Mlg1Sample>,
+    pub mlg2_samples: Vec<Mlg2Sample>,
+    pub mlbd_samples: Vec<MlbdSample>,
+    pub board_t1_trees: Vec<Tier1>,
+    /// Post-generaling Stage-2 raw `MLGC` v1 sidecar records (`[abs_side 0, abs_side 1]`, 1,400 B each),
+    /// indexed by `usize::from(node_flipped)` when harvesting Stage-2 `t1/`, `t2/`, `t1e/` `.gctx` files.
+    pub stage2_gctx_by_side: [[u8; MLGC_REC_BYTES]; 2],
+}
+
+/// One realized sink cached in a board's shared Ply-1 Money Menu (`M_eff_max`).
+#[derive(Clone)]
+struct MoneyMenuSink {
+    delta: BoardDelta,
+    step_next: StepState,
+    regime_c: u8,
+}
+
+/// Shared Ply-1 Money Menu built once per board at `M_eff_max = m_eff_rem + max_completion_refunds`,
+/// filtered in O(S) by `adjusted_spend_me <= m_eff_rem` across Stage-1 generaling branches.
+#[derive(Clone)]
+struct Ply1MoneyMenu {
+    sinks: Vec<MoneyMenuSink>,
+    /// Preserved root `Lattice` built at `M_eff_max` (always call `ensure_state(u)` before `.state()`).
+    _lattice_sink_count: usize,
+}
+
+impl Ply1MoneyMenu {
+    fn filtered_indices(&self, m_eff_rem: u16, disallowed_offer_mask: u32) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (i, s) in self.sinks.iter().enumerate() {
+            if s.delta.adjusted_spend_me > m_eff_rem {
+                continue;
+            }
+            if let Some(slot) = s.delta.offer_pick_slot {
+                if (disallowed_offer_mask & (1u32 << (slot as u32))) != 0 {
+                    continue;
+                }
+            }
+            out.push(i);
+        }
+        out
+    }
+}
+
+/// Guaranteed-legal fallback turn actions on `board` under `allocated_budget` (respecting
+/// `disallowed_offer_mask` and trying friendly doomed unit exiles when `m_eff_rem < r_doom_board`).
+fn fallback_pass_actions(
+    board: &MinionsState,
+    allocated_budget: u16,
+    disallowed_offer_mask: u32,
+    need_doom_exile: bool,
+) -> Vec<MinionsMove> {
+    let mut s = board.clone();
+    let me = s.side;
+    s.money[me as usize] = allocated_budget;
+    let mut acts = Vec::with_capacity(6);
+
+    if s.spells_enabled {
+        if let Some(pool) = s.spells.as_deref().and_then(|sp| sp.cold.offered) {
+            if !pool.is_empty() {
+                let mut chosen: Option<u8> = None;
+                for idx in 0..pool.len() {
+                    if (disallowed_offer_mask & (1u32 << idx)) == 0 {
+                        let mv = MinionsMove::PickSpell { idx: idx as u8 };
+                        if Minions::is_legal(&s, &mv) {
+                            chosen = Some(idx as u8);
+                            break;
+                        }
+                    }
+                }
+                if chosen.is_none() {
+                    for idx in 0..pool.len() {
+                        let mv = MinionsMove::PickSpell { idx: idx as u8 };
+                        if Minions::is_legal(&s, &mv) {
+                            chosen = Some(idx as u8);
+                            break;
+                        }
+                    }
+                }
+                if let Some(idx) = chosen {
+                    let mv = MinionsMove::PickSpell { idx };
+                    s.apply_in_place(&mv);
+                    acts.push(mv);
+                }
+            }
+        }
+    }
+
+    let try_exile_doomed = |st: &mut MinionsState, out: &mut Vec<MinionsMove>| {
+        if !need_doom_exile {
+            return;
+        }
+        for c in 0..st.cells.len() {
+            let mv = MinionsMove::Exile { at: c as u8 };
+            if Minions::is_legal(st, &mv) {
+                let is_doomed = st
+                    .spells
+                    .as_deref()
+                    .is_some_and(|sp| (sp.unit_durs[c].flags & (1u8 << DUR_DOOM_SHIFT)) != 0);
+                if is_doomed {
+                    st.apply_in_place(&mv);
+                    out.push(mv);
+                }
+            }
+        }
+    };
+
+    try_exile_doomed(&mut s, &mut acts);
+    for _ in 0..4 {
+        if s.winner != 0 || s.side != me {
+            break;
+        }
+        let end_mv = MinionsMove::EndPhase;
+        if Minions::is_legal(&s, &end_mv) {
+            s.apply_in_place(&end_mv);
+            acts.push(end_mv);
+            if s.winner == 0 && s.side == me {
+                try_exile_doomed(&mut s, &mut acts);
+            }
+        } else {
+            break;
+        }
+    }
+    acts
+}
+
+/// Convert a canonical `StepState` sink (or `SpecialTurn`) into real-frame `MinionsMove` actions
+/// and verify via `board.step_board_for_match(...)`.
+fn realize_sink_to_delta(
+    board: &MinionsState,
+    allocated_budget: u16,
+    thaumaturgy_penalty: u16,
+    spec: &TurnSpec,
+    special: Option<&SpecialTurn>,
+) -> Option<(Vec<MinionsMove>, BoardDelta)> {
+    let acts_canon = match special {
+        Some(SpecialTurn::NecroReset(a) | SpecialTurn::Resign(a)) => a.clone(),
+        None => {
+            let mut b_canon = board.clone();
+            b_canon.money[b_canon.side as usize] = allocated_budget;
+            let canon = b_canon.canonical();
+            realize(&canon, spec).actions
+        }
+    };
+    let acts_real: Vec<MinionsMove> = if board.side == 1 {
+        acts_canon.iter().map(MinionsMove::rotated).collect()
+    } else {
+        acts_canon
+    };
+    let step_delta = board
+        .step_board_for_match(allocated_budget, &acts_real, thaumaturgy_penalty)
+        .ok()?;
+    Some((acts_real, BoardDelta::from(step_delta)))
+}
+
+#[inline]
+fn regime_of_delta(d: &BoardDelta) -> u8 {
+    if d.d_points_me > 0 {
+        REGIME_ME_WIN
+    } else if d.d_points_opp > 0 {
+        REGIME_OPP_WIN
+    } else {
+        REGIME_NONE
+    }
+}
+
+/// Maximum completion refund dollars still obtainable during the current turn's Stage-1 generaling.
+fn max_possible_completion_refunds(ms: &MatchState) -> u16 {
+    let (Some(cfg), Some(tl)) = (ms.techline_cfg, ms.techline) else {
+        return 0;
+    };
+    let completable = tl.completable_target_count(ms.side);
+    let max_credits = tl.credits_left.saturating_add(
+        (ms.m_eff_rem / cfg.discounted_credit_cost(ms.num_boards).max(1)).min(4) as u8,
+    );
+    let max_paid_completions = completable
+        .min(max_credits)
+        .saturating_sub(tl.must_complete_count);
+    u16::from(max_paid_completions).saturating_mul(cfg.completion_refund(ms.num_boards))
+}
+
+/// Build the shared Ply-1 Money Menu for one board at `M_eff_max` (always calling
+/// `lat.ensure_state(u)` before `.state()` under `LATTICE_EVICT = 3`!). Any real searched Ply-2
+/// opponent reply action sequences already expanded inside `t1` are harvested as *candidate*
+/// sequences into `shared_turn_pool` (never `fallback_pass_actions`).
+#[allow(clippy::too_many_arguments)]
+fn build_ply1_money_menu(
+    ms: &MatchState,
+    board_idx: usize,
+    m_eff_max: u16,
+    board_eval: &dyn LatticeEval,
+    params: &T1Params,
+    salt: u64,
+    menu_visits: u32,
+    max_sinks: usize,
+    mut shared_turn_pool: Option<&mut SharedTurnPool>,
+) -> Result<Ply1MoneyMenu> {
+    let r_doom_b = ms.r_doom_board[board_idx];
+    let alloc_max = m_eff_max.saturating_sub(r_doom_b);
+    let board = ms.prepare_board_for_play(board_idx, alloc_max)?;
+    let thaum_pen = ms.current_thaumaturgy_penalty_per_board();
+    let start = StepState::begin(&board, salt);
+
+    let mut sinks = Vec::new();
+    let mut seen_keys: HashSet<(u16, u16, u16, u8, Option<u8>)> = HashSet::new();
+
+    // Run configurable Tier-1 screen at M_eff_max to populate diverse spend/income/regime sinks,
+    // ranked by `(visits, Q)` descending so top-visited searched sinks occupy the front slots.
+    let mut screen_params = params.clone();
+    screen_params.pw_c = (max_sinks as f32).clamp(4.0, 24.0);
+    screen_params.pw_alpha = 0.0;
+    let mut t1 = Tier1::new(start, screen_params);
+    let screen_visits = menu_visits.max(8);
+    let _ = t1.run_inflight(board_eval, screen_visits, 4);
+
+    let mut lattice_sink_count = 0usize;
+    let mut child_ids: Vec<u32> = t1.nodes[0].children.clone();
+    child_ids.sort_by(|&a, &b| {
+        let na = &t1.nodes[a as usize];
+        let nb = &t1.nodes[b as usize];
+        nb.done_n()
+            .cmp(&na.done_n())
+            .then_with(|| nb.q_for_parent().total_cmp(&na.q_for_parent()))
+    });
+    for cid in child_ids {
+        let (sink_id, special_turn) = {
+            let cn = &t1.nodes[cid as usize];
+            (cn.sink, cn.special_turn.clone())
+        };
+        let spec_opt = if sink_id != NONE {
+            if let Some(lat) = t1.nodes[0].lattice.as_deref_mut() {
+                // CRITICAL LATTICE_EVICT=3 invariant: always ensure_state(u) before .state()!
+                lat.ensure_state(sink_id);
+                lattice_sink_count += 1;
+                lat.nodes
+                    .get(sink_id as usize)
+                    .map(|nd| *nd.state().done())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(spec) = spec_opt {
+            if let Some((_, delta)) = realize_sink_to_delta(
+                &board,
+                alloc_max,
+                thaum_pen,
+                &spec,
+                special_turn.as_ref(),
+            ) {
+                // Harvest real searched Ply-2 opponent reply actions (if expanded inside `t1`)
+                // into `SharedTurnPool` as candidate replies only — NEVER `fallback_pass_actions`!
+                if let Some(pool) = shared_turn_pool.as_deref_mut() {
+                    if delta.next_board.winner == 0 && delta.next_board.side != ms.side {
+                        let opp_cids: Vec<u32> = t1.nodes[cid as usize].children.clone();
+                        if let Some(&best_opp_cid) = opp_cids
+                            .iter()
+                            .max_by_key(|&&oc| t1.nodes[oc as usize].done_n())
+                        {
+                            let (opp_sink_id, opp_special) = {
+                                let on = &t1.nodes[best_opp_cid as usize];
+                                (on.sink, on.special_turn.clone())
+                            };
+                            if opp_sink_id != NONE {
+                                if let Some(lat2) = t1.nodes[cid as usize].lattice.as_deref_mut() {
+                                    lat2.ensure_state(opp_sink_id);
+                                    if let Some(opp_spec) = lat2
+                                        .nodes
+                                        .get(opp_sink_id as usize)
+                                        .map(|nd| *nd.state().done())
+                                    {
+                                        let opp_canon = delta.next_board.canonical();
+                                        if let Some((opp_acts_canon, _)) = realize_sink_to_delta(
+                                            &opp_canon,
+                                            opp_canon.money[0],
+                                            0,
+                                            &opp_spec,
+                                            opp_special.as_ref(),
+                                        ) {
+                                            pool.publish(opp_canon, opp_acts_canon);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let reg = regime_of_delta(&delta);
+                let key = (
+                    delta.adjusted_spend_me,
+                    delta.eot_income_me,
+                    delta.rebate_opp,
+                    reg,
+                    delta.offer_pick_slot,
+                );
+                if seen_keys.insert(key) {
+                    let step_next = StepState::begin(&delta.next_board, salt ^ u64::from(cid));
+                    sinks.push(MoneyMenuSink {
+                        delta,
+                        step_next,
+                        regime_c: reg,
+                    });
+                }
+            }
+        }
+        if sinks.len() >= max_sinks {
+            break;
+        }
+    }
+
+    // Append guaranteed-legal pass baseline LAST (including doom-exile pass if doomed) so it
+    // never displaces higher-visited searched sinks from `take(6)`, yet remains available
+    // whenever a low-budget branch filters out all expensive searched sinks.
+    let pass_acts = fallback_pass_actions(&board, alloc_max, 0, r_doom_b > 0);
+    if let Ok(sd) = board.step_board_for_match(alloc_max, &pass_acts, thaum_pen) {
+        let delta = BoardDelta::from(sd);
+        let reg = regime_of_delta(&delta);
+        let key = (
+            delta.adjusted_spend_me,
+            delta.eot_income_me,
+            delta.rebate_opp,
+            reg,
+            delta.offer_pick_slot,
+        );
+        if seen_keys.insert(key) {
+            let step_next = StepState::begin(&delta.next_board, salt ^ 0x51a7);
+            sinks.push(MoneyMenuSink {
+                delta,
+                step_next,
+                regime_c: reg,
+            });
+        }
+    }
+
+    Ok(Ply1MoneyMenu {
+        sinks,
+        _lattice_sink_count: lattice_sink_count,
+    })
+}
+
+/// Softmax over mean-centered raw energies `(E_i - mean(E)) / tau_gen` (never collapses at `K = 2`).
+fn mean_centered_energy_priors(energies: &[f32], tau_gen: f32) -> Vec<f64> {
+    let k = energies.len();
+    if k == 0 {
+        return Vec::new();
+    }
+    let tau = f64::from(tau_gen.max(1e-3));
+    let mean = energies.iter().map(|&e| f64::from(e)).sum::<f64>() / (k as f64);
+    let mut max_z = f64::NEG_INFINITY;
+    let mut zs = Vec::with_capacity(k);
+    for &e in energies {
+        let z = (f64::from(e) - mean) / tau;
+        if z > max_z {
+            max_z = z;
+        }
+        zs.push(z);
+    }
+    let mut exps = Vec::with_capacity(k);
+    let mut sum = 0.0f64;
+    for z in zs {
+        let w = (z - max_z).exp();
+        sum += w;
+        exps.push(w);
+    }
+    if sum <= 0.0 || !sum.is_finite() {
+        return vec![1.0 / (k as f64); k];
+    }
+    for w in &mut exps {
+        *w /= sum;
+    }
+    exps
+}
+
+/// Convert `f32[D_EMB]` <-> `[u16; D_EMB]` IEEE-754 `f16` bits for [`AbstractMetaState`].
+#[inline]
+fn f32_to_f16_bits_emb(src: &[f32; D_EMB]) -> [u16; D_EMB] {
+    let mut out = [0u16; D_EMB];
+    for i in 0..D_EMB {
+        out[i] = f16::from_f32(src[i]).to_bits();
+    }
+    out
+}
+
+#[inline]
+fn f16_bits_to_f32_emb(src: &[u16; D_EMB]) -> [f32; D_EMB] {
+    let mut out = [0.0f32; D_EMB];
+    for i in 0..D_EMB {
+        out[i] = f16::from_bits(src[i]).to_f32();
+    }
+    out
+}
+
+/// Sample `k <= 6` L1-distinct integer `(regime_c, m_adj, inc_me, reb_opp)` proposals from
+/// [`BoardPropOut`], retaining at least 1 top candidate per regime `c in 0..3`.
+fn sample_distinct_ebm_proposals(
+    prop: &BoardPropOut,
+    m_eff_rem: u16,
+    max_k: usize,
+    rng: &mut FastRng,
+) -> Vec<(u8, u16, u16, u16)> {
+    let max_k = max_k.clamp(1, 6);
+    let m_cap = (usize::from(m_eff_rem)).min(EBM_M_BINS - 1);
+
+    let argmax = |slice: &[f32]| -> usize {
+        slice
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map_or(0, |(i, _)| i)
+    };
+    let sample_cat = |slice: &[f32], rng: &mut FastRng| -> usize {
+        let mut max_l = f32::NEG_INFINITY;
+        for &v in slice {
+            if v > max_l {
+                max_l = v;
+            }
+        }
+        let mut sum = 0.0f64;
+        let mut cdf = Vec::with_capacity(slice.len());
+        for &v in slice {
+            let w = f64::from(v - max_l).exp();
+            sum += w;
+            cdf.push(sum);
+        }
+        if sum <= 0.0 || !sum.is_finite() {
+            return 0;
+        }
+        let u = (rng.next_u64() as f64 / (u64::MAX as f64)) * sum;
+        cdf.partition_point(|&c| c < u).min(slice.len() - 1)
+    };
+
+    let mut out: Vec<(u8, u16, u16, u16)> = Vec::with_capacity(max_k);
+    // Guarantee >= 1 mode candidate per regime c in 0..3 so threshold Necro-kill modes survive
+    for c in 0..3u8 {
+        if out.len() >= max_k {
+            break;
+        }
+        let ci = c as usize;
+        let m = argmax(&prop.logits_m[ci][..=m_cap]) as u16;
+        let inc = argmax(&prop.logits_inc[ci]) as u16;
+        let reb = argmax(&prop.logits_reb[ci]) as u16;
+        let tup = (c, m, inc, reb);
+        if !out.contains(&tup) {
+            out.push(tup);
+        }
+    }
+
+    // Fill remaining slots with L1-distinct categorical draws
+    for _ in 0..16 {
+        if out.len() >= max_k {
+            break;
+        }
+        let c = sample_cat(&prop.logits_c, rng) as u8;
+        let ci = c as usize;
+        let m = sample_cat(&prop.logits_m[ci][..=m_cap], rng) as u16;
+        let inc = sample_cat(&prop.logits_inc[ci], rng) as u16;
+        let reb = sample_cat(&prop.logits_reb[ci], rng) as u16;
+        let tup = (c, m, inc, reb);
+        if !out.contains(&tup) {
+            out.push(tup);
+        }
+    }
+    out
+}
+
+/// Evaluate a Ply 3+ [`AbstractMetaState`] via `BoardProposalNet` + `CurriedBoardEbm` +
+/// `GenT1` (sole value authority on ALL abstract nodes!) + `accumulate_node_ev` (and
+/// `compose_integer_dp` for `B > 1`), strictly bounded to `<= cfg.ebm_max_hops.min(2)` hops.
+fn eval_abstract_meta_node(
+    meta: &AbstractMetaState,
+    roster_board: &MinionsState,
+    gen_eval: &dyn GeneralingEval,
+    cfg: &TwoStageConfig,
+    rng: &mut FastRng,
+) -> Result<f32> {
+    let me = meta.side as usize;
+    let opp = 1 - me;
+    if meta.scores[me] >= meta.points_to_win {
+        return Ok(1.0);
+    }
+    if meta.scores[opp] >= meta.points_to_win {
+        return Ok(0.0);
+    }
+
+    let tech_slots = encode_tech_slots(&meta.techline, meta.side, roster_board);
+    let gen_scal = encode_gen_scal_parts(
+        &meta.techline,
+        meta.money,
+        meta.money[me],
+        0,
+        meta.scores,
+        meta.points_to_win,
+        meta.num_boards,
+        meta.turn,
+        MAX_TURNS,
+        meta.side,
+        false,
+        meta.abs_depth,
+    );
+    let global_scal = encode_global_scal_parts(
+        meta.money[me],
+        meta.money[opp],
+        meta.scores,
+        meta.points_to_win,
+        meta.turn,
+        MAX_TURNS,
+        meta.side,
+    );
+
+    let mut board_mask = [0.0f32; B_MAX];
+    let mut z_override = [[0.0f32; D_EMB]; B_MAX];
+    for b in 0..(meta.num_boards as usize).min(B_MAX) {
+        if meta.is_board_active(b) {
+            board_mask[b] = 1.0;
+            z_override[b] = f16_bits_to_f32_emb(&meta.z_boards[b]);
+        }
+    }
+
+    // Pass 64-d post-BoardSummarizer latents via `z_override: Some(...)` (`use_z_override = 1.0`)
+    // so `GenCoreExport` bypasses `BoardSummarizer` cleanly without double-summarizing!
+    let group = GenCoreGroupIn {
+        tech_slots,
+        gen_scal,
+        pool_h128: [[0.0f32; POOL_H128_DIM]; B_MAX],
+        hand_b: [[[0u8; NUM_SPELLS]; RSPELL_CHANNELS]; B_MAX],
+        board_mask,
+        global_scal,
+        z_override: Some(z_override),
+    };
+    let core_out = gen_eval.eval_gen_core_batch(&[group], &[], &[])?;
+    let v_fallback = core_out.v_g1.first().copied().unwrap_or(0.5);
+    let tech_ctx = core_out.techline_ctx.first().copied().unwrap_or([0.0; D_EMB]);
+
+    let max_hops = cfg.ebm_max_hops.min(2);
+    if !cfg.ply3_ebm || !gen_eval.has_board_ebm() || meta.abs_depth >= max_hops {
+        return Ok(v_fallback);
+    }
+
+    let num_boards = (meta.num_boards as usize).clamp(1, B_MAX);
+    let mut prop_reqs = Vec::with_capacity(num_boards);
+    for b in 0..num_boards {
+        prop_reqs.push(BoardPropIn {
+            z_b: f16_bits_to_f32_emb(&meta.z_boards[b]),
+            tech_ctx,
+            m_eff_rem: f32::from(meta.money[me]),
+        });
+    }
+    let (prop_outs, _) = gen_eval.eval_board_ebm_batch(&prop_reqs, &[])?;
+
+    let mut per_board_raw: Vec<Vec<(u8, u16, u16, u16)>> = Vec::with_capacity(num_boards);
+    let mut ebm_reqs = Vec::new();
+    for b in 0..num_boards {
+        let zb = f16_bits_to_f32_emb(&meta.z_boards[b]);
+        let props_b = sample_distinct_ebm_proposals(&prop_outs[b], meta.money[me], cfg.ebm_k, rng);
+        for &(c, m, inc, reb) in &props_b {
+            let mut c_oh = [0.0f32; 3];
+            c_oh[(c as usize).min(2)] = 1.0;
+            ebm_reqs.push(BoardEbmEvalIn {
+                z_b: zb,
+                tech_ctx,
+                e_b: [
+                    f32::from(m) * 0.1,
+                    f32::from(inc) * 0.1,
+                    f32::from(reb) * 0.1,
+                ],
+                c_b: c_oh,
+            });
+        }
+        per_board_raw.push(props_b);
+    }
+    if ebm_reqs.is_empty() {
+        return Ok(v_fallback);
+    }
+
+    let (_, ebm_outs) = gen_eval.eval_board_ebm_batch(&[], &ebm_reqs)?;
+
+    // Build per-board surviving EbmCandidates (retaining >= 1 per regime with F > DEFAULT_MIN_FEAS)
+    let mut per_board_cands: Vec<Vec<EbmCandidate>> = Vec::with_capacity(num_boards);
+    let mut flat_idx = 0usize;
+    for b in 0..num_boards {
+        let mut cands_b = Vec::new();
+        for &(c, m, inc, reb) in &per_board_raw[b] {
+            let ev_o = &ebm_outs[flat_idx];
+            flat_idx += 1;
+            if ev_o.feas_f > DEFAULT_MIN_FEAS {
+                let mut cand = EbmCandidate {
+                    regime_c: c,
+                    adjusted_spend_m: m,
+                    inc_me: inc,
+                    reb_opp: reb,
+                    feas_f: ev_o.feas_f,
+                    val_w: v_fallback,
+                    next_z_b: f32_to_f16_bits_emb(&ev_o.z_next),
+                };
+                // Surrogate single-board value adjusted by economic/point delta prior to GenT1 eval
+                let (d_me, d_opp) = cand.regime_points();
+                let econ_delta = (f32::from(inc) - f32::from(m) - f32::from(reb)) * 0.02
+                    + (f32::from(d_me) - f32::from(d_opp)) * 0.35;
+                cand.val_w = (v_fallback + econ_delta).clamp(0.01, 0.99);
+                cands_b.push(cand);
+            }
+        }
+        if cands_b.is_empty() {
+            // Guaranteed feasible stay-put fallback
+            cands_b.push(EbmCandidate {
+                regime_c: REGIME_NONE,
+                adjusted_spend_m: 0,
+                inc_me: 2,
+                reb_opp: 0,
+                feas_f: 1.0,
+                val_w: v_fallback,
+                next_z_b: meta.z_boards[b],
+            });
+        }
+        per_board_cands.push(cands_b);
+    }
+
+    let next_side = 1 - meta.side;
+    if num_boards == 1 {
+        let mut evaluated = Vec::with_capacity(per_board_cands[0].len());
+        for mut cand in per_board_cands.into_iter().next().unwrap_or_default() {
+            let mut next_meta = meta.clone();
+            let (d_me, d_opp) = cand.regime_points();
+            next_meta.scores[me] = next_meta.scores[me].saturating_add(d_me);
+            next_meta.scores[opp] = next_meta.scores[opp].saturating_add(d_opp);
+            next_meta.money[me] = meta.money[me]
+                .saturating_sub(cand.adjusted_spend_m)
+                .saturating_add(cand.inc_me);
+            next_meta.money[opp] = meta.money[opp].saturating_add(cand.reb_opp);
+            next_meta.z_boards[0] = cand.next_z_b;
+            next_meta.side = next_side;
+            next_meta.turn = next_meta.turn.saturating_add(1);
+            next_meta.abs_depth = next_meta.abs_depth.saturating_add(1);
+            next_meta.techline.end_turn(meta.side);
+            let child_v = eval_abstract_meta_node(&next_meta, roster_board, gen_eval, cfg, rng)?;
+            cand.val_w = 1.0 - child_v;
+            evaluated.push(cand);
+        }
+        Ok(accumulate_node_ev(&evaluated, v_fallback, cfg.ev_mode))
+    } else {
+        // Phase 2 multi-board Ply 3+: compose_integer_dp + top-L GenT1/GenT2 rescore!
+        let slices: Vec<&[EbmCandidate]> = per_board_cands.iter().map(Vec::as_slice).collect();
+        let joints = compose_integer_dp(&slices, meta.money[me], cfg.top_l_rescore.max(1));
+        if joints.is_empty() {
+            return Ok(v_fallback);
+        }
+        let mut comp_cands = Vec::with_capacity(joints.len());
+        for ja in joints {
+            let mut next_meta = meta.clone();
+            next_meta.scores[me] = next_meta.scores[me].saturating_add(ja.d_points_me);
+            next_meta.scores[opp] = next_meta.scores[opp].saturating_add(ja.d_points_opp);
+            next_meta.money[me] = meta.money[me]
+                .saturating_sub(ja.total_adjusted_spend)
+                .saturating_add(ja.total_inc_me);
+            next_meta.money[opp] = meta.money[opp].saturating_add(ja.total_reb_opp);
+            for b in 0..num_boards {
+                next_meta.z_boards[b] = per_board_cands[b][ja.cand_idx[b] as usize].next_z_b;
+            }
+            next_meta.side = next_side;
+            next_meta.turn = next_meta.turn.saturating_add(1);
+            next_meta.abs_depth = next_meta.abs_depth.saturating_add(1);
+            next_meta.techline.end_turn(meta.side);
+            let child_v = eval_abstract_meta_node(&next_meta, roster_board, gen_eval, cfg, rng)?;
+            let reg = if ja.d_points_me > ja.d_points_opp {
+                REGIME_ME_WIN
+            } else if ja.d_points_opp > ja.d_points_me {
+                REGIME_OPP_WIN
+            } else {
+                REGIME_NONE
+            };
+            comp_cands.push(EbmCandidate {
+                regime_c: reg,
+                adjusted_spend_m: ja.total_adjusted_spend,
+                inc_me: ja.total_inc_me,
+                reb_opp: ja.total_reb_opp,
+                feas_f: ja.joint_feas,
+                val_w: 1.0 - child_v,
+                next_z_b: next_meta.z_boards[0],
+            });
+        }
+        Ok(accumulate_node_ev(&comp_cands, v_fallback, cfg.ev_mode))
+    }
+}
+
+/// Internal Stage-1 generaling MCTS node supporting all 5 [`T1NodeKind`] variants.
+struct Stage1Node {
+    kind: T1NodeKind,
+    state: MatchState,
+    mv_from_parent: Option<GeneralingMove>,
+    cand_delta: [f32; CAND_DELTA_DIM],
+    prior: f64,
+    n: u32,
+    w: f64,
+    /// First (creation) value recorded on Visit 1 so multi-ply Q can strictly strip 1-ply creation.
+    first_v: Option<f64>,
+    expanded: bool,
+    children: Vec<usize>,
+    /// `SpellRevealChance` Visit-1 multi-draw CV state (`pw_init_k = 4`, mover own deck only).
+    rev_probe_mean: Option<f64>,
+    rev_cached_cards: VecDeque<(SpellId, f64)>,
+    /// Cached `GenCore` outputs for this node (`v_g1`, per-side `ctx_by_side[0..2][0..B]`, `z_boards`).
+    v_g1: f32,
+    t1_world_v: f32,
+    ctx_by_side: [[[f32; GEN_CTX_DIM]; B_MAX]; 2],
+    z_boards: [[f32; D_EMB]; B_MAX],
+    /// Abstract Ply 3+ state attached to `T1NodeKind::BoardAbstract { abstract_depth }` nodes.
+    abs_meta: Option<AbstractMetaState>,
+}
+
+impl Stage1Node {
+    fn new(kind: T1NodeKind, state: MatchState, mv: Option<GeneralingMove>, prior: f64) -> Self {
+        Self {
+            kind,
+            state,
+            mv_from_parent: mv,
+            cand_delta: [0.0; CAND_DELTA_DIM],
+            prior,
+            n: 0,
+            w: 0.0,
+            first_v: None,
+            expanded: false,
+            children: Vec::new(),
+            rev_probe_mean: None,
+            rev_cached_cards: VecDeque::new(),
+            v_g1: 0.5,
+            t1_world_v: -1.0,
+            ctx_by_side: [[[0.0; GEN_CTX_DIM]; B_MAX]; 2],
+            z_boards: [[0.0; D_EMB]; B_MAX],
+            abs_meta: None,
+        }
+    }
+
+    #[inline]
+    fn q(&self) -> f64 {
+        if self.n == 0 {
+            0.5
+        } else {
+            self.w / f64::from(self.n)
+        }
+    }
+
+    /// Multi-ply Q strictly stripping the blind 1-ply creation sample (`first_v`) when `n >= 2`
+    /// (matching `world_ply2_q_for_parent` discipline).
+    #[inline]
+    fn multi_ply_q(&self) -> f64 {
+        if self.n >= 2 {
+            if let Some(v0) = self.first_v {
+                return ((self.w - v0) / f64::from(self.n - 1)).clamp(0.0, 1.0);
+            }
+        }
+        self.q()
+    }
+}
+
+/// Sample `k` independent card draws from mover's own deck (without mutating `ms`, zero opp-hand coupling).
+fn sample_own_deck_reveals(ms: &MatchState, k: usize, rng: &mut FastRng) -> Vec<SpellId> {
+    let Some(ref pool) = ms.spell_pool else {
+        return Vec::new();
+    };
+    let s = ms.side as usize;
+    let mut counts = pool.deck_counts[s];
+    if multiset_total(&counts) == 0 {
+        for i in 0..NUM_SPELLS {
+            counts[i] = counts[i]
+                .saturating_add(pool.pub_spent[s][i])
+                .saturating_add(pool.passed[s][i]);
+        }
+    }
+    let total = multiset_total(&counts);
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(k);
+    for _ in 0..k {
+        let mut pick = (rng.next_u64() % u64::from(total)) as u16;
+        for (i, &cnt) in counts.iter().enumerate() {
+            let c = u16::from(cnt);
+            if pick < c {
+                if let Some(sp) = SpellId::from_u8(i as u8) {
+                    out.push(sp);
+                }
+                break;
+            }
+            pick -= c;
+        }
+    }
+    out
+}
+
+/// Compute a fresh [`AbstractMetaState`] directly from the true post-move [`StepState`]s by
+/// running `eval_pool_h128_batch` + 1× `GenCore` in `next_side`'s own perspective frame, so
+/// `BoardProposalNet`/`CurriedBoardEbm` always enter Ply 3+ with true updated post-move `z_b`
+/// (NEVER stale pre-move wrong-perspective embeddings!).
+#[allow(clippy::too_many_arguments)]
+fn build_abstract_meta_from_post_states(
+    post_states: &[&StepState],
+    next_tl: TechlineState,
+    next_money: [u16; 2],
+    next_scores: [u8; 2],
+    points_to_win: u8,
+    next_side: u8,
+    next_turn: u16,
+    turn_cap: u16,
+    num_boards: usize,
+    roster_board: &MinionsState,
+    gen_eval: &dyn GeneralingEval,
+) -> Result<AbstractMetaState> {
+    let nb = num_boards.clamp(1, B_MAX);
+    let post_pools = gen_eval.eval_pool_h128_batch(&post_states[..nb])?;
+    let mut pool_h128 = [[0.0f32; POOL_H128_DIM]; B_MAX];
+    let mut hand_b = [[[0u8; NUM_SPELLS]; RSPELL_CHANNELS]; B_MAX];
+    let mut board_mask = [0.0f32; B_MAX];
+    let mut mask_bits = 0u8;
+    for b in 0..nb {
+        pool_h128[b] = post_pools[b];
+        hand_b[b] = arb_turn_inputs(&post_states[b].base.state).rspell;
+        board_mask[b] = 1.0;
+        mask_bits |= 1u8 << b;
+    }
+    let me = next_side as usize;
+    let opp = 1 - me;
+    let group = GenCoreGroupIn {
+        tech_slots: encode_tech_slots(&next_tl, next_side, roster_board),
+        gen_scal: encode_gen_scal_parts(
+            &next_tl,
+            next_money,
+            next_money[me],
+            0,
+            next_scores,
+            points_to_win,
+            nb as u8,
+            next_turn,
+            turn_cap,
+            next_side,
+            false,
+            1,
+        ),
+        pool_h128,
+        hand_b,
+        board_mask,
+        global_scal: encode_global_scal_parts(
+            next_money[me],
+            next_money[opp],
+            next_scores,
+            points_to_win,
+            next_turn,
+            turn_cap,
+            next_side,
+        ),
+        z_override: None,
+    };
+    let out = gen_eval.eval_gen_core_batch(&[group], &[], &[])?;
+    let z_f32 = out.z_boards.first().copied().unwrap_or([[0.0; D_EMB]; B_MAX]);
+    let mut z_arr = [[0u16; D_EMB]; B_MAX];
+    for b in 0..nb {
+        z_arr[b] = f32_to_f16_bits_emb(&z_f32[b]);
+    }
+    Ok(AbstractMetaState {
+        techline: next_tl,
+        money: next_money,
+        scores: next_scores,
+        points_to_win,
+        side: next_side,
+        turn: next_turn,
+        num_boards: nb as u8,
+        board_mask: mask_bits,
+        abs_depth: 1,
+        z_boards: z_arr,
+    })
+}
+
+/// Seed Stage-2 Multi-Board per-board budgets `[0..B]` from Stage-1's winning `compose_integer_dp`
+/// allocation over the shared Ply-1 money menus (distributing unspent slack up to `m_eff_rem`),
+/// so asymmetric Blotto spends (e.g. `$5 + $1` on `B = 2, rem_cash = $6`) remain reachable in
+/// Stage 2 instead of being capped at an equal `rem_cash / B` split.
+#[allow(clippy::too_many_arguments)]
+fn plan_stage2_multiboard_budgets(
+    state: &MatchState,
+    menus: Option<&[Ply1MoneyMenu]>,
+    s2_ctx_by_side: &[[[f32; GEN_CTX_DIM]; B_MAX]; 2],
+    gen_eval: &dyn GeneralingEval,
+    cfg: &TwoStageConfig,
+) -> Result<[u16; B_MAX]> {
+    let num_boards = (state.num_boards as usize).clamp(1, B_MAX);
+    let m_eff_rem = state.m_eff_rem;
+    let mut budgets = [0u16; B_MAX];
+    let Some(menus) = menus else {
+        for b in 0..num_boards {
+            budgets[b] = m_eff_rem.max(state.r_doom_board[b]);
+        }
+        return Ok(budgets);
+    };
+
+    let mut eval_states: Vec<StepState> = Vec::new();
+    let mut eval_ctxs: Vec<[f32; GEN_CTX_DIM]> = Vec::new();
+    let mut eval_locs: Vec<(usize, usize)> = Vec::new();
+    let mut per_board_scored: Vec<Vec<(usize, f32)>> = vec![Vec::new(); num_boards];
+    for b in 0..num_boards {
+        let filtered = menus[b].filtered_indices(m_eff_rem, 0);
+        for &si in filtered.iter().take(cfg.menu_max_sinks.max(8)) {
+            let ss = menus[b].sinks[si].step_next.clone();
+            let row_abs_side = usize::from(ss.flipped);
+            eval_states.push(ss);
+            eval_ctxs.push(s2_ctx_by_side[row_abs_side][b]);
+            eval_locs.push((b, si));
+        }
+    }
+    if !eval_states.is_empty() {
+        let refs: Vec<&StepState> = eval_states.iter().collect();
+        let vals = gen_eval.eval_values_with_ctx(&refs, &eval_ctxs)?;
+        for ((b, si), &v_next_mover) in eval_locs.iter().zip(vals.iter()) {
+            let sink = &menus[*b].sinks[*si];
+            let v_me = if sink.delta.d_points_me > 0 {
+                1.0f32
+            } else if sink.delta.d_points_opp > 0 {
+                0.0f32
+            } else {
+                let same_side = sink.delta.next_board.side == state.side;
+                edge_v(same_side, f64::from(v_next_mover)) as f32
+            };
+            per_board_scored[*b].push((*si, v_me));
+        }
+    }
+
+    let offer_len = state
+        .spell_pool
+        .as_ref()
+        .map_or(0usize, |p| p.offer_row.len());
+    let mut match_scores = [[None; MAX_OFFER]; B_MAX];
+    let mut no_pick = [None; B_MAX];
+    for b in 0..num_boards {
+        for &(si, v_me) in &per_board_scored[b] {
+            let s = &menus[b].sinks[si];
+            match s.delta.offer_pick_slot {
+                Some(slot) if (slot as usize) < offer_len => {
+                    let cur = match_scores[b][slot as usize].unwrap_or(f64::NEG_INFINITY);
+                    if f64::from(v_me) > cur {
+                        match_scores[b][slot as usize] = Some(f64::from(v_me));
+                    }
+                }
+                _ => {
+                    let cur = no_pick[b].unwrap_or(f64::NEG_INFINITY);
+                    if f64::from(v_me) > cur {
+                        no_pick[b] = Some(f64::from(v_me));
+                    }
+                }
+            }
+        }
+        if no_pick[b].is_none() && match_scores[b][..offer_len].iter().all(Option::is_none) {
+            no_pick[b] = Some(0.5);
+        }
+    }
+    let matching = solve_offer_matching(
+        num_boards,
+        offer_len,
+        &match_scores[..num_boards],
+        &no_pick[..num_boards],
+    );
+
+    let mut per_board_ebm: Vec<Vec<EbmCandidate>> = Vec::with_capacity(num_boards);
+    for b in 0..num_boards {
+        let mut list = Vec::new();
+        for &(si, v_me) in &per_board_scored[b] {
+            let s = &menus[b].sinks[si];
+            if matching.feasible
+                && matching.slot[b].is_some()
+                && s.delta.offer_pick_slot != matching.slot[b]
+            {
+                continue;
+            }
+            list.push(EbmCandidate {
+                regime_c: s.regime_c,
+                adjusted_spend_m: s.delta.adjusted_spend_me,
+                inc_me: s.delta.eot_income_me,
+                reb_opp: s.delta.rebate_opp,
+                feas_f: 1.0,
+                val_w: v_me,
+                next_z_b: [0u16; D_EMB],
+            });
+        }
+        if list.is_empty() {
+            list.push(EbmCandidate {
+                regime_c: REGIME_NONE,
+                adjusted_spend_m: state.r_doom_board[b],
+                inc_me: 2,
+                reb_opp: 0,
+                feas_f: 1.0,
+                val_w: 0.5,
+                next_z_b: [0u16; D_EMB],
+            });
+        }
+        per_board_ebm.push(list);
+    }
+    let slices: Vec<&[EbmCandidate]> = per_board_ebm.iter().map(Vec::as_slice).collect();
+    let joints = compose_integer_dp(&slices, m_eff_rem, 1);
+    if let Some(best_ja) = joints.first() {
+        let mut planned_sum = 0u16;
+        let mut planned = [0u16; B_MAX];
+        for b in 0..num_boards {
+            let ci = best_ja.cand_idx[b] as usize;
+            let p_spend = per_board_ebm[b]
+                .get(ci)
+                .map_or(state.r_doom_board[b], |c| c.adjusted_spend_m)
+                .max(state.r_doom_board[b]);
+            planned[b] = p_spend;
+            planned_sum = planned_sum.saturating_add(p_spend);
+        }
+        let slack = m_eff_rem.saturating_sub(planned_sum);
+        for b in 0..num_boards {
+            budgets[b] = planned[b]
+                .saturating_add(slack)
+                .min(m_eff_rem.max(state.r_doom_board[b]));
+        }
+    } else {
+        for b in 0..num_boards {
+            budgets[b] = m_eff_rem.max(state.r_doom_board[b]);
+        }
+    }
+    Ok(budgets)
+}
+
+/// Evaluate a post-generaling `BoardPlay` exact leaf using the shared Ply-1 Money Menu filtered by
+/// `adjusted_spend_me <= m_eff_rem`, with **strict Unified Value Authority = `T1World`** (zero
+/// 50/50 blending with `GenT1`, zero sibling value leak, and zero passive-opponent pass override!).
+///
+/// - Each filtered menu sink is stamped with THIS sibling's exact post-Ply-1 Hero money
+///   (`m_eff_rem - adjusted_spend_me + eot_income_me`), opponent money, and `avail_this_turn`,
+///   then evaluated via `eval_values_with_ctx` under `ctx_by_side[usize::from(ss.flipped)][b]`.
+/// - When `cfg.ply3_ebm && gen_eval.has_board_ebm()`, seeds [`AbstractMetaState`] directly from
+///   the winning exact post-Ply-1 [`StepState`]s via `eval_pool_h128_batch` + `GenCore` in
+///   `next_side`'s frame (with real `hand_b`) so Phase 1.1 expands `BoardAbstract { abstract_depth: 1 }`.
+#[allow(clippy::too_many_arguments)]
+fn eval_stage1_board_exact_leaf(
+    ms: &MatchState,
+    menus: &[Ply1MoneyMenu],
+    ctx_by_side: &[[[f32; GEN_CTX_DIM]; B_MAX]; 2],
+    z_boards: &[[f32; D_EMB]; B_MAX],
+    roster_board: &MinionsState,
+    gen_eval: &dyn GeneralingEval,
+    cfg: &TwoStageConfig,
+) -> Result<(f64, Option<AbstractMetaState>)> {
+    let num_boards = (ms.num_boards as usize).clamp(1, B_MAX);
+    let m_eff_rem = ms.m_eff_rem;
+    let me = ms.side as usize;
+    let opp = 1 - me;
+
+    // 1. Collect per-board filtered sinks stamped with THIS sibling's exact Hero/opp money & avail,
+    //    and evaluate exact T1World values with perspective-matched `ctx_by_side[abs_side][b]`.
+    let mut per_board_scored: Vec<Vec<(usize, f32, usize)>> = Vec::with_capacity(num_boards);
+    let mut eval_states: Vec<StepState> = Vec::new();
+    let mut eval_ctxs: Vec<[f32; GEN_CTX_DIM]> = Vec::new();
+    let mut eval_locs: Vec<(usize, usize, usize)> = Vec::new();
+
+    for b in 0..num_boards {
+        let filtered = menus[b].filtered_indices(m_eff_rem, 0);
+        for &si in filtered.iter().take(cfg.menu_max_sinks.max(6)) {
+            let sink = &menus[b].sinks[si];
+            let mut post_board_exact = sink.delta.next_board.clone();
+            post_board_exact.money[me] = m_eff_rem
+                .saturating_sub(sink.delta.adjusted_spend_me)
+                .saturating_add(sink.delta.eot_income_me);
+            post_board_exact.money[opp] = ms.money[opp].saturating_add(sink.delta.rebate_opp);
+            if let Some(tl) = ms.techline {
+                post_board_exact.avail = tl.avail_this_turn;
+            }
+            let ss = StepState::begin(
+                &post_board_exact,
+                ((b as u64) << 16) ^ (si as u64) ^ 0x57a6_e100,
+            );
+            let row_abs_side = usize::from(ss.flipped);
+            let eval_idx = eval_states.len();
+            eval_states.push(ss);
+            eval_ctxs.push(ctx_by_side[row_abs_side][b]);
+            eval_locs.push((b, si, eval_idx));
+        }
+        per_board_scored.push(Vec::new());
+    }
+
+    if !eval_states.is_empty() {
+        let refs: Vec<&StepState> = eval_states.iter().collect();
+        let vals = gen_eval.eval_values_with_ctx(&refs, &eval_ctxs)?;
+        for ((b, si, eval_idx), &v_next_mover) in eval_locs.iter().zip(vals.iter()) {
+            let sink = &menus[*b].sinks[*si];
+            let v_me = if sink.delta.d_points_me > 0 {
+                1.0f32
+            } else if sink.delta.d_points_opp > 0 {
+                0.0f32
+            } else {
+                let same_side = sink.delta.next_board.side == ms.side;
+                edge_v(same_side, f64::from(v_next_mover)) as f32
+            };
+            per_board_scored[*b].push((*si, v_me, *eval_idx));
+        }
+    }
+
+    if num_boards == 1 {
+        if let Some(&(best_si, best_v, best_eval_idx)) = per_board_scored[0]
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            let sink = &menus[0].sinks[best_si];
+            let exact_v = f64::from(best_v);
+            let best_post_ss = &eval_states[best_eval_idx];
+
+            let abs_meta = if cfg.ply3_ebm && gen_eval.has_board_ebm() {
+                if let Some(tl) = ms.techline {
+                    let mut next_tl = tl;
+                    next_tl.end_turn(ms.side);
+                    let mut next_money = ms.money;
+                    next_money[me] = m_eff_rem
+                        .saturating_sub(sink.delta.adjusted_spend_me)
+                        .saturating_add(sink.delta.eot_income_me);
+                    next_money[opp] = next_money[opp].saturating_add(sink.delta.rebate_opp);
+                    let mut next_scores = ms.scores;
+                    next_scores[me] = next_scores[me].saturating_add(sink.delta.d_points_me);
+                    next_scores[opp] = next_scores[opp].saturating_add(sink.delta.d_points_opp);
+                    Some(build_abstract_meta_from_post_states(
+                        &[best_post_ss],
+                        next_tl,
+                        next_money,
+                        next_scores,
+                        ms.points_to_win,
+                        sink.delta.next_board.side,
+                        ms.turn.saturating_add(1),
+                        ms.turn_cap,
+                        1,
+                        roster_board,
+                        gen_eval,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            return Ok((exact_v.clamp(0.0, 1.0), abs_meta));
+        }
+        return Ok((0.5, None));
+    }
+
+    // Phase 2 Multi-Board (B = 2..5): Ply-1 offer matching + compose_integer_dp over filtered sinks
+    let offer_len = ms.spell_pool.as_ref().map_or(0usize, |p| p.offer_row.len());
+    let mut match_scores = [[None; MAX_OFFER]; B_MAX];
+    let mut no_pick = [None; B_MAX];
+    for b in 0..num_boards {
+        for &(si, v_me, _) in &per_board_scored[b] {
+            let s = &menus[b].sinks[si];
+            match s.delta.offer_pick_slot {
+                Some(slot) if (slot as usize) < offer_len => {
+                    let cur = match_scores[b][slot as usize].unwrap_or(f64::NEG_INFINITY);
+                    if f64::from(v_me) > cur {
+                        match_scores[b][slot as usize] = Some(f64::from(v_me));
+                    }
+                }
+                _ => {
+                    let cur = no_pick[b].unwrap_or(f64::NEG_INFINITY);
+                    if f64::from(v_me) > cur {
+                        no_pick[b] = Some(f64::from(v_me));
+                    }
+                }
+            }
+        }
+        if no_pick[b].is_none() && match_scores[b][..offer_len].iter().all(Option::is_none) {
+            no_pick[b] = Some(0.5);
+        }
+    }
+    let matching = solve_offer_matching(
+        num_boards,
+        offer_len,
+        &match_scores[..num_boards],
+        &no_pick[..num_boards],
+    );
+
+    let mut per_board_ebm: Vec<Vec<EbmCandidate>> = Vec::with_capacity(num_boards);
+    let mut per_board_eval_idx: Vec<Vec<Option<usize>>> = Vec::with_capacity(num_boards);
+    for b in 0..num_boards {
+        let mut list = Vec::new();
+        let mut e_idxs = Vec::new();
+        for &(si, v_me, eval_idx) in &per_board_scored[b] {
+            let s = &menus[b].sinks[si];
+            if matching.feasible
+                && matching.slot[b].is_some()
+                && s.delta.offer_pick_slot != matching.slot[b]
+            {
+                continue;
+            }
+            list.push(EbmCandidate {
+                regime_c: s.regime_c,
+                adjusted_spend_m: s.delta.adjusted_spend_me,
+                inc_me: s.delta.eot_income_me,
+                reb_opp: s.delta.rebate_opp,
+                feas_f: 1.0,
+                val_w: v_me,
+                next_z_b: f32_to_f16_bits_emb(&z_boards[b]),
+            });
+            e_idxs.push(Some(eval_idx));
+        }
+        if list.is_empty() {
+            list.push(EbmCandidate {
+                regime_c: REGIME_NONE,
+                adjusted_spend_m: 0,
+                inc_me: 2,
+                reb_opp: 0,
+                feas_f: 1.0,
+                val_w: 0.5,
+                next_z_b: f32_to_f16_bits_emb(&z_boards[b]),
+            });
+            e_idxs.push(None);
+        }
+        per_board_ebm.push(list);
+        per_board_eval_idx.push(e_idxs);
+    }
+    let slices: Vec<&[EbmCandidate]> = per_board_ebm.iter().map(Vec::as_slice).collect();
+    let joints = compose_integer_dp(&slices, m_eff_rem, cfg.top_l_rescore.max(1));
+    if let Some(best_ja) = joints.first() {
+        let avg_v = (f64::from(best_ja.sum_val_w) / (num_boards as f64)).clamp(0.0, 1.0);
+        let abs_meta = if cfg.ply3_ebm && gen_eval.has_board_ebm() {
+            if let Some(tl) = ms.techline {
+                let mut next_tl = tl;
+                next_tl.end_turn(ms.side);
+                let mut next_money = ms.money;
+                next_money[me] = m_eff_rem
+                    .saturating_sub(best_ja.total_adjusted_spend)
+                    .saturating_add(best_ja.total_inc_me);
+                next_money[opp] = next_money[opp].saturating_add(best_ja.total_reb_opp);
+                let mut next_scores = ms.scores;
+                next_scores[me] = next_scores[me].saturating_add(best_ja.d_points_me);
+                next_scores[opp] = next_scores[opp].saturating_add(best_ja.d_points_opp);
+                let mut post_refs: Vec<&StepState> = Vec::with_capacity(num_boards);
+                for b in 0..num_boards {
+                    let ci = best_ja.cand_idx[b] as usize;
+                    let ss_ref = per_board_eval_idx[b]
+                        .get(ci)
+                        .and_then(|&opt| opt)
+                        .map_or(&menus[b].sinks[0].step_next, |ei| &eval_states[ei]);
+                    post_refs.push(ss_ref);
+                }
+                Some(build_abstract_meta_from_post_states(
+                    &post_refs,
+                    next_tl,
+                    next_money,
+                    next_scores,
+                    ms.points_to_win,
+                    1 - ms.side,
+                    ms.turn.saturating_add(1),
+                    ms.turn_cap,
+                    num_boards,
+                    roster_board,
+                    gen_eval,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        return Ok((avg_v, abs_meta));
+    }
+    Ok((0.5, None))
+}
+
+/// Harvest `MLBD` Pareto positives (`is_pos = 1`) and strictly dominating frontier negatives
+/// (`is_pos = 0`) from a board's Stage-2 [`Tier1`] search tree.
+#[allow(clippy::too_many_arguments)]
+fn harvest_mlbd_from_stage2_tree(
+    ms: &MatchState,
+    board_idx: usize,
+    board: &MinionsState,
+    allocated_budget: u16,
+    thaum_pen: u16,
+    root_pool_h128: [f32; POOL_H128_DIM],
+    root_hand_b: [[u8; NUM_SPELLS]; RSPELL_CHANNELS],
+    tech_ctx: [f32; D_EMB],
+    t1: &mut Tier1,
+    gen_eval: &dyn GeneralingEval,
+    out: &mut Vec<MlbdSample>,
+) {
+    let mut positives: Vec<(BoardDelta, u32, f32, StepState)> = Vec::new();
+    let child_ids: Vec<u32> = t1.nodes[0].children.clone();
+    for cid in child_ids {
+        let (sink_id, special, dn, q_p) = {
+            let cn = &t1.nodes[cid as usize];
+            (
+                cn.sink,
+                cn.special_turn.clone(),
+                cn.done_n(),
+                cn.done_q_for_parent().unwrap_or(cn.q_for_parent()) as f32,
+            )
+        };
+        if dn == 0 {
+            continue;
+        }
+        let spec_opt = if sink_id != NONE {
+            if let Some(lat) = t1.nodes[0].lattice.as_deref_mut() {
+                lat.ensure_state(sink_id);
+                lat.nodes
+                    .get(sink_id as usize)
+                    .map(|nd| *nd.state().done())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(spec) = spec_opt {
+            if let Some((_, delta)) =
+                realize_sink_to_delta(board, allocated_budget, thaum_pen, &spec, special.as_ref())
+            {
+                let next_ss = StepState::begin(&delta.next_board, u64::from(cid));
+                positives.push((delta, dn, q_p.clamp(0.0, 1.0), next_ss));
+            }
+        }
+        if positives.len() >= 12 {
+            break;
+        }
+    }
+    if positives.is_empty() {
+        return;
+    }
+
+    let next_refs: Vec<&StepState> = positives.iter().map(|p| &p.3).collect();
+    let next_pools = gen_eval
+        .eval_pool_h128_batch(&next_refs)
+        .unwrap_or_else(|_| vec![[0.0; POOL_H128_DIM]; positives.len()]);
+
+    // 1. Emit provable Pareto positives (`is_pos = 1`)
+    for (idx, (delta, vis, q_sink, _)) in positives.iter().enumerate() {
+        let reg = regime_of_delta(delta);
+        let next_canon = delta.next_board.canonical();
+        let next_hand = arb_turn_inputs(&next_canon).rspell;
+        out.push(MlbdSample {
+            turn: ms.turn,
+            regime_c: reg,
+            is_pos: 1,
+            visits: *vis,
+            m_b_adj: delta.adjusted_spend_me,
+            inc_me: delta.eot_income_me,
+            reb_opp: delta.rebate_opp,
+            m_eff_rem: ms.m_eff_rem,
+            q_sink: *q_sink,
+            pool_h128: root_pool_h128,
+            hand_b: root_hand_b,
+            tech_ctx,
+            next_pool_h128: next_pools[idx],
+            next_hand_b: next_hand,
+        });
+    }
+
+    // 2. Synthesize dominating-frontier negatives (`is_pos = 0`) strictly dominating every observed
+    //    positive in the same regime: `m_neg <= min_m`, `inc_neg > max_inc` (or `m_neg < min_m`).
+    for reg in 0..3u8 {
+        let mut min_m = u16::MAX;
+        let mut max_inc = 0u16;
+        let mut min_reb = u16::MAX;
+        let mut total_vis = 0u32;
+        for (delta, vis, _, _) in &positives {
+            if regime_of_delta(delta) == reg {
+                min_m = min_m.min(delta.adjusted_spend_me);
+                max_inc = max_inc.max(delta.eot_income_me);
+                min_reb = min_reb.min(delta.rebate_opp);
+                total_vis = total_vis.saturating_add(*vis);
+            }
+        }
+        if total_vis == 0 {
+            continue;
+        }
+        let neg_m = min_m.saturating_sub(1);
+        let neg_inc = (max_inc.saturating_add(1)).min((EBM_INC_BINS - 1) as u16);
+        let neg_reb = min_reb;
+        let _ = board_idx;
+        out.push(MlbdSample {
+            turn: ms.turn,
+            regime_c: reg,
+            is_pos: 0,
+            visits: total_vis,
+            m_b_adj: neg_m,
+            inc_me: neg_inc,
+            reb_opp: neg_reb,
+            m_eff_rem: ms.m_eff_rem,
+            q_sink: 0.0,
+            pool_h128: root_pool_h128,
+            hand_b: root_hand_b,
+            tech_ctx,
+            next_pool_h128: [0.0; POOL_H128_DIM],
+            next_hand_b: [[0u8; NUM_SPELLS]; RSPELL_CHANNELS],
+        });
+    }
+}
+
+impl Tier1 {
+    /// Factored Two-Stage Generaling + Multi-Board Search driver:
+    /// - **Stage 1 (Sequential Sub-Commit Loop):** `while state.phase == TurnPhase::Generaling`,
+    ///   searches over `T1NodeKind::{Generaling, SpellRevealChance, BoardExact, BoardAbstract}`
+    ///   using zero-PW `Generaling` nodes (mean-centered `(E - mean(E)) / tau_gen`), visit-gated
+    ///   sequential `BuyExtraCredit`, tight `c_rev` + Visit-1 multi-draw CV (`pw_init_k = 4`) on
+    ///   `SpellRevealChance`, shared Ply-1 Money Menu at `M_eff_max`, generalized `SharedTurnPool`,
+    ///   Unified Value Authority (`T1World` on exact nodes, `GenT1` on abstract nodes), optional
+    ///   Phase 1.1 Ply 3+ EBM (`<= 2` hops), and self-play sibling visit floor + played-move
+    ///   exploration with outcome masking. Commits one `g*`, draws real own-deck reveal if
+    ///   `SpellRevealChance`, and reroots Stage 1 until `EndGeneraling`.
+    /// - **Stage 2 (Warm-Started Board Search):**
+    ///   - `B = 1`: sets active per-board `film_gb` via [`FilmGuard`] and runs `Tier1` search on
+    ///     the allocated post-generaling budget `m_eff_rem - r_doom_board[0]`.
+    ///   - `B = 2..5`: runs allocated-budget per-board `Tier1` searches (`board.money[side] = m_b`)
+    ///     with nonzero leave-one-out `other_boards_b` in `film_gb`, solves Ply-1 offer-row
+    ///     bipartite matching (`solve_offer_matching`) and budget composition (`compose_integer_dp`),
+    ///     rescores top-`L` composites through `BoardAgg -> GenT2`, and realizes all `B` boards.
+    pub fn run_two_stage(
+        state: &mut MatchState,
+        board_eval: &dyn LatticeEval,
+        gen_eval: &dyn GeneralingEval,
+        cfg: &TwoStageConfig,
+    ) -> Result<TwoStageTurnOut> {
+        if state.winner != 0 {
+            bail!("run_two_stage called on finished MatchState (winner={})", state.winner);
+        }
+        let mut rng = FastRng(cfg.seed ^ (u64::from(state.turn).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        let num_boards = (state.num_boards as usize).clamp(1, B_MAX);
+
+        let mut generaling_moves = Vec::new();
+        let mut mlg1_samples = Vec::new();
+        let mut mlg2_samples = Vec::new();
+        let mut mlbd_samples = Vec::new();
+        let mut stage1_gen_v = 0.5f32;
+        let mut explore_masked = false;
+
+        // =========================================================================
+        // STAGE 1: Sequential Sub-Commit Generaling Loop
+        // =========================================================================
+        let mut cached_menus: Option<Vec<Ply1MoneyMenu>> = None;
+        let mut shared_turn_pool = SharedTurnPool::new();
+        let mut sub_step = 0u32;
+
+        while state.phase == TurnPhase::Generaling && state.winner == 0 {
+            sub_step += 1;
+            if cfg.greedy_techline {
+                let Some(mv) = select_greedy_techline_move(state) else {
+                    break;
+                };
+                generaling_moves.push(mv);
+                state.apply_generaling_move(mv)?;
+                if state.phase == TurnPhase::SpellRevealChance {
+                    let _ = state.resolve_spell_reveal_random()?;
+                }
+                continue;
+            }
+
+            let legal_root = state.legal_generaling_moves();
+            if legal_root.is_empty() {
+                break;
+            }
+
+            // Compute current board pool_h128[0..B] for BOTH absolute sides (0 and 1) FIRST so
+            // BOTH `build_ply1_money_menu` (screened under true `FilmGuard::enter_pair`) AND every
+            // Stage-1 exact leaf receive perspective-matched `film_gb_by_side[side]`!
+            let mut root_step_states_by_side: [Vec<StepState>; 2] =
+                [Vec::with_capacity(num_boards), Vec::with_capacity(num_boards)];
+            for abs_side in 0..2u8 {
+                for b in 0..num_boards {
+                    let alloc = state.m_eff_rem.saturating_sub(state.r_doom_board[b]);
+                    let mut b_prep = state.prepare_board_for_play(b, alloc)?;
+                    b_prep.side = abs_side;
+                    root_step_states_by_side[abs_side as usize].push(StepState::begin(
+                        &b_prep,
+                        cfg.seed ^ ((b as u64) + (u64::from(abs_side) << 8)),
+                    ));
+                }
+            }
+            let mut all_ss_refs: Vec<&StepState> = Vec::with_capacity(2 * num_boards);
+            for abs_side in 0..2usize {
+                for ss in &root_step_states_by_side[abs_side] {
+                    all_ss_refs.push(ss);
+                }
+            }
+            let all_pools = gen_eval.eval_pool_h128_batch(&all_ss_refs)?;
+            let mut pools_by_side = [[[0.0f32; POOL_H128_DIM]; B_MAX]; 2];
+            for abs_side in 0..2usize {
+                for b in 0..num_boards {
+                    pools_by_side[abs_side][b] = all_pools[abs_side * num_boards + b];
+                }
+            }
+            let pool_h128_arr = pools_by_side[state.side as usize];
+            let (hand_b_arr, board_mask_arr) = encode_match_hands_and_mask(state);
+            let roster_board = state.boards[0].as_ref().expect("board 0 must exist").clone();
+
+            // Build or reuse Shared Ply-1 Money Menu at M_eff_max = M_eff + max_completion_refunds
+            // under perspective-matched `GenCtxGuard::enter_pair` (with in-graph PostCacheFiLM!).
+            if cached_menus.is_none() {
+                let m_eff_max = state
+                    .m_eff_rem
+                    .saturating_add(max_possible_completion_refunds(state));
+                let mut ms_menu = state.clone();
+                ms_menu.m_eff_rem = m_eff_max;
+                let (menu_ctx_by_side, _, _) =
+                    compute_side_pair_gen_core(&ms_menu, &pools_by_side, &roster_board, gen_eval)?;
+                let mut menus = Vec::with_capacity(num_boards);
+                for b in 0..num_boards {
+                    let _menu_cg = GenCtxGuard::enter_pair(
+                        Some(gen_eval),
+                        Some([menu_ctx_by_side[0][b], menu_ctx_by_side[1][b]]),
+                    );
+                    menus.push(build_ply1_money_menu(
+                        state,
+                        b,
+                        m_eff_max,
+                        board_eval,
+                        &cfg.t1_params,
+                        cfg.seed ^ ((b as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95)),
+                        cfg.menu_visits,
+                        cfg.menu_max_sinks,
+                        Some(&mut shared_turn_pool),
+                    )?);
+                }
+                cached_menus = Some(menus);
+            }
+            let menus = cached_menus.as_ref().expect("menus initialized");
+
+            // Build Stage-1 MCTS tree rooted at current Generaling state
+            let mut tree: Vec<Stage1Node> = Vec::with_capacity(64);
+            tree.push(Stage1Node::new(
+                T1NodeKind::Generaling { abstract_depth: 0 },
+                state.clone(),
+                None,
+                1.0,
+            ));
+
+            // Helper: expand a Generaling node with ZERO PW (scoring all legal moves + BOTH absolute
+            // side perspectives' `film_gb` in 1 batched `GenCore` call!)
+            let expand_generaling_node = |tree: &mut Vec<Stage1Node>,
+                                          nid: usize,
+                                          pools_pair: &[[[f32; POOL_H128_DIM]; B_MAX]; 2],
+                                          allow_buy_gate: bool|
+             -> Result<f64> {
+                let st_clone = tree[nid].state.clone();
+                let tl_cur = st_clone.techline.unwrap_or_else(|| TechlineState::from_order(&[]));
+                let mut moves = st_clone.legal_generaling_moves();
+                // Visit-gated sequential BuyExtraCredit in search: buy j+1 opens at n >= c_buy * j
+                if allow_buy_gate && tl_cur.extra_credits_bought >= 1 {
+                    let gate = cfg
+                        .c_buy
+                        .saturating_mul(u32::from(tl_cur.extra_credits_bought));
+                    if tree[nid].n < gate && moves.len() > 1 {
+                        moves.retain(|&m| m != GeneralingMove::BuyExtraCredit);
+                    }
+                }
+                let mut groups = Vec::with_capacity(2);
+                for abs_side in 0..2u8 {
+                    let (hb, bm) = encode_match_hands_and_mask_for_side(&st_clone, abs_side);
+                    let rem_cash_mover = st_clone.m_eff_rem.saturating_sub(st_clone.r_doom_total);
+                    let me_money = if abs_side == st_clone.side {
+                        rem_cash_mover
+                    } else {
+                        st_clone.money[abs_side as usize]
+                    };
+                    let opp_money = if (1 - abs_side) == st_clone.side {
+                        rem_cash_mover
+                    } else {
+                        st_clone.money[(1 - abs_side) as usize]
+                    };
+                    let money_abs = [
+                        if abs_side == 0 { me_money } else { opp_money },
+                        if abs_side == 1 { me_money } else { opp_money },
+                    ];
+                    groups.push(GenCoreGroupIn {
+                        tech_slots: encode_tech_slots(&tl_cur, abs_side, &roster_board),
+                        gen_scal: encode_gen_scal_parts(
+                            &tl_cur,
+                            money_abs,
+                            if abs_side == st_clone.side {
+                                st_clone.m_eff_rem
+                            } else {
+                                me_money
+                            },
+                            if abs_side == st_clone.side {
+                                st_clone.r_doom_total
+                            } else {
+                                0
+                            },
+                            st_clone.scores,
+                            st_clone.points_to_win,
+                            st_clone.num_boards,
+                            st_clone.turn,
+                            st_clone.turn_cap,
+                            abs_side,
+                            false,
+                            0,
+                        ),
+                        pool_h128: pools_pair[abs_side as usize],
+                        hand_b: hb,
+                        board_mask: bm,
+                        global_scal: encode_global_scal_parts(
+                            me_money,
+                            opp_money,
+                            st_clone.scores,
+                            st_clone.points_to_win,
+                            st_clone.turn,
+                            st_clone.turn_cap,
+                            abs_side,
+                        ),
+                        z_override: None,
+                    });
+                }
+                let mover_grp = i32::from(st_clone.side);
+                let mut cands = Vec::with_capacity(moves.len());
+                let mut grps = Vec::with_capacity(moves.len());
+                for &mv in &moves {
+                    cands.push(encode_cand_delta(&st_clone, mv, &roster_board));
+                    grps.push(mover_grp);
+                }
+                let out = gen_eval.eval_gen_core_batch(&groups, &grps, &cands)?;
+                let mover_idx = st_clone.side as usize;
+                let v_g1 = out.v_g1.get(mover_idx).copied().unwrap_or(0.5);
+                let ob0 = out
+                    .other_boards
+                    .first()
+                    .copied()
+                    .unwrap_or([[0.0; D_EMB]; B_MAX]);
+                let ob1 = out
+                    .other_boards
+                    .get(1)
+                    .copied()
+                    .unwrap_or([[0.0; D_EMB]; B_MAX]);
+                let tc0 = out.techline_ctx.first().copied().unwrap_or([0.0; D_EMB]);
+                let tc1 = out.techline_ctx.get(1).copied().unwrap_or([0.0; D_EMB]);
+                let ctx_pair = [pack_gen_ctx_128(&ob0, &tc0), pack_gen_ctx_128(&ob1, &tc1)];
+                let zb = out
+                    .z_boards
+                    .get(mover_idx)
+                    .copied()
+                    .unwrap_or([[0.0; D_EMB]; B_MAX]);
+                let priors = mean_centered_energy_priors(&out.energy_g, cfg.tau_gen);
+
+                tree[nid].v_g1 = v_g1;
+                tree[nid].ctx_by_side = ctx_pair;
+                tree[nid].z_boards = zb;
+                tree[nid].expanded = true;
+
+                for (i, &mv) in moves.iter().enumerate() {
+                    let mut child_st = st_clone.clone();
+                    if child_st.apply_generaling_move(mv).is_err() {
+                        continue;
+                    }
+                    let c_kind = match child_st.phase {
+                        TurnPhase::Generaling => T1NodeKind::Generaling { abstract_depth: 0 },
+                        TurnPhase::SpellRevealChance => T1NodeKind::SpellRevealChance,
+                        TurnPhase::BoardPlay => T1NodeKind::BoardExact,
+                        TurnPhase::BetweenColorChance => {
+                            T1NodeKind::BetweenTurnChance(ChanceKind::OfferDraw)
+                        }
+                    };
+                    let mut cnode = Stage1Node::new(c_kind, child_st, Some(mv), priors[i]);
+                    cnode.cand_delta = cands[i];
+                    cnode.ctx_by_side = ctx_pair;
+                    cnode.z_boards = zb;
+                    let cid = tree.len();
+                    tree.push(cnode);
+                    tree[nid].children.push(cid);
+                }
+                Ok(f64::from(v_g1))
+            };
+
+            // Expand root immediately
+            let root_v0 = expand_generaling_node(&mut tree, 0, &pools_by_side, false)?;
+            tree[0].n = 1;
+            tree[0].w = root_v0;
+            tree[0].first_v = Some(root_v0);
+
+            let min_sib = if cfg.self_play {
+                cfg.gen_min_sib_visits.max(4)
+            } else {
+                1
+            };
+            let min_root_budget = min_sib.saturating_mul(tree[0].children.len() as u32);
+            let total_visits = cfg.n1_stage1.max(min_root_budget).max(4);
+
+            for _visit_i in 0..total_visits {
+                // Early-stop in eval mode when only 1 legal generaling move exists
+                if !cfg.self_play && tree[0].children.len() <= 1 && tree[0].n >= 2 {
+                    break;
+                }
+                let mut path: Vec<usize> = vec![0];
+                let mut cur = 0usize;
+
+                // Selection down Stage-1 tree
+                let leaf_v = loop {
+                    match tree[cur].kind {
+                        T1NodeKind::Generaling { .. } => {
+                            if !tree[cur].expanded {
+                                let v = expand_generaling_node(
+                                    &mut tree,
+                                    cur,
+                                    &pools_by_side,
+                                    cur != 0,
+                                )?;
+                                break v;
+                            }
+                            // Unlock visit-gated nested BuyExtraCredit once parent reaches threshold
+                            if cur != 0 {
+                                let tl_c = tree[cur]
+                                    .state
+                                    .techline
+                                    .unwrap_or_else(|| TechlineState::from_order(&[]));
+                                let gate = cfg
+                                    .c_buy
+                                    .saturating_mul(u32::from(tl_c.extra_credits_bought));
+                                if tl_c.extra_credits_bought >= 1
+                                    && tree[cur].n >= gate
+                                    && !tree[cur]
+                                        .children
+                                        .iter()
+                                        .any(|&c| tree[c].mv_from_parent == Some(GeneralingMove::BuyExtraCredit))
+                                {
+                                    let legal_now = tree[cur].state.legal_generaling_moves();
+                                    if legal_now.contains(&GeneralingMove::BuyExtraCredit) {
+                                        let mut child_st = tree[cur].state.clone();
+                                        if child_st
+                                            .apply_generaling_move(GeneralingMove::BuyExtraCredit)
+                                            .is_ok()
+                                        {
+                                            let c_kind = match child_st.phase {
+                                                TurnPhase::SpellRevealChance => {
+                                                    T1NodeKind::SpellRevealChance
+                                                }
+                                                _ => T1NodeKind::Generaling { abstract_depth: 0 },
+                                            };
+                                            let mut cnode = Stage1Node::new(
+                                                c_kind,
+                                                child_st,
+                                                Some(GeneralingMove::BuyExtraCredit),
+                                                0.15,
+                                            );
+                                            cnode.cand_delta = encode_cand_delta(
+                                                &tree[cur].state,
+                                                GeneralingMove::BuyExtraCredit,
+                                                &roster_board,
+                                            );
+                                            cnode.ctx_by_side = tree[cur].ctx_by_side;
+                                            cnode.z_boards = tree[cur].z_boards;
+                                            let cid = tree.len();
+                                            tree.push(cnode);
+                                            tree[cur].children.push(cid);
+                                        }
+                                    }
+                                }
+                            }
+                            if tree[cur].children.is_empty() {
+                                break f64::from(tree[cur].v_g1);
+                            }
+
+                            // Enforce >= 4 min visits per root generaling sibling in self-play
+                            let forced_root_child = if cur == 0 && cfg.self_play {
+                                tree[0]
+                                    .children
+                                    .iter()
+                                    .copied()
+                                    .find(|&c| tree[c].n < min_sib)
+                            } else {
+                                None
+                            };
+
+                            let next_c = if let Some(fc) = forced_root_child {
+                                fc
+                            } else {
+                                let parent_sqrt = (f64::from(tree[cur].n.max(1))).sqrt();
+                                let c_puct = f64::from(cfg.c_gen);
+                                let mut best_c = tree[cur].children[0];
+                                let mut best_score = f64::NEG_INFINITY;
+                                for &c in &tree[cur].children {
+                                    let cn = &tree[c];
+                                    let q_val = if cn.n == 0 {
+                                        f64::from(tree[cur].v_g1)
+                                    } else {
+                                        cn.q()
+                                    };
+                                    let u = c_puct * cn.prior * parent_sqrt
+                                        / (1.0 + f64::from(cn.n));
+                                    let sc = q_val + u;
+                                    if sc > best_score {
+                                        best_score = sc;
+                                        best_c = c;
+                                    }
+                                }
+                                best_c
+                            };
+                            cur = next_c;
+                            path.push(cur);
+                        }
+                        T1NodeKind::SpellRevealChance => {
+                            // Tight c_rev (0.5..1.0) + Visit-1 multi-draw CV (pw_init_k = 4)
+                            let target_k = ((f64::from(cfg.c_rev.clamp(0.5, 1.0))
+                                * f64::from(tree[cur].n.max(1)).sqrt())
+                            .ceil() as usize)
+                                .max(1);
+                            if tree[cur].n == 0 && tree[cur].rev_probe_mean.is_none() {
+                                let probe_k = usize::from(cfg.pw_init_k_rev.max(1));
+                                let cards = sample_own_deck_reveals(&tree[cur].state, probe_k, &mut rng);
+                                if cards.is_empty() {
+                                    let mut next_st = tree[cur].state.clone();
+                                    next_st.phase = TurnPhase::Generaling;
+                                    next_st.pending_reveal = PendingSpellReveal::None;
+                                    let cid = tree.len();
+                                    let mut cnode = Stage1Node::new(
+                                        T1NodeKind::Generaling { abstract_depth: 0 },
+                                        next_st,
+                                        None,
+                                        1.0,
+                                    );
+                                    cnode.ctx_by_side = tree[cur].ctx_by_side;
+                                    cnode.z_boards = tree[cur].z_boards;
+                                    tree.push(cnode);
+                                    tree[cur].children.push(cid);
+                                    break f64::from(tree[cur].v_g1);
+                                }
+                                // Batch-evaluate all `probe_k` own-deck reveal worlds in 1 GenCore call!
+                                let mut groups = Vec::with_capacity(cards.len());
+                                let mut valid_cards = Vec::with_capacity(cards.len());
+                                for card in cards {
+                                    let mut st_j = tree[cur].state.clone();
+                                    if st_j.resolve_spell_reveal_card(card).is_ok() {
+                                        while st_j.phase == TurnPhase::SpellRevealChance {
+                                            if st_j.resolve_spell_reveal_random().is_err() {
+                                                break;
+                                            }
+                                        }
+                                        let tl_j = st_j
+                                            .techline
+                                            .unwrap_or_else(|| TechlineState::from_order(&[]));
+                                        let (hb_j, bm_j) = encode_match_hands_and_mask(&st_j);
+                                        groups.push(GenCoreGroupIn {
+                                            tech_slots: encode_tech_slots(
+                                                &tl_j,
+                                                st_j.side,
+                                                &roster_board,
+                                            ),
+                                            gen_scal: encode_gen_scal(&st_j, true, 0),
+                                            pool_h128: pool_h128_arr,
+                                            hand_b: hb_j,
+                                            board_mask: bm_j,
+                                            global_scal: encode_global_scal(&st_j),
+                                            z_override: None,
+                                        });
+                                        valid_cards.push((card, st_j));
+                                    }
+                                }
+                                if valid_cards.is_empty() {
+                                    break f64::from(tree[cur].v_g1);
+                                }
+                                let out = gen_eval.eval_gen_core_batch(&groups, &[], &[])?;
+                                let mean_v = out
+                                    .v_g1
+                                    .iter()
+                                    .map(|&v| f64::from(v))
+                                    .sum::<f64>()
+                                    / (out.v_g1.len().max(1) as f64);
+                                tree[cur].rev_probe_mean = Some(mean_v);
+                                // Attach first probe child; cache remaining probes for 0-cost future widenings
+                                for (j, (card, st_j)) in valid_cards.into_iter().enumerate() {
+                                    let vj = f64::from(out.v_g1.get(j).copied().unwrap_or(0.5));
+                                    if j == 0 {
+                                        let cid = tree.len();
+                                        let mut cnode = Stage1Node::new(
+                                            T1NodeKind::Generaling { abstract_depth: 0 },
+                                            st_j,
+                                            None,
+                                            1.0,
+                                        );
+                                        cnode.v_g1 = vj as f32;
+                                        let mut child_ctx_pair = tree[cur].ctx_by_side;
+                                        if let (Some(&ob_j), Some(&tc_j)) =
+                                            (out.other_boards.get(j), out.techline_ctx.get(j))
+                                        {
+                                            child_ctx_pair[cnode.state.side as usize] =
+                                                pack_gen_ctx_128(&ob_j, &tc_j);
+                                        }
+                                        cnode.ctx_by_side = child_ctx_pair;
+                                        cnode.z_boards = out
+                                            .z_boards
+                                            .get(j)
+                                            .copied()
+                                            .unwrap_or(tree[cur].z_boards);
+                                        cnode.n = 1;
+                                        cnode.w = vj;
+                                        cnode.first_v = Some(vj);
+                                        tree.push(cnode);
+                                        tree[cur].children.push(cid);
+                                    } else {
+                                        tree[cur].rev_cached_cards.push_back((card, vj));
+                                    }
+                                }
+                                break mean_v;
+                            }
+
+                            // Widen SpellRevealChance when children.len() < target_k
+                            if tree[cur].children.len() < target_k {
+                                let next_card = if let Some((c, v)) = tree[cur].rev_cached_cards.pop_front() {
+                                    Some((c, Some(v)))
+                                } else {
+                                    sample_own_deck_reveals(&tree[cur].state, 1, &mut rng)
+                                        .into_iter()
+                                        .next()
+                                        .map(|c| (c, None))
+                                };
+                                if let Some((card, cached_v)) = next_card {
+                                    let mut st_j = tree[cur].state.clone();
+                                    if st_j.resolve_spell_reveal_card(card).is_ok() {
+                                        while st_j.phase == TurnPhase::SpellRevealChance {
+                                            if st_j.resolve_spell_reveal_random().is_err() {
+                                                break;
+                                            }
+                                        }
+                                        let cid = tree.len();
+                                        let mut cnode = Stage1Node::new(
+                                            T1NodeKind::Generaling { abstract_depth: 0 },
+                                            st_j,
+                                            None,
+                                            1.0,
+                                        );
+                                        cnode.ctx_by_side = tree[cur].ctx_by_side;
+                                        cnode.z_boards = tree[cur].z_boards;
+                                        if let Some(vj) = cached_v {
+                                            cnode.v_g1 = vj as f32;
+                                            cnode.n = 1;
+                                            cnode.w = vj;
+                                            cnode.first_v = Some(vj);
+                                            tree.push(cnode);
+                                            tree[cur].children.push(cid);
+                                            break vj;
+                                        }
+                                        tree.push(cnode);
+                                        tree[cur].children.push(cid);
+                                        cur = cid;
+                                        path.push(cur);
+                                        continue;
+                                    }
+                                }
+                            }
+                            if tree[cur].children.is_empty() {
+                                break f64::from(tree[cur].v_g1);
+                            }
+                            // Stratified least-visited descent through SpellRevealChance children
+                            let next_c = tree[cur]
+                                .children
+                                .iter()
+                                .copied()
+                                .min_by_key(|&c| tree[c].n)
+                                .unwrap_or(tree[cur].children[0]);
+                            cur = next_c;
+                            path.push(cur);
+                        }
+                        T1NodeKind::BoardExact => {
+                            // Phase 1.1: if this BoardExact node already expanded a dedicated
+                            // `BoardAbstract { abstract_depth: 1 }` child, descend into it cleanly
+                            // (strict Unified Value Authority: exact nodes = T1World, abstract = GenT1 + EBM).
+                            if cfg.ply3_ebm
+                                && gen_eval.has_board_ebm()
+                                && !tree[cur].children.is_empty()
+                            {
+                                let abs_cid = tree[cur].children[0];
+                                cur = abs_cid;
+                                path.push(cur);
+                                continue;
+                            }
+                            let ctx_pair = tree[cur].ctx_by_side;
+                            let zb = tree[cur].z_boards;
+                            let st_leaf = tree[cur].state.clone();
+                            let (v, abs_meta_opt) = eval_stage1_board_exact_leaf(
+                                &st_leaf,
+                                menus,
+                                &ctx_pair,
+                                &zb,
+                                &roster_board,
+                                gen_eval,
+                                cfg,
+                            )?;
+                            tree[cur].t1_world_v = v as f32;
+                            if cfg.ply3_ebm && gen_eval.has_board_ebm() {
+                                if let Some(meta) = abs_meta_opt {
+                                    let mut abs_node = Stage1Node::new(
+                                        T1NodeKind::BoardAbstract {
+                                            abstract_depth: meta.abs_depth,
+                                        },
+                                        st_leaf,
+                                        None,
+                                        1.0,
+                                    );
+                                    abs_node.abs_meta = Some(meta);
+                                    abs_node.ctx_by_side = ctx_pair;
+                                    abs_node.z_boards = zb;
+                                    let cid = tree.len();
+                                    tree.push(abs_node);
+                                    tree[cur].children.push(cid);
+                                }
+                            }
+                            break v;
+                        }
+                        T1NodeKind::BoardAbstract { .. } => {
+                            // Dedicated Ply 3+ abstract node: sole value authority = GenT1 + CurriedBoardEbm
+                            // + `accumulate_node_ev` (<= 2 abstract hops, zero 50/50 blend!).
+                            if let Some(ref meta) = tree[cur].abs_meta {
+                                let opp_abs_v = eval_abstract_meta_node(
+                                    meta,
+                                    &roster_board,
+                                    gen_eval,
+                                    cfg,
+                                    &mut rng,
+                                )?;
+                                let same_side = meta.side == state.side;
+                                let hero_abs_v = edge_v(same_side, f64::from(opp_abs_v));
+                                tree[cur].v_g1 = hero_abs_v as f32;
+                                break hero_abs_v;
+                            }
+                            break f64::from(tree[cur].v_g1);
+                        }
+                        T1NodeKind::BetweenTurnChance(_) => {
+                            break f64::from(tree[cur].v_g1);
+                        }
+                    }
+                };
+
+                // Backup along Stage-1 path (all Stage-1 nodes share the same mover side!)
+                for &nid in &path {
+                    let nd = &mut tree[nid];
+                    if nd.first_v.is_none() {
+                        nd.first_v = Some(leaf_v);
+                    }
+                    nd.n = nd.n.saturating_add(1);
+                    nd.w += leaf_v;
+                }
+            }
+
+            // Pick root generaling move g*
+            let root_children = tree[0].children.clone();
+            let q_best = root_children
+                .iter()
+                .map(|&c| tree[c].q())
+                .fold(f64::NEG_INFINITY, f64::max);
+
+            let (chosen_cid, step_masked) = if root_children.len() == 1 {
+                (root_children[0], false)
+            } else if cfg.self_play {
+                let u_eps = (rng.next_u64() as f64) / (u64::MAX as f64);
+                if cfg.gen_explore_eps > 0.0 && u_eps < cfg.gen_explore_eps {
+                    let idx = (rng.next_u64() as usize) % root_children.len();
+                    (root_children[idx], true)
+                } else {
+                    let tau = cfg.gen_explore_temp.max(1e-3);
+                    let mut sum = 0.0f64;
+                    let mut weights = Vec::with_capacity(root_children.len());
+                    for &c in &root_children {
+                        let w = ((tree[c].q() - q_best) / tau).exp();
+                        sum += w;
+                        weights.push(w);
+                    }
+                    let mut pick = (rng.next_u64() as f64 / (u64::MAX as f64)) * sum;
+                    let mut chosen = root_children[0];
+                    for (&c, &w) in root_children.iter().zip(weights.iter()) {
+                        if pick <= w {
+                            chosen = c;
+                            break;
+                        }
+                        pick -= w;
+                    }
+                    let dq = (q_best - tree[chosen].q()) as f32;
+                    let masked = cfg.mask_explore_dq >= 0.0 && dq > cfg.mask_explore_dq;
+                    (chosen, masked)
+                }
+            } else {
+                // Eval mode: highest LCB (q - 0.1 / sqrt(n)), tie-breaking by visits
+                let best_c = root_children
+                    .iter()
+                    .copied()
+                    .max_by(|&a, &b| {
+                        let na = &tree[a];
+                        let nb = &tree[b];
+                        let la = na.q() - 0.1 / f64::from(na.n.max(1)).sqrt();
+                        let lb = nb.q() - 0.1 / f64::from(nb.n.max(1)).sqrt();
+                        la.total_cmp(&lb).then_with(|| na.n.cmp(&nb.n))
+                    })
+                    .unwrap_or(root_children[0]);
+                (best_c, false)
+            };
+
+            if step_masked {
+                explore_masked = true;
+            }
+            if sub_step == 1 {
+                stage1_gen_v = tree[0].multi_ply_q() as f32;
+            }
+
+            // Record MLG1 root sample & MLG2 sibling group (stripping 1-ply creation sample!)
+            let local_root_idx = mlg1_samples.len();
+            let tl_root = state.techline.unwrap_or_else(|| TechlineState::from_order(&[]));
+            let root_t1_world_v = root_children
+                .iter()
+                .filter_map(|&c| (tree[c].t1_world_v >= 0.0).then_some(tree[c].t1_world_v))
+                .fold(-1.0f32, f32::max);
+            mlg1_samples.push(Mlg1Sample {
+                turn: state.turn,
+                num_boards: state.num_boards,
+                abs_depth: 0,
+                hand_is_sample: 0,
+                visits: tree[0].n,
+                search_q: tree[0].multi_ply_q() as f32,
+                t1_world_v: root_t1_world_v,
+                mover_side: state.side,
+                tech_slots: encode_tech_slots(&tl_root, state.side, &roster_board),
+                gen_scal: encode_gen_scal(state, false, 0),
+                board_mask: board_mask_arr,
+                pool_h128: pool_h128_arr,
+                hand_b: hand_b_arr,
+                explore_masked: step_masked,
+            });
+            for &c in &root_children {
+                mlg2_samples.push(Mlg2Sample {
+                    local_root_idx,
+                    visits: tree[c].n,
+                    multi_ply_q: tree[c].multi_ply_q() as f32,
+                    cand_delta: tree[c].cand_delta,
+                });
+            }
+
+            let chosen_mv = tree[chosen_cid]
+                .mv_from_parent
+                .unwrap_or(GeneralingMove::EndGeneraling);
+            generaling_moves.push(chosen_mv);
+            state.apply_generaling_move(chosen_mv)?;
+            if state.phase == TurnPhase::SpellRevealChance {
+                // Sample REAL own-deck reveal (zero opp-hand reweighting!) and invalidate Money Menu
+                let _ = state.resolve_spell_reveal_random()?;
+                cached_menus = None;
+            }
+        }
+
+        // =========================================================================
+        // STAGE 2: Warm-Started Board Search (B = 1 single-board, B = 2..5 multi-board)
+        // =========================================================================
+        if state.phase != TurnPhase::BoardPlay || state.winner != 0 {
+            return Ok(TwoStageTurnOut {
+                generaling_moves,
+                deltas: Vec::new(),
+                stage1_gen_v,
+                stage2_board_v: stage1_gen_v,
+                explore_masked,
+                mlg1_samples,
+                mlg2_samples,
+                mlbd_samples,
+                board_t1_trees: Vec::new(),
+                stage2_gctx_by_side: [[0u8; MLGC_REC_BYTES]; 2],
+            });
+        }
+
+        let thaum_pen = state.current_thaumaturgy_penalty_per_board();
+        let roster_board = state.boards[0].as_ref().expect("board 0 must exist").clone();
+        let tl_post = state.techline.unwrap_or_else(|| TechlineState::from_order(&[]));
+        let stage2_gctx_by_side = [
+            encode_mlgc_record_for_side(state, 0, &roster_board),
+            encode_mlgc_record_for_side(state, 1, &roster_board),
+        ];
+
+        // Compute final post-generaling pool_h128 + BOTH absolute sides' film_gb (`[side0, side1]`)
+        // so Stage-2 `Tier1` passes `film_side0` to side-0 rows and `film_side1` to side-1 rows!
+        let mut s2_step_states_by_side: [Vec<StepState>; 2] =
+            [Vec::with_capacity(num_boards), Vec::with_capacity(num_boards)];
+        for abs_side in 0..2u8 {
+            for b in 0..num_boards {
+                let alloc = state.m_eff_rem.saturating_sub(state.r_doom_board[b]);
+                let mut b_prep = state.prepare_board_for_play(b, alloc)?;
+                b_prep.side = abs_side;
+                s2_step_states_by_side[abs_side as usize].push(StepState::begin(
+                    &b_prep,
+                    cfg.seed ^ ((b as u64 + 17) + (u64::from(abs_side) << 8)),
+                ));
+            }
+        }
+        let mut s2_all_refs: Vec<&StepState> = Vec::with_capacity(2 * num_boards);
+        for abs_side in 0..2usize {
+            for ss in &s2_step_states_by_side[abs_side] {
+                s2_all_refs.push(ss);
+            }
+        }
+        let s2_all_pools = gen_eval.eval_pool_h128_batch(&s2_all_refs)?;
+        let mut s2_pools_by_side = [[[0.0f32; POOL_H128_DIM]; B_MAX]; 2];
+        for abs_side in 0..2usize {
+            for b in 0..num_boards {
+                s2_pools_by_side[abs_side][b] = s2_all_pools[abs_side * num_boards + b];
+            }
+        }
+        let s2_pools = s2_pools_by_side[state.side as usize];
+        let (s2_hands, s2_mask) = encode_match_hands_and_mask(state);
+        let (s2_ctx_by_side, s2_tech_ctx_by_side, _) =
+            compute_side_pair_gen_core(state, &s2_pools_by_side, &roster_board, gen_eval)?;
+        let s2_tech_ctx = s2_tech_ctx_by_side[state.side as usize];
+
+        let mut deltas = Vec::with_capacity(num_boards);
+        let mut board_t1_trees = Vec::with_capacity(num_boards);
+        let stage2_board_v: f32;
+
+        if num_boards == 1 {
+            // Single-Board Stage 2 with exact post-generaling budget & per-side ctx_128 pair [side0, side1]
+            let r_doom0 = state.r_doom_board[0];
+            let alloc0 = state.m_eff_rem.saturating_sub(r_doom0);
+            let board0 = state.prepare_board_for_play(0, alloc0)?;
+            let start0 = StepState::begin(&board0, cfg.seed ^ 0x57a6_e200);
+
+            let _ctx_guard = GenCtxGuard::enter_pair(
+                Some(gen_eval),
+                Some([s2_ctx_by_side[0][0], s2_ctx_by_side[1][0]]),
+            );
+            let mut t1 = Tier1::new(start0, cfg.t1_params.clone());
+            t1.run_inflight(board_eval, cfg.n1_stage2.max(1), cfg.inflight.max(1))?;
+            stage2_board_v = t1.root_value() as f32;
+
+            // Harvest MLBD Pareto positives + dominating negatives from Stage-2 root
+            harvest_mlbd_from_stage2_tree(
+                state,
+                0,
+                &board0,
+                alloc0,
+                thaum_pen,
+                s2_pools[0],
+                s2_hands[0],
+                s2_tech_ctx,
+                &mut t1,
+                gen_eval,
+                &mut mlbd_samples,
+            );
+
+            // Realize best legal child (strictly enforcing adjusted_spend_me <= m_eff_rem!)
+            let mut chosen_delta: Option<BoardDelta> = None;
+            let mut candidates: Vec<u32> = Vec::new();
+            if let Some(bc) = t1.best_child() {
+                candidates.push(bc);
+            }
+            for &c in &t1.nodes[0].children {
+                if !candidates.contains(&c) {
+                    candidates.push(c);
+                }
+            }
+            for cid in candidates {
+                let (sink_id, special) = {
+                    let cn = &t1.nodes[cid as usize];
+                    (cn.sink, cn.special_turn.clone())
+                };
+                let spec_opt = if sink_id != NONE {
+                    if let Some(lat) = t1.nodes[0].lattice.as_deref_mut() {
+                        lat.ensure_state(sink_id);
+                        lat.nodes
+                            .get(sink_id as usize)
+                            .map(|nd| *nd.state().done())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(spec) = spec_opt {
+                    if let Some((_, d)) =
+                        realize_sink_to_delta(&board0, alloc0, thaum_pen, &spec, special.as_ref())
+                    {
+                        if d.adjusted_spend_me <= state.m_eff_rem {
+                            chosen_delta = Some(d);
+                            break;
+                        }
+                    }
+                }
+            }
+            let delta0 = match chosen_delta {
+                Some(d) => d,
+                None => {
+                    let need_doom = state.m_eff_rem < r_doom0;
+                    let fb_acts = fallback_pass_actions(&board0, alloc0, 0, need_doom);
+                    BoardDelta::from(board0.step_board_for_match(alloc0, &fb_acts, thaum_pen)?)
+                }
+            };
+            deltas.push(delta0);
+            board_t1_trees.push(t1);
+        } else {
+            // Phase 2 Multi-Board (B = 2..5): Allocated-budget per-board search + Ply-1 offer matching
+            // + compose_integer_dp + top-L composite rescore via BoardAgg -> GenT2!
+            let offer_len = state
+                .spell_pool
+                .as_ref()
+                .map_or(0usize, |p| p.offer_row.len());
+            let mut per_board_opts: Vec<Vec<(BoardDelta, f32)>> = vec![Vec::new(); num_boards];
+            // Seed Stage-2 per-board budgets from Stage-1's winning `compose_integer_dp`
+            // allocation (distributing unspent slack up to `m_eff_rem`), preserving asymmetric
+            // Blotto spends instead of capping boards at equal `rem_cash / num_boards`!
+            let budgets = plan_stage2_multiboard_budgets(
+                state,
+                cached_menus.as_deref(),
+                &s2_ctx_by_side,
+                gen_eval,
+                cfg,
+            )?;
+
+            let per_board_n1 = (cfg.n1_stage2 / (num_boards as u32)).max(8);
+            let mut sum_board_v = 0.0f32;
+            for b in 0..num_boards {
+                let alloc_b = budgets[b].saturating_sub(state.r_doom_board[b]);
+                let board_b = state.prepare_board_for_play(b, alloc_b)?;
+                let start_b = StepState::begin(&board_b, cfg.seed ^ ((b as u64 + 1) * 0x9e37));
+                let _cg = GenCtxGuard::enter_pair(
+                    Some(gen_eval),
+                    Some([s2_ctx_by_side[0][b], s2_ctx_by_side[1][b]]),
+                );
+                let mut t1_b = Tier1::new(start_b, cfg.t1_params.clone());
+                t1_b.run_inflight(board_eval, per_board_n1, cfg.inflight.min(8).max(1))?;
+                sum_board_v += t1_b.root_value() as f32;
+
+                harvest_mlbd_from_stage2_tree(
+                    state,
+                    b,
+                    &board_b,
+                    alloc_b,
+                    thaum_pen,
+                    s2_pools[b],
+                    s2_hands[b],
+                    s2_tech_ctx,
+                    &mut t1_b,
+                    gen_eval,
+                    &mut mlbd_samples,
+                );
+
+                // Collect top legal sinks for board b (plus guaranteed pass fallback)
+                let cids: Vec<u32> = t1_b.nodes[0].children.clone();
+                for cid in cids {
+                    let (sink_id, special, q_p) = {
+                        let cn = &t1_b.nodes[cid as usize];
+                        (cn.sink, cn.special_turn.clone(), cn.q_for_parent() as f32)
+                    };
+                    let spec_opt = if sink_id != NONE {
+                        if let Some(lat) = t1_b.nodes[0].lattice.as_deref_mut() {
+                            lat.ensure_state(sink_id);
+                            lat.nodes
+                                .get(sink_id as usize)
+                                .map(|nd| *nd.state().done())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(spec) = spec_opt {
+                        if let Some((_, d)) = realize_sink_to_delta(
+                            &board_b,
+                            alloc_b,
+                            thaum_pen,
+                            &spec,
+                            special.as_ref(),
+                        ) {
+                            per_board_opts[b].push((d, q_p.clamp(0.01, 0.99)));
+                        }
+                    }
+                    if per_board_opts[b].len() >= 6 {
+                        break;
+                    }
+                }
+                // Always include a legal 0-buy fallback option per offer slot (or no-pick when no offer)
+                // so Ply-1 bipartite offer matching (`solve_offer_matching`) always has full B x (B+1+k) coverage!
+                if offer_len > 0 {
+                    for slot in 0..offer_len {
+                        let disallow_all_but_slot = !(1u32 << slot);
+                        let fb_acts = fallback_pass_actions(
+                            &board_b,
+                            alloc_b,
+                            disallow_all_but_slot,
+                            state.r_doom_board[b] > 0,
+                        );
+                        if let Ok(sd) = board_b.step_board_for_match(alloc_b, &fb_acts, thaum_pen) {
+                            per_board_opts[b].push((BoardDelta::from(sd), 0.45));
+                        }
+                    }
+                } else {
+                    let fb_acts =
+                        fallback_pass_actions(&board_b, alloc_b, 0, state.r_doom_board[b] > 0);
+                    if let Ok(sd) = board_b.step_board_for_match(alloc_b, &fb_acts, thaum_pen) {
+                        per_board_opts[b].push((BoardDelta::from(sd), 0.45));
+                    }
+                }
+                board_t1_trees.push(t1_b);
+            }
+            stage2_board_v = sum_board_v / (num_boards as f32);
+
+            // Solve exact Ply-1 disjoint offer-row bipartite matching (`solve_offer_matching`)
+            let mut match_scores = [[None; MAX_OFFER]; B_MAX];
+            let mut no_pick = [None; B_MAX];
+            for b in 0..num_boards {
+                for (d, q) in &per_board_opts[b] {
+                    match d.offer_pick_slot {
+                        Some(slot) if (slot as usize) < offer_len => {
+                            let cur = match_scores[b][slot as usize].unwrap_or(f64::NEG_INFINITY);
+                            if f64::from(*q) > cur {
+                                match_scores[b][slot as usize] = Some(f64::from(*q));
+                            }
+                        }
+                        _ => {
+                            let cur = no_pick[b].unwrap_or(f64::NEG_INFINITY);
+                            if f64::from(*q) > cur {
+                                no_pick[b] = Some(f64::from(*q));
+                            }
+                        }
+                    }
+                }
+            }
+            let matching = solve_offer_matching(
+                num_boards,
+                offer_len,
+                &match_scores[..num_boards],
+                &no_pick[..num_boards],
+            );
+
+            // Compose top-L joint allocations via compose_integer_dp strictly honoring disjoint matching
+            let mut filtered_idx: Vec<Vec<usize>> = vec![Vec::new(); num_boards];
+            let mut per_board_cands: Vec<Vec<EbmCandidate>> = vec![Vec::new(); num_boards];
+            if matching.feasible {
+                for b in 0..num_boards {
+                    for (oi, (d, q)) in per_board_opts[b].iter().enumerate() {
+                        if d.offer_pick_slot != matching.slot[b] {
+                            continue;
+                        }
+                        filtered_idx[b].push(oi);
+                        per_board_cands[b].push(EbmCandidate {
+                            regime_c: regime_of_delta(d),
+                            adjusted_spend_m: d.adjusted_spend_me,
+                            inc_me: d.eot_income_me,
+                            reb_opp: d.rebate_opp,
+                            feas_f: 1.0,
+                            val_w: *q,
+                            next_z_b: [0; D_EMB],
+                        });
+                    }
+                }
+            }
+            let cand_slices: Vec<&[EbmCandidate]> =
+                per_board_cands.iter().map(Vec::as_slice).collect();
+            let joints = if matching.feasible {
+                compose_integer_dp(&cand_slices, state.m_eff_rem, cfg.top_l_rescore.max(1))
+            } else {
+                Vec::new()
+            };
+
+            // Rescore top-L composites via BoardAgg -> GenT2!
+            let chosen_joint = if joints.len() > 1 {
+                let mut comp_deltas = Vec::with_capacity(joints.len());
+                let mut grps = Vec::with_capacity(joints.len());
+                for ja in &joints {
+                    comp_deltas.push(encode_composite_delta(
+                        ja.total_adjusted_spend,
+                        ja.total_inc_me,
+                        ja.total_reb_opp,
+                        ja.d_points_me,
+                        ja.d_points_opp,
+                        ja.joint_feas,
+                    ));
+                    grps.push(0i32);
+                }
+                let rescore_group = GenCoreGroupIn {
+                    tech_slots: encode_tech_slots(&tl_post, state.side, &roster_board),
+                    gen_scal: encode_gen_scal(state, false, 0),
+                    pool_h128: s2_pools,
+                    hand_b: s2_hands,
+                    board_mask: s2_mask,
+                    global_scal: encode_global_scal(state),
+                    z_override: None,
+                };
+                if let Ok(rs_out) =
+                    gen_eval.eval_gen_core_batch(&[rescore_group], &grps, &comp_deltas)
+                {
+                    let best_j = rs_out
+                        .energy_g
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                        .map_or(0, |(i, _)| i);
+                    Some(joints[best_j])
+                } else {
+                    Some(joints[0])
+                }
+            } else {
+                joints.first().copied()
+            };
+
+            if let Some(ja) = chosen_joint {
+                for b in 0..num_boards {
+                    let oi = filtered_idx[b][ja.cand_idx[b] as usize];
+                    deltas.push(per_board_opts[b][oi].0.clone());
+                }
+            } else {
+                // Guaranteed legal disjoint fallback across all B boards
+                let mut used_offer_mask = 0u32;
+                for b in 0..num_boards {
+                    let alloc_b = budgets[b].saturating_sub(state.r_doom_board[b]);
+                    let board_b = state.prepare_board_for_play(b, alloc_b)?;
+                    let fb_acts = fallback_pass_actions(
+                        &board_b,
+                        alloc_b,
+                        used_offer_mask,
+                        state.r_doom_board[b] > 0,
+                    );
+                    let d = BoardDelta::from(
+                        board_b.step_board_for_match(alloc_b, &fb_acts, thaum_pen)?,
+                    );
+                    if let Some(slot) = d.offer_pick_slot {
+                        used_offer_mask |= 1u32 << (slot as u32);
+                    }
+                    deltas.push(d);
+                }
+            }
+        }
+
+        // Apply all B board deltas back to MatchState and advance BetweenColorChance
+        state.apply_board_deltas(&deltas)?;
+        if state.winner == 0 && state.phase == TurnPhase::BetweenColorChance {
+            state.begin_next_turn_random()?;
+        }
+
+        Ok(TwoStageTurnOut {
+            generaling_moves,
+            deltas,
+            stage1_gen_v,
+            stage2_board_v,
+            explore_masked,
+            mlg1_samples,
+            mlg2_samples,
+            mlbd_samples,
+            board_t1_trees,
+            stage2_gctx_by_side,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::hash_map::DefaultHasher;
@@ -17198,6 +21055,7 @@ mod tests {
                 pending_synth: Vec::new(),
                 is_chance: false,
                 chance_kind: ChanceKind::None,
+            node_kind: T1NodeKind::BoardExact,
                 world_idx: 0,
                 chance_rr: 0,
                 canon_chance: NONE,
@@ -19344,6 +23202,7 @@ mod tests {
                     pending_synth: Vec::new(),
                     is_chance: false,
                     chance_kind: ChanceKind::None,
+            node_kind: T1NodeKind::BoardExact,
                     world_idx: 0,
                     chance_rr: 0,
                     canon_chance: NONE,
@@ -19830,6 +23689,7 @@ mod tests {
                     pending_synth: Vec::new(),
                     is_chance: false,
                     chance_kind: ChanceKind::None,
+            node_kind: T1NodeKind::BoardExact,
                     world_idx: 0,
                     chance_rr: 0,
                     canon_chance: NONE,
@@ -20355,6 +24215,7 @@ mod tests {
                     pending_synth: Vec::new(),
                     is_chance: false,
                     chance_kind: ChanceKind::None,
+            node_kind: T1NodeKind::BoardExact,
                     world_idx: 0,
                     chance_rr: 0,
                     canon_chance: NONE,
@@ -25569,9 +29430,18 @@ mod cross_world_share_tests {
                         let sp_done = &gcn.state.done().spells;
                         let (req, _) = spell_turn_required_cards(sp_done);
                         let mut eff_hand_j = hand_j;
-                        if let Some((oa, ob)) = offered_j {
-                            let picked = if sp_done.pick_offer == 2 { ob } else { oa };
-                            eff_hand_j[picked.index()] = eff_hand_j[picked.index()].saturating_add(1);
+                        if let Some(pool) = offered_j {
+                            let idx = if sp_done.pick_offer >= 1
+                                && (sp_done.pick_offer as usize) <= pool.len()
+                            {
+                                (sp_done.pick_offer - 1) as usize
+                            } else {
+                                0
+                            };
+                            if let Some(picked) = pool.get(idx) {
+                                eff_hand_j[picked.index()] =
+                                    eff_hand_j[picked.index()].saturating_add(1);
+                            }
                         }
                         for sid in 0..NUM_SPELLS {
                             assert!(
@@ -26197,9 +30067,18 @@ mod cross_world_share_tests {
                 let sp_done = &t_pv.nodes[gc as usize].state.done().spells;
                 let (req, _) = spell_turn_required_cards(sp_done);
                 let mut eff_hand_j = hand_j;
-                if let Some((oa, ob)) = offered_j {
-                    let picked = if sp_done.pick_offer == 2 { ob } else { oa };
-                    eff_hand_j[picked.index()] = eff_hand_j[picked.index()].saturating_add(1);
+                if let Some(pool) = offered_j {
+                    let idx = if sp_done.pick_offer >= 1
+                        && (sp_done.pick_offer as usize) <= pool.len()
+                    {
+                        (sp_done.pick_offer - 1) as usize
+                    } else {
+                        0
+                    };
+                    if let Some(picked) = pool.get(idx) {
+                        eff_hand_j[picked.index()] =
+                            eff_hand_j[picked.index()].saturating_add(1);
+                    }
                 }
                 for sid in 0..NUM_SPELLS {
                     assert!(
@@ -26460,12 +30339,12 @@ mod w44_pw_chance_tests {
 
     use crate::game::{Minions, MinionsState, PHASE_SPAWN};
     use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut, NONE};
-    use crate::spells::{SpellId, NUM_SPELLS};
+    use crate::spells::{OfferPool, SpellId, NUM_SPELLS};
     use crate::steps::StepState;
 
     use super::{
-        BoxedState, ChanceKind, ChanceState, Need1, SmallLog, SpecialTurn, T1Node, T1Params, Tier1,
-        TriedBits, ORIGIN_LATTICE, ORIGIN_RESET_LETHAL, ORIGIN_SHARED,
+        BoxedState, ChanceKind, ChanceState, Need1, SmallLog, SpecialTurn, T1Node, T1NodeKind,
+        T1Params, Tier1, TriedBits, ORIGIN_LATTICE, ORIGIN_RESET_LETHAL, ORIGIN_SHARED,
     };
 
     struct SpellTestEval;
@@ -26665,6 +30544,7 @@ mod w44_pw_chance_tests {
             pending_synth: Vec::new(),
             is_chance: false,
             chance_kind: ChanceKind::None,
+            node_kind: T1NodeKind::BoardExact,
             world_idx: child_idx as u16,
             chance_rr: 0,
             canon_chance: NONE,
@@ -26805,9 +30685,10 @@ mod w44_pw_chance_tests {
             let sp = s.spells.as_deref_mut().unwrap();
             let c = sp.cold_mut();
             // Clear initial offer back into deck so we can craft exact counts.
-            if let Some((a, b)) = c.offered.take() {
-                c.deck_counts[a.index()] += 1;
-                c.deck_counts[b.index()] += 1;
+            if let Some(pool) = c.offered.take() {
+                for &sp in pool.as_slice() {
+                    c.deck_counts[sp.index()] += 1;
+                }
             }
             // Move all but 1 card from deck_counts into pub_spent, plus 2 cards in opp hand, 1 in hero hand.
             let mut keep_idx = None;
@@ -26954,7 +30835,7 @@ mod w44_pw_chance_tests {
         // Mutating ONLY hidden fields or `offered` MUST still satisfy `same_public_pre_offer` & `obs_hash_no_offer`!
         let mut diff_offer = base.clone();
         diff_offer.spells.as_deref_mut().unwrap().cold_mut().offered =
-            Some((SpellId::Shield, SpellId::Fester));
+            Some(OfferPool::from_pair(SpellId::Shield, SpellId::Fester));
         diff_offer.spells.as_deref_mut().unwrap().cold_mut().deck_seed ^= 0xABCD;
         assert!(base.same_public_pre_offer(&diff_offer));
         assert_eq!(base.obs_hash_no_offer(), diff_offer.obs_hash_no_offer());
@@ -27712,6 +31593,7 @@ impl T1Node {
             pending_synth: Vec::new(),
             is_chance: false,
             chance_kind: ChanceKind::None,
+            node_kind: T1NodeKind::BoardExact,
             world_idx,
             chance_rr: 0,
             canon_chance: NONE,
@@ -27735,7 +31617,7 @@ mod w46_wave46_tests {
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::lattice::{ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Pending, ValueOut};
     use crate::map::{idx, NUM_CELLS};
-    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS};
+    use crate::spells::{OfferPool, SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS};
     use crate::steps::{
         thread_exact_counts, Stage, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE,
         PCB_DONE_CHOICE, SETTLE_PICK_OFFER_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
@@ -27768,13 +31650,16 @@ mod w46_wave46_tests {
         fn world_value(s: &StepState) -> f32 {
             let mut h = s.base.state.pos_key() as u64;
             if let Some(sp) = s.base.state.spells.as_deref() {
-                if let Some((a, b)) = sp.cold.offered {
-                    h ^= (a.index() as u64)
-                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                        .rotate_left(7);
-                    h ^= (b.index() as u64)
-                        .wrapping_mul(0xBF58_476D_1CE4_E5B9)
-                        .rotate_left(19);
+                if let Some(pool) = sp.cold.offered {
+                    for (k, &card) in pool.as_slice().iter().enumerate() {
+                        h ^= (card.index() as u64)
+                            .wrapping_mul(if k == 0 {
+                                0x9E37_79B9_7F4A_7C15
+                            } else {
+                                0xBF58_476D_1CE4_E5B9
+                            })
+                            .rotate_left(((k * 12 + 7) & 63) as u32);
+                    }
                 }
                 for (i, &cnt) in sp.cold.hands[0].iter().enumerate() {
                     if cnt > 0 {
@@ -27874,7 +31759,7 @@ mod w46_wave46_tests {
         sp.mana = 2;
         {
             let c = sp.cold_mut();
-            c.offered = Some((SpellId::Shield, SpellId::Protection));
+            c.offered = Some(OfferPool::from_pair(SpellId::Shield, SpellId::Protection));
             c.hands[0][SpellId::ManaWell.index()] = 1;
             c.hands[1][SpellId::Shield.index()] = 1;
             c.hands[1][SpellId::Drain.index()] = 1;
@@ -28423,7 +32308,7 @@ mod w46_wave46_tests {
             c.hands[0][SpellId::Undying.index()] = 2;
             c.hands[0][SpellId::ManaWell.index()] = 1;
             c.hands[0][SpellId::Shield.index()] = 2;
-            c.offered = Some((SpellId::Protection, SpellId::Drain));
+            c.offered = Some(OfferPool::from_pair(SpellId::Protection, SpellId::Drain));
         }
         let start = StepState::begin(&s, 0x4606_0002);
         let mut lat = Lattice::new(start.clone()).unwrap();
@@ -28643,7 +32528,7 @@ mod w46_wave46_tests {
                 c.hands[0][spell.index()] = 1;
                 // Cat-4d offer so `u_ed` has ONLY `spell` targets + `END_DUR_DONE`,
                 // while still keeping an active `S3_OFFER` `Stage::CardSettlement` below `u_ed`.
-                c.offered = Some((SpellId::ManaWell, SpellId::Repeat));
+                c.offered = Some(OfferPool::from_pair(SpellId::ManaWell, SpellId::Repeat));
             }
             s.prime_nw_hist();
             let start = StepState::begin(&s, seed ^ 1);
@@ -28873,7 +32758,7 @@ mod w46_wave46_tests {
                 let c = sp.cold_mut();
                 c.hands[0] = [0; NUM_SPELLS];
                 c.hands[0][SpellId::FreezeRay.index()] = 1;
-                c.offered = Some((SpellId::ManaWell, SpellId::Repeat));
+                c.offered = Some(OfferPool::from_pair(SpellId::ManaWell, SpellId::Repeat));
             }
             s.prime_nw_hist();
             let st = StepState::begin(&s, 0xB100_0002);
@@ -28943,7 +32828,7 @@ mod w46_wave46_tests {
             let c = sp.cold_mut();
             c.hands[0] = [0; NUM_SPELLS];
             c.hands[0][SpellId::FreezeRay.index()] = 1;
-            c.offered = Some((SpellId::ManaWell, SpellId::Repeat));
+            c.offered = Some(OfferPool::from_pair(SpellId::ManaWell, SpellId::Repeat));
         }
         s.prime_nw_hist();
         let start = StepState::begin(&s, 0xB102_0002);
@@ -29206,7 +33091,7 @@ mod w46_wave46_tests {
             let c = sp.cold_mut();
             c.hands[0] = [0; NUM_SPELLS];
             c.hands[0][SpellId::FreezeRay.index()] = 1;
-            c.offered = Some((SpellId::ManaWell, SpellId::Repeat));
+            c.offered = Some(OfferPool::from_pair(SpellId::ManaWell, SpellId::Repeat));
         }
         s.prime_nw_hist();
         let start = StepState::begin(&s, 0xB144_0002);
@@ -29417,7 +33302,7 @@ mod w46_wave46_tests {
             let c = sp.cold_mut();
             c.hands[0] = [0; NUM_SPELLS];
             c.hands[0][SpellId::FreezeRay.index()] = 1;
-            c.offered = Some((SpellId::ManaWell, SpellId::Repeat));
+            c.offered = Some(OfferPool::from_pair(SpellId::ManaWell, SpellId::Repeat));
         }
         s.prime_nw_hist();
         let st = StepState::begin(&s, 0xB210_0002);
@@ -29466,5 +33351,602 @@ mod w46_wave46_tests {
             ed_cores >= 1 && ed_act >= ed_cores && ed_vis <= ed_act,
             "top2_core_ed_sibling_stats sanity failed: cores={ed_cores} act={ed_act} vis={ed_vis}"
         );
+    }
+}
+
+#[cfg(test)]
+mod generaling_two_stage_tests {
+    use std::sync::Mutex;
+
+    use anyhow::Result;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    use crate::cgt::EvMode;
+    use crate::game::{MinionsMove, MinionsState, MAX_TURNS};
+    use crate::latgen::init_generaling_match_state;
+    use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut};
+    use crate::lattice_ort::{
+        BoardEbmEvalIn, BoardEbmEvalOut, BoardPropIn, BoardPropOut, GenCoreGroupIn, GenCoreOut,
+        GEN_CTX_DIM,
+    };
+    use crate::lview::arb_turn_inputs;
+    use crate::map::DEFAULT_GRAVEYARD_BB;
+    use crate::multiboard::{BoardDelta, MatchState, TurnPhase, B_MAX};
+    use crate::spells::{NUM_SPELLS, RSPELL_CHANNELS};
+    use crate::steps::StepState;
+    use crate::techline::{GeneralingMove, TechlineConfig, TechlineState, MAX_TECHLINE};
+    use crate::tier1::{
+        build_abstract_meta_from_post_states, build_ply1_money_menu, eval_stage1_board_exact_leaf,
+        mean_centered_energy_priors, plan_stage2_multiboard_budgets,
+        same_opp_board_base_generaling, select_greedy_techline_move, DummyBoardEval, DummyGenEval,
+        GeneralingEval, MoneyMenuSink, Ply1MoneyMenu, SharedTurnPool, T1NodeKind, T1Params, Tier1,
+        TwoStageConfig, CAND_DELTA_DIM, GEN_SCAL_DIM, POOL_H128_DIM, TECH_SLOT_DIM,
+    };
+
+    #[test]
+    fn generaling_greedy_techline_baseline_and_priors() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x6eed_0001);
+        let (roster, tl) = TechlineState::new_ordinary_shuffled(6, &mut rng);
+        let b = MinionsState::with_map(DEFAULT_GRAVEYARD_BB, 0)
+            .with_roster(roster, tl.avail_this_turn);
+        let mut ms = MatchState::new(
+            vec![b],
+            Some(TechlineConfig::LOCKED),
+            Some(tl),
+            [10, 10],
+            1,
+            MAX_TURNS,
+            0,
+            None,
+        )
+        .unwrap();
+
+        // money=10 >= 9 -> buys extra credit first, leaving rem_cash=5 (< 9)
+        assert_eq!(select_greedy_techline_move(&ms), Some(GeneralingMove::BuyExtraCredit));
+        ms.apply_generaling_move(GeneralingMove::BuyExtraCredit).unwrap();
+        // Now rem_cash=5 < 9, frontier=0 -> March
+        assert_eq!(select_greedy_techline_move(&ms), Some(GeneralingMove::March));
+        ms.apply_generaling_move(GeneralingMove::March).unwrap();
+        // Now frontier=1 (slot 0 marched, 1 credit left) -> complete slot 0 (cheapest unit on frontier)
+        assert_eq!(select_greedy_techline_move(&ms), Some(GeneralingMove::Tech(0)));
+        ms.apply_generaling_move(GeneralingMove::Tech(0)).unwrap();
+        // Now credits_left=0, rem_cash=6 < 9 -> EndGeneraling
+        assert_eq!(select_greedy_techline_move(&ms), Some(GeneralingMove::EndGeneraling));
+
+        // Mean-centered priors never collapse on K=2 and are strictly shift-invariant
+        let p1 = mean_centered_energy_priors(&[10.0, 11.0], 1.0);
+        let p2 = mean_centered_energy_priors(&[-5.0, -4.0], 1.0);
+        assert_eq!(p1.len(), 2);
+        assert!((p1[0] - p2[0]).abs() < 1e-12 && (p1[1] - p2[1]).abs() < 1e-12);
+        assert!(p1[1] > p1[0]);
+    }
+
+    #[test]
+    fn generaling_shared_turn_pool_masks_hero_money_nw_hist_and_pending_avail() {
+        let a = MinionsState::with_bid(0);
+        let mut b = a.clone();
+        // Mutate Hero's money[1], nw_hist, and pending avail[1] (in opp's canonical frame)
+        b.money[1] = a.money[1].saturating_add(5);
+        b.nw_hist[0] = b.nw_hist[0].wrapping_add(7);
+        b.avail[1] |= 1u32 << 5;
+        assert!(same_opp_board_base_generaling(&a, &b));
+
+        // Mutating opponent's own money[0] or avail[0] MUST reject match!
+        let mut c = a.clone();
+        c.money[0] = a.money[0].saturating_add(1);
+        assert!(!same_opp_board_base_generaling(&a, &c));
+        let mut d = a.clone();
+        d.avail[0] |= 1u32 << 6;
+        assert!(!same_opp_board_base_generaling(&a, &d));
+
+        let mut pool = SharedTurnPool::new();
+        pool.publish(a.clone(), vec![MinionsMove::EndPhase, MinionsMove::EndPhase]);
+        assert_eq!(pool.matching_replies(&b).len(), 1);
+        assert_eq!(pool.matching_replies(&c).len(), 0);
+        assert_eq!(T1NodeKind::Generaling { abstract_depth: 1 }.abstract_depth(), 1);
+        assert!(T1NodeKind::BoardAbstract { abstract_depth: 2 }.is_abstract());
+        assert!(!T1NodeKind::BoardExact.is_abstract());
+    }
+
+    #[test]
+    fn generaling_film_perspective_pair_matches_step_state_flipped() {
+        /// Spy evaluator encoding distinct sentinel values in `other_boards[0]` (`±1.0`) and
+        /// `techline_ctx[0]` (`±2.0`) for absolute side 0 vs side 1, verifying BOTH Turn 0
+        /// (`ms.side == 0`) AND Turn 1 (`ms.side == 1`) AND the exact `[other_boards (0..64),
+        /// techline_ctx (64..128)]` column layout across Stage-1 `eval_values_with_ctx`, Ply-1
+        /// menu screening (`GenCtxGuard::enter_pair`), and Stage-2 board search.
+        struct CtxPerspectiveSpy {
+            inner: DummyGenEval,
+            seen_eval_rows: Mutex<Vec<(bool, f32, f32)>>,
+            active_pair: Mutex<Option<[[f32; GEN_CTX_DIM]; 2]>>,
+            seen_stage2_pairs: Mutex<Vec<Option<([f32; GEN_CTX_DIM], [f32; GEN_CTX_DIM])>>>,
+            seen_board_rows: Mutex<Vec<(bool, Option<(f32, f32)>)>>,
+        }
+
+        impl GeneralingEval for CtxPerspectiveSpy {
+            fn t1_split_global(&self) -> bool {
+                true
+            }
+            fn has_gen_core(&self) -> bool {
+                true
+            }
+            fn has_board_ebm(&self) -> bool {
+                false
+            }
+            fn set_active_ctx(&self, ctx: Option<[f32; GEN_CTX_DIM]>) {
+                *self.active_pair.lock().unwrap() = ctx.map(|c| [c, c]);
+                self.inner.set_active_ctx(ctx);
+            }
+            fn set_active_ctx_pair(&self, pair: Option<[[f32; GEN_CTX_DIM]; 2]>) {
+                *self.active_pair.lock().unwrap() = pair;
+                self.seen_stage2_pairs
+                    .lock()
+                    .unwrap()
+                    .push(pair.map(|p| (p[0], p[1])));
+                self.inner.set_active_ctx_pair(pair);
+            }
+            fn eval_pool_h128_batch(&self, states: &[&StepState]) -> Result<Vec<[f32; POOL_H128_DIM]>> {
+                self.inner.eval_pool_h128_batch(states)
+            }
+            fn eval_values_with_ctx(
+                &self,
+                states: &[&StepState],
+                ctx_128: &[[f32; GEN_CTX_DIM]],
+            ) -> Result<Vec<f32>> {
+                let mut log = self.seen_eval_rows.lock().unwrap();
+                for (s, c) in states.iter().zip(ctx_128.iter()) {
+                    log.push((s.flipped, c[0], c[64]));
+                }
+                self.inner.eval_values_with_ctx(states, ctx_128)
+            }
+            fn eval_techline_ctx(
+                &self,
+                tech_slots: &[[f32; TECH_SLOT_DIM]; MAX_TECHLINE],
+                gen_scal: &[f32; GEN_SCAL_DIM],
+            ) -> Result<[f32; 64]> {
+                self.inner.eval_techline_ctx(tech_slots, gen_scal)
+            }
+            fn eval_gen_core_batch(
+                &self,
+                groups: &[GenCoreGroupIn],
+                grp: &[i32],
+                cand_delta: &[[f32; CAND_DELTA_DIM]],
+            ) -> Result<GenCoreOut> {
+                let mut out = self.inner.eval_gen_core_batch(groups, grp, cand_delta)?;
+                // Tag group 0 (abs side 0) with other_boards=+1.0 / techline_ctx=+2.0,
+                // and group 1 (abs side 1) with other_boards=-1.0 / techline_ctx=-2.0.
+                if groups.len() == 2 {
+                    for b in 0..B_MAX {
+                        out.other_boards[0][b][0] = 1.0;
+                        out.other_boards[1][b][0] = -1.0;
+                    }
+                    out.techline_ctx[0][0] = 2.0;
+                    out.techline_ctx[1][0] = -2.0;
+                }
+                Ok(out)
+            }
+            fn eval_board_ebm_batch(
+                &self,
+                props: &[BoardPropIn],
+                evals: &[BoardEbmEvalIn],
+            ) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)> {
+                self.inner.eval_board_ebm_batch(props, evals)
+            }
+        }
+
+        struct BoardCtxSpy<'a> {
+            spy: &'a CtxPerspectiveSpy,
+        }
+
+        impl LatticeEval for BoardCtxSpy<'_> {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let pair = *self.spy.active_pair.lock().unwrap();
+                let mut log = self.spy.seen_board_rows.lock().unwrap();
+                for s in states {
+                    let chosen = pair.map(|p| {
+                        let c = p[usize::from(s.flipped)];
+                        (c[0], c[64])
+                    });
+                    log.push((s.flipped, chosen));
+                }
+                for r in reqs {
+                    let chosen = pair.map(|p| {
+                        let c = p[usize::from(r.root.flipped)];
+                        (c[0], c[64])
+                    });
+                    log.push((r.root.flipped, chosen));
+                }
+                DummyBoardEval.both(reqs, states)
+            }
+        }
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0xface_0001);
+        let mut ms = init_generaling_match_state(1, 1, 20, 6, 3, 0.0, 0.0, &mut rng).unwrap();
+        let spy = CtxPerspectiveSpy {
+            inner: DummyGenEval { enable_ebm: false },
+            seen_eval_rows: Mutex::new(Vec::new()),
+            active_pair: Mutex::new(None),
+            seen_stage2_pairs: Mutex::new(Vec::new()),
+            seen_board_rows: Mutex::new(Vec::new()),
+        };
+        let board_spy = BoardCtxSpy { spy: &spy };
+
+        // Run BOTH Turn 0 (ms.side == 0) AND Turn 1 (ms.side == 1)!
+        for expected_side in [0u8, 1u8] {
+            assert_eq!(ms.side, expected_side);
+            spy.seen_eval_rows.lock().unwrap().clear();
+            spy.seen_stage2_pairs.lock().unwrap().clear();
+            spy.seen_board_rows.lock().unwrap().clear();
+
+            let cfg = TwoStageConfig {
+                n1_stage1: 12,
+                n1_stage2: 8,
+                menu_visits: 8,
+                menu_max_sinks: 6,
+                inflight: 2,
+                self_play: false,
+                seed: 0xface_0002 ^ u64::from(expected_side),
+                ..TwoStageConfig::default()
+            };
+            let _ = Tier1::run_two_stage(&mut ms, &board_spy, &spy, &cfg).unwrap();
+
+            let rows = spy.seen_eval_rows.lock().unwrap();
+            assert!(!rows.is_empty(), "side={expected_side}: Stage-1 must evaluate exact rows with ctx_128");
+            let mut saw_opp = false;
+            for &(flipped, ob0, tc0) in rows.iter() {
+                let exp_ob = if flipped { -1.0 } else { 1.0 };
+                let exp_tc = if flipped { -2.0 } else { 2.0 };
+                assert_eq!(
+                    (ob0, tc0),
+                    (exp_ob, exp_tc),
+                    "side={expected_side}: Stage-1 ctx_128 mismatch: flipped={flipped} got ({ob0}, {tc0}), expected ({exp_ob}, {exp_tc})"
+                );
+                if flipped != (expected_side == 1) {
+                    saw_opp = true;
+                }
+            }
+            assert!(saw_opp, "side={expected_side}: must verify opponent-to-move leaf got opp ctx_128");
+
+            let board_rows = spy.seen_board_rows.lock().unwrap();
+            assert!(!board_rows.is_empty(), "side={expected_side}: menu + Stage-2 must evaluate board rows");
+            let mut saw_root_frame = false;
+            let mut saw_opp_board_frame = false;
+            for &(flipped, c_opt) in board_rows.iter() {
+                let (ob0, tc0) = c_opt.expect("menu screening and Stage-2 MUST never run with None GenCtxGuard");
+                let exp_ob = if flipped { -1.0 } else { 1.0 };
+                let exp_tc = if flipped { -2.0 } else { 2.0 };
+                assert_eq!(
+                    (ob0, tc0),
+                    (exp_ob, exp_tc),
+                    "side={expected_side}: menu/Stage-2 pair[usize::from(flipped)] mismatch: flipped={flipped} got ({ob0}, {tc0}), expected ({exp_ob}, {exp_tc})"
+                );
+                if flipped == (expected_side == 1) {
+                    saw_root_frame = true;
+                } else {
+                    saw_opp_board_frame = true;
+                }
+            }
+            assert!(
+                saw_root_frame,
+                "side={expected_side}: Stage-2 root (flipped={}) must select pair[{}]",
+                expected_side == 1,
+                expected_side
+            );
+            assert!(
+                saw_opp_board_frame,
+                "side={expected_side}: Stage-2 opp child (flipped={}) must select pair[{}]",
+                expected_side == 0,
+                1 - expected_side
+            );
+
+            let pairs = spy.seen_stage2_pairs.lock().unwrap();
+            assert!(
+                pairs.iter().any(|p| matches!(p, Some((c0, c1)) if c0[0] == 1.0 && c0[64] == 2.0 && c1[0] == -1.0 && c1[64] == -2.0)),
+                "side={expected_side}: GenCtxGuard must register [ctx_side0, ctx_side1] with [other_boards(0..64), techline_ctx(64..128)]"
+            );
+            assert!(
+                matches!(pairs.last(), Some(None)),
+                "side={expected_side}: GenCtxGuard must restore None on drop"
+            );
+            if ms.winner != 0 {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn generaling_multiboard_stage2_budgets_preserve_asymmetric_allocation() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x6107_7001);
+        let mut ms = init_generaling_match_state(2, 2, 20, 6, 3, 0.0, 0.0, &mut rng).unwrap();
+        ms.money = [6, 6];
+        ms.m_eff_rem = 6;
+        ms.r_doom_board = [0; B_MAX];
+        ms.r_doom_total = 0;
+
+        // Board 0 has a winning $5 purchase (d_points_me = 1 -> v_me = 1.0) vs pass ($0);
+        // Board 1 has only a $1 option and pass ($0). Equal split ($3+$3) would block $5 on board 0!
+        let b0 = ms.boards[0].as_ref().unwrap().clone();
+        let b1 = ms.boards[1].as_ref().unwrap().clone();
+        let mut b0_next = b0.clone();
+        b0_next.side = 1;
+        let mut b1_next = b1.clone();
+        b1_next.side = 1;
+        let mk_sink = |spend: u16, win: bool, next_b: &MinionsState| MoneyMenuSink {
+            delta: BoardDelta {
+                buy_spend: spend,
+                doom_rebate_collected: 0,
+                max_doom_rebate: 0,
+                adjusted_spend_me: spend,
+                eot_income_me: 2,
+                rebate_opp: 0,
+                d_points_me: u8::from(win),
+                d_points_opp: 0,
+                offer_pick_slot: None,
+                next_board: next_b.clone(),
+            },
+            step_next: StepState::begin(next_b, u64::from(spend)),
+            regime_c: if win { 1 } else { 0 },
+        };
+        let menus = vec![
+            Ply1MoneyMenu {
+                sinks: vec![mk_sink(0, false, &b0_next), mk_sink(5, true, &b0_next)],
+                _lattice_sink_count: 0,
+            },
+            Ply1MoneyMenu {
+                sinks: vec![mk_sink(0, false, &b1_next), mk_sink(1, false, &b1_next)],
+                _lattice_sink_count: 0,
+            },
+        ];
+        let ctxs = [[[0.0f32; GEN_CTX_DIM]; B_MAX]; 2];
+        let gen_eval = DummyGenEval { enable_ebm: false };
+        let budgets = plan_stage2_multiboard_budgets(
+            &ms,
+            Some(&menus),
+            &ctxs,
+            &gen_eval,
+            &TwoStageConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            budgets[0] >= 5,
+            "Stage-2 budget[0] must preserve asymmetric $5 Blotto spend from Stage-1 DP (got {:?})",
+            &budgets[..2]
+        );
+    }
+
+    #[test]
+    fn generaling_stage1_leaf_uses_exact_ply1_t1world_and_populates_post_hand_b() {
+        /// Spy verifying: (a) `eval_stage1_board_exact_leaf` evaluates ONLY Ply-1 `opp_board_exact`
+        /// rows under `film_opp` (never a forced-pass Ply-2 override), and (b)
+        /// `build_abstract_meta_from_post_states` passes real `arb_turn_inputs(...).rspell` into
+        /// `GenCoreGroupIn.hand_b` instead of all zeros.
+        struct LeafHandSpy {
+            inner: DummyGenEval,
+            seen_eval_flipped: Mutex<Vec<bool>>,
+            seen_hand_b0: Mutex<Option<[[u8; NUM_SPELLS]; RSPELL_CHANNELS]>>,
+        }
+        impl GeneralingEval for LeafHandSpy {
+            fn t1_split_global(&self) -> bool {
+                true
+            }
+            fn has_gen_core(&self) -> bool {
+                true
+            }
+            fn has_board_ebm(&self) -> bool {
+                true
+            }
+            fn set_active_ctx(&self, ctx: Option<[f32; GEN_CTX_DIM]>) {
+                self.inner.set_active_ctx(ctx);
+            }
+            fn set_active_ctx_pair(&self, pair: Option<[[f32; GEN_CTX_DIM]; 2]>) {
+                self.inner.set_active_ctx_pair(pair);
+            }
+            fn eval_pool_h128_batch(&self, states: &[&StepState]) -> Result<Vec<[f32; POOL_H128_DIM]>> {
+                self.inner.eval_pool_h128_batch(states)
+            }
+            fn eval_values_with_ctx(
+                &self,
+                states: &[&StepState],
+                ctx_128: &[[f32; GEN_CTX_DIM]],
+            ) -> Result<Vec<f32>> {
+                let mut log = self.seen_eval_flipped.lock().unwrap();
+                for s in states {
+                    log.push(s.flipped);
+                }
+                self.inner.eval_values_with_ctx(states, ctx_128)
+            }
+            fn eval_techline_ctx(
+                &self,
+                tech_slots: &[[f32; TECH_SLOT_DIM]; MAX_TECHLINE],
+                gen_scal: &[f32; GEN_SCAL_DIM],
+            ) -> Result<[f32; 64]> {
+                self.inner.eval_techline_ctx(tech_slots, gen_scal)
+            }
+            fn eval_gen_core_batch(
+                &self,
+                groups: &[GenCoreGroupIn],
+                grp: &[i32],
+                cand_delta: &[[f32; CAND_DELTA_DIM]],
+            ) -> Result<GenCoreOut> {
+                if let Some(g) = groups.first() {
+                    *self.seen_hand_b0.lock().unwrap() = Some(g.hand_b[0]);
+                }
+                self.inner.eval_gen_core_batch(groups, grp, cand_delta)
+            }
+            fn eval_board_ebm_batch(
+                &self,
+                props: &[BoardPropIn],
+                evals: &[BoardEbmEvalIn],
+            ) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)> {
+                self.inner.eval_board_ebm_batch(props, evals)
+            }
+        }
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x900d_cafe);
+        let mut ms_rich = init_generaling_match_state(1, 1, 20, 6, 3, 0.0, 0.0, &mut rng).unwrap();
+        ms_rich.money[0] = 12;
+        ms_rich.m_eff_rem = 12;
+        let mut ms_poor = ms_rich.clone();
+        ms_poor.money[0] = 2;
+        ms_poor.m_eff_rem = 2;
+
+        let menu = build_ply1_money_menu(
+            &ms_rich,
+            0,
+            12,
+            &DummyBoardEval,
+            &T1Params::default(),
+            0x42,
+            8,
+            6,
+            None,
+        )
+        .unwrap();
+        let spy = LeafHandSpy {
+            inner: DummyGenEval { enable_ebm: true },
+            seen_eval_flipped: Mutex::new(Vec::new()),
+            seen_hand_b0: Mutex::new(None),
+        };
+        let cfg = TwoStageConfig {
+            menu_visits: 8,
+            menu_max_sinks: 6,
+            ply3_ebm: true,
+            ..TwoStageConfig::default()
+        };
+
+        let ctxs = [[[0.0f32; GEN_CTX_DIM]; B_MAX]; 2];
+        let z_b = [[0.0f32; 64]; B_MAX];
+        let roster_b = ms_rich.boards[0].as_ref().unwrap().clone();
+        let (v_rich, abs_meta_opt) = eval_stage1_board_exact_leaf(
+            &ms_rich,
+            &[menu.clone()],
+            &ctxs,
+            &z_b,
+            &roster_b,
+            &spy,
+            &cfg,
+        )
+        .unwrap();
+        let flipped_log = spy.seen_eval_flipped.lock().unwrap().clone();
+        assert!(!flipped_log.is_empty());
+        assert!(
+            flipped_log.iter().all(|&f| f),
+            "Stage-1 leaf on ms.side==0 must evaluate ONLY Ply-1 opponent rows (flipped=true), never a forced-pass Ply-2 override: {flipped_log:?}"
+        );
+        let meta = abs_meta_opt.expect("ply3_ebm must seed AbstractMetaState from exact Ply-1 sink");
+        assert_eq!(meta.side, 1, "AbstractMetaState must be seeded in opponent's Ply-1 frame");
+        let (v_poor, _) = eval_stage1_board_exact_leaf(
+            &ms_poor,
+            &[menu],
+            &ctxs,
+            &z_b,
+            &roster_b,
+            &spy,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            v_rich > v_poor + 1e-4,
+            "rich ($12) sibling must strictly outrank poor ($2) sibling under exact post-Ply-1 T1World: v_rich={v_rich} vs v_poor={v_poor}"
+        );
+
+        // Verify `build_abstract_meta_from_post_states` passes real `arb_turn_inputs(...).rspell` into `hand_b`
+        let post_b = ms_rich.prepare_board_for_play(0, 6).unwrap();
+        let post_ss = StepState::begin(&post_b, 0x1234);
+        let expected_rspell = arb_turn_inputs(&post_ss.base.state).rspell;
+        let tl = ms_rich.techline.unwrap();
+        let _ = build_abstract_meta_from_post_states(
+            &[&post_ss],
+            tl,
+            ms_rich.money,
+            ms_rich.scores,
+            ms_rich.points_to_win,
+            0,
+            1,
+            ms_rich.turn_cap,
+            1,
+            &roster_b,
+            &spy,
+        )
+        .unwrap();
+        let captured_hand = spy.seen_hand_b0.lock().unwrap().expect("hand_b captured");
+        assert_eq!(
+            captured_hand, expected_rspell,
+            "build_abstract_meta_from_post_states must pass real arb_turn_inputs().rspell into GenCore hand_b"
+        );
+    }
+
+    #[test]
+    fn generaling_run_two_stage_single_board_selfplay_and_ply3_ebm() {
+        for mode in [EvMode::ChainComonotone, EvMode::FeasBoltzmann] {
+            let mut rng = ChaCha8Rng::seed_from_u64(0x1111_2222);
+            let mut ms = init_generaling_match_state(1, 1, 20, 6, 3, 0.0, 0.0, &mut rng).unwrap();
+            let board_eval = DummyBoardEval;
+            let gen_eval = DummyGenEval { enable_ebm: true };
+            let cfg = TwoStageConfig {
+                n1_stage1: 20,
+                n1_stage2: 8,
+                menu_visits: 12,
+                menu_max_sinks: 8,
+                inflight: 2,
+                ev_mode: mode,
+                ply3_ebm: true,
+                self_play: true,
+                gen_min_sib_visits: 4,
+                seed: 0x3333_4444,
+                ..TwoStageConfig::default()
+            };
+            let out = Tier1::run_two_stage(&mut ms, &board_eval, &gen_eval, &cfg).unwrap();
+            assert!(!out.generaling_moves.is_empty());
+            assert_eq!(out.deltas.len(), 1);
+            assert!(!out.mlg1_samples.is_empty());
+            assert!(!out.mlg2_samples.is_empty());
+            assert!(out.mlg1_samples[0].visits >= 16);
+            for s2 in &out.mlg2_samples {
+                if s2.local_root_idx == 0 {
+                    assert!(s2.visits >= 4, "self-play root sibling must have >= 4 visits");
+                }
+            }
+            assert_eq!(ms.side, 1);
+            assert_eq!(ms.phase, TurnPhase::Generaling);
+        }
+    }
+
+    #[test]
+    fn generaling_run_two_stage_multiboard_b3_disjoint_offer_and_budget() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x5555_6666);
+        let mut ms = init_generaling_match_state(3, 2, 20, 6, 3, 0.0, 0.0, &mut rng).unwrap();
+        let board_eval = DummyBoardEval;
+        let gen_eval = DummyGenEval { enable_ebm: true };
+        let cfg = TwoStageConfig {
+            n1_stage1: 12,
+            n1_stage2: 12,
+            menu_visits: 10,
+            menu_max_sinks: 8,
+            inflight: 2,
+            ev_mode: EvMode::ChainComonotone,
+            ply3_ebm: true,
+            self_play: false,
+            seed: 0x8888_9999,
+            ..TwoStageConfig::default()
+        };
+        let out = Tier1::run_two_stage(&mut ms, &board_eval, &gen_eval, &cfg).unwrap();
+        assert_eq!(out.deltas.len(), 3);
+        // Verify disjoint offer picks across all 3 boards
+        let mut seen_mask = 0u32;
+        for d in &out.deltas {
+            if let Some(slot) = d.offer_pick_slot {
+                let bit = 1u32 << (slot as u32);
+                assert_eq!(seen_mask & bit, 0, "duplicate offer pick slot {slot}");
+                seen_mask |= bit;
+            }
+        }
+        assert_eq!(ms.side, 1);
+        assert_eq!(ms.phase, TurnPhase::Generaling);
     }
 }

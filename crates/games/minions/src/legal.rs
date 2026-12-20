@@ -55,7 +55,7 @@ use crate::sat::{
     verify as sat_verify,
 };
 use crate::spells::{
-    EnemyDisp, PhiEval, SpellId, UnitDur, NUM_SPELLS, WILD_CARD_MODE_DAMAGE,
+    EnemyDisp, OfferPool, PhiEval, SpellId, UnitDur, NUM_SPELLS, WILD_CARD_MODE_DAMAGE,
     WILD_CARD_MODE_UNSUMMON,
 };
 use crate::steps::{spell_hall_feasible_query, terrain_clear_masks, Stage, StepState};
@@ -193,7 +193,7 @@ impl CombatSpellCap {
         // Wave 43: optimistically include start-of-turn playable offer (`+1` copy of `a`, `+1` of
         // `b` if `b != a`, and `h0 + 1`) so combat/disp/doom pruning never falsely rejects a move
         // that uses the offered card.
-        if let Some((a, b)) = sp.cold.offered {
+        if let Some(pool) = sp.cold.offered {
             let mut add_offer_card = |spell: SpellId| {
                 if (active & spell.bit()) == 0 {
                     return;
@@ -212,9 +212,13 @@ impl CombatSpellCap {
                     c.hand_mw = c.hand_mw.saturating_add(1);
                 }
             };
-            add_offer_card(a);
-            if b != a {
-                add_offer_card(b);
+            let mut cm = pool.canon_mask();
+            while cm != 0 {
+                let i = cm.trailing_zeros() as usize;
+                cm &= cm - 1;
+                if let Some(spell) = pool.get(i) {
+                    add_offer_card(spell);
+                }
             }
         }
         c.repeat_armed = sp.repeat_spell;
@@ -6872,7 +6876,7 @@ struct DispSpellKey {
     force_backed: Bb,
     active_mask: u64,
     my_hand: [u8; NUM_SPELLS],
-    offered: Option<(SpellId, SpellId)>,
+    offered: Option<OfferPool>,
     occ_cells: Vec<(u8, u16, u8, u8, UnitDur)>,
 }
 
@@ -7495,37 +7499,34 @@ fn disp_tier3_search_uncached(
 ) -> Option<Plan> {
     if root.base.spells_enabled && !root.base.necro_pick_pending[root.base.side as usize] {
         if let Some(sp) = root.base.spells.as_deref() {
-            if let Some((oa, ob)) = sp.cold.offered {
+            if let Some(pool) = sp.cold.offered {
                 let active = sp.cold.active_mask;
                 let touches = |s: SpellId| -> bool {
                     (active & s.bit()) != 0
                         && (s.index() <= 13 || s == SpellId::ManaWell || s == SpellId::Repeat)
                 };
-                let ta = touches(oa);
-                let tb = ob != oa && touches(ob);
-                if ta || tb {
-                    if ta {
-                        let pick_mv = MinionsMove::PickSpell { idx: 0 };
-                        let mut s0 = root.base.clone();
-                        s0.apply_in_place(&pick_mv);
-                        if let Some(p) = disp_tier3_search_uncached_on_base(
-                            root,
-                            &s0,
-                            Some(pick_mv),
-                            q,
-                            skip_zero_disp,
-                            scratch,
-                        ) {
-                            return Some(p);
+                let mut touch_mask = 0u32;
+                let mut cm = pool.canon_mask();
+                while cm != 0 {
+                    let i = cm.trailing_zeros() as usize;
+                    cm &= cm - 1;
+                    if let Some(s) = pool.get(i) {
+                        if touches(s) {
+                            touch_mask |= 1u32 << i;
                         }
                     }
-                    if tb {
-                        let pick_mv = MinionsMove::PickSpell { idx: 1 };
-                        let mut s1 = root.base.clone();
-                        s1.apply_in_place(&pick_mv);
+                }
+                if touch_mask != 0 {
+                    let mut tm = touch_mask;
+                    while tm != 0 {
+                        let idx = tm.trailing_zeros() as u8;
+                        tm &= tm - 1;
+                        let pick_mv = MinionsMove::PickSpell { idx };
+                        let mut sb = root.base.clone();
+                        sb.apply_in_place(&pick_mv);
                         if let Some(p) = disp_tier3_search_uncached_on_base(
                             root,
-                            &s1,
+                            &sb,
                             Some(pick_mv),
                             q,
                             skip_zero_disp,
@@ -7536,10 +7537,8 @@ fn disp_tier3_search_uncached(
                     }
                     return None;
                 }
-                // W43A-R2: even when `!ta && !tb`, picking `oa` (`idx = 0`) supplies `+1` hand-size
-                // collateral for mana-debt displacement casts (e.g. `mana = 0`, `hand = {Trap}`,
-                // `offered = (Shield, Terraform)`). `try_verify_plan` tries unpicked replay first
-                // before prepending `PickSpell(0)`, so zero spurious picks are emitted otherwise.
+                // W43A-R2: even when no offered slot touches combat/disp/MW/Repeat, picking slot 0
+                // supplies `+1` hand-size collateral for mana-debt displacement casts.
                 let pick_mv = MinionsMove::PickSpell { idx: 0 };
                 let mut s0 = root.base.clone();
                 s0.apply_in_place(&pick_mv);

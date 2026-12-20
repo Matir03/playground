@@ -10575,6 +10575,148 @@ def _run_arb_roster_main(
     fresh_ehead = not bool(args.init) and not bool(args.average)
     if sd2 is not None:
         fresh_ehead = load_lenient(t2, sd2, "tier 2 (arb)", allow_fresh_ehead=True)
+
+    # Generaling / Split-Global opt-in dispatch (100% no-op when all 3 flags are OFF)
+    want_split_global = bool(getattr(args, "t1_split_global", False))
+    want_distill_teacher = bool(getattr(args, "distill_teacher", ""))
+    want_generaling = bool(getattr(args, "generaling", False))
+    if want_split_global or want_distill_teacher or want_generaling:
+        import minions_generaling_nets as GN
+
+        if want_distill_teacher and not want_split_global:
+            sys.exit("--distill-teacher requires --t1-split-global")
+        if want_split_global and not (spells_enabled and t1_split_world):
+            sys.exit("--t1-split-global requires spells_enabled=True and t1_split_world=True")
+        gen_path = getattr(args, "gen_init", "")
+        if not gen_path:
+            for cand_pt in (args.init, args.t1):
+                if cand_pt:
+                    gp = os.path.join(os.path.dirname(cand_pt), "gen.pt")
+                    if os.path.exists(gp):
+                        gen_path = gp
+                        break
+        gen_bundle = GN.GeneralingBundle(
+            ch_t2=int(t2.ch),
+            trunk_ch=int(net1.ch),
+            spell_enc_init=t2.spell_enc if spells_enabled else None,
+        ).to(dev)
+        if gen_path and os.path.exists(gen_path):
+            gen_sd = torch.load(gen_path, map_location=dev, weights_only=False)
+            gen_bundle.load_state_dict(gen_sd, strict=True)
+            print(f"generaling bundle: loaded {gen_path}")
+        else:
+            print("generaling bundle: fresh LayerNorm/RMSNorm init (zero-init PostCacheFiLM)")
+
+        if want_distill_teacher:
+            if not args.data:
+                sys.exit("--distill-teacher requires --data <gen_dirs...>")
+            distill_tls = 0.1 if getattr(args, "trunk_lr_scale", None) is None else float(args.trunk_lr_scale)
+            res_p0 = GN.run_split_global_distill(
+                t0_net,
+                trunk,
+                t2,
+                gen_bundle,
+                args.distill_teacher,
+                args.data,
+                args.out,
+                dev,
+                args,
+                amp_ctx,
+                scaler,
+                fixed_holdout_dir=args.fixed_holdout_dir,
+                trunk_lr_scale=distill_tls,
+                t1_node=bool(args.t1_node),
+            )
+            print("final split_global_distill", json.dumps({"steps": res_p0["steps"], "bn_stats_crc": res_p0["bn_stats_crc"]}))
+            return
+        if want_split_global:
+            if args.export_only:
+                meta_eo = {
+                    "arb_roster": True,
+                    "t0": t0_path or None,
+                    "t1": args.t1,
+                    "init": args.init,
+                    "export_only": True,
+                    "t1_arch": args.t1_arch,
+                    "arch": args.arch,
+                    "t1_node": bool(args.t1_node),
+                    "t1_split_world": True,
+                    "t1_split_global": True,
+                    "generaling_enabled": True,
+                    "b_max": GN.B_MAX,
+                    "film_dim": 2 * int(t2.ch),
+                    "ctx_dim": GN.GEN_CTX_DIM,
+                    "in_graph_post_film": True,
+                    "lv_slots": int(lv_slots),
+                    "n_global_scalars": int(n_global_scalars),
+                    "d_unit": int(d_unit),
+                    "dur_feat_dim": int(dur_feat_dim),
+                    "flags_dim": int(flags_dim),
+                    "spells_enabled": True,
+                    "adv_necro_sel": True,
+                    "bn_stats_crc": _bn_stats_crc(net1, t2, t0_net, gen_bundle),
+                }
+                GN.export_split_global_checkpoint(
+                    t0_net, trunk, t2, gen_bundle, args.out,
+                    pos_value=not args.t1_node, meta_out=meta_eo,
+                    value_prior_tau=args.value_prior_tau, fp16_io=True,
+                )
+                print(f"split_global export-only complete -> {args.out}")
+                return
+            if not args.data and not args.average:
+                sys.exit("--t1-split-global requires --data <gen_dirs...> (or --export-only / --average)")
+            GN.run_split_global_rl_train(
+                t0_net,
+                trunk,
+                t2,
+                gen_bundle,
+                args.data or [],
+                args.out,
+                dev,
+                args,
+                amp_ctx,
+                scaler,
+                amp_mode=amp_mode,
+                use_amp=use_amp,
+                t2_stage_weights=t2_stage_weights,
+                t2_stage_tau=t2_stage_tau,
+                use_ow_ramp=use_ow_ramp,
+                train_generaling=want_generaling,
+                t0_path=t0_path,
+                hex_planes=hex_planes,
+                t1_rich_head=t1_rich_head,
+                pos_tf=pos_tf,
+                vhead_res=vhead_res,
+                kid_move_gather=kid_move_gather,
+                kid_adv=kid_adv,
+                energy_arch=energy_arch,
+                fresh_ehead=fresh_ehead,
+                _sl=_sl,
+            )
+            return
+        if want_generaling:
+            if not args.data:
+                sys.exit("--generaling requires --data <gen_dirs...>")
+            res_g = GN.run_generaling_train(
+                gen_bundle,
+                args.data,
+                args.out,
+                dev=dev,
+                epochs=float(args.epochs),
+                batch=int(args.batch),
+                lr=float(args.lr),
+                wd=float(args.wd),
+                holdout_every=int(args.holdout_every),
+                energy_var_l2=float(args.energy_var_l2) if float(args.energy_var_l2) > 0.0 else 5e-3,
+                wf_min_visits=int(args.energy_wf_min_visits) if int(args.energy_wf_min_visits) > 0 else 4,
+                t1_min_visits=int(args.t1_min_visits) if int(args.t1_min_visits) > 0 else 16,
+                seed=int(args.seed),
+                export_onnx=True,
+                fp16_io=True,
+            )
+            print("final generaling", json.dumps(res_g))
+            return
+
     v1net = RootValueArb(trunk, t2, args.t1_node) if not args.t1_trunk else net1
     pvnet = RootValueArb(trunk, t2, False) if args.t1_node and not args.t1_trunk else None
     use_root_v1 = isinstance(v1net, RootValueArb)
@@ -11654,6 +11796,11 @@ def main():
     ap.add_argument("--t1-node", action="store_true", help="--lview: export tier 1 as the node value at the root (as --t1-from-t2) instead of the position-value output")
     ap.add_argument("--t1-int8", action="store_true", help="opt-in INT8 Q/DQ (opset 17) on PosNetArb 128->128 3x3 ResBlock convs in tier1.onnx (calibrated at 99.99%% percentile on 512 real arb24 T1 positions; writes t1_int8: true to lattice.json; default off)")
     ap.add_argument("--t1-split-world", action="store_true", help="split Spell-Era Tier 1 into public-only PosNetArb trunk (tier1_board.onnx, no rspell) + shared-T2 per-world hand head (tier1_world_head.onnx); requires --arb-roster, spells_enabled, and not --t1-trunk")
+    ap.add_argument("--t1-split-global", action="store_true", help="split global scalars out of PosNetArb stem (canonical mu_glob + board_nw_diff) with in-graph PostCacheFiLM (global_scal[B,8], ctx_128[B,128]) and embedded FP32 w_scal_global in tier1_world_head.onnx")
+    ap.add_argument("--distill-teacher", default="", help="frozen teacher checkpoint dir (e.g. nets/gens114) for Phase-0 --t1-split-global offline distillation (frozen BN, shift-invariant centered energy + pairwise ranking)")
+    ap.add_argument("--trunk-lr-scale", type=float, default=None, help="trunk LR multiplier relative to --lr (default: 0.1 for --distill-teacher, 1.0 for --t1-split-global RL self-play; 0.0 = frozen trunk)")
+    ap.add_argument("--generaling", action="store_true", help="train Engine 1 (gen_core.onnx) + Engine 2 (board_ebm.onnx) on MLG1/MLG2/MLBD chunks with game_id-disjoint holdout")
+    ap.add_argument("--gen-init", default="", help="path to gen.pt (GeneralingBundle weights); auto-discovered beside --init/--t1 when omitted")
     ap.add_argument("--teacher", help="an old-view lattice net dir (net.pt, t2.pt, meta.json): tier-2 targets are its outputs on the same nodes (records need --teacher-view .old files); the position value learns its tier-1 value")
     ap.add_argument("--energy-weight", type=float, default=1.0)
     ap.add_argument("--energy-arch", choices=("orig", "conv3x3_pool"), default=None,
@@ -11902,6 +12049,8 @@ def main():
         sys.exit("--t1-int8 requires --arb-roster")
     if args.t1_split_world:
         sys.exit("--t1-split-world requires --arb-roster")
+    if args.t1_split_global or args.distill_teacher or args.generaling:
+        sys.exit("--t1-split-global / --distill-teacher / --generaling require --arb-roster")
     if args.n_scalars is not None:
         n_scalars = int(args.n_scalars)
     else:

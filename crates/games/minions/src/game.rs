@@ -91,12 +91,12 @@ use crate::map::GRAVEYARD_XY;
 use crate::net_seat::choose as net_seat_choose;
 use crate::solver::greedy_move;
 use crate::spells::{
-    determinize_for_mover, sample_spell_worlds_for_mover, spell_mask_for_wave, ObservableSpellView,
-    SpawnGrant, SpellColdState, SpellId, SpellState, UnitDur, CAT2B_SPELL_MASK, DUR_ATK_MOD,
-    DUR_FROZEN_SYM, DUR_LUMBERING, DUR_PERSISTENT, DUR_SHACKLE, DUR_WING_CLIP, FULL_46_SPELL_MASK,
-    MAX_SPAWN_GRANTS, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
-    WAVE4_SPELL_MASK, WAVE5_SPELL_MASK, WAVE6_SPELL_MASK, WILD_CARD_MODE_DAMAGE,
-    WILD_CARD_MODE_UNSUMMON,
+    determinize_for_mover, sample_spell_worlds_for_mover, spell_mask_for_wave, DeckMode,
+    ObservableSpellView, OfferPool, PerTeamSide1Deck, SpawnGrant, SpellColdState, SpellId,
+    SpellState, UnitDur, CAT2B_SPELL_MASK, DUR_ATK_MOD, DUR_FROZEN_SYM, DUR_LUMBERING,
+    DUR_PERSISTENT, DUR_SHACKLE, DUR_WING_CLIP, FULL_46_SPELL_MASK, MAX_OFFER, MAX_SPAWN_GRANTS,
+    NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK, WAVE4_SPELL_MASK,
+    WAVE5_SPELL_MASK, WAVE6_SPELL_MASK, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
 };
 use crate::units::{
     Attack, NecroSpec, RosterRef, TerrainKind, Unit, UnitDef, UnitStats, UnitTable,
@@ -2546,8 +2546,11 @@ impl MinionsState {
         let c = &sp.cold;
         let n_durs = sp.unit_durs.iter().filter(|d| !d.is_empty()).count();
         let n_dmg = sp.dmg_hi.iter().filter(|&&d| d != 0).count();
-        let needs_v2 =
-            sp.has_any_terrain_or_blockade() || sp.terrain_necro_just_picked != [false; 2];
+        let needs_v3 = c.deck_mode != DeckMode::SharedDeck
+            || c.offered.is_some_and(|p| p.len() != 2);
+        let needs_v2 = needs_v3
+            || sp.has_any_terrain_or_blockade()
+            || sp.terrain_necro_just_picked != [false; 2];
         let n_blk = if needs_v2 {
             (sp.blockades[0].count_ones() + sp.blockades[1].count_ones()) as usize
         } else {
@@ -2555,6 +2558,17 @@ impl MinionsState {
         };
         let v2_extra = if needs_v2 {
             NUM_TERRAINS + 1 + 1 + n_blk * 2
+        } else {
+            0
+        };
+        let extra_offer_len = if needs_v3 {
+            c.offered.map_or(0, |p| p.len().saturating_sub(2))
+        } else {
+            0
+        };
+        let has_s1_deck = needs_v3 && c.per_team_side1.is_some();
+        let v3_extra = if needs_v3 {
+            1 + 1 + extra_offer_len + if has_s1_deck { 1 + 2 * NUM_SPELLS } else { 1 }
         } else {
             0
         };
@@ -2572,12 +2586,15 @@ impl MinionsState {
             + n_durs * 9
             + 1
             + n_dmg * 3
-            + v2_extra;
+            + v2_extra
+            + v3_extra;
         let mut out = Vec::with_capacity(STATE_BYTES_V7 + trailer_len);
         let mut v7 = [0u8; STATE_BYTES_V7];
         self.encode_v7_into(&mut v7);
         out.extend_from_slice(&v7);
-        out.push(if needs_v2 {
+        out.push(if needs_v3 {
+            SPELL_WIRE_VERSION_V3
+        } else if needs_v2 {
             SPELL_WIRE_VERSION_V2
         } else {
             SPELL_WIRE_VERSION_V1
@@ -2590,11 +2607,15 @@ impl MinionsState {
         out.extend_from_slice(&sp.mana_drains);
         out.extend_from_slice(&c.pub_passed_cnt);
         match c.offered {
-            Some((a, b)) => {
-                out.push(a as u8);
-                out.push(b as u8);
+            Some(pool) if pool.len() >= 2 => {
+                out.push(pool.cards[0] as u8);
+                out.push(pool.cards[1] as u8);
             }
-            None => {
+            Some(pool) if pool.len() == 1 => {
+                out.push(pool.cards[0] as u8);
+                out.push(0xFE);
+            }
+            _ => {
                 out.push(0xFF);
                 out.push(0xFF);
             }
@@ -2630,6 +2651,24 @@ impl MinionsState {
                     out.push(owner);
                     out.push(cell);
                 }
+            }
+        }
+        if needs_v3 {
+            out.push(u8::from(c.deck_mode == DeckMode::PerTeamDeck));
+            out.push(extra_offer_len as u8);
+            if let Some(pool) = c.offered {
+                if pool.len() > 2 {
+                    for &card in &pool.as_slice()[2..] {
+                        out.push(card as u8);
+                    }
+                }
+            }
+            if let Some(ref s1) = c.per_team_side1 {
+                out.push(1);
+                out.extend_from_slice(&s1.deck_counts);
+                out.extend_from_slice(&s1.pub_spent);
+            } else {
+                out.push(0);
             }
         }
         debug_assert_eq!(out.len(), STATE_BYTES_V7 + trailer_len);
@@ -2678,8 +2717,9 @@ impl MinionsState {
                 mix_hash_lane(&mut a, &mut b, c.active_mask);
                 mix_hash_lane(&mut a, &mut b, c.deck_seed);
                 let (oa, ob) = match c.offered {
-                    Some((x, y)) => (x as u8, y as u8),
-                    None => (0xFF, 0xFF),
+                    Some(pool) if pool.len() >= 2 => (pool.cards[0] as u8, pool.cards[1] as u8),
+                    Some(pool) if pool.len() == 1 => (pool.cards[0] as u8, 0xFE),
+                    _ => (0xFF, 0xFF),
                 };
                 let hdr = u64::from_le_bytes([
                     u8::from(c.offer_mode),
@@ -2693,6 +2733,28 @@ impl MinionsState {
                 ]);
                 mix_hash_lane(&mut a, &mut b, hdr);
                 mix_hash_lane(&mut a, &mut b, u64::from(ob));
+                if let Some(pool) = c.offered {
+                    if pool.len() > 2 {
+                        mix_hash_lane(&mut a, &mut b, (pool.len() as u64) ^ 0x0FFE_0001_u64);
+                        for (i, &card) in pool.as_slice()[2..].iter().enumerate() {
+                            mix_hash_lane(
+                                &mut a,
+                                &mut b,
+                                u64::from(card as u8)
+                                    | (((i + 2) as u64) << 8)
+                                    | (0x0FFE_u64 << 48),
+                            );
+                        }
+                    }
+                }
+                if c.deck_mode != DeckMode::SharedDeck {
+                    mix_hash_lane(&mut a, &mut b, 0xDEC0_0001_u64);
+                }
+                if let Some(ref s1) = c.per_team_side1 {
+                    mix_hash_lane(&mut a, &mut b, 0xDEC1_0001_u64);
+                    mix_spell_counts_46(&mut a, &mut b, &s1.deck_counts);
+                    mix_spell_counts_46(&mut a, &mut b, &s1.pub_spent);
+                }
                 mix_spell_counts_46(&mut a, &mut b, &c.deck_counts);
                 mix_spell_counts_46(&mut a, &mut b, &c.hands[0]);
                 mix_spell_counts_46(&mut a, &mut b, &c.hands[1]);
@@ -2804,8 +2866,9 @@ impl MinionsState {
             mix_hash_lane(&mut a, &mut b, c.active_mask);
             let (oa, ob) = if include_offer {
                 match c.offered {
-                    Some((x, y)) => (x as u8, y as u8),
-                    None => (0xFF, 0xFF),
+                    Some(pool) if pool.len() >= 2 => (pool.cards[0] as u8, pool.cards[1] as u8),
+                    Some(pool) if pool.len() == 1 => (pool.cards[0] as u8, 0xFE),
+                    _ => (0xFF, 0xFF),
                 }
             } else {
                 (0xFF, 0xFF)
@@ -2823,6 +2886,25 @@ impl MinionsState {
             mix_hash_lane(&mut a, &mut b, hdr);
             let hdr2 = u64::from(ob) | (u64::from(c.hand_size(opp as u8)) << 8);
             mix_hash_lane(&mut a, &mut b, hdr2);
+            if include_offer {
+                if let Some(pool) = c.offered {
+                    if pool.len() > 2 {
+                        mix_hash_lane(&mut a, &mut b, (pool.len() as u64) ^ 0x0FFE_0001_u64);
+                        for (i, &card) in pool.as_slice()[2..].iter().enumerate() {
+                            mix_hash_lane(
+                                &mut a,
+                                &mut b,
+                                u64::from(card as u8)
+                                    | (((i + 2) as u64) << 8)
+                                    | (0x0FFE_u64 << 48),
+                            );
+                        }
+                    }
+                }
+            }
+            if c.deck_mode != DeckMode::SharedDeck {
+                mix_hash_lane(&mut a, &mut b, 0xDEC0_0001_u64);
+            }
 
             mix_spell_counts_46(&mut a, &mut b, &c.hands[me]);
             mix_spell_counts_46(&mut a, &mut b, &c.pub_spent);
@@ -3114,9 +3196,11 @@ impl MinionsState {
                 let opp = 1 - me;
                 a.cold.active_mask == b.cold.active_mask
                     && a.cold.offer_mode == b.cold.offer_mode
+                    && a.cold.deck_mode == b.cold.deck_mode
                     && a.cold.hands[me] == b.cold.hands[me]
                     && a.cold.hand_size(opp as u8) == b.cold.hand_size(opp as u8)
-                    && a.cold.pub_spent == b.cold.pub_spent
+                    && a.cold.pub_spent_for(0) == b.cold.pub_spent_for(0)
+                    && a.cold.pub_spent_for(1) == b.cold.pub_spent_for(1)
                     && a.cold.passed[me] == b.cold.passed[me]
                     && a.cold.pub_passed_cnt == b.cold.pub_passed_cnt
                     && a.mana == b.mana
@@ -3773,6 +3857,255 @@ impl MinionsState {
             "attack_spent({i}) called on enemy piece (bits 3..=7 store damage_on)"
         );
         damage_of(self.pstate[i as usize])
+    }
+
+    /// Board-local material value for `side` (sum of unit costs on the board and in
+    /// reinforcements, excluding global `money[side]`).
+    pub fn board_material(&self, side: u8) -> u32 {
+        net_worth(self, side).saturating_sub(u32::from(self.money[side as usize]))
+    }
+
+    /// Upper bound on mid-turn friendly `ImpendingDoom` rebate collectable by `side` this turn.
+    ///
+    /// Sums `def.rebate` over all non-necromancer units belonging to `side` currently on the board
+    /// whose turn-start `Exile` is guaranteed legal (board not terminal, `!necro_pick_pending[side]`)
+    /// and that carry at least one `ImpendingDoom` stack (`doom_count() > 0`) without `Undying` or
+    /// `SoulCatcher` blocking the death rebate.
+    ///
+    /// Because `Exile` is unconditionally legal for every non-necromancer friendly unit on a live
+    /// non-pick board, a legal $0-buy completion achieving `adjusted_spend_me == 0` always exists
+    /// (exile all clean doomed units, pick any offer if pending, end turn), and actual mid-turn
+    /// doom rebate collected satisfies `0 <= doom_rebate_collected <= max_collectable_doom_rebate(side)`.
+    pub fn max_collectable_doom_rebate(&self, side: u8) -> u16 {
+        if !self.spells_enabled
+            || Minions::outcome(self).is_terminal()
+            || self.necro_pick_pending[side as usize]
+        {
+            return 0;
+        }
+        let Some(sp) = self.spells.as_deref() else {
+            return 0;
+        };
+        if !sp.has_any_dur {
+            return 0;
+        }
+        let mut total = 0u16;
+        for cell in cells(self.side_bb(side)) {
+            let raw = self.cells[cell as usize];
+            let u = cell_unit(raw);
+            let def = self.unit_def_for(side, u);
+            if def.is_necro() {
+                continue;
+            }
+            let dur = sp.unit_durs[cell as usize];
+            if dur.doom_count() > 0 && !dur.has_undying() && dur.soul_catcher_count() == 0 {
+                total = total.saturating_add(u16::from(def.rebate));
+            }
+        }
+        total
+    }
+
+    /// Execute one complete board turn (or mid-turn match-winning Necromancer kill) for a
+    /// multi-board / generaling `MatchState`, injecting `allocated_budget` as `money[me]`,
+    /// applying `actions` without mutating global decks/passed/turn/turn_cap, and returning the
+    /// exact unsigned [`BoardStepDelta`] relative to the max-doom-rebate baseline.
+    ///
+    /// Invariant:
+    /// `adjusted_spend_me = buy_spend + (max_doom_rebate - doom_rebate_collected) >= 0`,
+    /// where collecting all mid-turn doom rebates and buying nothing yields `0`.
+    pub fn step_board_for_match(
+        &self,
+        allocated_budget: u16,
+        actions: &[MinionsMove],
+        thaumaturgy_penalty: u16,
+    ) -> Result<BoardStepDelta> {
+        if self.winner != 0 {
+            bail!("step_board_for_match called on terminal board (winner={})", self.winner);
+        }
+        let me = self.side;
+        let opp = 1 - me;
+        let max_doom_rebate = self.max_collectable_doom_rebate(me);
+        let start_scores = self.scores;
+        let mut s = self.clone();
+        s.money[me as usize] = allocated_budget;
+        let opp_money_start = s.money[opp as usize];
+
+        let mut buy_spend: u16 = 0;
+        let mut doom_rebate_collected: u16 = 0;
+        let mut offer_pick_slot: Option<u8> = None;
+        let mut eot_income_me: u16 = 0;
+        let mut turn_ended = false;
+
+        for (step_idx, mv) in actions.iter().enumerate() {
+            if turn_ended || s.winner != 0 {
+                bail!("step_board_for_match: trailing action at index {step_idx} after turn end");
+            }
+            if !Minions::is_legal(&s, mv) {
+                bail!("step_board_for_match: illegal move {mv} at index {step_idx}");
+            }
+            match *mv {
+                MinionsMove::PickSpell { idx } => {
+                    let sp = s
+                        .spells
+                        .as_deref_mut()
+                        .expect("PickSpell requires SpellState");
+                    let pool = sp.cold.offered.expect("PickSpell requires active offer");
+                    let Some(kept) = pool.get(idx as usize) else {
+                        bail!("step_board_for_match: PickSpell idx {idx} out of range (len={})", pool.len());
+                    };
+                    let c = sp.cold_mut();
+                    c.hands[me as usize][kept.index()] =
+                        c.hands[me as usize][kept.index()].saturating_add(1);
+                    c.offered = None;
+                    offer_pick_slot = Some(idx);
+                    s.ply += 1;
+                }
+                MinionsMove::EndPhase if s.phase == PHASE_SPAWN || s.spawn_locked => {
+                    let m_before_eot_doom = s.money[me as usize];
+                    Minions::resolve_end_turn_doom(&mut s, me);
+                    let eot_doom_rebate = s.money[me as usize].saturating_sub(m_before_eot_doom);
+                    if s.spells_enabled {
+                        if let Some(sp) = s.spells.as_deref_mut() {
+                            if let Some(pool) = sp.cold.offered {
+                                if !pool.is_empty() && pool.all_same() {
+                                    let kept = pool.cards[0];
+                                    let c = sp.cold_mut();
+                                    c.hands[me as usize][kept.index()] =
+                                        c.hands[me as usize][kept.index()].saturating_add(1);
+                                    c.offered = None;
+                                    offer_pick_slot = Some(0);
+                                }
+                            }
+                            if sp.mana < 0 {
+                                let _ = sp.settle_mana_debt_random(me);
+                            }
+                            if sp.n_spawn_grants != 0 || sp.next_grant_order != 0 {
+                                sp.clear_turn_local_grants();
+                            } else {
+                                sp.turn_spawn_grant = 0;
+                            }
+                            sp.terrain_necro_just_picked[me as usize] = false;
+                        }
+                    }
+                    s.pstate = [0; NUM_CELLS];
+                    s.spawn_locked = false;
+                    s.post_reset_same_turn = false;
+                    let gy_base = s.graveyards_held(me) as u16 + s.base_income(me);
+                    let net_base = gy_base.saturating_sub(thaumaturgy_penalty);
+                    eot_income_me = eot_doom_rebate.saturating_add(net_base);
+                    s.money[me as usize] = s.money[me as usize].saturating_add(net_base);
+
+                    // No simultaneous draws: mover necro-kills already checked `winner` first.
+                    if s.winner == 0 && s.graveyards_held(opp) >= GRAVEYARDS_TO_WIN {
+                        s.scores[opp as usize] = s.scores[opp as usize].saturating_add(1);
+                        if s.scores[opp as usize] >= s.points_to_win {
+                            s.winner = opp + 1;
+                        } else {
+                            s.reset_board(opp, false);
+                        }
+                    }
+
+                    s.side = opp;
+                    s.phase = PHASE_ATTACK;
+                    if s.winner == 0 && !s.necro_pick_pending[opp as usize] {
+                        let ez = s.extra_zombies(opp);
+                        if ez > 0 {
+                            s.reinforcements[opp as usize][0] =
+                                s.reinforcements[opp as usize][0].saturating_add(ez);
+                        }
+                    }
+                    Minions::expire_start_turn_spells_no_draw(&mut s, opp);
+                    s.ply += 1;
+                    turn_ended = true;
+                }
+                MinionsMove::Resign => {
+                    let m_before_eot_doom = s.money[me as usize];
+                    Minions::resolve_end_turn_doom(&mut s, me);
+                    let eot_doom_rebate = s.money[me as usize].saturating_sub(m_before_eot_doom);
+                    if s.spells_enabled {
+                        if let Some(sp) = s.spells.as_deref_mut() {
+                            if sp.mana < 0 {
+                                let _ = sp.settle_mana_debt_random(me);
+                            }
+                            if sp.cold.offered.is_some() {
+                                sp.cold_mut().offered = None;
+                            }
+                            if sp.n_spawn_grants != 0 || sp.next_grant_order != 0 {
+                                sp.clear_turn_local_grants();
+                            } else {
+                                sp.turn_spawn_grant = 0;
+                            }
+                            sp.terrain_necro_just_picked[me as usize] = false;
+                        }
+                    }
+                    s.pstate = [0; NUM_CELLS];
+                    s.spawn_locked = false;
+                    s.post_reset_same_turn = false;
+                    let gy_base = s.graveyards_held(me) as u16 + s.base_income(me);
+                    let net_base = gy_base.saturating_sub(thaumaturgy_penalty);
+                    eot_income_me = eot_doom_rebate.saturating_add(net_base);
+                    s.money[me as usize] = s.money[me as usize].saturating_add(net_base);
+
+                    s.scores[opp as usize] = s.scores[opp as usize].saturating_add(1);
+                    if s.scores[opp as usize] >= s.points_to_win {
+                        s.winner = opp + 1;
+                    } else {
+                        s.reset_board(opp, false);
+                    }
+
+                    s.side = opp;
+                    s.phase = PHASE_ATTACK;
+                    if s.winner == 0 && !s.necro_pick_pending[opp as usize] {
+                        let ez = s.extra_zombies(opp);
+                        if ez > 0 {
+                            s.reinforcements[opp as usize][0] =
+                                s.reinforcements[opp as usize][0].saturating_add(ez);
+                        }
+                    }
+                    Minions::expire_start_turn_spells_no_draw(&mut s, opp);
+                    s.ply += 1;
+                    turn_ended = true;
+                }
+                _ => {
+                    let m_before = s.money[me as usize];
+                    s.apply_in_place(mv);
+                    let m_after = s.money[me as usize];
+                    if m_after < m_before {
+                        buy_spend = buy_spend.saturating_add(m_before - m_after);
+                    } else if m_after > m_before {
+                        doom_rebate_collected =
+                            doom_rebate_collected.saturating_add(m_after - m_before);
+                    }
+                }
+            }
+        }
+
+        if !turn_ended && s.winner == 0 && !s.post_reset_same_turn {
+            bail!("step_board_for_match: action sequence did not complete the turn or win the match");
+        }
+
+        let rebate_opp = s.money[opp as usize].saturating_sub(opp_money_start);
+        let d_points_me = s.scores[me as usize].saturating_sub(start_scores[me as usize]);
+        let d_points_opp = s.scores[opp as usize].saturating_sub(start_scores[opp as usize]);
+        debug_assert!(
+            doom_rebate_collected <= max_doom_rebate,
+            "mid-turn doom rebate {doom_rebate_collected} exceeded max_collectable_doom_rebate {max_doom_rebate}"
+        );
+        let adjusted_spend_me =
+            buy_spend.saturating_add(max_doom_rebate.saturating_sub(doom_rebate_collected));
+
+        Ok(BoardStepDelta {
+            buy_spend,
+            doom_rebate_collected,
+            max_doom_rebate,
+            adjusted_spend_me,
+            eot_income_me,
+            rebate_opp,
+            d_points_me,
+            d_points_opp,
+            offer_pick_slot,
+            next_board: s,
+        })
     }
 
     /// Leave-play `ImpendingDoom` hook (`game.py:7559-7567`): called before a minion leaves the
@@ -5157,7 +5490,7 @@ impl Minions {
                 let c = sp.cold_mut();
                 debug_assert!(c.hands[me as usize][spell.index()] > 0);
                 c.hands[me as usize][spell.index()] -= 1;
-                c.pub_spent[spell.index()] = c.pub_spent[spell.index()].saturating_add(1);
+                c.record_spent(me, spell);
             }
         }
         match spell {
@@ -5285,7 +5618,7 @@ impl Minions {
                 let c = sp.cold_mut();
                 debug_assert!(c.hands[me as usize][spell.index()] > 0);
                 c.hands[me as usize][spell.index()] -= 1;
-                c.pub_spent[spell.index()] = c.pub_spent[spell.index()].saturating_add(1);
+                c.record_spent(me, spell);
             }
         }
         match spell {
@@ -5463,7 +5796,7 @@ impl Minions {
             let c = sp.cold_mut();
             debug_assert!(c.hands[me as usize][spell.index()] > 0);
             c.hands[me as usize][spell.index()] -= 1;
-            c.pub_spent[spell.index()] = c.pub_spent[spell.index()].saturating_add(1);
+            c.record_spent(me, spell);
         }
         match spell {
             SpellId::Terraform => {
@@ -5485,7 +5818,7 @@ impl Minions {
             let c = sp.cold_mut();
             debug_assert!(c.hands[me][spell.index()] > 0);
             c.hands[me][spell.index()] -= 1;
-            c.pub_spent[spell.index()] = c.pub_spent[spell.index()].saturating_add(1);
+            c.record_spent(me as u8, spell);
         }
         sp.mana = sp.mana.saturating_add(1);
     }
@@ -5496,13 +5829,61 @@ impl Minions {
             .spells
             .as_deref_mut()
             .expect("spells_enabled requires SpellState");
-        let (a, b) = sp.cold.offered.expect("PickSpell requires active offer");
-        let (kept, pass) = if idx == 0 { (a, b) } else { (b, a) };
+        let pool = sp.cold.offered.expect("PickSpell requires active offer");
+        let kept = pool
+            .get(idx as usize)
+            .expect("PickSpell idx out of range for OfferPool");
         let c = sp.cold_mut();
         c.hands[me as usize][kept.index()] = c.hands[me as usize][kept.index()].saturating_add(1);
-        c.passed[me as usize][pass.index()] = c.passed[me as usize][pass.index()].saturating_add(1);
-        c.pub_passed_cnt[me as usize] = c.pub_passed_cnt[me as usize].saturating_add(1);
+        for (i, &card) in pool.as_slice().iter().enumerate() {
+            if i != idx as usize {
+                c.passed[me as usize][card.index()] =
+                    c.passed[me as usize][card.index()].saturating_add(1);
+            }
+        }
+        let pass_n = pool.len().saturating_sub(1) as u8;
+        c.pub_passed_cnt[me as usize] = c.pub_passed_cnt[me as usize].saturating_add(pass_n);
         c.offered = None;
+    }
+
+    /// Expire `side`'s start-of-turn spell durations, blockades, and mana drains WITHOUT drawing
+    /// from the deck (used by [`MinionsState::step_board_for_match`] where `MatchState` owns draws).
+    fn expire_start_turn_spells_no_draw(state: &mut MinionsState, side: u8) {
+        if !state.spells_enabled {
+            return;
+        }
+        let Some(sp) = state.spells.as_deref_mut() else {
+            return;
+        };
+        sp.dmg_hi = [0; NUM_CELLS];
+        let mut any_dur = false;
+        let mut i = 0usize;
+        while i < NUM_CELLS {
+            let d = &mut sp.unit_durs[i];
+            if !d.is_empty() {
+                let c = state.cells[i];
+                if c == 0 {
+                    *d = UnitDur::EMPTY;
+                } else if cell_side(c) == side {
+                    d.clear_friendly();
+                    any_dur |= !d.is_empty();
+                } else {
+                    d.clear_enemy();
+                    any_dur |= !d.is_empty();
+                }
+            }
+            i += 1;
+        }
+        sp.has_any_dur = any_dur;
+        sp.blockades[side as usize] = 0;
+        sp.terrain_necro_just_picked[side as usize] = false;
+        sp.mana = -(sp.mana_drains[side as usize].min(127) as i8);
+        sp.mana_drains[side as usize] = 0;
+        sp.inf_mana = false;
+        sp.clear_turn_local_combat(true);
+        if sp.cold.offered.is_some() {
+            sp.cold_mut().offered = None;
+        }
     }
 
     /// Start-of-turn spell transition for `side` (expire `side`'s durations, apply `mana_drains`,
@@ -5591,9 +5972,9 @@ impl Minions {
         }
         let c = sp.cold_mut();
         if offer_mode {
-            c.offered = c.draw_offer();
+            c.offered = c.draw_offer_for(side);
         } else {
-            if let Some(card) = c.draw_one() {
+            if let Some(card) = c.draw_one_for(side) {
                 c.hands[side as usize][card.index()] =
                     c.hands[side as usize][card.index()].saturating_add(1);
             }
@@ -5763,10 +6144,11 @@ impl Minions {
                 } else if sp.mana < 0 {
                     let _ = sp.settle_mana_debt_random(side);
                 }
-                if let Some((a, b)) = sp.cold.offered {
+                if let Some(pool) = sp.cold.offered {
                     let c = sp.cold_mut();
-                    c.deck_counts[a.index()] = c.deck_counts[a.index()].saturating_add(1);
-                    c.deck_counts[b.index()] = c.deck_counts[b.index()].saturating_add(1);
+                    for &card in pool.as_slice() {
+                        c.deck_counts[card.index()] = c.deck_counts[card.index()].saturating_add(1);
+                    }
                     c.offered = None;
                 }
                 if sp.n_spawn_grants != 0 || sp.next_grant_order != 0 {
@@ -6534,13 +6916,15 @@ impl Game for Minions {
                     }
                 }
                 let final_phase = state.phase == PHASE_SPAWN || state.spawn_locked;
-                if let Some((a, b)) = c.offered {
-                    out.push(MinionsMove::PickSpell { idx: 0 });
-                    if a != b {
-                        out.push(MinionsMove::PickSpell { idx: 1 });
-                        if final_phase {
-                            must_pick_offer = true;
-                        }
+                if let Some(pool) = c.offered {
+                    let mut mask = pool.canon_mask();
+                    while mask != 0 {
+                        let idx = mask.trailing_zeros() as u8;
+                        mask &= mask - 1;
+                        out.push(MinionsMove::PickSpell { idx });
+                    }
+                    if final_phase && pool.has_distinct() {
+                        must_pick_offer = true;
                     }
                 }
             }
@@ -6760,7 +7144,7 @@ impl Game for Minions {
                     && state
                         .spells
                         .as_deref()
-                        .is_some_and(|sp| matches!(sp.cold.offered, Some((a, b)) if a != b));
+                        .is_some_and(|sp| sp.cold.offered.is_some_and(|p| p.has_distinct()));
                 !must_pick_offer
             }
             MinionsMove::Resign => !state.post_reset_same_turn,
@@ -6793,11 +7177,10 @@ impl Game for Minions {
             }
             MinionsMove::PickSpell { idx } => {
                 state.spells_enabled
-                    && *idx <= 1
                     && state
                         .spells
                         .as_deref()
-                        .is_some_and(|sp| sp.cold.offered.is_some())
+                        .is_some_and(|sp| sp.cold.offered.is_some_and(|p| (*idx as usize) < p.len()))
             }
         }
         })();
@@ -7074,7 +7457,9 @@ impl Game for Minions {
                         }
                         let spell_ver = bytes[cur];
                         cur += 1;
-                        if spell_ver != SPELL_WIRE_VERSION_V1 && spell_ver != SPELL_WIRE_VERSION_V2
+                        if spell_ver != SPELL_WIRE_VERSION_V1
+                            && spell_ver != SPELL_WIRE_VERSION_V2
+                            && spell_ver != SPELL_WIRE_VERSION_V3
                         {
                             bail!("minions state: unsupported v8 spell_ver {spell_ver}");
                         }
@@ -7105,8 +7490,13 @@ impl Game for Minions {
                         let oa = bytes[cur];
                         let ob = bytes[cur + 1];
                         cur += 2;
-                        let offered = if oa == 0xFF && ob == 0xFF {
+                        let mut offered = if oa == 0xFF && ob == 0xFF {
                             None
+                        } else if ob == 0xFE {
+                            let Some(sa) = SpellId::from_u8(oa) else {
+                                bail!("minions state: invalid v8 offered[0] {oa}");
+                            };
+                            Some(OfferPool::from_slice(&[sa]))
                         } else {
                             let Some(sa) = SpellId::from_u8(oa) else {
                                 bail!("minions state: invalid v8 offered[0] {oa}");
@@ -7114,7 +7504,7 @@ impl Game for Minions {
                             let Some(sb) = SpellId::from_u8(ob) else {
                                 bail!("minions state: invalid v8 offered[1] {ob}");
                             };
-                            Some((sa, sb))
+                            Some(OfferPool::from_pair(sa, sb))
                         };
                         let mut deck_counts = [0u8; NUM_SPELLS];
                         deck_counts.copy_from_slice(&bytes[cur..cur + NUM_SPELLS]);
@@ -7167,6 +7557,8 @@ impl Game for Minions {
                         let mut terrains = [NO_CELL; NUM_TERRAINS];
                         let mut blockades = [0 as Bb; 2];
                         let mut terrain_necro_just_picked = [false; 2];
+                        let mut deck_mode = DeckMode::SharedDeck;
+                        let mut per_team_side1: Option<Box<PerTeamSide1Deck>> = None;
                         if spell_ver == SPELL_WIRE_VERSION_V1 {
                             if bytes.len() != cur {
                                 bail!(
@@ -7189,12 +7581,16 @@ impl Game for Minions {
                             terrain_necro_just_picked = [(just_b & 1) != 0, (just_b & 2) != 0];
                             let n_blk = bytes[cur] as usize;
                             cur += 1;
-                            if bytes.len() != cur + n_blk * 2 {
-                                bail!(
-                                    "minions state: v8 v2 trailer length mismatch (got {}, expected {})",
-                                    bytes.len(),
-                                    cur + n_blk * 2
-                                );
+                            if spell_ver == SPELL_WIRE_VERSION_V2 {
+                                if bytes.len() != cur + n_blk * 2 {
+                                    bail!(
+                                        "minions state: v8 v2 trailer length mismatch (got {}, expected {})",
+                                        bytes.len(),
+                                        cur + n_blk * 2
+                                    );
+                                }
+                            } else if bytes.len() < cur + n_blk * 2 + 2 {
+                                bail!("minions state: truncated v8 v3 trailer");
                             }
                             let mut seen_terr: Bb = 0;
                             for (ti, &tcell) in terrains.iter().enumerate() {
@@ -7231,11 +7627,71 @@ impl Game for Minions {
                                 }
                                 blockades[owner as usize] |= bit(cell);
                             }
+                            if spell_ver == SPELL_WIRE_VERSION_V3 {
+                                let dm_b = bytes[cur];
+                                cur += 1;
+                                deck_mode = match dm_b {
+                                    0 => DeckMode::SharedDeck,
+                                    1 => DeckMode::PerTeamDeck,
+                                    _ => bail!("minions state: invalid v8 v3 deck_mode {dm_b}"),
+                                };
+                                let extra_len = bytes[cur] as usize;
+                                cur += 1;
+                                if cur + extra_len > bytes.len() {
+                                    bail!(
+                                        "minions state: v8 v3 trailer truncated (len={}, need={})",
+                                        bytes.len(),
+                                        cur + extra_len
+                                    );
+                                }
+                                if extra_len > 0 {
+                                    let Some(ref mut pool) = offered else {
+                                        bail!("minions state: v8 v3 extra offer cards without base pair");
+                                    };
+                                    for _ in 0..extra_len {
+                                        let cid = bytes[cur];
+                                        cur += 1;
+                                        let Some(sp_id) = SpellId::from_u8(cid) else {
+                                            bail!("minions state: invalid v8 v3 offered card {cid}");
+                                        };
+                                        if !pool.push(sp_id) {
+                                            bail!("minions state: v8 v3 offered pool exceeded MAX_OFFER");
+                                        }
+                                    }
+                                }
+                                if cur < bytes.len() {
+                                    let has_s1 = bytes[cur];
+                                    cur += 1;
+                                    match has_s1 {
+                                        0 => {
+                                            if cur != bytes.len() {
+                                                bail!("minions state: trailing bytes after v8 v3 header");
+                                            }
+                                        }
+                                        1 => {
+                                            if bytes.len() != cur + 2 * NUM_SPELLS {
+                                                bail!("minions state: truncated v8 v3 per_team_side1");
+                                            }
+                                            let mut s1_deck = [0u8; NUM_SPELLS];
+                                            let mut s1_spent = [0u8; NUM_SPELLS];
+                                            s1_deck.copy_from_slice(&bytes[cur..cur + NUM_SPELLS]);
+                                            cur += NUM_SPELLS;
+                                            s1_spent.copy_from_slice(&bytes[cur..cur + NUM_SPELLS]);
+                                            per_team_side1 = Some(Box::new(PerTeamSide1Deck {
+                                                deck_counts: s1_deck,
+                                                pub_spent: s1_spent,
+                                            }));
+                                        }
+                                        _ => bail!("minions state: invalid v8 v3 has_s1 flag {has_s1}"),
+                                    }
+                                }
+                            }
                         }
                         let has_any_dur = unit_durs.iter().any(|d| !d.is_empty());
                         let cold = SpellColdState {
                             active_mask,
                             offer_mode,
+                            deck_mode,
                             deck_seed,
                             deck_counts,
                             hands,
@@ -7243,6 +7699,7 @@ impl Game for Minions {
                             passed,
                             pub_passed_cnt,
                             offered,
+                            per_team_side1,
                         };
                         s.spells = Some(Box::new(SpellState {
                             unit_durs,
@@ -7399,7 +7856,7 @@ impl Game for Minions {
                 target,
             },
             [11, sp] => MinionsMove::DiscardSpell { spell: spell(sp)? },
-            [12, idx] if idx <= 1 => MinionsMove::PickSpell { idx },
+            [12, idx] if (idx as usize) < MAX_OFFER => MinionsMove::PickSpell { idx },
             [13, sp, target, target2] => MinionsMove::CastSpell2 {
                 spell: spell(sp)?,
                 target,
@@ -7479,6 +7936,35 @@ pub const SPELL_WIRE_VERSION: u8 = 1;
 pub const SPELL_WIRE_VERSION_V1: u8 = 1;
 /// Wave-3+ V8 spell wire trailer version (`2`), appending terrains, `terrain_necro_just_picked`, and blockades.
 pub const SPELL_WIRE_VERSION_V2: u8 = 2;
+/// Generaling / `OfferPool` V8 spell wire trailer version (`3`), appending `deck_mode` and extra offer slots.
+pub const SPELL_WIRE_VERSION_V3: u8 = 3;
+
+/// Per-board transition delta returned by [`MinionsState::step_board_for_match`], expressed
+/// relative to the turn-start max-doom-rebate baseline so `adjusted_spend_me` is strictly `u16`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardStepDelta {
+    /// Raw mid-turn gold spent on `Buy` moves on this board.
+    pub buy_spend: u16,
+    /// Actual mid-turn friendly `ImpendingDoom` rebate collected on this board (via Exile/Blink).
+    pub doom_rebate_collected: u16,
+    /// Turn-start `max_collectable_doom_rebate(me)` baseline for this board.
+    pub max_doom_rebate: u16,
+    /// Strictly unsigned adjusted spend: `buy_spend + (max_doom_rebate - doom_rebate_collected)`.
+    /// Collecting all mid-turn doom rebates and buying nothing equals `0`.
+    pub adjusted_spend_me: u16,
+    /// End-of-turn income on this board: EOT doom rebates + `max(0, graveyards_held + base_income - thaumaturgy_penalty)`.
+    pub eot_income_me: u16,
+    /// Immediate opponent rebates from enemy units killed on this board.
+    pub rebate_opp: u16,
+    /// Board points scored by the mover on this board (`0` or `1`).
+    pub d_points_me: u8,
+    /// Board points scored by the opponent on this board (`0` or `1`).
+    pub d_points_opp: u8,
+    /// Offer-row slot index claimed by this board (for `MatchState` single EOT flush of unpicked offers).
+    pub offer_pick_slot: Option<u8>,
+    /// Resulting post-turn board state (ready for opponent's turn; global deck/turn untouched).
+    pub next_board: MinionsState,
+}
 
 /// Wire size of a v7 encoded state (append-only over v6):
 /// v6 layout plus `[necros_used[0], necros_used[1], pending_flags]` (`536 B` on board10 / `434 B` on 7x7).
@@ -10701,10 +11187,10 @@ mod spell_wave1_tests {
     };
     use crate::map::{dist, idx, rot, DEFAULT_GRAVEYARD_BB, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::spells::{
-        multiset_total, ObservableSpellView, SpawnGrant, SpellId, UnitDur, FULL_46_SPELL_MASK,
-        NUM_SPELLS, WAVE1_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
-        WAVE4_SPELL_MASK, WAVE5_SPELL_MASK, WAVE6_SPELL_MASK, WILD_CARD_MODE_DAMAGE,
-        WILD_CARD_MODE_UNSUMMON,
+        multiset_total, ObservableSpellView, OfferPool, SpawnGrant, SpellId, UnitDur,
+        FULL_46_SPELL_MASK, NUM_SPELLS, WAVE1_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK,
+        WAVE3_SPELL_MASK, WAVE4_SPELL_MASK, WAVE5_SPELL_MASK, WAVE6_SPELL_MASK,
+        WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
     };
     use crate::units::{
         Attack, TerrainKind, Unit, UnitDef, UnitStats, UnitTable, ADV_NECROS_FULL,
@@ -11054,8 +11540,8 @@ mod spell_wave1_tests {
         }
         // Finish Turn 0 (spawn_locked = true): pick offer if distinct (phase stays PHASE_ATTACK!), then EndPhase -> Turn 1 Blue.
         let mut s1 = s0.clone();
-        if let Some((a, b)) = s1.spells.as_deref().unwrap().cold.offered {
-            if a != b {
+        if let Some(pool) = s1.spells.as_deref().unwrap().cold.offered {
+            if pool.has_distinct() {
                 assert!(!Minions::is_legal(&s1, &MinionsMove::EndPhase));
                 s1 = Minions::apply(&s1, &MinionsMove::PickSpell { idx: 0 });
                 assert_eq!(s1.phase, PHASE_ATTACK);
@@ -11082,7 +11568,7 @@ mod spell_wave1_tests {
             let c = sp.cold_mut();
             c.offer_mode = true;
             c.hands[0][SpellId::Weaken.index()] = 1; // only 1 cantrip in hand, debt is 2!
-            c.offered = Some((SpellId::Shield, SpellId::FreezeRay));
+            c.offered = Some(OfferPool::from_pair(SpellId::Shield, SpellId::FreezeRay));
         }
         // Voluntary DiscardSpell rejects cantrip Weaken!
         assert!(!Minions::is_legal(
@@ -11117,7 +11603,7 @@ mod spell_wave1_tests {
         {
             let c = s_dup.spells.as_deref_mut().unwrap().cold_mut();
             c.offer_mode = true;
-            c.offered = Some((SpellId::Shield, SpellId::Shield));
+            c.offered = Some(OfferPool::from_pair(SpellId::Shield, SpellId::Shield));
         }
         assert!(Minions::is_legal(&s_dup, &MinionsMove::EndPhase));
         let after_dup = Minions::apply(&s_dup, &MinionsMove::EndPhase);
@@ -11177,7 +11663,7 @@ mod spell_wave1_tests {
             c.passed[0][SpellId::Weaken.index()] = 1;
             c.passed[1][SpellId::Drain.index()] = 1;
             c.pub_passed_cnt = [1, 1];
-            c.offered = Some((SpellId::Protection, SpellId::Shackle));
+            c.offered = Some(OfferPool::from_pair(SpellId::Protection, SpellId::Shackle));
         }
         assert_eq!(s.effective_stats_at(target).defense, 56);
         assert_eq!(s.damage_on(target), 48);
@@ -12849,8 +13335,12 @@ mod spell_wave1_tests {
             let cold = &s6.spells.as_deref().unwrap().cold;
             assert_eq!(cold.active_mask, FULL_46_SPELL_MASK);
             assert_eq!(multiset_total(&cold.hands[0]), 0);
-            if let Some((a, b)) = cold.offered {
-                if ((a.bit() | b.bit()) & !WAVE1_SPELL_MASK) != 0 {
+            if let Some(pool) = cold.offered {
+                if pool
+                    .as_slice()
+                    .iter()
+                    .any(|&card| (card.bit() & !WAVE1_SPELL_MASK) != 0)
+                {
                     saw_non_wave1_offer = true;
                 }
             }
@@ -12896,10 +13386,14 @@ mod spell_wave1_tests {
                     target,
                     target2,
                 } => target > target2,
-                MinionsMove::PickSpell { idx: 1 } => state
+                MinionsMove::PickSpell { idx } => state
                     .spells
                     .as_deref()
-                    .is_some_and(|sp| matches!(sp.cold.offered, Some((a, b)) if a == b)),
+                    .is_some_and(|sp| {
+                        sp.cold.offered.is_some_and(|p| {
+                            (idx as usize) < p.len() && p.canon_idx(idx) != idx
+                        })
+                    }),
                 _ => false,
             }
         }
@@ -13228,7 +13722,7 @@ mod spell_wave1_tests {
                 sp.has_any_dur = true;
                 sp.mana = -1; // mana debt!
                 let c = sp.cold_mut();
-                c.offered = Some((SpellId::Fester, SpellId::Shield));
+                c.offered = Some(OfferPool::from_pair(SpellId::Fester, SpellId::Shield));
                 c.hands[0][SpellId::Repeat.index()] = 1;
                 c.hands[0][SpellId::Portal.index()] = 1;
                 c.hands[0][SpellId::ForceBack.index()] = 1;
@@ -13260,7 +13754,7 @@ mod spell_wave1_tests {
                 .as_deref_mut()
                 .unwrap()
                 .cold_mut()
-                .offered = Some((SpellId::Fester, SpellId::Fester));
+                .offered = Some(OfferPool::from_pair(SpellId::Fester, SpellId::Fester));
             check_state(&s_spawn_dup, &mut rng, "stress_spawn_dup_offer");
 
             // PHASE_SPAWN with offered = None
@@ -14125,7 +14619,7 @@ mod spell_wave1_tests {
                     cold.hands[0][spell_idx] = 2;
                     cold.hands[0][SpellId::Repeat.index()] =
                         cold.hands[0][SpellId::Repeat.index()].max(1);
-                    cold.offered = Some((SpellId::Shield, SpellId::Weaken));
+                    cold.offered = Some(OfferPool::from_pair(SpellId::Shield, SpellId::Weaken));
                 }
 
                 // Test legal moves containing this spell in attack phase and spawn phase.
@@ -14784,5 +15278,361 @@ mod spell_wave1_tests {
              nw={nw_ns:.2}ns spawn_bb={spawn_bb_ns:.2}ns move_reach={move_reach_ns:.2}ns is_legal={is_legal_ns:.2}ns | \
              end_turn={end_turn_ns:.1}ns clear_spell={clear_spell_ns:.2}ns doom_chips={doom_ns:.1}ns"
         );
+    }
+}
+
+#[cfg(test)]
+mod generaling_game_step_tests {
+    use playground_core::Game;
+
+    use super::{
+        encode_cell, Minions, MinionsMove, MinionsState, EXHAUSTED, PHASE_ATTACK, PHASE_SPAWN,
+    };
+    use crate::bitboard::bit;
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{
+        full_deck_counts, DeckMode, OfferPool, SpellId, SpellState, BANNER_SOUL_CATCHER_SHIFT,
+        BANNER_UNDYING, DUR_DOOM_SHIFT, DUR_FROZEN_SYM, DUR_SHACKLE, FULL_46_SPELL_MASK,
+        NUM_SPELLS,
+    };
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+
+    fn make_doom_test_board() -> (MinionsState, u8, u8, u8) {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.graveyards = 0;
+        s.side = 0;
+        s.phase = PHASE_SPAWN;
+        s.turn = 4;
+        s.spawn_locked = false;
+        s.money = [0, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let n0 = idx(1, 1);
+        let skel_c = idx(2, 1);
+        let serp_c = idx(1, 2);
+        let n1 = idx(7, 7);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[skel_c as usize] = encode_cell(0, Unit::SKELETON); // rebate = 2
+        s.cells[serp_c as usize] = encode_cell(0, Unit::SERPENT); // rebate = 2
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 0xD00A_0001);
+        sp.has_any_dur = true;
+        sp.unit_durs[skel_c as usize].flags |= 1u8 << DUR_DOOM_SHIFT;
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        (s, n0, skel_c, serp_c)
+    }
+
+    #[test]
+    fn max_collectable_doom_rebate_exact_cases() {
+        let (mut s, _n0, skel_c, serp_c) = make_doom_test_board();
+        let skel_rebate = u16::from(s.unit_def_for(0, Unit::SKELETON).rebate);
+        let serp_rebate = u16::from(s.unit_def_for(0, Unit::SERPENT).rebate);
+        assert!(skel_rebate > 0 && serp_rebate > 0);
+
+        // Single clean doomed friendly Skeleton.
+        assert_eq!(s.max_collectable_doom_rebate(0), skel_rebate);
+        assert_eq!(s.max_collectable_doom_rebate(1), 0);
+
+        // Add doom to friendly Serpent as well -> exact sum.
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.unit_durs[serp_c as usize].flags |= 1u8 << DUR_DOOM_SHIFT;
+        }
+        assert_eq!(s.max_collectable_doom_rebate(0), skel_rebate + serp_rebate);
+
+        // Undying on Skeleton blocks mid-turn death rebate -> only Serpent remains.
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.unit_durs[skel_c as usize].banners |= BANNER_UNDYING;
+        }
+        assert_eq!(s.max_collectable_doom_rebate(0), serp_rebate);
+
+        // SoulCatcher on Serpent also blocks death rebate -> 0.
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.unit_durs[serp_c as usize].banners |= 1u8 << BANNER_SOUL_CATCHER_SHIFT;
+        }
+        assert_eq!(s.max_collectable_doom_rebate(0), 0);
+    }
+
+    #[test]
+    fn step_board_for_match_adjusted_spend_nonneg_and_doom_rebate_baseline() {
+        let (s, _n0, skel_c, _serp_c) = make_doom_test_board();
+        let skel_rebate = u16::from(s.unit_def_for(0, Unit::SKELETON).rebate);
+        let zombie_cost = s.buyable_stats(Unit::ZOMBIE).cost;
+        assert!(skel_rebate >= zombie_cost);
+        let base_inc = s.base_income(0);
+
+        // Case 1: Exile doomed Skeleton mid-turn and buy nothing -> adjusted_spend_me == 0!
+        let d_exile_only = s
+            .step_board_for_match(0, &[MinionsMove::Exile { at: skel_c }, MinionsMove::EndPhase], 0)
+            .expect("exile + end ok");
+        assert_eq!(d_exile_only.max_doom_rebate, skel_rebate);
+        assert_eq!(d_exile_only.doom_rebate_collected, skel_rebate);
+        assert_eq!(d_exile_only.buy_spend, 0);
+        assert_eq!(d_exile_only.adjusted_spend_me, 0);
+        assert_eq!(d_exile_only.eot_income_me, base_inc);
+        assert_eq!(d_exile_only.next_board.side, 1);
+
+        // Case 2: Do NOT exile doomed Skeleton and buy nothing -> adjusted_spend_me == max_doom_rebate,
+        //         while EOT doom resolution pays `skel_rebate` into `eot_income_me`!
+        let d_pass = s
+            .step_board_for_match(0, &[MinionsMove::EndPhase], 0)
+            .expect("pass ok");
+        assert_eq!(d_pass.max_doom_rebate, skel_rebate);
+        assert_eq!(d_pass.doom_rebate_collected, 0);
+        assert_eq!(d_pass.buy_spend, 0);
+        assert_eq!(d_pass.adjusted_spend_me, skel_rebate);
+        assert_eq!(d_pass.eot_income_me, base_inc + skel_rebate);
+
+        // Case 3: Exile doomed Skeleton mid-turn (+skel_rebate) and immediately spend it on a
+        //         same-turn Buy(Zombie) + Spawn(Zombie) with `allocated_budget = 0`!
+        let spawn_cell = idx(2, 1); // freed by exiling Skeleton!
+        let d_exile_buy = s
+            .step_board_for_match(
+                0,
+                &[
+                    MinionsMove::Exile { at: skel_c },
+                    MinionsMove::Buy(Unit::ZOMBIE),
+                    MinionsMove::Spawn {
+                        unit: Unit::ZOMBIE,
+                        at: spawn_cell,
+                    },
+                    MinionsMove::EndPhase,
+                ],
+                0,
+            )
+            .expect("exile + buy + spawn + end ok");
+        assert_eq!(d_exile_buy.doom_rebate_collected, skel_rebate);
+        assert_eq!(d_exile_buy.buy_spend, zombie_cost);
+        assert_eq!(d_exile_buy.adjusted_spend_me, zombie_cost);
+        assert_eq!(d_exile_buy.eot_income_me, base_inc);
+        assert_eq!(d_exile_buy.next_board.piece_at(spawn_cell), Some((0, Unit::ZOMBIE)));
+
+        // Case 4: Thaumaturgy penalty reduces per-board EOT income (clamped at 0 on gy_base).
+        let mut s_gy = s.clone();
+        s_gy.graveyards = bit(idx(1, 1)); // side 0 necro holds 1 graveyard
+        let gy_base = s_gy.graveyards_held(0) as u16 + s_gy.base_income(0);
+        let d_thaum = s_gy
+            .step_board_for_match(0, &[MinionsMove::Exile { at: skel_c }, MinionsMove::EndPhase], 2)
+            .expect("thaum ok");
+        assert_eq!(d_thaum.eot_income_me, gy_base.saturating_sub(2));
+
+        // Case 5: PickSpell on a 6-card OfferPool inside `step_board_for_match` records
+        //         `offer_pick_slot = Some(4)` without mutating `cold.passed` or `deck_counts`.
+        let mut s_off = s.clone();
+        let pool6 = OfferPool::from_slice(&[
+            SpellId::Fester,
+            SpellId::Shield,
+            SpellId::Drain,
+            SpellId::Portal,
+            SpellId::ManaWell,
+            SpellId::Repeat,
+        ]);
+        let deck_before;
+        let passed_before;
+        {
+            let c = s_off.spells.as_deref_mut().unwrap().cold_mut();
+            c.offered = Some(pool6);
+            deck_before = c.deck_counts;
+            passed_before = c.passed[0];
+        }
+        let d_pick = s_off
+            .step_board_for_match(
+                0,
+                &[MinionsMove::PickSpell { idx: 4 }, MinionsMove::EndPhase],
+                0,
+            )
+            .expect("pick slot 4 ok");
+        assert_eq!(d_pick.offer_pick_slot, Some(4));
+        let next_cold = &d_pick.next_board.spells.as_deref().unwrap().cold;
+        assert_eq!(next_cold.offered, None);
+        assert_eq!(next_cold.hands[0][SpellId::ManaWell.index()], 1);
+        assert_eq!(next_cold.deck_counts, deck_before);
+        assert_eq!(next_cold.passed[0], passed_before);
+    }
+
+    #[test]
+    fn wire_v3_roundtrip_wide_offer_and_per_team_deck_preserves_v1_v2_legacy() {
+        // Legacy SharedDeck + 2-card offer keeps legacy wire format (v1/v2).
+        let s_legacy = MinionsState::with_bid(0).with_spells_wave6(0x1234_5678);
+        let enc_leg = Minions::encode_state(&s_legacy);
+        let dec_leg = Minions::decode_state(&enc_leg).expect("legacy decode ok");
+        assert_eq!(dec_leg, s_legacy);
+
+        // Wide offer (len = 8) + PerTeamDeck uses V3 wire encoding and roundtrips losslessly.
+        let mut s_wide = s_legacy.clone();
+        s_wide.phase = PHASE_ATTACK;
+        {
+            let c = s_wide.spells.as_deref_mut().unwrap().cold_mut();
+            c.deck_mode = DeckMode::PerTeamDeck;
+            c.offered = Some(OfferPool::from_slice(&[
+                SpellId::Fester,
+                SpellId::Shield,
+                SpellId::Fester,
+                SpellId::ManaWell,
+                SpellId::Repeat,
+                SpellId::Portal,
+                SpellId::Drain,
+                SpellId::Terraform,
+            ]));
+        }
+        let enc_wide = Minions::encode_state(&s_wide);
+        let dec_wide = Minions::decode_state(&enc_wide).expect("v3 wide offer decode ok");
+        assert_eq!(dec_wide, s_wide);
+        assert_ne!(s_wide.key(), s_legacy.key());
+        assert_ne!(s_wide.obs_hash(), s_legacy.obs_hash());
+    }
+
+    #[test]
+    fn per_team_deck_ply1_to_ply2_end_phase_conservation_and_no_leak() {
+        let full = full_deck_counts(FULL_46_SPELL_MASK);
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_SPAWN;
+        s.turn = 2;
+        s.spawn_locked = false;
+        s.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(7, 7) as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 0x9E27_3333);
+        {
+            let c = sp.cold_mut();
+            c.deck_mode = DeckMode::PerTeamDeck;
+            // Side 0 holds ALL 10 copies of Shield in hand + offer (zero Shields left in side 0's deck!).
+            let n_shield = full[SpellId::Shield.index()];
+            c.hands[0][SpellId::Shield.index()] = n_shield;
+            c.deck_counts[SpellId::Shield.index()] = 0;
+            // Side 1 holds ALL 2 copies of Drain in hand (zero Drains left in side 1's deck!),
+            // and side 1's remaining deck has ONLY Shield copies so Ply-2 draw MUST draw Shield (never Drain!).
+            let n_drain = full[SpellId::Drain.index()];
+            c.hands[1][SpellId::Drain.index()] = n_drain;
+            let s1 = c.ensure_per_team_side1();
+            // Move all non-Shield cards of side 1 into side 1's pub_spent except Drain (in hand) & Shield (in deck).
+            for i in 0..NUM_SPELLS {
+                if i != SpellId::Shield.index() && i != SpellId::Drain.index() {
+                    s1.pub_spent[i] = s1.deck_counts[i];
+                    s1.deck_counts[i] = 0;
+                }
+            }
+            assert_eq!(s1.deck_counts[SpellId::Shield.index()], n_shield);
+            assert_eq!(s1.deck_counts[SpellId::Drain.index()], 0);
+            assert!(c.check_conservation());
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+
+        // Wire V3 roundtrip preserves per_team_side1 losslessly!
+        let enc = Minions::encode_state(&s);
+        let dec = Minions::decode_state(&enc).expect("v3 decode with per_team_side1");
+        assert_eq!(dec, s);
+
+        // EndPhase (Ply 1 -> Ply 2): side 1 draws its Ply-2 offer strictly from per_team_side1!
+        let next = Minions::apply(&s, &MinionsMove::EndPhase);
+        assert_eq!(next.side, 1);
+        let next_cold = &next.spells.as_deref().unwrap().cold;
+        assert!(
+            next_cold.check_conservation(),
+            "Ply-1 -> Ply-2 EndPhase in PerTeamDeck must conserve both team decks"
+        );
+        // Side 1 MUST have drawn (Shield, Shield) from its own independent deck (despite side 0
+        // holding all 10 Shields in hand!) and NEVER a 3rd Drain!
+        assert_eq!(
+            next_cold.offered,
+            Some(OfferPool::from_pair(SpellId::Shield, SpellId::Shield))
+        );
+        assert_eq!(
+            next_cold.per_team_side1.as_ref().unwrap().deck_counts[SpellId::Shield.index()],
+            full[SpellId::Shield.index()] - 2
+        );
+        assert_eq!(next_cold.deck_counts[SpellId::Shield.index()], 0);
+    }
+
+    #[test]
+    fn max_collectable_doom_rebate_strand_proof_on_zero_m_eff_rem() {
+        let (base, _n0, skel_c, serp_c) = make_doom_test_board();
+        let skel_rebate = u16::from(base.unit_def_for(0, Unit::SKELETON).rebate);
+        let serp_rebate = u16::from(base.unit_def_for(0, Unit::SERPENT).rebate);
+
+        // 1. Terminal (`winner != 0`) and `necro_pick_pending[0]` boards MUST report 0 collectable doom rebate.
+        let mut s_term = base.clone();
+        s_term.winner = 1;
+        assert_eq!(s_term.max_collectable_doom_rebate(0), 0);
+
+        let mut s_pick = base.clone();
+        s_pick.necro_pick_pending[0] = true;
+        assert_eq!(s_pick.max_collectable_doom_rebate(0), 0);
+
+        // 2. Across normal, `spawn_locked`, `EXHAUSTED + FROZEN + SHACKLE`, and distinct-offer
+        //    boards with `m_eff_rem == 0` (`allocated_budget == 0`), a legal completion achieving
+        //    `adjusted_spend_me == 0` ALWAYS exists (generalizing can never strand the board phase!).
+        let mut s_both_doomed = base.clone();
+        s_both_doomed.phase = PHASE_ATTACK;
+        {
+            let sp = s_both_doomed.spells.as_deref_mut().unwrap();
+            sp.unit_durs[serp_c as usize].flags |= 1u8 << DUR_DOOM_SHIFT;
+        }
+        assert_eq!(
+            s_both_doomed.max_collectable_doom_rebate(0),
+            skel_rebate + serp_rebate
+        );
+
+        let variants: Vec<(&str, MinionsState)> = vec![
+            ("normal_attack", s_both_doomed.clone()),
+            ("spawn_locked", {
+                let mut v = s_both_doomed.clone();
+                v.spawn_locked = true;
+                v
+            }),
+            ("exhausted_frozen_shackled", {
+                let mut v = s_both_doomed.clone();
+                v.pstate[skel_c as usize] |= EXHAUSTED;
+                v.pstate[serp_c as usize] |= EXHAUSTED;
+                let sp = v.spells.as_deref_mut().unwrap();
+                sp.unit_durs[skel_c as usize].flags |= DUR_FROZEN_SYM | DUR_SHACKLE;
+                sp.unit_durs[serp_c as usize].flags |= DUR_FROZEN_SYM | DUR_SHACKLE;
+                v
+            }),
+            ("distinct_4card_offer", {
+                let mut v = s_both_doomed.clone();
+                v.spells.as_deref_mut().unwrap().cold_mut().offered = Some(OfferPool::from_slice(
+                    &[SpellId::Fester, SpellId::Shield, SpellId::Drain, SpellId::Portal],
+                ));
+                v
+            }),
+        ];
+
+        for (label, st) in variants {
+            let max_r = st.max_collectable_doom_rebate(0);
+            assert_eq!(max_r, skel_rebate + serp_rebate, "{label}: max doom rebate");
+            let mut acts = Vec::new();
+            if st
+                .spells
+                .as_deref()
+                .and_then(|sp| sp.cold.offered)
+                .is_some_and(|p| p.has_distinct())
+            {
+                acts.push(MinionsMove::PickSpell { idx: 0 });
+            }
+            acts.push(MinionsMove::Exile { at: skel_c });
+            acts.push(MinionsMove::Exile { at: serp_c });
+            acts.push(MinionsMove::EndPhase);
+            if !st.spawn_locked && st.phase == PHASE_ATTACK {
+                acts.push(MinionsMove::EndPhase);
+            }
+            let delta = st
+                .step_board_for_match(0, &acts, 0)
+                .unwrap_or_else(|e| panic!("{label}: m_eff_rem=0 completion failed: {e}"));
+            assert_eq!(delta.buy_spend, 0, "{label}: buy_spend == 0");
+            assert_eq!(delta.doom_rebate_collected, max_r, "{label}: collected all doom rebate");
+            assert_eq!(delta.adjusted_spend_me, 0, "{label}: adjusted_spend_me == 0 <= m_eff_rem");
+        }
     }
 }

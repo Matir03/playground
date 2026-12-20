@@ -9,8 +9,10 @@
 //! - Wave 1 (`s50/k98/d16`, 12/46 spells: Cat 4a `27..=36`, Cat 4b `37`, Cat 4d `44`).
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
-use std::mem::{align_of, size_of};
+use std::hash::{Hash, Hasher};
+use std::mem::{align_of, replace, size_of, swap};
 use std::ptr::{addr_of_mut, copy_nonoverlapping, write as ptr_write};
+use std::slice::Iter;
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
@@ -1391,74 +1393,508 @@ pub fn encode_rdur_cell_with_terrain(
 
 // ── Split Hot / Cold SpellState (`Opus N14`) ─────────────────────────────────
 
+/// Maximum number of cards in an active spell offer row (`B + 1 + k <= 24`).
+pub const MAX_OFFER: usize = 24;
+
+/// Fixed-capacity offer row (`len in 0..=MAX_OFFER`, replacing hardcoded 2-card tuples).
+///
+/// Unused tail slots `cards[len..]` are kept canonicalized to `SpellId::Fester`, and
+/// `PartialEq`/`Eq`/`Hash` compare strictly over `as_slice()`.
+#[derive(Clone, Copy, Debug)]
+pub struct OfferPool {
+    pub cards: [SpellId; MAX_OFFER],
+    pub len: u8,
+}
+
+impl OfferPool {
+    /// Empty offer pool (`len = 0`).
+    pub const EMPTY: Self = Self {
+        cards: [SpellId::Fester; MAX_OFFER],
+        len: 0,
+    };
+
+    /// Construct an empty offer pool.
+    #[inline]
+    pub const fn new() -> Self {
+        Self::EMPTY
+    }
+
+    /// Construct a 2-card offer pool `(a, b)` (legacy 1-of-2 offer compatibility).
+    #[inline]
+    pub const fn from_pair(a: SpellId, b: SpellId) -> Self {
+        let mut cards = [SpellId::Fester; MAX_OFFER];
+        cards[0] = a;
+        cards[1] = b;
+        Self { cards, len: 2 }
+    }
+
+    /// Construct an offer pool from up to `MAX_OFFER` cards.
+    #[inline]
+    pub fn from_slice(slice: &[SpellId]) -> Self {
+        let mut out = Self::EMPTY;
+        let n = slice.len().min(MAX_OFFER);
+        out.cards[..n].copy_from_slice(&slice[..n]);
+        out.len = n as u8;
+        out
+    }
+
+    /// Number of active cards in the offer row (`<= MAX_OFFER`).
+    #[inline]
+    pub const fn len(&self) -> usize {
+        let n = self.len as usize;
+        if n > MAX_OFFER {
+            MAX_OFFER
+        } else {
+            n
+        }
+    }
+
+    /// True iff `len == 0`.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Active slice `&cards[..len]`.
+    #[inline]
+    pub fn as_slice(&self) -> &[SpellId] {
+        &self.cards[..self.len()]
+    }
+
+    /// Return the card at slot `idx`, or `None` if `idx >= len`.
+    #[inline]
+    pub const fn get(&self, idx: usize) -> Option<SpellId> {
+        if idx < self.len() {
+            Some(self.cards[idx])
+        } else {
+            None
+        }
+    }
+
+    /// Append one card to the offer row; returns `false` if already at `MAX_OFFER`.
+    #[inline]
+    pub fn push(&mut self, card: SpellId) -> bool {
+        let n = self.len();
+        if n >= MAX_OFFER {
+            return false;
+        }
+        self.cards[n] = card;
+        self.len = (n + 1) as u8;
+        true
+    }
+
+    /// True iff `card` appears in at least one active offer slot.
+    #[inline]
+    pub const fn contains(&self, card: SpellId) -> bool {
+        let n = self.len();
+        let mut i = 0;
+        while i < n {
+            if (self.cards[i] as u8) == (card as u8) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Canonical representative slot index for `idx`: smallest `j <= idx` with `cards[j] == cards[idx]`.
+    #[inline]
+    pub const fn canon_idx(&self, idx: u8) -> u8 {
+        let n = self.len();
+        let ix = idx as usize;
+        if ix >= n {
+            return idx;
+        }
+        let target = self.cards[ix] as u8;
+        let mut j = 0;
+        while j < ix {
+            if (self.cards[j] as u8) == target {
+                return j as u8;
+            }
+            j += 1;
+        }
+        idx
+    }
+
+    /// Bitmask of canonical first-occurrence slots (`bit i` set iff `i < len` and no `j < i`
+    /// holds `cards[j] == cards[i]`). Matches `OfferRow.initOfferMaskN` in Lean 4.
+    #[inline]
+    pub const fn canon_mask(&self) -> u32 {
+        let n = self.len();
+        let mut mask = 0u32;
+        let mut i = 0;
+        while i < n {
+            let target = self.cards[i] as u8;
+            let mut dup = false;
+            let mut j = 0;
+            while j < i {
+                if (self.cards[j] as u8) == target {
+                    dup = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !dup {
+                mask |= 1u32 << i;
+            }
+            i += 1;
+        }
+        mask
+    }
+
+    /// Full bitmask `(1 << len) - 1` of all active slots (`0` when empty).
+    #[inline]
+    pub const fn full_mask(&self) -> u32 {
+        let n = self.len();
+        if n == 0 {
+            0
+        } else {
+            (1u32 << n) - 1
+        }
+    }
+
+    /// True iff all active slots hold the same card (or `len <= 1`).
+    #[inline]
+    pub const fn all_same(&self) -> bool {
+        self.canon_mask().count_ones() <= 1
+    }
+
+    /// True iff at least two distinct spell IDs appear in the offer row.
+    #[inline]
+    pub const fn has_distinct(&self) -> bool {
+        self.canon_mask().count_ones() >= 2
+    }
+
+    /// Return the first canonical slot index holding `card` that is alive in `alive_mask`.
+    #[inline]
+    pub const fn first_alive_slot_for(&self, card: SpellId, alive_mask: u32) -> Option<u8> {
+        let n = self.len();
+        let mut i = 0;
+        while i < n {
+            if ((alive_mask >> i) & 1) != 0 && (self.cards[i] as u8) == (card as u8) {
+                return Some(i as u8);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+impl Default for OfferPool {
+    #[inline]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl PartialEq for OfferPool {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for OfferPool {}
+
+impl Hash for OfferPool {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+/// Spell deck sharing mode (`SharedDeck` legacy single-board default vs `PerTeamDeck` generaling).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DeckMode {
+    /// Legacy `--generaling off` mode: one shared deck for both players (bit-identical to `aab0502`).
+    #[default]
+    SharedDeck,
+    /// Generaling / multi-board mode: independent per-team decks with zero cross-team deck coupling.
+    PerTeamDeck,
+}
+
+/// Zero-`unsafe`, zero-allocation inline small vector for up to 4 elements, spilling to `Vec<T>`
+/// only when `len > 4`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SmallVec4<T> {
+    #[default]
+    Empty,
+    One([T; 1]),
+    Two([T; 2]),
+    Three([T; 3]),
+    Four([T; 4]),
+    Heap(Vec<T>),
+}
+
+impl<T> SmallVec4<T> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self::Empty
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Empty => &[],
+            Self::One(a) => a,
+            Self::Two(a) => a,
+            Self::Three(a) => a,
+            Self::Four(a) => a,
+            Self::Heap(v) => v,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub(crate) fn first(&self) -> Option<&T> {
+        self.as_slice().first()
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> Iter<'_, T> {
+        self.as_slice().iter()
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+
+    pub(crate) fn push(&mut self, val: T) {
+        match replace(self, Self::Empty) {
+            Self::Empty => *self = Self::One([val]),
+            Self::One([a]) => *self = Self::Two([a, val]),
+            Self::Two([a, b]) => *self = Self::Three([a, b, val]),
+            Self::Three([a, b, c]) => *self = Self::Four([a, b, c, val]),
+            Self::Four([a, b, c, d]) => *self = Self::Heap(vec![a, b, c, d, val]),
+            Self::Heap(mut v) => {
+                v.push(val);
+                *self = Self::Heap(v);
+            }
+        }
+    }
+}
+
+const ZERO_SPELL_COUNTS: [u8; NUM_SPELLS] = [0; NUM_SPELLS];
+
+/// Side-1 independent deck and public spent multiset used ONLY under [`DeckMode::PerTeamDeck`].
+/// Always `None` under [`DeckMode::SharedDeck`] so legacy `--generaling off` pays zero overhead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PerTeamSide1Deck {
+    pub deck_counts: [u8; NUM_SPELLS],
+    pub pub_spent: [u8; NUM_SPELLS],
+}
+
 /// Cold spell state held behind `Arc<SpellColdState>` for copy-on-write sharing
 /// across `MinionsState::clone()` during `Fates`/`Moves`/`Spawns` search (`Opus N14`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpellColdState {
     /// Active wave bitmask (`WAVE1_SPELL_MASK` in Wave 1, `FULL_46_SPELL_MASK` when full).
     pub active_mask: u64,
-    /// `true`: shared 1-of-2 offer deck; `false`: 1-card direct draw (for `spell-diff` parity).
+    /// `true`: offer-row draw mode; `false`: 1-card direct draw (for `spell-diff` parity).
     pub offer_mode: bool,
+    /// Shared legacy deck vs independent per-team decks (defaults to `SharedDeck`).
+    pub deck_mode: DeckMode,
     /// SplitMix64 RNG state for weighted-multiset deck draws and EOT random debt settlement.
     pub deck_seed: u64,
-    /// Remaining unseen deck multiset.
+    /// Remaining unseen deck multiset (shared in `SharedDeck`; strictly side 0's deck in `PerTeamDeck`).
     pub deck_counts: [u8; NUM_SPELLS],
     /// Private hands per side (`[side 0, side 1]`).
     pub hands: [[u8; NUM_SPELLS]; 2],
-    /// Publicly cast or discarded spells since last reshuffle.
+    /// Publicly cast or discarded spells since last reshuffle (shared in `SharedDeck`; side 0 in `PerTeamDeck`).
     pub pub_spent: [u8; NUM_SPELLS],
-    /// Private cards each side passed in 1-of-2 offers since last reshuffle.
+    /// Private cards each side passed in offers since last reshuffle.
     pub passed: [[u8; NUM_SPELLS]; 2],
     /// Public count of cards each side passed since last reshuffle.
     pub pub_passed_cnt: [u8; 2],
-    /// Active mover's current 1-of-2 offer (`None` in direct-draw mode or after `PickSpell`).
-    pub offered: Option<(SpellId, SpellId)>,
+    /// Active mover's current offer row (`None` in direct-draw mode or after `PickSpell`).
+    pub offered: Option<OfferPool>,
+    /// Under `DeckMode::PerTeamDeck`, side 1's independent deck & public spent multiset.
+    /// Always `None` under `DeckMode::SharedDeck`.
+    pub per_team_side1: Option<Box<PerTeamSide1Deck>>,
 }
 
 impl SpellColdState {
-    /// Swap per-side arrays (`hands`, `passed`, `pub_passed_cnt`) for a 180-degree seat rotation.
+    /// Swap per-side arrays (`hands`, `passed`, `pub_passed_cnt`, and in `PerTeamDeck`
+    /// `deck_counts`/`pub_spent` <-> `per_team_side1`) for a 180-degree seat rotation.
     pub fn rotated(&self) -> Self {
         let mut out = self.clone();
         out.hands.swap(0, 1);
         out.passed.swap(0, 1);
         out.pub_passed_cnt.swap(0, 1);
+        if let Some(ref mut s1) = out.per_team_side1 {
+            swap(&mut out.deck_counts, &mut s1.deck_counts);
+            swap(&mut out.pub_spent, &mut s1.pub_spent);
+        }
         out
     }
 
-    /// Reshuffle `pub_spent + passed[0] + passed[1]` back into `deck_counts`
-    /// while leaving `hands[0]`, `hands[1]`, and any in-flight `offered` card untouched.
+    /// Ensure `per_team_side1` is populated (initializing from `D_full - hands[1] - passed[1]`
+    /// if unset) and return a mutable reference to it.
+    pub fn ensure_per_team_side1(&mut self) -> &mut PerTeamSide1Deck {
+        if self.per_team_side1.is_none() {
+            let mut deck1 = full_deck_counts(self.active_mask);
+            for i in 0..NUM_SPELLS {
+                let used = u16::from(self.hands[1][i]) + u16::from(self.passed[1][i]);
+                deck1[i] = deck1[i].saturating_sub(used.min(u16::from(u8::MAX)) as u8);
+            }
+            self.per_team_side1 = Some(Box::new(PerTeamSide1Deck {
+                deck_counts: deck1,
+                pub_spent: [0; NUM_SPELLS],
+            }));
+        }
+        self.per_team_side1.as_deref_mut().expect("per_team_side1")
+    }
+
+    /// Read `pub_spent` for `side` (shared `pub_spent` in `SharedDeck`; per-team in `PerTeamDeck`).
+    #[inline]
+    pub fn pub_spent_for(&self, side: u8) -> &[u8; NUM_SPELLS] {
+        if self.deck_mode == DeckMode::PerTeamDeck && side == 1 {
+            self.per_team_side1
+                .as_deref()
+                .map_or(&ZERO_SPELL_COUNTS, |s1| &s1.pub_spent)
+        } else {
+            &self.pub_spent
+        }
+    }
+
+    /// Read remaining unseen `deck_counts` for `side`.
+    #[inline]
+    pub fn deck_counts_for(&self, side: u8) -> &[u8; NUM_SPELLS] {
+        if self.deck_mode == DeckMode::PerTeamDeck && side == 1 {
+            self.per_team_side1
+                .as_deref()
+                .map_or(&ZERO_SPELL_COUNTS, |s1| &s1.deck_counts)
+        } else {
+            &self.deck_counts
+        }
+    }
+
+    /// Record a publicly cast or discarded spell for `side`.
+    #[inline]
+    pub fn record_spent(&mut self, side: u8, spell: SpellId) {
+        let idx = spell.index();
+        if self.deck_mode == DeckMode::PerTeamDeck && side == 1 {
+            let s1 = self.ensure_per_team_side1();
+            s1.pub_spent[idx] = s1.pub_spent[idx].saturating_add(1);
+        } else {
+            self.pub_spent[idx] = self.pub_spent[idx].saturating_add(1);
+        }
+    }
+
+    /// Reshuffle `side`'s spent and passed cards back into `side`'s deck without mixing teams.
+    /// In `SharedDeck`, reshuffles `pub_spent + passed[0] + passed[1]` into shared `deck_counts`.
+    pub fn reshuffle_side(&mut self, side: u8) {
+        if self.deck_mode == DeckMode::SharedDeck {
+            for i in 0..NUM_SPELLS {
+                let add = u16::from(self.pub_spent[i])
+                    + u16::from(self.passed[0][i])
+                    + u16::from(self.passed[1][i]);
+                self.deck_counts[i] = self.deck_counts[i].saturating_add(add as u8);
+                self.pub_spent[i] = 0;
+                self.passed[0][i] = 0;
+                self.passed[1][i] = 0;
+            }
+            self.pub_passed_cnt = [0, 0];
+            return;
+        }
+        if side == 0 {
+            for i in 0..NUM_SPELLS {
+                let add = u16::from(self.pub_spent[i]) + u16::from(self.passed[0][i]);
+                self.deck_counts[i] = self.deck_counts[i].saturating_add(add as u8);
+                self.pub_spent[i] = 0;
+                self.passed[0][i] = 0;
+            }
+            self.pub_passed_cnt[0] = 0;
+        } else {
+            self.ensure_per_team_side1();
+            let s1 = self.per_team_side1.as_deref_mut().expect("per_team_side1");
+            for i in 0..NUM_SPELLS {
+                let add = u16::from(s1.pub_spent[i]) + u16::from(self.passed[1][i]);
+                s1.deck_counts[i] = s1.deck_counts[i].saturating_add(add as u8);
+                s1.pub_spent[i] = 0;
+                self.passed[1][i] = 0;
+            }
+            self.pub_passed_cnt[1] = 0;
+        }
+    }
+
+    /// Reshuffle spent/passed cards back into `deck_counts` (shared in `SharedDeck`; side 0 in `PerTeamDeck`).
     pub fn reshuffle(&mut self) {
-        for i in 0..NUM_SPELLS {
-            let add = u16::from(self.pub_spent[i])
-                + u16::from(self.passed[0][i])
-                + u16::from(self.passed[1][i]);
-            self.deck_counts[i] = self.deck_counts[i].saturating_add(add as u8);
-            self.pub_spent[i] = 0;
-            self.passed[0][i] = 0;
-            self.passed[1][i] = 0;
-        }
-        self.pub_passed_cnt = [0, 0];
+        self.reshuffle_side(0);
     }
 
-    /// Draw a single card from `deck_counts`, reshuffling first if `deck_counts` is empty.
+    /// Draw a single card for `side` from `side`'s deck, reshuffling `side` first if empty.
+    pub fn draw_one_for(&mut self, side: u8) -> Option<SpellId> {
+        if self.deck_mode == DeckMode::SharedDeck || side == 0 {
+            if multiset_total(&self.deck_counts) == 0 {
+                self.reshuffle_side(0);
+            }
+            draw_weighted_from_counts(&mut self.deck_counts, &mut self.deck_seed)
+        } else {
+            self.ensure_per_team_side1();
+            if multiset_total(&self.per_team_side1.as_deref().unwrap().deck_counts) == 0 {
+                self.reshuffle_side(1);
+            }
+            let s1 = self.per_team_side1.as_deref_mut().expect("per_team_side1");
+            draw_weighted_from_counts(&mut s1.deck_counts, &mut self.deck_seed)
+        }
+    }
+
+    /// Draw a single card from `deck_counts` (side 0 in `PerTeamDeck`), reshuffling first if empty.
     pub fn draw_one(&mut self) -> Option<SpellId> {
-        if multiset_total(&self.deck_counts) == 0 {
-            self.reshuffle();
-        }
-        draw_weighted_from_counts(&mut self.deck_counts, &mut self.deck_seed)
+        self.draw_one_for(0)
     }
 
-    /// Draw a 1-of-2 offer (`a` then `b`, reshuffling between draws if `deck_counts` just
-    /// emptied, while keeping `a` out of the reshuffle so copy counts never exceed `D_full`).
-    /// If only 0 or 1 cards remain outside hands, returns `None` (returning any single card `a`
-    /// back into `deck_counts` to conserve `D_full`).
-    pub fn draw_offer(&mut self) -> Option<(SpellId, SpellId)> {
-        let a = self.draw_one()?;
-        let Some(b) = self.draw_one() else {
-            self.deck_counts[a.index()] = self.deck_counts[a.index()].saturating_add(1);
+    /// Draw a 1-of-2 offer for `side` (`a` then `b`, reshuffling `side` between draws if needed).
+    pub fn draw_offer_for(&mut self, side: u8) -> Option<OfferPool> {
+        let a = self.draw_one_for(side)?;
+        let Some(b) = self.draw_one_for(side) else {
+            if self.deck_mode == DeckMode::PerTeamDeck && side == 1 {
+                let s1 = self.ensure_per_team_side1();
+                s1.deck_counts[a.index()] = s1.deck_counts[a.index()].saturating_add(1);
+            } else {
+                self.deck_counts[a.index()] = self.deck_counts[a.index()].saturating_add(1);
+            }
             return None;
         };
-        Some((a, b))
+        Some(OfferPool::from_pair(a, b))
+    }
+
+    /// Draw a 1-of-2 offer (`a` then `b`) for side 0 (or shared deck in `SharedDeck`).
+    pub fn draw_offer(&mut self) -> Option<OfferPool> {
+        self.draw_offer_for(0)
+    }
+
+    /// Draw up to `n.min(MAX_OFFER)` cards for `side` into an [`OfferPool`], reshuffling if needed.
+    pub fn draw_offer_n_for(&mut self, side: u8, n: usize) -> Option<OfferPool> {
+        let cap = n.min(MAX_OFFER);
+        let mut pool = OfferPool::new();
+        for _ in 0..cap {
+            let Some(c) = self.draw_one_for(side) else {
+                break;
+            };
+            pool.push(c);
+        }
+        if pool.is_empty() {
+            None
+        } else {
+            Some(pool)
+        }
+    }
+
+    /// Draw up to `n.min(MAX_OFFER)` cards into an [`OfferPool`] for side 0 / shared deck.
+    pub fn draw_offer_n(&mut self, n: usize) -> Option<OfferPool> {
+        self.draw_offer_n_for(0, n)
     }
 
     /// Total cards held in `side`'s hand.
@@ -1468,9 +1904,50 @@ impl SpellColdState {
     }
 
     /// Verify exact deck conservation law:
-    /// `deck_counts + hands[0] + hands[1] + offered + pub_spent + passed[0] + passed[1] == D_full(active_mask)`.
+    /// - In `DeckMode::SharedDeck`: `deck_counts + hands[0] + hands[1] + offered + pub_spent + passed[0] + passed[1] == D_full(active_mask)`.
+    /// - In `DeckMode::PerTeamDeck`: when `per_team_side1` is present, BOTH team 0 and team 1
+    ///   conserve `D_full(active_mask)` independently (with `offered` belonging to either mover 0
+    ///   or mover 1); when `per_team_side1` is absent, both sides stay `<= D_full(active_mask)`.
     pub fn check_conservation(&self) -> bool {
         let full = full_deck_counts(self.active_mask);
+        if self.deck_mode == DeckMode::PerTeamDeck {
+            let mut sum0 = [0u16; NUM_SPELLS];
+            let mut sum1 = [0u16; NUM_SPELLS];
+            let s1_deck = self.per_team_side1.as_deref().map(|s1| &s1.deck_counts);
+            let s1_spent = self.per_team_side1.as_deref().map(|s1| &s1.pub_spent);
+            for i in 0..NUM_SPELLS {
+                sum0[i] = u16::from(self.deck_counts[i])
+                    + u16::from(self.hands[0][i])
+                    + u16::from(self.pub_spent[i])
+                    + u16::from(self.passed[0][i]);
+                sum1[i] = u16::from(s1_deck.map_or(0, |d| d[i]))
+                    + u16::from(self.hands[1][i])
+                    + u16::from(s1_spent.map_or(0, |p| p[i]))
+                    + u16::from(self.passed[1][i]);
+            }
+            let mut off = [0u16; NUM_SPELLS];
+            if let Some(pool) = self.offered {
+                for &c in pool.as_slice() {
+                    off[c.index()] += 1;
+                }
+            }
+            if self.per_team_side1.is_some() {
+                let s0_off_ok = (0..NUM_SPELLS).all(|i| {
+                    sum0[i] + off[i] == u16::from(full[i]) && sum1[i] == u16::from(full[i])
+                });
+                let s1_off_ok = (0..NUM_SPELLS).all(|i| {
+                    sum0[i] == u16::from(full[i]) && sum1[i] + off[i] == u16::from(full[i])
+                });
+                return s0_off_ok || s1_off_ok;
+            }
+            let s0_le = (0..NUM_SPELLS).all(|i| {
+                sum0[i] + off[i] <= u16::from(full[i]) && sum1[i] <= u16::from(full[i])
+            });
+            let s1_le = (0..NUM_SPELLS).all(|i| {
+                sum0[i] <= u16::from(full[i]) && sum1[i] + off[i] <= u16::from(full[i])
+            });
+            return s0_le || s1_le;
+        }
         let mut sum = [0u16; NUM_SPELLS];
         for i in 0..NUM_SPELLS {
             sum[i] = u16::from(self.deck_counts[i])
@@ -1480,9 +1957,10 @@ impl SpellColdState {
                 + u16::from(self.passed[0][i])
                 + u16::from(self.passed[1][i]);
         }
-        if let Some((a, b)) = self.offered {
-            sum[a.index()] += 1;
-            sum[b.index()] += 1;
+        if let Some(pool) = self.offered {
+            for &c in pool.as_slice() {
+                sum[c.index()] += 1;
+            }
         }
         for i in 0..NUM_SPELLS {
             if sum[i] != u16::from(full[i]) {
@@ -1659,6 +2137,7 @@ impl SpellState {
         let mut cold = SpellColdState {
             active_mask,
             offer_mode,
+            deck_mode: DeckMode::SharedDeck,
             deck_seed: seed,
             deck_counts: full_deck_counts(active_mask),
             hands: [[0; NUM_SPELLS]; 2],
@@ -1666,6 +2145,7 @@ impl SpellState {
             passed: [[0; NUM_SPELLS]; 2],
             pub_passed_cnt: [0, 0],
             offered: None,
+            per_team_side1: None,
         };
         if offer_mode {
             cold.offered = cold.draw_offer();
@@ -1700,6 +2180,7 @@ impl SpellState {
         let cold = SpellColdState {
             active_mask,
             offer_mode,
+            deck_mode: DeckMode::SharedDeck,
             deck_seed: seed,
             deck_counts: full_deck_counts(active_mask),
             hands: [[0; NUM_SPELLS]; 2],
@@ -1707,6 +2188,7 @@ impl SpellState {
             passed: [[0; NUM_SPELLS]; 2],
             pub_passed_cnt: [0, 0],
             offered: None,
+            per_team_side1: None,
         };
         Self {
             unit_durs: [UnitDur::EMPTY; NUM_CELLS],
@@ -1958,10 +2440,7 @@ impl SpellState {
                 order: g.order,
             };
         }
-        let mut cold = (*self.cold).clone();
-        cold.hands.swap(0, 1);
-        cold.passed.swap(0, 1);
-        cold.pub_passed_cnt.swap(0, 1);
+        let cold = self.cold.rotated();
         let mut mana_drains = self.mana_drains;
         mana_drains.swap(0, 1);
         let mut terrains = [NO_CELL; NUM_TERRAINS];
@@ -2021,7 +2500,7 @@ impl SpellState {
                 self.mana = 0;
                 break;
             };
-            cold.pub_spent[sp.index()] = cold.pub_spent[sp.index()].saturating_add(1);
+            cold.record_spent(side, sp);
             self.mana = self.mana.saturating_add(1);
             discarded.push(sp);
         }
@@ -2041,7 +2520,7 @@ impl SpellState {
                 bail!("replay mana-debt discard {sp} not in side {side}'s hand");
             }
             cold.hands[s][sp.index()] -= 1;
-            cold.pub_spent[sp.index()] = cold.pub_spent[sp.index()].saturating_add(1);
+            cold.record_spent(side, sp);
             self.mana = self.mana.saturating_add(1);
         }
         if self.mana < 0 {
@@ -2058,20 +2537,25 @@ impl SpellState {
         Ok(())
     }
 
-    /// Auto-collapse an identical 1-of-2 offer `Some((a, a))` for `side`:
-    /// increments `hands[side][a]`, `passed[side][a]`, and `pub_passed_cnt[side]`, clearing `offered`.
+    /// Auto-collapse an all-identical offer (`[a, a, ...]`) for `side`:
+    /// increments `hands[side][a]` by `1`, adds `(len - 1)` copies to `passed[side][a]` and
+    /// `pub_passed_cnt[side]`, and clears `offered`.
     pub fn auto_collapse_identical_offer(&mut self, side: u8) -> bool {
-        let Some((a, b)) = self.cold.offered else {
+        let Some(pool) = self.cold.offered else {
             return false;
         };
-        if a != b {
+        if pool.is_empty() || !pool.all_same() {
             return false;
         }
+        let a = pool.cards[0];
+        let pass_n = (pool.len() - 1) as u8;
         let s = side as usize;
         let cold = Arc::make_mut(&mut self.cold);
         cold.hands[s][a.index()] = cold.hands[s][a.index()].saturating_add(1);
-        cold.passed[s][a.index()] = cold.passed[s][a.index()].saturating_add(1);
-        cold.pub_passed_cnt[s] = cold.pub_passed_cnt[s].saturating_add(1);
+        if pass_n > 0 {
+            cold.passed[s][a.index()] = cold.passed[s][a.index()].saturating_add(pass_n);
+            cold.pub_passed_cnt[s] = cold.pub_passed_cnt[s].saturating_add(pass_n);
+        }
         cold.offered = None;
         true
     }
@@ -2087,12 +2571,13 @@ impl SpellState {
 pub struct ObservableSpellView {
     pub active_mask: u64,
     pub offer_mode: bool,
+    pub deck_mode: DeckMode,
     pub my_hand: [u8; NUM_SPELLS],
     pub pub_spent: [u8; NUM_SPELLS],
     pub my_passed: [u8; NUM_SPELLS],
     pub pub_passed_cnt: [u8; 2], // [me, opp]
     pub opp_hand_size: u16,
-    pub offered: Option<(SpellId, SpellId)>,
+    pub offered: Option<OfferPool>,
     pub mana: i8,
     pub inf_mana: bool,
     pub mana_drains: [u8; 2], // [me, opp]
@@ -2115,6 +2600,7 @@ impl PartialEq for ObservableSpellView {
         let m = (other.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
         self.active_mask == other.active_mask
             && self.offer_mode == other.offer_mode
+            && self.deck_mode == other.deck_mode
             && self.my_hand == other.my_hand
             && self.pub_spent == other.pub_spent
             && self.my_passed == other.my_passed
@@ -2151,8 +2637,9 @@ impl ObservableSpellView {
         Self {
             active_mask: c.active_mask,
             offer_mode: c.offer_mode,
+            deck_mode: c.deck_mode,
             my_hand: c.hands[me],
-            pub_spent: c.pub_spent,
+            pub_spent: *c.pub_spent_for(mover),
             my_passed: c.passed[me],
             pub_passed_cnt: [c.pub_passed_cnt[me], c.pub_passed_cnt[opp]],
             opp_hand_size: c.hand_size(opp as u8),
@@ -2181,9 +2668,10 @@ impl ObservableSpellView {
     /// `[my_hand, pub_spent, my_passed, offer_mask]` (184 bytes, zero opponent private info).
     pub fn encode_rspell(&self) -> [[u8; NUM_SPELLS]; RSPELL_CHANNELS] {
         let mut offer_mask = [0u8; NUM_SPELLS];
-        if let Some((a, b)) = self.offered {
-            offer_mask[a.index()] = offer_mask[a.index()].saturating_add(1);
-            offer_mask[b.index()] = offer_mask[b.index()].saturating_add(1);
+        if let Some(pool) = self.offered {
+            for &c in pool.as_slice() {
+                offer_mask[c.index()] = offer_mask[c.index()].saturating_add(1);
+            }
         }
         [self.my_hand, self.pub_spent, self.my_passed, offer_mask]
     }
@@ -2205,8 +2693,9 @@ impl ObservableSpellView {
         };
         mix(a, b, self.active_mask);
         let (oa, ob) = match self.offered {
-            Some((x, y)) => (x as u8, y as u8),
-            None => (0xFF, 0xFF),
+            Some(pool) if pool.len() >= 2 => (pool.cards[0] as u8, pool.cards[1] as u8),
+            Some(pool) if pool.len() == 1 => (pool.cards[0] as u8, 0xFE),
+            _ => (0xFF, 0xFF),
         };
         let hdr = u64::from_le_bytes([
             u8::from(self.offer_mode),
@@ -2221,6 +2710,23 @@ impl ObservableSpellView {
         mix(a, b, hdr);
         let hdr2 = u64::from(ob) | (u64::from(self.opp_hand_size) << 8);
         mix(a, b, hdr2);
+        // Preserve 100% bit-identical hashes for legacy `SharedDeck` with `len == 0` or `len == 2`;
+        // mix extra offer slots / `PerTeamDeck` only when present.
+        if let Some(pool) = self.offered {
+            if pool.len() > 2 {
+                mix(a, b, (pool.len() as u64) ^ 0x0FFE_0001_u64);
+                for (i, &c) in pool.as_slice()[2..].iter().enumerate() {
+                    mix(
+                        a,
+                        b,
+                        u64::from(c as u8) | (((i + 2) as u64) << 8) | (0x0FFE_u64 << 48),
+                    );
+                }
+            }
+        }
+        if self.deck_mode != DeckMode::SharedDeck {
+            mix(a, b, 0xDEC0_0001_u64);
+        }
 
         for arr in [&self.my_hand, &self.pub_spent, &self.my_passed] {
             let mut pad = [0u8; 48];
@@ -2323,12 +2829,16 @@ impl ObservableSpellView {
 /// since opponent 1-of-2 picks are strategic). Within a determinized search tree,
 /// `det_deck_seed` is fixed for that world (`K=1` self-play, `K=4` eval).
 pub fn determinize_for_mover(sp: &SpellState, mover: u8, seed: u64) -> SpellState {
+    if sp.cold.deck_mode == DeckMode::PerTeamDeck {
+        let opp_spent = *sp.cold.pub_spent_for(1 - mover);
+        return determinize_for_mover_per_team(sp, mover, &opp_spent, seed);
+    }
     let me = mover as usize;
     let opp = 1 - me;
     let obs = ObservableSpellView::from_spell_state(sp, mover);
     let mut rng_state = seed ^ 0xD1B5_4A32_D192_ED03;
 
-    // Build unseen pool U = D_full - my_hand - offered - pub_spent - my_passed.
+    // Build unseen pool U = D_full - my_hand - offered (all len cards) - pub_spent - my_passed.
     let mut unseen = full_deck_counts(obs.active_mask);
     for i in 0..NUM_SPELLS {
         let known = u16::from(obs.my_hand[i])
@@ -2336,9 +2846,10 @@ pub fn determinize_for_mover(sp: &SpellState, mover: u8, seed: u64) -> SpellStat
             + u16::from(obs.my_passed[i]);
         unseen[i] = unseen[i].saturating_sub(known.min(u16::from(u8::MAX)) as u8);
     }
-    if let Some((a, b)) = obs.offered {
-        unseen[a.index()] = unseen[a.index()].saturating_sub(1);
-        unseen[b.index()] = unseen[b.index()].saturating_sub(1);
+    if let Some(pool) = obs.offered {
+        for &c in pool.as_slice() {
+            unseen[c.index()] = unseen[c.index()].saturating_sub(1);
+        }
     }
 
     let mut det_hands = [[0u8; NUM_SPELLS]; 2];
@@ -2371,6 +2882,7 @@ pub fn determinize_for_mover(sp: &SpellState, mover: u8, seed: u64) -> SpellStat
     let cold = SpellColdState {
         active_mask: obs.active_mask,
         offer_mode: obs.offer_mode,
+        deck_mode: obs.deck_mode,
         deck_seed: det_deck_seed,
         deck_counts: unseen,
         hands: det_hands,
@@ -2378,6 +2890,115 @@ pub fn determinize_for_mover(sp: &SpellState, mover: u8, seed: u64) -> SpellStat
         passed: det_passed,
         pub_passed_cnt,
         offered: obs.offered,
+        per_team_side1: None,
+    };
+    let n_grants = (sp.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+    let mut spawn_grants = [SpawnGrant::default(); MAX_SPAWN_GRANTS];
+    spawn_grants[..n_grants].copy_from_slice(&sp.spawn_grants[..n_grants]);
+    SpellState {
+        unit_durs: sp.unit_durs,
+        dmg_hi: sp.dmg_hi,
+        mana: sp.mana,
+        inf_mana: sp.inf_mana,
+        mana_drains: sp.mana_drains,
+        has_any_dur: sp.has_any_dur,
+        turn_spawn_grant: sp.turn_spawn_grant,
+        spawn_grants,
+        n_spawn_grants: n_grants as u8,
+        next_grant_order: sp.next_grant_order,
+        terrains: sp.terrains,
+        blockades: sp.blockades,
+        terrain_necro_just_picked: sp.terrain_necro_just_picked,
+        repeat_spell: sp.repeat_spell,
+        crit_stacks: sp.crit_stacks,
+        last_attack_target: sp.last_attack_target,
+        force_backed: sp.force_backed,
+        cold: Arc::new(cold),
+    }
+}
+
+/// Per-team-deck PIMC determinizer (`DeckMode::PerTeamDeck`):
+/// - Mover's own remaining deck subtracts `my_hand + offered (all len cards) + pub_spent + my_passed`.
+/// - Opponent's unseen pool `U_opp = D_full(active_mask) - opp_pub_spent` is strictly independent
+///   of Hero's hand, offer row, and passed cards (zero cross-team coupling!).
+pub fn determinize_for_mover_per_team(
+    sp: &SpellState,
+    mover: u8,
+    opp_pub_spent: &[u8; NUM_SPELLS],
+    seed: u64,
+) -> SpellState {
+    let me = mover as usize;
+    let opp = 1 - me;
+    let obs = ObservableSpellView::from_spell_state(sp, mover);
+    let mut rng_state = seed ^ 0xD1B5_4A32_D192_ED03;
+
+    // Mover's remaining deck view (independent of opponent's deck).
+    let mut deck_me = full_deck_counts(obs.active_mask);
+    for i in 0..NUM_SPELLS {
+        let known = u16::from(obs.my_hand[i])
+            + u16::from(obs.pub_spent[i])
+            + u16::from(obs.my_passed[i]);
+        deck_me[i] = deck_me[i].saturating_sub(known.min(u16::from(u8::MAX)) as u8);
+    }
+    if let Some(pool) = obs.offered {
+        for &c in pool.as_slice() {
+            deck_me[c.index()] = deck_me[c.index()].saturating_sub(1);
+        }
+    }
+
+    // Opponent's unseen pool U_opp = D_full - opp_pub_spent (zero coupling to mover's cards!).
+    let mut unseen_opp = full_deck_counts(obs.active_mask);
+    for i in 0..NUM_SPELLS {
+        unseen_opp[i] = unseen_opp[i].saturating_sub(opp_pub_spent[i]);
+    }
+
+    let mut det_hands = [[0u8; NUM_SPELLS]; 2];
+    det_hands[me] = obs.my_hand;
+    for _ in 0..obs.opp_hand_size {
+        if let Some(card) = draw_weighted_from_counts(&mut unseen_opp, &mut rng_state) {
+            det_hands[opp][card.index()] = det_hands[opp][card.index()].saturating_add(1);
+        } else {
+            break;
+        }
+    }
+
+    let mut det_passed = [[0u8; NUM_SPELLS]; 2];
+    det_passed[me] = obs.my_passed;
+    let mut actual_opp_passed = 0u8;
+    for _ in 0..obs.pub_passed_cnt[1] {
+        if let Some(card) = draw_weighted_from_counts(&mut unseen_opp, &mut rng_state) {
+            det_passed[opp][card.index()] = det_passed[opp][card.index()].saturating_add(1);
+            actual_opp_passed = actual_opp_passed.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+
+    let mut pub_passed_cnt = [0u8; 2];
+    pub_passed_cnt[me] = obs.pub_passed_cnt[0];
+    pub_passed_cnt[opp] = actual_opp_passed;
+
+    let det_deck_seed = splitmix64_next(&mut rng_state);
+    let (deck_s0, spent_s0, deck_s1, spent_s1) = if mover == 0 {
+        (deck_me, obs.pub_spent, unseen_opp, *opp_pub_spent)
+    } else {
+        (unseen_opp, *opp_pub_spent, deck_me, obs.pub_spent)
+    };
+    let cold = SpellColdState {
+        active_mask: obs.active_mask,
+        offer_mode: obs.offer_mode,
+        deck_mode: DeckMode::PerTeamDeck,
+        deck_seed: det_deck_seed,
+        deck_counts: deck_s0,
+        hands: det_hands,
+        pub_spent: spent_s0,
+        passed: det_passed,
+        pub_passed_cnt,
+        offered: obs.offered,
+        per_team_side1: Some(Box::new(PerTeamSide1Deck {
+            deck_counts: deck_s1,
+            pub_spent: spent_s1,
+        })),
     };
     let n_grants = (sp.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
     let mut spawn_grants = [SpawnGrant::default(); MAX_SPAWN_GRANTS];
@@ -2533,43 +3154,43 @@ pub const fn canonicalize_repeat_bounced(arr: [u8; 2]) -> [u8; 2] {
     }
 }
 
-/// Wave-43 2-bit deferred offer viability masks (`SpellDeferredOffer.lean`).
-pub const OFFER_MASK_NONE: u8 = 0;
-pub const OFFER_MASK_A: u8 = 0b01;
-pub const OFFER_MASK_B: u8 = 0b10;
-pub const OFFER_MASK_BOTH: u8 = 0b11;
+/// Generalized `N`-card (`N <= MAX_OFFER = 24`) deferred offer viability masks (`SpellDeferredOffer.lean`).
+pub const OFFER_MASK_NONE: u32 = 0;
+pub const OFFER_MASK_A: u32 = 0b01;
+pub const OFFER_MASK_B: u32 = 0b10;
+pub const OFFER_MASK_BOTH: u32 = 0b11;
 
-/// Initial 2-bit `offer_alive` mask for a turn-start offer pair (`A == B` collapses to `0b01`).
+/// Single-slot bit mask for offer index `idx` (`0..MAX_OFFER`).
 #[inline]
-pub const fn init_offer_alive(offered: Option<(SpellId, SpellId)>) -> u8 {
-    match offered {
-        None => OFFER_MASK_NONE,
-        Some((a, b)) if (a as u8) == (b as u8) => OFFER_MASK_A,
-        Some(_) => OFFER_MASK_BOTH,
+pub const fn offer_slot_bit(idx: u8) -> u32 {
+    if (idx as usize) < MAX_OFFER {
+        1u32 << idx
+    } else {
+        0
     }
 }
 
-/// Choose a deterministic `PickSpell` index (`0` or `1`) compatible with `(offered, offer_alive)`.
+/// Initial `u32` `offer_alive` mask for an active [`OfferPool`] (deduplicating identical cards
+/// to their canonical first slot, matching Lean `OfferRow.initOfferMaskN`).
 #[inline]
-pub const fn compat_offer_pick_idx(offered: Option<(SpellId, SpellId)>, offer_alive: u8) -> Option<u8> {
+pub const fn init_offer_alive(offered: Option<OfferPool>) -> u32 {
     match offered {
-        None => None,
-        Some((a, b)) if (a as u8) == (b as u8) => {
-            if (offer_alive & OFFER_MASK_A) != 0 {
-                Some(0)
-            } else {
-                None
-            }
-        }
-        Some(_) => {
-            if (offer_alive & OFFER_MASK_A) != 0 {
-                Some(0)
-            } else if (offer_alive & OFFER_MASK_B) != 0 {
-                Some(1)
-            } else {
-                None
-            }
-        }
+        None => OFFER_MASK_NONE,
+        Some(pool) => pool.canon_mask(),
+    }
+}
+
+/// Choose a deterministic canonical `PickSpell` index (`0..len`) compatible with `(offered, offer_alive)`.
+#[inline]
+pub const fn compat_offer_pick_idx(offered: Option<OfferPool>, offer_alive: u32) -> Option<u8> {
+    let Some(pool) = offered else {
+        return None;
+    };
+    let m = offer_alive & pool.canon_mask();
+    if m == 0 {
+        None
+    } else {
+        Some(m.trailing_zeros() as u8)
     }
 }
 
@@ -2588,9 +3209,9 @@ pub struct CombatSpellPlan {
     pub sorcery_mana: u8,
     /// True iff the last combat bounce has `Delta_after_combat == 0` (requires post-combat headroom).
     pub needs_bounce_headroom: bool,
-    /// Wave-43 2-bit offer viability mask for this combat plan (`0` = no offer, `0b01` = A / `A==B`,
-    /// `0b10` = B, `0b11` = both distinct A & B). `actions` NEVER contains `PickSpell` (`W43-G1`).
-    pub offer_alive: u8,
+    /// Generalized `u32` offer viability mask for this combat plan (`bit i` = canonical slot `i`
+    /// alive, `0..len <= 24`; `0` = no offer). `actions` NEVER contains `PickSpell` (`W43-G1`).
+    pub offer_alive: u32,
     /// Bitboard of surviving friendly minions with `ATTACKED` set after this plan (`#1617 M6.3`,
     /// required for exact `Retreat` legality in `PostCombatBoard`).
     pub attacked_mask: Bb,
@@ -3076,7 +3697,7 @@ impl SpellTurnSpec {
         self.use_mana_well = u8::from(self.use_mana_well != 0);
         self.settle_random = u8::from(self.settle_random != 0);
         self.pcb_mode = u8::from(self.pcb_mode != 0);
-        if self.pick_offer > 2 {
+        if (self.pick_offer as usize) > MAX_OFFER {
             self.pick_offer = 0;
         }
         let n_cs = (self.n_cs_terrain as usize).min(MAX_CS_TERRAIN_OPS);
@@ -3272,7 +3893,7 @@ impl SpellTurnSpec {
                 s.n_discards
             );
         }
-        if s.pick_offer > 2 {
+        if (s.pick_offer as usize) > MAX_OFFER {
             bail!("spell turn spec: invalid pick_offer {}", s.pick_offer);
         }
         if (s.n_cs_terrain as usize) > MAX_CS_TERRAIN_OPS {
@@ -4471,5 +5092,373 @@ mod tests {
             cf_ns as f64 / N as f64,
             naive_ns as f64 / cf_ns.max(1) as f64,
         );
+    }
+}
+
+#[cfg(test)]
+mod generaling_offer_pool_tests {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    use super::{
+        compat_offer_pick_idx, determinize_for_mover, full_deck_counts, init_offer_alive,
+        multiset_total, offer_slot_bit, DeckMode, OfferPool, PerTeamSide1Deck, SmallVec4, SpellId,
+        SpellState, SpellTurnSpec, FULL_46_SPELL_MASK, MAX_OFFER, NUM_SPELLS, OFFER_MASK_NONE,
+    };
+
+    fn hash64<T: Hash>(v: &T) -> u64 {
+        let mut h = DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    }
+
+    #[test]
+    fn offer_pool_len_2_to_24_and_duplicate_canon_invariants() {
+        // 1. Every pool length `2..=MAX_OFFER` with distinct cards has exact full canon_mask.
+        for len in 2..=MAX_OFFER {
+            let cards: Vec<SpellId> = (0..len)
+                .map(|i| SpellId::from_u8(i as u8).unwrap())
+                .collect();
+            let pool = OfferPool::from_slice(&cards);
+            assert_eq!(pool.len(), len);
+            assert!(!pool.is_empty());
+            assert_eq!(pool.as_slice(), cards.as_slice());
+            let expected_mask = (1u32 << len) - 1;
+            assert_eq!(pool.full_mask(), expected_mask);
+            assert_eq!(pool.canon_mask(), expected_mask);
+            assert_eq!(init_offer_alive(Some(pool)), expected_mask);
+            assert!(pool.has_distinct());
+            assert!(!pool.all_same());
+            for i in 0..len {
+                assert_eq!(pool.get(i), Some(cards[i]));
+                assert_eq!(pool.canon_idx(i as u8), i as u8);
+                assert!(pool.contains(cards[i]));
+                assert_eq!(
+                    pool.first_alive_slot_for(cards[i], expected_mask),
+                    Some(i as u8)
+                );
+                assert_eq!(
+                    compat_offer_pick_idx(Some(pool), offer_slot_bit(i as u8)),
+                    Some(i as u8)
+                );
+            }
+            assert_eq!(pool.get(len), None);
+        }
+
+        // 2. Duplicate-card offer rows collapse duplicate slots to their first occurrence.
+        let dup_cards = [
+            SpellId::Fester,
+            SpellId::Shield,
+            SpellId::Fester,
+            SpellId::ManaWell,
+            SpellId::Shield,
+            SpellId::Fester,
+            SpellId::Repeat,
+            SpellId::ManaWell,
+        ];
+        let dup = OfferPool::from_slice(&dup_cards);
+        assert_eq!(dup.len(), 8);
+        assert!(dup.has_distinct());
+        assert!(!dup.all_same());
+        // Distinct first occurrences are slots 0 (Fester), 1 (Shield), 3 (ManaWell), 6 (Repeat).
+        let expected_canon = (1u32 << 0) | (1u32 << 1) | (1u32 << 3) | (1u32 << 6);
+        assert_eq!(dup.canon_mask(), expected_canon);
+        assert_eq!(init_offer_alive(Some(dup)), expected_canon);
+        assert_eq!(dup.canon_idx(0), 0);
+        assert_eq!(dup.canon_idx(2), 0);
+        assert_eq!(dup.canon_idx(5), 0);
+        assert_eq!(dup.canon_idx(1), 1);
+        assert_eq!(dup.canon_idx(4), 1);
+        assert_eq!(dup.canon_idx(3), 3);
+        assert_eq!(dup.canon_idx(7), 3);
+        assert_eq!(dup.canon_idx(6), 6);
+        // `first_alive_slot_for` respects `alive_mask`.
+        assert_eq!(
+            dup.first_alive_slot_for(SpellId::Fester, expected_canon),
+            Some(0)
+        );
+        assert_eq!(
+            dup.first_alive_slot_for(SpellId::Fester, (1u32 << 2) | (1u32 << 5)),
+            Some(2)
+        );
+        assert_eq!(
+            dup.first_alive_slot_for(SpellId::ManaWell, expected_canon & !(1u32 << 3)),
+            None
+        );
+
+        // 3. All-identical offer row of length 10 collapses to singleton slot 0.
+        let same10 = OfferPool::from_slice(&[SpellId::Shield; 10]);
+        assert!(same10.all_same());
+        assert!(!same10.has_distinct());
+        assert_eq!(same10.canon_mask(), 1u32);
+        for i in 0..10u8 {
+            assert_eq!(same10.canon_idx(i), 0);
+        }
+
+        // 4. Equality & Hash depend strictly on `as_slice()` (unused tail bytes ignored).
+        let mut p1 = OfferPool::from_pair(SpellId::Shield, SpellId::Drain);
+        let mut p2 = OfferPool::from_pair(SpellId::Shield, SpellId::Drain);
+        p1.cards[2] = SpellId::Fester;
+        p2.cards[2] = SpellId::Portal;
+        assert_eq!(p1, p2);
+        assert_eq!(hash64(&p1), hash64(&p2));
+
+        // 5. `push` stops cleanly at `MAX_OFFER`, and `init_offer_alive(None)` is 0.
+        let mut full = OfferPool::EMPTY;
+        for i in 0..MAX_OFFER {
+            assert!(full.push(SpellId::from_u8((i % NUM_SPELLS) as u8).unwrap()));
+        }
+        assert!(!full.push(SpellId::Fester));
+        assert_eq!(full.len(), MAX_OFFER);
+        assert_eq!(init_offer_alive(None), OFFER_MASK_NONE);
+
+        // 6. Exercise `SmallVec4` inline (0..=4) and heap (> 4) paths including `iter()`.
+        let mut sv: SmallVec4<u32> = SmallVec4::new();
+        assert!(sv.is_empty());
+        for k in 1..=6u32 {
+            sv.push(k * 10);
+            assert_eq!(sv.len(), k as usize);
+        }
+        let collected: Vec<u32> = sv.iter().copied().collect();
+        assert_eq!(collected, vec![10, 20, 30, 40, 50, 60]);
+    }
+
+    #[test]
+    fn deck_mode_per_team_vs_shared_determinizer_and_conservation() {
+        // 1. SharedDeck (default): `draw_offer_n(k)` for k in [2, 6, 12, 24] preserves conservation
+        //    and `determinize_for_mover` is invariant to hidden opponent state.
+        for offer_n in [2usize, 6, 12, 24] {
+            let mut st = SpellState::new(FULL_46_SPELL_MASK, false, 0x51A0_0000 + offer_n as u64);
+            {
+                let cold = st.cold_mut();
+                assert_eq!(cold.deck_mode, DeckMode::SharedDeck);
+                let drawn = cold.draw_offer_n(offer_n);
+                cold.offered = drawn;
+                assert_eq!(cold.offered.map(|p| p.len()), Some(offer_n));
+                assert!(
+                    cold.check_conservation(),
+                    "SharedDeck conservation violated for offer_n={offer_n}"
+                );
+            }
+            let det = determinize_for_mover(&st, 0, 0x7777_0001 + offer_n as u64);
+            assert!(det.cold.check_conservation());
+            assert_eq!(det.cold.hands[0], st.cold.hands[0]);
+            assert_eq!(det.cold.offered, st.cold.offered);
+            assert_eq!(
+                multiset_total(&det.cold.hands[1]),
+                multiset_total(&st.cold.hands[1])
+            );
+        }
+
+        // 2. PerTeamDeck: opponent's determinized hand is drawn from an independent team deck
+        //    (unaffected by mover's hand/offer/passed) and invariant to opponent's hidden hand.
+        let mut pt = SpellState::new(FULL_46_SPELL_MASK, false, 0x9E27_0001);
+        {
+            let c = pt.cold_mut();
+            c.deck_mode = DeckMode::PerTeamDeck;
+            // Put ALL 3 copies of Shield into mover 0's hand + offer.
+            c.hands[0] = [0; NUM_SPELLS];
+            c.hands[0][SpellId::Shield.index()] = 2;
+            c.offered = Some(OfferPool::from_slice(&[
+                SpellId::Shield,
+                SpellId::Fester,
+                SpellId::Shield,
+                SpellId::Drain,
+                SpellId::ManaWell,
+                SpellId::Portal,
+            ]));
+            c.hands[1] = [0; NUM_SPELLS];
+            c.hands[1][SpellId::Weaken.index()] = 2;
+            c.hands[1][SpellId::Nerf.index()] = 2;
+            c.hands[1][SpellId::FreezeRay.index()] = 1;
+        }
+
+        let mut pt_alt = pt.clone();
+        {
+            let c2 = pt_alt.cold_mut();
+            c2.deck_seed ^= 0xDEAD_BEEF_CAFE_BABE;
+            c2.hands[1] = [0; NUM_SPELLS];
+            c2.hands[1][SpellId::Portal.index()] = 2;
+            c2.hands[1][SpellId::Spawn.index()] = 2;
+            c2.hands[1][SpellId::Retreat.index()] = 1;
+        }
+
+        let mut opp_ever_drew_shield = false;
+        for seed in 0..64u64 {
+            let d1 = determinize_for_mover(&pt, 0, 0xBEEF_0000 + seed);
+            let d2 = determinize_for_mover(&pt_alt, 0, 0xBEEF_0000 + seed);
+            assert_eq!(
+                d1, d2,
+                "PerTeamDeck determinize_for_mover must ignore hidden opp hand & deck_seed"
+            );
+            assert_eq!(d1.cold.deck_mode, DeckMode::PerTeamDeck);
+            assert_eq!(d1.cold.hands[0], pt.cold.hands[0]);
+            assert_eq!(d1.cold.offered, pt.cold.offered);
+            assert_eq!(multiset_total(&d1.cold.hands[1]), 5);
+            if d1.cold.hands[1][SpellId::Shield.index()] > 0 {
+                opp_ever_drew_shield = true;
+            }
+        }
+        assert!(
+            opp_ever_drew_shield,
+            "PerTeamDeck opponent deck must be independent of mover's Shield cards"
+        );
+    }
+
+    #[test]
+    fn spell_turn_spec_wide_pick_offer_roundtrip() {
+        for pick in 0..=(MAX_OFFER as u8) {
+            let mut sp = SpellTurnSpec::EMPTY;
+            sp.pick_offer = pick;
+            sp.canonicalize();
+            assert_eq!(sp.pick_offer, pick);
+            let bytes = sp.to_bytes();
+            let dec = SpellTurnSpec::from_bytes(&bytes).expect("valid pick_offer roundtrip");
+            assert_eq!(dec.pick_offer, pick);
+            assert_eq!(dec, sp);
+        }
+        // Out-of-range pick_offer (`MAX_OFFER + 1`) at its exact wire byte must be rejected.
+        let b0 = SpellTurnSpec::EMPTY.to_bytes();
+        let mut sp1 = SpellTurnSpec::EMPTY;
+        sp1.pick_offer = 1;
+        let b1 = sp1.to_bytes();
+        let pick_byte = (0..b0.len())
+            .find(|&i| b0[i] != b1[i])
+            .expect("pick_offer wire byte");
+        let mut bad = b0;
+        bad[pick_byte] = (MAX_OFFER as u8) + 1;
+        assert!(SpellTurnSpec::from_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn per_team_deck_mover0_and_mover1_conservation_rotation_and_isolated_reshuffle() {
+        let full = full_deck_counts(FULL_46_SPELL_MASK);
+        let mut pt = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 0x9E27_1111);
+        {
+            let c = pt.cold_mut();
+            c.deck_mode = DeckMode::PerTeamDeck;
+            // Side 0 holds 3 Shields + 1 Drain in hand and [Fester, Portal] offered; passed 1 ManaWell.
+            c.hands[0][SpellId::Shield.index()] = 3;
+            c.hands[0][SpellId::Drain.index()] = 1;
+            c.passed[0][SpellId::ManaWell.index()] = 1;
+            c.pub_passed_cnt[0] = 1;
+            c.pub_spent[SpellId::Weaken.index()] = 1;
+            c.offered = Some(OfferPool::from_pair(SpellId::Fester, SpellId::Portal));
+            // Deduct side 0's cards from deck_counts.
+            c.deck_counts[SpellId::Shield.index()] -= 3;
+            c.deck_counts[SpellId::Drain.index()] -= 1;
+            c.deck_counts[SpellId::ManaWell.index()] -= 1;
+            c.deck_counts[SpellId::Weaken.index()] -= 1;
+            c.deck_counts[SpellId::Fester.index()] -= 1;
+            c.deck_counts[SpellId::Portal.index()] -= 1;
+
+            // Side 1 holds ALL 2 Drains + 2 Festers, passed 1 Shield, pub_spent 1 Nerf.
+            c.hands[1][SpellId::Drain.index()] = full[SpellId::Drain.index()];
+            c.hands[1][SpellId::Fester.index()] = 2;
+            c.passed[1][SpellId::Shield.index()] = 1;
+            c.pub_passed_cnt[1] = 1;
+            let s1 = c.ensure_per_team_side1();
+            s1.deck_counts[SpellId::Nerf.index()] -= 1;
+            s1.pub_spent[SpellId::Nerf.index()] = 1;
+            assert!(c.check_conservation());
+        }
+
+        // 1. Rotation is an exact involution and swaps per-team decks & pub_spent!
+        let rot1 = pt.rotated();
+        assert_eq!(rot1.cold.deck_counts, pt.cold.per_team_side1.as_ref().unwrap().deck_counts);
+        assert_eq!(rot1.cold.pub_spent, pt.cold.per_team_side1.as_ref().unwrap().pub_spent);
+        assert_eq!(rot1.cold.per_team_side1.as_ref().unwrap().deck_counts, pt.cold.deck_counts);
+        assert_eq!(rot1.cold.per_team_side1.as_ref().unwrap().pub_spent, pt.cold.pub_spent);
+        assert!(rot1.cold.check_conservation());
+        assert_eq!(rot1.rotated(), pt);
+
+        // 2. Determinizing for BOTH mover == 0 AND mover == 1 satisfies exact conservation!
+        for seed in 0..16u64 {
+            let d0 = determinize_for_mover(&pt, 0, 0xAA00 + seed);
+            assert!(
+                d0.cold.check_conservation(),
+                "PerTeamDeck determinize(mover=0) must satisfy exact conservation"
+            );
+            assert!(d0.cold.per_team_side1.is_some());
+            // Simulate Ply-1 offer pick (`slot 0 -> hands[0]`, `slot 1 -> passed[0]`) before
+            // rotating to Ply-2, so `d0_rot_cold` is a real pre-offer Ply-2 state!
+            let mut d0_pre_ply2 = (*d0.cold).clone();
+            if let Some(pool) = d0_pre_ply2.offered.take() {
+                d0_pre_ply2.hands[0][pool.cards[0].index()] += 1;
+                for &p in &pool.as_slice()[1..] {
+                    d0_pre_ply2.passed[0][p.index()] += 1;
+                    d0_pre_ply2.pub_passed_cnt[0] += 1;
+                }
+            }
+            assert!(d0_pre_ply2.check_conservation());
+            // Side 1's rotated pre_offer draw_offer draws strictly from side 1's unseen_opp deck!
+            let mut d0_rot_cold = d0_pre_ply2.rotated();
+            let opp_offer = d0_rot_cold.draw_offer();
+            d0_rot_cold.offered = opp_offer;
+            assert!(
+                d0_rot_cold.check_conservation(),
+                "rotated PerTeamDeck Ply-2 draw_offer must conserve both teams"
+            );
+            // Copy counts for opp (now side 0 after rotation) must NEVER exceed D_full!
+            let mut opp_total = [0u16; NUM_SPELLS];
+            for i in 0..NUM_SPELLS {
+                opp_total[i] = u16::from(d0_rot_cold.deck_counts[i])
+                    + u16::from(d0_rot_cold.hands[0][i])
+                    + u16::from(d0_rot_cold.pub_spent[i])
+                    + u16::from(d0_rot_cold.passed[0][i]);
+            }
+            if let Some(pool) = d0_rot_cold.offered {
+                for &card in pool.as_slice() {
+                    opp_total[card.index()] += 1;
+                }
+            }
+            for i in 0..NUM_SPELLS {
+                assert_eq!(opp_total[i], u16::from(full[i]));
+            }
+        }
+
+        // mover == 1 (rotated state where side 1 is the active mover with offered cards!):
+        let pt_m1 = pt.rotated();
+        for seed in 0..16u64 {
+            let d1 = determinize_for_mover(&pt_m1, 1, 0xBB00 + seed);
+            assert!(
+                d1.cold.check_conservation(),
+                "PerTeamDeck determinize(mover=1) must satisfy exact conservation"
+            );
+            assert!(d1.cold.per_team_side1.is_some());
+            assert_eq!(d1.cold.hands[1], pt_m1.cold.hands[1]);
+            assert_eq!(d1.cold.passed[1], pt_m1.cold.passed[1]);
+            assert_eq!(d1.cold.offered, pt_m1.cold.offered);
+        }
+
+        // 3. Isolated reshuffle: emptying side 0's deck reshuffles ONLY side 0's spent+passed,
+        //    leaving side 1's passed[1] & per_team_side1.pub_spent completely untouched!
+        let mut r_st = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 0x9E27_2222);
+        {
+            let c = r_st.cold_mut();
+            c.deck_mode = DeckMode::PerTeamDeck;
+            c.deck_counts = [0; NUM_SPELLS];
+            c.pub_spent[SpellId::Fester.index()] = 2;
+            c.passed[0][SpellId::ManaWell.index()] = 1;
+            c.pub_passed_cnt[0] = 1;
+            c.passed[1][SpellId::Shield.index()] = 3;
+            c.pub_passed_cnt[1] = 3;
+            c.per_team_side1 = Some(Box::new(PerTeamSide1Deck {
+                deck_counts: [0; NUM_SPELLS],
+                pub_spent: {
+                    let mut arr = [0; NUM_SPELLS];
+                    arr[SpellId::Drain.index()] = 2;
+                    arr
+                },
+            }));
+            c.reshuffle_side(0);
+            assert_eq!(c.deck_counts[SpellId::Fester.index()], 2);
+            assert_eq!(c.deck_counts[SpellId::ManaWell.index()], 1);
+            assert_eq!(c.deck_counts[SpellId::Shield.index()], 0);
+            assert_eq!(c.deck_counts[SpellId::Drain.index()], 0);
+            assert_eq!(c.passed[1][SpellId::Shield.index()], 3);
+            assert_eq!(c.pub_passed_cnt[1], 3);
+            assert_eq!(c.per_team_side1.as_ref().unwrap().pub_spent[SpellId::Drain.index()], 2);
+        }
     }
 }

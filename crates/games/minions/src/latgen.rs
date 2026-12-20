@@ -67,6 +67,7 @@ use serde_json::{from_slice, json, to_vec, Value};
 
 use crate::bitboard::Bb;
 use crate::cdf::CdfHead;
+use crate::cgt::EvMode;
 use crate::direct_spell_dp::{
     clear_direct_dp_memo, direct_spell_dp_stats, disp_zone_decline_stats,
 };
@@ -94,11 +95,15 @@ use crate::lview::{
 use crate::map::{
     generate_random_map, pick_standard_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS, STANDARD_MAPS,
 };
+use crate::multiboard::{MatchState, TeamSpellPool, B_MAX};
 use crate::sat::{
     clear_pareto_memo, clear_terrain_sat_caches, maybe_log_sat_cache_stats, sat_cache_stats,
     SAT_UNKNOWN,
 };
-use crate::spells::{MAX_SPELLS_WAVE, NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS};
+use crate::spells::{
+    spell_mask_for_wave, splitmix64_next, MAX_SPELLS_WAVE, NUM_SPELLS, RDUR_CHANNELS,
+    RSPELL_CHANNELS,
+};
 use crate::steps::{
     exact_sat_fallback_count, finish_moves_fail_count, undec_reason_snapshot, Stage, StepState,
     View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16,
@@ -109,8 +114,11 @@ use crate::stepsp::{
 };
 use crate::t2route;
 use crate::tally::flush as flush_tally;
+use crate::techline::{TechlineConfig, TechlineState};
 use crate::tier1::{
-    edge_v, ChanceKind, Need1, SpecialTurn, T1Params, Tier1, Visit, XWORLD_SHARED_STATS,
+    edge_v, ChanceKind, DummyGenEval, GeneralingEval, MlbdSample, Mlg1Sample, Mlg2Sample, Need1,
+    SpecialTurn, T1Params, Tier1, TwoStageConfig, Visit, MLGC_MAGIC, MLGC_REC_BYTES, MLGC_VERSION,
+    XWORLD_SHARED_STATS,
 };
 use crate::turn::{realize as realize_turn, TurnSpec, NO_MOVE};
 use crate::units::{
@@ -1110,6 +1118,19 @@ pub struct GenConfig {
     pub rooted_exclude_ed: bool,
     /// Wave 47: Enable zero-SAT `Stage::EndDurations` target-mutant (`emut`, default `false`).
     pub end_dur_mutant: bool,
+    /// Enable factored two-stage Generaling (techline) + Multi-Board self-play (`--generaling`,
+    /// default `false` — when `false`, `generate` runs the bit-identical legacy code path!).
+    pub generaling: bool,
+    /// Number of simultaneous boards (`1..=5`, default `1`) when `generaling` is enabled.
+    pub num_boards: u8,
+    /// Density-free EV mode for Phase 1.1 Ply 3+ abstract nodes (`comonotone` | `boltzmann`).
+    pub ev_mode: EvMode,
+    /// Enable `--t1-split-global` mode metadata/telemetry flag.
+    pub split_global: bool,
+    /// Use the concrete Greedy-Techline Baseline during Stage-1 generaling (`--greedy-techline`).
+    pub greedy_techline: bool,
+    /// Enable Phase 1.1 Ply 3+ continuous curried EBM (`--ply3-ebm`).
+    pub ply3_ebm: bool,
 }
 
 impl GenConfig {
@@ -11096,7 +11117,898 @@ impl Drop for WorkerAbortGuard<'_> {
     }
 }
 
+/// Binary chunk format constants matching `python/minions_generaling_nets.py` Section 7 (`MLG1`/`MLG2`/`MLBD`).
+pub const MLG1_MAGIC: &[u8; 4] = b"MLG1";
+pub const MLG2_MAGIC: &[u8; 4] = b"MLG2";
+pub const MLBD_MAGIC: &[u8; 4] = b"MLBD";
+pub const GEN_BIN_VERSION: u32 = 1;
+pub const MLG1_REC_BYTES: usize = 8892;
+pub const MLG2_REC_BYTES: usize = 164;
+pub const MLBD_REC_BYTES: usize = 2700;
+
+/// Encode one `MLG1` record (exact `8892`-byte layout matching `MLG1_DTYPE` in
+/// `python/minions_generaling_nets.py`).
+pub fn encode_mlg1_record(game_id: u64, sample: &Mlg1Sample, outcome: f32, out: &mut Vec<u8>) {
+    let start_len = out.len();
+    out.extend_from_slice(&game_id.to_le_bytes());
+    out.extend_from_slice(&sample.turn.to_le_bytes());
+    out.push(sample.num_boards);
+    out.push(sample.abs_depth);
+    out.push(sample.hand_is_sample);
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&sample.visits.to_le_bytes());
+    out.extend_from_slice(&sample.search_q.to_le_bytes());
+    out.extend_from_slice(&outcome.to_le_bytes());
+    out.extend_from_slice(&sample.t1_world_v.to_le_bytes());
+    for row in &sample.tech_slots {
+        for &v in row {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for &v in &sample.gen_scal {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for &v in &sample.board_mask {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for board_pool in &sample.pool_h128 {
+        for &v in board_pool {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for board_hand in &sample.hand_b {
+        for ch in board_hand {
+            out.extend_from_slice(ch);
+        }
+    }
+    debug_assert_eq!(out.len() - start_len, MLG1_REC_BYTES);
+}
+
+/// Encode one `MLG2` record (exact `164`-byte layout matching `MLG2_DTYPE` in
+/// `python/minions_generaling_nets.py`).
+pub fn encode_mlg2_record(game_id: u64, root_id: u32, sample: &Mlg2Sample, out: &mut Vec<u8>) {
+    let start_len = out.len();
+    out.extend_from_slice(&game_id.to_le_bytes());
+    out.extend_from_slice(&root_id.to_le_bytes());
+    out.extend_from_slice(&sample.visits.to_le_bytes());
+    out.extend_from_slice(&sample.multi_ply_q.to_le_bytes());
+    for &v in &sample.cand_delta {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    debug_assert_eq!(out.len() - start_len, MLG2_REC_BYTES);
+}
+
+/// Encode one `MLBD` record (exact `2700`-byte layout matching `MLBD_DTYPE` in
+/// `python/minions_generaling_nets.py`).
+pub fn encode_mlbd_record(game_id: u64, sample: &MlbdSample, out: &mut Vec<u8>) {
+    let start_len = out.len();
+    out.extend_from_slice(&game_id.to_le_bytes());
+    out.extend_from_slice(&sample.turn.to_le_bytes());
+    out.push(sample.regime_c);
+    out.push(sample.is_pos);
+    out.extend_from_slice(&sample.visits.to_le_bytes());
+    out.extend_from_slice(&sample.m_b_adj.to_le_bytes());
+    out.extend_from_slice(&sample.inc_me.to_le_bytes());
+    out.extend_from_slice(&sample.reb_opp.to_le_bytes());
+    out.extend_from_slice(&sample.m_eff_rem.to_le_bytes());
+    out.extend_from_slice(&sample.q_sink.to_le_bytes());
+    for &v in &sample.pool_h128 {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for ch in &sample.hand_b {
+        out.extend_from_slice(ch);
+    }
+    for &v in &sample.tech_ctx {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for &v in &sample.next_pool_h128 {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for ch in &sample.next_hand_b {
+        out.extend_from_slice(ch);
+    }
+    debug_assert_eq!(out.len() - start_len, MLBD_REC_BYTES);
+}
+
+/// Write a versioned 16B-header binary chunk (`MLG1`, `MLG2`, or `MLBD`) atomically.
+pub fn write_gen_chunk_bytes(
+    path: &Path,
+    magic: &[u8; 4],
+    count: u32,
+    rec_bytes: usize,
+    payload: &[u8],
+) -> Result<()> {
+    ensure!(
+        payload.len() == (count as usize) * rec_bytes,
+        "chunk payload mismatch: len={} != count({}) * rec_bytes({})",
+        payload.len(),
+        count,
+        rec_bytes
+    );
+    if let Some(parent) = path.parent() {
+        create_dir_all(parent)?;
+    }
+    let mut buf = Vec::with_capacity(16 + payload.len());
+    buf.extend_from_slice(magic);
+    buf.extend_from_slice(&GEN_BIN_VERSION.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf.extend_from_slice(&(rec_bytes as u32).to_le_bytes());
+    buf.extend_from_slice(payload);
+    fs_write(path, &buf)?;
+    Ok(())
+}
+
+/// Build a fresh [`MatchState`] for generaling self-play or matches (`B = 1..=5`, locked
+/// `minions-python` shuffled techline, per-team spell decks when `spells_wave >= 1`).
+pub fn init_generaling_match_state(
+    num_boards: u8,
+    points_to_win: u8,
+    turn_cap: u16,
+    spells_wave: u8,
+    handicap: u16,
+    random_map_frac: f64,
+    water_frac: f64,
+    rng: &mut ChaCha8Rng,
+) -> Result<MatchState> {
+    let nb = num_boards.clamp(1, B_MAX as u8);
+    let (roster, techline) = TechlineState::new_ordinary_shuffled(spells_wave, rng);
+    let mut boards = Vec::with_capacity(nb as usize);
+    let spell_mask = if spells_wave >= 1 {
+        spell_mask_for_wave(spells_wave)
+    } else {
+        0
+    };
+    for _ in 0..nb {
+        let mut b = if random_map_frac > 0.0 && rng.gen::<f64>() < random_map_frac {
+            let with_water = water_frac > 0.0 && rng.gen::<f64>() < water_frac;
+            let (gy, water) = generate_random_map(rng, with_water);
+            MinionsState::with_map(gy, water)
+        } else {
+            MinionsState::with_map(DEFAULT_GRAVEYARD_BB, 0)
+        }
+        .with_roster(roster, techline.avail_this_turn)
+        .with_points_to_win(points_to_win)
+        .with_turn_cap(turn_cap);
+        if spells_wave >= 1 {
+            b = b.with_spells_empty_hands(spell_mask, true, rng.gen());
+        }
+        boards.push(b);
+    }
+    let start_money = [
+        4u16.saturating_mul(u16::from(nb)),
+        4u16.saturating_mul(u16::from(nb)).saturating_add(handicap),
+    ];
+    let spell_pool = if spells_wave >= 1 {
+        Some(TeamSpellPool::new(spell_mask, [rng.gen(), rng.gen()]))
+    } else {
+        None
+    };
+    MatchState::new(
+        boards,
+        Some(TechlineConfig::LOCKED),
+        Some(techline),
+        start_money,
+        points_to_win,
+        turn_cap,
+        0,
+        spell_pool,
+    )
+}
+
+/// Write one binary chunk with standard 16-byte `<4sIII` header (`magic, version, count, rec_bytes`).
+fn write_versioned_chunk(
+    path: &Path,
+    magic: &[u8; 4],
+    version: u32,
+    count: u32,
+    rec_bytes: usize,
+    body: &[u8],
+) -> Result<()> {
+    debug_assert_eq!(body.len(), (count as usize) * rec_bytes);
+    let mut buf = Vec::with_capacity(16 + body.len());
+    buf.extend_from_slice(magic);
+    buf.extend_from_slice(&version.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf.extend_from_slice(&(rec_bytes as u32).to_le_bytes());
+    buf.extend_from_slice(body);
+    fs_write(path, &buf)?;
+    Ok(())
+}
+
+/// Self-play driver for `--generaling` (`B = 1..=5`), writing `MLG1` (`gen_t1/`), `MLG2`
+/// (`gen_t2/`), and `MLBD` (`board_ebm/`) chunks tagged with unique `game_id: u64`, stripping
+/// 1-ply creation samples, enforcing `T1_MIN_VISITS >= 16` on emitted `MLG1` records, AND
+/// harvesting full Stage-2 `t1/` (`MSTA v2`) + `t2/` (`MLA2 v2` + `.kids` `MLTK`) + `t1e/`
+/// (`MLAE v2`) board chunks with 1:1 `MLGC` v1 `.gctx` sidecars (`rec_bytes = 1400`) so
+/// `post_film.fc1[:, 64:136]` (`techline_ctx`) trains jointly with zero latent drift.
+fn generate_generaling(
+    cfg: &GenConfig,
+    eval: Arc<dyn LatticeEval>,
+    gen_eval_opt: Option<Arc<dyn GeneralingEval>>,
+) -> Result<()> {
+    let nb = cfg.num_boards.clamp(1, B_MAX as u8);
+    let gen_eval: Arc<dyn GeneralingEval> =
+        gen_eval_opt.unwrap_or_else(|| Arc::new(DummyGenEval::default()));
+    let start_time = Instant::now();
+
+    create_dir_all(cfg.out.join("gen_t1"))?;
+    create_dir_all(cfg.out.join("gen_t2"))?;
+    create_dir_all(cfg.out.join("board_ebm"))?;
+
+    let workers = cfg.workers.max(1);
+    let games_per_worker = cfg.games.max(1);
+    let min_t1_visits = cfg.t1_min_visits.max(16);
+    let n1_stage1 = cfg.n1.clamp(min_t1_visits, 128);
+    let n1_stage2 = cfg.n1.max(16);
+    let stop_flag = AtomicBool::new(false);
+    let total_mlg1 = AtomicU64::new(0);
+    let total_games = AtomicU64::new(0);
+
+    struct WorkerOut {
+        mlg1_buf: Vec<u8>,
+        mlg1_cnt: u32,
+        mlg2_buf: Vec<u8>,
+        mlg2_cnt: u32,
+        mlbd_buf: Vec<u8>,
+        mlbd_cnt: u32,
+        // Full Stage-2 board chunks + 1:1 MLGC v1 `.gctx` sidecars
+        t1_buf: Vec<u8>,
+        t1_gctx_buf: Vec<u8>,
+        t1_rosters: Vec<[u8; MLRS_REC_BYTES]>,
+        t1_cnt: u32,
+        t2_buf: Vec<u8>,
+        t2_kids_buf: Vec<u8>,
+        t2_gctx_buf: Vec<u8>,
+        t2_rosters: Vec<[u8; MLRS_REC_BYTES]>,
+        t2_cnt: u32,
+        t2_kids_cnt: u32,
+        t1e_buf: Vec<u8>,
+        t1e_gctx_buf: Vec<u8>,
+        t1e_rosters: Vec<[u8; MLRS_REC_BYTES]>,
+        t1e_rec_cnt: u32,
+        t1e_groups: u32,
+        stage1_v_sum: f64,
+        stage2_v_sum: f64,
+        turns: u64,
+        games: u64,
+    }
+
+    let worker_results: Vec<WorkerOut> = thread::scope(|scope| -> Result<Vec<WorkerOut>> {
+        let mut handles = Vec::with_capacity(workers);
+        for wid in 0..workers {
+            let eval_w = eval.clone();
+            let gen_eval_w = gen_eval.clone();
+            let stop_ref = &stop_flag;
+            let tot_mlg1_ref = &total_mlg1;
+            let tot_games_ref = &total_games;
+            handles.push(scope.spawn(move || -> Result<WorkerOut> {
+                let mut w_rng = ChaCha8Rng::seed_from_u64(
+                    cfg.seed ^ ((wid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                );
+                let mut out = WorkerOut {
+                    mlg1_buf: Vec::new(),
+                    mlg1_cnt: 0,
+                    mlg2_buf: Vec::new(),
+                    mlg2_cnt: 0,
+                    mlbd_buf: Vec::new(),
+                    mlbd_cnt: 0,
+                    t1_buf: Vec::new(),
+                    t1_gctx_buf: Vec::new(),
+                    t1_rosters: Vec::new(),
+                    t1_cnt: 0,
+                    t2_buf: Vec::new(),
+                    t2_kids_buf: Vec::new(),
+                    t2_gctx_buf: Vec::new(),
+                    t2_rosters: Vec::new(),
+                    t2_cnt: 0,
+                    t2_kids_cnt: 0,
+                    t1e_buf: Vec::new(),
+                    t1e_gctx_buf: Vec::new(),
+                    t1e_rosters: Vec::new(),
+                    t1e_rec_cnt: 0,
+                    t1e_groups: 0,
+                    stage1_v_sum: 0.0,
+                    stage2_v_sum: 0.0,
+                    turns: 0,
+                    games: 0,
+                };
+                let mut t1_roster_map: HashMap<[u8; MLRS_REC_BYTES], u32> = HashMap::new();
+                let mut t2_roster_map: HashMap<[u8; MLRS_REC_BYTES], u32> = HashMap::new();
+                let mut t1e_roster_map: HashMap<[u8; MLRS_REC_BYTES], u32> = HashMap::new();
+
+                for g_i in 0..games_per_worker {
+                    if stop_ref.load(Relaxed) {
+                        break;
+                    }
+                    if cfg.secs > 0.0 && start_time.elapsed().as_secs_f64() >= cfg.secs {
+                        stop_ref.store(true, Relaxed);
+                        break;
+                    }
+                    if cfg.target_t1 > 0 && tot_mlg1_ref.load(Relaxed) >= cfg.target_t1 {
+                        stop_ref.store(true, Relaxed);
+                        break;
+                    }
+
+                    let mut gid_seed = cfg
+                        .seed
+                        .wrapping_shl(20)
+                        .wrapping_add(((wid as u64) << 12) ^ (g_i as u64 + 1));
+                    let game_id = splitmix64_next(&mut gid_seed);
+                    let handicap = cfg.handicap.unwrap_or(3).max(0) as u16;
+                    let mut ms = init_generaling_match_state(
+                        nb,
+                        cfg.points_to_win,
+                        cfg.turn_cap,
+                        cfg.spells_wave,
+                        handicap,
+                        cfg.random_map_frac,
+                        cfg.water_frac,
+                        &mut w_rng,
+                    )?;
+
+                    let mut pending_mlg1: Vec<Mlg1Sample> = Vec::new();
+                    let mut pending_mlg2: Vec<Mlg2Sample> = Vec::new();
+                    let mut pending_t1_boards: Vec<(
+                        StepState,
+                        f32,
+                        f32,
+                        u32,
+                        u16,
+                        [u8; MLGC_REC_BYTES],
+                    )> = Vec::new();
+
+                    let max_plies = if cfg.turn_cap == 0 {
+                        200u32
+                    } else {
+                        u32::from(cfg.turn_cap).saturating_mul(2).saturating_add(8)
+                    };
+
+                    for ply in 0..max_plies {
+                        if ms.winner != 0 {
+                            break;
+                        }
+                        if cfg.secs > 0.0 && start_time.elapsed().as_secs_f64() >= cfg.secs {
+                            break;
+                        }
+                        let ts_cfg = TwoStageConfig {
+                            t1_params: cfg.t1.clone(),
+                            n1_stage1,
+                            n1_stage2,
+                            inflight: cfg.inflight1.max(1),
+                            ev_mode: cfg.ev_mode,
+                            ply3_ebm: cfg.ply3_ebm,
+                            greedy_techline: cfg.greedy_techline,
+                            self_play: true,
+                            mask_explore_dq: cfg.mask_explore_dq,
+                            seed: game_id ^ (u64::from(ply).wrapping_mul(0x517c_c1b7_2722_0a95)),
+                            ..TwoStageConfig::default()
+                        };
+                        let turn_out = Tier1::run_two_stage(
+                            &mut ms,
+                            eval_w.as_ref(),
+                            gen_eval_w.as_ref(),
+                            &ts_cfg,
+                        )?;
+
+                        let base_g1_idx = pending_mlg1.len();
+                        pending_mlg1.extend(turn_out.mlg1_samples);
+                        for mut s2 in turn_out.mlg2_samples {
+                            s2.local_root_idx += base_g1_idx;
+                            pending_mlg2.push(s2);
+                        }
+                        for bd in &turn_out.mlbd_samples {
+                            encode_mlbd_record(game_id, bd, &mut out.mlbd_buf);
+                            out.mlbd_cnt = out.mlbd_cnt.saturating_add(1);
+                        }
+
+                        // Harvest full Stage-2 `t1/` + `t2/` + `t1e/` + 1:1 `MLGC` v1 `.gctx` sidecars
+                        let gctx_by_side = turn_out.stage2_gctx_by_side;
+                        for mut t1_tree in turn_out.board_t1_trees {
+                            if let Some(lat) = t1_tree.nodes[0].lattice.as_mut() {
+                                lat.restore_states();
+                            }
+                            let root_st = t1_tree.nodes[0].state().clone();
+                            let root_flipped_idx = usize::from(root_st.flipped);
+                            let root_gctx = gctx_by_side[root_flipped_idx];
+                            let (root_entry, root_side) = canonical_roster_entry(&root_st);
+                            let root_turn_in = arb_turn_inputs(&root_st.base);
+
+                            // (a) Stage-2 `t1/` (`MSTA v2`, enforcing `root_n >= min_t1_visits`)
+                            let root_n = t1_tree.nodes[0].done_n();
+                            if root_n >= min_t1_visits {
+                                let rn = &t1_tree.nodes[0];
+                                let root_q = if rn.chance_kind == ChanceKind::RootWorld {
+                                    let mut sw = 0u32;
+                                    let mut sq = 0.0f64;
+                                    for &cid in &rn.children {
+                                        if let Some(wq) = world_ply2_q_for_parent(&t1_tree, cid) {
+                                            let wt = t1_tree.nodes[cid as usize]
+                                                .done_n()
+                                                .saturating_sub(1);
+                                            sw += wt;
+                                            sq += f64::from(wt) * wq;
+                                        }
+                                    }
+                                    if sw > 0 {
+                                        (sq / f64::from(sw)) as f32
+                                    } else {
+                                        t1_tree.root_value() as f32
+                                    }
+                                } else {
+                                    t1_tree.root_value() as f32
+                                };
+                                let prior_v = rn.log.first().map_or(root_q, |e| e.1);
+                                pending_t1_boards.push((
+                                    root_st.clone(),
+                                    root_q,
+                                    prior_v,
+                                    root_n,
+                                    root_st.base.state.turn,
+                                    root_gctx,
+                                ));
+                            }
+
+                            // (b) Stage-2 `t2/` (`MLA2 v2` + `.kids` `MLTK` + 1:1 `MLGC`)
+                            if let Some(lat) = t1_tree.nodes[0].lattice.as_ref() {
+                                let turns: Vec<(Key, f32, f32)> = t1_tree.nodes[0]
+                                    .children
+                                    .iter()
+                                    .filter_map(|&c| {
+                                        let ch = &t1_tree.nodes[c as usize];
+                                        (ch.n > 0 && ch.sink != NONE).then(|| {
+                                            (
+                                                lat.nodes[ch.sink as usize].key,
+                                                ch.q_for_parent() as f32,
+                                                ch.n as f32,
+                                            )
+                                        })
+                                    })
+                                    .collect();
+                                if !turns.is_empty() {
+                                    let ridx_t2 = match t2_roster_map.get(&root_entry) {
+                                        Some(&id) => id,
+                                        None => {
+                                            let id = out.t2_rosters.len() as u32;
+                                            out.t2_rosters.push(root_entry);
+                                            t2_roster_map.insert(root_entry, id);
+                                            id
+                                        }
+                                    };
+                                    for ln in &lat.nodes {
+                                        if ln.kind != Kind::Inner || !ln.expanded {
+                                            continue;
+                                        }
+                                        let below: Vec<&(Key, f32, f32)> =
+                                            turns.iter().filter(|t| t.0.includes(&ln.key)).collect();
+                                        let n_sum: f32 = below.iter().map(|t| t.2).sum();
+                                        if below.is_empty() || n_sum < 2.0 {
+                                            continue;
+                                        }
+                                        let q_node = below
+                                            .iter()
+                                            .map(|t| t.1)
+                                            .fold(f32::NEG_INFINITY, f32::max);
+                                        if !q_node.is_finite() {
+                                            continue;
+                                        }
+                                        let mut kids_out: Vec<(u8, u8, f32, f32)> = Vec::new();
+                                        for kd in &ln.kids {
+                                            if kd.dead {
+                                                continue;
+                                            }
+                                            let mut kn = 0.0f32;
+                                            let mut kv = f32::NEG_INFINITY;
+                                            for t in &below {
+                                                if (t.0.mask >> kd.var) & 1 == 1
+                                                    && t.0.get(kd.var as usize) == kd.choice
+                                                {
+                                                    kn += t.2;
+                                                    if t.1 > kv {
+                                                        kv = t.1;
+                                                    }
+                                                }
+                                            }
+                                            let tv = if kv.is_finite() { kv } else { -1.0 };
+                                            kids_out.push((kd.cell, kd.choice, kn, tv));
+                                        }
+                                        if kids_out.is_empty()
+                                            || kids_out.len() > usize::from(u16::MAX)
+                                        {
+                                            continue;
+                                        }
+                                        let nst = ln.state();
+                                        let node_in = arb_node_inputs(nst);
+                                        encode_mla2_record_v2(
+                                            ridx_t2 as u16,
+                                            root_side,
+                                            stage_code(nst.stage),
+                                            T2_SINK_TARGETS,
+                                            kids_out.len() as u16,
+                                            nst.base.turn,
+                                            n_sum,
+                                            q_node,
+                                            &root_turn_in,
+                                            &node_in,
+                                            &mut out.t2_buf,
+                                        );
+                                        for &(cell, slot, kn, tv) in &kids_out {
+                                            let ns = net_slot_for(
+                                                NET_SLOTS_ARB_K104,
+                                                nst.stage,
+                                                slot,
+                                            );
+                                            out.t2_kids_buf.extend_from_slice(&[cell, ns, 0, 0]);
+                                            out.t2_kids_buf.extend_from_slice(&kn.to_le_bytes());
+                                            out.t2_kids_buf.extend_from_slice(&tv.to_le_bytes());
+                                            out.t2_kids_cnt = out.t2_kids_cnt.saturating_add(1);
+                                        }
+                                        out.t2_gctx_buf.extend_from_slice(&root_gctx);
+                                        out.t2_cnt = out.t2_cnt.saturating_add(1);
+                                    }
+                                }
+
+                                // (c) Stage-2 `t1e/` (`MLAE v2`, 1 `MLGC` record per group!)
+                                let nd = &t1_tree.nodes[0];
+                                let pri = t1_tree.priors(0);
+                                let sink_kids: Vec<(usize, u32)> = nd
+                                    .children
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(k, &c)| {
+                                        let ch = &t1_tree.nodes[c as usize];
+                                        (ch.sink != NONE && ch.ne() > 0.0).then_some((k, c))
+                                    })
+                                    .collect();
+                                if sink_kids.len() >= 2 {
+                                    let ridx_t1e = match t1e_roster_map.get(&root_entry) {
+                                        Some(&id) => id,
+                                        None => {
+                                            let id = out.t1e_rosters.len() as u32;
+                                            out.t1e_rosters.push(root_entry);
+                                            t1e_roster_map.insert(root_entry, id);
+                                            id
+                                        }
+                                    };
+                                    let root_ne: f64 = sink_kids
+                                        .iter()
+                                        .map(|&(_, c)| t1_tree.nodes[c as usize].ne())
+                                        .sum();
+                                    encode_mlae_record_v2(
+                                        0,
+                                        root_side,
+                                        ridx_t1e as u16,
+                                        [root_ne as f32, nd.q() as f32, f32::NAN, 1.0],
+                                        &root_turn_in.rscal,
+                                        &root_turn_in.rboard,
+                                        &root_turn_in.rterr,
+                                        &root_turn_in.rreinf,
+                                        &root_turn_in.rspell,
+                                        &root_turn_in.rdur,
+                                        &mut out.t1e_buf,
+                                    );
+                                    out.t1e_rec_cnt = out.t1e_rec_cnt.saturating_add(1);
+                                    for &(k, c) in &sink_kids {
+                                        let ch = &t1_tree.nodes[c as usize];
+                                        let node_in = arb_decl_inputs(&nd.state, ch.state.done());
+                                        let sv = lat.nodes[ch.sink as usize]
+                                            .value
+                                            .unwrap_or(f32::NAN);
+                                        let p_k = pri.get(k).copied().unwrap_or(0.0) as f32;
+                                        encode_mlae_record_v2(
+                                            1,
+                                            root_side,
+                                            ridx_t1e as u16,
+                                            [
+                                                ch.ne() as f32,
+                                                ch.q_for_parent() as f32,
+                                                sv,
+                                                p_k,
+                                            ],
+                                            &node_in.nscal,
+                                            &node_in.nfinal,
+                                            &node_in.nflags,
+                                            &node_in.nreinf,
+                                            &node_in.nspell,
+                                            &node_in.ndur,
+                                            &mut out.t1e_buf,
+                                        );
+                                        out.t1e_rec_cnt = out.t1e_rec_cnt.saturating_add(1);
+                                    }
+                                    out.t1e_gctx_buf.extend_from_slice(&root_gctx);
+                                    out.t1e_groups = out.t1e_groups.saturating_add(1);
+                                }
+                            }
+                        }
+
+                        out.stage1_v_sum += f64::from(turn_out.stage1_gen_v);
+                        out.stage2_v_sum += f64::from(turn_out.stage2_board_v);
+                        out.turns += 1;
+                    }
+
+                    let end_turn = ms.turn;
+                    let winner = ms.winner;
+                    // Emit MLG1 (enforcing visits >= min_t1_visits) + linked MLG2 siblings
+                    let mut emitted_map: Vec<Option<u32>> = vec![None; pending_mlg1.len()];
+                    for (i, s1) in pending_mlg1.iter().enumerate() {
+                        if s1.visits < min_t1_visits {
+                            continue;
+                        }
+                        let oc = if s1.explore_masked || winner == 0 {
+                            -1.0f32
+                        } else if (winner == 1 && s1.mover_side == 0)
+                            || (winner == 2 && s1.mover_side == 1)
+                        {
+                            1.0f32
+                        } else {
+                            0.0f32
+                        };
+                        let global_idx = out.mlg1_cnt;
+                        encode_mlg1_record(game_id, s1, oc, &mut out.mlg1_buf);
+                        out.mlg1_cnt = out.mlg1_cnt.saturating_add(1);
+                        emitted_map[i] = Some(global_idx);
+                        tot_mlg1_ref.fetch_add(1, Relaxed);
+                    }
+                    for s2 in &pending_mlg2 {
+                        if let Some(Some(rid)) = emitted_map.get(s2.local_root_idx) {
+                            encode_mlg2_record(game_id, *rid, s2, &mut out.mlg2_buf);
+                            out.mlg2_cnt = out.mlg2_cnt.saturating_add(1);
+                        }
+                    }
+
+                    // Finalize pending Stage-2 `t1/` records with exact game outcomes + 1:1 `.gctx`
+                    for (st, target, prior, visits, turn_t, gctx) in pending_t1_boards {
+                        let (entry, side) = canonical_roster_entry(&st);
+                        let rid = match t1_roster_map.get(&entry) {
+                            Some(&id) => id,
+                            None => {
+                                let id = out.t1_rosters.len() as u32;
+                                out.t1_rosters.push(entry);
+                                t1_roster_map.insert(entry, id);
+                                id
+                            }
+                        };
+                        let oc = outcome_code(side, winner, turn_t, end_turn);
+                        let ti = arb_turn_inputs(&st.base);
+                        encode_msta_record_v2(
+                            rid as u16,
+                            side,
+                            0,
+                            visits,
+                            turn_t,
+                            oc,
+                            target,
+                            prior,
+                            &ti,
+                            &mut out.t1_buf,
+                        );
+                        out.t1_gctx_buf.extend_from_slice(&gctx);
+                        out.t1_cnt = out.t1_cnt.saturating_add(1);
+                    }
+
+                    out.games += 1;
+                    tot_games_ref.fetch_add(1, Relaxed);
+                }
+                Ok(out)
+            }));
+        }
+        let mut all = Vec::with_capacity(handles.len());
+        for h in handles {
+            all.push(h.join().map_err(|_| anyhow!("generaling worker panicked"))??);
+        }
+        Ok(all)
+    })?;
+
+    // Merge worker chunks into single contiguous chunk_000000.bin files for MLG1/MLG2/MLBD so
+    // MLG2 root_id stays aligned with MLG1 global indices across workers, and emit full Stage-2
+    // `t1/` + `t2/` + `t1e/` + 1:1 `MLGC` v1 `.gctx` sidecars atomically (all 3 or none!).
+    let mut merged_mlg1 = Vec::new();
+    let mut merged_mlg1_cnt = 0u32;
+    let mut merged_mlg2 = Vec::new();
+    let mut merged_mlg2_cnt = 0u32;
+    let mut merged_mlbd = Vec::new();
+    let mut merged_mlbd_cnt = 0u32;
+    let mut total_t1_cnt = 0u32;
+    let mut total_t2_cnt = 0u32;
+    let mut total_t1e_groups = 0u32;
+    let mut s1_sum = 0.0f64;
+    let mut s2_sum = 0.0f64;
+    let mut total_turns = 0u64;
+    let mut done_games = 0u64;
+
+    let any_full_board = worker_results
+        .iter()
+        .any(|wr| wr.t1_cnt > 0 && wr.t2_cnt > 0 && wr.t1e_groups > 0);
+    if any_full_board {
+        create_dir_all(cfg.out.join("t1"))?;
+        create_dir_all(cfg.out.join("t2"))?;
+        create_dir_all(cfg.out.join("t1e"))?;
+        fs_write(cfg.out.join("ARB24"), b"")?;
+    }
+
+    for (w_idx, mut wr) in worker_results.into_iter().enumerate() {
+        let root_offset = merged_mlg1_cnt;
+        merged_mlg1.extend_from_slice(&wr.mlg1_buf);
+        merged_mlg1_cnt = merged_mlg1_cnt.saturating_add(wr.mlg1_cnt);
+        // Shift MLG2 root_id by root_offset
+        for rec in wr.mlg2_buf.chunks_exact_mut(MLG2_REC_BYTES) {
+            let old_rid = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+            let new_rid = old_rid.saturating_add(root_offset);
+            rec[8..12].copy_from_slice(&new_rid.to_le_bytes());
+        }
+        merged_mlg2.extend_from_slice(&wr.mlg2_buf);
+        merged_mlg2_cnt = merged_mlg2_cnt.saturating_add(wr.mlg2_cnt);
+        merged_mlbd.extend_from_slice(&wr.mlbd_buf);
+        merged_mlbd_cnt = merged_mlbd_cnt.saturating_add(wr.mlbd_cnt);
+        s1_sum += wr.stage1_v_sum;
+        s2_sum += wr.stage2_v_sum;
+        total_turns += wr.turns;
+        done_games += wr.games;
+
+        // Strictly all-or-nothing: emit full t1/ + t2/ + t1e/ + 1:1 `.gctx` together (NEVER partial t1/-only!)
+        if wr.t1_cnt > 0 && wr.t2_cnt > 0 && wr.t1e_groups > 0 {
+            let stem_name = format!("chunk_{w_idx}_00000");
+            // 1. t1/ (rosters + gctx before bin)
+            let t1_stem = cfg.out.join("t1").join(&stem_name);
+            let mut rbuf1 = Vec::with_capacity(wr.t1_rosters.len() * MLRS_REC_BYTES);
+            for e in &wr.t1_rosters {
+                rbuf1.extend_from_slice(e);
+            }
+            write_versioned_chunk(
+                &t1_stem.with_extension("rosters"),
+                MLRS_MAGIC,
+                MLRS_VERSION,
+                wr.t1_rosters.len() as u32,
+                MLRS_REC_BYTES,
+                &rbuf1,
+            )?;
+            write_versioned_chunk(
+                &t1_stem.with_extension("gctx"),
+                MLGC_MAGIC,
+                MLGC_VERSION,
+                wr.t1_cnt,
+                MLGC_REC_BYTES,
+                &wr.t1_gctx_buf,
+            )?;
+            write_versioned_chunk(
+                &t1_stem.with_extension("bin"),
+                MSTA_MAGIC,
+                ARB_BIN_VERSION_V2,
+                wr.t1_cnt,
+                MSTA_REC_BYTES_V2,
+                &wr.t1_buf,
+            )?;
+
+            // 2. t2/ (rosters + kids + gctx before bin)
+            let t2_stem = cfg.out.join("t2").join(&stem_name);
+            let mut rbuf2 = Vec::with_capacity(wr.t2_rosters.len() * MLRS_REC_BYTES);
+            for e in &wr.t2_rosters {
+                rbuf2.extend_from_slice(e);
+            }
+            write_versioned_chunk(
+                &t2_stem.with_extension("rosters"),
+                MLRS_MAGIC,
+                MLRS_VERSION,
+                wr.t2_rosters.len() as u32,
+                MLRS_REC_BYTES,
+                &rbuf2,
+            )?;
+            write_versioned_chunk(
+                &t2_stem.with_extension("kids"),
+                b"MLTK",
+                ARB_BIN_VERSION_V2,
+                wr.t2_kids_cnt,
+                T2_KID_BYTES,
+                &wr.t2_kids_buf,
+            )?;
+            write_versioned_chunk(
+                &t2_stem.with_extension("gctx"),
+                MLGC_MAGIC,
+                MLGC_VERSION,
+                wr.t2_cnt,
+                MLGC_REC_BYTES,
+                &wr.t2_gctx_buf,
+            )?;
+            write_versioned_chunk(
+                &t2_stem.with_extension("bin"),
+                MLA2_MAGIC,
+                ARB_BIN_VERSION_V2,
+                wr.t2_cnt,
+                MLA2_REC_BYTES_V2,
+                &wr.t2_buf,
+            )?;
+
+            // 3. t1e/ (rosters + gctx [n_rec == n_groups] before bin)
+            let t1e_stem = cfg.out.join("t1e").join(&stem_name);
+            let mut rbufe = Vec::with_capacity(wr.t1e_rosters.len() * MLRS_REC_BYTES);
+            for e in &wr.t1e_rosters {
+                rbufe.extend_from_slice(e);
+            }
+            write_versioned_chunk(
+                &t1e_stem.with_extension("rosters"),
+                MLRS_MAGIC,
+                MLRS_VERSION,
+                wr.t1e_rosters.len() as u32,
+                MLRS_REC_BYTES,
+                &rbufe,
+            )?;
+            write_versioned_chunk(
+                &t1e_stem.with_extension("gctx"),
+                MLGC_MAGIC,
+                MLGC_VERSION,
+                wr.t1e_groups,
+                MLGC_REC_BYTES,
+                &wr.t1e_gctx_buf,
+            )?;
+            write_versioned_chunk(
+                &t1e_stem.with_extension("bin"),
+                MLAE_MAGIC,
+                ARB_BIN_VERSION_V2,
+                wr.t1e_rec_cnt,
+                MLAE_REC_BYTES_V2,
+                &wr.t1e_buf,
+            )?;
+
+            total_t1_cnt = total_t1_cnt.saturating_add(wr.t1_cnt);
+            total_t2_cnt = total_t2_cnt.saturating_add(wr.t2_cnt);
+            total_t1e_groups = total_t1e_groups.saturating_add(wr.t1e_groups);
+        }
+    }
+
+    write_gen_chunk_bytes(
+        &cfg.out.join("gen_t1/chunk_000000.bin"),
+        MLG1_MAGIC,
+        merged_mlg1_cnt,
+        MLG1_REC_BYTES,
+        &merged_mlg1,
+    )?;
+    write_gen_chunk_bytes(
+        &cfg.out.join("gen_t2/chunk_000000.bin"),
+        MLG2_MAGIC,
+        merged_mlg2_cnt,
+        MLG2_REC_BYTES,
+        &merged_mlg2,
+    )?;
+    write_gen_chunk_bytes(
+        &cfg.out.join("board_ebm/chunk_000000.bin"),
+        MLBD_MAGIC,
+        merged_mlbd_cnt,
+        MLBD_REC_BYTES,
+        &merged_mlbd,
+    )?;
+
+    let el = start_time.elapsed().as_secs_f64();
+    let avg_delta = if total_turns > 0 {
+        (s1_sum - s2_sum) / (total_turns as f64)
+    } else {
+        0.0
+    };
+    let pub_stats = gen_eval
+        .pub_board_cache_stats()
+        .map_or_else(|| "n/a".to_string(), |(h, m, e)| format!("hits={h} miss={m} entries={e}"));
+    let t0_stats = gen_eval
+        .t0_cache_stats()
+        .map_or_else(|| "n/a".to_string(), |(h, m, e)| format!("hits={h} miss={m} entries={e}"));
+    eprintln!(
+        "  {el:.1}s: generaling games {done_games}, turns {total_turns}, boards {nb}, \
+         MLG1 {merged_mlg1_cnt}, MLG2 {merged_mlg2_cnt}, MLBD {merged_mlbd_cnt}, \
+         board t1 {total_t1_cnt} t2 {total_t2_cnt} t1e_grp {total_t1e_groups}, \
+         mean(stage1_gen_v - stage2_board_v)={avg_delta:+.4}, pub_cache=[{pub_stats}], t0_cache=[{t0_stats}]"
+    );
+    Ok(())
+}
+
 pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
+    generate_with_gen_eval(cfg, eval, None)
+}
+
+pub fn generate_with_gen_eval(
+    cfg: &GenConfig,
+    eval: Arc<dyn LatticeEval>,
+    gen_eval: Option<Arc<dyn GeneralingEval>>,
+) -> Result<()> {
+    if cfg.generaling {
+        return generate_generaling(cfg, eval, gen_eval);
+    }
     let finish_fail0 = finish_moves_fail_count();
     let sat_fallback0 = exact_sat_fallback_count();
     ensure!(
@@ -12967,6 +13879,7 @@ mod tests {
         OLD_REC_BYTES_S16, T2_KID_BYTES, T2_REC_BYTES, T2_REC_BYTES_S16, TRACK2_NECRO_MIX,
         VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
     };
+    use crate::cgt::EvMode;
     use crate::game::{
         encode_cell, Minions, MinionsState, LEGACY_STATE_BYTES, MAX_TURNS, PHASE_ATTACK,
         STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3, STATE_BYTES_V5, STATE_BYTES_V6,
@@ -13212,6 +14125,12 @@ mod tests {
             t1_ed_to_t2: false,
             rooted_exclude_ed: false,
             end_dur_mutant: false,
+            generaling: false,
+            num_boards: 1,
+            ev_mode: EvMode::ChainComonotone,
+            split_global: false,
+            greedy_techline: false,
+            ply3_ebm: false,
         }
     }
 
@@ -21198,7 +22117,7 @@ mod spells_wave1_tests {
             let total = multiset_total(&sp.cold.deck_counts)
                 + multiset_total(&sp.cold.hands[0])
                 + multiset_total(&sp.cold.hands[1])
-                + u16::from(sp.cold.offered.is_some()) * 2;
+                + sp.cold.offered.map_or(0u16, |p| p.len() as u16);
             assert_eq!(total, 132);
             // Classic Ghost slot must have Wave-3+ ward + Flood terrain_spawn.
             let has_flood_ward = real
@@ -21212,8 +22131,12 @@ mod spells_wave1_tests {
                     saw_non_wave1 = true;
                 }
             }
-            if let Some((oa, ob)) = sp.cold.offered {
-                if ((oa.bit() | ob.bit()) & !WAVE1_SPELL_MASK) != 0 {
+            if let Some(pool) = sp.cold.offered {
+                if pool
+                    .as_slice()
+                    .iter()
+                    .any(|&s| (s.bit() & !WAVE1_SPELL_MASK) != 0)
+                {
                     saw_non_wave1 = true;
                 }
             }
@@ -21866,7 +22789,7 @@ mod w46_operational_tests {
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::lattice::{ExpandOut, ExpandReq, Lattice, LatticeEval, Rooted, ValueOut, NONE};
     use crate::map::{idx, NUM_CELLS};
-    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::spells::{OfferPool, SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{Stage, StepState};
     use crate::tier1::{T1Params, Tier1};
     use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
@@ -22087,7 +23010,7 @@ mod w46_operational_tests {
             let c = sp.cold_mut();
             c.hands[0][SpellId::Shield.index()] = 1;
             c.hands[0][SpellId::ManaWell.index()] = 1;
-            c.offered = Some((SpellId::Protection, SpellId::Drain));
+            c.offered = Some(OfferPool::from_pair(SpellId::Protection, SpellId::Drain));
         }
         s.spells_enabled = true;
         s.spells = Some(Box::new(sp));
@@ -22200,7 +23123,7 @@ mod w47_card_settlement_t2_tests {
     use crate::lattice::{ExpandOut, Kind, Lattice, NONE};
     use crate::map::{idx, NUM_CELLS};
     use crate::spells::{
-        SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS,
+        OfferPool, SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS,
     };
     use crate::steps::{
         Stage, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
@@ -22264,7 +23187,7 @@ mod w47_card_settlement_t2_tests {
             let c = sp.cold_mut();
             c.hands[0] = [0; NUM_SPELLS];
             c.hands[0][SpellId::Shield.index()] = 1;
-            c.offered = Some((SpellId::ManaWell, SpellId::Drain));
+            c.offered = Some(OfferPool::from_pair(SpellId::ManaWell, SpellId::Drain));
         }
         s.spells_enabled = true;
         s.spells = Some(Box::new(sp));
@@ -23402,7 +24325,7 @@ mod a5_t1_harvest_latgen_tests {
     };
     use crate::lview::{net_slot_for, NET_SLOTS_ARB_K104};
     use crate::map::{idx, NUM_CELLS};
-    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS};
+    use crate::spells::{OfferPool, SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS};
     use crate::steps::{
         Stage, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
         SETTLE_PICK_OFFER_CHOICE,
@@ -23518,7 +24441,7 @@ mod a5_t1_harvest_latgen_tests {
             let c = sp.cold_mut();
             c.hands[0] = [0; NUM_SPELLS];
             c.hands[0][SpellId::Shield.index()] = 1;
-            c.offered = Some((SpellId::ManaWell, SpellId::Drain));
+            c.offered = Some(OfferPool::from_pair(SpellId::ManaWell, SpellId::Drain));
         }
         s.spells_enabled = true;
         s.spells = Some(Box::new(sp));
@@ -24491,5 +25414,127 @@ mod a5_t1_harvest_latgen_tests {
         assert_eq!(ed_only_rec_slice, t2j_ed_rec_slice);
         let parsed_ed_only_kids = parse_mltk(&ed_only_legacy_cs.1);
         assert_eq!(&parsed_ed_only_kids[4..6], &parsed_t2j_kids[0..2]);
+    }
+}
+
+#[cfg(test)]
+mod generaling_chunk_tests {
+    use std::env;
+    use std::fs;
+    use std::path::Path;
+    use std::process;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::latgen::tests::base_cfg;
+    use crate::latgen::{
+        generate_with_gen_eval, ARB_BIN_VERSION_V2, GEN_BIN_VERSION, MLA2_MAGIC,
+        MLA2_REC_BYTES_V2, MLAE_MAGIC, MLAE_REC_BYTES_V2, MLBD_MAGIC, MLBD_REC_BYTES, MLG1_MAGIC,
+        MLG1_REC_BYTES, MLG2_MAGIC, MLG2_REC_BYTES, MSTA_MAGIC, MSTA_REC_BYTES_V2,
+    };
+    use crate::lattice::LatticeEval;
+    use crate::tier1::{DummyBoardEval, DummyGenEval, MLGC_MAGIC, MLGC_REC_BYTES, MLGC_VERSION};
+
+    #[test]
+    fn generaling_mlg1_mlg2_mlbd_binary_layout_and_single_game_smoke() {
+        let dir = env::temp_dir().join(format!(
+            "minions_gen_smoke_{}_{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = base_cfg(dir.clone());
+        cfg.generaling = true;
+        cfg.num_boards = 1;
+        cfg.spells_wave = 6;
+        cfg.workers = 1;
+        cfg.games = 1;
+        cfg.n1 = 24;
+        cfg.turn_cap = 2;
+        cfg.t1_min_visits = 16;
+        cfg.ply3_ebm = true;
+        let eval: Arc<dyn LatticeEval> = Arc::new(DummyBoardEval);
+        generate_with_gen_eval(&cfg, eval, Some(Arc::new(DummyGenEval::default()))).unwrap();
+
+        let p1 = dir.join("gen_t1/chunk_000000.bin");
+        let p2 = dir.join("gen_t2/chunk_000000.bin");
+        let pb = dir.join("board_ebm/chunk_000000.bin");
+        for (p, magic, rec_b) in [
+            (&p1, MLG1_MAGIC, MLG1_REC_BYTES),
+            (&p2, MLG2_MAGIC, MLG2_REC_BYTES),
+            (&pb, MLBD_MAGIC, MLBD_REC_BYTES),
+        ] {
+            let bytes = fs::read(p).expect("chunk file must exist");
+            assert!(bytes.len() >= 16);
+            assert_eq!(&bytes[0..4], magic);
+            let ver = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let cnt = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+            let rb = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            assert_eq!(ver, GEN_BIN_VERSION);
+            assert_eq!(rb, rec_b);
+            assert_eq!(bytes.len(), 16 + cnt * rec_b);
+            assert!(cnt > 0, "expected >= 1 record in {:?}", p);
+        }
+
+        // Verify full Stage-2 `t1/` + `t2/` + `t1e/` + 1:1 `MLGC` v1 `.gctx` sidecars
+        assert!(dir.join("ARB24").exists(), "ARB24 marker must exist alongside full board chunks");
+        let check_gctx = |gctx_path: &Path, expected_n: usize| {
+            let gbytes = fs::read(gctx_path).expect("gctx sidecar must exist");
+            assert!(gbytes.len() >= 16);
+            assert_eq!(&gbytes[0..4], MLGC_MAGIC);
+            let ver = u32::from_le_bytes(gbytes[4..8].try_into().unwrap());
+            let cnt = u32::from_le_bytes(gbytes[8..12].try_into().unwrap()) as usize;
+            let rb = u32::from_le_bytes(gbytes[12..16].try_into().unwrap()) as usize;
+            assert_eq!(ver, MLGC_VERSION);
+            assert_eq!(rb, MLGC_REC_BYTES);
+            assert_eq!(cnt, expected_n, "gctx record count mismatch in {:?}", gctx_path);
+            assert_eq!(gbytes.len(), 16 + cnt * MLGC_REC_BYTES);
+        };
+
+        // t1/ (MSTA v2 + 1:1 gctx)
+        let t1_bytes = fs::read(dir.join("t1/chunk_0_00000.bin")).expect("t1 bin must exist");
+        assert_eq!(&t1_bytes[0..4], MSTA_MAGIC);
+        assert_eq!(u32::from_le_bytes(t1_bytes[4..8].try_into().unwrap()), ARB_BIN_VERSION_V2);
+        let t1_cnt = u32::from_le_bytes(t1_bytes[8..12].try_into().unwrap()) as usize;
+        assert_eq!(u32::from_le_bytes(t1_bytes[12..16].try_into().unwrap()) as usize, MSTA_REC_BYTES_V2);
+        assert!(t1_cnt >= 2, "expected >= 2 turns (both sides) in t1/");
+        // Verify both absolute mover sides (0 and 1) appear across the 2 turns
+        let mut sides_seen = [false; 2];
+        for i in 0..t1_cnt {
+            let side = t1_bytes[16 + i * MSTA_REC_BYTES_V2 + 2] as usize;
+            assert!(side < 2);
+            sides_seen[side] = true;
+        }
+        assert!(sides_seen[0] && sides_seen[1], "expected both side 0 and side 1 in t1/ MSTA records");
+        check_gctx(&dir.join("t1/chunk_0_00000.gctx"), t1_cnt);
+
+        // t2/ (MLA2 v2 + MLTK kids + 1:1 gctx)
+        let t2_bytes = fs::read(dir.join("t2/chunk_0_00000.bin")).expect("t2 bin must exist");
+        assert_eq!(&t2_bytes[0..4], MLA2_MAGIC);
+        assert_eq!(u32::from_le_bytes(t2_bytes[4..8].try_into().unwrap()), ARB_BIN_VERSION_V2);
+        let t2_cnt = u32::from_le_bytes(t2_bytes[8..12].try_into().unwrap()) as usize;
+        assert_eq!(u32::from_le_bytes(t2_bytes[12..16].try_into().unwrap()) as usize, MLA2_REC_BYTES_V2);
+        assert!(t2_cnt > 0, "expected >= 1 record in t2/");
+        assert!(dir.join("t2/chunk_0_00000.kids").exists());
+        check_gctx(&dir.join("t2/chunk_0_00000.gctx"), t2_cnt);
+
+        // t1e/ (MLAE v2 + 1:1 per-group gctx)
+        let t1e_bytes = fs::read(dir.join("t1e/chunk_0_00000.bin")).expect("t1e bin must exist");
+        assert_eq!(&t1e_bytes[0..4], MLAE_MAGIC);
+        assert_eq!(u32::from_le_bytes(t1e_bytes[4..8].try_into().unwrap()), ARB_BIN_VERSION_V2);
+        let t1e_cnt = u32::from_le_bytes(t1e_bytes[8..12].try_into().unwrap()) as usize;
+        assert_eq!(u32::from_le_bytes(t1e_bytes[12..16].try_into().unwrap()) as usize, MLAE_REC_BYTES_V2);
+        let mut t1e_groups = 0usize;
+        for i in 0..t1e_cnt {
+            if t1e_bytes[16 + i * MLAE_REC_BYTES_V2] == 0 {
+                t1e_groups += 1;
+            }
+        }
+        assert!(t1e_groups > 0, "expected >= 1 energy group in t1e/");
+        check_gctx(&dir.join("t1e/chunk_0_00000.gctx"), t1e_groups);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

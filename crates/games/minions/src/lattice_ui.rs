@@ -66,6 +66,7 @@ use serde_json::{from_str as json_from_str, json, to_vec, Map as JsonMap, Value}
 use zstd::stream::decode_all as zstd_decode_all;
 
 use crate::bitboard::{bit, cells};
+use crate::cgt::EvMode;
 #[cfg(test)]
 use crate::game::{encode_cell, ADJ_WINDOW};
 use crate::game::{
@@ -81,6 +82,7 @@ use crate::lview::{D_UNIT_SPELLS_FULL, NET_SLOTS_ARB_K104, N_GLOBAL_SCALARS_S50}
 #[cfg(test)]
 use crate::map::idx;
 use crate::map::{cell_name, cell_x, cell_y, rot, N, NO_CELL, NUM_CELLS};
+use crate::multiboard::B_MAX;
 use crate::pickbench::salt as pick_salt;
 use crate::spells::{
     multiset_total, spell_mask_for_wave, try_spell_mask_for_wave, SpellCat, SpellId,
@@ -136,6 +138,9 @@ pub struct NetMeta {
     pub arb_roster: bool,
     pub arb_folded: bool,
     pub per_side_necro: bool,
+    pub t1_split_global: bool,
+    pub has_gen_core: bool,
+    pub has_board_ebm: bool,
 }
 
 impl NetMeta {
@@ -149,6 +154,9 @@ impl NetMeta {
             arb_roster: ev.arb_roster(),
             arb_folded: ev.arb_folded(),
             per_side_necro: ev.per_side_necro(),
+            t1_split_global: ev.t1_split_global(),
+            has_gen_core: ev.has_gen_core(),
+            has_board_ebm: ev.has_board_ebm(),
         }
     }
 
@@ -174,12 +182,57 @@ impl NetMeta {
             "arb_roster": self.arb_roster,
             "arb_folded": self.arb_folded,
             "per_side_necro": self.per_side_necro,
+            "t1_split_global": self.t1_split_global,
+            "has_gen_core": self.has_gen_core,
+            "has_board_ebm": self.has_board_ebm,
             "spells_capable": self.spells_capable(),
             "full46_capable": self.full46_capable(),
             "dur21": dur21,
             "flags8": flags8,
         })
     }
+}
+
+/// Generaling + Multi-Board UI configuration exposed via `/config` and `serve`/`lattice-ui` CLI flags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeneralingUiConfig {
+    pub generaling: bool,
+    pub num_boards: u8,
+    pub ev_mode: EvMode,
+    pub split_global: bool,
+    pub greedy_techline: bool,
+    pub ply3_ebm: bool,
+    pub gen_net: Option<String>,
+    pub ebm_net: Option<String>,
+}
+
+impl Default for GeneralingUiConfig {
+    fn default() -> Self {
+        Self {
+            generaling: false,
+            num_boards: 1,
+            ev_mode: EvMode::ChainComonotone,
+            split_global: false,
+            greedy_techline: false,
+            ply3_ebm: false,
+            gen_net: None,
+            ebm_net: None,
+        }
+    }
+}
+
+static GENERALING_UI_CFG: Mutex<Option<GeneralingUiConfig>> = Mutex::new(None);
+
+pub fn set_generaling_ui_config(cfg: GeneralingUiConfig) {
+    *GENERALING_UI_CFG.lock().unwrap() = Some(cfg);
+}
+
+pub fn generaling_ui_config() -> GeneralingUiConfig {
+    GENERALING_UI_CFG
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_default()
 }
 
 pub fn set_spells_wave(wave: u8) {
@@ -1069,8 +1122,7 @@ fn format_single_action_label(s: &MinionsState, m: &MinionsMove) -> String {
         MinionsMove::DiscardSpell { spell } => format!("discard {spell}"),
         MinionsMove::PickSpell { idx } => {
             let offered = s.spells.as_deref().and_then(|sp| sp.cold.offered);
-            if let Some((a, b)) = offered {
-                let picked = if idx == 0 { a } else { b };
+            if let Some(picked) = offered.and_then(|pool| pool.get(idx as usize)) {
                 format!("pick_spell {picked}")
             } else {
                 format!("pick_spell {idx}")
@@ -1612,12 +1664,14 @@ fn spell_state_json(state: &MinionsState, reveal: bool) -> Option<Value> {
     };
     let inf_mana = sp.inf_mana || state.necros[me].def.is_inf_mana();
     let final_phase = state.phase == PHASE_SPAWN || state.spawn_locked;
-    let offer_must_pick = final_phase && matches!(c.offered, Some((a, b)) if a != b);
-    let spell_offer = c.offered.map(|(a, b)| {
-        json!([
-            { "id": a as u8, "name": a.name() },
-            { "id": b as u8, "name": b.name() },
-        ])
+    let offer_must_pick = final_phase && c.offered.is_some_and(|p| p.has_distinct());
+    let spell_offer = c.offered.map(|pool| {
+        let arr: Vec<Value> = pool
+            .as_slice()
+            .iter()
+            .map(|&sp| json!({ "id": sp as u8, "name": sp.name() }))
+            .collect();
+        Value::Array(arr)
     });
 
     let mut terrains = Vec::new();
@@ -2687,7 +2741,7 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
                 .spells
                 .as_deref()
                 .and_then(|sp| sp.cold.offered)
-                .map(|(a, b)| if idx == 0 { a } else { b });
+                .and_then(|pool| pool.get(idx as usize));
             json!({
                 "type": "pick_spell",
                 "idx": idx,
@@ -2742,7 +2796,7 @@ fn plan_json_with_eval_opts(
                 && st
                     .spells
                     .as_deref()
-                    .is_some_and(|sp| matches!(sp.cold.offered, Some((a, b)) if a != b))
+                    .is_some_and(|sp| sp.cold.offered.is_some_and(|p| p.has_distinct()))
             {
                 let mv = MinionsMove::PickSpell { idx: 0 };
                 let lbl = format_single_action_label(st, &mv);
@@ -2924,6 +2978,11 @@ fn config_json_with_stats(
     can_bid: bool,
     stats: Option<Value>,
 ) -> Value {
+    let gcfg = generaling_ui_config();
+    let ev_mode_str = match gcfg.ev_mode {
+        EvMode::ChainComonotone => "comonotone",
+        EvMode::FeasBoltzmann => "boltzmann",
+    };
     json!({
         "board_n": N,
         "n1": b.n1,
@@ -2936,6 +2995,14 @@ fn config_json_with_stats(
         "spells_wave": spells_wave(),
         "max_spells_wave": MAX_SPELLS_WAVE,
         "spells_det_k": spells_det_k(),
+        "generaling": gcfg.generaling,
+        "num_boards": gcfg.num_boards,
+        "ev_mode": ev_mode_str,
+        "split_global": gcfg.split_global,
+        "greedy_techline": gcfg.greedy_techline,
+        "ply3_ebm": gcfg.ply3_ebm,
+        "gen_net": gcfg.gen_net,
+        "ebm_net": gcfg.ebm_net,
         "net": net_meta().map(|m| m.to_json()),
         "params": params_json(p),
         "defaults": params_json(defaults),
@@ -3266,7 +3333,7 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
                 && real
                     .spells
                     .as_deref()
-                    .is_some_and(|sp| matches!(sp.cold.offered, Some((a, b)) if a != b));
+                    .is_some_and(|sp| sp.cold.offered.is_some_and(|p| p.has_distinct()));
             let mut resp = json!({
                 "board_n": N,
                 "terminal": terminal,
@@ -3419,6 +3486,43 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
                     "spells_det_k must be in 1..={MAX_SPELLS_DET_K}, got {k}"
                 );
                 set_spells_det_k(k);
+            }
+            if q.contains_key("generaling")
+                || q.contains_key("num_boards")
+                || q.contains_key("ev_mode")
+                || q.contains_key("split_global")
+                || q.contains_key("greedy_techline")
+                || q.contains_key("ply3_ebm")
+            {
+                let mut gcfg = generaling_ui_config();
+                if let Some(v) = q.get("generaling") {
+                    gcfg.generaling = v == "1" || v.eq_ignore_ascii_case("true");
+                }
+                if let Some(v) = q.get("num_boards") {
+                    let nb = v.parse::<u8>().map_err(|e| anyhow!("num_boards: {e}"))?;
+                    ensure!(
+                        (1..=(B_MAX as u8)).contains(&nb),
+                        "num_boards must be in 1..={B_MAX}, got {nb}"
+                    );
+                    gcfg.num_boards = nb;
+                }
+                if let Some(v) = q.get("ev_mode") {
+                    gcfg.ev_mode = match v.to_ascii_lowercase().as_str() {
+                        "comonotone" => EvMode::ChainComonotone,
+                        "boltzmann" => EvMode::FeasBoltzmann,
+                        _ => bail!("ev_mode must be comonotone or boltzmann, got {v}"),
+                    };
+                }
+                if let Some(v) = q.get("split_global") {
+                    gcfg.split_global = v == "1" || v.eq_ignore_ascii_case("true");
+                }
+                if let Some(v) = q.get("greedy_techline") {
+                    gcfg.greedy_techline = v == "1" || v.eq_ignore_ascii_case("true");
+                }
+                if let Some(v) = q.get("ply3_ebm") {
+                    gcfg.ply3_ebm = v == "1" || v.eq_ignore_ascii_case("true");
+                }
+                set_generaling_ui_config(gcfg);
             }
             if set {
                 *BUDGET.lock().unwrap() = Some(b);
@@ -4899,7 +5003,8 @@ mod spell_ui_tests {
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SPAWN};
     use crate::map::{cell_name, idx, N, NUM_CELLS};
     use crate::spells::{
-        SpellId, SpellState, FULL_46_SPELL_MASK, MAX_SPELLS_WAVE, NUM_SPELLS, SPELL_META,
+        OfferPool, SpellId, SpellState, FULL_46_SPELL_MASK, MAX_SPELLS_WAVE, NUM_SPELLS,
+        SPELL_META,
     };
     use crate::tier1::{ChanceKind, T1Params};
     use crate::tree_save::{hex, unhex};
@@ -5138,7 +5243,7 @@ mod spell_ui_tests {
             cold.hands[0][SpellId::ManaWell.index()] = 1;
             cold.hands[1][SpellId::Fester.index()] = 2;
             cold.pub_spent[SpellId::Shield.index()] = 3;
-            cold.offered = Some((SpellId::Shield, SpellId::Stumble));
+            cold.offered = Some(OfferPool::from_pair(SpellId::Shield, SpellId::Stumble));
         }
         s.spells_enabled = true;
         s.spells = Some(Box::new(sp));
@@ -5217,7 +5322,7 @@ mod spell_ui_tests {
             cold.hands[0][SpellId::Shield.index()] = 1;
             cold.hands[0][SpellId::Firestorm.index()] = 1;
             cold.hands[0][SpellId::Terraform.index()] = 1;
-            cold.offered = Some((SpellId::Shield, SpellId::Stumble));
+            cold.offered = Some(OfferPool::from_pair(SpellId::Shield, SpellId::Stumble));
         }
         s.spells_enabled = true;
         s.spells = Some(Box::new(sp));
@@ -5457,6 +5562,9 @@ mod spell_ui_tests {
             arb_roster: true,
             arb_folded: true,
             per_side_necro: true,
+            t1_split_global: false,
+            has_gen_core: false,
+            has_board_ebm: false,
         }
         .to_json();
         assert_eq!(legacy["spells_capable"], json!(false));
@@ -5473,6 +5581,9 @@ mod spell_ui_tests {
             arb_roster: true,
             arb_folded: true,
             per_side_necro: true,
+            t1_split_global: false,
+            has_gen_core: false,
+            has_board_ebm: false,
         }
         .to_json();
         assert_eq!(wave1["spells_capable"], json!(true));
@@ -5489,6 +5600,9 @@ mod spell_ui_tests {
             arb_roster: true,
             arb_folded: true,
             per_side_necro: true,
+            t1_split_global: false,
+            has_gen_core: false,
+            has_board_ebm: false,
         }
         .to_json();
         assert_eq!(full46["spells_capable"], json!(true));

@@ -1749,7 +1749,7 @@ fn try_solve_direct_inner_uncached(
     // Wave 43: deferred start-of-turn 1-of-2 offer handling (0 extra work when `<= 1` card touches
     // combat/disp/terrain; exact 2-way branch check only when both distinct offers touch).
     if let Some(sp) = base.spells.as_deref() {
-        if let Some((oa, ob)) = sp.cold.offered {
+        if let Some(pool) = sp.cold.offered {
             let active = sp.cold.active_mask;
             let has_terrain = !in_terrain_solve() && base.has_any_terrain_or_blockade();
             let touches = |s: SpellId| -> bool {
@@ -1761,8 +1761,18 @@ fn try_solve_direct_inner_uncached(
                     || s == SpellId::Repeat
                     || (has_terrain && (14..=19).contains(&s.index()))
             };
-            let ta = touches(oa);
-            let tb = oa != ob && touches(ob);
+            let canon = pool.canon_mask();
+            let mut touch_mask = 0u32;
+            let mut cm = canon;
+            while cm != 0 {
+                let i = cm.trailing_zeros() as usize;
+                cm &= cm - 1;
+                if let Some(s) = pool.get(i) {
+                    if touches(s) {
+                        touch_mask |= 1u32 << i;
+                    }
+                }
+            }
             let run_branch = |pick_idx: u8| -> DirectInnerOutcome {
                 let mut sb = base.clone();
                 sb.apply_in_place(&MinionsMove::PickSpell { idx: pick_idx });
@@ -1790,32 +1800,39 @@ fn try_solve_direct_inner_uncached(
                     other => other,
                 }
             };
-            if ta && tb {
-                let ra = run_branch(0);
-                if matches!(ra, DirectInnerOutcome::Witness(..)) {
-                    return ra;
+            if touch_mask == 0 {
+                return run_branch(0);
+            }
+            if touch_mask.count_ones() == 1 {
+                return run_branch(touch_mask.trailing_zeros() as u8);
+            }
+            let mut acc: Option<DirectInnerOutcome> = None;
+            let mut tm = touch_mask;
+            while tm != 0 {
+                let idx = tm.trailing_zeros() as u8;
+                tm &= tm - 1;
+                let res = run_branch(idx);
+                if matches!(res, DirectInnerOutcome::Witness(..)) {
+                    return res;
                 }
-                let rb = run_branch(1);
-                if matches!(rb, DirectInnerOutcome::Witness(..)) {
-                    return rb;
-                }
-                return match (ra, rb) {
-                    (DirectInnerOutcome::RefutedFull(ca), DirectInnerOutcome::RefutedFull(cb)) => {
-                        DirectInnerOutcome::RefutedFull(union_fix_cores(ca, cb))
-                    }
+                acc = Some(match (acc, res) {
+                    (None, r) => r,
                     (
-                        DirectInnerOutcome::RefutedFull(ca)
-                        | DirectInnerOutcome::RefutedStaticZeroDisp(ca),
+                        Some(DirectInnerOutcome::RefutedFull(ca)),
+                        DirectInnerOutcome::RefutedFull(cb),
+                    ) => DirectInnerOutcome::RefutedFull(union_fix_cores(ca, cb)),
+                    (
+                        Some(
+                            DirectInnerOutcome::RefutedFull(ca)
+                            | DirectInnerOutcome::RefutedStaticZeroDisp(ca),
+                        ),
                         DirectInnerOutcome::RefutedFull(cb)
                         | DirectInnerOutcome::RefutedStaticZeroDisp(cb),
                     ) => DirectInnerOutcome::RefutedStaticZeroDisp(union_fix_cores(ca, cb)),
                     _ => DirectInnerOutcome::EscalateToSat,
-                };
+                });
             }
-            if !ta && tb {
-                return run_branch(1);
-            }
-            return run_branch(0);
+            return acc.unwrap_or(DirectInnerOutcome::EscalateToSat);
         }
     }
     try_solve_direct_inner_uncached_no_offer(

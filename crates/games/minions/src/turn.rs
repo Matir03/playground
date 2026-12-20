@@ -89,9 +89,9 @@ use crate::sat::{
 };
 use crate::spells::{
     compat_offer_pick_idx, DurCast, EnemyDisp, PhiEval, SpellId, SpellTurnSpec, TerrainOp,
-    MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS, NUM_SPELLS, OFFER_MASK_A, OFFER_MASK_B, OFFER_MASK_BOTH,
-    SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1, SPELL_TURN_SPEC_BYTES_W2, TERRAIN_OP_NATIVE,
-    TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
+    MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS, NUM_SPELLS, SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1,
+    SPELL_TURN_SPEC_BYTES_W2, TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
+    TERRAIN_OP_TERRAFORM,
 };
 use crate::steps::{combat_core_masks, turn_actions};
 use crate::terrain_solve::{
@@ -1994,13 +1994,9 @@ fn replay_sat_order(
                     .is_some_and(|st_sp| st_sp.cold.hands[0][SpellId::ManaWell.index()] == 0)
         });
         let eff_pick = if let Some(idx) = pick_idx_override {
-            offered.map(|(oa, ob)| if oa == ob { 0 } else { idx })
+            offered.map(|pool| pool.canon_idx(idx))
         } else if need_mw_pick {
-            match offered {
-                Some((SpellId::ManaWell, _)) => Some(0),
-                Some((_, SpellId::ManaWell)) => Some(1),
-                _ => None,
-            }
+            offered.and_then(|pool| pool.first_alive_slot_for(SpellId::ManaWell, pool.canon_mask()))
         } else {
             None
         };
@@ -2211,22 +2207,21 @@ fn realize_combat_with_spells_sat(
             .or_else(|| pareto.first());
         if let Some(plan) = chosen {
             let offered = base.spells.as_deref().and_then(|sp| sp.cold.offered);
-            let pick_idx = if (spec.spells.pick_offer == 1 || spec.spells.pick_offer == 2)
-                && offered.is_some()
-            {
-                let (oa, ob) = offered.unwrap();
-                Some(if oa == ob { 0 } else { spec.spells.pick_offer - 1 })
-            } else if plan.offer_alive == OFFER_MASK_A || plan.offer_alive == OFFER_MASK_B {
+            let pick_idx = if let Some(pool) = offered.filter(|p| {
+                spec.spells.pick_offer >= 1 && (spec.spells.pick_offer as usize) <= p.len()
+            }) {
+                Some(pool.canon_idx(spec.spells.pick_offer - 1))
+            } else if plan.offer_alive.count_ones() == 1 {
                 compat_offer_pick_idx(offered, plan.offer_alive)
             } else {
                 None
             };
             if let Some((s, acts)) =
                 replay_sat_order(base, &plan.actions, Some(&spec.spells), pick_idx).or_else(|| {
-                    // W43A-R1: `0b11` collateral mana-debt plans need Move-#0 `PickSpell` for
+                    // W43A-R1: multi-slot collateral mana-debt plans need Move-#0 `PickSpell` for
                     // `+1` hand-size headroom when unpicked replay fails `can_cast_spell`.
                     if pick_idx.is_none()
-                        && plan.offer_alive == OFFER_MASK_BOTH
+                        && plan.offer_alive.count_ones() > 1
                         && offered.is_some()
                     {
                         replay_sat_order(
@@ -3104,13 +3099,14 @@ fn realize_combat_with_cspell_with_mask(
     let cs_ops = spec.spells.cs_terrain_ops_slice();
     let pick_mv = if base.spells_enabled
         && !base.necro_pick_pending[0]
-        && (spec.spells.pick_offer == 1 || spec.spells.pick_offer == 2)
+        && spec.spells.pick_offer >= 1
     {
         base.spells
             .as_deref()
             .and_then(|sp| sp.cold.offered)
-            .map(|(oa, ob)| MinionsMove::PickSpell {
-                idx: if oa == ob { 0 } else { spec.spells.pick_offer - 1 },
+            .filter(|pool| (spec.spells.pick_offer as usize) <= pool.len())
+            .map(|pool| MinionsMove::PickSpell {
+                idx: pool.canon_idx(spec.spells.pick_offer - 1),
             })
     } else {
         None
@@ -4217,18 +4213,20 @@ fn try_pcb_combat_pareto_recovery(
             }
             tried[pi] = true;
             let offered_base = base.spells.as_deref().and_then(|sp| sp.cold.offered);
-            let pick_idx = if spec.spells.pick_offer == 1 || spec.spells.pick_offer == 2 {
-                offered_base.map(|(oa, ob)| if oa == ob { 0 } else { spec.spells.pick_offer - 1 })
-            } else if p.offer_alive == OFFER_MASK_A || p.offer_alive == OFFER_MASK_B {
+            let pick_idx = if let Some(pool) = offered_base.filter(|p| {
+                spec.spells.pick_offer >= 1 && (spec.spells.pick_offer as usize) <= p.len()
+            }) {
+                Some(pool.canon_idx(spec.spells.pick_offer - 1))
+            } else if p.offer_alive.count_ones() == 1 {
                 compat_offer_pick_idx(offered_base, p.offer_alive)
             } else {
                 None
             };
             let Some((s_after, combat_acts)) =
                 replay_sat_order(base, &p.actions, Some(&spec.spells), pick_idx).or_else(|| {
-                    // W43A-R1: retry with `PickSpell(0)` on `0b11` mana-debt collateral plans.
+                    // W43A-R1: retry with `PickSpell` on multi-slot mana-debt collateral plans.
                     if pick_idx.is_none()
-                        && p.offer_alive == OFFER_MASK_BOTH
+                        && p.offer_alive.count_ones() > 1
                         && offered_base.is_some()
                     {
                         replay_sat_order(
@@ -4347,13 +4345,15 @@ fn realize_pcb_turn_with_masks(
     // Preserve the pre-`PickSpell` `(combat_mask, committed_combat_dests)` so `StepState` and
     // `realize_pcb_turn` agree 100% on `combat_units_alive` even when the passed offered card was
     // `Cleave`/Cat-2a/`ManaWell`.
-    if base.spells_enabled
-        && !base.necro_pick_pending[0]
-        && (spec.spells.pick_offer == 1 || spec.spells.pick_offer == 2)
-    {
-        if let Some((oa, ob)) = base.spells.as_deref().and_then(|sp| sp.cold.offered) {
+    if base.spells_enabled && !base.necro_pick_pending[0] && spec.spells.pick_offer >= 1 {
+        if let Some(pool) = base
+            .spells
+            .as_deref()
+            .and_then(|sp| sp.cold.offered)
+            .filter(|p| (spec.spells.pick_offer as usize) <= p.len())
+        {
             let mv = MinionsMove::PickSpell {
-                idx: if oa == ob { 0 } else { spec.spells.pick_offer - 1 },
+                idx: pool.canon_idx(spec.spells.pick_offer - 1),
             };
             if !Minions::is_legal(base, &mv) {
                 return Err("illegal start-of-turn PickSpell");
@@ -4567,9 +4567,14 @@ fn realize_canonical_into(
     // whenever `spec.spells.pick_offer` is explicitly `1` or `2` (never blindly picking under
     // `stop_at_spawn` or mid-turn Necro-kill specs where `pick_offer == 0`).
     let mut picked_offer = 0u8;
-    if s.spells_enabled && (spec.spells.pick_offer == 1 || spec.spells.pick_offer == 2) {
-        if let Some((oa, ob)) = s.spells.as_deref().and_then(|sp| sp.cold.offered) {
-            let idx = if oa == ob { 0 } else { spec.spells.pick_offer - 1 };
+    if s.spells_enabled && spec.spells.pick_offer >= 1 {
+        if let Some(pool) = s
+            .spells
+            .as_deref()
+            .and_then(|sp| sp.cold.offered)
+            .filter(|p| (spec.spells.pick_offer as usize) <= p.len())
+        {
+            let idx = pool.canon_idx(spec.spells.pick_offer - 1);
             let mv = MinionsMove::PickSpell { idx };
             if Minions::is_legal(&s, &mv) {
                 s.apply_in_place(&mv);
@@ -6706,7 +6711,7 @@ mod arb_turn_tests {
     use crate::bitboard::bit;
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NEIGHBORS, NO_CELL, NUM_CELLS};
-    use crate::spells::{DurCast, SpellId, WAVE1_SPELL_MASK};
+    use crate::spells::{DurCast, OfferPool, SpellId, WAVE1_SPELL_MASK};
     use crate::units::{
         Attack,
         asym4_kw_vs_rg_roster, NecroSpec, Unit, UnitDef, UnitTable, CAT_SORCERER, CAT_WIGHT,
@@ -7109,7 +7114,7 @@ mod arb_turn_tests {
             c.hands[0][SpellId::Protection.index()] = 1;
             c.hands[0][SpellId::Weaken.index()] = 1;
             c.hands[0][SpellId::Nerf.index()] = 1;
-            c.offered = Some((SpellId::Drain, SpellId::Shackle));
+            c.offered = Some(OfferPool::from_pair(SpellId::Drain, SpellId::Shackle));
         }
 
         // Insert durations in suboptimal order (Shield before Protection, Weaken before Nerf):
@@ -7233,8 +7238,8 @@ mod pcb_turn_tests {
     use crate::map::{idx, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::pcb::{CAT3_REPO, CAT3_RETREAT};
     use crate::spells::{
-        DurCast, SpellId, SpellState, TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
-        TERRAIN_OP_TERRAFORM, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
+        DurCast, OfferPool, SpellId, SpellState, TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE,
+        TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
     };
     use crate::units::{TerrainKind, Unit, UnitDef, UnitTable, NUM_BUYABLE};
 
@@ -7309,7 +7314,7 @@ mod pcb_turn_tests {
             c.hands[0][SpellId::Shield.index()] += 1;
             c.deck_counts[SpellId::Reposition.index()] -= 1;
             c.deck_counts[SpellId::Drain.index()] -= 1;
-            c.offered = Some((SpellId::Reposition, SpellId::Drain));
+            c.offered = Some(OfferPool::from_pair(SpellId::Reposition, SpellId::Drain));
         }
         s.spells = Some(Box::new(sp));
 

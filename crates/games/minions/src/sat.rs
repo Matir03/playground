@@ -55,9 +55,9 @@ use crate::direct_spell_dp::{
 use crate::game::{Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MAX_CYCLE, MOVED};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::spells::{
-    canonicalize_repeat_bounced, compat_offer_pick_idx, init_offer_alive, CombatSpellPlan,
-    SpellId, UnitDur, CAT1_SPELL_MASK, CAT2A_SPELL_MASK, NUM_SPELLS, OFFER_MASK_A, OFFER_MASK_B,
-    OFFER_MASK_NONE, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
+    canonicalize_repeat_bounced, compat_offer_pick_idx, init_offer_alive, offer_slot_bit,
+    CombatSpellPlan, SmallVec4, SpellId, UnitDur, CAT1_SPELL_MASK, CAT2A_SPELL_MASK, NUM_SPELLS,
+    OFFER_MASK_A, OFFER_MASK_B, OFFER_MASK_NONE, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
 };
 use crate::steps::{Stage, StepState};
 use crate::terrain_solve::{active_terrain_root_tag, in_terrain_solve};
@@ -559,35 +559,50 @@ pub(crate) fn combat_spell_hand_key(base: &MinionsState) -> u128 {
     let mut role_a = 0xFFu8;
     let mut role_b = 0xFFu8;
     let mut offer_extra_h = 0i32;
-    if let Some((oa, ob)) = sp.cold.offered {
-        offer_extra_h = 1;
-        if oa == ob {
-            if (active & oa.bit()) != 0 {
-                if let Some(pos) = IDS.iter().position(|&id| id == oa.index()) {
-                    counts[pos] = counts[pos].saturating_add(1);
-                } else if oa == SpellId::Repeat {
-                    counts[11] = counts[11].saturating_add(1).min(2);
-                } else if oa == SpellId::ManaWell && !base_inf {
-                    has_mw_mode = true;
+    let mut extra_offer_roles: SmallVec4<(u8, u8)> = SmallVec4::new();
+    let mut extra_offer_len = 0u8;
+    if let Some(pool) = sp.cold.offered {
+        if !pool.is_empty() {
+            offer_extra_h = 1;
+            if pool.all_same() {
+                let oa = pool.cards[0];
+                if (active & oa.bit()) != 0 {
+                    if let Some(pos) = IDS.iter().position(|&id| id == oa.index()) {
+                        counts[pos] = counts[pos].saturating_add(1);
+                    } else if oa == SpellId::Repeat {
+                        counts[11] = counts[11].saturating_add(1).min(2);
+                    } else if oa == SpellId::ManaWell && !base_inf {
+                        has_mw_mode = true;
+                    }
+                }
+            } else {
+                let role_of = |s: SpellId| -> u8 {
+                    if (active & s.bit()) == 0 {
+                        return 0xFE;
+                    }
+                    if IDS.contains(&s.index()) {
+                        s as u8
+                    } else if s == SpellId::Repeat && counts[11] < 2 {
+                        s as u8
+                    } else if s == SpellId::ManaWell && !base_inf && !has_mw_mode {
+                        s as u8
+                    } else {
+                        0xFE
+                    }
+                };
+                if pool.len() == 2 {
+                    role_a = role_of(pool.cards[0]);
+                    role_b = role_of(pool.cards[1]);
+                } else {
+                    extra_offer_len = pool.len() as u8;
+                    for (slot_i, &card) in pool.as_slice().iter().enumerate() {
+                        let r = role_of(card);
+                        if r != 0xFE {
+                            extra_offer_roles.push((slot_i as u8, r));
+                        }
+                    }
                 }
             }
-        } else {
-            let role_of = |s: SpellId| -> u8 {
-                if (active & s.bit()) == 0 {
-                    return 0xFE;
-                }
-                if IDS.contains(&s.index()) {
-                    s as u8
-                } else if s == SpellId::Repeat && counts[11] < 2 {
-                    s as u8
-                } else if s == SpellId::ManaWell && !base_inf && !has_mw_mode {
-                    s as u8
-                } else {
-                    0xFE
-                }
-            };
-            role_a = role_of(oa);
-            role_b = role_of(ob);
         }
     }
     h.write(&counts);
@@ -600,6 +615,12 @@ pub(crate) fn combat_spell_hand_key(base: &MinionsState) -> u128 {
         | (u64::from(role_a) << 24)
         | (u64::from(role_b) << 32);
     h.mix(meta);
+    if extra_offer_len > 2 {
+        h.mix(u64::from(extra_offer_len) | (0x0FFE_u64 << 48));
+        for &(slot_i, role) in extra_offer_roles.as_slice() {
+            h.mix(u64::from(slot_i) | (u64::from(role) << 8) | (0x5A70_u64 << 48));
+        }
+    }
     h.finish128()
 }
 
@@ -1505,8 +1526,17 @@ pub fn has_combat_spells(base: &MinionsState) -> bool {
     };
     match sp.cold.offered {
         None => check_branch(None),
-        Some((a, b)) if a == b => check_branch(Some(a)),
-        Some((a, b)) => check_branch(Some(a)) || check_branch(Some(b)),
+        Some(pool) => {
+            let mut m = pool.canon_mask();
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if check_branch(Some(pool.cards[i])) {
+                    return true;
+                }
+            }
+            false
+        }
     }
 }
 
@@ -1537,12 +1567,12 @@ fn small_affordable_combat_spell_types(base: &MinionsState) -> Option<([u8; 3], 
     }
     // Wave 43: bail out to SAT whenever an active offer touches combat/disp/meta spells (`0..=13`,
     // `Repeat`, `ManaWell`) so Step-0d single-spell hand restriction never drops offered cards.
-    if let Some((oa, ob)) = sp.cold.offered {
+    if let Some(pool) = sp.cold.offered {
         let touches_combat_or_meta = |s: SpellId| -> bool {
             (sp.cold.active_mask & s.bit()) != 0
                 && (s.index() <= 13 || s == SpellId::Repeat || s == SpellId::ManaWell)
         };
-        if touches_combat_or_meta(oa) || touches_combat_or_meta(ob) {
+        if pool.as_slice().iter().any(|&c| touches_combat_or_meta(c)) {
             return None;
         }
     }
@@ -1652,8 +1682,17 @@ pub fn has_disp_spells(base: &MinionsState) -> bool {
     };
     match sp.cold.offered {
         None => check_branch(None),
-        Some((a, b)) if a == b => check_branch(Some(a)),
-        Some((a, b)) => check_branch(Some(a)) || check_branch(Some(b)),
+        Some(pool) => {
+            let mut m = pool.canon_mask();
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if check_branch(Some(pool.cards[i])) {
+                    return true;
+                }
+            }
+            false
+        }
     }
 }
 
@@ -1942,9 +1981,14 @@ struct EnemySpellEnc {
 /// Optional Wave 4/5/6 spell-combat encoding state (allocated ONLY for `TurnSat::new_with_spells`).
 struct SpellEnc {
     use_mw: i32,
-    /// Wave-43 single boolean offer switch (`false => pick A`, `true => pick B`; `0` when no
-    /// distinct SAT-relevant offer pair exists).
+    /// Fast single-var offer switch when `pool.len() == 2` (`false => slot 0`, `true => slot 1`;
+    /// `0` when `pool.len() != 2` or no distinct SAT-relevant offer exists).
     pick_b: i32,
+    /// Generalized `N`-offer slot literals `(slot_idx, canon_slot_idx, lit)` for `pool.len() > 2`
+    /// (empty in the `n == 2` fast path or when no SAT-relevant offer switch exists).
+    offer_lits: SmallVec4<(u8, u8, i32)>,
+    /// Canonical alive bitmask `pool.canon_mask()` of the offer row when an offer switch exists (`0` otherwise).
+    offer_canon_mask: u32,
     any_spell: i32,
     used_cat1: [Vec<i32>; 8],
     used_wc: Vec<i32>,
@@ -2457,6 +2501,9 @@ impl TurnSat {
         let mut hand_mw_base = 0u8;
         let mut offer_sat_a: Option<SpellId> = None;
         let mut offer_sat_b: Option<SpellId> = None;
+        let mut offer_sat_slots: SmallVec4<(u8, u8, SpellId)> = SmallVec4::new();
+        let mut offer_canon_mask: u32 = 0;
+        let mut offer_pool_len: usize = 0;
         let mut has_sat_offer_switch = false;
         let base_inf = base.side_has_inf_mana(0);
         let mut m0 = 0i32;
@@ -2486,46 +2533,68 @@ impl TurnSat {
                     hand_mw_base = hand[SpellId::ManaWell.index()];
                 }
                 m0 = i32::from(sp.mana);
-                h0 = i32::from(sp.cold.hand_size(0)) + i32::from(sp.cold.offered.is_some());
-                if let Some((oa, ob)) = sp.cold.offered {
-                    if oa == ob {
-                        if (active & oa.bit()) != 0 {
-                            let oi = oa.index();
-                            if oi < 8 {
-                                hand_cat1_base[oi] = hand_cat1_base[oi].saturating_add(1);
-                            } else if oa == SpellId::WildCard {
-                                hand_wc_base = hand_wc_base.saturating_add(1);
-                            } else if oa == SpellId::Trap {
-                                hand_trap_base = hand_trap_base.saturating_add(1);
-                            } else if oa == SpellId::ImpendingDoom {
-                                hand_doom_base = hand_doom_base.saturating_add(1);
-                            } else if oa == SpellId::Repeat {
-                                hand_rep_base = hand_rep_base.saturating_add(1).min(2);
-                            } else if oa == SpellId::ManaWell {
-                                hand_mw_base = hand_mw_base.saturating_add(1);
+                h0 = i32::from(sp.cold.hand_size(0))
+                    + i32::from(sp.cold.offered.is_some_and(|p| !p.is_empty()));
+                if let Some(pool) = sp.cold.offered {
+                    if !pool.is_empty() {
+                        if pool.all_same() {
+                            let oa = pool.cards[0];
+                            if (active & oa.bit()) != 0 {
+                                let oi = oa.index();
+                                if oi < 8 {
+                                    hand_cat1_base[oi] = hand_cat1_base[oi].saturating_add(1);
+                                } else if oa == SpellId::WildCard {
+                                    hand_wc_base = hand_wc_base.saturating_add(1);
+                                } else if oa == SpellId::Trap {
+                                    hand_trap_base = hand_trap_base.saturating_add(1);
+                                } else if oa == SpellId::ImpendingDoom {
+                                    hand_doom_base = hand_doom_base.saturating_add(1);
+                                } else if oa == SpellId::Repeat {
+                                    hand_rep_base = hand_rep_base.saturating_add(1).min(2);
+                                } else if oa == SpellId::ManaWell {
+                                    hand_mw_base = hand_mw_base.saturating_add(1);
+                                }
+                            }
+                        } else {
+                            let sat_relevant = |s: SpellId| -> Option<SpellId> {
+                                if (active & s.bit()) == 0 {
+                                    return None;
+                                }
+                                if s.index() < 8
+                                    || matches!(
+                                        s,
+                                        SpellId::WildCard | SpellId::Trap | SpellId::ImpendingDoom
+                                    )
+                                    || (s == SpellId::Repeat && hand_rep_base < 2)
+                                    || (s == SpellId::ManaWell && !base_inf && hand_mw_base == 0)
+                                {
+                                    Some(s)
+                                } else {
+                                    None
+                                }
+                            };
+                            offer_pool_len = pool.len();
+                            if pool.len() == 2 {
+                                offer_sat_a = sat_relevant(pool.cards[0]);
+                                offer_sat_b = sat_relevant(pool.cards[1]);
+                                has_sat_offer_switch =
+                                    offer_sat_a.is_some() || offer_sat_b.is_some();
+                                if has_sat_offer_switch {
+                                    offer_canon_mask = pool.canon_mask();
+                                }
+                            } else {
+                                for (slot_i, &card) in pool.as_slice().iter().enumerate() {
+                                    if let Some(rel) = sat_relevant(card) {
+                                        let ci = pool.canon_idx(slot_i as u8);
+                                        offer_sat_slots.push((slot_i as u8, ci, rel));
+                                    }
+                                }
+                                has_sat_offer_switch = !offer_sat_slots.is_empty();
+                                if has_sat_offer_switch {
+                                    offer_canon_mask = pool.canon_mask();
+                                }
                             }
                         }
-                    } else {
-                        let sat_relevant = |s: SpellId| -> Option<SpellId> {
-                            if (active & s.bit()) == 0 {
-                                return None;
-                            }
-                            if s.index() < 8
-                                || matches!(
-                                    s,
-                                    SpellId::WildCard | SpellId::Trap | SpellId::ImpendingDoom
-                                )
-                                || (s == SpellId::Repeat && hand_rep_base < 2)
-                                || (s == SpellId::ManaWell && !base_inf && hand_mw_base == 0)
-                            {
-                                Some(s)
-                            } else {
-                                None
-                            }
-                        };
-                        offer_sat_a = sat_relevant(oa);
-                        offer_sat_b = sat_relevant(ob);
-                        has_sat_offer_switch = offer_sat_a.is_some() || offer_sat_b.is_some();
                     }
                 }
             }
@@ -2536,23 +2605,35 @@ impl TurnSat {
         let mut hand_doom = hand_doom_base;
         let mut hand_rep = hand_rep_base;
         let mut hand_mw = hand_mw_base;
-        for opt_s in [offer_sat_a, offer_sat_b] {
-            if let Some(s) = opt_s {
-                let si = s.index();
-                if si < 8 {
-                    hand_cat1[si] = hand_cat1[si].saturating_add(1);
-                } else if s == SpellId::WildCard {
-                    hand_wc = hand_wc.saturating_add(1);
-                } else if s == SpellId::Trap {
-                    hand_trap = hand_trap.saturating_add(1);
-                } else if s == SpellId::ImpendingDoom {
-                    hand_doom = hand_doom.saturating_add(1);
-                } else if s == SpellId::Repeat {
-                    hand_rep = hand_rep.saturating_add(1).min(2);
-                } else if s == SpellId::ManaWell {
-                    hand_mw = hand_mw.saturating_add(1);
-                }
+        let mut added_offer_spell_mask = 0u64;
+        let mut add_offer_sat_spell = |s: SpellId| {
+            if (added_offer_spell_mask & s.bit()) != 0 {
+                return;
             }
+            added_offer_spell_mask |= s.bit();
+            let si = s.index();
+            if si < 8 {
+                hand_cat1[si] = hand_cat1[si].saturating_add(1);
+            } else if s == SpellId::WildCard {
+                hand_wc = hand_wc.saturating_add(1);
+            } else if s == SpellId::Trap {
+                hand_trap = hand_trap.saturating_add(1);
+            } else if s == SpellId::ImpendingDoom {
+                hand_doom = hand_doom.saturating_add(1);
+            } else if s == SpellId::Repeat {
+                hand_rep = hand_rep.saturating_add(1).min(2);
+            } else if s == SpellId::ManaWell {
+                hand_mw = hand_mw.saturating_add(1);
+            }
+        };
+        if let Some(s) = offer_sat_a {
+            add_offer_sat_spell(s);
+        }
+        if let Some(s) = offer_sat_b {
+            add_offer_sat_spell(s);
+        }
+        for &(_, _, s) in offer_sat_slots.as_slice() {
+            add_offer_sat_spell(s);
         }
         let rep_cap = hand_rep as usize;
         let cap_for = |h: u8, repeatable: bool| -> usize {
@@ -2567,7 +2648,11 @@ impl TurnSat {
         let sum_b3_base: usize = (4..8).map(|s| hand_cat1_base[s] as usize).sum();
         let offer_b3: usize = usize::from(
             offer_sat_a.is_some_and(|s| (4..8).contains(&s.index()))
-                || offer_sat_b.is_some_and(|s| (4..8).contains(&s.index())),
+                || offer_sat_b.is_some_and(|s| (4..8).contains(&s.index()))
+                || offer_sat_slots
+                    .as_slice()
+                    .iter()
+                    .any(|&(_, _, s)| (4..8).contains(&s.index())),
         );
         let sum_b3_hand = sum_b3_base + offer_b3;
         let total_b3_cap: usize = if sum_b3_hand > 0 {
@@ -6939,10 +7024,61 @@ impl TurnSat {
             let mut pool_any_lits: Vec<i32> = Vec::new();
             let mut pool_top_mana_costs: Vec<usize> = Vec::new();
 
-            let pick_b: i32 = if has_sat_offer_switch {
+            let pick_b: i32 = if has_sat_offer_switch && offer_pool_len == 2 {
                 t.var_false()
             } else {
                 0
+            };
+            let mut offer_lits: SmallVec4<(u8, u8, i32)> = SmallVec4::new();
+            let mut offer_slot_spell_lits: SmallVec4<(SpellId, i32)> = SmallVec4::new();
+            if has_sat_offer_switch && offer_pool_len > 2 {
+                for &(slot_i, canon_i, sp_id) in offer_sat_slots.as_slice() {
+                    let x = t.var_false();
+                    offer_lits.push((slot_i, canon_i, x));
+                    offer_slot_spell_lits.push((sp_id, x));
+                }
+                // At-most-one constraint `sum_{r=1}^d x_r <= 1`:
+                // pairwise for d <= 3, sequential counter (<= 3d clauses) for d > 3.
+                let d = offer_lits.len();
+                if d == 2 {
+                    let s = offer_lits.as_slice();
+                    t.clause(&[-s[0].2, -s[1].2]);
+                } else if d == 3 {
+                    let s = offer_lits.as_slice();
+                    t.clause(&[-s[0].2, -s[1].2]);
+                    t.clause(&[-s[0].2, -s[2].2]);
+                    t.clause(&[-s[1].2, -s[2].2]);
+                } else if d > 3 {
+                    let terms: Vec<(i32, usize)> =
+                        offer_lits.as_slice().iter().map(|&(_, _, x)| (x, 1)).collect();
+                    let ge2 = t.counter_at_least_fwd(&terms, 2);
+                    t.clause(&[-ge2]);
+                }
+            }
+            let branch_lit_for = |t: &mut TurnSat, sp_id: SpellId| -> i32 {
+                if pick_b != 0 {
+                    if offer_sat_a == Some(sp_id) {
+                        -pick_b
+                    } else if offer_sat_b == Some(sp_id) {
+                        pick_b
+                    } else {
+                        0
+                    }
+                } else if !offer_slot_spell_lits.is_empty() {
+                    let mut matching: SmallVec4<i32> = SmallVec4::new();
+                    for &(s, x) in offer_slot_spell_lits.as_slice() {
+                        if s == sp_id {
+                            matching.push(x);
+                        }
+                    }
+                    match matching.as_slice() {
+                        [] => 0,
+                        [only] => *only,
+                        many => t.or_var(many),
+                    }
+                } else {
+                    0
+                }
             };
             let legacy_sp = use_legacy_w13_turnsat();
             let mut encode_spell_pool = |t: &mut TurnSat,
@@ -6960,13 +7096,7 @@ impl TurnSat {
                 }
                 let cap = cap_for(hand_max, repeatable);
                 let sp_id = SpellId::from_u8(sp_idx as u8).expect("valid spell id");
-                let need_branch_lit: i32 = if pick_b != 0 && offer_sat_a == Some(sp_id) {
-                    -pick_b
-                } else if pick_b != 0 && offer_sat_b == Some(sp_id) {
-                    pick_b
-                } else {
-                    0
-                };
+                let need_branch_lit: i32 = branch_lit_for(t, sp_id);
                 let base_cost = sp_id.mana_cost() as usize;
                 let mut pool_m_costs = Vec::with_capacity(lits_with_e.len());
                 for &(lit, ei, stay_forbids, req_fi) in lits_with_e {
@@ -7094,13 +7224,7 @@ impl TurnSat {
             );
 
             let mut rep_used = Vec::new();
-            let rep_branch_lit: i32 = if pick_b != 0 && offer_sat_a == Some(SpellId::Repeat) {
-                -pick_b
-            } else if pick_b != 0 && offer_sat_b == Some(SpellId::Repeat) {
-                pick_b
-            } else {
-                0
-            };
+            let rep_branch_lit: i32 = branch_lit_for(&mut t, SpellId::Repeat);
             if hand_rep > 0 && !rep_overflow_terms.is_empty() {
                 let hrep = hand_rep as usize;
                 let lim = if rep_overflow_terms.len() > hrep {
@@ -7138,13 +7262,7 @@ impl TurnSat {
             } else {
                 0
             };
-            let mw_branch_lit: i32 = if pick_b != 0 && offer_sat_a == Some(SpellId::ManaWell) {
-                -pick_b
-            } else if pick_b != 0 && offer_sat_b == Some(SpellId::ManaWell) {
-                pick_b
-            } else {
-                0
-            };
+            let mw_branch_lit: i32 = branch_lit_for(&mut t, SpellId::ManaWell);
             if use_mw != 0 && mw_branch_lit != 0 {
                 t.clause(&[-use_mw, mw_branch_lit]);
             }
@@ -7217,6 +7335,8 @@ impl TurnSat {
             t.spell_enc = Some(Box::new(SpellEnc {
                 use_mw,
                 pick_b,
+                offer_lits,
+                offer_canon_mask,
                 any_spell,
                 used_cat1,
                 used_wc,
@@ -7240,6 +7360,71 @@ impl TurnSat {
 
         t.finalize_before_order();
         t
+    }
+
+    /// Return a SAT literal biconditionally equivalent to `chosen_slot ∈ alive`, or `0` when no
+    /// offer-scoped restriction is needed (no offer switch or every distinguishable SAT branch is
+    /// already alive in `alive`).
+    ///
+    /// - Fast `n == 2` path (`pick_b != 0`): returns `-pick_b` for `OFFER_MASK_A`, `+pick_b` for
+    ///   `OFFER_MASK_B`, `0` otherwise (zero extra vars).
+    /// - General `n > 2` path (exact in BOTH `+ol` assumption and `-ol` blocking-clause polarities):
+    ///   - Let `alive_canon = alive & offer_canon_mask` and `rel_canon_mask` be the bitmask of
+    ///     canonical slots appearing in `offer_lits`.
+    ///   - If `alive_canon` contains NO irrelevant canonical slot (`(alive_canon & !rel_canon_mask) == 0`):
+    ///     returns `OR{ x_r : canon(r) ∈ alive_canon }`. By AMO (`sum x_r <= 1`), `+ol` forces an
+    ///     alive relevant slot (and forbids all dead relevant slots + irrelevant all-false), and
+    ///     `-ol` forbids every alive relevant slot.
+    ///   - If `alive_canon` contains at least one irrelevant canonical slot:
+    ///     returns `NOT(OR{ x_s : canon(s) ∉ alive_canon })` (or `0` if no relevant slot is dead).
+    ///     Then `+ol` forces `¬x_s` for every dead relevant slot while allowing every alive relevant
+    ///     slot AND the all-false irrelevant branch; `-ol` requires picking a dead relevant slot.
+    fn offer_alive_lit(&mut self, alive: u32) -> i32 {
+        let Some(se) = self.spell_enc.as_deref() else {
+            return 0;
+        };
+        if se.pick_b != 0 {
+            if alive == OFFER_MASK_A {
+                return -se.pick_b;
+            }
+            if alive == OFFER_MASK_B {
+                return se.pick_b;
+            }
+            return 0;
+        }
+        if se.offer_canon_mask == 0 || se.offer_lits.is_empty() {
+            return 0;
+        }
+        let alive_canon = alive & se.offer_canon_mask;
+        if alive_canon == se.offer_canon_mask {
+            return 0;
+        }
+        let mut rel_canon_mask = 0u32;
+        for &(_, canon_i, _) in se.offer_lits.as_slice() {
+            rel_canon_mask |= offer_slot_bit(canon_i);
+        }
+        let has_irrel_alive = (alive_canon & !rel_canon_mask) != 0;
+        if has_irrel_alive {
+            let mut dead_lits: SmallVec4<i32> = SmallVec4::new();
+            for &(_, canon_i, l) in se.offer_lits.as_slice() {
+                if (alive_canon & offer_slot_bit(canon_i)) == 0 {
+                    dead_lits.push(l);
+                }
+            }
+            if dead_lits.is_empty() {
+                0
+            } else {
+                -self.or_var(dead_lits.as_slice())
+            }
+        } else {
+            let mut alive_lits: SmallVec4<i32> = SmallVec4::new();
+            for &(_, canon_i, l) in se.offer_lits.as_slice() {
+                if (alive_canon & offer_slot_bit(canon_i)) != 0 {
+                    alive_lits.push(l);
+                }
+            }
+            self.or_var(alive_lits.as_slice())
+        }
     }
 
     /// Finalize event-ordering state after `new_inner` finishes adding all ordering clauses.
@@ -9312,11 +9497,37 @@ impl TurnSat {
             && query_base
                 .spells
                 .as_deref()
-                .is_some_and(|sp| sp.cold.offered.is_some())
+                .is_some_and(|sp| sp.cold.offered.is_some_and(|p| !p.is_empty()))
             && (want_mw || raw.iter().any(|a| move_spell_id(a.mv).is_some()))
         {
-            let idx = if se.pick_b != 0 && self.val(se.pick_b) {
-                1u8
+            let idx = if se.pick_b != 0 {
+                if self.val(se.pick_b) {
+                    1u8
+                } else {
+                    0u8
+                }
+            } else if !se.offer_lits.is_empty() {
+                if let Some(chosen) = se
+                    .offer_lits
+                    .as_slice()
+                    .iter()
+                    .find_map(|&(_, canon_i, lit)| self.val(lit).then_some(canon_i))
+                {
+                    chosen
+                } else {
+                    // All SAT-relevant offer literals are false -> pick the first SAT-irrelevant
+                    // canonical slot so extracted `PickSpell` matches the SAT assignment.
+                    let mut rel_canon_mask = 0u32;
+                    for &(_, canon_i, _) in se.offer_lits.as_slice() {
+                        rel_canon_mask |= offer_slot_bit(canon_i);
+                    }
+                    let irrel_mask = se.offer_canon_mask & !rel_canon_mask;
+                    if irrel_mask != 0 {
+                        irrel_mask.trailing_zeros() as u8
+                    } else {
+                        0u8
+                    }
+                }
             } else {
                 0u8
             };
@@ -9616,14 +9827,14 @@ pub(crate) fn compute_combat_plan_offer_alive(
     trap_spent: u8,
     doom_spent: u8,
     used_mw: bool,
-) -> u8 {
+) -> u32 {
     if !base.spells_enabled {
         return OFFER_MASK_NONE;
     }
     let Some(sp) = base.spells.as_deref() else {
         return OFFER_MASK_NONE;
     };
-    let Some((oa, ob)) = sp.cold.offered else {
+    let Some(pool) = sp.cold.offered else {
         return OFFER_MASK_NONE;
     };
     let active = sp.cold.active_mask;
@@ -9684,39 +9895,49 @@ pub(crate) fn compute_combat_plan_offer_alive(
         true
     };
     let mut alive = OFFER_MASK_NONE;
-    if branch_ok(oa) {
-        alive |= OFFER_MASK_A;
-    }
-    if ob != oa && branch_ok(ob) {
-        alive |= OFFER_MASK_B;
+    let mut cm = pool.canon_mask();
+    while cm != 0 {
+        let i = cm.trailing_zeros() as usize;
+        cm &= cm - 1;
+        if branch_ok(pool.cards[i]) {
+            alive |= 1u32 << i;
+        }
     }
     alive
 }
 
-/// Detect which `PickSpell { idx }` (`0` or `1`) transitioned `base` (with `offered.is_some()`)
+/// Detect which canonical `PickSpell { idx }` (`0..len`) transitioned `base` (with `offered.is_some()`)
 /// into `end` (with `offered.is_none()`), or fall back to `compat_offer_pick_idx`.
 #[inline]
-fn infer_picked_offer_idx(base: &MinionsState, end: &MinionsState, offer_alive: u8) -> Option<u8> {
+fn infer_picked_offer_idx(base: &MinionsState, end: &MinionsState, offer_alive: u32) -> Option<u8> {
     if !base.spells_enabled {
         return None;
     }
     let sp_base = base.spells.as_deref()?;
-    let (oa, ob) = sp_base.cold.offered?;
-    if oa == ob {
+    let pool = sp_base.cold.offered?;
+    if pool.is_empty() {
+        return None;
+    }
+    if pool.all_same() {
         return Some(0);
     }
     if let Some(sp_end) = end.spells.as_deref() {
         if sp_end.cold.offered.is_none() {
             let me = base.side as usize;
-            if sp_end.cold.passed[me][ob.index()] > sp_base.cold.passed[me][ob.index()] {
-                return Some(0);
+            let mut pool_cnt = [0u8; NUM_SPELLS];
+            for &c in pool.as_slice() {
+                pool_cnt[c.index()] = pool_cnt[c.index()].saturating_add(1);
             }
-            if sp_end.cold.passed[me][oa.index()] > sp_base.cold.passed[me][oa.index()] {
-                return Some(1);
+            for (i, &c) in pool.as_slice().iter().enumerate() {
+                let ci = c.index();
+                let delta = sp_end.cold.passed[me][ci].saturating_sub(sp_base.cold.passed[me][ci]);
+                if delta + 1 == pool_cnt[ci] {
+                    return Some(pool.canon_idx(i as u8));
+                }
             }
         }
     }
-    compat_offer_pick_idx(Some((oa, ob)), offer_alive)
+    compat_offer_pick_idx(Some(pool), offer_alive)
 }
 
 #[inline]
@@ -11560,14 +11781,9 @@ fn canonicalize_pareto_model_ex(
             if use_mw != 0 && mw_val {
                 b.push(-use_mw);
             }
-            if let Some(se) = sat.spell_enc.as_deref() {
-                if se.pick_b != 0 {
-                    if plan.offer_alive == OFFER_MASK_A {
-                        b.push(se.pick_b);
-                    } else if plan.offer_alive == OFFER_MASK_B {
-                        b.push(-se.pick_b);
-                    }
-                }
+            let ol = sat.offer_alive_lit(plan.offer_alive);
+            if ol != 0 {
+                b.push(-ol);
             }
             *exact_block_out = Some(b);
         } else {
@@ -12059,8 +12275,9 @@ fn enumerate_combat_pareto_inner(
                     }
                     SatResult::Unknown => break,
                 };
-            let exact_model_block = |sat: &TurnSat, plan_offer_alive: Option<u8>| -> Vec<i32> {
+            let exact_model_block = |sat: &mut TurnSat, plan_offer_alive: Option<u32>| -> Vec<i32> {
                 let mut b = vec![-act];
+                let mut offer_neg_lits: SmallVec4<i32> = SmallVec4::new();
                 if let Some(se) = sat.spell_enc.as_deref() {
                     for &l in &se.all_spell_cast_lits {
                         if sat.val(l) {
@@ -12070,20 +12287,31 @@ fn enumerate_combat_pareto_inner(
                     if se.use_mw != 0 && sat.val(se.use_mw) {
                         b.push(-se.use_mw);
                     }
-                    if se.pick_b != 0 {
-                        match plan_offer_alive {
-                            Some(OFFER_MASK_A) => b.push(se.pick_b),
-                            Some(OFFER_MASK_B) => b.push(-se.pick_b),
-                            None => {
-                                if sat.val(se.pick_b) {
-                                    b.push(-se.pick_b);
+                    if plan_offer_alive.is_none() {
+                        if se.pick_b != 0 {
+                            if sat.val(se.pick_b) {
+                                offer_neg_lits.push(-se.pick_b);
+                            } else {
+                                offer_neg_lits.push(se.pick_b);
+                            }
+                        } else if !se.offer_lits.is_empty() {
+                            for &(_, _, l) in se.offer_lits.as_slice() {
+                                if sat.val(l) {
+                                    offer_neg_lits.push(-l);
                                 } else {
-                                    b.push(se.pick_b);
+                                    offer_neg_lits.push(l);
                                 }
                             }
-                            _ => {}
                         }
                     }
+                }
+                if let Some(alive) = plan_offer_alive {
+                    let ol = sat.offer_alive_lit(alive);
+                    if ol != 0 {
+                        b.push(-ol);
+                    }
+                } else {
+                    b.extend_from_slice(offer_neg_lits.as_slice());
                 }
                 b
             };
@@ -12368,13 +12596,10 @@ fn enumerate_combat_pareto_inner(
                             exact_assumps.push(-lits[c]);
                         }
                     }
-                    if se.pick_b != 0 {
-                        if plan.offer_alive == OFFER_MASK_A {
-                            exact_assumps.push(-se.pick_b);
-                        } else if plan.offer_alive == OFFER_MASK_B {
-                            exact_assumps.push(se.pick_b);
-                        }
-                    }
+                }
+                let ol = sat.offer_alive_lit(plan.offer_alive);
+                if ol != 0 {
+                    exact_assumps.push(ol);
                 }
                 if m_lo_lit != 0 {
                     exact_assumps.push(m_lo_lit);
@@ -12446,13 +12671,10 @@ fn enumerate_combat_pareto_inner(
                     if dc > 0 && dc <= se.used_doom.len() {
                         b.push(-se.used_doom[dc - 1]);
                     }
-                    if se.pick_b != 0 {
-                        if plan.offer_alive == OFFER_MASK_A {
-                            b.push(se.pick_b);
-                        } else if plan.offer_alive == OFFER_MASK_B {
-                            b.push(-se.pick_b);
-                        }
-                    }
+                }
+                let ol = sat.offer_alive_lit(plan.offer_alive);
+                if ol != 0 {
+                    b.push(-ol);
                 }
                 if sat_total_m > 0 {
                     let m_ge = sat.ensure_mana_ge_lit(sat_total_m);
@@ -12582,20 +12804,22 @@ fn enumerate_combat_pareto_inner(
     } else {
         0
     };
-    let rep_offer_mask: u8 = if !rep_active {
+    let rep_offer_mask: u32 = if !rep_active {
         OFFER_MASK_NONE
     } else {
         match offered {
             None => OFFER_MASK_NONE,
-            Some((oa, ob)) if oa == ob => {
-                if oa == SpellId::Repeat {
-                    OFFER_MASK_A
-                } else {
-                    OFFER_MASK_NONE
+            Some(pool) => {
+                let mut rm = OFFER_MASK_NONE;
+                let mut cm = pool.canon_mask();
+                while cm != 0 {
+                    let i = cm.trailing_zeros() as usize;
+                    cm &= cm - 1;
+                    if pool.cards[i] == SpellId::Repeat {
+                        rm |= offer_slot_bit(i as u8);
+                    }
                 }
-            }
-            Some((oa, ob)) => {
-                u8::from(oa == SpellId::Repeat) | (u8::from(ob == SpellId::Repeat) << 1)
+                rm
             }
         }
     };
@@ -12621,10 +12845,8 @@ fn enumerate_combat_pareto_inner(
             let need_offered_rep = p.repeat_spent + 1 > rep_base;
             let synth_pick_idx: Option<u8> = if offered.is_some() {
                 if need_offered_rep {
-                    if (offer_rep_alive & OFFER_MASK_A) != 0 {
-                        Some(0)
-                    } else if (offer_rep_alive & OFFER_MASK_B) != 0 {
-                        Some(1)
+                    if offer_rep_alive != 0 {
+                        Some(offer_rep_alive.trailing_zeros() as u8)
                     } else {
                         continue;
                     }
@@ -14838,6 +15060,7 @@ mod w456_combat_sat_tests {
     use std::fs::read_to_string;
     use std::time::Instant;
 
+    use playground_core::Game;
     use rand::Rng;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
@@ -14863,7 +15086,6 @@ mod w456_combat_sat_tests {
         NecroSpec, RosterRef, TerrainKind, Unit, UnitDef, UnitTable, CAT_SORCERER, NECRO_BASIC,
         NECRO_MOUNTED, NUM_BUYABLE,
     };
-    use playground_core::Game;
 
     fn make_base(roster: RosterRef, hand: &[(SpellId, u8)], mana: i8) -> MinionsState {
         let mask = roster.all_buyable_mask();
@@ -19343,7 +19565,8 @@ mod wave26_ref_ea7e68a {
     use crate::game::{Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MOVED};
     use crate::map::{dist, NO_CELL, NUM_CELLS};
     use crate::spells::{
-        CombatSpellPlan, SpellId, NUM_SPELLS, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
+        CombatSpellPlan, SmallVec4, SpellId, NUM_SPELLS, WILD_CARD_MODE_DAMAGE,
+        WILD_CARD_MODE_UNSUMMON,
     };
     use crate::turn::{
         attack_part_combat_only_fast, move_dest_opt, offset_index, TurnSpec, MOVE_DEST, MOVE_EXILE,
@@ -22022,6 +22245,8 @@ mod wave26_ref_ea7e68a {
                 t.spell_enc = Some(Box::new(SpellEnc {
                     use_mw,
                     pick_b: 0,
+                    offer_lits: SmallVec4::new(),
+                    offer_canon_mask: 0,
                     any_spell,
                     used_cat1,
                     used_wc,
@@ -28358,6 +28583,471 @@ mod w37_t1_sat_tests {
                 sp_after.0 - sp_before.0
             );
         }
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+    }
+}
+
+#[cfg(test)]
+mod generaling_sat_offer_tests {
+    use playground_core::Game;
+    use rand::Rng;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        clear_pareto_memo, clear_sat_lru_caches, enumerate_combat_pareto, spell_sat_complete,
+        Fix, SatResult, TurnSat,
+    };
+    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{
+        OfferPool, SpellId, SpellState, FULL_46_SPELL_MASK, MAX_OFFER, NUM_SPELLS,
+    };
+    use crate::turn::{TARGET_KILL, TARGET_STAY};
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+
+    fn make_combat_offer_board(
+        mana: i8,
+        enemy_def_add: u16,
+        hand: &[(SpellId, u8)],
+        offered: OfferPool,
+    ) -> (MinionsState, [Fix; 4]) {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = false;
+        s.money = [0, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let fnec = idx(0, 0);
+        let enec = idx(7, 7);
+        let f1 = idx(2, 2);
+        let e1 = idx(2, 3);
+        s.cells[fnec as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[enec as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[f1 as usize] = encode_cell(0, Unit::WARG); // atk 1
+        s.cells[e1 as usize] = encode_cell(1, Unit::SKELETON); // def 2 (+ enemy_def_add)
+
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 0x5A70_0001);
+        sp.mana = mana;
+        if enemy_def_add > 0 {
+            sp.has_any_dur = true;
+            sp.unit_durs[e1 as usize].def_add = enemy_def_add;
+        }
+        {
+            let c = sp.cold_mut();
+            c.hands[0] = [0; NUM_SPELLS];
+            for &(card, cnt) in hand {
+                c.hands[0][card.index()] = c.hands[0][card.index()].saturating_add(cnt);
+            }
+            c.offered = Some(offered);
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+
+        let fixes = [
+            Fix::Move { cell: fnec, k: 0 },
+            Fix::Move { cell: f1, k: 0 },
+            Fix::Fate {
+                cell: enec,
+                t: TARGET_STAY,
+            },
+            Fix::Fate {
+                cell: e1,
+                t: TARGET_KILL,
+            },
+        ];
+        (s, fixes)
+    }
+
+    fn brute_force_feasible_canon_mask(base: &MinionsState, fixes: &[Fix]) -> u32 {
+        let pool = base
+            .spells
+            .as_deref()
+            .and_then(|sp| sp.cold.offered)
+            .expect("offered pool");
+        let mut mask = 0u32;
+        let mut cm = pool.canon_mask();
+        while cm != 0 {
+            let slot = cm.trailing_zeros() as u8;
+            cm &= cm - 1;
+            let mut sb = base.clone();
+            let mv = MinionsMove::PickSpell { idx: slot };
+            assert!(Minions::is_legal(&sb, &mv));
+            sb.apply_in_place(&mv);
+            if matches!(spell_sat_complete(&sb, fixes), SatResult::Witness(..)) {
+                mask |= 1u32 << slot;
+            }
+        }
+        mask
+    }
+
+    #[test]
+    fn sat_offer_lits_duplicate_cards_amo_repeat_mw_irrelevant_noncantrips_and_len24() {
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+
+        // 1a. Duplicate Cat-1 Fester in offer row (`slots 1, 3, 5`), empty hand, need 1 dmg:
+        //     Warg (3) + Fester (1) kills Skeleton (4 HP). Only canonical slot 1 survives!
+        let pool_dup_fester = OfferPool::from_slice(&[
+            SpellId::Shield,
+            SpellId::Fester,
+            SpellId::Shield,
+            SpellId::Fester,
+            SpellId::Drain,
+            SpellId::Fester,
+        ]);
+        let (s1a, fixes1a) = make_combat_offer_board(2, 0, &[], pool_dup_fester);
+        let p1a = enumerate_combat_pareto(&s1a, &fixes1a);
+        let alive1a = p1a.iter().fold(0u32, |acc, p| acc | p.offer_alive);
+        let bf1a = brute_force_feasible_canon_mask(&s1a, &fixes1a);
+        assert_eq!(alive1a, 1u32 << 1, "expected only canonical Fester slot 1");
+        assert_eq!(alive1a, bf1a);
+
+        // 1b. At-most-one enforcement: Warg (atk 1) vs Skeleton with def 3 (`def_add = 1`) needs
+        //     2 extra dmg. Empty hand, offered = 4x Fester -> UNSAT!
+        let (s1b, fixes1b) = make_combat_offer_board(
+            2,
+            1,
+            &[],
+            OfferPool::from_slice(&[SpellId::Fester; 4]),
+        );
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        let p1b = enumerate_combat_pareto(&s1b, &fixes1b);
+        assert!(
+            p1b.is_empty(),
+            "at-most-one must forbid picking two duplicate Festers from offer row"
+        );
+        assert_eq!(brute_force_feasible_canon_mask(&s1b, &fixes1b), 0);
+
+        // 1c. 1x Fester in hand + duplicate Festers in offer row vs def-3 Skeleton -> SAT on slot 1!
+        let (s1c, fixes1c) =
+            make_combat_offer_board(2, 1, &[(SpellId::Fester, 1)], pool_dup_fester);
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        let p1c = enumerate_combat_pareto(&s1c, &fixes1c);
+        let alive1c = p1c.iter().fold(0u32, |acc, p| acc | p.offer_alive);
+        assert_eq!(alive1c, 1u32 << 1);
+        assert_eq!(alive1c, brute_force_feasible_canon_mask(&s1c, &fixes1c));
+
+        // 2. Duplicate `Repeat` in offer row (OR-of-slot-literals at `rep_branch_lit`!):
+        //    Warg (1) + Repeat(Fester) (2) kills def-3 Skeleton (`def_add = 1`).
+        let pool_dup_rep = OfferPool::from_slice(&[
+            SpellId::Shield,
+            SpellId::Repeat,
+            SpellId::Drain,
+            SpellId::Repeat,
+            SpellId::Weaken,
+            SpellId::Shield,
+        ]);
+        let (s2, fixes2) =
+            make_combat_offer_board(3, 1, &[(SpellId::Fester, 1)], pool_dup_rep);
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        let p2 = enumerate_combat_pareto(&s2, &fixes2);
+        let alive2 = p2.iter().fold(0u32, |acc, p| acc | p.offer_alive);
+        let bf2 = brute_force_feasible_canon_mask(&s2, &fixes2);
+        assert_eq!(alive2, 1u32 << 1, "expected canonical Repeat slot 1");
+        assert_eq!(alive2, bf2);
+
+        // 3. Duplicate `ManaWell` in offer row (OR-of-slot-literals at `mw_branch_lit`!):
+        //    Target enemy `Ghost` (`def = 4, ward = 1`, `dmg = 1` -> 3 HP rem) with Warg (atk 1)
+        //    + `Dismember` (cost 1 + ward 1 = 2, 2 dmg). With `m0 = -1` and `hand = {Dismember, Shield}`
+        //    (`h0 = 3` after offer): `Phi_no = -1 + 3 - 1 - 2 = -1 < 0` (ILLEGAL), while
+        //    `Phi_well = -1 + 3 - 1 - 1 = 0 >= 0` (LEGAL ONLY via ManaWell slot 1!).
+        let pool_dup_mw = OfferPool::from_slice(&[
+            SpellId::Shield,
+            SpellId::ManaWell,
+            SpellId::Drain,
+            SpellId::ManaWell,
+            SpellId::Weaken,
+        ]);
+        let (mut s3, fixes3) = make_combat_offer_board(
+            -1,
+            0,
+            &[(SpellId::Dismember, 1), (SpellId::Shield, 1)],
+            pool_dup_mw,
+        );
+        let e1 = idx(2, 3);
+        s3.cells[e1 as usize] = encode_cell(1, Unit::GHOST); // def 4
+        s3.set_damage_on(e1, 1); // 3 HP remaining -> Warg(1) + Dismember(2) kills!
+        {
+            let sp3 = s3.spells.as_deref_mut().unwrap();
+            sp3.has_any_dur = true;
+            sp3.unit_durs[e1 as usize].ward_bonus = 1; // total Dismember cost = 1 + 1 = 2
+        }
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        let p3 = enumerate_combat_pareto(&s3, &fixes3);
+        let alive3 = p3.iter().fold(0u32, |acc, p| acc | p.offer_alive);
+        let bf3 = brute_force_feasible_canon_mask(&s3, &fixes3);
+        assert_eq!(alive3, bf3, "duplicate ManaWell offer_alive must match brute force");
+        assert_eq!(alive3, 1u32 << 1, "ONLY canonical ManaWell slot 1 must be alive");
+
+        // 4. Rows with ONLY irrelevant non-cantrips (`#87`/`#88`):
+        //    `mana = 0`, hand = {Fester: 1} (cost 1, non-cantrip -> h0=1, m0=0 fails without offer!),
+        //    offered = 4 irrelevant non-cantrips -> ANY slot supplies +1 collateral headroom!
+        let pool_irrel = OfferPool::from_slice(&[
+            SpellId::Shield,
+            SpellId::Protection,
+            SpellId::Weaken,
+            SpellId::Nerf,
+        ]);
+        let (s4, fixes4) =
+            make_combat_offer_board(0, 0, &[(SpellId::Fester, 1)], pool_irrel);
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        let p4 = enumerate_combat_pareto(&s4, &fixes4);
+        let alive4 = p4.iter().fold(0u32, |acc, p| acc | p.offer_alive);
+        let bf4 = brute_force_feasible_canon_mask(&s4, &fixes4);
+        assert_eq!(alive4, pool_irrel.canon_mask());
+        assert_eq!(alive4, bf4);
+
+        // 5. Full `MAX_OFFER = 24` offer row with relevant card strictly at slot 23 (`1 << 23`)!
+        let mut cards24 = [SpellId::Shield; MAX_OFFER];
+        cards24[1] = SpellId::Drain;
+        cards24[2] = SpellId::Weaken;
+        cards24[23] = SpellId::Fester;
+        let pool24 = OfferPool::from_slice(&cards24);
+        let (s5, fixes5) = make_combat_offer_board(2, 0, &[], pool24);
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        let p5 = enumerate_combat_pareto(&s5, &fixes5);
+        let alive5 = p5.iter().fold(0u32, |acc, p| acc | p.offer_alive);
+        let bf5 = brute_force_feasible_canon_mask(&s5, &fixes5);
+        assert_eq!(alive5, 1u32 << 23, "high slot 23 must survive in u32 offer_alive");
+        assert_eq!(alive5, bf5);
+
+        // 6. Randomized brute-force differential property test across lengths `2..=24`
+        //    with duplicates, mixed cantrips/non-cantrips, Repeat, ManaWell, and Cat-1 spells.
+        let mut rng = ChaCha8Rng::seed_from_u64(0x6E4E_5A70_2026);
+        let sample_spells = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::UnholyMight,
+            SpellId::Shield,
+            SpellId::Protection,
+            SpellId::FreezeRay,
+            SpellId::Drain,
+            SpellId::Weaken,
+            SpellId::Repeat,
+            SpellId::ManaWell,
+            SpellId::Reposition,
+            SpellId::Portal,
+        ];
+        for trial in 0..24usize {
+            let len = match trial % 6 {
+                0 => 2,
+                1 => 3,
+                2 => 5,
+                3 => 8,
+                4 => 14,
+                _ => 24,
+            };
+            let mut pool = OfferPool::EMPTY;
+            for _ in 0..len {
+                let sp = sample_spells[rng.gen_range(0..sample_spells.len())];
+                assert!(pool.push(sp));
+            }
+            let mana = rng.gen_range(-1..=3i8);
+            let mut hand = Vec::new();
+            if rng.gen_bool(0.5) {
+                hand.push((SpellId::Fester, 1));
+            }
+            if rng.gen_bool(0.35) {
+                hand.push((SpellId::Shield, 1));
+            }
+            let def_add = if rng.gen_bool(0.45) { 1u16 } else { 0u16 };
+            let (s, fixes) = make_combat_offer_board(mana, def_add, &hand, pool);
+            clear_sat_lru_caches();
+            clear_pareto_memo();
+            let pareto = enumerate_combat_pareto(&s, &fixes);
+            let got = pareto.iter().fold(0u32, |acc, p| acc | p.offer_alive);
+            let exp = brute_force_feasible_canon_mask(&s, &fixes);
+            assert_eq!(
+                got, exp,
+                "SAT offer_alive mismatch on trial {trial} (len={len}, mana={mana}, hand={hand:?}, offer={:?})",
+                pool.as_slice()
+            );
+        }
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+    }
+
+    #[test]
+    fn sat_offer_alive_lit_per_mask_exactness_and_per_plan_pareto_parity() {
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+
+        // Offer row mixing 3 distinct SAT-relevant slots + 1 SAT-irrelevant non-cantrip slot:
+        // - slot 0: `Trap` (SAT-relevant Cat-2a)
+        // - slot 1: `Fester` (SAT-relevant Cat-1)
+        // - slot 2: `Shield` (SAT-IRRELEVANT non-cantrip)
+        // - slot 3: `ManaWell` (SAT-relevant Cat-4d)
+        let pool = OfferPool::from_slice(&[
+            SpellId::Trap,
+            SpellId::Fester,
+            SpellId::Shield,
+            SpellId::ManaWell,
+        ]);
+        assert_eq!(pool.canon_mask(), 0b1111u32);
+
+        // Board A (over-approximation trap when `alive = {irrelevant Shield}`):
+        // Empty base hand, mana = 2, Warg (atk 1) vs Skeleton (def 2): ONLY `Fester` (slot 1) works!
+        // Exhaustively test ALL 15 non-empty alive masks (pure irrelevant, mixed relevant+irrelevant,
+        // pure relevant) in BOTH `+ol` (must stay in `alive`) and `-ol` (must stay in `canon \ alive`)!
+        let (s_a, fx_a) = make_combat_offer_board(2, 0, &[], pool);
+        let bf_a = brute_force_feasible_canon_mask(&s_a, &fx_a);
+        assert_eq!(bf_a, 0b0011u32, "only Trap (slot 0) and Fester (slot 1) are feasible on Board A");
+        for alive in 1u32..=0b1111u32 {
+            let mut sat = TurnSat::new_with_spells(&s_a);
+            let ol = sat.offer_alive_lit(alive);
+            let extra_pos: Vec<i32> = if ol != 0 { vec![ol] } else { Vec::new() };
+            let res_pos = sat.complete_for_base_with_extra_single(&s_a, &fx_a, &extra_pos);
+            let exp_pos = (bf_a & alive) != 0;
+            assert_eq!(
+                matches!(res_pos, SatResult::Witness(..)),
+                exp_pos,
+                "Board A +ol mismatch for alive={alive:#06b} (ol={ol})"
+            );
+            // Also verify negated `-ol` (blocking-clause polarity) restricts to `canon \ alive`!
+            if ol != 0 {
+                let comp = pool.canon_mask() & !alive;
+                let res_neg = sat.complete_for_base_with_extra_single(&s_a, &fx_a, &[-ol]);
+                let exp_neg = (bf_a & comp) != 0;
+                assert_eq!(
+                    matches!(res_neg, SatResult::Witness(..)),
+                    exp_neg,
+                    "Board A -ol mismatch for alive={alive:#06b} comp={comp:#06b} (ol={ol})"
+                );
+            }
+        }
+
+        // Board B (mixed relevant cantrip + irrelevant non-cantrip headroom):
+        // Base hand = {Fester: 1}, mana = 0, Warg (atk 1) vs Skeleton (def 2):
+        // ANY slot supplies +1 hand headroom (`h0 = 2, m0 = 0`), so ALL 4 slots are feasible —
+        // including `alive = {irrelevant Shield (slot 2)}` AND `alive = {relevant Stumble (slot 0), irrelevant Shield (slot 2)}`!
+        let (s_b, fx_b) = make_combat_offer_board(0, 0, &[(SpellId::Fester, 1)], pool);
+        let bf_b = brute_force_feasible_canon_mask(&s_b, &fx_b);
+        assert_eq!(bf_b, 0b1111u32);
+        for alive in 1u32..=0b1111u32 {
+            let mut sat = TurnSat::new_with_spells(&s_b);
+            let ol = sat.offer_alive_lit(alive);
+            let extra_pos: Vec<i32> = if ol != 0 { vec![ol] } else { Vec::new() };
+            let res_pos = sat.complete_for_base_with_extra_single(&s_b, &fx_b, &extra_pos);
+            assert!(
+                matches!(res_pos, SatResult::Witness(..)),
+                "Board B +ol must be SAT for mixed/irrelevant alive={alive:#06b} (ol={ol})"
+            );
+            // Verify `-ol` is SAT iff `canon \ alive` still contains a distinguishable branch:
+            // specifically when `alive` contains an irrelevant slot (`bit 2`), `-ol` requires a
+            // dead relevant slot (`comp & rel_mask != 0`)!
+            if ol != 0 {
+                let comp = pool.canon_mask() & !alive;
+                let res_neg = sat.complete_for_base_with_extra_single(&s_b, &fx_b, &[-ol]);
+                let exp_neg = (bf_b & comp) != 0;
+                assert_eq!(
+                    matches!(res_neg, SatResult::Witness(..)),
+                    exp_neg,
+                    "Board B -ol mismatch for alive={alive:#06b} comp={comp:#06b} (ol={ol})"
+                );
+            }
+        }
+
+        // Board C (per-plan Pareto offer_alive exactness on multi-plan frontier!):
+        // Base hand = {Dismember: 1}, mana = 2, Warg (atk 1) vs Skeleton (def 2):
+        // - Plan 1: spend base-hand `Dismember` (cost 1) -> ALL 4 offer slots alive (`0b1111`)!
+        // - Plan 2: spend offered `Fester` (cost 0, strictly lower mana than Dismember!) -> ONLY slot 1 (`0b0010`)!
+        // Verify BOTH plans appear on the Pareto frontier with their EXACT per-plan `offer_alive`
+        // masks (NOT collapsed, NOT over-blocked by `-ol`!).
+        let (s_c, fx_c) = make_combat_offer_board(2, 0, &[(SpellId::Dismember, 1)], pool);
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        let pareto_c = enumerate_combat_pareto(&s_c, &fx_c);
+        assert!(
+            pareto_c.len() >= 2,
+            "expected >= 2 Pareto plans (0M offered Fester vs 1M base Dismember), got {}",
+            pareto_c.len()
+        );
+        let mut saw_fester_only = false;
+        let mut saw_dismember_all = false;
+        for plan in &pareto_c {
+            // Check EVERY canonical slot individually via exact `Minions::is_legal` replay of
+            // `[PickSpell { idx: slot }, ..plan.actions]`!
+            let mut expected_mask = 0u32;
+            for slot in 0..pool.len() {
+                let mut replay = s_c.clone();
+                let pick = MinionsMove::PickSpell { idx: slot as u8 };
+                let mut ok = Minions::is_legal(&replay, &pick);
+                if ok {
+                    replay.apply_in_place(&pick);
+                    for mv in plan.actions.iter() {
+                        if !Minions::is_legal(&replay, mv) {
+                            ok = false;
+                            break;
+                        }
+                        replay.apply_in_place(mv);
+                    }
+                }
+                if ok {
+                    expected_mask |= 1u32 << slot;
+                }
+            }
+            assert_eq!(
+                plan.offer_alive, expected_mask,
+                "per-plan offer_alive mismatch for combat_cards={:?} actions={:?}",
+                plan.combat_cards, plan.actions
+            );
+            if plan.combat_cards[SpellId::Fester.index()] == 1
+                && plan.combat_cards[SpellId::Dismember.index()] == 0
+            {
+                saw_fester_only = true;
+                assert_eq!(plan.offer_alive, 1u32 << 1);
+            }
+            if plan.combat_cards[SpellId::Dismember.index()] == 1
+                && plan.combat_cards[SpellId::Fester.index()] == 0
+            {
+                saw_dismember_all = true;
+                assert_eq!(plan.offer_alive, 0b1111u32);
+            }
+        }
+        assert!(saw_fester_only, "Pareto frontier must retain 0M offered-Fester plan (alive=0b0010)");
+        assert!(saw_dismember_all, "Pareto frontier must retain 1M base-Dismember plan (alive=0b1111)");
+
+        // Board D (irrelevant cantrip + irrelevant non-cantrip + relevant cards):
+        // Verifies mixed relevant + irrelevant cantrip (`Protection`) + irrelevant non-cantrip (`Shield`)
+        // never over-approximates dead `Fester` when only irrelevant slots are alive and never
+        // under-approximates when `{relevant ManaWell, irrelevant Shield}` are alive!
+        let pool_d = OfferPool::from_slice(&[
+            SpellId::Protection, // slot 0: irrelevant cantrip
+            SpellId::Fester,     // slot 1: relevant Cat-1
+            SpellId::Shield,     // slot 2: irrelevant non-cantrip
+            SpellId::ManaWell,   // slot 3: relevant Cat-4d
+        ]);
+        let (s_d, fx_d) = make_combat_offer_board(2, 0, &[], pool_d);
+        for alive in [
+            1u32 << 0,                 // pure irrelevant cantrip -> UNSAT (Fester dead!)
+            1u32 << 2,                 // pure irrelevant non-cantrip -> UNSAT (Fester dead!)
+            (1u32 << 0) | (1u32 << 2), // both irrelevant -> UNSAT (Fester dead!)
+            (1u32 << 2) | (1u32 << 3), // mixed irrelevant non-cantrip + relevant ManaWell -> UNSAT (Fester dead!)
+            (1u32 << 1) | (1u32 << 2), // mixed relevant Fester + irrelevant Shield -> SAT!
+        ] {
+            let mut sat = TurnSat::new_with_spells(&s_d);
+            let ol = sat.offer_alive_lit(alive);
+            let extra: Vec<i32> = if ol != 0 { vec![ol] } else { Vec::new() };
+            let res = sat.complete_for_base_with_extra_single(&s_d, &fx_d, &extra);
+            assert_eq!(
+                matches!(res, SatResult::Witness(..)),
+                (alive & (1u32 << 1)) != 0,
+                "Board D mismatch for alive={alive:#06b} (ol={ol})"
+            );
+        }
+
         clear_sat_lru_caches();
         clear_pareto_memo();
     }

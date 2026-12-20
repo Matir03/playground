@@ -42,6 +42,7 @@ use foldhash::quality::FixedState as QualityFixedState;
 use half::f16;
 use libloading::Library;
 use ort::api as ort_api;
+use ort::execution_providers::{TensorRT, CUDA};
 use ort::inputs as ort_inputs;
 use ort::memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType};
 use ort::session::{IoBinding, Session};
@@ -106,6 +107,149 @@ const ARB_SPAWN_SLOT_END: usize = ARB_SPAWN_SLOT_START + MAX_ROSTER_SLOTS;
 const RSPELL_LEN: usize = RSPELL_CHANNELS * NUM_SPELLS;
 /// Flattened `rdur`/`ndur`/`udur` length per row (`CELLS * 4`).
 const RDUR_LEN: usize = CELLS * RDUR_CHANNELS;
+/// Global scalar indices canonicalized at `PosNetArb`'s stem under `--t1-split-global`.
+const GLOBAL_RSCAL_IDX: [usize; 8] = [0, 1, 4, 13, 14, 15, 16, 17];
+/// Width of `global_scal` passed to split-global `tier1_world_head.onnx`, `tier2.onnx`,
+/// `tier2_energy.onnx`, and `gen_core.onnx`.
+const GLOBAL_SCAL_DIM: usize = 8;
+/// Width of per-row post-cache FiLM (`[gamma(48), beta(48)]`) emitted by `gen_core.onnx`.
+const FILM_DIM: usize = 96;
+/// Width of per-row generaling context `ctx_128: f16[B, 128]` passed to in-graph `PostCacheFiLM`
+/// inside split-global `tier1_world_head.onnx`, `tier2.onnx`, and `tier2_energy.onnx`
+/// (`[other_boards_b (0..64), techline_ctx (64..128)]`; zeros when non-generaling).
+pub const GEN_CTX_DIM: usize = 128;
+/// Width of pooled trunk summary `pool_h128 = cat(GAP(128), GMP(128))` emitted by split-global `tier1_board.onnx`.
+const POOL_H128_DIM: usize = 256;
+/// Static multi-board capacity in `gen_core.onnx`.
+const GEN_B_MAX: usize = 5;
+/// Unified board / techline embedding width in `gen_core.onnx` and `board_ebm.onnx`.
+const GEN_D_EMB: usize = 64;
+/// Static techline slot count in `gen_core.onnx`.
+const GEN_MAX_TECHLINE: usize = MAX_ROSTER_SLOTS;
+/// Per-slot techline feature width in `gen_core.onnx`.
+const GEN_TECH_SLOT_DIM: usize = 28;
+/// Global generaling scalar width in `gen_core.onnx`.
+const GEN_SCAL_DIM: usize = 28;
+/// Generaling candidate delta feature width in `gen_core.onnx`.
+const GEN_CAND_DELTA_DIM: usize = 36;
+/// Number of point regimes in `board_ebm.onnx` (`{(0,0), (1,0), (0,1)}`).
+const EBM_NUM_REGIMES: usize = 3;
+/// Number of discrete adjusted-spend bins in `board_ebm.onnx` (`0..31`).
+const EBM_NUM_M_BINS: usize = 32;
+/// Number of discrete EOT income bins in `board_ebm.onnx` (`0..13`).
+const EBM_NUM_INC_BINS: usize = 14;
+/// Number of discrete opponent rebate bins in `board_ebm.onnx` (`0..15`).
+const EBM_NUM_REB_BINS: usize = 16;
+
+/// One group input row for fused Engine 1 (`gen_core.onnx`).
+#[derive(Clone, Debug)]
+pub struct GenCoreGroupIn {
+    pub tech_slots: [[f32; GEN_TECH_SLOT_DIM]; GEN_MAX_TECHLINE],
+    pub gen_scal: [f32; GEN_SCAL_DIM],
+    pub pool_h128: [[f32; POOL_H128_DIM]; GEN_B_MAX],
+    pub hand_b: [[[u8; NUM_SPELLS]; RSPELL_CHANNELS]; GEN_B_MAX],
+    pub board_mask: [f32; GEN_B_MAX],
+    pub global_scal: [f32; GLOBAL_SCAL_DIM],
+    /// Optional post-`BoardSummarizer` per-board latent override (`Some(z)` sets
+    /// `use_z_override = 1.0` and feeds `z` directly into `BoardAgg`/`GenT1`/`GenT2`
+    /// without re-running `BoardSummarizer`, for Phase 1.1 hop-2 `CurriedBoardEbm.z_next`).
+    pub z_override: Option<[[f32; GEN_D_EMB]; GEN_B_MAX]>,
+}
+
+/// Batched outputs of fused Engine 1 (`gen_core.onnx`).
+#[derive(Clone, Debug)]
+pub struct GenCoreOut {
+    pub techline_ctx: Vec<[f32; GEN_D_EMB]>,
+    pub z_boards: Vec<[[f32; GEN_D_EMB]; GEN_B_MAX]>,
+    pub z_union: Vec<[f32; GEN_D_EMB]>,
+    pub other_boards: Vec<[[f32; GEN_D_EMB]; GEN_B_MAX]>,
+    pub film_gb: Vec<[[f32; FILM_DIM]; GEN_B_MAX]>,
+    pub v_g1: Vec<f32>,
+    pub energy_g: Vec<f32>,
+    pub v_g2: Vec<f32>,
+}
+
+/// One proposal input row for Engine 2 (`board_ebm.onnx` `BoardProposalNet`).
+#[derive(Clone, Copy, Debug)]
+pub struct BoardPropIn {
+    pub z_b: [f32; GEN_D_EMB],
+    pub tech_ctx: [f32; GEN_D_EMB],
+    pub m_eff_rem: f32,
+}
+
+/// One curried board EBM input row for Engine 2 (`board_ebm.onnx` `CurriedBoardEbm`).
+#[derive(Clone, Copy, Debug)]
+pub struct BoardEbmEvalIn {
+    pub z_b: [f32; GEN_D_EMB],
+    pub tech_ctx: [f32; GEN_D_EMB],
+    pub e_b: [f32; 3],
+    pub c_b: [f32; 3],
+}
+
+/// One proposal output row from Engine 2 (`board_ebm.onnx` `BoardProposalNet`).
+#[derive(Clone, Debug)]
+pub struct BoardPropOut {
+    pub logits_c: [f32; EBM_NUM_REGIMES],
+    pub logits_m: [[f32; EBM_NUM_M_BINS]; EBM_NUM_REGIMES],
+    pub logits_inc: [[f32; EBM_NUM_INC_BINS]; EBM_NUM_REGIMES],
+    pub logits_reb: [[f32; EBM_NUM_REB_BINS]; EBM_NUM_REGIMES],
+}
+
+/// One curried board EBM output row from Engine 2 (`board_ebm.onnx` `CurriedBoardEbm`).
+#[derive(Clone, Copy, Debug)]
+pub struct BoardEbmEvalOut {
+    pub feas_f: f32,
+    pub logit_f: f32,
+    pub z_next: [f32; GEN_D_EMB],
+}
+
+thread_local! {
+    /// Per-worker thread-local generaling context pair `ctx_128` (`[other_boards_b (0..64),
+    /// techline_ctx (64..128)]`) indexed by `usize::from(state.flipped)` (`0` = absolute side 0
+    /// to move, `1` = absolute side 1 to move). Read on the submitting thread inside
+    /// `LatticeEval::submit*` (`None` => zeros; ignored when `t1_split_global == false`).
+    static GEN_CTX_PAIR_TL: Cell<Option<[[f32; GEN_CTX_DIM]; 2]>> = const { Cell::new(None) };
+}
+
+/// Set or clear the calling worker thread's per-side generaling context pair `ctx_128`
+/// (`[side0_ctx, side1_ctx]`, indexed by `usize::from(state.flipped)` on each submitted row,
+/// with layout `[other_boards_b (0..64), techline_ctx (64..128)]`).
+/// Captured on the submitting thread during `submit*` and stored per row in the GPU batch.
+pub fn set_gen_ctx_pair_tl(pair: Option<[[f32; GEN_CTX_DIM]; 2]>) {
+    GEN_CTX_PAIR_TL.with(|c| c.set(pair));
+}
+
+/// Set or clear a single symmetric generaling context `ctx_128` for both sides (`None` => zeros).
+pub fn set_gen_ctx_tl(ctx: Option<[f32; GEN_CTX_DIM]>) {
+    set_gen_ctx_pair_tl(ctx.map(|v| [v, v]));
+}
+
+#[inline]
+fn active_gen_ctx_pair_f16() -> [[f16; GEN_CTX_DIM]; 2] {
+    GEN_CTX_PAIR_TL.with(|c| match c.get() {
+        Some([c0, c1]) => [c0.map(f16::from_f32), c1.map(f16::from_f32)],
+        None => [[f16::ZERO; GEN_CTX_DIM]; 2],
+    })
+}
+
+#[inline]
+fn ctx_f32_to_f16(src: &[f32; GEN_CTX_DIM]) -> [f16; GEN_CTX_DIM] {
+    src.map(f16::from_f32)
+}
+
+#[inline]
+fn extract_global_scal_row(rscal_row: &[f32]) -> [f32; GLOBAL_SCAL_DIM] {
+    [
+        rscal_row[GLOBAL_RSCAL_IDX[0]],
+        rscal_row[GLOBAL_RSCAL_IDX[1]],
+        rscal_row[GLOBAL_RSCAL_IDX[2]],
+        rscal_row[GLOBAL_RSCAL_IDX[3]],
+        rscal_row[GLOBAL_RSCAL_IDX[4]],
+        rscal_row[GLOBAL_RSCAL_IDX[5]],
+        rscal_row[GLOBAL_RSCAL_IDX[6]],
+        rscal_row[GLOBAL_RSCAL_IDX[7]],
+    ]
+}
 
 #[inline]
 const fn is_spells_model(n_scalars: usize) -> bool {
@@ -306,8 +450,8 @@ fn trt_arch_sig(
 }
 
 /// ONNX model role for per-role TensorRT timing caches so split-T1 (`tier1_board` /
-/// `tier1_world_head`), monolithic `tier1`, `tier2`, and `tier2_energy` never share or
-/// clobber one another's `.timing` files.
+/// `tier1_world_head`), monolithic `tier1`, `tier2`, `tier2_energy`, `gen_core`, and
+/// `board_ebm` never share or clobber one another's `.timing` files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum TrtModelRole {
     T1,
@@ -315,6 +459,8 @@ enum TrtModelRole {
     T1World,
     T2,
     T2Energy,
+    GenCore,
+    BoardEbm,
 }
 
 impl TrtModelRole {
@@ -326,6 +472,8 @@ impl TrtModelRole {
             TrtModelRole::T1World => "t1world",
             TrtModelRole::T2 => "t2",
             TrtModelRole::T2Energy => "t2e",
+            TrtModelRole::GenCore => "gencore",
+            TrtModelRole::BoardEbm => "boardebm",
         }
     }
 
@@ -336,6 +484,8 @@ impl TrtModelRole {
             "tier1_board.onnx" => TrtModelRole::T1Board,
             "tier1_world_head.onnx" => TrtModelRole::T1World,
             "tier2_energy.onnx" => TrtModelRole::T2Energy,
+            "gen_core.onnx" => TrtModelRole::GenCore,
+            "board_ebm.onnx" => TrtModelRole::BoardEbm,
             _ => TrtModelRole::T2,
         }
     }
@@ -351,6 +501,8 @@ impl TrtModelRole {
             TrtModelRole::T2 => 2,
             TrtModelRole::T1Board => 3,
             TrtModelRole::T1 => 4,
+            TrtModelRole::GenCore => 5,
+            TrtModelRole::BoardEbm => 6,
         }
     }
 }
@@ -586,10 +738,56 @@ fn tier1_board_profile_str_arb(u: usize, n_scalars: usize, d_unit: usize) -> Str
     )
 }
 
+fn tier1_world_head_profile_str_ext(
+    u: usize,
+    b: usize,
+    c_hs: usize,
+    t1_split_global: bool,
+) -> String {
+    if t1_split_global {
+        format!(
+            "h_pub:{u}x{c_hs}x{MAPN}x{MAPN},r_bias_local:{u}x{c_hs},\
+             pub_idx:{b},rspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS},\
+             global_scal:{b}x{GLOBAL_SCAL_DIM},ctx_128:{b}x{GEN_CTX_DIM}"
+        )
+    } else {
+        format!(
+            "h_pub:{u}x{c_hs}x{MAPN}x{MAPN},r_bias_pub:{u}x{c_hs},\
+             pub_idx:{b},rspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS}"
+        )
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 fn tier1_world_head_profile_str(u: usize, b: usize, c_hs: usize) -> String {
+    tier1_world_head_profile_str_ext(u, b, c_hs, false)
+}
+
+fn gen_core_profile_str(g: usize, m: usize) -> String {
     format!(
-        "h_pub:{u}x{c_hs}x{MAPN}x{MAPN},r_bias_pub:{u}x{c_hs},\
-         pub_idx:{b},rspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS}"
+        "tech_slots:{g}x{GEN_MAX_TECHLINE}x{GEN_TECH_SLOT_DIM},\
+         gen_scal:{g}x{GEN_SCAL_DIM},\
+         pool_h128:{g}x{GEN_B_MAX}x{POOL_H128_DIM},\
+         hand_b:{g}x{GEN_B_MAX}x{RSPELL_CHANNELS}x{NUM_SPELLS},\
+         board_mask:{g}x{GEN_B_MAX},\
+         global_scal:{g}x{GLOBAL_SCAL_DIM},\
+         grp:{m},\
+         cand_delta:{m}x{GEN_CAND_DELTA_DIM},\
+         z_override:{g}x{GEN_B_MAX}x{GEN_D_EMB},\
+         use_z_override:{g}x{GEN_B_MAX}x1"
+    )
+}
+
+fn board_ebm_profile_str(np: usize, ne: usize) -> String {
+    format!(
+        "z_b_prop:{np}x{GEN_D_EMB},\
+         tech_ctx_prop:{np}x{GEN_D_EMB},\
+         m_eff_rem:{np}x1,\
+         z_b_eval:{ne}x{GEN_D_EMB},\
+         tech_ctx_eval:{ne}x{GEN_D_EMB},\
+         e_b:{ne}x3,\
+         c_b:{ne}x3"
     )
 }
 
@@ -680,6 +878,7 @@ fn tier2_profile_str_arb_compact(
     tier2_profile_str_arb_compact_for(b, t, u, c_hs, n_scalars, D_UNIT)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn tier2_profile_str_arb_compact_for(
     b: usize,
     t: usize,
@@ -688,16 +887,39 @@ fn tier2_profile_str_arb_compact_for(
     n_scalars: usize,
     d_unit: usize,
 ) -> String {
+    tier2_profile_str_arb_compact_ext(b, t, u, c_hs, n_scalars, d_unit, false)
+}
+
+fn tier2_profile_str_arb_compact_ext(
+    b: usize,
+    t: usize,
+    u: usize,
+    c_hs: usize,
+    n_scalars: usize,
+    d_unit: usize,
+    t1_split_global: bool,
+) -> String {
     let pack_dim = ut0_pack_len_for(c_hs, d_unit);
     if is_spells_model(n_scalars) {
-        format!(
-            "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
-             ut0_pack:{u}x{pack_dim},\
-             hidx:{b},nfinal:{b}x{CELLS},nflags:{b}x{CELLS},\
-             nreinf:{b}x{MAX_ROSTER_SLOTS}x2,nscal:{b}x{n_scalars},\
-             nspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS},ndur:{b}x{CELLS}x{RDUR_CHANNELS},\
-             k_pack:{t}"
-        )
+        if t1_split_global {
+            format!(
+                "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
+                 ut0_pack:{u}x{pack_dim},\
+                 hidx:{b},nfinal:{b}x{CELLS},nflags:{b}x{CELLS},\
+                 nreinf:{b}x{MAX_ROSTER_SLOTS}x2,nscal:{b}x{n_scalars},\
+                 nspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS},ndur:{b}x{CELLS}x{RDUR_CHANNELS},\
+                 global_scal:{b}x{GLOBAL_SCAL_DIM},ctx_128:{b}x{GEN_CTX_DIM},k_pack:{t}"
+            )
+        } else {
+            format!(
+                "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
+                 ut0_pack:{u}x{pack_dim},\
+                 hidx:{b},nfinal:{b}x{CELLS},nflags:{b}x{CELLS},\
+                 nreinf:{b}x{MAX_ROSTER_SLOTS}x2,nscal:{b}x{n_scalars},\
+                 nspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS},ndur:{b}x{CELLS}x{RDUR_CHANNELS},\
+                 k_pack:{t}"
+            )
+        }
     } else {
         format!(
             "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
@@ -711,9 +933,11 @@ fn tier2_profile_str_arb_compact_for(
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn tier2_energy_profile_str(b: usize, u: usize, c_hs: usize, n_scalars: usize) -> String {
-    tier2_energy_profile_str_for(b, u, c_hs, n_scalars, D_UNIT)
+    tier2_energy_profile_str_ext(b, u, c_hs, n_scalars, D_UNIT, false)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 fn tier2_energy_profile_str_for(
     b: usize,
     u: usize,
@@ -721,15 +945,37 @@ fn tier2_energy_profile_str_for(
     n_scalars: usize,
     d_unit: usize,
 ) -> String {
+    tier2_energy_profile_str_ext(b, u, c_hs, n_scalars, d_unit, false)
+}
+
+fn tier2_energy_profile_str_ext(
+    b: usize,
+    u: usize,
+    c_hs: usize,
+    n_scalars: usize,
+    d_unit: usize,
+    t1_split_global: bool,
+) -> String {
     let pack_dim = ut0_pack_len_for(c_hs, d_unit);
     if is_spells_model(n_scalars) {
-        format!(
-            "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
-             ut0_pack:{u}x{pack_dim},\
-             hidx:{b},nfinal:{b}x{CELLS},nflags:{b}x{CELLS},\
-             nreinf:{b}x{MAX_ROSTER_SLOTS}x2,nscal:{b}x{n_scalars},\
-             nspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS},ndur:{b}x{CELLS}x{RDUR_CHANNELS}"
-        )
+        if t1_split_global {
+            format!(
+                "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
+                 ut0_pack:{u}x{pack_dim},\
+                 hidx:{b},nfinal:{b}x{CELLS},nflags:{b}x{CELLS},\
+                 nreinf:{b}x{MAX_ROSTER_SLOTS}x2,nscal:{b}x{n_scalars},\
+                 nspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS},ndur:{b}x{CELLS}x{RDUR_CHANNELS},\
+                 global_scal:{b}x{GLOBAL_SCAL_DIM},ctx_128:{b}x{GEN_CTX_DIM}"
+            )
+        } else {
+            format!(
+                "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
+                 ut0_pack:{u}x{pack_dim},\
+                 hidx:{b},nfinal:{b}x{CELLS},nflags:{b}x{CELLS},\
+                 nreinf:{b}x{MAX_ROSTER_SLOTS}x2,nscal:{b}x{n_scalars},\
+                 nspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS},ndur:{b}x{CELLS}x{RDUR_CHANNELS}"
+            )
+        }
     } else {
         format!(
             "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
@@ -755,8 +1001,10 @@ const DEFAULT_CG_KIDS: usize = 48;
 /// Default tier-2 kids per CUDA-graph bucket row for `arb24` (64 saves 33% kid
 /// buffer/H2D/D2H vs 96; rare batches exceeding `b * kpr` chunk cleanly).
 const DEFAULT_CG_KIDS_ARB: usize = 64;
-/// Maximum cached oriented rosters per `OrtLatticeEval` instance (`T0Cache`).
-const T0_CACHE_CAP: usize = 8192;
+/// Maximum cached oriented rosters per `OrtLatticeEval` instance (`T0Cache`, sharded across 16 shards).
+const T0_CACHE_CAP: usize = 16_384;
+/// Number of lock shards in [`T0Cache`].
+const T0_CACHE_SHARDS: usize = 16;
 /// Default number of resident trunk slots in the shared GPU `hs` cache across
 /// all runners of an evaluator (4096 x 25.6 KB = 104 MiB total on board10,
 /// 4096 x 9.4 KB = 38.5 MiB total on 7x7).
@@ -1201,7 +1449,8 @@ struct T0CacheInner {
     order: VecDeque<T0Key>,
 }
 
-/// Per-[`OrtLatticeEval`] CPU ORT session and cache for `t0.onnx`.
+/// Per-[`OrtLatticeEval`] CPU ORT session and sharded cache (`16,384` entries across
+/// `T0_CACHE_SHARDS = 16` shards) for `t0.onnx`.
 ///
 /// Configured with `intra_threads(1)` and `inter_threads(1)` so concurrent
 /// evaluators never spin up OpenMP thread pools. On cache miss, evaluates both
@@ -1209,8 +1458,11 @@ struct T0CacheInner {
 struct T0Cache {
     id: u64,
     session: Mutex<Session>,
-    inner: Mutex<T0CacheInner>,
-    cap: usize,
+    shards: Vec<Mutex<T0CacheInner>>,
+    shard_cap: usize,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    inserts: AtomicU64,
     arb_folded: bool,
     c_hs: usize,
     d_unit: usize,
@@ -1339,22 +1591,65 @@ impl T0Cache {
             );
             (false, c_hs)
         };
+        let mut shards = Vec::with_capacity(T0_CACHE_SHARDS);
+        let shard_cap = (T0_CACHE_CAP / T0_CACHE_SHARDS).max(1);
+        for i in 0..T0_CACHE_SHARDS {
+            shards.push(Mutex::new(T0CacheInner {
+                map: HashMap::with_capacity_and_hasher(
+                    64,
+                    FastFixedState::with_seed(0x7430_6361_6368_6531u64.wrapping_add(i as u64)),
+                ),
+                order: VecDeque::with_capacity(64),
+            }));
+        }
         Ok(T0Cache {
             id: T0_CACHE_NEXT_ID.fetch_add(1, Relaxed),
             session: Mutex::new(session),
-            inner: Mutex::new(T0CacheInner {
-                map: HashMap::with_capacity_and_hasher(
-                    256,
-                    FastFixedState::with_seed(0x7430_6361_6368_6531),
-                ),
-                order: VecDeque::with_capacity(256),
-            }),
-            cap: T0_CACHE_CAP,
+            shards,
+            shard_cap,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            inserts: AtomicU64::new(0),
             arb_folded: eff_folded,
             c_hs: eff_c_hs,
             d_unit,
             has_rnecro_input,
         })
+    }
+
+    #[inline]
+    fn shard_idx(key: &T0Key) -> usize {
+        let mut h = FastFixedState::with_seed(0x7430_7368_6172_6431).build_hasher();
+        key.hash(&mut h);
+        (h.finish() as usize) & (T0_CACHE_SHARDS - 1)
+    }
+
+    #[inline]
+    fn stats(&self) -> (u64, u64, u64) {
+        (
+            self.hits.load(Relaxed),
+            self.misses.load(Relaxed),
+            self.inserts.load(Relaxed),
+        )
+    }
+
+    fn insert_key(&self, k: T0Key, v: Arc<T0Out>) {
+        let mut g = self.shards[Self::shard_idx(&k)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if g.map.contains_key(&k) {
+            return;
+        }
+        while g.map.len() >= self.shard_cap {
+            if let Some(old_k) = g.order.pop_front() {
+                g.map.remove(&old_k);
+            } else {
+                break;
+            }
+        }
+        g.map.insert(k, v);
+        g.order.push_back(k);
+        self.inserts.fetch_add(1, Relaxed);
     }
 
     fn arb_folded(&self) -> bool {
@@ -1381,16 +1676,22 @@ impl T0Cache {
             necro_opp,
         };
         if let Some(hit) = T0_TLS_CACHE.with(|c| c.borrow().get(self.id, &key0)) {
+            self.hits.fetch_add(1, Relaxed);
             return Ok(hit);
         }
         {
-            let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let g = self.shards[Self::shard_idx(&key0)]
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             if let Some(hit) = g.map.get(&key0) {
                 let cloned = Arc::clone(hit);
+                drop(g);
+                self.hits.fetch_add(1, Relaxed);
                 T0_TLS_CACHE.with(|c| c.borrow_mut().insert(self.id, key0, Arc::clone(&cloned)));
                 return Ok(cloned);
             }
         }
+        self.misses.fetch_add(1, Relaxed);
         let rtbl_flat = pack_rtbl_for_roster(roster, self.d_unit);
         let rnecro0 = pack_rnecro_for_d_unit(necro_me, necro_opp, self.d_unit);
         let rnecro1 = pack_rnecro_for_d_unit(necro_opp, necro_me, self.d_unit);
@@ -1538,26 +1839,10 @@ impl T0Cache {
             necro_me: necro_opp,
             necro_opp: necro_me,
         };
-        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let insert_one = |inner: &mut T0CacheInner, cap: usize, k: T0Key, v: Arc<T0Out>| {
-            if inner.map.contains_key(&k) {
-                return;
-            }
-            while inner.map.len() >= cap {
-                if let Some(old_k) = inner.order.pop_front() {
-                    inner.map.remove(&old_k);
-                } else {
-                    break;
-                }
-            }
-            inner.map.insert(k, v);
-            inner.order.push_back(k);
-        };
-        insert_one(&mut g, self.cap, key0, Arc::clone(&out0));
+        self.insert_key(key0, Arc::clone(&out0));
         if key1 != key0 {
-            insert_one(&mut g, self.cap, key1, out1);
+            self.insert_key(key1, out1);
         }
-        drop(g);
         T0_TLS_CACHE.with(|c| c.borrow_mut().insert(self.id, key0, Arc::clone(&out0)));
         Ok(out0)
     }
@@ -1707,6 +1992,8 @@ struct ArbBatch {
     t1_hs_meta: Vec<T1KeyMeta>,
     /// Per-T1-row 128-bit public-board-only fingerprint (excluding `rspell`) for `t1_split_world` dedup.
     t1_pub_fp: Vec<u128>,
+    /// Per-T1-row generaling context `ctx_128` (`[n1, GEN_CTX_DIM]`, populated when `t1_split_global = true`).
+    t1_ctx_128: Vec<f16>,
     /// Tier-2 inputs (`n2` rows).
     turn_meta: Vec<Arc<ArbTurnMeta>>,
     nfinal: Vec<u8>,
@@ -1718,6 +2005,11 @@ struct ArbBatch {
     /// Worker-narrowed `f16` Tier-2 scalars (`[n2, n_scalars]`, populated when `arb_compact = true`)
     /// so runner threads copy raw `f16` bytes with zero `f32 -> f16` conversion.
     nscal_f16: Vec<f16>,
+    /// Per-T2-row root turn-start `global_scal` (`[n2, GLOBAL_SCAL_DIM]`, extracted per row from
+    /// `r.root`'s turn-start `rscal` when `t1_split_global = true`, NEVER from mid-turn `nscal`).
+    t2_global_scal: Vec<f32>,
+    /// Per-T2-row generaling context `ctx_128` (`[n2, GEN_CTX_DIM]`, populated when `t1_split_global = true`).
+    t2_ctx_128: Vec<f16>,
     /// Worker-packed `V3b` UltraSparse kids (populated when `arb_folded = true`).
     packed_kids: Vec<PackedKid>,
 }
@@ -1732,6 +2024,7 @@ impl ArbBatch {
         self.t1_t0.clear();
         self.t1_hs_meta.clear();
         self.t1_pub_fp.clear();
+        self.t1_ctx_128.clear();
         self.turn_meta.clear();
         self.nfinal.clear();
         self.nflags.clear();
@@ -1739,6 +2032,8 @@ impl ArbBatch {
         self.nspell.clear();
         self.ndur.clear();
         self.nscal_f16.clear();
+        self.t2_global_scal.clear();
+        self.t2_ctx_128.clear();
         self.packed_kids.clear();
     }
 
@@ -1884,6 +2179,8 @@ struct Batch {
     n_scalars: usize,
     /// Populated when evaluating an `arb_roster` (`arb24`) model.
     arb: Option<ArbBatch>,
+    /// When `true`, runner also returns per-T1-row `pool_h128: f16[n1, 256]` in `Outs`/`SharedBatchOut`.
+    want_pool_h128: bool,
 }
 
 impl Batch {
@@ -1931,6 +2228,7 @@ impl Batch {
         self.kids_len.clear();
         self.slots = 0;
         self.n_scalars = 0;
+        self.want_pool_h128 = false;
         if let Some(a) = &mut self.arb {
             a.clear();
         }
@@ -1991,6 +2289,9 @@ fn recycle_bundle(mut b: Batch, mut o: Outs) {
             a.rboard.capacity() > 512 * CELLS
                 || a.nfinal.capacity() > 512 * CELLS
                 || a.nscal_f16.capacity() > 512 * N_GLOBAL_SCALARS_S50
+                || a.t1_ctx_128.capacity() > 512 * GEN_CTX_DIM
+                || a.t2_ctx_128.capacity() > 512 * GEN_CTX_DIM
+                || a.t2_global_scal.capacity() > 512 * GLOBAL_SCAL_DIM
                 || a.packed_kids.capacity() > 65_536
         })
         || b.kids_flat.capacity() > 65_536
@@ -2031,6 +2332,8 @@ struct SharedBatchOut {
     kids_len: Vec<u32>,
     v2: Vec<f32>,
     energy: Vec<f32>,
+    /// Optional per-T1-row `pool_h128: f16[n1 * POOL_H128_DIM]` populated ONLY when `want_pool_h128` is set.
+    pool_h128: Vec<f16>,
 }
 
 impl SharedBatchOut {
@@ -2044,6 +2347,7 @@ impl SharedBatchOut {
         self.kids_len.clear();
         self.v2.clear();
         self.energy.clear();
+        self.pool_h128.clear();
     }
 }
 
@@ -2075,6 +2379,7 @@ impl Drop for SharedOutLease {
                 && buf.v2.capacity() <= 4096
                 && buf.energy.capacity() <= 4096
                 && buf.kids_len.capacity() <= 4096
+                && buf.pool_h128.capacity() <= 512 * POOL_H128_DIM
             {
                 let mut g = self.pool.lock().unwrap_or_else(|p| p.into_inner());
                 if g.len() < 8 {
@@ -2113,6 +2418,8 @@ struct Outs {
     v2: Vec<f32>,
     /// Per tier-2 row (NaN when the net has no energy output).
     energy: Vec<f32>,
+    /// Optional per-T1-row `pool_h128` for direct (non-shared) outputs.
+    pool_h128: Vec<f16>,
     /// Zero-copy slice into the runner's pooled [`SharedBatchOut`] when populated by `split_outputs`.
     shared: Option<SharedOutSlice>,
     recycle: Option<Batch>,
@@ -2128,8 +2435,35 @@ impl Outs {
         self.kids_len.clear();
         self.v2.clear();
         self.energy.clear();
+        self.pool_h128.clear();
         self.shared = None;
         self.recycle = None;
+    }
+
+    #[inline]
+    fn pool_h128_slices(&self, n1_tr: usize) -> (&[f16], &[f16]) {
+        match &self.shared {
+            Some(sh) => {
+                let b = sh.shared.get();
+                if b.pool_h128.is_empty() {
+                    (&[], &[])
+                } else {
+                    (
+                        &b.pool_h128[sh.o1_tr * POOL_H128_DIM
+                            ..(sh.o1_tr + sh.m1_tr) * POOL_H128_DIM],
+                        &b.pool_h128[sh.o1_vo * POOL_H128_DIM
+                            ..(sh.o1_vo + sh.m1_vo) * POOL_H128_DIM],
+                    )
+                }
+            }
+            None => {
+                if self.pool_h128.is_empty() {
+                    (&[], &[])
+                } else {
+                    self.pool_h128.split_at(n1_tr * POOL_H128_DIM)
+                }
+            }
+        }
     }
 
     #[inline]
@@ -2827,6 +3161,17 @@ pub struct OrtLatticeEval {
     /// `lattice.json` / `meta.json` `t1_split_world` (default `false`): Wave-24 split
     /// `tier1_board.onnx` (public board -> `h`, `r_bias_pub`) + `tier1_world_head.onnx` (`v1`).
     t1_split_world: bool,
+    /// `lattice.json` / `meta.json` `t1_split_global` (default `false`): Split-Global
+    /// canonicalized board trunk (`pool_h128` + `r_bias_local`) + in-graph `PostCacheFiLM`
+    /// (`global_scal` + `ctx_128`).
+    t1_split_global: bool,
+    /// Execution provider and FP16 mode used when loading (reused by `--gen-net` / `--ebm-net` overrides).
+    ep: String,
+    fp16: bool,
+    /// Fused Engine 1 (`gen_core.onnx`), auto-loaded if present or via `load_gen_core_override`.
+    gen_core: Option<Arc<GenCoreEngine>>,
+    /// Fused Engine 2 (`board_ebm.onnx`), auto-loaded if present or via `load_board_ebm_override`.
+    board_ebm: Option<Arc<BoardEbmEngine>>,
     /// `lattice.json` / `meta.json` `per_side_necro` (default `false`): `s22` per-side
     /// Necromancer encoding (`rnecro` on `t0.onnx`/`tier1.onnx`, `unecro` on unfolded `tier2.onnx`).
     per_side_necro: bool,
@@ -2991,6 +3336,13 @@ struct RunScratch {
     split_hit_rbias: Vec<f32>,
     split_plain_h: Vec<f16>,
     split_plain_rbias: Vec<f32>,
+    /// Reusable Split-Global staging buffers (`global_scal`, `ctx_128`, `pool_h128`).
+    split_global_scal: Vec<f32>,
+    split_ctx_128: Vec<f16>,
+    split_miss_pool: Vec<f16>,
+    out_pool_h128: Vec<f16>,
+    t2_gscal_zero: Vec<f32>,
+    t2_ctx_zero: Vec<f16>,
 }
 
 impl Default for RunScratch {
@@ -3058,6 +3410,12 @@ impl Default for RunScratch {
             split_hit_rbias: Vec::new(),
             split_plain_h: Vec::new(),
             split_plain_rbias: Vec::new(),
+            split_global_scal: Vec::new(),
+            split_ctx_128: Vec::new(),
+            split_miss_pool: Vec::new(),
+            out_pool_h128: Vec::new(),
+            t2_gscal_zero: Vec::new(),
+            t2_ctx_zero: Vec::new(),
         }
     }
 }
@@ -3128,6 +3486,28 @@ fn flatten_t1_t0(
     }
 }
 
+#[inline]
+fn trt_arch_sig_sg(base: String, t1_split_global: bool) -> String {
+    if t1_split_global {
+        format!("{base}_sg2")
+    } else {
+        base
+    }
+}
+
+#[inline]
+fn trt_cache_name_sg(base: String, t1_split_global: bool) -> String {
+    if t1_split_global {
+        if let Some(prefix) = base.strip_suffix(".trt_cache") {
+            format!("{prefix}_sg2.trt_cache")
+        } else {
+            format!("{base}_sg2")
+        }
+    } else {
+        base
+    }
+}
+
 /// Config for lazily building plain (non-CUDA-graph) fallback `Session`s only
 /// when a call cannot be served by [`Graphs`].
 #[derive(Clone)]
@@ -3142,6 +3522,7 @@ struct PlainSessionCfg {
     arb_folded: bool,
     arb_compact: bool,
     t1_split_world: bool,
+    t1_split_global: bool,
     has_t2_energy: bool,
     per_side_necro: bool,
     d_unit: usize,
@@ -3245,6 +3626,7 @@ fn ensure_tier1_d_unit_matches(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ensure_tier2_folded_matches(
     sess: &Session,
     arb_roster: bool,
@@ -3254,6 +3636,7 @@ fn ensure_tier2_folded_matches(
     d_unit: usize,
     n_scalars: usize,
     per_side_necro: bool,
+    t1_split_global: bool,
 ) -> Result<()> {
     if !arb_roster {
         return Ok(());
@@ -3334,6 +3717,48 @@ fn ensure_tier2_folded_matches(
                     ensure!(
                         *ty == TensorElementType::Uint8,
                         "compact tier2.onnx {name} dtype {ty:?} != Uint8"
+                    );
+                }
+            }
+        }
+        ensure!(
+            !sess.inputs().iter().any(|i| i.name() == "film_gb"),
+            "compact tier2.onnx has legacy film_gb input; re-export with in-graph PostCacheFiLM (global_scal + ctx_128)"
+        );
+        let gscal_in = sess.inputs().iter().find(|i| i.name() == "global_scal");
+        let ctx_in = sess.inputs().iter().find(|i| i.name() == "ctx_128");
+        ensure!(
+            gscal_in.is_some() == t1_split_global && ctx_in.is_some() == t1_split_global,
+            "compact tier2.onnx input mismatch: has global_scal={} ctx_128={} but t1_split_global={t1_split_global}",
+            gscal_in.is_some(),
+            ctx_in.is_some()
+        );
+        if let Some(gs) = gscal_in {
+            if let ValueType::Tensor { ty, shape, .. } = gs.dtype() {
+                ensure!(
+                    *ty == TensorElementType::Float32,
+                    "compact tier2.onnx global_scal dtype {ty:?} != Float32"
+                );
+                if shape.len() == 2 && shape[1] > 0 {
+                    ensure!(
+                        shape[1] as usize == GLOBAL_SCAL_DIM,
+                        "compact tier2.onnx global_scal width {} != {GLOBAL_SCAL_DIM}",
+                        shape[1]
+                    );
+                }
+            }
+        }
+        if let Some(ci) = ctx_in {
+            if let ValueType::Tensor { ty, shape, .. } = ci.dtype() {
+                ensure!(
+                    *ty == TensorElementType::Float16,
+                    "compact tier2.onnx ctx_128 dtype {ty:?} != Float16"
+                );
+                if shape.len() == 2 && shape[1] > 0 {
+                    ensure!(
+                        shape[1] as usize == GEN_CTX_DIM,
+                        "compact tier2.onnx ctx_128 width {} != {GEN_CTX_DIM}",
+                        shape[1]
                     );
                 }
             }
@@ -3431,6 +3856,7 @@ fn ensure_tier2_energy_matches(
     c_hs: usize,
     d_unit: usize,
     n_scalars: usize,
+    t1_split_global: bool,
 ) -> Result<()> {
     for req in ["yh_base", "ut0_pack", "hidx", "nfinal", "nflags", "nreinf", "nscal"] {
         ensure!(
@@ -3453,6 +3879,48 @@ fn ensure_tier2_energy_matches(
                 ensure!(
                     *ty == TensorElementType::Uint8,
                     "tier2_energy.onnx {name} dtype {ty:?} != Uint8"
+                );
+            }
+        }
+    }
+    ensure!(
+        !sess.inputs().iter().any(|i| i.name() == "film_gb"),
+        "tier2_energy.onnx has legacy film_gb input; re-export with in-graph PostCacheFiLM (global_scal + ctx_128)"
+    );
+    let gscal_in = sess.inputs().iter().find(|i| i.name() == "global_scal");
+    let ctx_in = sess.inputs().iter().find(|i| i.name() == "ctx_128");
+    ensure!(
+        gscal_in.is_some() == t1_split_global && ctx_in.is_some() == t1_split_global,
+        "tier2_energy.onnx input mismatch: has global_scal={} ctx_128={} but t1_split_global={t1_split_global}",
+        gscal_in.is_some(),
+        ctx_in.is_some()
+    );
+    if let Some(gs) = gscal_in {
+        if let ValueType::Tensor { ty, shape, .. } = gs.dtype() {
+            ensure!(
+                *ty == TensorElementType::Float32,
+                "tier2_energy.onnx global_scal dtype {ty:?} != Float32"
+            );
+            if shape.len() == 2 && shape[1] > 0 {
+                ensure!(
+                    shape[1] as usize == GLOBAL_SCAL_DIM,
+                    "tier2_energy.onnx global_scal width {} != {GLOBAL_SCAL_DIM}",
+                    shape[1]
+                );
+            }
+        }
+    }
+    if let Some(ci) = ctx_in {
+        if let ValueType::Tensor { ty, shape, .. } = ci.dtype() {
+            ensure!(
+                *ty == TensorElementType::Float16,
+                "tier2_energy.onnx ctx_128 dtype {ty:?} != Float16"
+            );
+            if shape.len() == 2 && shape[1] > 0 {
+                ensure!(
+                    shape[1] as usize == GEN_CTX_DIM,
+                    "tier2_energy.onnx ctx_128 width {} != {GEN_CTX_DIM}",
+                    shape[1]
                 );
             }
         }
@@ -3498,6 +3966,7 @@ fn ensure_tier1_board_matches(
     c_hs: usize,
     d_unit: usize,
     n_scalars: usize,
+    t1_split_global: bool,
 ) -> Result<()> {
     for req in [
         "rboard", "rterr", "rscal", "rreinf", "rtbl", "rt0_ctx", "rnecro", "rdur",
@@ -3588,33 +4057,86 @@ fn ensure_tier1_board_matches(
             );
         }
     }
+    let rb_name = if t1_split_global {
+        "r_bias_local"
+    } else {
+        "r_bias_pub"
+    };
     let rb_out = sess
         .outputs()
         .iter()
-        .find(|o| o.name() == "r_bias_pub")
-        .ok_or_else(|| anyhow!("tier1_board.onnx missing required output 'r_bias_pub'"))?;
+        .find(|o| o.name() == rb_name)
+        .ok_or_else(|| anyhow!("tier1_board.onnx missing required output '{rb_name}'"))?;
     if let ValueType::Tensor { ty, shape, .. } = rb_out.dtype() {
         ensure!(
             *ty == TensorElementType::Float32,
-            "tier1_board.onnx r_bias_pub dtype {ty:?} != Float32"
+            "tier1_board.onnx {rb_name} dtype {ty:?} != Float32"
         );
         if shape.len() == 2 && shape[1] > 0 {
             ensure!(
                 shape[1] as usize == c_hs,
-                "tier1_board.onnx r_bias_pub dim {} != c_hs {c_hs}",
+                "tier1_board.onnx {rb_name} dim {} != c_hs {c_hs}",
                 shape[1]
             );
+        }
+    }
+    if t1_split_global {
+        let pool_out = sess
+            .outputs()
+            .iter()
+            .find(|o| o.name() == "pool_h128")
+            .ok_or_else(|| anyhow!("split-global tier1_board.onnx missing required output 'pool_h128'"))?;
+        if let ValueType::Tensor { ty, shape, .. } = pool_out.dtype() {
+            ensure!(
+                *ty == TensorElementType::Float16,
+                "tier1_board.onnx pool_h128 dtype {ty:?} != Float16"
+            );
+            if shape.len() == 2 && shape[1] > 0 {
+                ensure!(
+                    shape[1] as usize == POOL_H128_DIM,
+                    "tier1_board.onnx pool_h128 dim {} != {POOL_H128_DIM}",
+                    shape[1]
+                );
+            }
         }
     }
     Ok(())
 }
 
-fn ensure_tier1_world_head_matches(sess: &Session, c_hs: usize) -> Result<()> {
-    for req in ["h_pub", "r_bias_pub", "pub_idx", "rspell"] {
+fn ensure_tier1_world_head_matches(
+    sess: &Session,
+    c_hs: usize,
+    t1_split_global: bool,
+) -> Result<()> {
+    let rb_name = if t1_split_global {
+        "r_bias_local"
+    } else {
+        "r_bias_pub"
+    };
+    for req in ["h_pub", rb_name, "pub_idx", "rspell"] {
         ensure!(
             sess.inputs().iter().any(|i| i.name() == req),
             "tier1_world_head.onnx missing required input '{req}'"
         );
+    }
+    ensure!(
+        !sess.inputs().iter().any(|i| i.name() == "film_gb"),
+        "tier1_world_head.onnx has legacy film_gb input; re-export with in-graph PostCacheFiLM (global_scal + ctx_128)"
+    );
+    if t1_split_global {
+        for req in ["global_scal", "ctx_128"] {
+            ensure!(
+                sess.inputs().iter().any(|i| i.name() == req),
+                "split-global tier1_world_head.onnx missing required input '{req}'"
+            );
+        }
+    } else {
+        for forbidden in ["global_scal", "ctx_128"] {
+            ensure!(
+                !sess.inputs().iter().any(|i| i.name() == forbidden),
+                "tier1_world_head.onnx has {forbidden} input but t1_split_global=false"
+            );
+        }
     }
     if let Some(hp) = sess.inputs().iter().find(|i| i.name() == "h_pub") {
         if let ValueType::Tensor { ty, shape, .. } = hp.dtype() {
@@ -3631,18 +4153,50 @@ fn ensure_tier1_world_head_matches(sess: &Session, c_hs: usize) -> Result<()> {
             }
         }
     }
-    if let Some(rb) = sess.inputs().iter().find(|i| i.name() == "r_bias_pub") {
+    if let Some(rb) = sess.inputs().iter().find(|i| i.name() == rb_name) {
         if let ValueType::Tensor { ty, shape, .. } = rb.dtype() {
             ensure!(
                 *ty == TensorElementType::Float32,
-                "tier1_world_head.onnx r_bias_pub dtype {ty:?} != Float32"
+                "tier1_world_head.onnx {rb_name} dtype {ty:?} != Float32"
             );
             if shape.len() == 2 && shape[1] > 0 {
                 ensure!(
                     shape[1] as usize == c_hs,
-                    "tier1_world_head.onnx r_bias_pub dim {} != c_hs {c_hs}",
+                    "tier1_world_head.onnx {rb_name} dim {} != c_hs {c_hs}",
                     shape[1]
                 );
+            }
+        }
+    }
+    if t1_split_global {
+        if let Some(gs) = sess.inputs().iter().find(|i| i.name() == "global_scal") {
+            if let ValueType::Tensor { ty, shape, .. } = gs.dtype() {
+                ensure!(
+                    *ty == TensorElementType::Float32,
+                    "tier1_world_head.onnx global_scal dtype {ty:?} != Float32"
+                );
+                if shape.len() == 2 && shape[1] > 0 {
+                    ensure!(
+                        shape[1] as usize == GLOBAL_SCAL_DIM,
+                        "tier1_world_head.onnx global_scal dim {} != {GLOBAL_SCAL_DIM}",
+                        shape[1]
+                    );
+                }
+            }
+        }
+        if let Some(ci) = sess.inputs().iter().find(|i| i.name() == "ctx_128") {
+            if let ValueType::Tensor { ty, shape, .. } = ci.dtype() {
+                ensure!(
+                    *ty == TensorElementType::Float16,
+                    "tier1_world_head.onnx ctx_128 dtype {ty:?} != Float16"
+                );
+                if shape.len() == 2 && shape[1] > 0 {
+                    ensure!(
+                        shape[1] as usize == GEN_CTX_DIM,
+                        "tier1_world_head.onnx ctx_128 dim {} != {GEN_CTX_DIM}",
+                        shape[1]
+                    );
+                }
             }
         }
     }
@@ -3696,30 +4250,36 @@ fn build_plain_session(
     let stem = trt_t1_cache_stem(raw_stem, t1_quant);
     let cache = cfg
         .dir
-        .join(trt_cache_name_ext(
-            &stem,
-            cfg.sparse_planes,
-            cfg.n_scalars,
-            lv_slots,
-            cfg.arb_roster,
-            cfg.arb_folded,
-            cfg.arb_compact,
-            cfg.c,
-            cfg.d_unit,
+        .join(trt_cache_name_sg(
+            trt_cache_name_ext(
+                &stem,
+                cfg.sparse_planes,
+                cfg.n_scalars,
+                lv_slots,
+                cfg.arb_roster,
+                cfg.arb_folded,
+                cfg.arb_compact,
+                cfg.c,
+                cfg.d_unit,
+            ),
+            cfg.t1_split_global,
         ))
         .to_string_lossy()
         .into_owned();
     if cfg.ep == "trt" {
-        let arch_sig = trt_arch_sig_with_quant(
-            cfg.sparse_planes,
-            cfg.n_scalars,
-            lv_slots,
-            cfg.arb_roster,
-            cfg.arb_folded,
-            cfg.arb_compact,
-            cfg.c,
-            cfg.d_unit,
-            t1_quant,
+        let arch_sig = trt_arch_sig_sg(
+            trt_arch_sig_with_quant(
+                cfg.sparse_planes,
+                cfg.n_scalars,
+                lv_slots,
+                cfg.arb_roster,
+                cfg.arb_folded,
+                cfg.arb_compact,
+                cfg.c,
+                cfg.d_unit,
+                t1_quant,
+            ),
+            cfg.t1_split_global,
         );
         let role = TrtModelRole::from_onnx_name(name);
         let timing_sub = trt_dynamic_role_timing_subdir(&arch_sig, role);
@@ -3795,7 +4355,13 @@ fn build_plain_s1_board(cfg: &PlainSessionCfg) -> Result<Session> {
         pb(64),
         pb(MAX_ROWS),
     )?;
-    ensure_tier1_board_matches(&sess, cfg.c, cfg.d_unit, cfg.n_scalars)?;
+    ensure_tier1_board_matches(
+        &sess,
+        cfg.c,
+        cfg.d_unit,
+        cfg.n_scalars,
+        cfg.t1_split_global,
+    )?;
     Ok(sess)
 }
 
@@ -3805,7 +4371,8 @@ fn build_plain_s1_world(cfg: &PlainSessionCfg) -> Result<Session> {
         "tier1_world_head.onnx requested but model does not have t1_split_world"
     );
     let c = cfg.c;
-    let pw = |u: usize, b: usize| tier1_world_head_profile_str(u, b, c);
+    let sg = cfg.t1_split_global;
+    let pw = |u: usize, b: usize| tier1_world_head_profile_str_ext(u, b, c, sg);
     let sess = build_plain_session(
         cfg,
         "tier1_world_head.onnx",
@@ -3814,7 +4381,7 @@ fn build_plain_s1_world(cfg: &PlainSessionCfg) -> Result<Session> {
         pw(64, 128),
         pw(MAX_ROWS, MAX_ROWS),
     )?;
-    ensure_tier1_world_head_matches(&sess, cfg.c)?;
+    ensure_tier1_world_head_matches(&sess, cfg.c, cfg.t1_split_global)?;
     Ok(sess)
 }
 
@@ -3823,9 +4390,10 @@ fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
     let d_unit = cfg.d_unit;
     let ns = cfg.n_scalars;
     let psn = cfg.per_side_necro;
+    let sg = cfg.t1_split_global;
     let sess = if cfg.arb_roster && cfg.arb_compact {
         let p2 = |b: usize, t: usize, u: usize| {
-            tier2_profile_str_arb_compact_for(b, t, u, c, ns, d_unit)
+            tier2_profile_str_arb_compact_ext(b, t, u, c, ns, d_unit, sg)
         };
         build_plain_session(
             cfg,
@@ -3878,6 +4446,7 @@ fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
         cfg.d_unit,
         cfg.n_scalars,
         cfg.per_side_necro,
+        cfg.t1_split_global,
     )?;
     Ok(sess)
 }
@@ -3890,7 +4459,8 @@ fn build_plain_s2e(cfg: &PlainSessionCfg) -> Result<Session> {
     let c = cfg.c;
     let d_unit = cfg.d_unit;
     let ns = cfg.n_scalars;
-    let pe = |b: usize, u: usize| tier2_energy_profile_str_for(b, u, c, ns, d_unit);
+    let sg = cfg.t1_split_global;
+    let pe = |b: usize, u: usize| tier2_energy_profile_str_ext(b, u, c, ns, d_unit, sg);
     let sess = build_plain_session(
         cfg,
         "tier2_energy.onnx",
@@ -3899,7 +4469,13 @@ fn build_plain_s2e(cfg: &PlainSessionCfg) -> Result<Session> {
         pe(64, 64),
         pe(MAX_ROWS, MAX_ROWS),
     )?;
-    ensure_tier2_energy_matches(&sess, cfg.c, cfg.d_unit, cfg.n_scalars)?;
+    ensure_tier2_energy_matches(
+        &sess,
+        cfg.c,
+        cfg.d_unit,
+        cfg.n_scalars,
+        cfg.t1_split_global,
+    )?;
     Ok(sess)
 }
 
@@ -4754,6 +5330,7 @@ fn run_plain_s2_arb_range(
     c: usize,
     arb_folded: bool,
     arb_compact: bool,
+    t1_split_global: bool,
     per_side_necro: bool,
     d_unit: usize,
     b: &Batch,
@@ -4833,19 +5410,54 @@ fn run_plain_s2_arb_range(
                 &arb.ndur[r0 * RDUR_LEN..r1 * RDUR_LEN],
             ))
             .map_err(e)?;
-            s2.run(ort_inputs![
-                "yh_base" => yh_base,
-                "ut0_pack" => ut0_pack,
-                "hidx" => hidx,
-                "nfinal" => nfinal,
-                "nflags" => nflags,
-                "nreinf" => nreinf,
-                "nscal" => nscal,
-                "nspell" => nspell,
-                "ndur" => ndur,
-                "k_pack" => k_pack,
-            ])
-            .map_err(e)?
+            if t1_split_global {
+                let gscal_s: &[f32] = if arb.t2_global_scal.len() >= r1 * GLOBAL_SCAL_DIM {
+                    &arb.t2_global_scal[r0 * GLOBAL_SCAL_DIM..r1 * GLOBAL_SCAL_DIM]
+                } else {
+                    ensure_len(&mut scratch.t2_gscal_zero, cn * GLOBAL_SCAL_DIM, 0.0);
+                    &scratch.t2_gscal_zero[..cn * GLOBAL_SCAL_DIM]
+                };
+                let ctx_s: &[f16] = if arb.t2_ctx_128.len() >= r1 * GEN_CTX_DIM {
+                    &arb.t2_ctx_128[r0 * GEN_CTX_DIM..r1 * GEN_CTX_DIM]
+                } else {
+                    ensure_len(&mut scratch.t2_ctx_zero, cn * GEN_CTX_DIM, f16::ZERO);
+                    &scratch.t2_ctx_zero[..cn * GEN_CTX_DIM]
+                };
+                let global_scal =
+                    TensorRef::from_array_view(([n, GLOBAL_SCAL_DIM as i64], gscal_s))
+                        .map_err(e)?;
+                let ctx_128 =
+                    TensorRef::from_array_view(([n, GEN_CTX_DIM as i64], ctx_s)).map_err(e)?;
+                s2.run(ort_inputs![
+                    "yh_base" => yh_base,
+                    "ut0_pack" => ut0_pack,
+                    "hidx" => hidx,
+                    "nfinal" => nfinal,
+                    "nflags" => nflags,
+                    "nreinf" => nreinf,
+                    "nscal" => nscal,
+                    "nspell" => nspell,
+                    "ndur" => ndur,
+                    "global_scal" => global_scal,
+                    "ctx_128" => ctx_128,
+                    "k_pack" => k_pack,
+                ])
+                .map_err(e)?
+            } else {
+                s2.run(ort_inputs![
+                    "yh_base" => yh_base,
+                    "ut0_pack" => ut0_pack,
+                    "hidx" => hidx,
+                    "nfinal" => nfinal,
+                    "nflags" => nflags,
+                    "nreinf" => nreinf,
+                    "nscal" => nscal,
+                    "nspell" => nspell,
+                    "ndur" => ndur,
+                    "k_pack" => k_pack,
+                ])
+                .map_err(e)?
+            }
         } else {
             s2.run(ort_inputs![
                 "yh_base" => yh_base,
@@ -5077,6 +5689,7 @@ fn run_plain_s2e_arb_range(
     s2e: &mut Session,
     c: usize,
     d_unit: usize,
+    t1_split_global: bool,
     b: &Batch,
     arb: &ArbBatch,
     r0: usize,
@@ -5131,18 +5744,51 @@ fn run_plain_s2e_arb_range(
             &arb.ndur[r0 * RDUR_LEN..r1 * RDUR_LEN],
         ))
         .map_err(e)?;
-        s2e.run(ort_inputs![
-            "yh_base" => yh_base,
-            "ut0_pack" => ut0_pack,
-            "hidx" => hidx,
-            "nfinal" => nfinal,
-            "nflags" => nflags,
-            "nreinf" => nreinf,
-            "nscal" => nscal,
-            "nspell" => nspell,
-            "ndur" => ndur,
-        ])
-        .map_err(e)?
+        if t1_split_global {
+            let gscal_s: &[f32] = if arb.t2_global_scal.len() >= r1 * GLOBAL_SCAL_DIM {
+                &arb.t2_global_scal[r0 * GLOBAL_SCAL_DIM..r1 * GLOBAL_SCAL_DIM]
+            } else {
+                ensure_len(&mut scratch.t2_gscal_zero, cn * GLOBAL_SCAL_DIM, 0.0);
+                &scratch.t2_gscal_zero[..cn * GLOBAL_SCAL_DIM]
+            };
+            let ctx_s: &[f16] = if arb.t2_ctx_128.len() >= r1 * GEN_CTX_DIM {
+                &arb.t2_ctx_128[r0 * GEN_CTX_DIM..r1 * GEN_CTX_DIM]
+            } else {
+                ensure_len(&mut scratch.t2_ctx_zero, cn * GEN_CTX_DIM, f16::ZERO);
+                &scratch.t2_ctx_zero[..cn * GEN_CTX_DIM]
+            };
+            let global_scal =
+                TensorRef::from_array_view(([n, GLOBAL_SCAL_DIM as i64], gscal_s)).map_err(e)?;
+            let ctx_128 =
+                TensorRef::from_array_view(([n, GEN_CTX_DIM as i64], ctx_s)).map_err(e)?;
+            s2e.run(ort_inputs![
+                "yh_base" => yh_base,
+                "ut0_pack" => ut0_pack,
+                "hidx" => hidx,
+                "nfinal" => nfinal,
+                "nflags" => nflags,
+                "nreinf" => nreinf,
+                "nscal" => nscal,
+                "nspell" => nspell,
+                "ndur" => ndur,
+                "global_scal" => global_scal,
+                "ctx_128" => ctx_128,
+            ])
+            .map_err(e)?
+        } else {
+            s2e.run(ort_inputs![
+                "yh_base" => yh_base,
+                "ut0_pack" => ut0_pack,
+                "hidx" => hidx,
+                "nfinal" => nfinal,
+                "nflags" => nflags,
+                "nreinf" => nreinf,
+                "nscal" => nscal,
+                "nspell" => nspell,
+                "ndur" => ndur,
+            ])
+            .map_err(e)?
+        }
     } else {
         s2e.run(ort_inputs![
             "yh_base" => yh_base,
@@ -5170,6 +5816,7 @@ fn run_plain_s2_arb_split_row(
     c: usize,
     arb_folded: bool,
     arb_compact: bool,
+    t1_split_global: bool,
     per_side_necro: bool,
     d_unit: usize,
     b: &Batch,
@@ -5266,19 +5913,55 @@ fn run_plain_s2_arb_split_row(
                     &arb.ndur[r * RDUR_LEN..(r + 1) * RDUR_LEN],
                 ))
                 .map_err(e)?;
-                s2.run(ort_inputs![
-                    "yh_base" => yh_base,
-                    "ut0_pack" => ut0_pack,
-                    "hidx" => hidx,
-                    "nfinal" => nfinal,
-                    "nflags" => nflags,
-                    "nreinf" => nreinf,
-                    "nscal" => nscal,
-                    "nspell" => nspell,
-                    "ndur" => ndur,
-                    "k_pack" => k_pack,
-                ])
-                .map_err(e)?
+                if t1_split_global {
+                    let gscal_s: &[f32] = if arb.t2_global_scal.len() >= (r + 1) * GLOBAL_SCAL_DIM {
+                        &arb.t2_global_scal[r * GLOBAL_SCAL_DIM..(r + 1) * GLOBAL_SCAL_DIM]
+                    } else {
+                        ensure_len(&mut scratch.t2_gscal_zero, GLOBAL_SCAL_DIM, 0.0);
+                        &scratch.t2_gscal_zero[..GLOBAL_SCAL_DIM]
+                    };
+                    let ctx_s: &[f16] = if arb.t2_ctx_128.len() >= (r + 1) * GEN_CTX_DIM {
+                        &arb.t2_ctx_128[r * GEN_CTX_DIM..(r + 1) * GEN_CTX_DIM]
+                    } else {
+                        ensure_len(&mut scratch.t2_ctx_zero, GEN_CTX_DIM, f16::ZERO);
+                        &scratch.t2_ctx_zero[..GEN_CTX_DIM]
+                    };
+                    let global_scal =
+                        TensorRef::from_array_view(([1i64, GLOBAL_SCAL_DIM as i64], gscal_s))
+                            .map_err(e)?;
+                    let ctx_128 =
+                        TensorRef::from_array_view(([1i64, GEN_CTX_DIM as i64], ctx_s))
+                            .map_err(e)?;
+                    s2.run(ort_inputs![
+                        "yh_base" => yh_base,
+                        "ut0_pack" => ut0_pack,
+                        "hidx" => hidx,
+                        "nfinal" => nfinal,
+                        "nflags" => nflags,
+                        "nreinf" => nreinf,
+                        "nscal" => nscal,
+                        "nspell" => nspell,
+                        "ndur" => ndur,
+                        "global_scal" => global_scal,
+                        "ctx_128" => ctx_128,
+                        "k_pack" => k_pack,
+                    ])
+                    .map_err(e)?
+                } else {
+                    s2.run(ort_inputs![
+                        "yh_base" => yh_base,
+                        "ut0_pack" => ut0_pack,
+                        "hidx" => hidx,
+                        "nfinal" => nfinal,
+                        "nflags" => nflags,
+                        "nreinf" => nreinf,
+                        "nscal" => nscal,
+                        "nspell" => nspell,
+                        "ndur" => ndur,
+                        "k_pack" => k_pack,
+                    ])
+                    .map_err(e)?
+                }
             } else {
                 s2.run(ort_inputs![
                     "yh_base" => yh_base,
@@ -5554,8 +6237,20 @@ fn extract_arb_t2_sub_batch(b: &Batch, arb: &ArbBatch, rows: &[usize], include_k
         nspell: Vec::with_capacity(if spells { n * RSPELL_LEN } else { 0 }),
         ndur: Vec::with_capacity(if spells { n * RDUR_LEN } else { 0 }),
         nscal_f16: Vec::with_capacity(if has_nscal_f16 { n * ns } else { 0 }),
+        t2_global_scal: Vec::with_capacity(if !arb.t2_global_scal.is_empty() {
+            n * GLOBAL_SCAL_DIM
+        } else {
+            0
+        }),
+        t2_ctx_128: Vec::with_capacity(if !arb.t2_ctx_128.is_empty() {
+            n * GEN_CTX_DIM
+        } else {
+            0
+        }),
         ..ArbBatch::default()
     };
+    let has_t2_gscal = !arb.t2_global_scal.is_empty();
+    let has_t2_ctx = !arb.t2_ctx_128.is_empty();
     if include_kids {
         // Since excluded rows have `kids_len == 0`, the remaining kids are already contiguous!
         sub_arb.packed_kids.extend_from_slice(&arb.packed_kids);
@@ -5569,6 +6264,16 @@ fn extract_arb_t2_sub_batch(b: &Batch, arb: &ArbBatch, rows: &[usize], include_k
                 .extend_from_slice(&arb.nscal_f16[r * ns..(r + 1) * ns]);
         } else {
             sub.nscal.extend_from_slice(&b.nscal[r * ns..(r + 1) * ns]);
+        }
+        if has_t2_gscal {
+            sub_arb.t2_global_scal.extend_from_slice(
+                &arb.t2_global_scal[r * GLOBAL_SCAL_DIM..(r + 1) * GLOBAL_SCAL_DIM],
+            );
+        }
+        if has_t2_ctx {
+            sub_arb
+                .t2_ctx_128
+                .extend_from_slice(&arb.t2_ctx_128[r * GEN_CTX_DIM..(r + 1) * GEN_CTX_DIM]);
         }
         sub.kids_len.push(if include_kids { b.kids_len[r] } else { 0 });
         sub_arb.turn_meta.push(Arc::clone(&arb.turn_meta[r]));
@@ -5602,6 +6307,7 @@ fn run_t2_arb_energy(
     mut g: Option<&mut Graphs>,
     c: usize,
     d_unit: usize,
+    t1_split_global: bool,
     b: &Batch,
     arb: &ArbBatch,
     scratch: &mut RunScratch,
@@ -5627,7 +6333,7 @@ fn run_t2_arb_energy(
     let mut r0 = 0usize;
     while r0 < n2 {
         let r1 = (r0 + MAX_ROWS).min(n2);
-        run_plain_s2e_arb_range(s2e, c, d_unit, b, arb, r0, r1, scratch)?;
+        run_plain_s2e_arb_range(s2e, c, d_unit, t1_split_global, b, arb, r0, r1, scratch)?;
         r0 = r1;
     }
     Ok(())
@@ -5642,6 +6348,7 @@ fn run_t2_arb_expand(
     gather: bool,
     arb_folded: bool,
     arb_compact: bool,
+    t1_split_global: bool,
     per_side_necro: bool,
     d_unit: usize,
     b: &Batch,
@@ -5740,6 +6447,7 @@ fn run_t2_arb_expand(
                     c,
                     arb_folded,
                     arb_compact,
+                    t1_split_global,
                     per_side_necro,
                     d_unit,
                     b,
@@ -5761,6 +6469,7 @@ fn run_t2_arb_expand(
                     c,
                     arb_folded,
                     arb_compact,
+                    t1_split_global,
                     per_side_necro,
                     d_unit,
                     b,
@@ -5948,6 +6657,7 @@ fn fill_split_pub_fps(
     rscal: &[f32],
     n1: usize,
     ns: usize,
+    t1_split_global: bool,
     dst: &mut Vec<u128>,
 ) {
     dst.clear();
@@ -5980,9 +6690,7 @@ fn fill_split_pub_fps(
             arb.rboard[row * CELLS..(row + 1) * CELLS].hash(h);
             arb.rterr[row * CELLS..(row + 1) * CELLS].hash(h);
             arb.rreinf[row * MAX_ROSTER_SLOTS * 2..(row + 1) * MAX_ROSTER_SLOTS * 2].hash(h);
-            for x in &rscal[row * ns..(row + 1) * ns] {
-                x.to_bits().hash(h);
-            }
+            hash_rscal_pub_board(&rscal[row * ns..(row + 1) * ns], t1_split_global, h);
             if is_spells_model(ns) {
                 arb.rdur[row * RDUR_LEN..(row + 1) * RDUR_LEN].hash(h);
             }
@@ -6054,6 +6762,8 @@ fn run_plain_s1_arb_split(
     plain: &mut PlainSessions,
     c: usize,
     d_unit: usize,
+    t1_split_global: bool,
+    want_pool_h128: bool,
     n1: usize,
     n1_tr: usize,
     ns: usize,
@@ -6070,11 +6780,27 @@ fn run_plain_s1_arb_split(
     scratch.out_h_flat.clear();
     scratch.split_out_h_opt.clear();
     scratch.split_out_h_opt.resize(n1_tr, None);
+    scratch.out_pool_h128.clear();
+    if want_pool_h128 && t1_split_global {
+        scratch.out_pool_h128.resize(n1 * POOL_H128_DIM, f16::ZERO);
+    }
 
-    fill_split_pub_fps(arb, rscal, n1, ns, &mut scratch.split_pub_fps);
+    fill_split_pub_fps(
+        arb,
+        rscal,
+        n1,
+        ns,
+        t1_split_global,
+        &mut scratch.split_pub_fps,
+    );
     let waves = plan_split_t1_waves(&scratch.split_pub_fps, n1, n1_tr, MAX_ROWS);
     let (s1_board, s1_world) = plain.s1_split()?;
     let mut part = take(&mut scratch.split_wave_part);
+    let rb_name = if t1_split_global {
+        "r_bias_local"
+    } else {
+        "r_bias_pub"
+    };
 
     for wave in &waves {
         let n_pub = wave.pub_src_rows.len();
@@ -6090,6 +6816,7 @@ fn run_plain_s1_arb_split(
         scratch.split_plain_h.reserve(n_pub * hw);
         scratch.split_plain_rbias.clear();
         scratch.split_plain_rbias.reserve(n_pub * c);
+        scratch.split_miss_pool.clear();
         scratch.split_wave_trunks.clear();
 
         if n_miss > 0 {
@@ -6148,7 +6875,7 @@ fn run_plain_s1_arb_split(
                 ])
                 .map_err(e)?;
             let (_, h_miss) = outs_b["h"].try_extract_tensor::<f16>().map_err(e)?;
-            let (_, rb_miss) = outs_b["r_bias_pub"].try_extract_tensor::<f32>().map_err(e)?;
+            let (_, rb_miss) = outs_b[rb_name].try_extract_tensor::<f32>().map_err(e)?;
             ensure!(
                 h_miss.len() == n_miss * hw,
                 "tier1_board h has {} values, expected {}",
@@ -6157,22 +6884,40 @@ fn run_plain_s1_arb_split(
             );
             ensure!(
                 rb_miss.len() == n_miss * c,
-                "tier1_board r_bias_pub has {} values, expected {}",
+                "tier1_board {rb_name} has {} values, expected {}",
                 rb_miss.len(),
                 n_miss * c
             );
             scratch.split_plain_h.extend_from_slice(h_miss);
             scratch.split_plain_rbias.extend_from_slice(rb_miss);
+            if t1_split_global && (pub_board_cache.is_some() || want_pool_h128) {
+                let (_, pool_miss) = outs_b["pool_h128"].try_extract_tensor::<f16>().map_err(e)?;
+                ensure!(
+                    pool_miss.len() == n_miss * POOL_H128_DIM,
+                    "tier1_board pool_h128 has {} values, expected {}",
+                    pool_miss.len(),
+                    n_miss * POOL_H128_DIM
+                );
+                scratch.split_miss_pool.extend_from_slice(pool_miss);
+            }
 
             if let Some(pc) = pub_board_cache {
                 for m in 0..n_miss {
                     let tr = Trunk::from(&h_miss[m * hw..(m + 1) * hw]);
                     let rb = Box::<[f32]>::from(&rb_miss[m * c..(m + 1) * c]);
+                    let pool = if t1_split_global {
+                        Some(Box::<[f16]>::from(
+                            &scratch.split_miss_pool[m * POOL_H128_DIM..(m + 1) * POOL_H128_DIM],
+                        ))
+                    } else {
+                        None
+                    };
                     pc.put(
                         part.miss_fps[m],
                         Arc::new(PubBoardEntry {
                             h: tr.clone(),
                             r_bias: rb,
+                            pool_h128: pool,
                         }),
                     );
                     scratch.split_wave_trunks.push(tr);
@@ -6195,16 +6940,28 @@ fn run_plain_s1_arb_split(
         }
 
         // Materialize / share ONE `Trunk` (`Arc<[f16]>`) per unique trunk-needed public board
-        // across both cache misses (`0..n_miss_tr`) and cache hits (`n_miss..n_pub`).
+        // across both cache misses (`0..n_miss_tr`) and cache hits (`n_miss..n_pub`), and
+        // scatter `pool_h128` when explicitly requested by `eval_pool_h128_batch`.
         for (&orig_row, &p_i32) in wave.world_rows.iter().zip(part.pub_idx.iter()) {
+            let p = p_i32 as usize;
             if orig_row < n1_tr {
-                let p = p_i32 as usize;
                 let tr = if p < n_miss {
                     scratch.split_wave_trunks[p].clone()
                 } else {
                     part.hit_entries[p - n_miss].h.clone()
                 };
                 scratch.split_out_h_opt[orig_row] = Some(tr);
+            }
+            if want_pool_h128 && t1_split_global {
+                let dst =
+                    &mut scratch.out_pool_h128[orig_row * POOL_H128_DIM..(orig_row + 1) * POOL_H128_DIM];
+                if p < n_miss {
+                    dst.copy_from_slice(
+                        &scratch.split_miss_pool[p * POOL_H128_DIM..(p + 1) * POOL_H128_DIM],
+                    );
+                } else if let Some(pool) = part.hit_entries[p - n_miss].pool_h128.as_deref() {
+                    dst.copy_from_slice(pool);
+                }
             }
         }
 
@@ -6215,10 +6972,30 @@ fn run_plain_s1_arb_split(
             let w_end = w_off + take_w;
             scratch.split_rspell.clear();
             scratch.split_rspell.reserve(take_w * RSPELL_LEN);
+            if t1_split_global {
+                scratch.split_global_scal.clear();
+                scratch.split_global_scal.reserve(take_w * GLOBAL_SCAL_DIM);
+                scratch.split_ctx_128.clear();
+                scratch.split_ctx_128.reserve(take_w * GEN_CTX_DIM);
+            }
+            let has_t1_ctx = arb.t1_ctx_128.len() >= n1 * GEN_CTX_DIM;
             for &r in &wave.world_rows[w_off..w_end] {
                 scratch
                     .split_rspell
                     .extend_from_slice(&arb.rspell[r * RSPELL_LEN..(r + 1) * RSPELL_LEN]);
+                if t1_split_global {
+                    let gs = extract_global_scal_row(&rscal[r * ns..(r + 1) * ns]);
+                    scratch.split_global_scal.extend_from_slice(&gs);
+                    if has_t1_ctx {
+                        scratch
+                            .split_ctx_128
+                            .extend_from_slice(&arb.t1_ctx_128[r * GEN_CTX_DIM..(r + 1) * GEN_CTX_DIM]);
+                    } else {
+                        scratch
+                            .split_ctx_128
+                            .resize(scratch.split_ctx_128.len() + GEN_CTX_DIM, f16::ZERO);
+                    }
+                }
             }
             let h_pub_t = TensorRef::from_array_view((
                 [u64_dim, c as i64, MAPN as i64, MAPN as i64],
@@ -6240,14 +7017,37 @@ fn run_plain_s1_arb_split(
                 scratch.split_rspell.as_slice(),
             ))
             .map_err(e)?;
-            let outs_w = s1_world
-                .run(ort_inputs![
-                    "h_pub" => h_pub_t,
-                    "r_bias_pub" => rb_t,
-                    "pub_idx" => pidx_t,
-                    "rspell" => rspell_t,
-                ])
+            let outs_w = if t1_split_global {
+                let gscal_t = TensorRef::from_array_view((
+                    [take_w as i64, GLOBAL_SCAL_DIM as i64],
+                    scratch.split_global_scal.as_slice(),
+                ))
                 .map_err(e)?;
+                let ctx_t = TensorRef::from_array_view((
+                    [take_w as i64, GEN_CTX_DIM as i64],
+                    scratch.split_ctx_128.as_slice(),
+                ))
+                .map_err(e)?;
+                s1_world
+                    .run(ort_inputs![
+                        "h_pub" => h_pub_t,
+                        "r_bias_local" => rb_t,
+                        "pub_idx" => pidx_t,
+                        "rspell" => rspell_t,
+                        "global_scal" => gscal_t,
+                        "ctx_128" => ctx_t,
+                    ])
+                    .map_err(e)?
+            } else {
+                s1_world
+                    .run(ort_inputs![
+                        "h_pub" => h_pub_t,
+                        "r_bias_pub" => rb_t,
+                        "pub_idx" => pidx_t,
+                        "rspell" => rspell_t,
+                    ])
+                    .map_err(e)?
+            };
             let (_, v1) = outs_w["v1"].try_extract_tensor::<f32>().map_err(e)?;
             ensure!(
                 v1.len() == take_w,
@@ -6288,6 +7088,7 @@ fn run_batch(
     arb_folded: bool,
     arb_compact: bool,
     t1_split_world: bool,
+    t1_split_global: bool,
     has_t2_energy: bool,
     per_side_necro: bool,
     d_unit: usize,
@@ -6301,6 +7102,7 @@ fn run_batch(
     scratch.out_h.clear();
     scratch.out_h_flat.clear();
     scratch.out_kid_lv.clear();
+    scratch.out_pool_h128.clear();
     scratch.out_h_stride = hw;
     let t0 = Instant::now();
     if b.n1 > 0 {
@@ -6308,9 +7110,15 @@ fn run_batch(
         if let Some(arb) = &b.arb {
             if t1_split_world {
                 let replays = match g.as_mut() {
-                    Some(gr) => {
-                        gr.tier1_arb_split(b.n1, n1_tr, arb, &b.rscal, pub_board_cache, scratch)?
-                    }
+                    Some(gr) => gr.tier1_arb_split(
+                        b.n1,
+                        n1_tr,
+                        b.want_pool_h128,
+                        arb,
+                        &b.rscal,
+                        pub_board_cache,
+                        scratch,
+                    )?,
                     None => 0,
                 };
                 if replays > 0 {
@@ -6323,6 +7131,8 @@ fn run_batch(
                         plain,
                         c,
                         d_unit,
+                        t1_split_global,
+                        b.want_pool_h128,
                         b.n1,
                         n1_tr,
                         b.stride_scalars(),
@@ -6542,7 +7352,16 @@ fn run_batch(
                     ensure_len(&mut scratch.out_logit, 0, 0.0);
                     ensure_len(&mut scratch.out_value, 0, 0.0);
                     let t_run = Instant::now();
-                    run_t2_arb_energy(plain, g, c, d_unit, b, arb, scratch)?;
+                    run_t2_arb_energy(
+                        plain,
+                        g,
+                        c,
+                        d_unit,
+                        t1_split_global,
+                        b,
+                        arb,
+                        scratch,
+                    )?;
                     RUN_PROF[7].fetch_add(t_run.elapsed().as_nanos() as u64, Relaxed);
                 } else if !b.kids_len.contains(&0) {
                     // 100% expand batch: route exclusively to kid-only `tier2.onnx`.
@@ -6553,6 +7372,7 @@ fn run_batch(
                         gather,
                         arb_folded,
                         arb_compact,
+                        t1_split_global,
                         per_side_necro,
                         d_unit,
                         b,
@@ -6586,7 +7406,16 @@ fn run_batch(
                     let sub_en = extract_arb_t2_sub_batch(b, arb, &energy_rows, false);
                     let sub_en_arb = sub_en.arb.as_ref().expect("sub energy arb");
                     let t_e = Instant::now();
-                    let res_e = run_t2_arb_energy(plain, g.as_deref_mut(), c, d_unit, &sub_en, sub_en_arb, scratch);
+                    let res_e = run_t2_arb_energy(
+                        plain,
+                        g.as_deref_mut(),
+                        c,
+                        d_unit,
+                        t1_split_global,
+                        &sub_en,
+                        sub_en_arb,
+                        scratch,
+                    );
                     RUN_PROF[7].fetch_add(t_e.elapsed().as_nanos() as u64, Relaxed);
                     if let Err(err) = res_e {
                         swap(&mut energy_rows, &mut scratch.split_energy_rows);
@@ -6609,6 +7438,7 @@ fn run_batch(
                         gather,
                         arb_folded,
                         arb_compact,
+                        t1_split_global,
                         per_side_necro,
                         d_unit,
                         &sub_ex,
@@ -6641,6 +7471,7 @@ fn run_batch(
                     gather,
                     arb_folded,
                     arb_compact,
+                    t1_split_global,
                     per_side_necro,
                     d_unit,
                     b,
@@ -7535,12 +8366,25 @@ const fn t1_arb_board_row_bytes(n_scalars: usize, d_unit: usize) -> usize {
 
 /// Active per-row H2D bytes for compact Tier-2 / Tier-2-energy dynamic row inputs (excluding `hidx` and `k_pack`).
 #[inline]
-const fn t2_compact_row_bytes(n_scalars: usize, spells: bool) -> usize {
+const fn t2_compact_row_bytes_ext(
+    n_scalars: usize,
+    spells: bool,
+    t1_split_global: bool,
+) -> usize {
     let mut b = CELLS * 2 + MAX_ROSTER_SLOTS * 2 + n_scalars * size_of::<f16>();
     if spells {
         b += RSPELL_LEN + RDUR_LEN;
     }
+    if t1_split_global {
+        b += GLOBAL_SCAL_DIM * size_of::<f32>() + GEN_CTX_DIM * size_of::<f16>();
+    }
     b
+}
+
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+const fn t2_compact_row_bytes(n_scalars: usize, spells: bool) -> usize {
+    t2_compact_row_bytes_ext(n_scalars, spells, false)
 }
 
 /// Required byte alignment for sub-tensors packed inside a CUDA device slab
@@ -7630,6 +8474,11 @@ struct GraphSlabOffs {
     rdur: usize,
     /// Wave-24 split `tier1_world_head.onnx` index input (`pub_idx: i32[B]`).
     pub_idx: usize,
+    /// Split-global per-row global scalar input (`global_scal: f32[B, 8]`) for
+    /// `tier1_world_head.onnx`, `tier2.onnx`, and `tier2_energy.onnx`.
+    global_scal: usize,
+    /// Split-global per-row generaling context input (`ctx_128: f16[B, 128]`).
+    ctx_128: usize,
     // Tier-1 outputs (inside `out_slab`)
     v1: usize,
     h: usize,
@@ -7710,25 +8559,36 @@ fn t1_board_slab_layout(u: usize, n_scalars: usize, d_unit: usize) -> (GraphSlab
     (offs, in_plan.total_bytes())
 }
 
-/// Input/output slab layout for Wave-24 `tier1_world_head.onnx` (`b` world rows; `h_pub` & `r_bias_pub`
-/// bind directly to per-runner [`PubBoardBuf`]).
-fn t1_world_slab_layout(b: usize) -> (GraphSlabOffs, usize, usize) {
+/// Input/output slab layout for Wave-24/Split-Global `tier1_world_head.onnx` (`b` world rows;
+/// `h_pub` & `r_bias_pub`/`r_bias_local` bind directly to per-runner [`PubBoardBuf`]).
+fn t1_world_slab_layout_ext(b: usize, t1_split_global: bool) -> (GraphSlabOffs, usize, usize) {
     let mut in_plan = SlabPlan::default();
     let mut out_plan = SlabPlan::default();
     let mut offs = GraphSlabOffs::default();
     offs.pub_idx = in_plan.reserve::<i32>(b);
     offs.rspell = in_plan.reserve::<u8>(b * RSPELL_LEN);
+    if t1_split_global {
+        offs.global_scal = in_plan.reserve::<f32>(b * GLOBAL_SCAL_DIM);
+        offs.ctx_128 = in_plan.reserve::<f16>(b * GEN_CTX_DIM);
+    }
     offs.v1 = out_plan.reserve::<f32>(b);
     (offs, in_plan.total_bytes(), out_plan.total_bytes())
 }
 
-fn t2_slab_layout_ext(
+#[cfg_attr(not(test), allow(dead_code))]
+fn t1_world_slab_layout(b: usize) -> (GraphSlabOffs, usize, usize) {
+    t1_world_slab_layout_ext(b, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn t2_slab_layout_sg(
     b: usize,
     t: usize,
     n_scalars: usize,
     arb_roster: bool,
     arb_folded: bool,
     arb_compact: bool,
+    t1_split_global: bool,
     has_energy: bool,
 ) -> (GraphSlabOffs, usize, usize) {
     let mut in_plan = SlabPlan::default();
@@ -7743,6 +8603,10 @@ fn t2_slab_layout_ext(
         if is_spells_model(n_scalars) {
             offs.nspell = in_plan.reserve::<u8>(b * RSPELL_LEN);
             offs.ndur = in_plan.reserve::<u8>(b * RDUR_LEN);
+        }
+        if t1_split_global {
+            offs.global_scal = in_plan.reserve::<f32>(b * GLOBAL_SCAL_DIM);
+            offs.ctx_128 = in_plan.reserve::<f16>(b * GEN_CTX_DIM);
         }
         // `k_pack` LAST so partial-kid calls DMA only `offs.k_pack + n_kids * 4`!
         offs.k_pack = in_plan.reserve::<i32>(t);
@@ -7780,6 +8644,28 @@ fn t2_slab_layout_ext(
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
+fn t2_slab_layout_ext(
+    b: usize,
+    t: usize,
+    n_scalars: usize,
+    arb_roster: bool,
+    arb_folded: bool,
+    arb_compact: bool,
+    has_energy: bool,
+) -> (GraphSlabOffs, usize, usize) {
+    t2_slab_layout_sg(
+        b,
+        t,
+        n_scalars,
+        arb_roster,
+        arb_folded,
+        arb_compact,
+        false,
+        has_energy,
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn t2_slab_layout(
     b: usize,
     t: usize,
@@ -7791,7 +8677,11 @@ fn t2_slab_layout(
     t2_slab_layout_ext(b, t, n_scalars, arb_roster, arb_folded, false, has_energy)
 }
 
-fn t2e_slab_layout(b: usize, n_scalars: usize) -> (GraphSlabOffs, usize, usize) {
+fn t2e_slab_layout_ext(
+    b: usize,
+    n_scalars: usize,
+    t1_split_global: bool,
+) -> (GraphSlabOffs, usize, usize) {
     let mut in_plan = SlabPlan::default();
     let mut out_plan = SlabPlan::default();
     let mut offs = GraphSlabOffs::default();
@@ -7804,9 +8694,18 @@ fn t2e_slab_layout(b: usize, n_scalars: usize) -> (GraphSlabOffs, usize, usize) 
         offs.nspell = in_plan.reserve::<u8>(b * RSPELL_LEN);
         offs.ndur = in_plan.reserve::<u8>(b * RDUR_LEN);
     }
+    if t1_split_global {
+        offs.global_scal = in_plan.reserve::<f32>(b * GLOBAL_SCAL_DIM);
+        offs.ctx_128 = in_plan.reserve::<f16>(b * GEN_CTX_DIM);
+    }
     offs.v2 = out_plan.reserve::<f32>(b);
     offs.energy = Some(out_plan.reserve::<f32>(b));
     (offs, in_plan.total_bytes(), out_plan.total_bytes())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn t2e_slab_layout(b: usize, n_scalars: usize) -> (GraphSlabOffs, usize, usize) {
+    t2e_slab_layout_ext(b, n_scalars, false)
 }
 
 /// Create a non-owning CUDA [`DynValue`] viewing `slab.dev_ptr + off` via
@@ -8152,6 +9051,75 @@ unsafe fn pack_slab_copy_indexed<T: Copy>(
             0,
             tail * size_of::<T>(),
         );
+    }
+}
+
+/// Extract per-row `global_scal: f32[8]` from `rscal` for `rows` into `base + byte_off`
+/// and zero-fill trailing rows `[rows.len()..cap_rows)`.
+///
+/// # Safety
+/// `base` must point to at least `byte_off + cap_rows * GLOBAL_SCAL_DIM * size_of::<f32>()`
+/// writable bytes aligned for `f32`.
+unsafe fn pack_slab_global_scal_indexed(
+    base: *mut u8,
+    byte_off: usize,
+    rscal: &[f32],
+    ns: usize,
+    rows: &[usize],
+    cap_rows: usize,
+) {
+    debug_assert!(rows.len() <= cap_rows);
+    let dst = base.add(byte_off) as *mut f32;
+    debug_assert_eq!((dst as usize) % align_of::<f32>(), 0);
+    for (i, &r) in rows.iter().enumerate() {
+        let gs = extract_global_scal_row(&rscal[r * ns..(r + 1) * ns]);
+        copy_nonoverlapping(gs.as_ptr(), dst.add(i * GLOBAL_SCAL_DIM), GLOBAL_SCAL_DIM);
+    }
+    let tail = (cap_rows - rows.len()) * GLOBAL_SCAL_DIM;
+    if tail > 0 {
+        write_bytes(
+            dst.add(rows.len() * GLOBAL_SCAL_DIM) as *mut u8,
+            0,
+            tail * size_of::<f32>(),
+        );
+    }
+}
+
+/// Gather per-row `ctx_128: f16[GEN_CTX_DIM]` for `rows` into `base + byte_off` (or zeros when
+/// `ctx_src` is empty) and zero-fill trailing rows `[rows.len()..cap_rows)`.
+///
+/// # Safety
+/// `base` must point to at least `byte_off + cap_rows * GEN_CTX_DIM * size_of::<f16>()`
+/// writable bytes aligned for `f16`.
+unsafe fn pack_slab_ctx_indexed(
+    base: *mut u8,
+    byte_off: usize,
+    ctx_src: &[f16],
+    n_total: usize,
+    rows: &[usize],
+    cap_rows: usize,
+) {
+    debug_assert!(rows.len() <= cap_rows);
+    let dst = base.add(byte_off) as *mut f16;
+    debug_assert_eq!((dst as usize) % align_of::<f16>(), 0);
+    if ctx_src.len() >= n_total * GEN_CTX_DIM {
+        for (i, &r) in rows.iter().enumerate() {
+            copy_nonoverlapping(
+                ctx_src.as_ptr().add(r * GEN_CTX_DIM),
+                dst.add(i * GEN_CTX_DIM),
+                GEN_CTX_DIM,
+            );
+        }
+        let tail = (cap_rows - rows.len()) * GEN_CTX_DIM;
+        if tail > 0 {
+            write_bytes(
+                dst.add(rows.len() * GEN_CTX_DIM) as *mut u8,
+                0,
+                tail * size_of::<f16>(),
+            );
+        }
+    } else {
+        write_bytes(dst as *mut u8, 0, cap_rows * GEN_CTX_DIM * size_of::<f16>());
     }
 }
 
@@ -8541,6 +9509,8 @@ struct GraphDev {
     rspell: usize,
     rdur: usize,
     pub_idx: usize,
+    global_scal: usize,
+    ctx_128: usize,
     v1: usize,
     h: usize,
     hs: usize,
@@ -9123,12 +10093,20 @@ struct PubBoardBuf {
     h_ptr: usize,
     h_slab: SlabDesc,
     r_bias_slab: SlabDesc,
+    pool_h128_slab: Option<SlabDesc>,
     _h_tensor: Tensor<u8>,
     _r_bias_tensor: Tensor<u8>,
+    _pool_h128_tensor: Option<Tensor<u8>>,
 }
 
 impl PubBoardBuf {
-    fn new(alloc: &Allocator, cuda: &Cuda, u_cap: usize, c: usize) -> Result<Self> {
+    fn new(
+        alloc: &Allocator,
+        cuda: &Cuda,
+        u_cap: usize,
+        c: usize,
+        t1_split_global: bool,
+    ) -> Result<Self> {
         let h_bytes = u_cap * c * CELLS * size_of::<f16>();
         let rb_bytes = u_cap * c * size_of::<f32>();
         let h_dev = DeviceSlab::new(alloc, h_bytes)?;
@@ -9137,14 +10115,25 @@ impl PubBoardBuf {
         let r_bias_slab = rb_dev.desc();
         cuda.h2d(h_slab.dev_ptr, &vec![0u8; h_slab.bytes])?;
         cuda.h2d(r_bias_slab.dev_ptr, &vec![0u8; r_bias_slab.bytes])?;
+        let (pool_h128_slab, _pool_h128_tensor) = if t1_split_global {
+            let pool_bytes = u_cap * POOL_H128_DIM * size_of::<f16>();
+            let pool_dev = DeviceSlab::new(alloc, pool_bytes)?;
+            let pool_slab = pool_dev.desc();
+            cuda.h2d(pool_slab.dev_ptr, &vec![0u8; pool_slab.bytes])?;
+            (Some(pool_slab), Some(pool_dev.tensor))
+        } else {
+            (None, None)
+        };
         cuda.sync()?;
         Ok(PubBoardBuf {
             u_cap,
             h_ptr: h_slab.dev_ptr,
             h_slab,
             r_bias_slab,
+            pool_h128_slab,
             _h_tensor: h_dev.tensor,
             _r_bias_tensor: rb_dev.tensor,
+            _pool_h128_tensor,
         })
     }
 }
@@ -9167,6 +10156,7 @@ struct Graphs {
     pad: i32,
     arb_folded: bool,
     arb_compact: bool,
+    t1_split_global: bool,
     per_side_necro: bool,
     d_unit: usize,
     /// Per-runner GPU handoff buffer bound by `g1_board` (outputs) & `g1_world` (inputs);
@@ -9439,6 +10429,7 @@ const PUB_BOARD_CACHE_DEFAULT_CAP: usize = 16_384;
 struct PubBoardEntry {
     h: Trunk,
     r_bias: Box<[f32]>,
+    pool_h128: Option<Box<[f16]>>,
 }
 
 struct PubBoardShard {
@@ -9529,7 +10520,13 @@ impl PubBoardCache {
 
     #[inline]
     fn put(&self, fp: u128, entry: Arc<PubBoardEntry>) -> bool {
-        if !entry.r_bias.iter().all(|x| x.is_finite()) || !entry.h.iter().all(|x| x.is_finite()) {
+        if !entry.r_bias.iter().all(|x| x.is_finite())
+            || !entry.h.iter().all(|x| x.is_finite())
+            || entry
+                .pool_h128
+                .as_deref()
+                .is_some_and(|p| !p.iter().all(|x| x.is_finite()))
+        {
             return false;
         }
         let mut g = self.shards[Self::shard_idx(fp)]
@@ -9824,22 +10821,68 @@ fn arb_root_fp(
     (u128::from(hi.finish()) << 64) | u128::from(lo.finish())
 }
 
-/// Public-board-only turn-start fingerprint for `t1_split_world` whole-batch dedup:
-/// mixes `(roster.hash64, avail, necros, rboard, rterr, rreinf, rscal[..n_scalars], rdur)`
-/// — strictly excluding world-private `rspell` so all `K=4` PIMC worlds sharing a public
-/// turn start collapse to ONE `tier1_board.onnx` evaluation and ONE shared `Trunk` (`Arc<[f16]>`).
-///
-/// Exact coverage proof of all 8 `tier1_board.onnx` inputs:
-/// - `rboard`, `rterr`, `rreinf`, `rscal[..n_scalars]`, `rdur` are hashed directly below.
-/// - `rtbl` (`pack_rtbl_for_roster`), `rnecro` (`pack_rnecro_for_d_unit`), and `rt0_ctx`
-///   (`T0Cache::get_or_eval`) are pure deterministic functions of `(roster, avail, necros)`
-///   (all three hashed below).
-fn arb_pub_board_fp(
+#[inline]
+fn is_global_rscal_idx(idx: usize) -> bool {
+    matches!(idx, 0 | 1 | 4 | 13 | 14 | 15 | 16 | 17)
+}
+
+#[inline]
+fn hash_rscal_pub_board<H: Hasher>(rscal: &[f32], t1_split_global: bool, h: &mut H) {
+    if !t1_split_global {
+        for x in rscal {
+            x.to_bits().hash(h);
+        }
+        return;
+    }
+    // Split-global: canonicalize away GLOBAL_RSCAL_IDX ([0, 1, 4, 13..17]) and hash
+    // exact integer `board_nw[0] - board_nw[1] = (20*r5 - 10*(r0 - r1)).round() as i32`
+    // for rscal[5] so 1-ULP IEEE-754 tenths/twentieths never cause false PubBoardCache misses!
+    for (idx, &x) in rscal.iter().enumerate() {
+        if is_global_rscal_idx(idx) {
+            continue;
+        }
+        if idx == 5 {
+            let r0 = rscal.first().copied().unwrap_or(0.0);
+            let r1 = rscal.get(1).copied().unwrap_or(0.0);
+            let board_nw_diff_int = (20.0 * x - 10.0 * (r0 - r1)).round() as i32;
+            board_nw_diff_int.hash(h);
+        } else {
+            let bits = if x == 0.0 { 0u32 } else { x.to_bits() };
+            bits.hash(h);
+        }
+    }
+}
+
+/// Mix per-row `ctx_128: [f16; GEN_CTX_DIM]` bits into a 128-bit `T1ValCache` or `T2Cache` key
+/// so identical states evaluated under distinct generaling contexts never collide.
+#[inline]
+fn mix_ctx_fp(base_fp: u128, ctx_128: &[f16; GEN_CTX_DIM]) -> u128 {
+    let mut lo = QualityFixedState::with_seed(0x6374_7831_3238_6631).build_hasher();
+    let mut hi = QualityFixedState::with_seed(0x6374_7831_3238_6632).build_hasher();
+    for h in [&mut lo, &mut hi] {
+        base_fp.hash(h);
+        for &x in ctx_128 {
+            let bits = x.to_bits();
+            let norm = if bits == 0x8000 { 0u16 } else { bits };
+            norm.hash(h);
+        }
+    }
+    (u128::from(hi.finish()) << 64) | u128::from(lo.finish())
+}
+
+/// Public-board-only turn-start fingerprint for `t1_split_world` / `t1_split_global` dedup:
+/// - Legacy (`t1_split_global = false`): hashes `(roster, avail, necros, rboard, rterr, rreinf, rscal, rdur)`.
+/// - Split-global (`t1_split_global = true`): canonicalizes away global scalar indices
+///   `[0, 1, 4, 13, 14, 15, 16, 17]` and hashes exact integer `(20*r5 - 10*(r0 - r1)).round() as i32`
+///   for `rscal[5]` so identical boards across varied `(money, scores, turns_left, other_boards, hand_b)`
+///   share ONE `PubBoardCache` entry (`(yh_base, r_bias_local, pool_h128)`).
+fn arb_pub_board_fp_with(
     roster_hash64: u64,
     avail: [u32; 2],
     necros: [NecroSpec; 2],
     turn: &ArbTurnInputs,
     n_scalars: usize,
+    t1_split_global: bool,
 ) -> u128 {
     let mut lo = QualityFixedState::with_seed(0x6172_625f_7075_6231).build_hasher();
     let mut hi = QualityFixedState::with_seed(0x7075_625f_626f_6172).build_hasher();
@@ -9851,14 +10894,23 @@ fn arb_pub_board_fp(
         turn.rboard.hash(h);
         turn.rterr.hash(h);
         turn.rreinf.hash(h);
-        for x in &turn.rscal[..n_scalars] {
-            x.to_bits().hash(h);
-        }
+        hash_rscal_pub_board(&turn.rscal[..n_scalars], t1_split_global, h);
         if spells {
             turn.rdur.hash(h);
         }
     }
     (u128::from(hi.finish()) << 64) | u128::from(lo.finish())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn arb_pub_board_fp(
+    roster_hash64: u64,
+    avail: [u32; 2],
+    necros: [NecroSpec; 2],
+    turn: &ArbTurnInputs,
+    n_scalars: usize,
+) -> u128 {
+    arb_pub_board_fp_with(roster_hash64, avail, necros, turn, n_scalars, false)
 }
 
 /// Tier-2 cache key for `arb24`: combines [`arb_root_fp`] with node decisions,
@@ -10550,6 +11602,7 @@ impl Graphs {
             false,
             false,
             false,
+            false,
             D_UNIT_LEGACY,
             false,
             1,
@@ -10578,6 +11631,7 @@ impl Graphs {
         arb_folded: bool,
         arb_compact: bool,
         t1_split_world: bool,
+        t1_split_global: bool,
         has_t2_energy: bool,
         per_side_necro: bool,
         d_unit: usize,
@@ -10645,10 +11699,11 @@ impl Graphs {
             }
         };
         let p1_board = |u: usize| tier1_board_profile_str_arb(u, n_scalars, d_unit);
-        let p1_world = |u: usize, b: usize| tier1_world_head_profile_str(u, b, c);
+        let p1_world =
+            |u: usize, b: usize| tier1_world_head_profile_str_ext(u, b, c, t1_split_global);
         let p2 = |b: usize, t: usize, u: usize| {
             if arb_roster && arb_compact {
-                tier2_profile_str_arb_compact_for(b, t, u, c, n_scalars, d_unit)
+                tier2_profile_str_arb_compact_ext(b, t, u, c, n_scalars, d_unit, t1_split_global)
             } else if arb_roster && arb_folded {
                 tier2_profile_str_arb_folded_for(b, t, u, c, n_scalars, d_unit)
             } else if arb_roster {
@@ -10657,7 +11712,9 @@ impl Graphs {
                 tier2_profile_str(b, t, u, c, true, n_scalars)
             }
         };
-        let p2e = |b: usize, u: usize| tier2_energy_profile_str_for(b, u, c, n_scalars, d_unit);
+        let p2e = |b: usize, u: usize| {
+            tier2_energy_profile_str_ext(b, u, c, n_scalars, d_unit, t1_split_global)
+        };
         let cuda = Cuda::load()?;
         let one = one_stream();
         let st = one.then_some(cuda.stream as usize);
@@ -10689,16 +11746,19 @@ impl Graphs {
                 "tier1_board_cg".to_string()
             };
             let stem = trt_t1_cache_stem(&base, t1_quant);
-            dir.join(trt_cache_name_ext(
-                &stem,
-                sparse_planes,
-                n_scalars,
-                t1_lv,
-                arb_roster,
-                arb_folded,
-                arb_compact,
-                c,
-                d_unit,
+            dir.join(trt_cache_name_sg(
+                trt_cache_name_ext(
+                    &stem,
+                    sparse_planes,
+                    n_scalars,
+                    t1_lv,
+                    arb_roster,
+                    arb_folded,
+                    arb_compact,
+                    c,
+                    d_unit,
+                ),
+                t1_split_global,
             ))
         };
         let t1_world_cache_path = |b: usize| -> PathBuf {
@@ -10707,16 +11767,19 @@ impl Graphs {
             } else {
                 format!("tier1_world_head_cg_u{u_pub}")
             };
-            dir.join(trt_cache_name_ext(
-                &stem,
-                sparse_planes,
-                n_scalars,
-                t1_lv,
-                arb_roster,
-                arb_folded,
-                arb_compact,
-                c,
-                d_unit,
+            dir.join(trt_cache_name_sg(
+                trt_cache_name_ext(
+                    &stem,
+                    sparse_planes,
+                    n_scalars,
+                    t1_lv,
+                    arb_roster,
+                    arb_folded,
+                    arb_compact,
+                    c,
+                    d_unit,
+                ),
+                t1_split_global,
             ))
         };
         let t2_cache_path = |b: usize, t: usize| -> PathBuf {
@@ -10737,16 +11800,19 @@ impl Graphs {
             } else {
                 "tier2_cg".to_string()
             };
-            dir.join(trt_cache_name_ext(
-                &stem,
-                sparse_planes,
-                n_scalars,
-                lv_slots,
-                arb_roster,
-                arb_folded,
-                arb_compact,
-                c,
-                d_unit,
+            dir.join(trt_cache_name_sg(
+                trt_cache_name_ext(
+                    &stem,
+                    sparse_planes,
+                    n_scalars,
+                    lv_slots,
+                    arb_roster,
+                    arb_folded,
+                    arb_compact,
+                    c,
+                    d_unit,
+                ),
+                t1_split_global,
             ))
         };
         let t2e_cache_path = |b: usize| -> PathBuf {
@@ -10761,8 +11827,37 @@ impl Graphs {
             } else {
                 "tier2e_cg".to_string()
             };
-            dir.join(trt_cache_name_ext(
-                &stem,
+            dir.join(trt_cache_name_sg(
+                trt_cache_name_ext(
+                    &stem,
+                    sparse_planes,
+                    n_scalars,
+                    lv_slots,
+                    arb_roster,
+                    arb_folded,
+                    arb_compact,
+                    c,
+                    d_unit,
+                ),
+                t1_split_global,
+            ))
+        };
+        let arch_sig_t1 = trt_arch_sig_sg(
+            trt_arch_sig_with_quant(
+                sparse_planes,
+                n_scalars,
+                t1_lv,
+                arb_roster,
+                arb_folded,
+                arb_compact,
+                c,
+                d_unit,
+                t1_quant,
+            ),
+            t1_split_global,
+        );
+        let arch_sig_t2 = trt_arch_sig_sg(
+            trt_arch_sig_with_quant(
                 sparse_planes,
                 n_scalars,
                 lv_slots,
@@ -10771,29 +11866,9 @@ impl Graphs {
                 arb_compact,
                 c,
                 d_unit,
-            ))
-        };
-        let arch_sig_t1 = trt_arch_sig_with_quant(
-            sparse_planes,
-            n_scalars,
-            t1_lv,
-            arb_roster,
-            arb_folded,
-            arb_compact,
-            c,
-            d_unit,
-            t1_quant,
-        );
-        let arch_sig_t2 = trt_arch_sig_with_quant(
-            sparse_planes,
-            n_scalars,
-            lv_slots,
-            arb_roster,
-            arb_folded,
-            arb_compact,
-            c,
-            d_unit,
-            T1Quant::Fp16,
+                T1Quant::Fp16,
+            ),
+            t1_split_global,
         );
         let trt_opts_sig = TrtBuilderOptsSig::from_env(fp16);
         let b1_pairs: Vec<(usize, usize)> = b1.iter().map(|&b| (b, 0)).collect();
@@ -10901,6 +11976,7 @@ impl Graphs {
                 d_unit,
                 n_scalars,
                 per_side_necro,
+                t1_split_global,
             )?;
             Ok(sess)
         };
@@ -10939,7 +12015,7 @@ impl Graphs {
                     opts,
                 )?
             };
-            ensure_tier2_energy_matches(&sess, c, d_unit, n_scalars)?;
+            ensure_tier2_energy_matches(&sess, c, d_unit, n_scalars, t1_split_global)?;
             Ok(sess)
         };
         let mk1_board_idx_opts =
@@ -10971,7 +12047,7 @@ impl Graphs {
                         opts,
                     )?
                 };
-                ensure_tier1_board_matches(&sess, c, d_unit, n_scalars)?;
+                ensure_tier1_board_matches(&sess, c, d_unit, n_scalars, t1_split_global)?;
                 Ok(sess)
             };
         let mk1_world_idx_opts =
@@ -11003,7 +12079,7 @@ impl Graphs {
                         opts,
                     )?
                 };
-                ensure_tier1_world_head_matches(&sess, c)?;
+                ensure_tier1_world_head_matches(&sess, c, t1_split_global)?;
                 Ok(sess)
             };
         let mk1_idx = |idx: usize| -> Result<Session> { mk1_idx_opts(idx, None, None) };
@@ -11140,6 +12216,9 @@ impl Graphs {
                     TrtModelRole::T2 => mk2_idx_opts(idx, td, ws_cap),
                     TrtModelRole::T1World => mk1_world_idx_opts(idx, td, ws_cap),
                     TrtModelRole::T2Energy => mk2e_idx_opts(idx, td, ws_cap),
+                    TrtModelRole::GenCore | TrtModelRole::BoardEbm => {
+                        unreachable!("GenCore/BoardEbm use dedicated engines")
+                    }
                 },
                 build_threads,
             )?;
@@ -11441,7 +12520,7 @@ impl Graphs {
         // Declare `pub_board_buf` BEFORE `g1_board`/`g1_world` so early `?` returns drop
         // all `IoBinding` views referencing `pub_board_buf` BEFORE freeing its CUDA tensors!
         let pub_board_buf = if !b1_board.is_empty() && !b1_world.is_empty() {
-            Some(PubBoardBuf::new(&alloc, &cuda, u_pub, c)?)
+            Some(PubBoardBuf::new(&alloc, &cuda, u_pub, c, t1_split_global)?)
         } else {
             None
         };
@@ -11649,13 +12728,27 @@ impl Graphs {
                         0,
                         &[u, c, MAPN, MAPN],
                     )?;
+                    let rb_name = if t1_split_global {
+                        "r_bias_local"
+                    } else {
+                        "r_bias_pub"
+                    };
                     let _ = bind_slab_output::<f32>(
                         &mut bind,
-                        "r_bias_pub",
+                        rb_name,
                         pub_buf.r_bias_slab,
                         0,
                         &[u, c],
                     )?;
+                    if let Some(pool_slab) = pub_buf.pool_h128_slab {
+                        let _ = bind_slab_output::<f16>(
+                            &mut bind,
+                            "pool_h128",
+                            pool_slab,
+                            0,
+                            &[u, POOL_H128_DIM],
+                        )?;
+                    }
                 }
                 let mut g = Graph {
                     rows: u,
@@ -11676,7 +12769,7 @@ impl Graphs {
             }
             for &b in &b1_world {
                 let sess = s1_world_iter.next().expect("tier-1 world bucket session");
-                let (offs, in_bytes, out_bytes) = t1_world_slab_layout(b);
+                let (offs, in_bytes, out_bytes) = t1_world_slab_layout_ext(b, t1_split_global);
                 let in_slab_alloc = DeviceSlab::new(&alloc, in_bytes)?;
                 let out_slab_alloc = DeviceSlab::new(&alloc, out_bytes)?;
                 let in_slab = in_slab_alloc.desc();
@@ -11693,6 +12786,11 @@ impl Graphs {
                 // SAFETY: `keep` owns `in_slab_alloc`/`out_slab_alloc`, and `pub_board_buf`
                 // outlives `g1_world` both on early `?` return and in `Graphs` field drop order.
                 unsafe {
+                    let rb_name = if t1_split_global {
+                        "r_bias_local"
+                    } else {
+                        "r_bias_pub"
+                    };
                     let _ = bind_slab_input::<f16>(
                         &mut bind,
                         "h_pub",
@@ -11702,7 +12800,7 @@ impl Graphs {
                     )?;
                     let _ = bind_slab_input::<f32>(
                         &mut bind,
-                        "r_bias_pub",
+                        rb_name,
                         pub_buf.r_bias_slab,
                         0,
                         &[u_pub, c],
@@ -11716,6 +12814,22 @@ impl Graphs {
                         offs.rspell,
                         &[b, RSPELL_CHANNELS, NUM_SPELLS],
                     )?;
+                    if t1_split_global {
+                        dev.global_scal = bind_slab_input::<f32>(
+                            &mut bind,
+                            "global_scal",
+                            in_slab,
+                            offs.global_scal,
+                            &[b, GLOBAL_SCAL_DIM],
+                        )?;
+                        dev.ctx_128 = bind_slab_input::<f16>(
+                            &mut bind,
+                            "ctx_128",
+                            in_slab,
+                            offs.ctx_128,
+                            &[b, GEN_CTX_DIM],
+                        )?;
+                    }
                     dev.v1 = bind_slab_output::<f32>(&mut bind, "v1", out_slab, offs.v1, &[b])?;
                 }
                 let mut g = Graph {
@@ -11740,13 +12854,14 @@ impl Graphs {
         for &(b, t) in &b2 {
             let sess = s2_iter.next().expect("tier-2 bucket session");
             let has_energy = sess.outputs().iter().any(|o| o.name() == "energy");
-            let (offs, in_bytes, out_bytes) = t2_slab_layout_ext(
+            let (offs, in_bytes, out_bytes) = t2_slab_layout_sg(
                 b,
                 t,
                 n_scalars,
                 arb_roster,
                 arb_folded,
                 arb_compact,
+                t1_split_global,
                 has_energy,
             );
             let in_slab_alloc = DeviceSlab::new(&alloc, in_bytes)?;
@@ -11980,6 +13095,22 @@ impl Graphs {
                             &[b, CELLS, RDUR_CHANNELS],
                         )?;
                     }
+                    if t1_split_global {
+                        dev.global_scal = bind_slab_input::<f32>(
+                            &mut bind,
+                            "global_scal",
+                            in_slab,
+                            offs.global_scal,
+                            &[b, GLOBAL_SCAL_DIM],
+                        )?;
+                        dev.ctx_128 = bind_slab_input::<f16>(
+                            &mut bind,
+                            "ctx_128",
+                            in_slab,
+                            offs.ctx_128,
+                            &[b, GEN_CTX_DIM],
+                        )?;
+                    }
                     dev.k_pack =
                         bind_slab_input::<i32>(&mut bind, "k_pack", in_slab, offs.k_pack, &[t])?;
                 } else {
@@ -12106,7 +13237,7 @@ impl Graphs {
         let mut g2e = Vec::new();
         for &b in &b2e {
             let sess = s2e_iter.next().expect("tier-2 energy bucket session");
-            let (offs, in_bytes, out_bytes) = t2e_slab_layout(b, n_scalars);
+            let (offs, in_bytes, out_bytes) = t2e_slab_layout_ext(b, n_scalars, t1_split_global);
             let in_slab_alloc = DeviceSlab::new(&alloc, in_bytes)?;
             let out_slab_alloc = DeviceSlab::new(&alloc, out_bytes)?;
             let in_slab = in_slab_alloc.desc();
@@ -12186,6 +13317,22 @@ impl Graphs {
                         &[b, CELLS, RDUR_CHANNELS],
                     )?;
                 }
+                if t1_split_global {
+                    dev.global_scal = bind_slab_input::<f32>(
+                        &mut bind,
+                        "global_scal",
+                        in_slab,
+                        offs.global_scal,
+                        &[b, GLOBAL_SCAL_DIM],
+                    )?;
+                    dev.ctx_128 = bind_slab_input::<f16>(
+                        &mut bind,
+                        "ctx_128",
+                        in_slab,
+                        offs.ctx_128,
+                        &[b, GEN_CTX_DIM],
+                    )?;
+                }
                 dev.v2 = bind_slab_output::<f32>(&mut bind, "v2", out_slab, offs.v2, &[b])?;
                 dev.energy = Some(bind_slab_output::<f32>(
                     &mut bind,
@@ -12244,6 +13391,7 @@ impl Graphs {
                 pad,
                 arb_folded,
                 arb_compact,
+                t1_split_global,
                 per_side_necro,
                 d_unit,
                 pub_board_buf,
@@ -13336,6 +14484,7 @@ impl Graphs {
         &mut self,
         n1: usize,
         n1_trunks: usize,
+        want_pool_h128: bool,
         arb: &ArbBatch,
         rscal: &[f32],
         pub_board_cache: Option<&PubBoardCache>,
@@ -13350,6 +14499,8 @@ impl Graphs {
         let u_cap = pub_buf.u_cap;
         let pub_h_ptr = pub_buf.h_ptr;
         let pub_rb_ptr = pub_buf.r_bias_slab.dev_ptr;
+        let pub_pool_ptr = pub_buf.pool_h128_slab.map(|s| s.dev_ptr);
+        let t1_split_global = self.t1_split_global;
         let c = self.c;
         let hw = c * CELLS;
         let ns = self.n_scalars;
@@ -13360,8 +14511,19 @@ impl Graphs {
         scratch.out_h_flat.clear();
         scratch.split_out_h_opt.clear();
         scratch.split_out_h_opt.resize(n1_tr, None);
+        scratch.out_pool_h128.clear();
+        if want_pool_h128 && t1_split_global {
+            scratch.out_pool_h128.resize(n1 * POOL_H128_DIM, f16::ZERO);
+        }
 
-        fill_split_pub_fps(arb, rscal, n1, ns, &mut scratch.split_pub_fps);
+        fill_split_pub_fps(
+            arb,
+            rscal,
+            n1,
+            ns,
+            t1_split_global,
+            &mut scratch.split_pub_fps,
+        );
         let waves = plan_split_t1_waves(&scratch.split_pub_fps, n1, n1_tr, u_cap);
         let use_d2d = hs_d2d_on()
             && self.hs_cache.is_some()
@@ -13646,9 +14808,15 @@ impl Graphs {
                 in_ns += t_hin.elapsed().as_nanos() as u64;
             }
 
-            // 2. Pack remapped `pub_idx[0..n_w]` (padded tail `0`) + `rspell[0..n_w]` -> replay
-            //    `g1_world` (chunked if `n_w > max_world_bucket`), queueing `v1` D2H right after each chunk.
+            // 2. Pack remapped `pub_idx[0..n_w]` (padded tail `0`) + `rspell[0..n_w]`
+            //    (+ `global_scal` & `ctx_128` when `t1_split_global`) -> replay `g1_world`.
             scratch.split_wave_v1.resize(n_w, 0.0);
+            let world_row_bytes = RSPELL_LEN
+                + if t1_split_global {
+                    GLOBAL_SCAL_DIM * size_of::<f32>() + GEN_CTX_DIM * size_of::<f16>()
+                } else {
+                    0
+                };
             let mut w_off = 0usize;
             while let Some((w_idx, take_w)) = pick_tier1_chunk(n_w - w_off, &self.g1_world_rows) {
                 let w_end = w_off + take_w;
@@ -13658,8 +14826,8 @@ impl Graphs {
                 let w_rows_s = &wave.world_rows[w_off..w_end];
                 let t_win = Instant::now();
                 let mut used_pin_in = false;
-                let active_need = b_w * size_of::<i32>() + take_w * RSPELL_LEN + 2 * SLAB_ALIGN;
-                if should_use_active_slice_h2d(take_w, b_w, RSPELL_LEN)
+                let active_need = b_w * size_of::<i32>() + take_w * world_row_bytes + 4 * SLAB_ALIGN;
+                if should_use_active_slice_h2d(take_w, b_w, world_row_bytes)
                     && self.cuda.pin_in_avail() >= active_need
                 {
                     let ok = self
@@ -13684,6 +14852,37 @@ impl Graphs {
                     }
                     self.cuda
                         .h2d_commit_pin(g_world.dev.rspell, pin_off, rspell_bytes)?;
+                    if t1_split_global {
+                        let gs_bytes = take_w * GLOBAL_SCAL_DIM * size_of::<f32>();
+                        let (pin_off, base) = self
+                            .cuda
+                            .pin_in_reserve(gs_bytes)
+                            .expect("pin_in_avail pre-check guarantees world global_scal staging");
+                        // SAFETY: `base` points to `gs_bytes` 256B-aligned bytes in `pin_in`.
+                        unsafe {
+                            pack_slab_global_scal_indexed(base, 0, rscal, ns, w_rows_s, take_w);
+                        }
+                        self.cuda
+                            .h2d_commit_pin(g_world.dev.global_scal, pin_off, gs_bytes)?;
+                        let ctx_bytes = take_w * GEN_CTX_DIM * size_of::<f16>();
+                        let (pin_off, base) = self
+                            .cuda
+                            .pin_in_reserve(ctx_bytes)
+                            .expect("pin_in_avail pre-check guarantees world ctx_128 staging");
+                        // SAFETY: `base` points to `ctx_bytes` 256B-aligned bytes in `pin_in`.
+                        unsafe {
+                            pack_slab_ctx_indexed(
+                                base,
+                                0,
+                                &arb.t1_ctx_128,
+                                n1,
+                                w_rows_s,
+                                take_w,
+                            );
+                        }
+                        self.cuda
+                            .h2d_commit_pin(g_world.dev.ctx_128, pin_off, ctx_bytes)?;
+                    }
                     used_pin_in = true;
                 } else if let Some((pin_off, base)) =
                     self.cuda.pin_in_reserve(g_world.in_slab.bytes)
@@ -13699,6 +14898,24 @@ impl Graphs {
                             w_rows_s,
                             b_w,
                         );
+                        if t1_split_global {
+                            pack_slab_global_scal_indexed(
+                                base,
+                                g_world.offs.global_scal,
+                                rscal,
+                                ns,
+                                w_rows_s,
+                                b_w,
+                            );
+                            pack_slab_ctx_indexed(
+                                base,
+                                g_world.offs.ctx_128,
+                                &arb.t1_ctx_128,
+                                n1,
+                                w_rows_s,
+                                b_w,
+                            );
+                        }
                     }
                     self.cuda.h2d_commit_pin(
                         g_world.in_slab.dev_ptr,
@@ -13712,13 +14929,39 @@ impl Graphs {
                     scratch.widen_i32_a.resize(b_w, 0);
                     scratch.split_rspell.clear();
                     scratch.split_rspell.reserve(take_w * RSPELL_LEN);
+                    if t1_split_global {
+                        scratch.split_global_scal.clear();
+                        scratch.split_global_scal.reserve(take_w * GLOBAL_SCAL_DIM);
+                        scratch.split_ctx_128.clear();
+                        scratch.split_ctx_128.reserve(take_w * GEN_CTX_DIM);
+                    }
+                    let has_t1_ctx = arb.t1_ctx_128.len() >= n1 * GEN_CTX_DIM;
                     for &r in w_rows_s {
                         scratch
                             .split_rspell
                             .extend_from_slice(&arb.rspell[r * RSPELL_LEN..(r + 1) * RSPELL_LEN]);
+                        if t1_split_global {
+                            let gs = extract_global_scal_row(&rscal[r * ns..(r + 1) * ns]);
+                            scratch.split_global_scal.extend_from_slice(&gs);
+                            if has_t1_ctx {
+                                scratch.split_ctx_128.extend_from_slice(
+                                    &arb.t1_ctx_128[r * GEN_CTX_DIM..(r + 1) * GEN_CTX_DIM],
+                                );
+                            } else {
+                                scratch
+                                    .split_ctx_128
+                                    .resize(scratch.split_ctx_128.len() + GEN_CTX_DIM, f16::ZERO);
+                            }
+                        }
                     }
                     self.cuda.h2d(g_world.dev.pub_idx, &scratch.widen_i32_a)?;
                     self.cuda.h2d(g_world.dev.rspell, &scratch.split_rspell)?;
+                    if t1_split_global {
+                        self.cuda
+                            .h2d(g_world.dev.global_scal, &scratch.split_global_scal)?;
+                        self.cuda
+                            .h2d(g_world.dev.ctx_128, &scratch.split_ctx_128)?;
+                    }
                 }
                 if !one {
                     self.cuda.sync()?;
@@ -13738,8 +14981,8 @@ impl Graphs {
             }
 
             // 3. Optional `HS_D2D` on contiguous trunk-needed misses `[0..n_miss_tr)` + D2H of
-            //    `PubBoardBuf.h[0..d2h_h_n]` and (when caching) `r_bias_pub[0..n_miss]` + ONE
-            //    `cu.sync()` + materialize `Trunk`s & populate `PubBoardCache`!
+            //    `PubBoardBuf.h[0..d2h_h_n]`, `r_bias[0..d2h_rb_n]`, and `pool_h128[0..d2h_pool_n]`
+            //    + ONE `cu.sync()` + materialize `Trunk`s & populate `PubBoardCache`!
             let t_out = Instant::now();
             scratch.split_wave_trunks.clear();
             let d2h_h_n = if pub_board_cache.is_some() {
@@ -13748,6 +14991,14 @@ impl Graphs {
                 n_miss_tr
             };
             let d2h_rb_n = if pub_board_cache.is_some() { n_miss } else { 0 };
+            let d2h_pool_n = if t1_split_global
+                && pub_pool_ptr.is_some()
+                && (pub_board_cache.is_some() || want_pool_h128)
+            {
+                n_miss
+            } else {
+                0
+            };
             if use_d2d && n_miss_tr > 0 {
                 let hc_arc = self.hs_cache.as_ref().expect("hs_cache enabled");
                 let sh_ptr = self.shared_hs.as_ref().expect("shared_hs enabled").dev_ptr;
@@ -13780,6 +15031,19 @@ impl Graphs {
                     } else {
                         None
                     };
+                    let pool_pin_off = if d2h_pool_n > 0 {
+                        let pool_ptr = pub_pool_ptr.expect("split-global pool_h128 slab");
+                        let pool_elems = d2h_pool_n * POOL_H128_DIM;
+                        let p = self.cuda.d2h_pin_f16(pool_ptr, pool_elems)?;
+                        if p.is_none() {
+                            ensure_len(&mut scratch.split_miss_pool, pool_elems, f16::ZERO);
+                            self.cuda
+                                .d2h(&mut scratch.split_miss_pool[..pool_elems], pool_ptr)?;
+                        }
+                        p
+                    } else {
+                        None
+                    };
                     self.cuda.sync()?;
                     if let Some(pin_off) = h_pin_off {
                         self.cuda.read_trunks_from_pin(
@@ -13800,6 +15064,17 @@ impl Graphs {
                                 pin_off,
                                 0,
                                 &mut scratch.split_miss_rbias[..d2h_rb_n * c],
+                            );
+                        }
+                    }
+                    if d2h_pool_n > 0 {
+                        if let Some(pin_off) = pool_pin_off {
+                            let pool_elems = d2h_pool_n * POOL_H128_DIM;
+                            ensure_len(&mut scratch.split_miss_pool, pool_elems, f16::ZERO);
+                            self.cuda.read_from_pin(
+                                pin_off,
+                                0,
+                                &mut scratch.split_miss_pool[..pool_elems],
                             );
                         }
                     }
@@ -13857,6 +15132,19 @@ impl Graphs {
                 } else {
                     None
                 };
+                let pool_pin_off = if d2h_pool_n > 0 {
+                    let pool_ptr = pub_pool_ptr.expect("split-global pool_h128 slab");
+                    let pool_elems = d2h_pool_n * POOL_H128_DIM;
+                    let p = self.cuda.d2h_pin_f16(pool_ptr, pool_elems)?;
+                    if p.is_none() {
+                        ensure_len(&mut scratch.split_miss_pool, pool_elems, f16::ZERO);
+                        self.cuda
+                            .d2h(&mut scratch.split_miss_pool[..pool_elems], pool_ptr)?;
+                    }
+                    p
+                } else {
+                    None
+                };
                 self.cuda.sync()?;
                 if d2h_h_n > 0 {
                     if let Some(pin_off) = h_pin_off {
@@ -13882,6 +15170,17 @@ impl Graphs {
                         );
                     }
                 }
+                if d2h_pool_n > 0 {
+                    if let Some(pin_off) = pool_pin_off {
+                        let pool_elems = d2h_pool_n * POOL_H128_DIM;
+                        ensure_len(&mut scratch.split_miss_pool, pool_elems, f16::ZERO);
+                        self.cuda.read_from_pin(
+                            pin_off,
+                            0,
+                            &mut scratch.split_miss_pool[..pool_elems],
+                        );
+                    }
+                }
             }
 
             if let Some(pc) = pub_board_cache {
@@ -13891,28 +15190,49 @@ impl Graphs {
                         let rb = Box::<[f32]>::from(
                             &scratch.split_miss_rbias[m * c..(m + 1) * c],
                         );
+                        let pool = if t1_split_global && d2h_pool_n == n_miss {
+                            Some(Box::<[f16]>::from(
+                                &scratch.split_miss_pool
+                                    [m * POOL_H128_DIM..(m + 1) * POOL_H128_DIM],
+                            ))
+                        } else {
+                            None
+                        };
                         pc.put(
                             part.miss_fps[m],
                             Arc::new(PubBoardEntry {
                                 h: scratch.split_wave_trunks[m].clone(),
                                 r_bias: rb,
+                                pool_h128: pool,
                             }),
                         );
                     }
                 }
             }
 
-            // 4. Scatter `v1` and clone shared `Arc<[f16]>` `Trunk` into every world row `i < n1_tr`.
+            // 4. Scatter `v1`, clone shared `Arc<[f16]>` `Trunk` into every world row `i < n1_tr`,
+            //    and scatter `pool_h128` when explicitly requested.
             for (k, &orig_row) in wave.world_rows.iter().enumerate() {
                 scratch.out_v1[orig_row] = scratch.split_wave_v1[k];
+                let p = part.pub_idx[k] as usize;
                 if orig_row < n1_tr {
-                    let p = part.pub_idx[k] as usize;
                     let tr = if p < n_miss {
                         scratch.split_wave_trunks[p].clone()
                     } else {
                         part.hit_entries[p - n_miss].h.clone()
                     };
                     scratch.split_out_h_opt[orig_row] = Some(tr);
+                }
+                if want_pool_h128 && t1_split_global {
+                    let dst = &mut scratch.out_pool_h128
+                        [orig_row * POOL_H128_DIM..(orig_row + 1) * POOL_H128_DIM];
+                    if p < n_miss {
+                        dst.copy_from_slice(
+                            &scratch.split_miss_pool[p * POOL_H128_DIM..(p + 1) * POOL_H128_DIM],
+                        );
+                    } else if let Some(pool) = part.hit_entries[p - n_miss].pool_h128.as_deref() {
+                        dst.copy_from_slice(pool);
+                    }
                 }
             }
             part.hit_entries.clear();
@@ -14159,6 +15479,9 @@ impl Graphs {
         nscal: &[f32],
         nspell: &[u8],
         ndur: &[u8],
+        global_scal: Option<&[f32]>,
+        ctx_128: Option<&[f16]>,
+        t1_split_global: bool,
         n_scalars: usize,
         kids_src: FoldedKidsSrc<'_>,
         r0: usize,
@@ -14171,9 +15494,9 @@ impl Graphs {
         let cn = r1 - r0;
         let n_kids = k1 - k0;
         let spells = is_spells_model(n_scalars);
-        let row_bytes = t2_compact_row_bytes(n_scalars, spells);
+        let row_bytes = t2_compact_row_bytes_ext(n_scalars, spells, t1_split_global);
         let active_need =
-            b * size_of::<i32>() + cn * row_bytes + n_kids * size_of::<i32>() + 10 * SLAB_ALIGN;
+            b * size_of::<i32>() + cn * row_bytes + n_kids * size_of::<i32>() + 12 * SLAB_ALIGN;
         let h2d_bytes = (g.offs.k_pack + n_kids * size_of::<i32>()).min(g.in_slab.bytes);
         if should_use_active_slice_h2d(cn, b, row_bytes) && cu.pin_in_avail() >= active_need {
             let hidx_pad = scratch.hidx.first().copied().unwrap_or(0);
@@ -14189,6 +15512,24 @@ impl Graphs {
             if spells {
                 cu.h2d(g.dev.nspell, nspell)?;
                 cu.h2d(g.dev.ndur, ndur)?;
+            }
+            if t1_split_global {
+                let gs_s = match global_scal {
+                    Some(s) => s,
+                    None => {
+                        ensure_len(&mut scratch.t2_gscal_zero, cn * GLOBAL_SCAL_DIM, 0.0);
+                        &scratch.t2_gscal_zero[..cn * GLOBAL_SCAL_DIM]
+                    }
+                };
+                cu.h2d(g.dev.global_scal, gs_s)?;
+                let ctx_s = match ctx_128 {
+                    Some(s) => s,
+                    None => {
+                        ensure_len(&mut scratch.t2_ctx_zero, cn * GEN_CTX_DIM, f16::ZERO);
+                        &scratch.t2_ctx_zero[..cn * GEN_CTX_DIM]
+                    }
+                };
+                cu.h2d(g.dev.ctx_128, ctx_s)?;
             }
             if n_kids > 0 {
                 ok = ok && cu.h2d_pin_compact_kids(g.dev.k_pack, n_kids, t, kids_src)?;
@@ -14210,6 +15551,20 @@ impl Graphs {
                 if spells {
                     pack_slab_zero_tail(base, g.offs.nspell, nspell, b * RSPELL_LEN);
                     pack_slab_zero_tail(base, g.offs.ndur, ndur, b * RDUR_LEN);
+                }
+                if t1_split_global {
+                    pack_slab_zero_tail(
+                        base,
+                        g.offs.global_scal,
+                        global_scal.unwrap_or(&[]),
+                        b * GLOBAL_SCAL_DIM,
+                    );
+                    pack_slab_zero_tail(
+                        base,
+                        g.offs.ctx_128,
+                        ctx_128.unwrap_or(&[]),
+                        b * GEN_CTX_DIM,
+                    );
                 }
                 if n_kids > 0 {
                     let written = pack_compact_kids_to_slab(base, g.offs.k_pack, t, kids_src);
@@ -14233,6 +15588,24 @@ impl Graphs {
             if spells {
                 cu.h2d(g.dev.nspell, nspell)?;
                 cu.h2d(g.dev.ndur, ndur)?;
+            }
+            if t1_split_global {
+                let gs_s = match global_scal {
+                    Some(s) => s,
+                    None => {
+                        ensure_len(&mut scratch.t2_gscal_zero, cn * GLOBAL_SCAL_DIM, 0.0);
+                        &scratch.t2_gscal_zero[..cn * GLOBAL_SCAL_DIM]
+                    }
+                };
+                cu.h2d(g.dev.global_scal, gs_s)?;
+                let ctx_s = match ctx_128 {
+                    Some(s) => s,
+                    None => {
+                        ensure_len(&mut scratch.t2_ctx_zero, cn * GEN_CTX_DIM, f16::ZERO);
+                        &scratch.t2_ctx_zero[..cn * GEN_CTX_DIM]
+                    }
+                };
+                cu.h2d(g.dev.ctx_128, ctx_s)?;
             }
             if n_kids > 0 {
                 cu.h2d(g.dev.k_pack, &scratch.k_pack[..n_kids])?;
@@ -14273,6 +15646,9 @@ impl Graphs {
         nscal: &[f32],
         nspell: &[u8],
         ndur: &[u8],
+        global_scal: Option<&[f32]>,
+        ctx_128: Option<&[f16]>,
+        t1_split_global: bool,
         n_scalars: usize,
         r0: usize,
         r1: usize,
@@ -14281,8 +15657,8 @@ impl Graphs {
         let b = g.rows;
         let cn = r1 - r0;
         let spells = is_spells_model(n_scalars);
-        let row_bytes = t2_compact_row_bytes(n_scalars, spells);
-        let active_need = b * size_of::<i32>() + cn * row_bytes + 8 * SLAB_ALIGN;
+        let row_bytes = t2_compact_row_bytes_ext(n_scalars, spells, t1_split_global);
+        let active_need = b * size_of::<i32>() + cn * row_bytes + 10 * SLAB_ALIGN;
         if should_use_active_slice_h2d(cn, b, row_bytes) && cu.pin_in_avail() >= active_need {
             let hidx_pad = scratch.hidx.first().copied().unwrap_or(0);
             let mut ok = cu.h2d_pin_i32_padded(g.dev.hidx, &scratch.hidx, b, hidx_pad)?;
@@ -14297,6 +15673,24 @@ impl Graphs {
             if spells {
                 cu.h2d(g.dev.nspell, nspell)?;
                 cu.h2d(g.dev.ndur, ndur)?;
+            }
+            if t1_split_global {
+                let gs_s = match global_scal {
+                    Some(s) => s,
+                    None => {
+                        ensure_len(&mut scratch.t2_gscal_zero, cn * GLOBAL_SCAL_DIM, 0.0);
+                        &scratch.t2_gscal_zero[..cn * GLOBAL_SCAL_DIM]
+                    }
+                };
+                cu.h2d(g.dev.global_scal, gs_s)?;
+                let ctx_s = match ctx_128 {
+                    Some(s) => s,
+                    None => {
+                        ensure_len(&mut scratch.t2_ctx_zero, cn * GEN_CTX_DIM, f16::ZERO);
+                        &scratch.t2_ctx_zero[..cn * GEN_CTX_DIM]
+                    }
+                };
+                cu.h2d(g.dev.ctx_128, ctx_s)?;
             }
             debug_assert!(ok, "pin_in_avail pre-check guarantees active-slice T2E staging");
         } else if let Some((pin_off, base)) = cu.pin_in_reserve(g.in_slab.bytes) {
@@ -14316,6 +15710,20 @@ impl Graphs {
                     pack_slab_zero_tail(base, g.offs.nspell, nspell, b * RSPELL_LEN);
                     pack_slab_zero_tail(base, g.offs.ndur, ndur, b * RDUR_LEN);
                 }
+                if t1_split_global {
+                    pack_slab_zero_tail(
+                        base,
+                        g.offs.global_scal,
+                        global_scal.unwrap_or(&[]),
+                        b * GLOBAL_SCAL_DIM,
+                    );
+                    pack_slab_zero_tail(
+                        base,
+                        g.offs.ctx_128,
+                        ctx_128.unwrap_or(&[]),
+                        b * GEN_CTX_DIM,
+                    );
+                }
             }
             cu.h2d_commit_pin(g.in_slab.dev_ptr, pin_off, g.in_slab.bytes)?;
         } else {
@@ -14333,6 +15741,24 @@ impl Graphs {
             if spells {
                 cu.h2d(g.dev.nspell, nspell)?;
                 cu.h2d(g.dev.ndur, ndur)?;
+            }
+            if t1_split_global {
+                let gs_s = match global_scal {
+                    Some(s) => s,
+                    None => {
+                        ensure_len(&mut scratch.t2_gscal_zero, cn * GLOBAL_SCAL_DIM, 0.0);
+                        &scratch.t2_gscal_zero[..cn * GLOBAL_SCAL_DIM]
+                    }
+                };
+                cu.h2d(g.dev.global_scal, gs_s)?;
+                let ctx_s = match ctx_128 {
+                    Some(s) => s,
+                    None => {
+                        ensure_len(&mut scratch.t2_ctx_zero, cn * GEN_CTX_DIM, f16::ZERO);
+                        &scratch.t2_ctx_zero[..cn * GEN_CTX_DIM]
+                    }
+                };
+                cu.h2d(g.dev.ctx_128, ctx_s)?;
             }
         }
         let one = one_stream();
@@ -14426,6 +15852,10 @@ impl Graphs {
                     } else {
                         (&[], &b.nscal[r0 * ns..r1 * ns])
                     };
+                    let gscal_s = (arb.t2_global_scal.len() >= r1 * GLOBAL_SCAL_DIM)
+                        .then(|| &arb.t2_global_scal[r0 * GLOBAL_SCAL_DIM..r1 * GLOBAL_SCAL_DIM]);
+                    let ctx_s = (arb.t2_ctx_128.len() >= r1 * GEN_CTX_DIM)
+                        .then(|| &arb.t2_ctx_128[r0 * GEN_CTX_DIM..r1 * GEN_CTX_DIM]);
                     Self::finish_tier2_energy_arb(
                         cu,
                         g,
@@ -14437,6 +15867,9 @@ impl Graphs {
                         nscal_f32_s,
                         nspell_s,
                         ndur_s,
+                        gscal_s,
+                        ctx_s,
+                        self.t1_split_global,
                         ns,
                         r0,
                         r1,
@@ -14469,6 +15902,10 @@ impl Graphs {
                 } else {
                     (&[], &b.nscal[r0 * ns..r1 * ns])
                 };
+                let gscal_s = (arb.t2_global_scal.len() >= r1 * GLOBAL_SCAL_DIM)
+                    .then(|| &arb.t2_global_scal[r0 * GLOBAL_SCAL_DIM..r1 * GLOBAL_SCAL_DIM]);
+                let ctx_s = (arb.t2_ctx_128.len() >= r1 * GEN_CTX_DIM)
+                    .then(|| &arb.t2_ctx_128[r0 * GEN_CTX_DIM..r1 * GEN_CTX_DIM]);
                 Self::finish_tier2_energy_arb(
                     cu,
                     g,
@@ -14480,6 +15917,9 @@ impl Graphs {
                     nscal_f32_s,
                     nspell_s,
                     ndur_s,
+                    gscal_s,
+                    ctx_s,
+                    self.t1_split_global,
                     ns,
                     r0,
                     r1,
@@ -14695,6 +16135,10 @@ impl Graphs {
                 } else {
                     (&[], &b.nscal[r0 * ns..r1 * ns])
                 };
+                let gscal_s = (arb.t2_global_scal.len() >= r1 * GLOBAL_SCAL_DIM)
+                    .then(|| &arb.t2_global_scal[r0 * GLOBAL_SCAL_DIM..r1 * GLOBAL_SCAL_DIM]);
+                let ctx_s = (arb.t2_ctx_128.len() >= r1 * GEN_CTX_DIM)
+                    .then(|| &arb.t2_ctx_128[r0 * GEN_CTX_DIM..r1 * GEN_CTX_DIM]);
                 Self::finish_tier2_arb_compact(
                     cu,
                     g,
@@ -14706,6 +16150,9 @@ impl Graphs {
                     nscal_f32_s,
                     nspell_s,
                     ndur_s,
+                    gscal_s,
+                    ctx_s,
+                    self.t1_split_global,
                     ns,
                     kids_src,
                     r0,
@@ -14907,6 +16354,10 @@ impl Graphs {
             } else {
                 (&[], &b.nscal[r0 * ns..r1 * ns])
             };
+            let gscal_s = (arb.t2_global_scal.len() >= r1 * GLOBAL_SCAL_DIM)
+                .then(|| &arb.t2_global_scal[r0 * GLOBAL_SCAL_DIM..r1 * GLOBAL_SCAL_DIM]);
+            let ctx_s = (arb.t2_ctx_128.len() >= r1 * GEN_CTX_DIM)
+                .then(|| &arb.t2_ctx_128[r0 * GEN_CTX_DIM..r1 * GEN_CTX_DIM]);
             Self::finish_tier2_arb_compact(
                 cu,
                 g,
@@ -14918,6 +16369,9 @@ impl Graphs {
                 nscal_f32_s,
                 nspell_s,
                 ndur_s,
+                gscal_s,
+                ctx_s,
+                self.t1_split_global,
                 ns,
                 kids_src,
                 r0,
@@ -15173,6 +16627,45 @@ fn merge_jobs(
     }
     all.n1 = tot_n1_tr + tot_n1_vo;
     all.n1_val_only = tot_n1_vo;
+    all.want_pool_h128 = jobs.iter().any(|j| j.batch.want_pool_h128);
+    let any_t1_ctx = is_arb
+        && jobs
+            .iter()
+            .any(|j| j.batch.arb.as_ref().is_some_and(|a| !a.t1_ctx_128.is_empty()));
+    let any_t2_gscal = is_arb
+        && jobs.iter().any(|j| {
+            j.batch
+                .arb
+                .as_ref()
+                .is_some_and(|a| !a.t2_global_scal.is_empty())
+        });
+    let any_t2_ctx = is_arb
+        && jobs
+            .iter()
+            .any(|j| j.batch.arb.as_ref().is_some_and(|a| !a.t2_ctx_128.is_empty()));
+    if any_t1_ctx {
+        let dst_a = all.arb.as_mut().expect("arb batch");
+        let need = (tot_n1_tr + tot_n1_vo) * GEN_CTX_DIM;
+        if dst_a.t1_ctx_128.capacity() < need {
+            dst_a.t1_ctx_128.reserve(need - dst_a.t1_ctx_128.len());
+        }
+    }
+    if any_t2_gscal {
+        let dst_a = all.arb.as_mut().expect("arb batch");
+        let need = tot_n2 * GLOBAL_SCAL_DIM;
+        if dst_a.t2_global_scal.capacity() < need {
+            dst_a
+                .t2_global_scal
+                .reserve(need - dst_a.t2_global_scal.len());
+        }
+    }
+    if any_t2_ctx {
+        let dst_a = all.arb.as_mut().expect("arb batch");
+        let need = tot_n2 * GEN_CTX_DIM;
+        if dst_a.t2_ctx_128.capacity() < need {
+            dst_a.t2_ctx_128.reserve(need - dst_a.t2_ctx_128.len());
+        }
+    }
     let mut tr_off = 0usize;
     for j in jobs.iter_mut() {
         let m1_tr = j.batch.n1_trunks();
@@ -15206,8 +16699,20 @@ fn merge_jobs(
                         .t1_pub_fp
                         .extend_from_slice(&src_a.t1_pub_fp[..m1_tr]);
                 }
+                if any_t1_ctx {
+                    if src_a.t1_ctx_128.len() >= m1_tr * GEN_CTX_DIM {
+                        dst_a
+                            .t1_ctx_128
+                            .extend_from_slice(&src_a.t1_ctx_128[..m1_tr * GEN_CTX_DIM]);
+                    } else {
+                        dst_a
+                            .t1_ctx_128
+                            .resize(dst_a.t1_ctx_128.len() + m1_tr * GEN_CTX_DIM, f16::ZERO);
+                    }
+                }
                 all.rscal.extend_from_slice(&j.batch.rscal[..m1_tr * ns]);
             }
+            let m2_j = j.batch.kids_len.len();
             dst_a.turn_meta.extend(src_a.turn_meta.drain(..));
             dst_a.nfinal.extend_from_slice(&src_a.nfinal);
             dst_a.nflags.extend_from_slice(&src_a.nflags);
@@ -15218,6 +16723,28 @@ fn merge_jobs(
             }
             if !src_a.nscal_f16.is_empty() {
                 dst_a.nscal_f16.extend_from_slice(&src_a.nscal_f16);
+            }
+            if any_t2_gscal {
+                if src_a.t2_global_scal.len() >= m2_j * GLOBAL_SCAL_DIM {
+                    dst_a
+                        .t2_global_scal
+                        .extend_from_slice(&src_a.t2_global_scal[..m2_j * GLOBAL_SCAL_DIM]);
+                } else {
+                    dst_a
+                        .t2_global_scal
+                        .resize(dst_a.t2_global_scal.len() + m2_j * GLOBAL_SCAL_DIM, 0.0);
+                }
+            }
+            if any_t2_ctx {
+                if src_a.t2_ctx_128.len() >= m2_j * GEN_CTX_DIM {
+                    dst_a
+                        .t2_ctx_128
+                        .extend_from_slice(&src_a.t2_ctx_128[..m2_j * GEN_CTX_DIM]);
+                } else {
+                    dst_a
+                        .t2_ctx_128
+                        .resize(dst_a.t2_ctx_128.len() + m2_j * GEN_CTX_DIM, f16::ZERO);
+                }
             }
             if !src_a.packed_kids.is_empty() {
                 dst_a.packed_kids.extend_from_slice(&src_a.packed_kids);
@@ -15286,6 +16813,18 @@ fn merge_jobs(
                         .t1_pub_fp
                         .extend_from_slice(&src_a.t1_pub_fp[m1_tr..]);
                 }
+                if any_t1_ctx {
+                    let m1_vo = j.batch.n1 - m1_tr;
+                    if src_a.t1_ctx_128.len() >= j.batch.n1 * GEN_CTX_DIM {
+                        dst_a
+                            .t1_ctx_128
+                            .extend_from_slice(&src_a.t1_ctx_128[m1_tr * GEN_CTX_DIM..]);
+                    } else {
+                        dst_a
+                            .t1_ctx_128
+                            .resize(dst_a.t1_ctx_128.len() + m1_vo * GEN_CTX_DIM, f16::ZERO);
+                    }
+                }
             } else {
                 all.ridx
                     .extend_from_slice(&j.batch.ridx[m1_tr * MAX_ACTIVE..]);
@@ -15321,6 +16860,7 @@ fn split_outputs(
     swap(&mut scratch.out_kid_lv, &mut next.kid_lv);
     swap(&mut scratch.out_v2, &mut next.v2);
     swap(&mut scratch.out_energy, &mut next.energy);
+    swap(&mut scratch.out_pool_h128, &mut next.pool_h128);
     next.kids_len.extend_from_slice(&all.kids_len);
     let shared = Arc::new(SharedOutLease {
         buf: Some(next),
@@ -15380,6 +16920,7 @@ fn split_outputs_single(mut j: Job, scratch: &mut RunScratch) {
     swap(&mut scratch.out_kid_lv, &mut next.kid_lv);
     swap(&mut scratch.out_v2, &mut next.v2);
     swap(&mut scratch.out_energy, &mut next.energy);
+    swap(&mut scratch.out_pool_h128, &mut next.pool_h128);
     next.kids_len.extend_from_slice(&j.batch.kids_len);
     let shared = Arc::new(SharedOutLease {
         buf: Some(next),
@@ -15779,6 +17320,7 @@ fn runner(
     arb_folded: bool,
     arb_compact: bool,
     t1_split_world: bool,
+    t1_split_global: bool,
     has_t2_energy: bool,
     per_side_necro: bool,
     d_unit: usize,
@@ -15819,6 +17361,7 @@ fn runner(
                 arb_folded,
                 arb_compact,
                 t1_split_world,
+                t1_split_global,
                 has_t2_energy,
                 per_side_necro,
                 d_unit,
@@ -15863,6 +17406,7 @@ fn runner(
             arb_folded,
             arb_compact,
             t1_split_world,
+            t1_split_global,
             has_t2_energy,
             per_side_necro,
             d_unit,
@@ -15913,6 +17457,7 @@ struct ModelMeta {
     arb_folded: bool,
     arb_compact: bool,
     t1_split_world: bool,
+    t1_split_global: bool,
     has_t2_energy: bool,
     per_side_necro: bool,
     d_unit: usize,
@@ -15982,6 +17527,10 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
     let t1_split_world = meta["t1_split_world"]
         .as_bool()
         .or_else(|| full_meta.as_ref().and_then(|m| m["t1_split_world"].as_bool()))
+        .unwrap_or(false);
+    let t1_split_global = meta["t1_split_global"]
+        .as_bool()
+        .or_else(|| full_meta.as_ref().and_then(|m| m["t1_split_global"].as_bool()))
         .unwrap_or(false);
     let has_t2_energy = arb_compact && dir.join("tier2_energy.onnx").is_file();
     ensure!(
@@ -16148,6 +17697,11 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         "t1_split_world=true requires arb_compact=true and spells_enabled (n_scalars >= {N_GLOBAL_SCALARS_S50}) in {}",
         dir.display()
     );
+    ensure!(
+        !t1_split_global || t1_split_world,
+        "t1_split_global=true requires t1_split_world=true in {}",
+        dir.display()
+    );
     let bootstrap_match_equity = meta["bootstrap_match_equity"]
         .as_bool()
         .or_else(|| {
@@ -16190,6 +17744,7 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         arb_folded,
         arb_compact,
         t1_split_world,
+        t1_split_global,
         has_t2_energy,
         per_side_necro,
         d_unit,
@@ -16864,19 +18419,27 @@ impl ArbBaseLru {
         fp
     }
 
-    fn pub_fp_at(&mut self, idx: usize, base: &MinionsState, n_scalars: usize) -> u128 {
+    fn pub_fp_at(
+        &mut self,
+        idx: usize,
+        base: &MinionsState,
+        n_scalars: usize,
+        t1_split_global: bool,
+    ) -> u128 {
         let slot = self.slot_mut(idx);
-        if slot.pub_fp_ns == n_scalars {
+        let tag = n_scalars | (usize::from(t1_split_global) << 16);
+        if slot.pub_fp_ns == tag {
             return slot.pub_fp;
         }
-        let fp = arb_pub_board_fp(
+        let fp = arb_pub_board_fp_with(
             base.roster.hash64,
             base.avail,
             base.necros,
             &slot.pre.turn,
             n_scalars,
+            t1_split_global,
         );
-        slot.pub_fp_ns = n_scalars;
+        slot.pub_fp_ns = tag;
         slot.pub_fp = fp;
         fp
     }
@@ -17061,10 +18624,13 @@ fn prepare_batch_arb(
     reqs: &[ExpandReq],
     states: &[&StepState],
     state_trunks: &[bool],
+    state_ctxs: Option<&[[f32; GEN_CTX_DIM]]>,
+    want_pool_h128: bool,
     n_scalars: usize,
     lv_slots: usize,
     arb_folded: bool,
     arb_compact: bool,
+    t1_split_global: bool,
     value_prior_tau: f32,
     t0_cache: &T0Cache,
     cache: Option<&T2Cache>,
@@ -17077,8 +18643,18 @@ fn prepare_batch_arb(
     b.clear();
     b.slots = lv_slots;
     b.n_scalars = n_scalars;
+    b.want_pool_h128 = want_pool_h128;
     let mut arb = b.arb.take().unwrap_or_default();
     arb.clear();
+
+    // Capture per-worker thread-local per-side `ctx_128` pair on the submitting thread so
+    // runner threads never read stale/cross-worker TLS values and opponent-to-move rows
+    // (`state.flipped == true`) always receive `pair[1]` while side-0 rows receive `pair[0]`.
+    let tl_ctx_pair_f16 = if t1_split_global {
+        active_gen_ctx_pair_f16()
+    } else {
+        [[f16::ZERO; GEN_CTX_DIM]; 2]
+    };
 
     let mut live_trunk = Vec::new();
     let mut n_val_only = 0usize;
@@ -17100,6 +18676,19 @@ fn prepare_batch_arb(
         if arb_compact { reqs.len() * n_scalars } else { 0 },
         is_spells_model(n_scalars),
     );
+    if t1_split_global {
+        if arb.t1_ctx_128.capacity() < n1_est * GEN_CTX_DIM {
+            arb.t1_ctx_128.reserve(n1_est * GEN_CTX_DIM - arb.t1_ctx_128.len());
+        }
+        if arb.t2_global_scal.capacity() < reqs.len() * GLOBAL_SCAL_DIM {
+            arb.t2_global_scal
+                .reserve(reqs.len() * GLOBAL_SCAL_DIM - arb.t2_global_scal.len());
+        }
+        if arb.t2_ctx_128.capacity() < reqs.len() * GEN_CTX_DIM {
+            arb.t2_ctx_128
+                .reserve(reqs.len() * GEN_CTX_DIM - arb.t2_ctx_128.len());
+        }
+    }
     if b.rscal.capacity() < n1_est * n_scalars {
         b.rscal.reserve(n1_est * n_scalars - b.rscal.len());
     }
@@ -17132,6 +18721,7 @@ fn prepare_batch_arb(
             s.base.necros,
         )
     };
+    let eff_t1_val_cache = if want_pool_h128 { None } else { t1_val_cache };
 
     T1_SRC[3].fetch_add(1, Relaxed);
 
@@ -17154,8 +18744,17 @@ fn prepare_batch_arb(
             for (j, &i) in live_trunk.iter().enumerate() {
                 let s = states[i];
                 let (idx, _) = ps.lru.get_or_insert_arc(&s.base);
-                let fp = ps.lru.root_fp_at(idx, &s.base, n_scalars);
-                let pub_fp = ps.lru.pub_fp_at(idx, &s.base, n_scalars);
+                let state_ctx = match state_ctxs {
+                    Some(sc) => ctx_f32_to_f16(&sc[i]),
+                    None => tl_ctx_pair_f16[usize::from(s.flipped)],
+                };
+                let base_fp = ps.lru.root_fp_at(idx, &s.base, n_scalars);
+                let fp = if t1_split_global {
+                    mix_ctx_fp(base_fp, &state_ctx)
+                } else {
+                    base_fp
+                };
+                let pub_fp = ps.lru.pub_fp_at(idx, &s.base, n_scalars, t1_split_global);
                 let meta = if arb_folded {
                     ps.folded_meta_for(&s.base, t0_cache)?
                 } else {
@@ -17168,13 +18767,17 @@ fn prepare_batch_arb(
                     &mut b.rscal,
                     n_scalars,
                 );
+                if t1_split_global {
+                    arb.t1_ctx_128.extend_from_slice(&state_ctx);
+                }
                 b.n1 += 1;
                 let src = ValOnlySrc::TrunkRow(j);
-                if ps.val_row_map.insert(fp, src).is_none() && t1_val_cache.is_some() {
+                if ps.val_row_map.insert(fp, src).is_none() && eff_t1_val_cache.is_some() {
                     val_only_store.push((fp, src));
                 }
             }
             for r in reqs {
+                let req_ctx = tl_ctx_pair_f16[usize::from(r.root.flipped)];
                 let rk = turn_key_of(r.root);
                 let nk = turn_key_of(r.node);
                 let (node_idx, _) = ps.lru.get_or_insert_arc(&r.node.base);
@@ -17198,12 +18801,17 @@ fn prepare_batch_arb(
                     let key = match (cache, &r.trunk) {
                         (Some(c), Some(_)) => {
                             let fp = ps.lru.root_fp_at(root_idx, &r.root.base, n_scalars);
-                            let k = arb_t2_key(
+                            let base_k = arb_t2_key(
                                 fp,
                                 &node_in,
                                 n_scalars,
                                 &arb.packed_kids[kid_start..],
                             );
+                            let k = if t1_split_global {
+                                mix_ctx_fp(base_k, &req_ctx)
+                            } else {
+                                base_k
+                            };
                             if let Some(h) = c.get(k, value_prior_tau) {
                                 arb.packed_kids.truncate(kid_start);
                                 hits.push(Some(h));
@@ -17230,7 +18838,13 @@ fn prepare_batch_arb(
                     let key = match (cache, &r.trunk) {
                         (Some(c), Some(_)) => {
                             let fp = ps.lru.root_fp_at(root_idx, &r.root.base, n_scalars);
-                            let k = arb_t2_key(fp, &node_in, n_scalars, &b.kids_flat[kid_start..]);
+                            let base_k =
+                                arb_t2_key(fp, &node_in, n_scalars, &b.kids_flat[kid_start..]);
+                            let k = if t1_split_global {
+                                mix_ctx_fp(base_k, &req_ctx)
+                            } else {
+                                base_k
+                            };
                             if let Some(h) = c.get(k, value_prior_tau) {
                                 b.kids_flat.truncate(kid_start);
                                 hits.push(Some(h));
@@ -17260,8 +18874,14 @@ fn prepare_batch_arb(
                             row
                         } else {
                             T1_SRC[1].fetch_add(1, Relaxed);
-                            let fp = ps.lru.root_fp_at(root_idx, &r.root.base, n_scalars);
-                            let pub_fp = ps.lru.pub_fp_at(root_idx, &r.root.base, n_scalars);
+                            let base_fp = ps.lru.root_fp_at(root_idx, &r.root.base, n_scalars);
+                            let fp = if t1_split_global {
+                                mix_ctx_fp(base_fp, &req_ctx)
+                            } else {
+                                base_fp
+                            };
+                            let pub_fp =
+                                ps.lru.pub_fp_at(root_idx, &r.root.base, n_scalars, t1_split_global);
                             arb.push_t1_row(
                                 &ps.lru.slot(root_idx).pre.turn,
                                 &meta,
@@ -17269,11 +18889,16 @@ fn prepare_batch_arb(
                                 &mut b.rscal,
                                 n_scalars,
                             );
+                            if t1_split_global {
+                                arb.t1_ctx_128.extend_from_slice(&req_ctx);
+                            }
                             let row = b.n1;
                             b.n1 += 1;
                             ps.root_row_map.insert(rk, row);
                             let vsrc = ValOnlySrc::TrunkRow(row);
-                            if ps.val_row_map.insert(fp, vsrc).is_none() && t1_val_cache.is_some() {
+                            if ps.val_row_map.insert(fp, vsrc).is_none()
+                                && eff_t1_val_cache.is_some()
+                            {
                                 val_only_store.push((fp, vsrc));
                             }
                             row
@@ -17284,31 +18909,50 @@ fn prepare_batch_arb(
                 };
                 b.trunk.push(src);
                 arb.push_t2_row(meta, &node_in, &mut b.nscal, n_scalars, arb_compact);
+                if t1_split_global {
+                    // Per-row turn-start globals from `r.root` (NEVER per `hidx`, NEVER mid-turn `nscal`).
+                    let req_gscal = extract_global_scal_row(&ps.lru.slot(root_idx).pre.turn.rscal);
+                    arb.t2_global_scal.extend_from_slice(&req_gscal);
+                    arb.t2_ctx_128.extend_from_slice(&req_ctx);
+                }
                 b.kids_len.push(kid_count as u32);
             }
             for vo_k in 0..ps.live_val_only.len() {
                 let i = ps.live_val_only[vo_k];
                 let s = states[i];
+                let state_ctx = match state_ctxs {
+                    Some(sc) => ctx_f32_to_f16(&sc[i]),
+                    None => tl_ctx_pair_f16[usize::from(s.flipped)],
+                };
                 if let Some(idx) = ps.lru.lookup_arc_ptr(&s.base) {
-                    let fp = ps.lru.root_fp_at(idx, &s.base, n_scalars);
+                    let base_fp = ps.lru.root_fp_at(idx, &s.base, n_scalars);
+                    let fp = if t1_split_global {
+                        mix_ctx_fp(base_fp, &state_ctx)
+                    } else {
+                        base_fp
+                    };
                     T1_VAL_DEDUP[0].fetch_add(1, Relaxed);
-                    if let Some(v) = t1_val_cache.and_then(|c| c.get(fp)) {
+                    if let Some(v) = eff_t1_val_cache.and_then(|c| c.get(fp)) {
                         T1_VAL_DEDUP[2].fetch_add(1, Relaxed);
                         val_only_plan.push((i, ValOnlySrc::Cached(v)));
                         continue;
                     }
-                    if let Some(&src) = ps.val_row_map.get(&fp) {
-                        T1_VAL_DEDUP[1].fetch_add(1, Relaxed);
-                        val_only_plan.push((i, src));
-                        continue;
+                    if !want_pool_h128 {
+                        if let Some(&src) = ps.val_row_map.get(&fp) {
+                            T1_VAL_DEDUP[1].fetch_add(1, Relaxed);
+                            val_only_plan.push((i, src));
+                            continue;
+                        }
                     }
                     let vo_row = n1_vo_pushed;
                     n1_vo_pushed += 1;
                     let src = ValOnlySrc::ValRow(vo_row);
-                    ps.val_row_map.insert(fp, src);
+                    if !want_pool_h128 {
+                        ps.val_row_map.insert(fp, src);
+                        val_only_store.push((fp, src));
+                    }
                     val_only_plan.push((i, src));
-                    val_only_store.push((fp, src));
-                    let pub_fp = ps.lru.pub_fp_at(idx, &s.base, n_scalars);
+                    let pub_fp = ps.lru.pub_fp_at(idx, &s.base, n_scalars, t1_split_global);
                     let meta = if arb_folded {
                         ps.folded_meta_for(&s.base, t0_cache)?
                     } else {
@@ -17321,41 +18965,54 @@ fn prepare_batch_arb(
                         &mut b.rscal,
                         n_scalars,
                     );
+                    if t1_split_global {
+                        arb.t1_ctx_128.extend_from_slice(&state_ctx);
+                    }
                     b.n1 += 1;
                 } else {
                     // Transient value-only sink: precompute directly without hashing `ArbBaseId`
                     // or evicting hot `reqs` roots from the 64-entry `ArbBaseLru`.
                     let pre = precompute_arb_base(&s.base);
-                    let fp = arb_root_fp(
+                    let base_fp = arb_root_fp(
                         s.base.roster.hash64,
                         s.base.avail,
                         s.base.necros,
                         &pre.turn,
                         n_scalars,
                     );
+                    let fp = if t1_split_global {
+                        mix_ctx_fp(base_fp, &state_ctx)
+                    } else {
+                        base_fp
+                    };
                     T1_VAL_DEDUP[0].fetch_add(1, Relaxed);
-                    if let Some(v) = t1_val_cache.and_then(|c| c.get(fp)) {
+                    if let Some(v) = eff_t1_val_cache.and_then(|c| c.get(fp)) {
                         T1_VAL_DEDUP[2].fetch_add(1, Relaxed);
                         val_only_plan.push((i, ValOnlySrc::Cached(v)));
                         continue;
                     }
-                    if let Some(&src) = ps.val_row_map.get(&fp) {
-                        T1_VAL_DEDUP[1].fetch_add(1, Relaxed);
-                        val_only_plan.push((i, src));
-                        continue;
+                    if !want_pool_h128 {
+                        if let Some(&src) = ps.val_row_map.get(&fp) {
+                            T1_VAL_DEDUP[1].fetch_add(1, Relaxed);
+                            val_only_plan.push((i, src));
+                            continue;
+                        }
                     }
                     let vo_row = n1_vo_pushed;
                     n1_vo_pushed += 1;
                     let src = ValOnlySrc::ValRow(vo_row);
-                    ps.val_row_map.insert(fp, src);
+                    if !want_pool_h128 {
+                        ps.val_row_map.insert(fp, src);
+                        val_only_store.push((fp, src));
+                    }
                     val_only_plan.push((i, src));
-                    val_only_store.push((fp, src));
-                    let pub_fp = arb_pub_board_fp(
+                    let pub_fp = arb_pub_board_fp_with(
                         s.base.roster.hash64,
                         s.base.avail,
                         s.base.necros,
                         &pre.turn,
                         n_scalars,
+                        t1_split_global,
                     );
                     let meta = if arb_folded {
                         ps.folded_meta_for(&s.base, t0_cache)?
@@ -17380,6 +19037,9 @@ fn prepare_batch_arb(
                         })
                     };
                     arb.push_t1_row(&pre.turn, &meta, pub_fp, &mut b.rscal, n_scalars);
+                    if t1_split_global {
+                        arb.t1_ctx_128.extend_from_slice(&state_ctx);
+                    }
                     b.n1 += 1;
                 }
             }
@@ -17482,6 +19142,2324 @@ fn enqueue_on_with(q: &Queue, batch: Batch, out: Outs, single_us: u64) -> Arc<Re
     slot
 }
 
+// ── Engine 1 (`gen_core.onnx`) & Engine 2 (`board_ebm.onnx`) Static TRT Runners ──
+
+/// Default static TRT `(G, M)` bucket pairs for Engine 1 (`gen_core.onnx`).
+const DEFAULT_GEN_CORE_BUCKETS: [(usize, usize); 3] = [(4, 64), (16, 256), (64, 512)];
+/// Default static TRT `(N_p, N_e)` bucket pairs for Engine 2 (`board_ebm.onnx`).
+const DEFAULT_BOARD_EBM_BUCKETS: [(usize, usize); 3] = [(8, 64), (32, 256), (64, 512)];
+/// Sharded cache parameters for [`TechlineCtxCache`].
+const TECH_CTX_CACHE_SHARDS: usize = 16;
+const TECH_CTX_CACHE_GEN_CAP: usize = 128; // 16 * 2 * 128 = 4,096 entries
+
+/// CUDA-graph replay & fallback stats for Engine 1 (`gen_core.onnx`) and Engine 2 (`board_ebm.onnx`):
+/// `[gen_core_replays, gen_core_fallbacks, board_ebm_replays, board_ebm_fallbacks]`.
+pub static GEN_CG_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Build a TensorRT session with `trt_context_memory_sharing_enable = 1` unconditionally enabled,
+/// per-role timing cache, engine cache, and optional CUDA-graph capture on `stream`.
+#[allow(clippy::too_many_arguments)]
+fn build_trt_memshare_session(
+    path: &Path,
+    fp16: bool,
+    cache_dir: &str,
+    timing_subdir: &str,
+    min: &str,
+    opt: &str,
+    max: &str,
+    cuda_graph: bool,
+    stream: Option<usize>,
+) -> Result<Session> {
+    create_dir_all(cache_dir).ok();
+    let mut trt = TensorRT::default()
+        .with_device_id(0)
+        .with_fp16(fp16)
+        .with_cuda_graph(cuda_graph)
+        .with_context_memory_sharing(true)
+        .with_engine_cache(true)
+        .with_engine_cache_path(cache_dir.to_string())
+        .with_profile_min_shapes(min)
+        .with_profile_opt_shapes(opt)
+        .with_profile_max_shapes(max);
+    if let Some(timing_dir) = trt_timing_cache_dir_for_arch(path, Some(timing_subdir)) {
+        if create_dir_all(&timing_dir).is_ok() {
+            trt = trt
+                .with_timing_cache(true)
+                .with_timing_cache_path(timing_dir.to_string_lossy());
+        }
+    }
+    if let Some(lvl) = env_var("LATTICE_TRT_OPT_LEVEL")
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+    {
+        trt = trt.with_builder_optimization_level(lvl);
+    }
+    if let Some(src) = env_var("LATTICE_TRT_TACTIC_SOURCES")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        trt = trt.with_tactic_sources(src);
+    }
+    if let Some(streams) = env_var("LATTICE_TRT_AUX_STREAMS")
+        .ok()
+        .and_then(|s| s.trim().parse::<i8>().ok())
+    {
+        trt = trt.with_auxiliary_streams(streams);
+    }
+    // SAFETY: `stream` belongs to the runner owning this session and outlives it.
+    let trt = match stream {
+        Some(st) => unsafe { trt.with_compute_stream(st as *mut ()) },
+        None => trt,
+    }
+    .build();
+    let cuda = CUDA::default().with_device_id(0).build();
+    Session::builder()
+        .map_err(|err| anyhow!("{err}"))?
+        .with_intra_threads(1)
+        .map_err(|err| anyhow!("{err}"))?
+        .with_intra_op_spinning(false)
+        .map_err(|err| anyhow!("{err}"))?
+        .with_execution_providers([trt, cuda])
+        .map_err(|err| anyhow!("{err}"))?
+        .commit_from_file(path)
+        .map_err(|err| anyhow!("{err}"))
+}
+
+fn validate_gen_core_session(sess: &Session) -> Result<bool> {
+    for req in [
+        "tech_slots",
+        "gen_scal",
+        "pool_h128",
+        "hand_b",
+        "board_mask",
+        "global_scal",
+        "grp",
+        "cand_delta",
+        "z_override",
+        "use_z_override",
+    ] {
+        ensure!(
+            sess.inputs().iter().any(|i| i.name() == req),
+            "gen_core.onnx missing required input '{req}'"
+        );
+    }
+    for req in [
+        "techline_ctx",
+        "z_boards",
+        "z_union",
+        "other_boards",
+        "film_gb",
+        "v_g1",
+        "energy_g",
+        "v_g2",
+    ] {
+        ensure!(
+            sess.outputs().iter().any(|o| o.name() == req),
+            "gen_core.onnx missing required output '{req}'"
+        );
+    }
+    let pool_in = sess
+        .inputs()
+        .iter()
+        .find(|i| i.name() == "pool_h128")
+        .expect("validated pool_h128");
+    let io_f16 = match pool_in.dtype() {
+        ValueType::Tensor { ty, .. } => match *ty {
+            TensorElementType::Float16 => true,
+            TensorElementType::Float32 => false,
+            other => {
+                return Err(anyhow!(
+                    "gen_core.onnx pool_h128 unexpected dtype {other:?}"
+                ));
+            }
+        },
+        other => {
+            return Err(anyhow!(
+                "gen_core.onnx pool_h128 unexpected value type {other:?}"
+            ));
+        }
+    };
+    Ok(io_f16)
+}
+
+fn validate_board_ebm_session(sess: &Session) -> Result<bool> {
+    for req in [
+        "z_b_prop",
+        "tech_ctx_prop",
+        "m_eff_rem",
+        "z_b_eval",
+        "tech_ctx_eval",
+        "e_b",
+        "c_b",
+    ] {
+        ensure!(
+            sess.inputs().iter().any(|i| i.name() == req),
+            "board_ebm.onnx missing required input '{req}'"
+        );
+    }
+    for req in [
+        "logits_c",
+        "logits_m",
+        "logits_inc",
+        "logits_reb",
+        "feas_f",
+        "logit_f",
+        "z_next",
+    ] {
+        ensure!(
+            sess.outputs().iter().any(|o| o.name() == req),
+            "board_ebm.onnx missing required output '{req}'"
+        );
+    }
+    let zb_in = sess
+        .inputs()
+        .iter()
+        .find(|i| i.name() == "z_b_prop")
+        .expect("validated z_b_prop");
+    let io_f16 = match zb_in.dtype() {
+        ValueType::Tensor { ty, .. } => match *ty {
+            TensorElementType::Float16 => true,
+            TensorElementType::Float32 => false,
+            other => {
+                return Err(anyhow!(
+                    "board_ebm.onnx z_b_prop unexpected dtype {other:?}"
+                ));
+            }
+        },
+        other => {
+            return Err(anyhow!(
+                "board_ebm.onnx z_b_prop unexpected value type {other:?}"
+            ));
+        }
+    };
+    Ok(io_f16)
+}
+
+struct TechCtxShard {
+    cur: HashMap<u128, [f32; GEN_D_EMB], FastFixedState>,
+    old: HashMap<u128, [f32; GEN_D_EMB], FastFixedState>,
+}
+
+struct TechlineCtxCache {
+    shards: Vec<Mutex<TechCtxShard>>,
+}
+
+impl TechlineCtxCache {
+    fn new() -> Self {
+        let mut shards = Vec::with_capacity(TECH_CTX_CACHE_SHARDS);
+        for i in 0..TECH_CTX_CACHE_SHARDS {
+            let seed = 0x7465_6368_6374_7831u64.wrapping_add(i as u64);
+            shards.push(Mutex::new(TechCtxShard {
+                cur: HashMap::with_hasher(FastFixedState::with_seed(seed)),
+                old: HashMap::with_hasher(FastFixedState::with_seed(seed ^ 0xA5A5_5A5A_1234_5678)),
+            }));
+        }
+        TechlineCtxCache { shards }
+    }
+
+    #[inline]
+    fn key(
+        tech_slots: &[[f32; GEN_TECH_SLOT_DIM]; GEN_MAX_TECHLINE],
+        gen_scal: &[f32; GEN_SCAL_DIM],
+    ) -> u128 {
+        let mut lo = QualityFixedState::with_seed(0x7465_6368_6b65_7931).build_hasher();
+        let mut hi = QualityFixedState::with_seed(0x7465_6368_6b65_7932).build_hasher();
+        for h in [&mut lo, &mut hi] {
+            for slot in tech_slots {
+                for &x in slot {
+                    let b = if x == 0.0 { 0u32 } else { x.to_bits() };
+                    b.hash(h);
+                }
+            }
+            for &x in gen_scal {
+                let b = if x == 0.0 { 0u32 } else { x.to_bits() };
+                b.hash(h);
+            }
+        }
+        (u128::from(hi.finish()) << 64) | u128::from(lo.finish())
+    }
+
+    #[inline]
+    fn shard_idx(k: u128) -> usize {
+        ((k as usize) ^ ((k >> 64) as usize)) & (TECH_CTX_CACHE_SHARDS - 1)
+    }
+
+    fn get(&self, k: u128) -> Option<[f32; GEN_D_EMB]> {
+        let g = self.shards[Self::shard_idx(k)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        g.cur.get(&k).or_else(|| g.old.get(&k)).copied()
+    }
+
+    fn put(&self, k: u128, v: [f32; GEN_D_EMB]) {
+        if !v.iter().all(|x| x.is_finite()) {
+            return;
+        }
+        let mut g = self.shards[Self::shard_idx(k)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if g.cur.len() >= TECH_CTX_CACHE_GEN_CAP {
+            g.old.clear();
+            let TechCtxShard { cur, old } = &mut *g;
+            swap(cur, old);
+        }
+        g.cur.insert(k, v);
+    }
+}
+
+struct SyncReplySlot<T> {
+    mu: Mutex<Option<Result<T>>>,
+    cv: Condvar,
+}
+
+impl<T> SyncReplySlot<T> {
+    fn new() -> Arc<Self> {
+        Arc::new(SyncReplySlot {
+            mu: Mutex::new(None),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn send(&self, val: Result<T>) {
+        let mut g = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+        *g = Some(val);
+        self.cv.notify_one();
+    }
+
+    fn recv(&self) -> Result<T> {
+        let mut g = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(v) = g.take() {
+                return v;
+            }
+            g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
+
+struct GenCoreJob {
+    groups: Vec<GenCoreGroupIn>,
+    grp: Vec<i32>,
+    cand_delta: Vec<[f32; GEN_CAND_DELTA_DIM]>,
+    reply: Arc<SyncReplySlot<GenCoreOut>>,
+}
+
+struct GenCoreQueue {
+    jobs: Mutex<VecDeque<GenCoreJob>>,
+    cv: Condvar,
+    closed: AtomicBool,
+}
+
+impl Default for GenCoreQueue {
+    fn default() -> Self {
+        GenCoreQueue {
+            jobs: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            closed: AtomicBool::new(false),
+        }
+    }
+}
+
+struct GenCoreGraph {
+    g_cap: usize,
+    m_cap: usize,
+    sess: Session,
+    bind: IoBinding,
+    d_tech_slots: usize,
+    d_gen_scal: usize,
+    d_pool_h128: usize,
+    d_hand_b: usize,
+    d_board_mask: usize,
+    d_global_scal: usize,
+    d_grp: usize,
+    d_cand_delta: usize,
+    d_z_override: usize,
+    d_use_z_override: usize,
+    d_techline_ctx: usize,
+    d_z_boards: usize,
+    d_z_union: usize,
+    d_other_boards: usize,
+    d_film_gb: usize,
+    d_v_g1: usize,
+    d_energy_g: usize,
+    d_v_g2: usize,
+    _keep: Vec<DynValue>,
+}
+
+struct GenCoreGraphs {
+    cuda: Cuda,
+    buckets: Vec<GenCoreGraph>,
+    io_f16: bool,
+    _alloc: Allocator,
+}
+
+impl GenCoreGraphs {
+    fn build(path: &Path, fp16: bool) -> Result<Self> {
+        let e = |err: OrtError| anyhow!("{err}");
+        let cuda = Cuda::load()?;
+        let one = one_stream();
+        let st = one.then_some(cuda.stream as usize);
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let opts_sig = TrtBuilderOptsSig::from_env(fp16);
+        let tc_sub = trt_static_role_timing_subdir(
+            "gen_core_v2",
+            TrtModelRole::GenCore,
+            0,
+            false,
+            &DEFAULT_GEN_CORE_BUCKETS,
+            &opts_sig,
+        );
+        let mut sessions = Vec::with_capacity(DEFAULT_GEN_CORE_BUCKETS.len());
+        let mut io_f16 = true;
+        for &(g, m) in &DEFAULT_GEN_CORE_BUCKETS {
+            let prof = gen_core_profile_str(g, m);
+            let cache = dir
+                .join(format!("gen_core_v2_st_g{g}_m{m}.trt_cache"))
+                .to_string_lossy()
+                .into_owned();
+            let sess = build_trt_memshare_session(
+                path, fp16, &cache, &tc_sub, &prof, &prof, &prof, true, st,
+            )?;
+            io_f16 = validate_gen_core_session(&sess)?;
+            sessions.push(sess);
+        }
+        let alloc = Allocator::new(
+            &sessions[0],
+            MemoryInfo::new(
+                AllocationDevice::CUDA,
+                0,
+                AllocatorType::Device,
+                MemoryType::Default,
+            )
+            .map_err(e)?,
+        )
+        .map_err(e)?;
+        let mut buckets = Vec::with_capacity(DEFAULT_GEN_CORE_BUCKETS.len());
+        for (&(g, m), sess) in DEFAULT_GEN_CORE_BUCKETS.iter().zip(sessions) {
+            let mut in_plan = SlabPlan::default();
+            let mut out_plan = SlabPlan::default();
+            let o_tech_slots = in_plan.reserve::<f32>(g * GEN_MAX_TECHLINE * GEN_TECH_SLOT_DIM);
+            let o_gen_scal = in_plan.reserve::<f32>(g * GEN_SCAL_DIM);
+            let o_pool_h128 = if io_f16 {
+                in_plan.reserve::<f16>(g * GEN_B_MAX * POOL_H128_DIM)
+            } else {
+                in_plan.reserve::<f32>(g * GEN_B_MAX * POOL_H128_DIM)
+            };
+            let o_hand_b = in_plan.reserve::<u8>(g * GEN_B_MAX * RSPELL_LEN);
+            let o_board_mask = in_plan.reserve::<f32>(g * GEN_B_MAX);
+            let o_global_scal = in_plan.reserve::<f32>(g * GLOBAL_SCAL_DIM);
+            let o_grp = in_plan.reserve::<i32>(m);
+            let o_cand_delta = in_plan.reserve::<f32>(m * GEN_CAND_DELTA_DIM);
+            let o_z_override = if io_f16 {
+                in_plan.reserve::<f16>(g * GEN_B_MAX * GEN_D_EMB)
+            } else {
+                in_plan.reserve::<f32>(g * GEN_B_MAX * GEN_D_EMB)
+            };
+            let o_use_z_override = if io_f16 {
+                in_plan.reserve::<f16>(g * GEN_B_MAX)
+            } else {
+                in_plan.reserve::<f32>(g * GEN_B_MAX)
+            };
+
+            let o_techline_ctx = if io_f16 {
+                out_plan.reserve::<f16>(g * GEN_D_EMB)
+            } else {
+                out_plan.reserve::<f32>(g * GEN_D_EMB)
+            };
+            let o_z_boards = if io_f16 {
+                out_plan.reserve::<f16>(g * GEN_B_MAX * GEN_D_EMB)
+            } else {
+                out_plan.reserve::<f32>(g * GEN_B_MAX * GEN_D_EMB)
+            };
+            let o_z_union = if io_f16 {
+                out_plan.reserve::<f16>(g * GEN_D_EMB)
+            } else {
+                out_plan.reserve::<f32>(g * GEN_D_EMB)
+            };
+            let o_other_boards = if io_f16 {
+                out_plan.reserve::<f16>(g * GEN_B_MAX * GEN_D_EMB)
+            } else {
+                out_plan.reserve::<f32>(g * GEN_B_MAX * GEN_D_EMB)
+            };
+            let o_film_gb = if io_f16 {
+                out_plan.reserve::<f16>(g * GEN_B_MAX * FILM_DIM)
+            } else {
+                out_plan.reserve::<f32>(g * GEN_B_MAX * FILM_DIM)
+            };
+            let o_v_g1 = out_plan.reserve::<f32>(g);
+            let o_energy_g = out_plan.reserve::<f32>(m);
+            let o_v_g2 = out_plan.reserve::<f32>(m);
+
+            let in_slab_alloc = DeviceSlab::new(&alloc, in_plan.total_bytes())?;
+            let out_slab_alloc = DeviceSlab::new(&alloc, out_plan.total_bytes())?;
+            let in_slab = in_slab_alloc.desc();
+            let out_slab = out_slab_alloc.desc();
+            let keep = vec![
+                in_slab_alloc.tensor.into_dyn(),
+                out_slab_alloc.tensor.into_dyn(),
+            ];
+            cuda.h2d(in_slab.dev_ptr, &vec![0u8; in_slab.bytes])?;
+            cuda.sync()?;
+            let mut bind = sess.create_binding().map_err(e)?;
+            // SAFETY: `keep` owns `in_slab_alloc` & `out_slab_alloc` and outlives `bind`.
+            let (
+                d_tech_slots,
+                d_gen_scal,
+                d_pool_h128,
+                d_hand_b,
+                d_board_mask,
+                d_global_scal,
+                d_grp,
+                d_cand_delta,
+                d_z_override,
+                d_use_z_override,
+                d_techline_ctx,
+                d_z_boards,
+                d_z_union,
+                d_other_boards,
+                d_film_gb,
+                d_v_g1,
+                d_energy_g,
+                d_v_g2,
+            ) = unsafe {
+                let d_tech_slots = bind_slab_input::<f32>(
+                    &mut bind,
+                    "tech_slots",
+                    in_slab,
+                    o_tech_slots,
+                    &[g, GEN_MAX_TECHLINE, GEN_TECH_SLOT_DIM],
+                )?;
+                let d_gen_scal = bind_slab_input::<f32>(
+                    &mut bind,
+                    "gen_scal",
+                    in_slab,
+                    o_gen_scal,
+                    &[g, GEN_SCAL_DIM],
+                )?;
+                let d_pool_h128 = if io_f16 {
+                    bind_slab_input::<f16>(
+                        &mut bind,
+                        "pool_h128",
+                        in_slab,
+                        o_pool_h128,
+                        &[g, GEN_B_MAX, POOL_H128_DIM],
+                    )?
+                } else {
+                    bind_slab_input::<f32>(
+                        &mut bind,
+                        "pool_h128",
+                        in_slab,
+                        o_pool_h128,
+                        &[g, GEN_B_MAX, POOL_H128_DIM],
+                    )?
+                };
+                let d_hand_b = bind_slab_input::<u8>(
+                    &mut bind,
+                    "hand_b",
+                    in_slab,
+                    o_hand_b,
+                    &[g, GEN_B_MAX, RSPELL_CHANNELS, NUM_SPELLS],
+                )?;
+                let d_board_mask = bind_slab_input::<f32>(
+                    &mut bind,
+                    "board_mask",
+                    in_slab,
+                    o_board_mask,
+                    &[g, GEN_B_MAX],
+                )?;
+                let d_global_scal = bind_slab_input::<f32>(
+                    &mut bind,
+                    "global_scal",
+                    in_slab,
+                    o_global_scal,
+                    &[g, GLOBAL_SCAL_DIM],
+                )?;
+                let d_grp = bind_slab_input::<i32>(&mut bind, "grp", in_slab, o_grp, &[m])?;
+                let d_cand_delta = bind_slab_input::<f32>(
+                    &mut bind,
+                    "cand_delta",
+                    in_slab,
+                    o_cand_delta,
+                    &[m, GEN_CAND_DELTA_DIM],
+                )?;
+                let d_z_override = if io_f16 {
+                    bind_slab_input::<f16>(
+                        &mut bind,
+                        "z_override",
+                        in_slab,
+                        o_z_override,
+                        &[g, GEN_B_MAX, GEN_D_EMB],
+                    )?
+                } else {
+                    bind_slab_input::<f32>(
+                        &mut bind,
+                        "z_override",
+                        in_slab,
+                        o_z_override,
+                        &[g, GEN_B_MAX, GEN_D_EMB],
+                    )?
+                };
+                let d_use_z_override = if io_f16 {
+                    bind_slab_input::<f16>(
+                        &mut bind,
+                        "use_z_override",
+                        in_slab,
+                        o_use_z_override,
+                        &[g, GEN_B_MAX, 1],
+                    )?
+                } else {
+                    bind_slab_input::<f32>(
+                        &mut bind,
+                        "use_z_override",
+                        in_slab,
+                        o_use_z_override,
+                        &[g, GEN_B_MAX, 1],
+                    )?
+                };
+                let d_techline_ctx = if io_f16 {
+                    bind_slab_output::<f16>(
+                        &mut bind,
+                        "techline_ctx",
+                        out_slab,
+                        o_techline_ctx,
+                        &[g, GEN_D_EMB],
+                    )?
+                } else {
+                    bind_slab_output::<f32>(
+                        &mut bind,
+                        "techline_ctx",
+                        out_slab,
+                        o_techline_ctx,
+                        &[g, GEN_D_EMB],
+                    )?
+                };
+                let d_z_boards = if io_f16 {
+                    bind_slab_output::<f16>(
+                        &mut bind,
+                        "z_boards",
+                        out_slab,
+                        o_z_boards,
+                        &[g, GEN_B_MAX, GEN_D_EMB],
+                    )?
+                } else {
+                    bind_slab_output::<f32>(
+                        &mut bind,
+                        "z_boards",
+                        out_slab,
+                        o_z_boards,
+                        &[g, GEN_B_MAX, GEN_D_EMB],
+                    )?
+                };
+                let d_z_union = if io_f16 {
+                    bind_slab_output::<f16>(
+                        &mut bind,
+                        "z_union",
+                        out_slab,
+                        o_z_union,
+                        &[g, GEN_D_EMB],
+                    )?
+                } else {
+                    bind_slab_output::<f32>(
+                        &mut bind,
+                        "z_union",
+                        out_slab,
+                        o_z_union,
+                        &[g, GEN_D_EMB],
+                    )?
+                };
+                let d_other_boards = if io_f16 {
+                    bind_slab_output::<f16>(
+                        &mut bind,
+                        "other_boards",
+                        out_slab,
+                        o_other_boards,
+                        &[g, GEN_B_MAX, GEN_D_EMB],
+                    )?
+                } else {
+                    bind_slab_output::<f32>(
+                        &mut bind,
+                        "other_boards",
+                        out_slab,
+                        o_other_boards,
+                        &[g, GEN_B_MAX, GEN_D_EMB],
+                    )?
+                };
+                let d_film_gb = if io_f16 {
+                    bind_slab_output::<f16>(
+                        &mut bind,
+                        "film_gb",
+                        out_slab,
+                        o_film_gb,
+                        &[g, GEN_B_MAX, FILM_DIM],
+                    )?
+                } else {
+                    bind_slab_output::<f32>(
+                        &mut bind,
+                        "film_gb",
+                        out_slab,
+                        o_film_gb,
+                        &[g, GEN_B_MAX, FILM_DIM],
+                    )?
+                };
+                let d_v_g1 =
+                    bind_slab_output::<f32>(&mut bind, "v_g1", out_slab, o_v_g1, &[g])?;
+                let d_energy_g =
+                    bind_slab_output::<f32>(&mut bind, "energy_g", out_slab, o_energy_g, &[m])?;
+                let d_v_g2 =
+                    bind_slab_output::<f32>(&mut bind, "v_g2", out_slab, o_v_g2, &[m])?;
+                (
+                    d_tech_slots,
+                    d_gen_scal,
+                    d_pool_h128,
+                    d_hand_b,
+                    d_board_mask,
+                    d_global_scal,
+                    d_grp,
+                    d_cand_delta,
+                    d_z_override,
+                    d_use_z_override,
+                    d_techline_ctx,
+                    d_z_boards,
+                    d_z_union,
+                    d_other_boards,
+                    d_film_gb,
+                    d_v_g1,
+                    d_energy_g,
+                    d_v_g2,
+                )
+            };
+            let mut gg = GenCoreGraph {
+                g_cap: g,
+                m_cap: m,
+                sess,
+                bind,
+                d_tech_slots,
+                d_gen_scal,
+                d_pool_h128,
+                d_hand_b,
+                d_board_mask,
+                d_global_scal,
+                d_grp,
+                d_cand_delta,
+                d_z_override,
+                d_use_z_override,
+                d_techline_ctx,
+                d_z_boards,
+                d_z_union,
+                d_other_boards,
+                d_film_gb,
+                d_v_g1,
+                d_energy_g,
+                d_v_g2,
+                _keep: keep,
+            };
+            for _ in 0..3 {
+                let _ = gg.sess.run_binding(&gg.bind).map_err(e)?;
+            }
+            if !one {
+                cuda.sync()?;
+            }
+            buckets.push(gg);
+        }
+        Ok(GenCoreGraphs {
+            cuda,
+            buckets,
+            io_f16,
+            _alloc: alloc,
+        })
+    }
+
+    fn run_chunk(
+        &mut self,
+        groups: &[GenCoreGroupIn],
+        grp: &[i32],
+        cand_delta: &[[f32; GEN_CAND_DELTA_DIM]],
+    ) -> Result<GenCoreOut> {
+        let e = |err: OrtError| anyhow!("{err}");
+        let g = groups.len();
+        let m_real = grp.len();
+        let m_eff = m_real.max(1);
+        let bucket = self
+            .buckets
+            .iter_mut()
+            .find(|b| b.g_cap >= g && b.m_cap >= m_eff)
+            .ok_or_else(|| anyhow!("gen_core chunk ({g}, {m_eff}) exceeds max static bucket"))?;
+        let bg = bucket.g_cap;
+        let bm = bucket.m_cap;
+        let mut tech_slots = vec![0.0f32; bg * GEN_MAX_TECHLINE * GEN_TECH_SLOT_DIM];
+        let mut gen_scal = vec![0.0f32; bg * GEN_SCAL_DIM];
+        let mut hand_b = vec![0u8; bg * GEN_B_MAX * RSPELL_LEN];
+        let mut board_mask = vec![0.0f32; bg * GEN_B_MAX];
+        let mut global_scal = vec![0.0f32; bg * GLOBAL_SCAL_DIM];
+        let mut pool_f16 = if self.io_f16 {
+            vec![f16::ZERO; bg * GEN_B_MAX * POOL_H128_DIM]
+        } else {
+            Vec::new()
+        };
+        let mut pool_f32 = if !self.io_f16 {
+            vec![0.0f32; bg * GEN_B_MAX * POOL_H128_DIM]
+        } else {
+            Vec::new()
+        };
+        let mut zovr_f16 = if self.io_f16 {
+            vec![f16::ZERO; bg * GEN_B_MAX * GEN_D_EMB]
+        } else {
+            Vec::new()
+        };
+        let mut zovr_f32 = if !self.io_f16 {
+            vec![0.0f32; bg * GEN_B_MAX * GEN_D_EMB]
+        } else {
+            Vec::new()
+        };
+        let mut use_zovr_f16 = if self.io_f16 {
+            vec![f16::ZERO; bg * GEN_B_MAX]
+        } else {
+            Vec::new()
+        };
+        let mut use_zovr_f32 = if !self.io_f16 {
+            vec![0.0f32; bg * GEN_B_MAX]
+        } else {
+            Vec::new()
+        };
+        for (i, row) in groups.iter().enumerate() {
+            let ts_off = i * GEN_MAX_TECHLINE * GEN_TECH_SLOT_DIM;
+            for (s, slot) in row.tech_slots.iter().enumerate() {
+                let off = ts_off + s * GEN_TECH_SLOT_DIM;
+                tech_slots[off..off + GEN_TECH_SLOT_DIM].copy_from_slice(slot);
+            }
+            gen_scal[i * GEN_SCAL_DIM..(i + 1) * GEN_SCAL_DIM].copy_from_slice(&row.gen_scal);
+            let hb_base = i * GEN_B_MAX * RSPELL_LEN;
+            for (b, board) in row.hand_b.iter().enumerate() {
+                let boff = hb_base + b * RSPELL_LEN;
+                for (ch, sp) in board.iter().enumerate() {
+                    let coff = boff + ch * NUM_SPELLS;
+                    hand_b[coff..coff + NUM_SPELLS].copy_from_slice(sp);
+                }
+            }
+            board_mask[i * GEN_B_MAX..(i + 1) * GEN_B_MAX].copy_from_slice(&row.board_mask);
+            global_scal[i * GLOBAL_SCAL_DIM..(i + 1) * GLOBAL_SCAL_DIM]
+                .copy_from_slice(&row.global_scal);
+            let pb_base = i * GEN_B_MAX * POOL_H128_DIM;
+            if self.io_f16 {
+                for (b, p) in row.pool_h128.iter().enumerate() {
+                    let dst = &mut pool_f16
+                        [pb_base + b * POOL_H128_DIM..pb_base + (b + 1) * POOL_H128_DIM];
+                    for (d, &x) in dst.iter_mut().zip(p.iter()) {
+                        *d = f16::from_f32(x);
+                    }
+                }
+            } else {
+                for (b, p) in row.pool_h128.iter().enumerate() {
+                    let off = pb_base + b * POOL_H128_DIM;
+                    pool_f32[off..off + POOL_H128_DIM].copy_from_slice(p);
+                }
+            }
+            if let Some(ref zovr) = row.z_override {
+                let zb_base = i * GEN_B_MAX * GEN_D_EMB;
+                let ub_base = i * GEN_B_MAX;
+                if self.io_f16 {
+                    for (b, zv) in zovr.iter().enumerate() {
+                        let dst = &mut zovr_f16
+                            [zb_base + b * GEN_D_EMB..zb_base + (b + 1) * GEN_D_EMB];
+                        for (d, &x) in dst.iter_mut().zip(zv.iter()) {
+                            *d = f16::from_f32(x);
+                        }
+                        use_zovr_f16[ub_base + b] = f16::ONE;
+                    }
+                } else {
+                    for (b, zv) in zovr.iter().enumerate() {
+                        let off = zb_base + b * GEN_D_EMB;
+                        zovr_f32[off..off + GEN_D_EMB].copy_from_slice(zv);
+                        use_zovr_f32[ub_base + b] = 1.0;
+                    }
+                }
+            }
+        }
+        let mut grp_pad = vec![0i32; bm];
+        let mut cand_pad = vec![0.0f32; bm * GEN_CAND_DELTA_DIM];
+        if m_real > 0 {
+            grp_pad[..m_real].copy_from_slice(grp);
+            for (i, c) in cand_delta.iter().enumerate() {
+                cand_pad[i * GEN_CAND_DELTA_DIM..(i + 1) * GEN_CAND_DELTA_DIM].copy_from_slice(c);
+            }
+        }
+        self.cuda.h2d(bucket.d_tech_slots, &tech_slots)?;
+        self.cuda.h2d(bucket.d_gen_scal, &gen_scal)?;
+        if self.io_f16 {
+            self.cuda.h2d(bucket.d_pool_h128, &pool_f16)?;
+            self.cuda.h2d(bucket.d_z_override, &zovr_f16)?;
+            self.cuda.h2d(bucket.d_use_z_override, &use_zovr_f16)?;
+        } else {
+            self.cuda.h2d(bucket.d_pool_h128, &pool_f32)?;
+            self.cuda.h2d(bucket.d_z_override, &zovr_f32)?;
+            self.cuda.h2d(bucket.d_use_z_override, &use_zovr_f32)?;
+        }
+        self.cuda.h2d(bucket.d_hand_b, &hand_b)?;
+        self.cuda.h2d(bucket.d_board_mask, &board_mask)?;
+        self.cuda.h2d(bucket.d_global_scal, &global_scal)?;
+        self.cuda.h2d(bucket.d_grp, &grp_pad)?;
+        self.cuda.h2d(bucket.d_cand_delta, &cand_pad)?;
+        let one = one_stream();
+        if !one {
+            self.cuda.sync()?;
+        }
+        let _ = bucket.sess.run_binding(&bucket.bind).map_err(e)?;
+        GEN_CG_STATS[0].fetch_add(1, Relaxed);
+
+        let mut v_g1 = vec![0.0f32; g];
+        let mut energy_g = vec![0.0f32; m_real];
+        let mut v_g2 = vec![0.0f32; m_real];
+        self.cuda.d2h(&mut v_g1, bucket.d_v_g1)?;
+        if m_real > 0 {
+            self.cuda.d2h(&mut energy_g, bucket.d_energy_g)?;
+            self.cuda.d2h(&mut v_g2, bucket.d_v_g2)?;
+        }
+        let (techline_ctx, z_boards, z_union, other_boards, film_gb) = if self.io_f16 {
+            let mut tc_raw = vec![f16::ZERO; g * GEN_D_EMB];
+            let mut zb_raw = vec![f16::ZERO; g * GEN_B_MAX * GEN_D_EMB];
+            let mut zu_raw = vec![f16::ZERO; g * GEN_D_EMB];
+            let mut ob_raw = vec![f16::ZERO; g * GEN_B_MAX * GEN_D_EMB];
+            let mut fg_raw = vec![f16::ZERO; g * GEN_B_MAX * FILM_DIM];
+            self.cuda.d2h(&mut tc_raw, bucket.d_techline_ctx)?;
+            self.cuda.d2h(&mut zb_raw, bucket.d_z_boards)?;
+            self.cuda.d2h(&mut zu_raw, bucket.d_z_union)?;
+            self.cuda.d2h(&mut ob_raw, bucket.d_other_boards)?;
+            self.cuda.d2h(&mut fg_raw, bucket.d_film_gb)?;
+            self.cuda.sync()?;
+            unpack_gen_core_f16(g, &tc_raw, &zb_raw, &zu_raw, &ob_raw, &fg_raw)
+        } else {
+            let mut tc_raw = vec![0.0f32; g * GEN_D_EMB];
+            let mut zb_raw = vec![0.0f32; g * GEN_B_MAX * GEN_D_EMB];
+            let mut zu_raw = vec![0.0f32; g * GEN_D_EMB];
+            let mut ob_raw = vec![0.0f32; g * GEN_B_MAX * GEN_D_EMB];
+            let mut fg_raw = vec![0.0f32; g * GEN_B_MAX * FILM_DIM];
+            self.cuda.d2h(&mut tc_raw, bucket.d_techline_ctx)?;
+            self.cuda.d2h(&mut zb_raw, bucket.d_z_boards)?;
+            self.cuda.d2h(&mut zu_raw, bucket.d_z_union)?;
+            self.cuda.d2h(&mut ob_raw, bucket.d_other_boards)?;
+            self.cuda.d2h(&mut fg_raw, bucket.d_film_gb)?;
+            self.cuda.sync()?;
+            unpack_gen_core_f32(g, &tc_raw, &zb_raw, &zu_raw, &ob_raw, &fg_raw)
+        };
+        Ok(GenCoreOut {
+            techline_ctx,
+            z_boards,
+            z_union,
+            other_boards,
+            film_gb,
+            v_g1,
+            energy_g,
+            v_g2,
+        })
+    }
+
+    fn run_batched(
+        &mut self,
+        groups: &[GenCoreGroupIn],
+        grp: &[i32],
+        cand_delta: &[[f32; GEN_CAND_DELTA_DIM]],
+    ) -> Result<GenCoreOut> {
+        let max_g = self.buckets.last().map_or(0, |b| b.g_cap);
+        let max_m = self.buckets.last().map_or(0, |b| b.m_cap);
+        if groups.len() <= max_g && grp.len() <= max_m {
+            return self.run_chunk(groups, grp, cand_delta);
+        }
+        let g_tot = groups.len();
+        let m_tot = grp.len();
+        let mut out = GenCoreOut {
+            techline_ctx: vec![[0.0; GEN_D_EMB]; g_tot],
+            z_boards: vec![[[0.0; GEN_D_EMB]; GEN_B_MAX]; g_tot],
+            z_union: vec![[0.0; GEN_D_EMB]; g_tot],
+            other_boards: vec![[[0.0; GEN_D_EMB]; GEN_B_MAX]; g_tot],
+            film_gb: vec![[[0.0; FILM_DIM]; GEN_B_MAX]; g_tot],
+            v_g1: vec![0.0; g_tot],
+            energy_g: vec![0.0; m_tot],
+            v_g2: vec![0.0; m_tot],
+        };
+        let mut g0 = 0usize;
+        while g0 < g_tot {
+            let g1 = (g0 + max_g).min(g_tot);
+            let mut local_idx: Vec<usize> = Vec::new();
+            let mut local_grp: Vec<i32> = Vec::new();
+            let mut local_cand: Vec<[f32; GEN_CAND_DELTA_DIM]> = Vec::new();
+            for (mi, &gi) in grp.iter().enumerate() {
+                let gu = gi as usize;
+                if gu >= g0 && gu < g1 {
+                    local_idx.push(mi);
+                    local_grp.push((gu - g0) as i32);
+                    local_cand.push(cand_delta[mi]);
+                }
+            }
+            if local_idx.is_empty() {
+                let sub = self.run_chunk(&groups[g0..g1], &[], &[])?;
+                copy_gen_core_group_out(&mut out, g0, &sub);
+            } else {
+                let mut m0 = 0usize;
+                let mut wrote_groups = false;
+                while m0 < local_idx.len() {
+                    let m1 = (m0 + max_m).min(local_idx.len());
+                    let sub = self.run_chunk(
+                        &groups[g0..g1],
+                        &local_grp[m0..m1],
+                        &local_cand[m0..m1],
+                    )?;
+                    if !wrote_groups {
+                        copy_gen_core_group_out(&mut out, g0, &sub);
+                        wrote_groups = true;
+                    }
+                    for (k, &orig_m) in local_idx[m0..m1].iter().enumerate() {
+                        out.energy_g[orig_m] = sub.energy_g[k];
+                        out.v_g2[orig_m] = sub.v_g2[k];
+                    }
+                    m0 = m1;
+                }
+            }
+            g0 = g1;
+        }
+        Ok(out)
+    }
+}
+
+fn copy_gen_core_group_out(dst: &mut GenCoreOut, g0: usize, sub: &GenCoreOut) {
+    let n = sub.v_g1.len();
+    dst.techline_ctx[g0..g0 + n].copy_from_slice(&sub.techline_ctx);
+    dst.z_boards[g0..g0 + n].copy_from_slice(&sub.z_boards);
+    dst.z_union[g0..g0 + n].copy_from_slice(&sub.z_union);
+    dst.other_boards[g0..g0 + n].copy_from_slice(&sub.other_boards);
+    dst.film_gb[g0..g0 + n].copy_from_slice(&sub.film_gb);
+    dst.v_g1[g0..g0 + n].copy_from_slice(&sub.v_g1);
+}
+
+#[allow(clippy::type_complexity)]
+fn unpack_gen_core_f16(
+    g: usize,
+    tc_raw: &[f16],
+    zb_raw: &[f16],
+    zu_raw: &[f16],
+    ob_raw: &[f16],
+    fg_raw: &[f16],
+) -> (
+    Vec<[f32; GEN_D_EMB]>,
+    Vec<[[f32; GEN_D_EMB]; GEN_B_MAX]>,
+    Vec<[f32; GEN_D_EMB]>,
+    Vec<[[f32; GEN_D_EMB]; GEN_B_MAX]>,
+    Vec<[[f32; FILM_DIM]; GEN_B_MAX]>,
+) {
+    let mut techline_ctx = vec![[0.0f32; GEN_D_EMB]; g];
+    let mut z_boards = vec![[[0.0f32; GEN_D_EMB]; GEN_B_MAX]; g];
+    let mut z_union = vec![[0.0f32; GEN_D_EMB]; g];
+    let mut other_boards = vec![[[0.0f32; GEN_D_EMB]; GEN_B_MAX]; g];
+    let mut film_gb = vec![[[0.0f32; FILM_DIM]; GEN_B_MAX]; g];
+    for i in 0..g {
+        for d in 0..GEN_D_EMB {
+            techline_ctx[i][d] = tc_raw[i * GEN_D_EMB + d].to_f32();
+            z_union[i][d] = zu_raw[i * GEN_D_EMB + d].to_f32();
+        }
+        for b in 0..GEN_B_MAX {
+            let z_off = (i * GEN_B_MAX + b) * GEN_D_EMB;
+            for d in 0..GEN_D_EMB {
+                z_boards[i][b][d] = zb_raw[z_off + d].to_f32();
+                other_boards[i][b][d] = ob_raw[z_off + d].to_f32();
+            }
+            let f_off = (i * GEN_B_MAX + b) * FILM_DIM;
+            for d in 0..FILM_DIM {
+                film_gb[i][b][d] = fg_raw[f_off + d].to_f32();
+            }
+        }
+    }
+    (techline_ctx, z_boards, z_union, other_boards, film_gb)
+}
+
+#[allow(clippy::type_complexity)]
+fn unpack_gen_core_f32(
+    g: usize,
+    tc_raw: &[f32],
+    zb_raw: &[f32],
+    zu_raw: &[f32],
+    ob_raw: &[f32],
+    fg_raw: &[f32],
+) -> (
+    Vec<[f32; GEN_D_EMB]>,
+    Vec<[[f32; GEN_D_EMB]; GEN_B_MAX]>,
+    Vec<[f32; GEN_D_EMB]>,
+    Vec<[[f32; GEN_D_EMB]; GEN_B_MAX]>,
+    Vec<[[f32; FILM_DIM]; GEN_B_MAX]>,
+) {
+    let mut techline_ctx = vec![[0.0f32; GEN_D_EMB]; g];
+    let mut z_boards = vec![[[0.0f32; GEN_D_EMB]; GEN_B_MAX]; g];
+    let mut z_union = vec![[0.0f32; GEN_D_EMB]; g];
+    let mut other_boards = vec![[[0.0f32; GEN_D_EMB]; GEN_B_MAX]; g];
+    let mut film_gb = vec![[[0.0f32; FILM_DIM]; GEN_B_MAX]; g];
+    for i in 0..g {
+        techline_ctx[i].copy_from_slice(&tc_raw[i * GEN_D_EMB..(i + 1) * GEN_D_EMB]);
+        z_union[i].copy_from_slice(&zu_raw[i * GEN_D_EMB..(i + 1) * GEN_D_EMB]);
+        for b in 0..GEN_B_MAX {
+            let z_off = (i * GEN_B_MAX + b) * GEN_D_EMB;
+            z_boards[i][b].copy_from_slice(&zb_raw[z_off..z_off + GEN_D_EMB]);
+            other_boards[i][b].copy_from_slice(&ob_raw[z_off..z_off + GEN_D_EMB]);
+            let f_off = (i * GEN_B_MAX + b) * FILM_DIM;
+            film_gb[i][b].copy_from_slice(&fg_raw[f_off..f_off + FILM_DIM]);
+        }
+    }
+    (techline_ctx, z_boards, z_union, other_boards, film_gb)
+}
+
+fn run_gen_core_plain(
+    sess: &mut Session,
+    io_f16: bool,
+    groups: &[GenCoreGroupIn],
+    grp: &[i32],
+    cand_delta: &[[f32; GEN_CAND_DELTA_DIM]],
+) -> Result<GenCoreOut> {
+    let e = |err: OrtError| anyhow!("{err}");
+    let g = groups.len();
+    let m_real = grp.len();
+    let m_eff = m_real.max(1);
+    let mut tech_slots = Vec::with_capacity(g * GEN_MAX_TECHLINE * GEN_TECH_SLOT_DIM);
+    let mut gen_scal = Vec::with_capacity(g * GEN_SCAL_DIM);
+    let mut hand_b = Vec::with_capacity(g * GEN_B_MAX * RSPELL_LEN);
+    let mut board_mask = Vec::with_capacity(g * GEN_B_MAX);
+    let mut global_scal = Vec::with_capacity(g * GLOBAL_SCAL_DIM);
+    let mut pool_f16 = if io_f16 {
+        Vec::with_capacity(g * GEN_B_MAX * POOL_H128_DIM)
+    } else {
+        Vec::new()
+    };
+    let mut pool_f32 = if !io_f16 {
+        Vec::with_capacity(g * GEN_B_MAX * POOL_H128_DIM)
+    } else {
+        Vec::new()
+    };
+    let mut zovr_f16 = if io_f16 {
+        Vec::with_capacity(g * GEN_B_MAX * GEN_D_EMB)
+    } else {
+        Vec::new()
+    };
+    let mut zovr_f32 = if !io_f16 {
+        Vec::with_capacity(g * GEN_B_MAX * GEN_D_EMB)
+    } else {
+        Vec::new()
+    };
+    let mut use_zovr_f16 = if io_f16 {
+        Vec::with_capacity(g * GEN_B_MAX)
+    } else {
+        Vec::new()
+    };
+    let mut use_zovr_f32 = if !io_f16 {
+        Vec::with_capacity(g * GEN_B_MAX)
+    } else {
+        Vec::new()
+    };
+    for row in groups {
+        for slot in &row.tech_slots {
+            tech_slots.extend_from_slice(slot);
+        }
+        gen_scal.extend_from_slice(&row.gen_scal);
+        for board in &row.hand_b {
+            for ch in board {
+                hand_b.extend_from_slice(ch);
+            }
+        }
+        board_mask.extend_from_slice(&row.board_mask);
+        global_scal.extend_from_slice(&row.global_scal);
+        if io_f16 {
+            for p in &row.pool_h128 {
+                pool_f16.extend(p.iter().map(|&x| f16::from_f32(x)));
+            }
+            if let Some(ref zovr) = row.z_override {
+                for zv in zovr {
+                    zovr_f16.extend(zv.iter().map(|&x| f16::from_f32(x)));
+                }
+                use_zovr_f16.resize(use_zovr_f16.len() + GEN_B_MAX, f16::ONE);
+            } else {
+                zovr_f16.resize(zovr_f16.len() + GEN_B_MAX * GEN_D_EMB, f16::ZERO);
+                use_zovr_f16.resize(use_zovr_f16.len() + GEN_B_MAX, f16::ZERO);
+            }
+        } else {
+            for p in &row.pool_h128 {
+                pool_f32.extend_from_slice(p);
+            }
+            if let Some(ref zovr) = row.z_override {
+                for zv in zovr {
+                    zovr_f32.extend_from_slice(zv);
+                }
+                use_zovr_f32.resize(use_zovr_f32.len() + GEN_B_MAX, 1.0);
+            } else {
+                zovr_f32.resize(zovr_f32.len() + GEN_B_MAX * GEN_D_EMB, 0.0);
+                use_zovr_f32.resize(use_zovr_f32.len() + GEN_B_MAX, 0.0);
+            }
+        }
+    }
+    let mut grp_buf = Vec::with_capacity(m_eff);
+    let mut cand_buf = Vec::with_capacity(m_eff * GEN_CAND_DELTA_DIM);
+    if m_real > 0 {
+        grp_buf.extend_from_slice(grp);
+        for c in cand_delta {
+            cand_buf.extend_from_slice(c);
+        }
+    } else {
+        grp_buf.push(0);
+        cand_buf.resize(GEN_CAND_DELTA_DIM, 0.0);
+    }
+    let gi = g as i64;
+    let mi = m_eff as i64;
+    let t_ts = TensorRef::from_array_view((
+        [gi, GEN_MAX_TECHLINE as i64, GEN_TECH_SLOT_DIM as i64],
+        tech_slots.as_slice(),
+    ))
+    .map_err(e)?;
+    let t_gs = TensorRef::from_array_view(([gi, GEN_SCAL_DIM as i64], gen_scal.as_slice()))
+        .map_err(e)?;
+    let t_hb = TensorRef::from_array_view((
+        [gi, GEN_B_MAX as i64, RSPELL_CHANNELS as i64, NUM_SPELLS as i64],
+        hand_b.as_slice(),
+    ))
+    .map_err(e)?;
+    let t_bm =
+        TensorRef::from_array_view(([gi, GEN_B_MAX as i64], board_mask.as_slice())).map_err(e)?;
+    let t_gl = TensorRef::from_array_view(([gi, GLOBAL_SCAL_DIM as i64], global_scal.as_slice()))
+        .map_err(e)?;
+    let t_grp = TensorRef::from_array_view(([mi], grp_buf.as_slice())).map_err(e)?;
+    let t_cd = TensorRef::from_array_view((
+        [mi, GEN_CAND_DELTA_DIM as i64],
+        cand_buf.as_slice(),
+    ))
+    .map_err(e)?;
+    let outs = if io_f16 {
+        let t_pool = TensorRef::from_array_view((
+            [gi, GEN_B_MAX as i64, POOL_H128_DIM as i64],
+            pool_f16.as_slice(),
+        ))
+        .map_err(e)?;
+        let t_zovr = TensorRef::from_array_view((
+            [gi, GEN_B_MAX as i64, GEN_D_EMB as i64],
+            zovr_f16.as_slice(),
+        ))
+        .map_err(e)?;
+        let t_uzovr = TensorRef::from_array_view((
+            [gi, GEN_B_MAX as i64, 1i64],
+            use_zovr_f16.as_slice(),
+        ))
+        .map_err(e)?;
+        sess.run(ort_inputs![
+            "tech_slots" => t_ts,
+            "gen_scal" => t_gs,
+            "pool_h128" => t_pool,
+            "hand_b" => t_hb,
+            "board_mask" => t_bm,
+            "global_scal" => t_gl,
+            "grp" => t_grp,
+            "cand_delta" => t_cd,
+            "z_override" => t_zovr,
+            "use_z_override" => t_uzovr,
+        ])
+        .map_err(e)?
+    } else {
+        let t_pool = TensorRef::from_array_view((
+            [gi, GEN_B_MAX as i64, POOL_H128_DIM as i64],
+            pool_f32.as_slice(),
+        ))
+        .map_err(e)?;
+        let t_zovr = TensorRef::from_array_view((
+            [gi, GEN_B_MAX as i64, GEN_D_EMB as i64],
+            zovr_f32.as_slice(),
+        ))
+        .map_err(e)?;
+        let t_uzovr = TensorRef::from_array_view((
+            [gi, GEN_B_MAX as i64, 1i64],
+            use_zovr_f32.as_slice(),
+        ))
+        .map_err(e)?;
+        sess.run(ort_inputs![
+            "tech_slots" => t_ts,
+            "gen_scal" => t_gs,
+            "pool_h128" => t_pool,
+            "hand_b" => t_hb,
+            "board_mask" => t_bm,
+            "global_scal" => t_gl,
+            "grp" => t_grp,
+            "cand_delta" => t_cd,
+            "z_override" => t_zovr,
+            "use_z_override" => t_uzovr,
+        ])
+        .map_err(e)?
+    };
+    let (_, v_g1_s) = outs["v_g1"].try_extract_tensor::<f32>().map_err(e)?;
+    let (_, en_s) = outs["energy_g"].try_extract_tensor::<f32>().map_err(e)?;
+    let (_, v_g2_s) = outs["v_g2"].try_extract_tensor::<f32>().map_err(e)?;
+    let (techline_ctx, z_boards, z_union, other_boards, film_gb) = if io_f16 {
+        let (_, tc) = outs["techline_ctx"].try_extract_tensor::<f16>().map_err(e)?;
+        let (_, zb) = outs["z_boards"].try_extract_tensor::<f16>().map_err(e)?;
+        let (_, zu) = outs["z_union"].try_extract_tensor::<f16>().map_err(e)?;
+        let (_, ob) = outs["other_boards"].try_extract_tensor::<f16>().map_err(e)?;
+        let (_, fg) = outs["film_gb"].try_extract_tensor::<f16>().map_err(e)?;
+        unpack_gen_core_f16(g, tc, zb, zu, ob, fg)
+    } else {
+        let (_, tc) = outs["techline_ctx"].try_extract_tensor::<f32>().map_err(e)?;
+        let (_, zb) = outs["z_boards"].try_extract_tensor::<f32>().map_err(e)?;
+        let (_, zu) = outs["z_union"].try_extract_tensor::<f32>().map_err(e)?;
+        let (_, ob) = outs["other_boards"].try_extract_tensor::<f32>().map_err(e)?;
+        let (_, fg) = outs["film_gb"].try_extract_tensor::<f32>().map_err(e)?;
+        unpack_gen_core_f32(g, tc, zb, zu, ob, fg)
+    };
+    Ok(GenCoreOut {
+        techline_ctx,
+        z_boards,
+        z_union,
+        other_boards,
+        film_gb,
+        v_g1: v_g1_s[..g].to_vec(),
+        energy_g: en_s[..m_real].to_vec(),
+        v_g2: v_g2_s[..m_real].to_vec(),
+    })
+}
+
+enum GenCoreBackend {
+    Graphs(GenCoreGraphs),
+    Plain { sess: Session, io_f16: bool },
+}
+
+fn gen_core_runner(mut backend: GenCoreBackend, q: Arc<GenCoreQueue>) {
+    let mut batch_jobs: Vec<GenCoreJob> = Vec::new();
+    loop {
+        batch_jobs.clear();
+        {
+            let mut g = q.jobs.lock().unwrap_or_else(|p| p.into_inner());
+            while g.is_empty() {
+                if q.closed.load(Acquire) {
+                    if let GenCoreBackend::Graphs(gr) = backend {
+                        forget(gr);
+                    }
+                    return;
+                }
+                g = q.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+            }
+            while let Some(job) = g.pop_front() {
+                batch_jobs.push(job);
+            }
+        }
+        if batch_jobs.len() == 1 {
+            let job = batch_jobs.pop().expect("single job");
+            let res = match &mut backend {
+                GenCoreBackend::Graphs(gr) => {
+                    gr.run_batched(&job.groups, &job.grp, &job.cand_delta)
+                }
+                GenCoreBackend::Plain { sess, io_f16 } => {
+                    run_gen_core_plain(sess, *io_f16, &job.groups, &job.grp, &job.cand_delta)
+                }
+            };
+            job.reply.send(res);
+            continue;
+        }
+        let mut groups_all = Vec::new();
+        let mut grp_all = Vec::new();
+        let mut cand_all = Vec::new();
+        let mut spans = Vec::with_capacity(batch_jobs.len());
+        for job in &batch_jobs {
+            let g0 = groups_all.len();
+            let m0 = grp_all.len();
+            groups_all.extend_from_slice(&job.groups);
+            grp_all.extend(job.grp.iter().map(|&x| x + g0 as i32));
+            cand_all.extend_from_slice(&job.cand_delta);
+            spans.push((g0, job.groups.len(), m0, job.grp.len()));
+        }
+        let res = match &mut backend {
+            GenCoreBackend::Graphs(gr) => gr.run_batched(&groups_all, &grp_all, &cand_all),
+            GenCoreBackend::Plain { sess, io_f16 } => {
+                run_gen_core_plain(sess, *io_f16, &groups_all, &grp_all, &cand_all)
+            }
+        };
+        match res {
+            Ok(out) => {
+                for (job, (g0, gn, m0, mn)) in batch_jobs.drain(..).zip(spans) {
+                    let g1 = g0 + gn;
+                    let m1 = m0 + mn;
+                    job.reply.send(Ok(GenCoreOut {
+                        techline_ctx: out.techline_ctx[g0..g1].to_vec(),
+                        z_boards: out.z_boards[g0..g1].to_vec(),
+                        z_union: out.z_union[g0..g1].to_vec(),
+                        other_boards: out.other_boards[g0..g1].to_vec(),
+                        film_gb: out.film_gb[g0..g1].to_vec(),
+                        v_g1: out.v_g1[g0..g1].to_vec(),
+                        energy_g: out.energy_g[m0..m1].to_vec(),
+                        v_g2: out.v_g2[m0..m1].to_vec(),
+                    }));
+                }
+            }
+            Err(err) => {
+                let msg = format!("{err}");
+                for job in batch_jobs.drain(..) {
+                    job.reply.send(Err(anyhow!("{msg}")));
+                }
+            }
+        }
+    }
+}
+
+struct GenCoreEngine {
+    queue: Arc<GenCoreQueue>,
+    runner: Option<JoinHandle<()>>,
+    tech_cache: TechlineCtxCache,
+}
+
+impl GenCoreEngine {
+    fn load(path: &Path, ep: &str, fp16: bool) -> Result<Self> {
+        ensure!(
+            path.is_file(),
+            "missing gen_core ONNX model: {}",
+            path.display()
+        );
+        let backend = if ep == "trt" && cuda_graph_on() {
+            GenCoreBackend::Graphs(GenCoreGraphs::build(path, fp16)?)
+        } else if ep == "trt" {
+            let dir = path.parent().unwrap_or_else(|| Path::new("."));
+            let cache = dir
+                .join("gen_core_v2_dyn.trt_cache")
+                .to_string_lossy()
+                .into_owned();
+            let tc_sub = trt_dynamic_role_timing_subdir("gen_core_v2", TrtModelRole::GenCore);
+            let sess = build_trt_memshare_session(
+                path,
+                fp16,
+                &cache,
+                &tc_sub,
+                &gen_core_profile_str(1, 1),
+                &gen_core_profile_str(16, 128),
+                &gen_core_profile_str(256, 2048),
+                false,
+                None,
+            )?;
+            let io_f16 = validate_gen_core_session(&sess)?;
+            GenCoreBackend::Plain { sess, io_f16 }
+        } else {
+            let dir = path.parent().unwrap_or_else(|| Path::new("."));
+            let cache = dir
+                .join("gen_core_plain.trt_cache")
+                .to_string_lossy()
+                .into_owned();
+            let sess = build_ort(path, ep, fp16, &cache)?;
+            let io_f16 = validate_gen_core_session(&sess)?;
+            GenCoreBackend::Plain { sess, io_f16 }
+        };
+        let queue = Arc::new(GenCoreQueue::default());
+        let q_clone = Arc::clone(&queue);
+        let handle = spawn(move || gen_core_runner(backend, q_clone));
+        Ok(GenCoreEngine {
+            queue,
+            runner: Some(handle),
+            tech_cache: TechlineCtxCache::new(),
+        })
+    }
+
+    fn eval_batch(
+        &self,
+        groups: &[GenCoreGroupIn],
+        grp: &[i32],
+        cand_delta: &[[f32; GEN_CAND_DELTA_DIM]],
+    ) -> Result<GenCoreOut> {
+        ensure!(
+            grp.len() == cand_delta.len(),
+            "eval_gen_core_batch mismatch: grp.len()={} != cand_delta.len()={}",
+            grp.len(),
+            cand_delta.len()
+        );
+        if groups.is_empty() {
+            ensure!(
+                grp.is_empty(),
+                "eval_gen_core_batch: non-empty grp with empty groups"
+            );
+            return Ok(GenCoreOut {
+                techline_ctx: Vec::new(),
+                z_boards: Vec::new(),
+                z_union: Vec::new(),
+                other_boards: Vec::new(),
+                film_gb: Vec::new(),
+                v_g1: Vec::new(),
+                energy_g: Vec::new(),
+                v_g2: Vec::new(),
+            });
+        }
+        let g_max = groups.len() as i32;
+        for &gi in grp {
+            ensure!(
+                gi >= 0 && gi < g_max,
+                "eval_gen_core_batch: grp index {gi} out of range 0..{g_max}"
+            );
+        }
+        let reply = SyncReplySlot::new();
+        {
+            let mut q = self.queue.jobs.lock().unwrap_or_else(|p| p.into_inner());
+            q.push_back(GenCoreJob {
+                groups: groups.to_vec(),
+                grp: grp.to_vec(),
+                cand_delta: cand_delta.to_vec(),
+                reply: Arc::clone(&reply),
+            });
+        }
+        self.queue.cv.notify_one();
+        reply.recv()
+    }
+
+    fn eval_techline_ctx(
+        &self,
+        tech_slots: &[[f32; GEN_TECH_SLOT_DIM]; GEN_MAX_TECHLINE],
+        gen_scal: &[f32; GEN_SCAL_DIM],
+    ) -> Result<[f32; GEN_D_EMB]> {
+        let key = TechlineCtxCache::key(tech_slots, gen_scal);
+        if let Some(hit) = self.tech_cache.get(key) {
+            return Ok(hit);
+        }
+        let row = GenCoreGroupIn {
+            tech_slots: *tech_slots,
+            gen_scal: *gen_scal,
+            pool_h128: [[0.0; POOL_H128_DIM]; GEN_B_MAX],
+            hand_b: [[[0; NUM_SPELLS]; RSPELL_CHANNELS]; GEN_B_MAX],
+            board_mask: [0.0; GEN_B_MAX],
+            global_scal: [0.0; GLOBAL_SCAL_DIM],
+            z_override: None,
+        };
+        let out = self.eval_batch(&[row], &[], &[])?;
+        let ctx = out.techline_ctx[0];
+        self.tech_cache.put(key, ctx);
+        Ok(ctx)
+    }
+}
+
+impl Drop for GenCoreEngine {
+    fn drop(&mut self) {
+        {
+            let _g = self.queue.jobs.lock().unwrap_or_else(|p| p.into_inner());
+            self.queue.closed.store(true, Release);
+        }
+        self.queue.cv.notify_all();
+        if let Some(h) = self.runner.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+// ── Engine 2 (`board_ebm.onnx`) Static TRT Runner ────────────────────────────
+
+struct BoardEbmJob {
+    props: Vec<BoardPropIn>,
+    evals: Vec<BoardEbmEvalIn>,
+    reply: Arc<SyncReplySlot<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)>>,
+}
+
+struct BoardEbmQueue {
+    jobs: Mutex<VecDeque<BoardEbmJob>>,
+    cv: Condvar,
+    closed: AtomicBool,
+}
+
+impl Default for BoardEbmQueue {
+    fn default() -> Self {
+        BoardEbmQueue {
+            jobs: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            closed: AtomicBool::new(false),
+        }
+    }
+}
+
+struct BoardEbmGraph {
+    np_cap: usize,
+    ne_cap: usize,
+    sess: Session,
+    bind: IoBinding,
+    d_z_b_prop: usize,
+    d_tech_ctx_prop: usize,
+    d_m_eff_rem: usize,
+    d_z_b_eval: usize,
+    d_tech_ctx_eval: usize,
+    d_e_b: usize,
+    d_c_b: usize,
+    d_logits_c: usize,
+    d_logits_m: usize,
+    d_logits_inc: usize,
+    d_logits_reb: usize,
+    d_feas_f: usize,
+    d_logit_f: usize,
+    d_z_next: usize,
+    _keep: Vec<DynValue>,
+}
+
+struct BoardEbmGraphs {
+    cuda: Cuda,
+    buckets: Vec<BoardEbmGraph>,
+    io_f16: bool,
+    _alloc: Allocator,
+}
+
+impl BoardEbmGraphs {
+    fn build(path: &Path, fp16: bool) -> Result<Self> {
+        let e = |err: OrtError| anyhow!("{err}");
+        let cuda = Cuda::load()?;
+        let one = one_stream();
+        let st = one.then_some(cuda.stream as usize);
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let opts_sig = TrtBuilderOptsSig::from_env(fp16);
+        let tc_sub = trt_static_role_timing_subdir(
+            "board_ebm_v1",
+            TrtModelRole::BoardEbm,
+            0,
+            false,
+            &DEFAULT_BOARD_EBM_BUCKETS,
+            &opts_sig,
+        );
+        let mut sessions = Vec::with_capacity(DEFAULT_BOARD_EBM_BUCKETS.len());
+        let mut io_f16 = true;
+        for &(np, ne) in &DEFAULT_BOARD_EBM_BUCKETS {
+            let prof = board_ebm_profile_str(np, ne);
+            let cache = dir
+                .join(format!("board_ebm_st_p{np}_e{ne}.trt_cache"))
+                .to_string_lossy()
+                .into_owned();
+            let sess = build_trt_memshare_session(
+                path, fp16, &cache, &tc_sub, &prof, &prof, &prof, true, st,
+            )?;
+            io_f16 = validate_board_ebm_session(&sess)?;
+            sessions.push(sess);
+        }
+        let alloc = Allocator::new(
+            &sessions[0],
+            MemoryInfo::new(
+                AllocationDevice::CUDA,
+                0,
+                AllocatorType::Device,
+                MemoryType::Default,
+            )
+            .map_err(e)?,
+        )
+        .map_err(e)?;
+        let mut buckets = Vec::with_capacity(DEFAULT_BOARD_EBM_BUCKETS.len());
+        for (&(np, ne), sess) in DEFAULT_BOARD_EBM_BUCKETS.iter().zip(sessions) {
+            let mut in_plan = SlabPlan::default();
+            let mut out_plan = SlabPlan::default();
+            let o_z_b_prop = if io_f16 {
+                in_plan.reserve::<f16>(np * GEN_D_EMB)
+            } else {
+                in_plan.reserve::<f32>(np * GEN_D_EMB)
+            };
+            let o_tech_ctx_prop = if io_f16 {
+                in_plan.reserve::<f16>(np * GEN_D_EMB)
+            } else {
+                in_plan.reserve::<f32>(np * GEN_D_EMB)
+            };
+            let o_m_eff_rem = in_plan.reserve::<f32>(np);
+            let o_z_b_eval = if io_f16 {
+                in_plan.reserve::<f16>(ne * GEN_D_EMB)
+            } else {
+                in_plan.reserve::<f32>(ne * GEN_D_EMB)
+            };
+            let o_tech_ctx_eval = if io_f16 {
+                in_plan.reserve::<f16>(ne * GEN_D_EMB)
+            } else {
+                in_plan.reserve::<f32>(ne * GEN_D_EMB)
+            };
+            let o_e_b = in_plan.reserve::<f32>(ne * 3);
+            let o_c_b = in_plan.reserve::<f32>(ne * 3);
+
+            let o_logits_c = out_plan.reserve::<f32>(np * EBM_NUM_REGIMES);
+            let o_logits_m = out_plan.reserve::<f32>(np * EBM_NUM_REGIMES * EBM_NUM_M_BINS);
+            let o_logits_inc = out_plan.reserve::<f32>(np * EBM_NUM_REGIMES * EBM_NUM_INC_BINS);
+            let o_logits_reb = out_plan.reserve::<f32>(np * EBM_NUM_REGIMES * EBM_NUM_REB_BINS);
+            let o_feas_f = out_plan.reserve::<f32>(ne);
+            let o_logit_f = out_plan.reserve::<f32>(ne);
+            let o_z_next = if io_f16 {
+                out_plan.reserve::<f16>(ne * GEN_D_EMB)
+            } else {
+                out_plan.reserve::<f32>(ne * GEN_D_EMB)
+            };
+
+            let in_slab_alloc = DeviceSlab::new(&alloc, in_plan.total_bytes())?;
+            let out_slab_alloc = DeviceSlab::new(&alloc, out_plan.total_bytes())?;
+            let in_slab = in_slab_alloc.desc();
+            let out_slab = out_slab_alloc.desc();
+            let keep = vec![
+                in_slab_alloc.tensor.into_dyn(),
+                out_slab_alloc.tensor.into_dyn(),
+            ];
+            cuda.h2d(in_slab.dev_ptr, &vec![0u8; in_slab.bytes])?;
+            cuda.sync()?;
+            let mut bind = sess.create_binding().map_err(e)?;
+            // SAFETY: `keep` owns `in_slab_alloc` & `out_slab_alloc` and outlives `bind`.
+            let (
+                d_z_b_prop,
+                d_tech_ctx_prop,
+                d_m_eff_rem,
+                d_z_b_eval,
+                d_tech_ctx_eval,
+                d_e_b,
+                d_c_b,
+                d_logits_c,
+                d_logits_m,
+                d_logits_inc,
+                d_logits_reb,
+                d_feas_f,
+                d_logit_f,
+                d_z_next,
+            ) = unsafe {
+                let d_z_b_prop = if io_f16 {
+                    bind_slab_input::<f16>(
+                        &mut bind,
+                        "z_b_prop",
+                        in_slab,
+                        o_z_b_prop,
+                        &[np, GEN_D_EMB],
+                    )?
+                } else {
+                    bind_slab_input::<f32>(
+                        &mut bind,
+                        "z_b_prop",
+                        in_slab,
+                        o_z_b_prop,
+                        &[np, GEN_D_EMB],
+                    )?
+                };
+                let d_tech_ctx_prop = if io_f16 {
+                    bind_slab_input::<f16>(
+                        &mut bind,
+                        "tech_ctx_prop",
+                        in_slab,
+                        o_tech_ctx_prop,
+                        &[np, GEN_D_EMB],
+                    )?
+                } else {
+                    bind_slab_input::<f32>(
+                        &mut bind,
+                        "tech_ctx_prop",
+                        in_slab,
+                        o_tech_ctx_prop,
+                        &[np, GEN_D_EMB],
+                    )?
+                };
+                let d_m_eff_rem = bind_slab_input::<f32>(
+                    &mut bind,
+                    "m_eff_rem",
+                    in_slab,
+                    o_m_eff_rem,
+                    &[np, 1],
+                )?;
+                let d_z_b_eval = if io_f16 {
+                    bind_slab_input::<f16>(
+                        &mut bind,
+                        "z_b_eval",
+                        in_slab,
+                        o_z_b_eval,
+                        &[ne, GEN_D_EMB],
+                    )?
+                } else {
+                    bind_slab_input::<f32>(
+                        &mut bind,
+                        "z_b_eval",
+                        in_slab,
+                        o_z_b_eval,
+                        &[ne, GEN_D_EMB],
+                    )?
+                };
+                let d_tech_ctx_eval = if io_f16 {
+                    bind_slab_input::<f16>(
+                        &mut bind,
+                        "tech_ctx_eval",
+                        in_slab,
+                        o_tech_ctx_eval,
+                        &[ne, GEN_D_EMB],
+                    )?
+                } else {
+                    bind_slab_input::<f32>(
+                        &mut bind,
+                        "tech_ctx_eval",
+                        in_slab,
+                        o_tech_ctx_eval,
+                        &[ne, GEN_D_EMB],
+                    )?
+                };
+                let d_e_b = bind_slab_input::<f32>(&mut bind, "e_b", in_slab, o_e_b, &[ne, 3])?;
+                let d_c_b = bind_slab_input::<f32>(&mut bind, "c_b", in_slab, o_c_b, &[ne, 3])?;
+                let d_logits_c = bind_slab_output::<f32>(
+                    &mut bind,
+                    "logits_c",
+                    out_slab,
+                    o_logits_c,
+                    &[np, EBM_NUM_REGIMES],
+                )?;
+                let d_logits_m = bind_slab_output::<f32>(
+                    &mut bind,
+                    "logits_m",
+                    out_slab,
+                    o_logits_m,
+                    &[np, EBM_NUM_REGIMES, EBM_NUM_M_BINS],
+                )?;
+                let d_logits_inc = bind_slab_output::<f32>(
+                    &mut bind,
+                    "logits_inc",
+                    out_slab,
+                    o_logits_inc,
+                    &[np, EBM_NUM_REGIMES, EBM_NUM_INC_BINS],
+                )?;
+                let d_logits_reb = bind_slab_output::<f32>(
+                    &mut bind,
+                    "logits_reb",
+                    out_slab,
+                    o_logits_reb,
+                    &[np, EBM_NUM_REGIMES, EBM_NUM_REB_BINS],
+                )?;
+                let d_feas_f =
+                    bind_slab_output::<f32>(&mut bind, "feas_f", out_slab, o_feas_f, &[ne])?;
+                let d_logit_f =
+                    bind_slab_output::<f32>(&mut bind, "logit_f", out_slab, o_logit_f, &[ne])?;
+                let d_z_next = if io_f16 {
+                    bind_slab_output::<f16>(
+                        &mut bind,
+                        "z_next",
+                        out_slab,
+                        o_z_next,
+                        &[ne, GEN_D_EMB],
+                    )?
+                } else {
+                    bind_slab_output::<f32>(
+                        &mut bind,
+                        "z_next",
+                        out_slab,
+                        o_z_next,
+                        &[ne, GEN_D_EMB],
+                    )?
+                };
+                (
+                    d_z_b_prop,
+                    d_tech_ctx_prop,
+                    d_m_eff_rem,
+                    d_z_b_eval,
+                    d_tech_ctx_eval,
+                    d_e_b,
+                    d_c_b,
+                    d_logits_c,
+                    d_logits_m,
+                    d_logits_inc,
+                    d_logits_reb,
+                    d_feas_f,
+                    d_logit_f,
+                    d_z_next,
+                )
+            };
+            let mut eg = BoardEbmGraph {
+                np_cap: np,
+                ne_cap: ne,
+                sess,
+                bind,
+                d_z_b_prop,
+                d_tech_ctx_prop,
+                d_m_eff_rem,
+                d_z_b_eval,
+                d_tech_ctx_eval,
+                d_e_b,
+                d_c_b,
+                d_logits_c,
+                d_logits_m,
+                d_logits_inc,
+                d_logits_reb,
+                d_feas_f,
+                d_logit_f,
+                d_z_next,
+                _keep: keep,
+            };
+            for _ in 0..3 {
+                let _ = eg.sess.run_binding(&eg.bind).map_err(e)?;
+            }
+            if !one {
+                cuda.sync()?;
+            }
+            buckets.push(eg);
+        }
+        Ok(BoardEbmGraphs {
+            cuda,
+            buckets,
+            io_f16,
+            _alloc: alloc,
+        })
+    }
+
+    fn run_chunk(
+        &mut self,
+        props: &[BoardPropIn],
+        evals: &[BoardEbmEvalIn],
+    ) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)> {
+        let e = |err: OrtError| anyhow!("{err}");
+        let np = props.len();
+        let ne = evals.len();
+        let np_eff = np.max(1);
+        let ne_eff = ne.max(1);
+        let bucket = self
+            .buckets
+            .iter_mut()
+            .find(|b| b.np_cap >= np_eff && b.ne_cap >= ne_eff)
+            .ok_or_else(|| {
+                anyhow!("board_ebm chunk ({np_eff}, {ne_eff}) exceeds max static bucket")
+            })?;
+        let bp = bucket.np_cap;
+        let be = bucket.ne_cap;
+        let mut m_eff_rem = vec![0.0f32; bp];
+        let mut e_b = vec![0.0f32; be * 3];
+        let mut c_b = vec![0.0f32; be * 3];
+        if self.io_f16 {
+            let mut zb_p = vec![f16::ZERO; bp * GEN_D_EMB];
+            let mut tc_p = vec![f16::ZERO; bp * GEN_D_EMB];
+            let mut zb_e = vec![f16::ZERO; be * GEN_D_EMB];
+            let mut tc_e = vec![f16::ZERO; be * GEN_D_EMB];
+            for (i, p) in props.iter().enumerate() {
+                for d in 0..GEN_D_EMB {
+                    zb_p[i * GEN_D_EMB + d] = f16::from_f32(p.z_b[d]);
+                    tc_p[i * GEN_D_EMB + d] = f16::from_f32(p.tech_ctx[d]);
+                }
+                m_eff_rem[i] = p.m_eff_rem;
+            }
+            for (i, ev) in evals.iter().enumerate() {
+                for d in 0..GEN_D_EMB {
+                    zb_e[i * GEN_D_EMB + d] = f16::from_f32(ev.z_b[d]);
+                    tc_e[i * GEN_D_EMB + d] = f16::from_f32(ev.tech_ctx[d]);
+                }
+                e_b[i * 3..(i + 1) * 3].copy_from_slice(&ev.e_b);
+                c_b[i * 3..(i + 1) * 3].copy_from_slice(&ev.c_b);
+            }
+            self.cuda.h2d(bucket.d_z_b_prop, &zb_p)?;
+            self.cuda.h2d(bucket.d_tech_ctx_prop, &tc_p)?;
+            self.cuda.h2d(bucket.d_z_b_eval, &zb_e)?;
+            self.cuda.h2d(bucket.d_tech_ctx_eval, &tc_e)?;
+        } else {
+            let mut zb_p = vec![0.0f32; bp * GEN_D_EMB];
+            let mut tc_p = vec![0.0f32; bp * GEN_D_EMB];
+            let mut zb_e = vec![0.0f32; be * GEN_D_EMB];
+            let mut tc_e = vec![0.0f32; be * GEN_D_EMB];
+            for (i, p) in props.iter().enumerate() {
+                zb_p[i * GEN_D_EMB..(i + 1) * GEN_D_EMB].copy_from_slice(&p.z_b);
+                tc_p[i * GEN_D_EMB..(i + 1) * GEN_D_EMB].copy_from_slice(&p.tech_ctx);
+                m_eff_rem[i] = p.m_eff_rem;
+            }
+            for (i, ev) in evals.iter().enumerate() {
+                zb_e[i * GEN_D_EMB..(i + 1) * GEN_D_EMB].copy_from_slice(&ev.z_b);
+                tc_e[i * GEN_D_EMB..(i + 1) * GEN_D_EMB].copy_from_slice(&ev.tech_ctx);
+                e_b[i * 3..(i + 1) * 3].copy_from_slice(&ev.e_b);
+                c_b[i * 3..(i + 1) * 3].copy_from_slice(&ev.c_b);
+            }
+            self.cuda.h2d(bucket.d_z_b_prop, &zb_p)?;
+            self.cuda.h2d(bucket.d_tech_ctx_prop, &tc_p)?;
+            self.cuda.h2d(bucket.d_z_b_eval, &zb_e)?;
+            self.cuda.h2d(bucket.d_tech_ctx_eval, &tc_e)?;
+        }
+        self.cuda.h2d(bucket.d_m_eff_rem, &m_eff_rem)?;
+        self.cuda.h2d(bucket.d_e_b, &e_b)?;
+        self.cuda.h2d(bucket.d_c_b, &c_b)?;
+        let one = one_stream();
+        if !one {
+            self.cuda.sync()?;
+        }
+        let _ = bucket.sess.run_binding(&bucket.bind).map_err(e)?;
+        GEN_CG_STATS[2].fetch_add(1, Relaxed);
+
+        let mut lc = vec![0.0f32; np * EBM_NUM_REGIMES];
+        let mut lm = vec![0.0f32; np * EBM_NUM_REGIMES * EBM_NUM_M_BINS];
+        let mut li = vec![0.0f32; np * EBM_NUM_REGIMES * EBM_NUM_INC_BINS];
+        let mut lr = vec![0.0f32; np * EBM_NUM_REGIMES * EBM_NUM_REB_BINS];
+        let mut feas_f = vec![0.0f32; ne];
+        let mut logit_f = vec![0.0f32; ne];
+        if np > 0 {
+            self.cuda.d2h(&mut lc, bucket.d_logits_c)?;
+            self.cuda.d2h(&mut lm, bucket.d_logits_m)?;
+            self.cuda.d2h(&mut li, bucket.d_logits_inc)?;
+            self.cuda.d2h(&mut lr, bucket.d_logits_reb)?;
+        }
+        if ne > 0 {
+            self.cuda.d2h(&mut feas_f, bucket.d_feas_f)?;
+            self.cuda.d2h(&mut logit_f, bucket.d_logit_f)?;
+        }
+        let eval_outs = if self.io_f16 {
+            let mut zn_raw = vec![f16::ZERO; ne * GEN_D_EMB];
+            if ne > 0 {
+                self.cuda.d2h(&mut zn_raw, bucket.d_z_next)?;
+            }
+            self.cuda.sync()?;
+            unpack_board_ebm_evals_f16(ne, &feas_f, &logit_f, &zn_raw)
+        } else {
+            let mut zn_raw = vec![0.0f32; ne * GEN_D_EMB];
+            if ne > 0 {
+                self.cuda.d2h(&mut zn_raw, bucket.d_z_next)?;
+            }
+            self.cuda.sync()?;
+            unpack_board_ebm_evals_f32(ne, &feas_f, &logit_f, &zn_raw)
+        };
+        let prop_outs = unpack_board_prop_outs(np, &lc, &lm, &li, &lr);
+        Ok((prop_outs, eval_outs))
+    }
+
+    fn run_batched(
+        &mut self,
+        props: &[BoardPropIn],
+        evals: &[BoardEbmEvalIn],
+    ) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)> {
+        let max_p = self.buckets.last().map_or(0, |b| b.np_cap);
+        let max_e = self.buckets.last().map_or(0, |b| b.ne_cap);
+        if props.len() <= max_p && evals.len() <= max_e {
+            return self.run_chunk(props, evals);
+        }
+        let mut p_out = Vec::with_capacity(props.len());
+        let mut e_out = Vec::with_capacity(evals.len());
+        let mut p0 = 0usize;
+        let mut e0 = 0usize;
+        while p0 < props.len() || e0 < evals.len() {
+            let p1 = (p0 + max_p).min(props.len());
+            let e1 = (e0 + max_e).min(evals.len());
+            let (po, eo) = self.run_chunk(&props[p0..p1], &evals[e0..e1])?;
+            p_out.extend(po);
+            e_out.extend(eo);
+            p0 = p1;
+            e0 = e1;
+        }
+        Ok((p_out, e_out))
+    }
+}
+
+fn unpack_board_prop_outs(
+    np: usize,
+    lc: &[f32],
+    lm: &[f32],
+    li: &[f32],
+    lr: &[f32],
+) -> Vec<BoardPropOut> {
+    let mut out = Vec::with_capacity(np);
+    for i in 0..np {
+        let mut logits_c = [0.0f32; EBM_NUM_REGIMES];
+        logits_c.copy_from_slice(&lc[i * EBM_NUM_REGIMES..(i + 1) * EBM_NUM_REGIMES]);
+        let mut logits_m = [[0.0f32; EBM_NUM_M_BINS]; EBM_NUM_REGIMES];
+        let mut logits_inc = [[0.0f32; EBM_NUM_INC_BINS]; EBM_NUM_REGIMES];
+        let mut logits_reb = [[0.0f32; EBM_NUM_REB_BINS]; EBM_NUM_REGIMES];
+        for r in 0..EBM_NUM_REGIMES {
+            let m_off = (i * EBM_NUM_REGIMES + r) * EBM_NUM_M_BINS;
+            logits_m[r].copy_from_slice(&lm[m_off..m_off + EBM_NUM_M_BINS]);
+            let i_off = (i * EBM_NUM_REGIMES + r) * EBM_NUM_INC_BINS;
+            logits_inc[r].copy_from_slice(&li[i_off..i_off + EBM_NUM_INC_BINS]);
+            let r_off = (i * EBM_NUM_REGIMES + r) * EBM_NUM_REB_BINS;
+            logits_reb[r].copy_from_slice(&lr[r_off..r_off + EBM_NUM_REB_BINS]);
+        }
+        out.push(BoardPropOut {
+            logits_c,
+            logits_m,
+            logits_inc,
+            logits_reb,
+        });
+    }
+    out
+}
+
+fn unpack_board_ebm_evals_f16(
+    ne: usize,
+    feas_f: &[f32],
+    logit_f: &[f32],
+    zn_raw: &[f16],
+) -> Vec<BoardEbmEvalOut> {
+    let mut out = Vec::with_capacity(ne);
+    for i in 0..ne {
+        let mut z_next = [0.0f32; GEN_D_EMB];
+        for d in 0..GEN_D_EMB {
+            z_next[d] = zn_raw[i * GEN_D_EMB + d].to_f32();
+        }
+        out.push(BoardEbmEvalOut {
+            feas_f: feas_f[i],
+            logit_f: logit_f[i],
+            z_next,
+        });
+    }
+    out
+}
+
+fn unpack_board_ebm_evals_f32(
+    ne: usize,
+    feas_f: &[f32],
+    logit_f: &[f32],
+    zn_raw: &[f32],
+) -> Vec<BoardEbmEvalOut> {
+    let mut out = Vec::with_capacity(ne);
+    for i in 0..ne {
+        let mut z_next = [0.0f32; GEN_D_EMB];
+        z_next.copy_from_slice(&zn_raw[i * GEN_D_EMB..(i + 1) * GEN_D_EMB]);
+        out.push(BoardEbmEvalOut {
+            feas_f: feas_f[i],
+            logit_f: logit_f[i],
+            z_next,
+        });
+    }
+    out
+}
+
+fn run_board_ebm_plain(
+    sess: &mut Session,
+    io_f16: bool,
+    props: &[BoardPropIn],
+    evals: &[BoardEbmEvalIn],
+) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)> {
+    let e = |err: OrtError| anyhow!("{err}");
+    let np = props.len();
+    let ne = evals.len();
+    let np_eff = np.max(1);
+    let ne_eff = ne.max(1);
+    let mut m_eff_rem = vec![0.0f32; np_eff];
+    let mut e_b = vec![0.0f32; ne_eff * 3];
+    let mut c_b = vec![0.0f32; ne_eff * 3];
+    let npi = np_eff as i64;
+    let nei = ne_eff as i64;
+    for (i, p) in props.iter().enumerate() {
+        m_eff_rem[i] = p.m_eff_rem;
+    }
+    for (i, ev) in evals.iter().enumerate() {
+        e_b[i * 3..(i + 1) * 3].copy_from_slice(&ev.e_b);
+        c_b[i * 3..(i + 1) * 3].copy_from_slice(&ev.c_b);
+    }
+    let t_m = TensorRef::from_array_view(([npi, 1i64], m_eff_rem.as_slice())).map_err(e)?;
+    let t_eb = TensorRef::from_array_view(([nei, 3i64], e_b.as_slice())).map_err(e)?;
+    let t_cb = TensorRef::from_array_view(([nei, 3i64], c_b.as_slice())).map_err(e)?;
+    let outs = if io_f16 {
+        let mut zb_p = vec![f16::ZERO; np_eff * GEN_D_EMB];
+        let mut tc_p = vec![f16::ZERO; np_eff * GEN_D_EMB];
+        let mut zb_e = vec![f16::ZERO; ne_eff * GEN_D_EMB];
+        let mut tc_e = vec![f16::ZERO; ne_eff * GEN_D_EMB];
+        for (i, p) in props.iter().enumerate() {
+            for d in 0..GEN_D_EMB {
+                zb_p[i * GEN_D_EMB + d] = f16::from_f32(p.z_b[d]);
+                tc_p[i * GEN_D_EMB + d] = f16::from_f32(p.tech_ctx[d]);
+            }
+        }
+        for (i, ev) in evals.iter().enumerate() {
+            for d in 0..GEN_D_EMB {
+                zb_e[i * GEN_D_EMB + d] = f16::from_f32(ev.z_b[d]);
+                tc_e[i * GEN_D_EMB + d] = f16::from_f32(ev.tech_ctx[d]);
+            }
+        }
+        let tzp =
+            TensorRef::from_array_view(([npi, GEN_D_EMB as i64], zb_p.as_slice())).map_err(e)?;
+        let ttp =
+            TensorRef::from_array_view(([npi, GEN_D_EMB as i64], tc_p.as_slice())).map_err(e)?;
+        let tze =
+            TensorRef::from_array_view(([nei, GEN_D_EMB as i64], zb_e.as_slice())).map_err(e)?;
+        let tte =
+            TensorRef::from_array_view(([nei, GEN_D_EMB as i64], tc_e.as_slice())).map_err(e)?;
+        sess.run(ort_inputs![
+            "z_b_prop" => tzp,
+            "tech_ctx_prop" => ttp,
+            "m_eff_rem" => t_m,
+            "z_b_eval" => tze,
+            "tech_ctx_eval" => tte,
+            "e_b" => t_eb,
+            "c_b" => t_cb,
+        ])
+        .map_err(e)?
+    } else {
+        let mut zb_p = vec![0.0f32; np_eff * GEN_D_EMB];
+        let mut tc_p = vec![0.0f32; np_eff * GEN_D_EMB];
+        let mut zb_e = vec![0.0f32; ne_eff * GEN_D_EMB];
+        let mut tc_e = vec![0.0f32; ne_eff * GEN_D_EMB];
+        for (i, p) in props.iter().enumerate() {
+            zb_p[i * GEN_D_EMB..(i + 1) * GEN_D_EMB].copy_from_slice(&p.z_b);
+            tc_p[i * GEN_D_EMB..(i + 1) * GEN_D_EMB].copy_from_slice(&p.tech_ctx);
+        }
+        for (i, ev) in evals.iter().enumerate() {
+            zb_e[i * GEN_D_EMB..(i + 1) * GEN_D_EMB].copy_from_slice(&ev.z_b);
+            tc_e[i * GEN_D_EMB..(i + 1) * GEN_D_EMB].copy_from_slice(&ev.tech_ctx);
+        }
+        let tzp =
+            TensorRef::from_array_view(([npi, GEN_D_EMB as i64], zb_p.as_slice())).map_err(e)?;
+        let ttp =
+            TensorRef::from_array_view(([npi, GEN_D_EMB as i64], tc_p.as_slice())).map_err(e)?;
+        let tze =
+            TensorRef::from_array_view(([nei, GEN_D_EMB as i64], zb_e.as_slice())).map_err(e)?;
+        let tte =
+            TensorRef::from_array_view(([nei, GEN_D_EMB as i64], tc_e.as_slice())).map_err(e)?;
+        sess.run(ort_inputs![
+            "z_b_prop" => tzp,
+            "tech_ctx_prop" => ttp,
+            "m_eff_rem" => t_m,
+            "z_b_eval" => tze,
+            "tech_ctx_eval" => tte,
+            "e_b" => t_eb,
+            "c_b" => t_cb,
+        ])
+        .map_err(e)?
+    };
+    let (_, lc) = outs["logits_c"].try_extract_tensor::<f32>().map_err(e)?;
+    let (_, lm) = outs["logits_m"].try_extract_tensor::<f32>().map_err(e)?;
+    let (_, li) = outs["logits_inc"].try_extract_tensor::<f32>().map_err(e)?;
+    let (_, lr) = outs["logits_reb"].try_extract_tensor::<f32>().map_err(e)?;
+    let (_, feas_f) = outs["feas_f"].try_extract_tensor::<f32>().map_err(e)?;
+    let (_, logit_f) = outs["logit_f"].try_extract_tensor::<f32>().map_err(e)?;
+    let prop_outs = unpack_board_prop_outs(np, lc, lm, li, lr);
+    let eval_outs = if io_f16 {
+        let (_, zn) = outs["z_next"].try_extract_tensor::<f16>().map_err(e)?;
+        unpack_board_ebm_evals_f16(ne, feas_f, logit_f, zn)
+    } else {
+        let (_, zn) = outs["z_next"].try_extract_tensor::<f32>().map_err(e)?;
+        unpack_board_ebm_evals_f32(ne, feas_f, logit_f, zn)
+    };
+    Ok((prop_outs, eval_outs))
+}
+
+enum BoardEbmBackend {
+    Graphs(BoardEbmGraphs),
+    Plain { sess: Session, io_f16: bool },
+}
+
+fn board_ebm_runner(mut backend: BoardEbmBackend, q: Arc<BoardEbmQueue>) {
+    let mut batch_jobs: Vec<BoardEbmJob> = Vec::new();
+    loop {
+        batch_jobs.clear();
+        {
+            let mut g = q.jobs.lock().unwrap_or_else(|p| p.into_inner());
+            while g.is_empty() {
+                if q.closed.load(Acquire) {
+                    if let BoardEbmBackend::Graphs(gr) = backend {
+                        forget(gr);
+                    }
+                    return;
+                }
+                g = q.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+            }
+            while let Some(job) = g.pop_front() {
+                batch_jobs.push(job);
+            }
+        }
+        if batch_jobs.len() == 1 {
+            let job = batch_jobs.pop().expect("single job");
+            let res = match &mut backend {
+                BoardEbmBackend::Graphs(gr) => gr.run_batched(&job.props, &job.evals),
+                BoardEbmBackend::Plain { sess, io_f16 } => {
+                    run_board_ebm_plain(sess, *io_f16, &job.props, &job.evals)
+                }
+            };
+            job.reply.send(res);
+            continue;
+        }
+        let mut props_all = Vec::new();
+        let mut evals_all = Vec::new();
+        let mut spans = Vec::with_capacity(batch_jobs.len());
+        for job in &batch_jobs {
+            let p0 = props_all.len();
+            let e0 = evals_all.len();
+            props_all.extend_from_slice(&job.props);
+            evals_all.extend_from_slice(&job.evals);
+            spans.push((p0, job.props.len(), e0, job.evals.len()));
+        }
+        let res = match &mut backend {
+            BoardEbmBackend::Graphs(gr) => gr.run_batched(&props_all, &evals_all),
+            BoardEbmBackend::Plain { sess, io_f16 } => {
+                run_board_ebm_plain(sess, *io_f16, &props_all, &evals_all)
+            }
+        };
+        match res {
+            Ok((po, eo)) => {
+                for (job, (p0, pn, e0, en)) in batch_jobs.drain(..).zip(spans) {
+                    job.reply.send(Ok((
+                        po[p0..p0 + pn].to_vec(),
+                        eo[e0..e0 + en].to_vec(),
+                    )));
+                }
+            }
+            Err(err) => {
+                let msg = format!("{err}");
+                for job in batch_jobs.drain(..) {
+                    job.reply.send(Err(anyhow!("{msg}")));
+                }
+            }
+        }
+    }
+}
+
+struct BoardEbmEngine {
+    queue: Arc<BoardEbmQueue>,
+    runner: Option<JoinHandle<()>>,
+}
+
+impl BoardEbmEngine {
+    fn load(path: &Path, ep: &str, fp16: bool) -> Result<Self> {
+        ensure!(
+            path.is_file(),
+            "missing board_ebm ONNX model: {}",
+            path.display()
+        );
+        let backend = if ep == "trt" && cuda_graph_on() {
+            BoardEbmBackend::Graphs(BoardEbmGraphs::build(path, fp16)?)
+        } else if ep == "trt" {
+            let dir = path.parent().unwrap_or_else(|| Path::new("."));
+            let cache = dir
+                .join("board_ebm_dyn.trt_cache")
+                .to_string_lossy()
+                .into_owned();
+            let tc_sub = trt_dynamic_role_timing_subdir("board_ebm_v1", TrtModelRole::BoardEbm);
+            let sess = build_trt_memshare_session(
+                path,
+                fp16,
+                &cache,
+                &tc_sub,
+                &board_ebm_profile_str(1, 1),
+                &board_ebm_profile_str(16, 128),
+                &board_ebm_profile_str(256, 2048),
+                false,
+                None,
+            )?;
+            let io_f16 = validate_board_ebm_session(&sess)?;
+            BoardEbmBackend::Plain { sess, io_f16 }
+        } else {
+            let dir = path.parent().unwrap_or_else(|| Path::new("."));
+            let cache = dir
+                .join("board_ebm_plain.trt_cache")
+                .to_string_lossy()
+                .into_owned();
+            let sess = build_ort(path, ep, fp16, &cache)?;
+            let io_f16 = validate_board_ebm_session(&sess)?;
+            BoardEbmBackend::Plain { sess, io_f16 }
+        };
+        let queue = Arc::new(BoardEbmQueue::default());
+        let q_clone = Arc::clone(&queue);
+        let handle = spawn(move || board_ebm_runner(backend, q_clone));
+        Ok(BoardEbmEngine {
+            queue,
+            runner: Some(handle),
+        })
+    }
+
+    fn eval_batch(
+        &self,
+        props: &[BoardPropIn],
+        evals: &[BoardEbmEvalIn],
+    ) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)> {
+        if props.is_empty() && evals.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let reply = SyncReplySlot::new();
+        {
+            let mut q = self.queue.jobs.lock().unwrap_or_else(|p| p.into_inner());
+            q.push_back(BoardEbmJob {
+                props: props.to_vec(),
+                evals: evals.to_vec(),
+                reply: Arc::clone(&reply),
+            });
+        }
+        self.queue.cv.notify_one();
+        reply.recv()
+    }
+}
+
+impl Drop for BoardEbmEngine {
+    fn drop(&mut self) {
+        {
+            let _g = self.queue.jobs.lock().unwrap_or_else(|p| p.into_inner());
+            self.queue.closed.store(true, Release);
+        }
+        self.queue.cv.notify_all();
+        if let Some(h) = self.runner.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 impl OrtLatticeEval {
     /// Whether this loaded model uses `lview_v2` feature encoding.
     pub fn lview_v2(&self) -> bool {
@@ -17501,6 +21479,200 @@ impl OrtLatticeEval {
     /// Whether this loaded model uses Wave-24 split Tier-1 (`tier1_board` + `tier1_world_head`).
     pub fn t1_split_world(&self) -> bool {
         self.t1_split_world
+    }
+
+    /// Whether this loaded model uses Split-Global canonicalized trunk + in-graph `PostCacheFiLM`
+    /// (`global_scal` + `ctx_128`).
+    pub fn t1_split_global(&self) -> bool {
+        self.t1_split_global
+    }
+
+    /// Whether fused Engine 1 (`gen_core.onnx`) is loaded on this evaluator.
+    pub fn has_gen_core(&self) -> bool {
+        self.gen_core.is_some()
+    }
+
+    /// Whether fused Engine 2 (`board_ebm.onnx`) is loaded on this evaluator.
+    pub fn has_board_ebm(&self) -> bool {
+        self.board_ebm.is_some()
+    }
+
+    /// Load or replace Engine 1 (`gen_core.onnx`) from an explicit override path (`--gen-net`).
+    pub fn load_gen_core_override(&mut self, path: &Path) -> Result<()> {
+        let eng = GenCoreEngine::load(path, &self.ep, self.fp16)?;
+        self.gen_core = Some(Arc::new(eng));
+        Ok(())
+    }
+
+    /// Load or replace Engine 2 (`board_ebm.onnx`) from an explicit override path (`--ebm-net`).
+    pub fn load_board_ebm_override(&mut self, path: &Path) -> Result<()> {
+        let eng = BoardEbmEngine::load(path, &self.ep, self.fp16)?;
+        self.board_ebm = Some(Arc::new(eng));
+        Ok(())
+    }
+
+    /// Per-instance sharded `T0Cache` `(hits, misses, inserts)` counters, or `None` if non-`arb24`.
+    pub fn t0_cache_stats(&self) -> Option<(u64, u64, u64)> {
+        self.t0_cache.as_deref().map(T0Cache::stats)
+    }
+
+    /// Evaluate cached/fresh `pool_h128: [f32; 256]` trunk summaries for a batch of turn-start states.
+    /// Probes [`PubBoardCache`] first and only runs `tier1_board.onnx` on unique cache misses.
+    pub fn eval_pool_h128_batch(&self, states: &[&StepState]) -> Result<Vec<[f32; POOL_H128_DIM]>> {
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        ensure!(
+            self.t1_split_global,
+            "eval_pool_h128_batch requires a t1_split_global=true model"
+        );
+        let t0 = self
+            .t0_cache
+            .as_ref()
+            .ok_or_else(|| anyhow!("eval_pool_h128_batch requires initialized T0Cache"))?;
+        let mut out = vec![[0.0f32; POOL_H128_DIM]; states.len()];
+        let mut miss_states: Vec<&StepState> = Vec::new();
+        let mut miss_map: Vec<(usize, usize)> = Vec::new();
+        let mut seen_miss: HashMap<u128, usize, FastFixedState> =
+            HashMap::with_hasher(FastFixedState::with_seed(0x706f_6f6c_6d69_7373));
+        for (i, &s) in states.iter().enumerate() {
+            if s.is_terminal() {
+                continue;
+            }
+            let pre = precompute_arb_base(&s.base);
+            let pub_fp = arb_pub_board_fp_with(
+                s.base.roster.hash64,
+                s.base.avail,
+                s.base.necros,
+                &pre.turn,
+                self.n_scalars,
+                true,
+            );
+            if let Some(entry) = self.pub_board_cache.as_deref().and_then(|pc| pc.get(pub_fp)) {
+                if let Some(pool) = entry.pool_h128.as_deref() {
+                    if let Some(pc) = self.pub_board_cache.as_deref() {
+                        pc.record_hits(1);
+                    }
+                    for (dst, &x) in out[i].iter_mut().zip(pool.iter()) {
+                        *dst = x.to_f32();
+                    }
+                    continue;
+                }
+            }
+            let local_m = match seen_miss.get(&pub_fp) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = miss_states.len();
+                    seen_miss.insert(pub_fp, idx);
+                    miss_states.push(s);
+                    idx
+                }
+            };
+            miss_map.push((i, local_m));
+        }
+        if !miss_states.is_empty() {
+            let trunks_false = vec![false; miss_states.len()];
+            let PreparedBatch {
+                batch, out: b_out, ..
+            } = prepare_batch_arb(
+                &[],
+                &miss_states,
+                &trunks_false,
+                None,
+                true,
+                self.n_scalars,
+                self.lv_slots,
+                self.arb_folded,
+                self.arb_compact,
+                self.t1_split_global,
+                self.value_prior_tau,
+                t0,
+                None,
+                None,
+            )?;
+            let n1_tr = batch.n1_trunks();
+            let slot = self.enqueue(batch, b_out);
+            let res_o = slot.recv()?;
+            let (_, pool_vo) = res_o.pool_h128_slices(n1_tr);
+            ensure!(
+                pool_vo.len() == miss_states.len() * POOL_H128_DIM,
+                "eval_pool_h128_batch output length {} != expected {}",
+                pool_vo.len(),
+                miss_states.len() * POOL_H128_DIM
+            );
+            for &(orig_i, local_m) in &miss_map {
+                let sl = &pool_vo[local_m * POOL_H128_DIM..(local_m + 1) * POOL_H128_DIM];
+                for (dst, &x) in out[orig_i].iter_mut().zip(sl.iter()) {
+                    *dst = x.to_f32();
+                }
+            }
+            recycle_outs(res_o);
+        }
+        Ok(out)
+    }
+
+    /// Evaluate batched `tier1_world_head` values with distinct per-row `ctx_128` contexts
+    /// (`[other_boards_b (0..64), techline_ctx (64..128)]`), sharing `tier1_board` /
+    /// `PubBoardCache` across all rows sharing a public board!
+    pub fn eval_values_with_ctx(
+        &self,
+        states: &[&StepState],
+        ctx_128: &[[f32; GEN_CTX_DIM]],
+    ) -> Result<Vec<f32>> {
+        ensure!(
+            states.len() == ctx_128.len(),
+            "eval_values_with_ctx length mismatch: {} states vs {} ctx_128 rows",
+            states.len(),
+            ctx_128.len()
+        );
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        let trunks_false = vec![false; states.len()];
+        let (_, vals) = self
+            .submit_with_trunks_and_ctx(&[], states, &trunks_false, Some(ctx_128))?
+            .wait()?;
+        Ok(vals.into_iter().map(|v| v.v).collect())
+    }
+
+    /// Evaluate cached `TechlineEncoder -> techline_ctx[64]` via Engine 1 (`gen_core.onnx`).
+    pub fn eval_techline_ctx(
+        &self,
+        tech_slots: &[[f32; GEN_TECH_SLOT_DIM]; GEN_MAX_TECHLINE],
+        gen_scal: &[f32; GEN_SCAL_DIM],
+    ) -> Result<[f32; GEN_D_EMB]> {
+        let eng = self
+            .gen_core
+            .as_ref()
+            .ok_or_else(|| anyhow!("eval_techline_ctx: gen_core.onnx not loaded"))?;
+        eng.eval_techline_ctx(tech_slots, gen_scal)
+    }
+
+    /// Evaluate fused Engine 1 (`gen_core.onnx`) batched across workers (`grp.is_empty()` supported).
+    pub fn eval_gen_core_batch(
+        &self,
+        groups: &[GenCoreGroupIn],
+        grp: &[i32],
+        cand_delta: &[[f32; GEN_CAND_DELTA_DIM]],
+    ) -> Result<GenCoreOut> {
+        let eng = self
+            .gen_core
+            .as_ref()
+            .ok_or_else(|| anyhow!("eval_gen_core_batch: gen_core.onnx not loaded"))?;
+        eng.eval_batch(groups, grp, cand_delta)
+    }
+
+    /// Evaluate fused Engine 2 (`board_ebm.onnx`) batched across workers (either slice may be empty).
+    pub fn eval_board_ebm_batch(
+        &self,
+        props: &[BoardPropIn],
+        evals: &[BoardEbmEvalIn],
+    ) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)> {
+        let eng = self
+            .board_ebm
+            .as_ref()
+            .ok_or_else(|| anyhow!("eval_board_ebm_batch: board_ebm.onnx not loaded"))?;
+        eng.eval_batch(props, evals)
     }
 
     /// Whether this loaded model supports per-side Necromancer variants (`s22` + `rnecro`).
@@ -17575,6 +21747,7 @@ impl OrtLatticeEval {
             mut arb_folded,
             arb_compact,
             t1_split_world,
+            t1_split_global,
             has_t2_energy,
             per_side_necro,
             d_unit,
@@ -17612,6 +21785,7 @@ impl OrtLatticeEval {
             arb_folded,
             arb_compact,
             t1_split_world,
+            t1_split_global,
             has_t2_energy,
             per_side_necro,
             d_unit,
@@ -17655,6 +21829,7 @@ impl OrtLatticeEval {
                     arb_folded,
                     arb_compact,
                     t1_split_world,
+                    t1_split_global,
                     has_t2_energy,
                     per_side_necro,
                     d_unit,
@@ -17709,6 +21884,7 @@ impl OrtLatticeEval {
                     arb_folded,
                     arb_compact,
                     t1_split_world,
+                    t1_split_global,
                     has_t2_energy,
                     per_side_necro,
                     d_unit,
@@ -17717,6 +21893,18 @@ impl OrtLatticeEval {
                 )
             }));
         }
+        let gen_core_path = dir.join("gen_core.onnx");
+        let gen_core = if gen_core_path.is_file() {
+            Some(Arc::new(GenCoreEngine::load(&gen_core_path, ep, fp16)?))
+        } else {
+            None
+        };
+        let board_ebm_path = dir.join("board_ebm.onnx");
+        let board_ebm = if board_ebm_path.is_file() {
+            Some(Arc::new(BoardEbmEngine::load(&board_ebm_path, ep, fp16)?))
+        } else {
+            None
+        };
         Ok(OrtLatticeEval {
             queue,
             runners: hs,
@@ -17728,6 +21916,11 @@ impl OrtLatticeEval {
             arb_folded,
             arb_compact,
             t1_split_world,
+            t1_split_global,
+            ep: ep.to_string(),
+            fp16,
+            gen_core,
+            board_ebm,
             per_side_necro,
             d_unit,
             t0_cache,
@@ -17870,6 +22063,18 @@ impl LatticeEval for OrtLatticeEval {
         states: &[&StepState],
         state_trunks: &[bool],
     ) -> Result<Pending> {
+        self.submit_with_trunks_and_ctx(reqs, states, state_trunks, None)
+    }
+}
+
+impl OrtLatticeEval {
+    fn submit_with_trunks_and_ctx(
+        &self,
+        reqs: &[ExpandReq],
+        states: &[&StepState],
+        state_trunks: &[bool],
+        state_ctxs: Option<&[[f32; GEN_CTX_DIM]]>,
+    ) -> Result<Pending> {
         PROBE_LVIEW_V2.with(|c| c.set(Some(self.lview_v2)));
         PROBE_ARB_ROSTER.with(|c| c.set(Some(self.arb_roster)));
         if reqs.is_empty() && states.is_empty() {
@@ -17998,10 +22203,13 @@ impl LatticeEval for OrtLatticeEval {
                 reqs,
                 states,
                 state_trunks,
+                state_ctxs,
+                false,
                 self.n_scalars,
                 self.lv_slots,
                 self.arb_folded,
                 self.arb_compact,
+                self.t1_split_global,
                 self.value_prior_tau,
                 t0,
                 cache.as_deref(),
@@ -18279,6 +22487,8 @@ fn split_independent_mixed_batch(b: &mut Batch) -> Option<(Batch, Outs, SplitT2M
             swap(&mut dst_arb.nspell, &mut src_arb.nspell);
             swap(&mut dst_arb.ndur, &mut src_arb.ndur);
             swap(&mut dst_arb.nscal_f16, &mut src_arb.nscal_f16);
+            swap(&mut dst_arb.t2_global_scal, &mut src_arb.t2_global_scal);
+            swap(&mut dst_arb.t2_ctx_128, &mut src_arb.t2_ctx_128);
             swap(&mut dst_arb.packed_kids, &mut src_arb.packed_kids);
             t2.arb = Some(dst_arb);
         } else {
@@ -18360,6 +22570,24 @@ fn split_independent_mixed_batch(b: &mut Batch) -> Option<(Batch, Outs, SplitT2M
             dst_arb.nscal_f16.reserve(n_given * ns);
         }
         partition_strided(&mut src_arb.nscal_f16, &mut dst_arb.nscal_f16, &mask, ns);
+        if !src_arb.t2_global_scal.is_empty() {
+            dst_arb.t2_global_scal.reserve(n_given * GLOBAL_SCAL_DIM);
+        }
+        partition_strided(
+            &mut src_arb.t2_global_scal,
+            &mut dst_arb.t2_global_scal,
+            &mask,
+            GLOBAL_SCAL_DIM,
+        );
+        if !src_arb.t2_ctx_128.is_empty() {
+            dst_arb.t2_ctx_128.reserve(n_given * GEN_CTX_DIM);
+        }
+        partition_strided(
+            &mut src_arb.t2_ctx_128,
+            &mut dst_arb.t2_ctx_128,
+            &mask,
+            GEN_CTX_DIM,
+        );
         t2.arb = Some(dst_arb);
     } else {
         t2.arb = None;
@@ -18735,7 +22963,7 @@ mod tests {
         N_GLOBAL_SCALARS_S18,
     };
     use crate::map::{generate_random_map, idx, N};
-    use crate::spells::{SpellId, SpellState, WAVE6_SPELL_MASK};
+    use crate::spells::{OfferPool, SpellId, SpellState, WAVE6_SPELL_MASK};
     use crate::steps::Stage;
     use crate::turn::{move_dest_opt, MOVE_EXILE, N_OFFSETS, OFFSETS, TARGET_STAY};
     use crate::units::{
@@ -18762,6 +22990,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             D_UNIT_LEGACY,
             None,
             b,
@@ -18781,6 +23010,7 @@ mod tests {
         Ok(Outs {
             v1: scratch.out_v1[..n1].to_vec(),
             h,
+            pool_h128: Vec::new(),
             logit: scratch.out_logit[..nk].to_vec(),
             value: scratch.out_value[..nk].to_vec(),
             kid_lv: scratch.out_kid_lv.clone(),
@@ -18851,6 +23081,7 @@ mod tests {
             slots: SLOTS,
             n_scalars: N_SCALARS,
             arb: None,
+            want_pool_h128: false,
         };
         let mut scratch = RunScratch::default();
         // tier 1 alone (turn starts: trunk + value), by rows
@@ -18870,6 +23101,7 @@ mod tests {
                     slots: SLOTS,
                     n_scalars: N_SCALARS,
                     arb: None,
+                    want_pool_h128: false,
                 };
                 let t0 = Instant::now();
                 run_batch(
@@ -18877,6 +23109,7 @@ mod tests {
                     None,
                     c,
                     gather,
+                    false,
                     false,
                     false,
                     false,
@@ -18916,6 +23149,7 @@ mod tests {
                     None,
                     c,
                     gather,
+                    false,
                     false,
                     false,
                     false,
@@ -19010,6 +23244,7 @@ mod tests {
             slots: SLOTS,
             n_scalars: N_SCALARS,
             arb: None,
+            want_pool_h128: false,
         };
         let shapes: Vec<(usize, usize, usize)> = vec![
             (0, 60, 27),
@@ -19031,6 +23266,7 @@ mod tests {
                     None,
                     c,
                     gather,
+                    false,
                     false,
                     false,
                     false,
@@ -20408,6 +24644,7 @@ mod tests {
             arb_folded: false,
             arb_compact: false,
             t1_split_world: false,
+            t1_split_global: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -20421,6 +24658,10 @@ mod tests {
             })),
             t1_val_cache: None,
             pub_board_cache: None,
+            ep: "cpu".to_string(),
+            fp16: false,
+            gen_core: None,
+            board_ebm: None,
         };
         let eval_v2 = OrtLatticeEval {
             queue: Arc::new(Queue::default()),
@@ -20433,6 +24674,7 @@ mod tests {
             arb_folded: false,
             arb_compact: false,
             t1_split_world: false,
+            t1_split_global: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -20446,6 +24688,10 @@ mod tests {
             })),
             t1_val_cache: None,
             pub_board_cache: None,
+            ep: "cpu".to_string(),
+            fp16: false,
+            gen_core: None,
+            board_ebm: None,
         };
         assert!(!eval_v1.lview_v2());
         assert!(eval_v2.lview_v2());
@@ -20956,6 +25202,7 @@ mod tests {
                     let o = Outs {
                         v1: raw_v1.clone(),
                         h: t1_h.clone(),
+                        pool_h128: Vec::new(),
                         logit: raw_logit.clone(),
                         value: raw_value.clone(),
                         kid_lv: Vec::new(),
@@ -21756,6 +26003,7 @@ mod tests {
             arb_folded: false,
             arb_compact: false,
             t1_split_world: false,
+            t1_split_global: false,
             has_t2_energy: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
@@ -22138,6 +26386,7 @@ mod tests {
                         let part = Outs {
                             v1: Vec::new(),
                             h: Vec::new(),
+                            pool_h128: Vec::new(),
                             logit: scratch.out_logit[ok..ok + mk].to_vec(),
                             value: scratch.out_value[ok..ok + mk].to_vec(),
                             kid_lv: Vec::new(),
@@ -22313,6 +26562,7 @@ mod tests {
                         let part = Outs {
                             v1: Vec::new(),
                             h: Vec::new(),
+                            pool_h128: Vec::new(),
                             logit: scratch.out_logit[ok..ok + mk].to_vec(),
                             value: scratch.out_value[ok..ok + mk].to_vec(),
                             kid_lv: Vec::new(),
@@ -22725,6 +26975,7 @@ mod tests {
             arb_folded: false,
             arb_compact: false,
             t1_split_world: false,
+            t1_split_global: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -22735,6 +26986,10 @@ mod tests {
             cache: None,
             t1_val_cache: None,
             pub_board_cache: None,
+            ep: "cpu".to_string(),
+            fp16: false,
+            gen_core: None,
+            board_ebm: None,
         };
         let eval_s22 = OrtLatticeEval {
             queue: Arc::new(Queue::default()),
@@ -22747,6 +27002,7 @@ mod tests {
             arb_folded: false,
             arb_compact: false,
             t1_split_world: false,
+            t1_split_global: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -22757,6 +27013,10 @@ mod tests {
             cache: None,
             t1_val_cache: None,
             pub_board_cache: None,
+            ep: "cpu".to_string(),
+            fp16: false,
+            gen_core: None,
+            board_ebm: None,
         };
         let eval_s22_boot = OrtLatticeEval {
             queue: Arc::new(Queue::default()),
@@ -22769,6 +27029,7 @@ mod tests {
             arb_folded: false,
             arb_compact: false,
             t1_split_world: false,
+            t1_split_global: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -22779,6 +27040,10 @@ mod tests {
             cache: None,
             t1_val_cache: None,
             pub_board_cache: None,
+            ep: "cpu".to_string(),
+            fp16: false,
+            gen_core: None,
+            board_ebm: None,
         };
         assert_eq!(eval_s16.n_scalars(), N_SCALARS_S16);
         assert_eq!(eval_s22.n_scalars(), N_SCALARS);
@@ -23008,6 +27273,7 @@ mod tests {
             arb_folded: false,
             arb_compact: false,
             t1_split_world: false,
+            t1_split_global: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -23018,6 +27284,10 @@ mod tests {
             cache: None,
             t1_val_cache: None,
             pub_board_cache: None,
+            ep: "cpu".to_string(),
+            fp16: false,
+            gen_core: None,
+            board_ebm: None,
         };
         let err_val = match legacy_eval.both(&[], &[&r_asym]) {
             Err(e) => e,
@@ -24632,6 +28902,7 @@ mod tests {
             arb_folded: true,
             arb_compact: false,
             t1_split_world: false,
+            t1_split_global: false,
             per_side_necro: false,
             d_unit: D_UNIT,
             t0_cache: None,
@@ -24642,6 +28913,10 @@ mod tests {
             cache: None,
             t1_val_cache: None,
             pub_board_cache: None,
+            ep: "cpu".to_string(),
+            fp16: false,
+            gen_core: None,
+            board_ebm: None,
         };
         let err_state = eval_s18.submit_with_trunks(&[], &[&st_d], &[false]);
         assert!(err_state.is_err(), "s18 must reject non-basic Necro in states");
@@ -25231,7 +29506,7 @@ mod tests {
             TrtModelRole::T2 => 1,
             TrtModelRole::T1World => 2,
             TrtModelRole::T2Energy => 3,
-            TrtModelRole::T1 => unreachable!(),
+            TrtModelRole::T1 | TrtModelRole::GenCore | TrtModelRole::BoardEbm => unreachable!(),
         };
 
         let (sessions1, reports1) = build_cold_static_by_role(
@@ -27064,7 +31339,7 @@ mod tests {
                     let s1 = (board_idx as usize * 5 + w * 2 + 1) % NUM_SPELLS;
                     cold.hands[0][s0] = 1;
                     cold.hands[0][s1] = 1;
-                    cold.offered = Some((
+                    cold.offered = Some(OfferPool::from_pair(
                         SpellId::from_u8(s0 as u8).unwrap(),
                         SpellId::from_u8(s1 as u8).unwrap(),
                     ));
@@ -27174,7 +31449,11 @@ mod tests {
                 .map(|j| (tag as f32) * 0.125 + (j as f32) * 0.01)
                 .collect::<Vec<f32>>()
                 .into_boxed_slice();
-            Arc::new(PubBoardEntry { h, r_bias })
+            Arc::new(PubBoardEntry {
+                h,
+                r_bias,
+                pool_h128: None,
+            })
         };
 
         // Single-shard 2-generation eviction & hot-entry promotion:
@@ -27215,12 +31494,14 @@ mod tests {
         let bad_rb = Arc::new(PubBoardEntry {
             h: vec![f16::ZERO; 4 * CELLS].into(),
             r_bias: vec![0.0, f32::NAN, 1.0, 2.0].into_boxed_slice(),
+            pool_h128: None,
         });
         assert!(!cache.put(999, bad_rb));
         assert!(cache.get(999).is_none());
         let bad_h = Arc::new(PubBoardEntry {
             h: vec![f16::INFINITY; 4 * CELLS].into(),
             r_bias: vec![0.0; 4].into_boxed_slice(),
+            pool_h128: None,
         });
         assert!(!cache.put(1000, bad_h));
         assert!(cache.get(1000).is_none());
@@ -27436,6 +31717,7 @@ mod tests {
                             Arc::new(PubBoardEntry {
                                 h: miss_trunks[m].clone(),
                                 r_bias: rb,
+                                pool_h128: None,
                             }),
                         );
                     }
@@ -27608,7 +31890,7 @@ mod tests {
                     let s1 = (board_idx as usize * 7 + w * 2 + 1) % NUM_SPELLS;
                     cold.hands[0][s0] = 1;
                     cold.hands[0][s1] = 1;
-                    cold.offered = Some((
+                    cold.offered = Some(OfferPool::from_pair(
                         SpellId::from_u8(s0 as u8).unwrap(),
                         SpellId::from_u8(s1 as u8).unwrap(),
                     ));
@@ -27764,7 +32046,7 @@ mod tests {
                         let s1 = (b * 5 + w * 2 + 1) % NUM_SPELLS;
                         cold.hands[0][s0] = 1;
                         cold.hands[0][s1] = 1;
-                        cold.offered = Some((
+                        cold.offered = Some(OfferPool::from_pair(
                         SpellId::from_u8(s0 as u8).unwrap(),
                         SpellId::from_u8(s1 as u8).unwrap(),
                     ));
@@ -28425,6 +32707,7 @@ mod tests {
             slots: NET_SLOTS_ARB_K104,
             n_scalars: N_GLOBAL_SCALARS_S50,
             arb: Some(arb),
+            want_pool_h128: false,
         };
         let (t2, _t2_out, split_map) =
             split_independent_mixed_batch(&mut b).expect("independent mixed batch must split");
@@ -28495,6 +32778,7 @@ mod tests {
         let combined = Outs {
             v1: vec![0.42, -0.17],
             h: vec![tr_out.clone()],
+            pool_h128: Vec::new(),
             logit: vec![1.1, -0.3, 2.5],
             value: vec![0.2, 0.8, -0.4],
             kid_lv: Vec::new(),
@@ -29037,6 +33321,7 @@ mod tests {
             slots: NET_SLOTS_ARB_K104,
             n_scalars: ns,
             arb: Some(arb),
+            want_pool_h128: false,
         };
 
         let (t2, _t2_out, split_map) =
@@ -29154,6 +33439,7 @@ mod tests {
             slots: NET_SLOTS,
             n_scalars: N_SCALARS,
             arb: None,
+            want_pool_h128: false,
         };
         let (c_t2, _c_t2_out, c_map) =
             split_independent_mixed_batch(&mut classic).expect("classic batch must partial-split");
@@ -29197,6 +33483,7 @@ mod tests {
             let combined = Outs {
                 v1: vec![0.15, -0.25, 0.85],
                 h: vec![tr0.clone(), tr1.clone()],
+                pool_h128: Vec::new(),
                 logit: if compact_lv { Vec::new() } else { logits_all.clone() },
                 value: if compact_lv { Vec::new() } else { values_all.clone() },
                 kid_lv: if compact_lv {
@@ -29216,6 +33503,7 @@ mod tests {
             let o_t1 = Outs {
                 v1: combined.v1.clone(),
                 h: combined.h.clone(),
+                pool_h128: Vec::new(),
                 logit: if compact_lv { Vec::new() } else { o1_logits.clone() },
                 value: if compact_lv { Vec::new() } else { o1_values.clone() },
                 kid_lv: if compact_lv {
@@ -29577,6 +33865,7 @@ mod exile_tests {
             arb_folded: false,
             arb_compact: false,
             t1_split_world: false,
+            t1_split_global: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -29587,6 +33876,10 @@ mod exile_tests {
             cache: None,
             t1_val_cache: None,
             pub_board_cache: None,
+            ep: "cpu".to_string(),
+            fp16: false,
+            gen_core: None,
+            board_ebm: None,
         };
         let eval_47 = OrtLatticeEval {
             queue: Arc::new(Queue::default()),
@@ -29599,6 +33892,7 @@ mod exile_tests {
             arb_folded: false,
             arb_compact: false,
             t1_split_world: false,
+            t1_split_global: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -29609,6 +33903,10 @@ mod exile_tests {
             cache: None,
             t1_val_cache: None,
             pub_board_cache: None,
+            ep: "cpu".to_string(),
+            fp16: false,
+            gen_core: None,
+            board_ebm: None,
         };
         assert_eq!(eval_46.lv_slots(), 46);
         assert_eq!(eval_47.lv_slots(), 47);
@@ -30706,5 +35004,1708 @@ mod w38_t3_ort_tests {
             "[w38_t3_ort_lru] 8 roots x {iters}: content_hash={old_us}us ptr_fast_path={new_us}us ({:.2}x)",
             old_us as f64 / new_us.max(1) as f64,
         );
+    }
+}
+
+#[cfg(test)]
+mod generaling_ort_tests {
+    use super::{
+        active_gen_ctx_pair_f16, arb_pub_board_fp_with, board_ebm_profile_str,
+        extract_arb_t2_sub_batch, extract_global_scal_row, gen_core_profile_str, mix_ctx_fp,
+        parse_model_meta, set_gen_ctx_pair_tl, set_gen_ctx_tl, split_independent_mixed_batch,
+        t1_world_slab_layout_ext, t2_slab_layout_sg, t2e_slab_layout_ext,
+        tier1_world_head_profile_str_ext, tier2_energy_profile_str_ext,
+        tier2_profile_str_arb_compact_ext, trt_arch_sig_ext, trt_arch_sig_sg,
+        trt_cache_name_ext, trt_cache_name_sg, ut0_pack_len_for, ArbBatch, ArbTurnMeta, Batch,
+        BoardEbmEvalIn, BoardPropIn, GenCoreGroupIn, OrtLatticeEval, PubBoardCache, PubBoardEntry,
+        SplitT2Map, T0Cache, T0Key, T0Out, T1ValCache, T2Cache, TrtModelRole, TrunkSrc, CELLS,
+        CG_CALLS, D_UNIT_SPELLS, D_UNIT_SPELLS_FULL, EBM_NUM_INC_BINS, EBM_NUM_M_BINS,
+        EBM_NUM_REB_BINS, EBM_NUM_REGIMES, GEN_B_MAX, GEN_CAND_DELTA_DIM, GEN_CG_STATS,
+        GEN_CTX_DIM, GEN_D_EMB, GEN_MAX_TECHLINE, GEN_SCAL_DIM, GEN_TECH_SLOT_DIM,
+        GLOBAL_RSCAL_IDX, GLOBAL_SCAL_DIM, MAX_ROSTER_SLOTS, POOL_H128_DIM, RDUR_LEN, RSPELL_LEN,
+        SLAB_ALIGN, T0_CACHE_CAP, T0_CACHE_SHARDS, T0_CTX_DIM, T0_SLOT_DIM,
+    };
+    use crate::game::MinionsState;
+    use crate::lattice::{ExpandOut, ExpandReq, LatticeEval};
+    use crate::lview::{
+        arb_node_inputs, arb_turn_inputs, necro_vecs_of_20, net_slot_for, precompute_arb_base,
+        roster_static_of_20, roster_tbl_of_20, NET_SLOTS_ARB_K104, N_GLOBAL_SCALARS_S50,
+    };
+    use crate::map::{generate_random_map, N as MAPN};
+    use crate::ort_net::build as build_ort;
+    use crate::spells::{NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS};
+    use crate::steps::{Stage, StepState};
+    use crate::units::{sample_roster, RosterKind, NECRO_BASIC, NECRO_DEADLY};
+    use half::f16;
+    use ort::inputs as ort_inputs;
+    use ort::value::TensorRef;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+    use serde_json::{from_str as json_from_str, json, to_vec as json_to_vec, Value as JsonValue};
+    use std::env::{temp_dir, var as env_var};
+    use std::fs::{create_dir_all, read_to_string, remove_dir_all, write as write_file};
+    use std::path::Path;
+    use std::process::{id as process_id, Command};
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::Arc;
+    use std::thread::scope;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_test_board_state(seed: u64) -> MinionsState {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let (roster, avail) = sample_roster(&mut rng, RosterKind::TechlineVar);
+        let (gy, water) = generate_random_map(&mut rng, true);
+        let mut s = MinionsState::with_map_and_bid(3, gy, water)
+            .with_roster(roster, avail)
+            .with_necros([NECRO_DEADLY, NECRO_BASIC])
+            .with_spells_wave6(seed ^ 0x5EED_CAFE);
+        s.turn = 4;
+        s.turn_cap = 50;
+        s.points_to_win = 3;
+        s.scores = [0, 0];
+        s.money = [0, 0];
+        s.spawn_locked = false;
+        if let Some(ref mut sp) = s.spells {
+            let cold = sp.cold_mut();
+            cold.hands[0] = [0; NUM_SPELLS];
+            cold.hands[0][1] = 1;
+            cold.hands[0][5] = 1;
+        }
+        s.prime_nw_hist();
+        s
+    }
+
+    #[test]
+    fn split_global_pub_board_cache_key_invariance_and_sensitivity() {
+        let base = make_test_board_state(0xA1B2_C3D4);
+        let pre_base = precompute_arb_base(&base);
+        let ns = N_GLOBAL_SCALARS_S50;
+        let fp_sg_base = arb_pub_board_fp_with(
+            base.roster.hash64,
+            base.avail,
+            base.necros,
+            &pre_base.turn,
+            ns,
+            true,
+        );
+        let fp_leg_base = arb_pub_board_fp_with(
+            base.roster.hash64,
+            base.avail,
+            base.necros,
+            &pre_base.turn,
+            ns,
+            false,
+        );
+        assert_ne!(
+            fp_sg_base, fp_leg_base,
+            "split-global and legacy pub_board_fp domains must be disjoint"
+        );
+
+        // 1. Invariance across non-dyadic money ([0,0] vs [17,4], [31,19], [5,28]),
+        //    scores, points_to_win, turns_left, and private spell hand identity (same hand size).
+        let variants: [([u16; 2], [u8; 2], u8, u16, u16); 6] = [
+            ([0, 0], [0, 0], 3, 4, 50),
+            ([17, 4], [0, 0], 3, 4, 50),
+            ([31, 19], [2, 1], 3, 4, 50),
+            ([5, 28], [0, 2], 5, 12, 80),
+            ([13, 27], [1, 0], 2, 20, 40),
+            ([9, 3], [0, 0], 1, 1, 60),
+        ];
+        for (idx, &(money, scores, ptw, turn, turn_cap)) in variants.iter().enumerate() {
+            let mut v = base.clone();
+            v.money = money;
+            v.scores = scores;
+            v.points_to_win = ptw;
+            v.turn = turn;
+            v.turn_cap = turn_cap;
+            // Also vary private hand_b cards (keeping total hand size == 2 so rscal[45] is unchanged).
+            if let Some(ref mut sp) = v.spells {
+                let cold = sp.cold_mut();
+                cold.hands[0] = [0; NUM_SPELLS];
+                cold.hands[0][(idx * 7 + 1) % NUM_SPELLS] = 1;
+                cold.hands[0][(idx * 7 + 5) % NUM_SPELLS] += 1;
+            }
+            let pre_v = precompute_arb_base(&v);
+            let fp_sg = arb_pub_board_fp_with(
+                v.roster.hash64,
+                v.avail,
+                v.necros,
+                &pre_v.turn,
+                ns,
+                true,
+            );
+            assert_eq!(
+                fp_sg, fp_sg_base,
+                "split-global pub_board_fp must be invariant on variant {idx} (money={money:?}, scores={scores:?}, ptw={ptw}, turn={turn}/{turn_cap})"
+            );
+            if idx > 0 {
+                let fp_leg = arb_pub_board_fp_with(
+                    v.roster.hash64,
+                    v.avail,
+                    v.necros,
+                    &pre_v.turn,
+                    ns,
+                    false,
+                );
+                assert_ne!(
+                    fp_leg, fp_leg_base,
+                    "legacy pub_board_fp must still depend on money/scores/turns_left (variant {idx})"
+                );
+            }
+            let gs = extract_global_scal_row(&pre_v.turn.rscal[..ns]);
+            for (k, &ri) in GLOBAL_RSCAL_IDX.iter().enumerate() {
+                assert_eq!(gs[k].to_bits(), pre_v.turn.rscal[ri].to_bits());
+            }
+        }
+
+        // 2. Sensitivity: mutating ANY board-local input MUST change `arb_pub_board_fp_with(..., true)`.
+        let mut t_board = pre_base.turn.clone();
+        t_board.rboard[0] ^= 1;
+        assert_ne!(
+            arb_pub_board_fp_with(base.roster.hash64, base.avail, base.necros, &t_board, ns, true),
+            fp_sg_base
+        );
+
+        let mut t_terr = pre_base.turn.clone();
+        t_terr.rterr[0] ^= 1;
+        assert_ne!(
+            arb_pub_board_fp_with(base.roster.hash64, base.avail, base.necros, &t_terr, ns, true),
+            fp_sg_base
+        );
+
+        let mut t_reinf = pre_base.turn.clone();
+        t_reinf.rreinf[0][0] = t_reinf.rreinf[0][0].wrapping_add(1);
+        assert_ne!(
+            arb_pub_board_fp_with(base.roster.hash64, base.avail, base.necros, &t_reinf, ns, true),
+            fp_sg_base
+        );
+
+        let mut t_dur = pre_base.turn.clone();
+        t_dur.rdur[0][0] ^= 1;
+        assert_ne!(
+            arb_pub_board_fp_with(base.roster.hash64, base.avail, base.necros, &t_dur, ns, true),
+            fp_sg_base
+        );
+
+        let mut t_nw = pre_base.turn.clone();
+        t_nw.rscal[5] += 0.05; // +1 board net-worth unit without money change
+        assert_ne!(
+            arb_pub_board_fp_with(base.roster.hash64, base.avail, base.necros, &t_nw, ns, true),
+            fp_sg_base
+        );
+
+        let mut t_spawn = pre_base.turn.clone();
+        t_spawn.rscal[12] = 1.0 - t_spawn.rscal[12];
+        assert_ne!(
+            arb_pub_board_fp_with(base.roster.hash64, base.avail, base.necros, &t_spawn, ns, true),
+            fp_sg_base
+        );
+
+        let mut t_mana = pre_base.turn.clone();
+        t_mana.rscal[40] += 0.2;
+        assert_ne!(
+            arb_pub_board_fp_with(base.roster.hash64, base.avail, base.necros, &t_mana, ns, true),
+            fp_sg_base
+        );
+
+        assert_ne!(
+            arb_pub_board_fp_with(
+                base.roster.hash64 ^ 1,
+                base.avail,
+                base.necros,
+                &pre_base.turn,
+                ns,
+                true
+            ),
+            fp_sg_base
+        );
+        assert_ne!(
+            arb_pub_board_fp_with(
+                base.roster.hash64,
+                [base.avail[0] ^ 1, base.avail[1]],
+                base.necros,
+                &pre_base.turn,
+                ns,
+                true
+            ),
+            fp_sg_base
+        );
+        assert_ne!(
+            arb_pub_board_fp_with(
+                base.roster.hash64,
+                base.avail,
+                [NECRO_BASIC, NECRO_BASIC],
+                &pre_base.turn,
+                ns,
+                true
+            ),
+            fp_sg_base
+        );
+    }
+
+    #[test]
+    fn split_global_ctx_cache_key_isolation_and_tls_guard() {
+        let ctx_a = [0.0f32; GEN_CTX_DIM];
+        let mut ctx_b = [0.0f32; GEN_CTX_DIM];
+        ctx_b[0] = 0.25;
+        ctx_b[64] = -0.5;
+        ctx_b[127] = 0.75;
+        let mut ctx_a_f16 = [f16::ZERO; GEN_CTX_DIM];
+        let mut ctx_b_f16 = [f16::ZERO; GEN_CTX_DIM];
+        for i in 0..GEN_CTX_DIM {
+            ctx_a_f16[i] = f16::from_f32(ctx_a[i]);
+            ctx_b_f16[i] = f16::from_f32(ctx_b[i]);
+        }
+
+        let base_t1_key = 0x1234_5678_9ABC_DEF0_FEDC_BA98_7654_3210u128;
+        let k1_a = mix_ctx_fp(base_t1_key, &ctx_a_f16);
+        let k1_b = mix_ctx_fp(base_t1_key, &ctx_b_f16);
+        assert_ne!(k1_a, k1_b, "distinct ctx_128 must produce distinct T1ValCache keys");
+
+        let t1_cache = T1ValCache::new(64);
+        t1_cache.put(k1_a, 0.42);
+        assert_eq!(t1_cache.get(k1_a), Some(0.42));
+        assert_eq!(
+            t1_cache.get(k1_b),
+            None,
+            "T1ValCache must miss on second ctx_128 for same board state"
+        );
+
+        let base_t2_key = 0xCAFE_BABE_DEAD_BEEF_0123_4567_89AB_CDEFu128;
+        let k2_a = mix_ctx_fp(base_t2_key, &ctx_a_f16);
+        let k2_b = mix_ctx_fp(base_t2_key, &ctx_b_f16);
+        assert_ne!(k2_a, k2_b, "distinct ctx_128 must produce distinct T2Cache keys");
+
+        let t2_cache = T2Cache::with_mb(1);
+        let sample_out = ExpandOut {
+            logits: vec![0.4, -0.2],
+            values: vec![0.1, 0.2],
+            value: 0.35,
+            energy: -0.5,
+            trunk: None,
+        };
+        t2_cache.put(k2_a, &sample_out, 0.0);
+        assert!(t2_cache.get(k2_a, 0.0).is_some());
+        assert!(
+            t2_cache.get(k2_b, 0.0).is_none(),
+            "T2Cache must miss on second ctx_128 for same board state"
+        );
+
+        // PubBoardCache stores `pool_h128` and rejects non-finite `pool_h128`.
+        let pub_cache = PubBoardCache::with_gen_cap(4);
+        let good = Arc::new(PubBoardEntry {
+            h: vec![f16::from_f32(0.5); 4 * 100].into(),
+            r_bias: vec![0.1; 4].into_boxed_slice(),
+            pool_h128: Some(vec![f16::from_f32(-0.25); POOL_H128_DIM].into_boxed_slice()),
+        });
+        assert!(pub_cache.put(42, Arc::clone(&good)));
+        let hit = pub_cache.get(42).expect("pub cache hit");
+        assert_eq!(hit.pool_h128.as_deref().unwrap().len(), POOL_H128_DIM);
+        let bad_pool = Arc::new(PubBoardEntry {
+            h: vec![f16::from_f32(0.5); 4 * 100].into(),
+            r_bias: vec![0.1; 4].into_boxed_slice(),
+            pool_h128: Some(vec![f16::NAN; POOL_H128_DIM].into_boxed_slice()),
+        });
+        assert!(!pub_cache.put(43, bad_pool));
+        assert!(pub_cache.get(43).is_none());
+
+        // TLS ctx pair setter indexes by `usize::from(state.flipped)` (`0` = side 0, `1` = side 1).
+        let s0_raw = make_test_board_state(0x3344_5566);
+        let mut s1_raw = s0_raw.clone();
+        s1_raw.side = 1;
+        let st_side0 = StepState::begin(&s0_raw, 7001);
+        let st_side1 = StepState::begin(&s1_raw, 7002);
+        assert!(!st_side0.flipped);
+        assert!(st_side1.flipped);
+        set_gen_ctx_pair_tl(Some([ctx_a, ctx_b]));
+        let pair_got = active_gen_ctx_pair_f16();
+        assert_eq!(pair_got[usize::from(st_side0.flipped)], ctx_a_f16);
+        assert_eq!(pair_got[usize::from(st_side1.flipped)], ctx_b_f16);
+        assert_ne!(
+            mix_ctx_fp(base_t1_key, &pair_got[usize::from(st_side0.flipped)]),
+            mix_ctx_fp(base_t1_key, &pair_got[usize::from(st_side1.flipped)]),
+            "side-0 and opponent-to-move rows must select distinct pair contexts and cache keys"
+        );
+        // Symmetric single-ctx helper sets both sides identically and clears cleanly.
+        set_gen_ctx_tl(Some(ctx_b));
+        let sym_got = active_gen_ctx_pair_f16();
+        assert_eq!(sym_got[0], ctx_b_f16);
+        assert_eq!(sym_got[1], ctx_b_f16);
+        set_gen_ctx_pair_tl(None);
+        assert_eq!(active_gen_ctx_pair_f16(), [[f16::ZERO; GEN_CTX_DIM]; 2]);
+    }
+
+    #[test]
+    fn t0_cache_sharded_16k_and_stats() {
+        assert_eq!(T0_CACHE_CAP, 16_384);
+        assert_eq!(T0_CACHE_SHARDS, 16);
+        let mut rng = ChaCha8Rng::seed_from_u64(0x7070_1638);
+        let mut seen_shards = [false; T0_CACHE_SHARDS];
+        for i in 0u32..256 {
+            let (roster, avail) = sample_roster(&mut rng, RosterKind::Random);
+            let k = T0Key {
+                roster,
+                avail_me: avail[0] ^ i,
+                avail_opp: avail[1].wrapping_add(i),
+                necro_me: NECRO_BASIC.def,
+                necro_opp: NECRO_DEADLY.def,
+            };
+            seen_shards[T0Cache::shard_idx(&k)] = true;
+        }
+        assert!(
+            seen_shards.iter().all(|&b| b),
+            "T0Cache keys should spread across all 16 shards"
+        );
+    }
+
+    #[test]
+    fn generaling_trt_roles_profiles_slabs_and_meta() {
+        assert_eq!(TrtModelRole::from_onnx_name("gen_core.onnx"), TrtModelRole::GenCore);
+        assert_eq!(TrtModelRole::from_onnx_name("board_ebm.onnx"), TrtModelRole::BoardEbm);
+        assert_eq!(TrtModelRole::GenCore.tag(), "gencore");
+        assert_eq!(TrtModelRole::BoardEbm.tag(), "boardebm");
+
+        // Legacy non-split-global cache names & arch sigs must remain 100% bit-identical.
+        let legacy_name = trt_cache_name_ext(
+            "tier1_world_head_st_u256_b256",
+            25,
+            N_GLOBAL_SCALARS_S50,
+            NET_SLOTS_ARB_K104,
+            true,
+            true,
+            true,
+            48,
+            D_UNIT_SPELLS,
+        );
+        let sg_off_name = trt_cache_name_sg(legacy_name.clone(), false);
+        let sg_on_name = trt_cache_name_sg(legacy_name.clone(), true);
+        assert_eq!(legacy_name, sg_off_name);
+        assert_ne!(sg_off_name, sg_on_name);
+        assert!(sg_on_name.ends_with("_sg2.trt_cache"));
+        assert!(!sg_off_name.contains("_sg"));
+        let base_sig = trt_arch_sig_ext(25, 50, 104, true, true, true, 48, D_UNIT_SPELLS, false);
+        let sig_off = trt_arch_sig_sg(base_sig.clone(), false);
+        let sig_on = trt_arch_sig_sg(base_sig, true);
+        assert_ne!(sig_off, sig_on);
+        assert!(sig_on.ends_with("_sg2"));
+
+        // Profile strings include global_scal / ctx_128 ONLY when split_global == true.
+        let pw_off = tier1_world_head_profile_str_ext(16, 32, 48, false);
+        let pw_on = tier1_world_head_profile_str_ext(16, 32, 48, true);
+        assert!(!pw_off.contains("global_scal") && !pw_off.contains("ctx_128"));
+        assert!(pw_on.contains("global_scal:32x8") && pw_on.contains("ctx_128:32x128"));
+
+        let p2_off = tier2_profile_str_arb_compact_ext(32, 256, 16, 48, 50, D_UNIT_SPELLS, false);
+        let p2_on = tier2_profile_str_arb_compact_ext(32, 256, 16, 48, 50, D_UNIT_SPELLS, true);
+        assert!(!p2_off.contains("global_scal") && !p2_off.contains("ctx_128"));
+        assert!(p2_on.contains("global_scal:32x8") && p2_on.contains("ctx_128:32x128"));
+
+        let pe_off = tier2_energy_profile_str_ext(32, 16, 48, 50, D_UNIT_SPELLS, false);
+        let pe_on = tier2_energy_profile_str_ext(32, 16, 48, 50, D_UNIT_SPELLS, true);
+        assert!(!pe_off.contains("global_scal") && !pe_off.contains("ctx_128"));
+        assert!(pe_on.contains("global_scal:32x8") && pe_on.contains("ctx_128:32x128"));
+
+        let pg = gen_core_profile_str(16, 256);
+        assert!(
+            pg.contains("tech_slots:16x24x28")
+                && pg.contains("cand_delta:256x36")
+                && pg.contains("z_override:16x5x64")
+                && pg.contains("use_z_override:16x5x1")
+        );
+        let pb = board_ebm_profile_str(32, 256);
+        assert!(pb.contains("z_b_prop:32x64") && pb.contains("c_b:256x3"));
+
+        // 256B slab alignment for split-global slabs.
+        let (ow, in_w, out_w) = t1_world_slab_layout_ext(32, true);
+        assert_eq!(ow.global_scal % SLAB_ALIGN, 0);
+        assert_eq!(ow.ctx_128 % SLAB_ALIGN, 0);
+        assert_eq!(in_w % SLAB_ALIGN, 0);
+        assert_eq!(out_w % SLAB_ALIGN, 0);
+
+        let (o2, in_2, out_2) = t2_slab_layout_sg(32, 256, 50, true, true, true, true, true);
+        assert_eq!(o2.global_scal % SLAB_ALIGN, 0);
+        assert_eq!(o2.ctx_128 % SLAB_ALIGN, 0);
+        assert!(o2.ctx_128 < o2.k_pack, "k_pack must remain LAST in T2 in_slab");
+        assert_eq!(in_2 % SLAB_ALIGN, 0);
+        assert_eq!(out_2 % SLAB_ALIGN, 0);
+
+        let (oe, in_e, out_e) = t2e_slab_layout_ext(32, 50, true);
+        assert_eq!(oe.global_scal % SLAB_ALIGN, 0);
+        assert_eq!(oe.ctx_128 % SLAB_ALIGN, 0);
+        assert_eq!(in_e % SLAB_ALIGN, 0);
+        assert_eq!(out_e % SLAB_ALIGN, 0);
+
+        // parse_model_meta auto-detects `t1_split_global: true`.
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = temp_dir().join(format!("lattice_ort_sg_meta_{}_{stamp}", process_id()));
+        create_dir_all(&dir).unwrap();
+        write_file(
+            dir.join("lattice.json"),
+            r#"{"c_trunk":128,"trunk_gather":true,"arb_roster":true,"arb_folded":true,"arb_compact":true,"split_ehead":true,"t1_split_world":true,"t1_split_global":true,"c_hs":48,"d_unit":20,"n_global_scalars":50,"per_side_necro":true,"lv_slots":104}"#,
+        )
+        .unwrap();
+        write_file(dir.join("tier2_energy.onnx"), b"stub").unwrap();
+        let meta = parse_model_meta(&dir).unwrap();
+        assert!(meta.t1_split_world && meta.t1_split_global && meta.has_t2_energy);
+        let _ = remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_global_t2_gscal_and_ctx_batch_routing() {
+        let ns = N_GLOBAL_SCALARS_S50;
+        let t0 = Arc::new(T0Out {
+            ctx: [0.0; T0_CTX_DIM],
+            slot: [[0.0; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
+            rtbl_flat: Box::new([]),
+            rnecro_flat: Box::new([]),
+            folded: None,
+        });
+        let meta = Arc::new(ArbTurnMeta {
+            unfolded: None,
+            t0,
+            roster_hash64: 0x1234,
+            avail: [0, 0],
+            necros: [NECRO_BASIC, NECRO_BASIC],
+        });
+        let dummy_trunk: Arc<[f16]> = vec![f16::ZERO; 4].into();
+
+        let mk_gscal = |row: usize| -> [f32; GLOBAL_SCAL_DIM] {
+            let mut out = [0.0f32; GLOBAL_SCAL_DIM];
+            for (j, x) in out.iter_mut().enumerate() {
+                *x = (row as f32) * 10.0 + (j as f32) * 0.25;
+            }
+            out
+        };
+        let mk_ctx = |row: usize| -> [f16; GEN_CTX_DIM] {
+            let mut out = [f16::ZERO; GEN_CTX_DIM];
+            for (j, x) in out.iter_mut().enumerate() {
+                *x = f16::from_f32((row as f32) * 0.5 + (j as f32) * 0.01);
+            }
+            out
+        };
+
+        let mut arb = ArbBatch::default();
+        let mut batch = Batch {
+            n1: 1,
+            n_scalars: ns,
+            slots: NET_SLOTS_ARB_K104,
+            ..Batch::default()
+        };
+        for r in 0..3 {
+            batch.trunk.push(if r == 1 {
+                TrunkSrc::Row(0)
+            } else {
+                TrunkSrc::Given(Arc::clone(&dummy_trunk))
+            });
+            batch.kids_len.push(if r == 2 { 0 } else { 1 });
+            arb.turn_meta.push(Arc::clone(&meta));
+            arb.nfinal.extend(vec![r as u8; CELLS]);
+            arb.nflags.extend(vec![r as u8; CELLS]);
+            arb.nreinf.extend(vec![r as u8; MAX_ROSTER_SLOTS * 2]);
+            arb.nspell.extend(vec![r as u8; RSPELL_LEN]);
+            arb.ndur.extend(vec![r as u8; RDUR_LEN]);
+            arb.nscal_f16.extend(vec![f16::from_f32(r as f32); ns]);
+            arb.t2_global_scal.extend_from_slice(&mk_gscal(r));
+            arb.t2_ctx_128.extend_from_slice(&mk_ctx(r));
+        }
+
+        // 1. Sub-batch extraction for mixed energy/expand rows keeps exact per-row global_scal & ctx_128.
+        let sub = extract_arb_t2_sub_batch(&batch, &arb, &[2, 0], false);
+        let sub_arb = sub.arb.as_ref().expect("sub arb");
+        assert_eq!(&sub_arb.t2_global_scal[..GLOBAL_SCAL_DIM], &mk_gscal(2));
+        assert_eq!(&sub_arb.t2_global_scal[GLOBAL_SCAL_DIM..], &mk_gscal(0));
+        assert_eq!(&sub_arb.t2_ctx_128[..GEN_CTX_DIM], &mk_ctx(2));
+        assert_eq!(&sub_arb.t2_ctx_128[GEN_CTX_DIM..], &mk_ctx(0));
+
+        // 2. Partial mixed-batch split routes Given rows [0, 2] to `t2` and keeps Row(0) row [1] in `batch`.
+        batch.arb = Some(arb);
+        let (t2_batch, _out, map) =
+            split_independent_mixed_batch(&mut batch).expect("partial split");
+        assert_eq!(map, SplitT2Map::Partial(vec![true, false, true]));
+        let t2_arb = t2_batch.arb.as_ref().expect("t2 arb");
+        assert_eq!(&t2_arb.t2_global_scal[..GLOBAL_SCAL_DIM], &mk_gscal(0));
+        assert_eq!(&t2_arb.t2_global_scal[GLOBAL_SCAL_DIM..], &mk_gscal(2));
+        assert_eq!(&t2_arb.t2_ctx_128[..GEN_CTX_DIM], &mk_ctx(0));
+        assert_eq!(&t2_arb.t2_ctx_128[GEN_CTX_DIM..], &mk_ctx(2));
+        let keep_arb = batch.arb.as_ref().expect("kept arb");
+        assert_eq!(&keep_arb.t2_global_scal, &mk_gscal(1));
+        assert_eq!(&keep_arb.t2_ctx_128, &mk_ctx(1));
+    }
+
+    /// Mandatory offline CPU-ORT vs PyTorch parity gate (`#186.3`, `#187.2.4`, `#189.2`):
+    /// 1. End-to-end Rust `OrtLatticeEval` on `g0_split_global/` (`ctx_128 = None` / zeros) vs
+    ///    PyTorch `(t0, trunk, adapter, gen_bundle.post_film)` on non-trivial money/score positions
+    ///    (`money=[17, 4], scores=[2, 1]` and shared-trunk `money=[2, 14], scores=[0, 2]`, plus a
+    ///    mid-turn child whose `nscal[0]` differs from `root.rscal[0]`):
+    ///    - `< 1e-5` across `v1`, `t2_v2`, `t2_logits`, `t2_energy` vs FP16-IO-matched PyTorch
+    ///      (isolating any wiring/FiLM bug cleanly from the ONNX FP16 IO boundary);
+    ///    - large non-zero delta vs `film_gb = 0` proving `PostCacheFiLM(gscal, 0, 0)` is firing;
+    ///    - mid-turn child uses `r.root`'s turn-start `rscal`, NEVER mid-turn `nscal`.
+    /// 2. Direct Rust CPU-ORT vs golden `fixed_holdout` fixture (`parity_golden_in_graph_film.json`).
+    #[test]
+    fn split_global_cpu_ort_vs_pytorch_in_graph_film_parity() {
+        let repo_root = Path::new("/home/matir/playground");
+        let model_dir = repo_root.join("data/models/minions/board10_gen_v1/nets/g0_split_global");
+        let py_bin = repo_root.join("python/.venv/bin/python");
+        if !model_dir.join("gen.pt").exists()
+            || !model_dir.join("tier1_world_head.onnx").exists()
+            || !py_bin.exists()
+        {
+            return;
+        }
+
+        // Ensure non-generaling mode (`ctx_128 = None` -> zeros).
+        set_gen_ctx_pair_tl(None);
+        let cpu_eval = OrtLatticeEval::load_with_pub_cache(&model_dir, "cpu", false, 1, Some(None))
+            .expect("load g0_split_global CPU evaluator");
+        assert!(cpu_eval.t1_split_global());
+
+        // Build two states sharing ONE public board trunk with distinct non-trivial money/scores.
+        let mut state_hi = make_test_board_state(0x2026_1220);
+        state_hi.money = [17, 4];
+        state_hi.scores = [2, 1];
+        state_hi.turn_cap = 80;
+        let mut state_lo = state_hi.clone();
+        state_lo.money = [2, 14];
+        state_lo.scores = [0, 2];
+        state_lo.turn_cap = 35;
+
+        let mut root_hi = StepState::begin(&state_hi, 3001);
+        root_hi.ensure_turn_lists();
+        let mut root_lo = StepState::begin(&state_lo, 3002);
+        root_lo.ensure_turn_lists();
+
+        let slots_for = |st: &StepState| -> Vec<(u8, u8)> {
+            if matches!(
+                st.stage,
+                Stage::PostCombatBoard
+                    | Stage::CombatSpells
+                    | Stage::EndDurations
+                    | Stage::CardSettlement
+            ) {
+                st.spell_options()
+                    .into_iter()
+                    .take(6)
+                    .map(|(ch, c)| (c, ch))
+                    .collect()
+            } else {
+                let cell = match st.stage {
+                    Stage::Fates => st.enemies[st.idx],
+                    Stage::Moves | Stage::PickNecro => st.friends[st.idx],
+                    Stage::Spawns => st.spawn_cells[st.idx],
+                    _ => 0,
+                };
+                st.children().iter().take(6).map(|&ch| (cell, ch)).collect()
+            }
+        };
+
+        // Advance `root_hi` into a real mid-turn child where `nscal[0] != root_hi.rscal[0]` (money spent/rebated).
+        let ti_hi = arb_turn_inputs(&root_hi.base);
+        let ti_lo = arb_turn_inputs(&root_lo.base);
+        let mut node_mid = root_hi.clone();
+        let mut found_diff_nscal = false;
+        for _ in 0..48 {
+            if node_mid.is_terminal() {
+                break;
+            }
+            node_mid.ensure_turn_lists();
+            let ni = arb_node_inputs(&node_mid);
+            let cur_slots = slots_for(&node_mid);
+            if (ni.nscal[0] - ti_hi.rscal[0]).abs() > 0.05 && !cur_slots.is_empty() {
+                found_diff_nscal = true;
+                break;
+            }
+            let next = if matches!(
+                node_mid.stage,
+                Stage::PostCombatBoard
+                    | Stage::CombatSpells
+                    | Stage::EndDurations
+                    | Stage::CardSettlement
+            ) {
+                let opts = node_mid.spell_options();
+                let Some(&(ch, cell)) = opts
+                    .iter()
+                    .find(|&&(ch, _)| ch > 0 && ch != 255)
+                    .or_else(|| opts.first())
+                else {
+                    break;
+                };
+                node_mid.spell_child(ch, cell)
+            } else {
+                let chs = node_mid.children();
+                if chs.is_empty() {
+                    break;
+                }
+                // Prefer non-pass choices in Spawns to spend gold.
+                let pick = if node_mid.stage == Stage::Spawns {
+                    chs.iter().copied().find(|&c| c > 0).unwrap_or(chs[0])
+                } else {
+                    chs[0]
+                };
+                node_mid.child(pick)
+            };
+            if next.is_terminal() {
+                break;
+            }
+            let mut next_chk = next.clone();
+            next_chk.ensure_turn_lists();
+            if slots_for(&next_chk).is_empty() {
+                break;
+            }
+            node_mid = next_chk;
+        }
+        node_mid.ensure_turn_lists();
+
+        let slots_hi = slots_for(&root_hi);
+        let slots_lo = slots_for(&root_lo);
+        let slots_mid = slots_for(&node_mid);
+        assert!(
+            !slots_hi.is_empty() && !slots_lo.is_empty() && !slots_mid.is_empty(),
+            "empty slots: hi={} lo={} mid={} (stage={:?})",
+            slots_hi.len(),
+            slots_lo.len(),
+            slots_mid.len(),
+            node_mid.stage
+        );
+
+        let (_, v_outs) = cpu_eval.both(&[], &[&root_hi, &root_lo]).unwrap();
+        let tr_hi = v_outs[0].trunk.clone();
+        let tr_lo = v_outs[1].trunk.clone();
+        let reqs = [
+            ExpandReq {
+                root: &root_hi,
+                node: &root_hi,
+                slots: &slots_hi,
+                trunk: tr_hi.clone(),
+            },
+            ExpandReq {
+                root: &root_hi,
+                node: &root_hi,
+                slots: &[],
+                trunk: tr_hi.clone(),
+            },
+            ExpandReq {
+                root: &root_hi,
+                node: &node_mid,
+                slots: &slots_mid,
+                trunk: tr_hi.clone(),
+            },
+            ExpandReq {
+                root: &root_hi,
+                node: &node_mid,
+                slots: &[],
+                trunk: tr_hi,
+            },
+            ExpandReq {
+                root: &root_lo,
+                node: &root_lo,
+                slots: &slots_lo,
+                trunk: tr_lo.clone(),
+            },
+            ExpandReq {
+                root: &root_lo,
+                node: &root_lo,
+                slots: &[],
+                trunk: tr_lo,
+            },
+        ];
+        let (t2_outs, _) = cpu_eval.both(&reqs, &[]).unwrap();
+
+        let enc_slots = |stage: Stage, slots: &[(u8, u8)]| -> Vec<i32> {
+            slots
+                .iter()
+                .map(|&(cell, ch)| {
+                    let sl = net_slot_for(NET_SLOTS_ARB_K104, stage, ch) as i32;
+                    (sl << 7) | (cell as i32)
+                })
+                .collect()
+        };
+        let rstat = roster_static_of_20(
+            root_hi.base.roster,
+            root_hi.base.avail[0],
+            root_hi.base.avail[1],
+        );
+        let rtbl = roster_tbl_of_20(root_hi.base.roster);
+        let rnecro = necro_vecs_of_20(&root_hi.base);
+        let ni_hi = arb_node_inputs(&root_hi);
+        let ni_mid = arb_node_inputs(&node_mid);
+        let ni_lo = arb_node_inputs(&root_lo);
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let td = temp_dir().join(format!("lattice_ort_sg_pt_parity_{}_{stamp}", process_id()));
+        create_dir_all(&td).unwrap();
+        let req_path = td.join("inputs.json");
+        let ref_path = td.join("ref.json");
+        let payload = json!({
+            "rstat": rstat.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+            "rtbl": rtbl.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+            "rnecro": rnecro.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+            "rboard": ti_hi.rboard.to_vec(),
+            "rterr": ti_hi.rterr.to_vec(),
+            "rreinf": ti_hi.rreinf.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+            "rdur": ti_hi.rdur.iter().map(|c| c.to_vec()).collect::<Vec<_>>(),
+            "roots": [
+                {
+                    "rscal": ti_hi.rscal[..N_GLOBAL_SCALARS_S50].to_vec(),
+                    "rspell": ti_hi.rspell.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "global_scal": extract_global_scal_row(&ti_hi.rscal).to_vec(),
+                },
+                {
+                    "rscal": ti_lo.rscal[..N_GLOBAL_SCALARS_S50].to_vec(),
+                    "rspell": ti_lo.rspell.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "global_scal": extract_global_scal_row(&ti_lo.rscal).to_vec(),
+                },
+            ],
+            "nodes": [
+                {
+                    "root_idx": 0,
+                    "nfinal": ni_hi.nfinal.to_vec(),
+                    "nflags": ni_hi.nflags.to_vec(),
+                    "nreinf": ni_hi.nreinf.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "nscal": ni_hi.nscal[..N_GLOBAL_SCALARS_S50].to_vec(),
+                    "nspell": ni_hi.nspell.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "ndur": ni_hi.ndur.iter().map(|c| c.to_vec()).collect::<Vec<_>>(),
+                    "k_pack": enc_slots(root_hi.stage, &slots_hi),
+                },
+                {
+                    "root_idx": 0,
+                    "nfinal": ni_mid.nfinal.to_vec(),
+                    "nflags": ni_mid.nflags.to_vec(),
+                    "nreinf": ni_mid.nreinf.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "nscal": ni_mid.nscal[..N_GLOBAL_SCALARS_S50].to_vec(),
+                    "nspell": ni_mid.nspell.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "ndur": ni_mid.ndur.iter().map(|c| c.to_vec()).collect::<Vec<_>>(),
+                    "k_pack": enc_slots(node_mid.stage, &slots_mid),
+                },
+                {
+                    "root_idx": 1,
+                    "nfinal": ni_lo.nfinal.to_vec(),
+                    "nflags": ni_lo.nflags.to_vec(),
+                    "nreinf": ni_lo.nreinf.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "nscal": ni_lo.nscal[..N_GLOBAL_SCALARS_S50].to_vec(),
+                    "nspell": ni_lo.nspell.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "ndur": ni_lo.ndur.iter().map(|c| c.to_vec()).collect::<Vec<_>>(),
+                    "k_pack": enc_slots(root_lo.stage, &slots_lo),
+                },
+            ]
+        });
+        write_file(&req_path, json_to_vec(&payload).unwrap()).unwrap();
+
+        let py_script = r#"
+import json, os, sys
+os.environ["MINIONS_N"] = "10"
+import torch
+sys.path.insert(0, os.path.join(sys.argv[1], "python"))
+import minions_lattice_learner as L
+import minions_generaling_nets as G
+import upgrade_to_generaling as U
+
+model_dir = sys.argv[2]
+with open(sys.argv[3]) as f:
+    inp = json.load(f)
+dev = torch.device("cpu")
+t0, net1, trunk, t2, _, _, cfg = U.load_spell_checkpoint(model_dir)
+pos_value = not bool(cfg["t1_node"])
+gen_bundle = G.GeneralingBundle(ch_t2=int(t2.ch), trunk_ch=int(net1.ch), spell_enc_init=t2.spell_enc).to(dev)
+gen_bundle.load_state_dict(torch.load(os.path.join(model_dir, "gen.pt"), map_location=dev, weights_only=False), strict=True)
+gen_bundle.eval()
+post_film = gen_bundle.post_film
+
+with torch.no_grad():
+    f_w = L.fold_t2_arb_weights(t2)
+    t0_exp = L.T0ExportFolded(t0, t2, folded=f_w).to(dev).eval()
+    b_exp_fp16 = G.SplitGlobalTier1BoardExport(trunk, t2, folded=f_w, fp16_out=True).to(dev).eval()
+    w_exp_fp16 = G.SplitGlobalTier1WorldHeadExport(t2, post_film, pos_value=pos_value, folded=f_w, fp16_io=True).to(dev).eval()
+    t2_exp_fp16 = G.SplitGlobalTier2Export(t2, post_film, folded=f_w, fp16_io=True).to(dev).eval()
+    t2e_exp_fp16 = G.SplitGlobalTier2EnergyExport(t2, post_film, folded=f_w, fp16_io=True).to(dev).eval()
+
+    zero_film = G.PostCacheFiLM(ch=t2.ch, dim_post=G.FILM_IN_DIM).to(dev).eval()
+    for p in zero_film.parameters():
+        p.zero_()
+    w_exp_nofilm = G.SplitGlobalTier1WorldHeadExport(t2, zero_film, pos_value=pos_value, folded=f_w, fp16_io=True).to(dev).eval()
+    t2_exp_nofilm = G.SplitGlobalTier2Export(t2, zero_film, folded=f_w, fp16_io=True).to(dev).eval()
+    t2e_exp_nofilm = G.SplitGlobalTier2EnergyExport(t2, zero_film, folded=f_w, fp16_io=True).to(dev).eval()
+
+    rstat = torch.tensor([inp["rstat"]], dtype=torch.float32)
+    rtbl = torch.tensor([inp["rtbl"]], dtype=torch.float32)
+    rnecro = torch.tensor([inp["rnecro"]], dtype=torch.float32)
+    rboard = torch.tensor([inp["rboard"]], dtype=torch.int32)
+    rterr = torch.tensor([inp["rterr"]], dtype=torch.int32)
+    rreinf = torch.tensor([inp["rreinf"]], dtype=torch.float32)
+    rdur = torch.tensor([inp["rdur"]], dtype=torch.uint8)
+    rscal0 = torch.tensor([inp["roots"][0]["rscal"]], dtype=torch.float32)
+
+    t0_ctx, _, r_f48, r_r48, r_t16, r_sfc, r_sb = t0_exp(rstat, rnecro)
+    ut0_pack = L.pack_ut0_tensors(r_f48, r_r48, r_t16, r_sfc, r_sb).half()
+    h_pub, r_bias_local, _ = b_exp_fp16(rboard, rterr, rscal0, rreinf, rtbl, t0_ctx, rnecro, rdur)
+
+    rspell = torch.tensor([r["rspell"] for r in inp["roots"]], dtype=torch.uint8)
+    gscal_roots = torch.tensor([r["global_scal"] for r in inp["roots"]], dtype=torch.float32)
+    pub_idx = torch.zeros(len(inp["roots"]), dtype=torch.int32)
+    ctx_zero_r = torch.zeros(len(inp["roots"]), 128, dtype=torch.float16)
+
+    v1_pt = w_exp_fp16(h_pub, r_bias_local, pub_idx, rspell, gscal_roots, ctx_zero_r)
+    v1_nofilm = w_exp_nofilm(h_pub, r_bias_local, pub_idx, rspell, gscal_roots, ctx_zero_r)
+
+    nodes_out = []
+    for nd in inp["nodes"]:
+        ridx = nd["root_idx"]
+        hidx = torch.zeros(1, dtype=torch.int32)
+        nfinal = torch.tensor([nd["nfinal"]], dtype=torch.uint8)
+        nflags = torch.tensor([nd["nflags"]], dtype=torch.uint8)
+        nreinf = torch.tensor([nd["nreinf"]], dtype=torch.uint8)
+        nscal = torch.tensor([nd["nscal"]], dtype=torch.float16)
+        nspell = torch.tensor([nd["nspell"]], dtype=torch.uint8)
+        ndur = torch.tensor([nd["ndur"]], dtype=torch.uint8)
+        k_pack = torch.tensor(nd["k_pack"], dtype=torch.int32)
+        gs_root = torch.tensor([inp["roots"][ridx]["global_scal"]], dtype=torch.float32)
+        gs_node = torch.tensor([[nd["nscal"][i] for i in G.GLOBAL_RSCAL_IDX]], dtype=torch.float32)
+        ctx_z = torch.zeros(1, 128, dtype=torch.float16)
+
+        v2, klv = t2_exp_fp16(h_pub, ut0_pack, hidx, nfinal, nflags, nreinf, nscal, nspell, ndur, gs_root, ctx_z, k_pack)
+        v2e, en = t2e_exp_fp16(h_pub, ut0_pack, hidx, nfinal, nflags, nreinf, nscal, nspell, ndur, gs_root, ctx_z)
+        v2_nf, _ = t2_exp_nofilm(h_pub, ut0_pack, hidx, nfinal, nflags, nreinf, nscal, nspell, ndur, gs_root, ctx_z, k_pack)
+        _, en_nf = t2e_exp_nofilm(h_pub, ut0_pack, hidx, nfinal, nflags, nreinf, nscal, nspell, ndur, gs_root, ctx_z)
+        v2_wrong, _ = t2_exp_fp16(h_pub, ut0_pack, hidx, nfinal, nflags, nreinf, nscal, nspell, ndur, gs_node, ctx_z, k_pack)
+        _, en_wrong = t2e_exp_fp16(h_pub, ut0_pack, hidx, nfinal, nflags, nreinf, nscal, nspell, ndur, gs_node, ctx_z)
+        nodes_out.append({
+            "v2": float(v2[0].item()),
+            "v2e": float(v2e[0].item()),
+            "logits": [float(x) for x in klv[:, 0].float().tolist()],
+            "values": [float(x) for x in klv[:, 1].float().tolist()],
+            "energy": float(en[0].item()),
+            "v2_nofilm": float(v2_nf[0].item()),
+            "energy_nofilm": float(en_nf[0].item()),
+            "v2_wrong_node_gscal": float(v2_wrong[0].item()),
+            "energy_wrong_node_gscal": float(en_wrong[0].item()),
+        })
+
+with open(sys.argv[4], "w") as f:
+    json.dump({
+        "v1": [float(x) for x in v1_pt.tolist()],
+        "v1_nofilm": [float(x) for x in v1_nofilm.tolist()],
+        "nodes": nodes_out,
+    }, f)
+"#;
+        let py_out = Command::new(&py_bin)
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .arg("-c")
+            .arg(py_script)
+            .arg(repo_root)
+            .arg(&model_dir)
+            .arg(&req_path)
+            .arg(&ref_path)
+            .output()
+            .expect("run python PyTorch parity reference");
+        assert!(
+            py_out.status.success(),
+            "python parity script failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&py_out.stdout),
+            String::from_utf8_lossy(&py_out.stderr)
+        );
+        let pt: JsonValue = json_from_str(&read_to_string(&ref_path).unwrap()).unwrap();
+        let _ = remove_dir_all(&td);
+
+        let pt_v1 = pt["v1"].as_array().unwrap();
+        let pt_v1_nf = pt["v1_nofilm"].as_array().unwrap();
+        let mut max_v1_err = 0.0f32;
+        let mut max_v1_film_delta = 0.0f32;
+        for i in 0..2 {
+            let rv = v_outs[i].v;
+            let pv = pt_v1[i].as_f64().unwrap() as f32;
+            let nfv = pt_v1_nf[i].as_f64().unwrap() as f32;
+            max_v1_err = max_v1_err.max((rv - pv).abs());
+            max_v1_film_delta = max_v1_film_delta.max((rv - nfv).abs());
+        }
+
+        let pt_nodes = pt["nodes"].as_array().unwrap();
+        let mut max_v2_err = 0.0f32;
+        let mut max_lg_err = 0.0f32;
+        let mut max_en_err = 0.0f32;
+        let mut max_en_rel_err = 0.0f32;
+        let mut max_v2_film_delta = 0.0f32;
+        let mut max_en_film_delta = 0.0f32;
+        for ni in 0..3 {
+            let exp_out = &t2_outs[ni * 2];
+            let en_out = &t2_outs[ni * 2 + 1];
+            let pn = &pt_nodes[ni];
+            let pv2 = pn["v2"].as_f64().unwrap() as f32;
+            let pv2e = pn["v2e"].as_f64().unwrap() as f32;
+            let pen = pn["energy"].as_f64().unwrap() as f32;
+            max_v2_err = max_v2_err
+                .max((exp_out.value - pv2).abs())
+                .max((en_out.value - pv2e).abs());
+            let en_abs = (en_out.energy - pen).abs();
+            max_en_err = max_en_err.max(en_abs);
+            max_en_rel_err = max_en_rel_err.max(en_abs / pen.abs().max(1.0));
+            for (rl, pl) in exp_out
+                .logits
+                .iter()
+                .zip(pn["logits"].as_array().unwrap().iter())
+            {
+                max_lg_err = max_lg_err.max((rl - pl.as_f64().unwrap() as f32).abs());
+            }
+            max_v2_film_delta =
+                max_v2_film_delta.max((exp_out.value - pn["v2_nofilm"].as_f64().unwrap() as f32).abs());
+            max_en_film_delta =
+                max_en_film_delta.max((en_out.energy - pn["energy_nofilm"].as_f64().unwrap() as f32).abs());
+        }
+
+        eprintln!(
+            "CPU_ORT_VS_PYTORCH_PARITY max_err=(v1:{max_v1_err:.2e} v2:{max_v2_err:.2e} lg:{max_lg_err:.2e} en:{max_en_err:.2e} en_rel:{max_en_rel_err:.2e}) \
+             active_film_delta=(v1:{max_v1_film_delta:.4} v2:{max_v2_film_delta:.4} en:{max_en_film_delta:.4}) \
+             mid_diff_nscal={found_diff_nscal}"
+        );
+        assert!(max_v1_err < 1e-5, "Rust CPU-ORT vs PyTorch v1 error {max_v1_err} >= 1e-5");
+        assert!(max_v2_err < 1e-5, "Rust CPU-ORT vs PyTorch t2_v2 error {max_v2_err} >= 1e-5");
+        assert!(max_lg_err < 1e-5, "Rust CPU-ORT vs PyTorch t2_logits error {max_lg_err} >= 1e-5");
+        assert!(
+            max_en_rel_err < 1e-5 && max_en_err < 1e-4,
+            "Rust CPU-ORT vs PyTorch t2_energy error abs={max_en_err} rel={max_en_rel_err}"
+        );
+        assert!(
+            max_v1_film_delta > 1e-2 && max_v2_film_delta > 1e-2 && max_en_film_delta > 0.5,
+            "PostCacheFiLM(gscal, 0, 0) must actively fire in non-generaling mode! deltas=({max_v1_film_delta}, {max_v2_film_delta}, {max_en_film_delta})"
+        );
+        if found_diff_nscal {
+            let wrong_en = pt_nodes[1]["energy_wrong_node_gscal"].as_f64().unwrap() as f32;
+            let right_en = pt_nodes[1]["energy"].as_f64().unwrap() as f32;
+            let rust_en = t2_outs[3].energy;
+            let right_err = (rust_en - right_en).abs();
+            let wrong_err = (rust_en - wrong_en).abs();
+            eprintln!(
+                "MID_TURN_ROOT_VS_NODE_GSCAL rust_en={rust_en:.5} right_root={right_en:.5} (err={right_err:.2e}) wrong_node={wrong_en:.5} (err={wrong_err:.2e})"
+            );
+            assert!(
+                right_err / right_en.abs().max(1.0) < 1e-5
+                    && wrong_err > right_err * 100.0,
+                "mid-turn T2 must use root.rscal ({right_en}), not node.nscal ({wrong_en}); got {rust_en}"
+            );
+        }
+
+        // Part 2: Verify direct Rust CPU-ORT sessions against `@film-export`'s golden `fixed_holdout` JSON.
+        let golden_path = repo_root.join("data/models/minions/board10_gen_v1/parity_golden_in_graph_film.json");
+        if golden_path.exists() {
+            let g: JsonValue = json_from_str(&read_to_string(&golden_path).unwrap()).unwrap();
+            let u = g["u"].as_u64().unwrap() as usize;
+            let b = g["b"].as_u64().unwrap() as usize;
+            let t = g["t"].as_u64().unwrap() as usize;
+            let gi = &g["inputs"];
+            let flat_f32 = |v: &JsonValue| -> Vec<f32> {
+                fn rec(x: &JsonValue, out: &mut Vec<f32>) {
+                    match x {
+                        JsonValue::Array(a) => a.iter().for_each(|e| rec(e, out)),
+                        JsonValue::Number(n) => out.push(n.as_f64().unwrap() as f32),
+                        _ => panic!("unexpected json value"),
+                    }
+                }
+                let mut out = Vec::new();
+                rec(v, &mut out);
+                out
+            };
+            let flat_i32 = |v: &JsonValue| -> Vec<i32> {
+                fn rec(x: &JsonValue, out: &mut Vec<i32>) {
+                    match x {
+                        JsonValue::Array(a) => a.iter().for_each(|e| rec(e, out)),
+                        JsonValue::Number(n) => out.push(n.as_i64().unwrap() as i32),
+                        _ => panic!("unexpected json value"),
+                    }
+                }
+                let mut out = Vec::new();
+                rec(v, &mut out);
+                out
+            };
+            let flat_u8 = |v: &JsonValue| -> Vec<u8> {
+                flat_i32(v).into_iter().map(|x| x as u8).collect()
+            };
+
+            let mut s_t0 = build_ort(&model_dir.join("t0.onnx"), "cpu", false, "").unwrap();
+            let mut s_tb = build_ort(&model_dir.join("tier1_board.onnx"), "cpu", false, "").unwrap();
+            let mut s_tw = build_ort(&model_dir.join("tier1_world_head.onnx"), "cpu", false, "").unwrap();
+            let mut s_t2 = build_ort(&model_dir.join("tier2.onnx"), "cpu", false, "").unwrap();
+            let mut s_te = build_ort(&model_dir.join("tier2_energy.onnx"), "cpu", false, "").unwrap();
+
+            let rstat_v = flat_f32(&gi["roster_static"]);
+            let rnecro_v = flat_f32(&gi["rnecro"]);
+            let o_t0 = s_t0
+                .run(ort_inputs![
+                    "roster_static" => TensorRef::from_array_view(([u as i64, MAX_ROSTER_SLOTS as i64, (D_UNIT_SPELLS_FULL + 2) as i64], rstat_v.as_slice())).unwrap(),
+                    "rnecro" => TensorRef::from_array_view(([u as i64, 2i64, D_UNIT_SPELLS_FULL as i64], rnecro_v.as_slice())).unwrap(),
+                ])
+                .unwrap();
+            let (_, t0_ctx) = o_t0["t0_ctx"].try_extract_tensor::<f32>().unwrap();
+            let (_, rf48) = o_t0["r_final48"].try_extract_tensor::<f16>().unwrap();
+            let (_, rr48) = o_t0["r_reinf48"].try_extract_tensor::<f16>().unwrap();
+            let (_, rt16) = o_t0["r_tbl16"].try_extract_tensor::<f16>().unwrap();
+            let (_, rsfc) = o_t0["r_slot_fc"].try_extract_tensor::<f16>().unwrap();
+            let (_, rstb) = o_t0["r_stat_b"].try_extract_tensor::<f16>().unwrap();
+            let pack_len = ut0_pack_len_for(48, D_UNIT_SPELLS_FULL);
+            let mut ut0_pack = Vec::with_capacity(u * pack_len);
+            for ui in 0..u {
+                let s_f = rf48.len() / u;
+                let s_r = rr48.len() / u;
+                let s_t = rt16.len() / u;
+                let s_c = rsfc.len() / u;
+                let s_b = rstb.len() / u;
+                ut0_pack.extend_from_slice(&rf48[ui * s_f..(ui + 1) * s_f]);
+                ut0_pack.extend_from_slice(&rr48[ui * s_r..(ui + 1) * s_r]);
+                ut0_pack.extend_from_slice(&rt16[ui * s_t..(ui + 1) * s_t]);
+                ut0_pack.extend_from_slice(&rsfc[ui * s_c..(ui + 1) * s_c]);
+                ut0_pack.extend_from_slice(&rstb[ui * s_b..(ui + 1) * s_b]);
+            }
+
+            let rboard_v = flat_i32(&gi["rboard"]);
+            let rterr_v = flat_i32(&gi["rterr"]);
+            let rscal_v = flat_f32(&gi["rscal"]);
+            let rreinf_v = flat_f32(&gi["rreinf"]);
+            let rtbl_v = flat_f32(&gi["rtbl"]);
+            let rdur_v = flat_u8(&gi["rdur"]);
+            let o_tb = s_tb
+                .run(ort_inputs![
+                    "rboard" => TensorRef::from_array_view(([u as i64, CELLS as i64], rboard_v.as_slice())).unwrap(),
+                    "rterr" => TensorRef::from_array_view(([u as i64, CELLS as i64], rterr_v.as_slice())).unwrap(),
+                    "rscal" => TensorRef::from_array_view(([u as i64, N_GLOBAL_SCALARS_S50 as i64], rscal_v.as_slice())).unwrap(),
+                    "rreinf" => TensorRef::from_array_view(([u as i64, MAX_ROSTER_SLOTS as i64, 2i64], rreinf_v.as_slice())).unwrap(),
+                    "rtbl" => TensorRef::from_array_view(([u as i64, MAX_ROSTER_SLOTS as i64, D_UNIT_SPELLS_FULL as i64], rtbl_v.as_slice())).unwrap(),
+                    "rt0_ctx" => TensorRef::from_array_view(([u as i64, T0_CTX_DIM as i64], t0_ctx)).unwrap(),
+                    "rnecro" => TensorRef::from_array_view(([u as i64, 2i64, D_UNIT_SPELLS_FULL as i64], rnecro_v.as_slice())).unwrap(),
+                    "rdur" => TensorRef::from_array_view(([u as i64, CELLS as i64, RDUR_CHANNELS as i64], rdur_v.as_slice())).unwrap(),
+                ])
+                .unwrap();
+            let (_, h_pub) = o_tb["h"].try_extract_tensor::<f16>().unwrap();
+            let (_, rb_loc) = o_tb["r_bias_local"].try_extract_tensor::<f32>().unwrap();
+
+            let hidx_v = flat_i32(&gi["hidx"]);
+            let rspell_v = flat_u8(&gi["rspell"]);
+            let gscal_v = flat_f32(&gi["global_scal"]);
+            let ctx_v: Vec<f16> = flat_f32(&gi["ctx_128"]).into_iter().map(f16::from_f32).collect();
+            let o_tw = s_tw
+                .run(ort_inputs![
+                    "h_pub" => TensorRef::from_array_view(([u as i64, 48i64, MAPN as i64, MAPN as i64], h_pub)).unwrap(),
+                    "r_bias_local" => TensorRef::from_array_view(([u as i64, 48i64], rb_loc)).unwrap(),
+                    "pub_idx" => TensorRef::from_array_view(([b as i64], hidx_v.as_slice())).unwrap(),
+                    "rspell" => TensorRef::from_array_view(([b as i64, RSPELL_CHANNELS as i64, NUM_SPELLS as i64], rspell_v.as_slice())).unwrap(),
+                    "global_scal" => TensorRef::from_array_view(([b as i64, GLOBAL_SCAL_DIM as i64], gscal_v.as_slice())).unwrap(),
+                    "ctx_128" => TensorRef::from_array_view(([b as i64, GEN_CTX_DIM as i64], ctx_v.as_slice())).unwrap(),
+                ])
+                .unwrap();
+            let (_, g_v1) = o_tw["v1"].try_extract_tensor::<f32>().unwrap();
+
+            let nfinal_v = flat_u8(&gi["nfinal"]);
+            let nflags_v = flat_u8(&gi["nflags"]);
+            let nreinf_v = flat_u8(&gi["nreinf"]);
+            let nscal_v: Vec<f16> = flat_f32(&gi["nscal"]).into_iter().map(f16::from_f32).collect();
+            let nspell_v = flat_u8(&gi["nspell"]);
+            let ndur_v = flat_u8(&gi["ndur"]);
+            let kpack_v = flat_i32(&gi["k_pack"]);
+            let o_t2 = s_t2
+                .run(ort_inputs![
+                    "yh_base" => TensorRef::from_array_view(([u as i64, 48i64, MAPN as i64, MAPN as i64], h_pub)).unwrap(),
+                    "ut0_pack" => TensorRef::from_array_view(([u as i64, pack_len as i64], ut0_pack.as_slice())).unwrap(),
+                    "hidx" => TensorRef::from_array_view(([b as i64], hidx_v.as_slice())).unwrap(),
+                    "nfinal" => TensorRef::from_array_view(([b as i64, CELLS as i64], nfinal_v.as_slice())).unwrap(),
+                    "nflags" => TensorRef::from_array_view(([b as i64, CELLS as i64], nflags_v.as_slice())).unwrap(),
+                    "nreinf" => TensorRef::from_array_view(([b as i64, MAX_ROSTER_SLOTS as i64, 2i64], nreinf_v.as_slice())).unwrap(),
+                    "nscal" => TensorRef::from_array_view(([b as i64, N_GLOBAL_SCALARS_S50 as i64], nscal_v.as_slice())).unwrap(),
+                    "nspell" => TensorRef::from_array_view(([b as i64, RSPELL_CHANNELS as i64, NUM_SPELLS as i64], nspell_v.as_slice())).unwrap(),
+                    "ndur" => TensorRef::from_array_view(([b as i64, CELLS as i64, RDUR_CHANNELS as i64], ndur_v.as_slice())).unwrap(),
+                    "global_scal" => TensorRef::from_array_view(([b as i64, GLOBAL_SCAL_DIM as i64], gscal_v.as_slice())).unwrap(),
+                    "ctx_128" => TensorRef::from_array_view(([b as i64, GEN_CTX_DIM as i64], ctx_v.as_slice())).unwrap(),
+                    "k_pack" => TensorRef::from_array_view(([t as i64], kpack_v.as_slice())).unwrap(),
+                ])
+                .unwrap();
+            let (_, g_v2) = o_t2["v2"].try_extract_tensor::<f32>().unwrap();
+            let (_, g_klv) = o_t2["kid_lv"].try_extract_tensor::<f16>().unwrap();
+
+            let o_te = s_te
+                .run(ort_inputs![
+                    "yh_base" => TensorRef::from_array_view(([u as i64, 48i64, MAPN as i64, MAPN as i64], h_pub)).unwrap(),
+                    "ut0_pack" => TensorRef::from_array_view(([u as i64, pack_len as i64], ut0_pack.as_slice())).unwrap(),
+                    "hidx" => TensorRef::from_array_view(([b as i64], hidx_v.as_slice())).unwrap(),
+                    "nfinal" => TensorRef::from_array_view(([b as i64, CELLS as i64], nfinal_v.as_slice())).unwrap(),
+                    "nflags" => TensorRef::from_array_view(([b as i64, CELLS as i64], nflags_v.as_slice())).unwrap(),
+                    "nreinf" => TensorRef::from_array_view(([b as i64, MAX_ROSTER_SLOTS as i64, 2i64], nreinf_v.as_slice())).unwrap(),
+                    "nscal" => TensorRef::from_array_view(([b as i64, N_GLOBAL_SCALARS_S50 as i64], nscal_v.as_slice())).unwrap(),
+                    "nspell" => TensorRef::from_array_view(([b as i64, RSPELL_CHANNELS as i64, NUM_SPELLS as i64], nspell_v.as_slice())).unwrap(),
+                    "ndur" => TensorRef::from_array_view(([b as i64, CELLS as i64, RDUR_CHANNELS as i64], ndur_v.as_slice())).unwrap(),
+                    "global_scal" => TensorRef::from_array_view(([b as i64, GLOBAL_SCAL_DIM as i64], gscal_v.as_slice())).unwrap(),
+                    "ctx_128" => TensorRef::from_array_view(([b as i64, GEN_CTX_DIM as i64], ctx_v.as_slice())).unwrap(),
+                ])
+                .unwrap();
+            let (_, g_v2e) = o_te["v2"].try_extract_tensor::<f32>().unwrap();
+            let (_, g_en) = o_te["energy"].try_extract_tensor::<f32>().unwrap();
+
+            let ref_ort = &g["ort_fp16_io_cpu"];
+            let max_diff = |got: &[f32], want: &JsonValue| -> f32 {
+                got.iter()
+                    .zip(want.as_array().unwrap().iter())
+                    .map(|(a, b)| (a - b.as_f64().unwrap() as f32).abs())
+                    .fold(0.0f32, f32::max)
+            };
+            let g_lg: Vec<f32> = g_klv.chunks_exact(2).map(|c| c[0].to_f32()).collect();
+            let g_kv: Vec<f32> = g_klv.chunks_exact(2).map(|c| c[1].to_f32()).collect();
+            let d_v1 = max_diff(g_v1, &ref_ort["v1"]);
+            let d_v2 = max_diff(g_v2, &ref_ort["t2_v2"]);
+            let d_lg = max_diff(&g_lg, &ref_ort["t2_kid_logits"]);
+            let d_kv = max_diff(&g_kv, &ref_ort["t2_kid_vals"]);
+            let d_v2e = max_diff(g_v2e, &ref_ort["t2e_v2"]);
+            let d_en = max_diff(g_en, &ref_ort["t2_energy"]);
+            eprintln!(
+                "GOLDEN_FIXTURE_RUST_CPU_ORT max_diff=(v1:{d_v1:.2e} v2:{d_v2:.2e} lg:{d_lg:.2e} kv:{d_kv:.2e} v2e:{d_v2e:.2e} en:{d_en:.2e})"
+            );
+            assert!(d_v1 < 1e-5, "golden v1 diff {d_v1}");
+            assert!(d_v2 < 1e-5, "golden v2 diff {d_v2}");
+            assert!(d_lg < 1e-5, "golden kid_logits diff {d_lg}");
+            assert!(d_kv < 1e-5, "golden kid_vals diff {d_kv}");
+            assert!(d_v2e < 1e-5, "golden v2e diff {d_v2e}");
+            assert!(d_en < 1e-5, "golden energy diff {d_en}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn generaling_live_trt_cuda_graph_and_parity_smoke() {
+        let model_dir = env_var("LATTICE_GEN_MODEL_DIR").unwrap_or_else(|_| {
+            "/home/matir/playground/data/models/minions/board10_gen_v1/nets/g0_split_global"
+                .to_string()
+        });
+        let ep = env_var("LATTICE_GEN_EP").unwrap_or_else(|_| "trt".to_string());
+        let fp16 = ep != "cpu";
+        let dir = Path::new(&model_dir);
+        assert!(dir.join("lattice.json").exists(), "missing model dir {model_dir}");
+
+        CG_CALLS[0].store(0, Relaxed);
+        CG_CALLS[1].store(0, Relaxed);
+        CG_CALLS[2].store(0, Relaxed);
+        CG_CALLS[3].store(0, Relaxed);
+        for c in &GEN_CG_STATS {
+            c.store(0, Relaxed);
+        }
+
+        // Load main evaluator (TRT + CUDA graph on GPU when ep="trt") AND CPU reference evaluator (no pub cache).
+        let eval = OrtLatticeEval::load(dir, &ep, fp16, 1).expect("load split-global eval");
+        assert!(eval.t1_split_global(), "expected t1_split_global=true");
+        assert!(eval.has_gen_core(), "expected gen_core.onnx loaded");
+        assert!(eval.has_board_ebm(), "expected board_ebm.onnx loaded");
+
+        let cpu_eval = OrtLatticeEval::load_with_pub_cache(dir, "cpu", false, 1, Some(None))
+            .expect("load cpu ref eval");
+
+        // 1. PubBoardCache freshness (`cached == fresh` bit-exact) across varied money/scores/turns_left/hand_b.
+        let base = make_test_board_state(0x2026_1220);
+        let mut var_state = base.clone();
+        var_state.money = [17, 4];
+        var_state.scores = [2, 1];
+        var_state.turn_cap = 80;
+        if let Some(ref mut sp) = var_state.spells {
+            let cold = sp.cold_mut();
+            cold.hands[0] = [0; NUM_SPELLS];
+            cold.hands[0][7] = 1;
+            cold.hands[0][13] = 1;
+        }
+        let step_a = StepState::begin(&base, 1001);
+        let step_b = StepState::begin(&var_state, 1002);
+
+        let pool_a = eval.eval_pool_h128_batch(&[&step_a]).unwrap();
+        let pub_stats_before = eval.pub_board_cache_stats().unwrap_or((0, 0, 0));
+        let pool_b = eval.eval_pool_h128_batch(&[&step_b]).unwrap();
+        let pub_stats_after = eval.pub_board_cache_stats().unwrap_or((0, 0, 0));
+        assert_eq!(pool_a.len(), 1);
+        assert_eq!(pool_b.len(), 1);
+        assert!(pool_a[0].iter().all(|x| x.is_finite()));
+        for d in 0..POOL_H128_DIM {
+            assert_eq!(
+                pool_a[0][d].to_bits(),
+                pool_b[0][d].to_bits(),
+                "PubBoardCache cached == fresh pool_h128 mismatch at dim {d}"
+            );
+        }
+        assert!(
+            pub_stats_after.0 > pub_stats_before.0,
+            "second variant with same public board must hit PubBoardCache: before={pub_stats_before:?}, after={pub_stats_after:?}"
+        );
+
+        // Fresh CPU ORT comparison for pool_h128:
+        // (a) Dyadic money ([0,0] vs [20,10]) + varied scores/turns_left/hand_b -> BIT-EXACT 0.0!
+        // (b) Non-dyadic money ([0,0] vs [17,4]) -> within 1 FP16 ULP (in-graph `r5 - 0.5*(r0-r1)` f32 rounding)!
+        let mut dyadic_state = var_state.clone();
+        dyadic_state.money = [20, 10];
+        let step_dyadic = StepState::begin(&dyadic_state, 1003);
+        let pool_a_cpu = cpu_eval.eval_pool_h128_batch(&[&step_a]).unwrap();
+        let pool_d_cpu = cpu_eval.eval_pool_h128_batch(&[&step_dyadic]).unwrap();
+        let pool_b_cpu = cpu_eval.eval_pool_h128_batch(&[&step_b]).unwrap();
+        let mut max_pool_inv_dyadic = 0.0f32;
+        let mut max_pool_inv_cpu = 0.0f32;
+        let mut max_pool_trt_vs_cpu = 0.0f32;
+        for d in 0..POOL_H128_DIM {
+            assert_eq!(
+                pool_a_cpu[0][d].to_bits(),
+                pool_d_cpu[0][d].to_bits(),
+                "fresh tier1_board pool_h128 must be bit-exact for dyadic money + varied scores/turns_left/hand_b at dim {d}"
+            );
+            max_pool_inv_dyadic = max_pool_inv_dyadic.max((pool_a_cpu[0][d] - pool_d_cpu[0][d]).abs());
+            max_pool_inv_cpu = max_pool_inv_cpu.max((pool_a_cpu[0][d] - pool_b_cpu[0][d]).abs());
+            max_pool_trt_vs_cpu = max_pool_trt_vs_cpu.max((pool_a[0][d] - pool_a_cpu[0][d]).abs());
+        }
+        assert_eq!(max_pool_inv_dyadic, 0.0);
+        assert!(
+            max_pool_inv_cpu <= 2e-3,
+            "fresh tier1_board pool_h128 non-dyadic 1-ULP diff too large: {max_pool_inv_cpu}"
+        );
+        assert!(
+            max_pool_trt_vs_cpu < 2e-2,
+            "TRT vs CPU pool_h128 max_abs_diff too large: {max_pool_trt_vs_cpu}"
+        );
+
+        // 2. tier1_world_head with distinct per-row ctx_128 + T1ValCache context isolation.
+        let ctx_zero = [0.0f32; GEN_CTX_DIM];
+        let mut ctx_shift = [0.0f32; GEN_CTX_DIM];
+        for (i, x) in ctx_shift.iter_mut().enumerate() {
+            *x = ((i as f32) * 0.03125 - 2.0) * 0.5;
+        }
+        let vals_trt = eval
+            .eval_values_with_ctx(&[&step_a, &step_a, &step_b], &[ctx_zero, ctx_shift, ctx_zero])
+            .unwrap();
+        let vals_cpu = cpu_eval
+            .eval_values_with_ctx(&[&step_a, &step_a, &step_b], &[ctx_zero, ctx_shift, ctx_zero])
+            .unwrap();
+        assert!(vals_trt.iter().all(|v| v.is_finite()));
+        assert_ne!(
+            vals_trt[0].to_bits(),
+            vals_trt[2].to_bits(),
+            "non-trivial money/score variant must produce distinct v1 under ctx_128=0 (PostCacheFiLM active!)"
+        );
+        let max_v1_diff = vals_trt
+            .iter()
+            .zip(vals_cpu.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_v1_diff < 1e-2,
+            "TRT vs CPU v1 max_abs_diff too large: {max_v1_diff}"
+        );
+
+        // 2b. Per-side TLS ctx pair: an opponent-to-move (`flipped == true`) row MUST receive `pair[1]`
+        //     while a side-0 (`flipped == false`) row receives `pair[0]`, bit-exact vs explicit `eval_values_with_ctx`.
+        let mut opp_state = base.clone();
+        opp_state.side = 1;
+        let step_opp = StepState::begin(&opp_state, 1004);
+        assert!(!step_a.flipped && step_opp.flipped);
+        let pair_ref = eval
+            .eval_values_with_ctx(&[&step_a, &step_opp], &[ctx_zero, ctx_shift])
+            .unwrap();
+        set_gen_ctx_pair_tl(Some([ctx_zero, ctx_shift]));
+        let (_, pair_got) = eval.both(&[], &[&step_a, &step_opp]).unwrap();
+        set_gen_ctx_pair_tl(None);
+        assert_eq!(
+            pair_got[0].v.to_bits(),
+            pair_ref[0].to_bits(),
+            "side-0 row must receive pair[0]"
+        );
+        assert_eq!(
+            pair_got[1].v.to_bits(),
+            pair_ref[1].to_bits(),
+            "opponent-to-move row must receive pair[1]"
+        );
+
+        // 3. tier2.onnx (expand) & tier2_energy.onnx (energy-only) with per-row global_scal + ctx_128.
+        //    Also test mixed-money on ONE shared public board trunk (`root_a` vs `root_b`) under `ctx_128=0`!
+        let mut root_a = StepState::begin(&base, 2001);
+        root_a.ensure_turn_lists();
+        let mut root_b = StepState::begin(&var_state, 2002);
+        root_b.ensure_turn_lists();
+        let kids = root_a.children();
+        let cell = match root_a.stage {
+            Stage::Fates => root_a.enemies[root_a.idx],
+            Stage::Moves | Stage::PickNecro => root_a.friends[root_a.idx],
+            Stage::Spawns => root_a.spawn_cells[root_a.idx],
+            _ => 0,
+        };
+        let slots: Vec<(u8, u8)> = kids.iter().take(6).map(|&ch| (cell, ch)).collect();
+        assert!(!slots.is_empty(), "expected non-empty legal kids on test board");
+
+        let (_, v_tr_trt) = eval.both(&[], &[&root_a, &root_b]).unwrap();
+        let (_, v_tr_cpu) = cpu_eval.both(&[], &[&root_a, &root_b]).unwrap();
+        let reqs_trt = [
+            ExpandReq {
+                root: &root_a,
+                node: &root_a,
+                slots: &slots,
+                trunk: v_tr_trt[0].trunk.clone(),
+            },
+            ExpandReq {
+                root: &root_a,
+                node: &root_a,
+                slots: &[],
+                trunk: v_tr_trt[0].trunk.clone(),
+            },
+            ExpandReq {
+                root: &root_b,
+                node: &root_b,
+                slots: &slots,
+                trunk: v_tr_trt[1].trunk.clone(),
+            },
+            ExpandReq {
+                root: &root_b,
+                node: &root_b,
+                slots: &[],
+                trunk: v_tr_trt[1].trunk.clone(),
+            },
+        ];
+        let reqs_cpu = [
+            ExpandReq {
+                root: &root_a,
+                node: &root_a,
+                slots: &slots,
+                trunk: v_tr_cpu[0].trunk.clone(),
+            },
+            ExpandReq {
+                root: &root_a,
+                node: &root_a,
+                slots: &[],
+                trunk: v_tr_cpu[0].trunk.clone(),
+            },
+            ExpandReq {
+                root: &root_b,
+                node: &root_b,
+                slots: &slots,
+                trunk: v_tr_cpu[1].trunk.clone(),
+            },
+            ExpandReq {
+                root: &root_b,
+                node: &root_b,
+                slots: &[],
+                trunk: v_tr_cpu[1].trunk.clone(),
+            },
+        ];
+        set_gen_ctx_tl(Some(ctx_zero));
+        let (t2_zero_trt, _) = eval.both(&reqs_trt, &[]).unwrap();
+        let (t2_zero_cpu, _) = cpu_eval.both(&reqs_cpu, &[]).unwrap();
+        set_gen_ctx_tl(Some(ctx_shift));
+        let (t2_shift_trt, _) = eval.both(&reqs_trt, &[]).unwrap();
+        let (t2_shift_cpu, _) = cpu_eval.both(&reqs_cpu, &[]).unwrap();
+        set_gen_ctx_tl(None);
+        assert_ne!(
+            t2_zero_trt[0].value.to_bits(),
+            t2_zero_trt[2].value.to_bits(),
+            "T2 expand must reflect per-row root global_scal on shared trunk"
+        );
+        assert_ne!(
+            t2_zero_trt[1].energy.to_bits(),
+            t2_zero_trt[3].energy.to_bits(),
+            "T2 energy must reflect per-row root global_scal on shared trunk"
+        );
+        let max_t2_v2 = t2_zero_trt
+            .iter()
+            .zip(t2_zero_cpu.iter())
+            .chain(t2_shift_trt.iter().zip(t2_shift_cpu.iter()))
+            .map(|(a, b)| (a.value - b.value).abs())
+            .fold(0.0f32, f32::max);
+        let mut max_t2_en = 0.0f32;
+        let mut max_t2_en_rel = 0.0f32;
+        for i in [1usize, 3] {
+            for (trt_e, cpu_e) in [
+                (t2_zero_trt[i].energy, t2_zero_cpu[i].energy),
+                (t2_shift_trt[i].energy, t2_shift_cpu[i].energy),
+            ] {
+                let d = (trt_e - cpu_e).abs();
+                max_t2_en = max_t2_en.max(d);
+                max_t2_en_rel = max_t2_en_rel.max(d / cpu_e.abs().max(1.0));
+            }
+        }
+        let max_t2_lg = [0usize, 2]
+            .into_iter()
+            .flat_map(|i| {
+                t2_zero_trt[i]
+                    .logits
+                    .iter()
+                    .zip(t2_zero_cpu[i].logits.iter())
+                    .map(|(a, b)| (a - b).abs())
+            })
+            .fold(0.0f32, f32::max);
+        assert!(max_t2_v2 < 1e-2, "max_t2_v2={max_t2_v2}");
+        assert!(
+            max_t2_en_rel < 1e-2 && max_t2_en < 0.1,
+            "max_t2_en={max_t2_en} max_t2_en_rel={max_t2_en_rel}"
+        );
+        assert!(max_t2_lg < 2e-2, "max_t2_lg={max_t2_lg}");
+
+        // 4. Engine 1 (`gen_core.onnx`) + Engine 2 (`board_ebm.onnx`) parity & 8-worker concurrency.
+        let mut tech_slots = [[0.0f32; GEN_TECH_SLOT_DIM]; GEN_MAX_TECHLINE];
+        for (s, row) in tech_slots.iter_mut().enumerate() {
+            for (d, x) in row.iter_mut().enumerate() {
+                *x = (((s * 7 + d * 3) % 19) as f32 - 9.0) * 0.05;
+            }
+        }
+        let mut gen_scal = [0.0f32; GEN_SCAL_DIM];
+        for (d, x) in gen_scal.iter_mut().enumerate() {
+            *x = (d as f32) * 0.04 - 0.5;
+        }
+        let mut hand_b = [[[0u8; NUM_SPELLS]; RSPELL_CHANNELS]; GEN_B_MAX];
+        hand_b[0][0][3] = 1;
+        hand_b[1][0][11] = 1;
+        let mut pool_in = [[0.0f32; POOL_H128_DIM]; GEN_B_MAX];
+        pool_in[0] = pool_a[0];
+        pool_in[1] = pool_a[0];
+        let grp_in = GenCoreGroupIn {
+            tech_slots,
+            gen_scal,
+            pool_h128: pool_in,
+            hand_b,
+            board_mask: [1.0, 1.0, 0.0, 0.0, 0.0],
+            global_scal: [0.5, 0.3, 0.8, 1.0, 1.0, 0.0, 1.0, 1.0],
+            z_override: None,
+        };
+        let mut cand_delta = [[0.0f32; GEN_CAND_DELTA_DIM]; 3];
+        for (m, row) in cand_delta.iter_mut().enumerate() {
+            for (d, x) in row.iter_mut().enumerate() {
+                *x = (((m * 11 + d) % 13) as f32 - 6.0) * 0.05;
+            }
+        }
+        let grp_idx = [0i32, 0, 0];
+
+        let tc0 = eval.eval_techline_ctx(&tech_slots, &gen_scal).unwrap();
+        let tc1 = eval.eval_techline_ctx(&tech_slots, &gen_scal).unwrap();
+        assert_eq!(tc0, tc1, "cached eval_techline_ctx must be bit-exact");
+
+        let gc_trt = eval
+            .eval_gen_core_batch(&[grp_in.clone()], &grp_idx, &cand_delta)
+            .unwrap();
+        let gc_cpu = cpu_eval
+            .eval_gen_core_batch(&[grp_in.clone()], &grp_idx, &cand_delta)
+            .unwrap();
+        let gc_empty_m = eval.eval_gen_core_batch(&[grp_in.clone()], &[], &[]).unwrap();
+        assert_eq!(gc_empty_m.energy_g.len(), 0);
+        assert_eq!(gc_empty_m.v_g2.len(), 0);
+
+        // 4b. Verify `z_override: Some(custom_z)` (`use_z_override = 1.0`) bypasses BoardSummarizer
+        //     on masked-in boards, respects `board_mask`, and matches CPU ORT parity.
+        let mut custom_z = [[0.0f32; GEN_D_EMB]; GEN_B_MAX];
+        for b in 0..GEN_B_MAX {
+            for d in 0..GEN_D_EMB {
+                custom_z[b][d] = (((b * 13 + d * 5) % 17) as f32 - 8.0) * 0.125;
+            }
+        }
+        let mut grp_zovr = grp_in.clone();
+        grp_zovr.pool_h128 = [[0.0f32; POOL_H128_DIM]; GEN_B_MAX];
+        grp_zovr.z_override = Some(custom_z);
+        let gc_zovr_trt = eval
+            .eval_gen_core_batch(&[grp_zovr.clone()], &grp_idx, &cand_delta)
+            .unwrap();
+        let gc_zovr_cpu = cpu_eval
+            .eval_gen_core_batch(&[grp_zovr], &grp_idx, &cand_delta)
+            .unwrap();
+        for b in 0..2 {
+            for d in 0..GEN_D_EMB {
+                let want = f16::from_f32(custom_z[b][d]).to_f32();
+                assert!(
+                    (gc_zovr_trt.z_boards[0][b][d] - want).abs() <= 1e-3,
+                    "z_override board {b} dim {d}: got {}, want {want}",
+                    gc_zovr_trt.z_boards[0][b][d]
+                );
+                assert!(
+                    (gc_zovr_cpu.z_boards[0][b][d] - want).abs() <= 1e-6,
+                    "CPU z_override board {b} dim {d}: got {}, want {want}",
+                    gc_zovr_cpu.z_boards[0][b][d]
+                );
+            }
+        }
+        for b in 2..GEN_B_MAX {
+            assert!(
+                gc_zovr_trt.z_boards[0][b].iter().all(|&x| x == 0.0),
+                "masked-out board {b} must stay zero under z_override"
+            );
+        }
+        let max_zovr_vg1 = (gc_zovr_trt.v_g1[0] - gc_zovr_cpu.v_g1[0]).abs();
+        assert!(max_zovr_vg1 < 1e-2, "max_zovr_vg1={max_zovr_vg1}");
+
+        let max_gc_tc = gc_trt.techline_ctx[0]
+            .iter()
+            .zip(gc_cpu.techline_ctx[0].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_gc_zb = gc_trt.z_boards[0]
+            .iter()
+            .flatten()
+            .zip(gc_cpu.z_boards[0].iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_gc_film = gc_trt.film_gb[0]
+            .iter()
+            .flatten()
+            .zip(gc_cpu.film_gb[0].iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_gc_vg1 = (gc_trt.v_g1[0] - gc_cpu.v_g1[0]).abs();
+        let max_gc_en = gc_trt
+            .energy_g
+            .iter()
+            .zip(gc_cpu.energy_g.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_gc_tc < 1e-2, "max_gc_tc={max_gc_tc}");
+        assert!(max_gc_zb < 1e-2, "max_gc_zb={max_gc_zb}");
+        assert!(max_gc_film < 1e-2, "max_gc_film={max_gc_film}");
+        assert!(max_gc_vg1 < 1e-2, "max_gc_vg1={max_gc_vg1}");
+        assert!(max_gc_en < 1e-2, "max_gc_en={max_gc_en}");
+
+        let prop_in = BoardPropIn {
+            z_b: gc_trt.z_boards[0][0],
+            tech_ctx: gc_trt.techline_ctx[0],
+            m_eff_rem: 0.7,
+        };
+        let eval_in = BoardEbmEvalIn {
+            z_b: gc_trt.z_boards[0][0],
+            tech_ctx: gc_trt.techline_ctx[0],
+            e_b: [0.2, 0.1, -0.1],
+            c_b: [0.3, 0.0, 0.1],
+        };
+        let (bp_trt, be_trt) = eval
+            .eval_board_ebm_batch(&[prop_in.clone()], &[eval_in.clone()])
+            .unwrap();
+        let (bp_cpu, be_cpu) = cpu_eval
+            .eval_board_ebm_batch(&[prop_in.clone()], &[eval_in.clone()])
+            .unwrap();
+        let (bp_only, be_empty) = eval.eval_board_ebm_batch(&[prop_in.clone()], &[]).unwrap();
+        assert_eq!(bp_only.len(), 1);
+        assert_eq!(be_empty.len(), 0);
+        let (bp_empty, be_only) = eval.eval_board_ebm_batch(&[], &[eval_in.clone()]).unwrap();
+        assert_eq!(bp_empty.len(), 0);
+        assert_eq!(be_only.len(), 1);
+
+        let max_ebm_lc = bp_trt[0]
+            .logits_c
+            .iter()
+            .zip(bp_cpu[0].logits_c.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_ebm_lm = bp_trt[0]
+            .logits_m
+            .iter()
+            .flatten()
+            .zip(bp_cpu[0].logits_m.iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_ebm_lf = (be_trt[0].logit_f - be_cpu[0].logit_f).abs();
+        let max_ebm_zn = be_trt[0]
+            .z_next
+            .iter()
+            .zip(be_cpu[0].z_next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_ebm_lc < 1e-2, "max_ebm_lc={max_ebm_lc}");
+        assert!(max_ebm_lm < 1e-2, "max_ebm_lm={max_ebm_lm}");
+        assert!(max_ebm_lf < 1e-2, "max_ebm_lf={max_ebm_lf}");
+        assert!(max_ebm_zn < 1e-2, "max_ebm_zn={max_ebm_zn}");
+
+        // 5. Concurrent 8-worker stress across Engine 1 + Engine 2 (verifies batched runner & zero deadlock).
+        scope(|s| {
+            for _ in 0..8 {
+                let eval_ref = &eval;
+                let g_in = &grp_in;
+                let p_in = &prop_in;
+                let e_in = &eval_in;
+                s.spawn(move || {
+                    for _ in 0..4 {
+                        let o1 = eval_ref
+                            .eval_gen_core_batch(&[g_in.clone()], &[0, 0], &cand_delta[..2])
+                            .unwrap();
+                        assert!(o1.v_g1[0].is_finite());
+                        let (op, oe) = eval_ref
+                            .eval_board_ebm_batch(&[p_in.clone()], &[e_in.clone()])
+                            .unwrap();
+                        assert!(op[0].logits_c.iter().all(|x| x.is_finite()));
+                        assert!(oe[0].logit_f.is_finite());
+                    }
+                });
+            }
+        });
+
+        let cg_t1_hits = CG_CALLS[0].load(Relaxed);
+        let cg_t2_hits = CG_CALLS[1].load(Relaxed);
+        let cg_t1_fall = CG_CALLS[2].load(Relaxed);
+        let cg_t2_fall = CG_CALLS[3].load(Relaxed);
+        let gc_cg_hits = GEN_CG_STATS[0].load(Relaxed);
+        let gc_cg_fall = GEN_CG_STATS[1].load(Relaxed);
+        let be_cg_hits = GEN_CG_STATS[2].load(Relaxed);
+        let be_cg_fall = GEN_CG_STATS[3].load(Relaxed);
+        let t0_st = eval.t0_cache_stats();
+
+        // Optional JSON dump for external Python ORT parity verification.
+        if let Ok(dump_path) = env_var("LATTICE_GEN_PARITY_JSON") {
+            let payload = json!({
+                "gen_core_in": {
+                    "tech_slots": tech_slots.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "gen_scal": gen_scal.to_vec(),
+                    "pool_h128": pool_in.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "hand_b": hand_b.iter().map(|b| b.iter().map(|c| c.to_vec()).collect::<Vec<_>>()).collect::<Vec<_>>(),
+                    "board_mask": grp_in.board_mask.to_vec(),
+                    "global_scal": grp_in.global_scal.to_vec(),
+                    "grp": grp_idx.to_vec(),
+                    "cand_delta": cand_delta.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                },
+                "gen_core_out": {
+                    "techline_ctx": gc_trt.techline_ctx[0].to_vec(),
+                    "z_boards": gc_trt.z_boards[0].iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "z_union": gc_trt.z_union[0].to_vec(),
+                    "other_boards": gc_trt.other_boards[0].iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "film_gb": gc_trt.film_gb[0].iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "v_g1": gc_trt.v_g1.clone(),
+                    "energy_g": gc_trt.energy_g.clone(),
+                    "v_g2": gc_trt.v_g2.clone(),
+                },
+                "board_ebm_in": {
+                    "z_b_prop": prop_in.z_b.to_vec(),
+                    "tech_ctx_prop": prop_in.tech_ctx.to_vec(),
+                    "m_eff_rem": prop_in.m_eff_rem,
+                    "z_b_eval": eval_in.z_b.to_vec(),
+                    "tech_ctx_eval": eval_in.tech_ctx.to_vec(),
+                    "e_b": eval_in.e_b.to_vec(),
+                    "c_b": eval_in.c_b.to_vec(),
+                },
+                "board_ebm_out": {
+                    "logits_c": bp_trt[0].logits_c.to_vec(),
+                    "logits_m": bp_trt[0].logits_m.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "logits_inc": bp_trt[0].logits_inc.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "logits_reb": bp_trt[0].logits_reb.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "feas_f": be_trt[0].feas_f,
+                    "logit_f": be_trt[0].logit_f,
+                    "z_next": be_trt[0].z_next.to_vec(),
+                },
+                "board_parity": {
+                    "max_pool_inv_cpu": max_pool_inv_cpu,
+                    "max_pool_trt_vs_cpu": max_pool_trt_vs_cpu,
+                    "max_v1_diff": max_v1_diff,
+                    "max_t2_v2": max_t2_v2,
+                    "max_t2_en": max_t2_en,
+                    "max_t2_lg": max_t2_lg,
+                },
+                "dims": {
+                    "d_emb": GEN_D_EMB,
+                    "num_regimes": EBM_NUM_REGIMES,
+                    "num_m_bins": EBM_NUM_M_BINS,
+                    "num_inc_bins": EBM_NUM_INC_BINS,
+                    "num_reb_bins": EBM_NUM_REB_BINS,
+                }
+            });
+            write_file(&dump_path, json_to_vec(&payload).unwrap()).unwrap();
+        }
+
+        eprintln!(
+            "GENERALING_TRT_SMOKE ep={ep} fp16={fp16} t0={t0_st:?} pub={pub_stats_after:?} \
+             cg=(t1:{cg_t1_hits}/{cg_t1_fall}, t2:{cg_t2_hits}/{cg_t2_fall}, gc:{gc_cg_hits}/{gc_cg_fall}, ebm:{be_cg_hits}/{be_cg_fall}) \
+             diffs=(pool_inv:{max_pool_inv_cpu:.2e} pool:{max_pool_trt_vs_cpu:.2e} v1:{max_v1_diff:.2e} t2v:{max_t2_v2:.2e} t2e:{max_t2_en:.2e} t2l:{max_t2_lg:.2e} \
+             gc_tc:{max_gc_tc:.2e} gc_zb:{max_gc_zb:.2e} gc_film:{max_gc_film:.2e} gc_v1:{max_gc_vg1:.2e} gc_en:{max_gc_en:.2e} \
+             ebm_lc:{max_ebm_lc:.2e} ebm_lm:{max_ebm_lm:.2e} ebm_lf:{max_ebm_lf:.2e} ebm_zn:{max_ebm_zn:.2e})"
+        );
+        if ep == "trt" {
+            assert_eq!(cg_t1_fall, 0, "unexpected T1 CUDA graph fallback");
+            assert_eq!(cg_t2_fall, 0, "unexpected T2 CUDA graph fallback");
+            assert_eq!(gc_cg_fall, 0, "unexpected GenCore CUDA graph fallback");
+            assert_eq!(be_cg_fall, 0, "unexpected BoardEbm CUDA graph fallback");
+        }
     }
 }

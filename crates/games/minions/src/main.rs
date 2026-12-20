@@ -23,21 +23,24 @@ use anyhow::{anyhow, bail, ensure, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use minions_engine::bfs::{Evaluator, MaterialEval, Params as BfsParams};
 use minions_engine::bitboard::bit;
+use minions_engine::cgt::EvMode;
 use minions_engine::game::{
     encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, BID_MAX, BID_MIN, EXHAUSTED,
     MAX_TURNS, MOVED, PHASE_ATTACK, PHASE_SPAWN,
 };
 use minions_engine::latgen::{
-    build_var_pool, parse_mp_probs, parse_necro_mix, parse_roster_mix, NecroMixRegime,
-    VarPoolConfig, DEFAULT_NECRO_MIX, DEFAULT_ROSTER_MIX, HANDICAP_MEAN, HANDICAP_STD,
+    build_var_pool, generate_with_gen_eval, parse_mp_probs, parse_necro_mix, parse_roster_mix,
+    NecroMixRegime, VarPoolConfig, DEFAULT_NECRO_MIX, DEFAULT_ROSTER_MIX, HANDICAP_MEAN,
+    HANDICAP_STD,
 };
-use minions_engine::lattice::{RootedParams, T1_JOINT_DEFAULT_EB_N0};
+use minions_engine::lattice::{LatticeEval, RootedParams, StepsBridge, T1_JOINT_DEFAULT_EB_N0};
 use minions_engine::lattice_ort::OrtLatticeEval;
 use minions_engine::lattice_ui::{
-    configure_with_meta, serve_http as serve_lattice_http, set_spells_det_k, set_spells_wave,
-    NetMeta,
+    configure_with_meta, serve_http as serve_lattice_http, set_generaling_ui_config,
+    set_spells_det_k, set_spells_wave, GeneralingUiConfig, NetMeta,
 };
 use minions_engine::map::{idx, N as MAP_N, NO_CELL, NUM_CELLS};
+use minions_engine::multiboard::B_MAX;
 use minions_engine::spells::{
     try_spell_mask_for_wave, SpellId, SpellState, MAX_SPELLS_WAVE, NUM_SPELLS,
     WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
@@ -45,10 +48,11 @@ use minions_engine::spells::{
 use minions_engine::steps::LAZY_WITNESS;
 use minions_engine::stepsp::{
     apply_t1x, money_probe, parse_eval_necros, parse_eval_rosters, parse_t1x_pairs,
-    play_match_with_rosters_necros_screened, set_match_adv_necro_sel, set_match_spells_det_k,
-    set_match_spells_wave, EvalScreenConfig, LatticePlay, Player,
+    play_generaling_match, play_match_with_rosters_necros_screened, set_match_adv_necro_sel,
+    set_match_spells_det_k, set_match_spells_wave, EvalScreenConfig, GeneralingMatchConfig,
+    GeneralingPlayer, LatticePlay, Player,
 };
-use minions_engine::tier1::T1Params;
+use minions_engine::tier1::{DummyBoardEval, DummyGenEval, GeneralingEval, T1Params};
 use minions_engine::units::{
     Attack, NecroSpec, TerrainKind, Unit, UnitDef, UnitTable, ADV_NECRO_FULL_NAMES, BUYABLE,
     MAX_ROSTER_SLOTS, NECRO_BASIC, NUM_BUYABLE,
@@ -194,8 +198,47 @@ struct LatticeGenExploreArgs {
     temp1_decay: f64,
 }
 
+fn parse_ev_mode(s: &str) -> Result<EvMode> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "comonotone" => Ok(EvMode::ChainComonotone),
+        "boltzmann" => Ok(EvMode::FeasBoltzmann),
+        _ => bail!("invalid --ev-mode '{s}': expected 'comonotone' or 'boltzmann'"),
+    }
+}
+
+/// Shared Generaling (Techline) + Multi-Board CLI flags flattened into `lattice-gen`,
+/// `lattice-match` (`steps-match`), and `lattice-ui` (`serve`).
+#[derive(Args, Clone, Debug)]
+struct GeneralingCliArgs {
+    /// Enable factored two-stage Generaling (techline) + Multi-Board search (`--generaling`).
+    #[arg(long, default_value_t = false)]
+    generaling: bool,
+    /// Number of simultaneous boards (`1..=5`, default `1`).
+    #[arg(long, default_value_t = 1)]
+    num_boards: u8,
+    /// Optional explicit path override for Engine 1 `gen_core.onnx`.
+    #[arg(long)]
+    gen_net: Option<PathBuf>,
+    /// Optional explicit path override for Engine 2 `board_ebm.onnx`.
+    #[arg(long)]
+    ebm_net: Option<PathBuf>,
+    /// Ply 3+ density-free EV mode: `comonotone` (Opus v2) or `boltzmann` (Carbon).
+    #[arg(long, default_value = "comonotone")]
+    ev_mode: String,
+    /// Enable split-global board trunk mode (`--split-global` / `--t1-split-global`).
+    #[arg(long, visible_alias = "t1-split-global", default_value_t = false)]
+    split_global: bool,
+    /// Use the concrete Greedy-Techline Baseline during Stage 1 (`--greedy-techline`).
+    #[arg(long, default_value_t = false)]
+    greedy_techline: bool,
+    /// Enable Phase 1.1 Ply 3+ continuous curried EBM (`--ply3-ebm`).
+    #[arg(long, default_value_t = false)]
+    ply3_ebm: bool,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(visible_alias = "lattice-ui")]
     Serve {
         #[arg(long, default_value = "127.0.0.1:7105")]
         addr: SocketAddr,
@@ -288,6 +331,8 @@ enum Cmd {
         /// Track B2: Minimal unified any-substage ancestor mutant under `spells_enabled` (`amut=1`, default `false`).
         #[arg(long, default_value_t = false)]
         amut: bool,
+        #[command(flatten)]
+        gen_cli: GeneralingCliArgs,
     },
     SelfPlay {
         #[arg(long, default_value = "127.0.0.1:7105")]
@@ -1117,6 +1162,7 @@ enum Cmd {
         #[arg(long, default_value_t = -1)]
         save_lattice_depth: i64,
     },
+    #[command(visible_alias = "lattice-match")]
     StepsMatch {
         #[arg(long)]
         a: String,
@@ -1300,6 +1346,20 @@ enum Cmd {
         /// Maximum screening attempts per pair before selecting the closest candidate (default `6`).
         #[arg(long, default_value_t = 6)]
         eval_screen_tries: u32,
+        #[command(flatten)]
+        gen_cli: GeneralingCliArgs,
+        /// Seat B override: use Greedy-Techline Baseline (`--greedy-techline-b`).
+        #[arg(long, default_value_t = false)]
+        greedy_techline_b: bool,
+        /// Seat B override: enable Phase 1.1 Ply 3+ EBM (`--ply3-ebm-b`).
+        #[arg(long, default_value_t = false)]
+        ply3_ebm_b: bool,
+        /// Seat B override: explicit `gen_core.onnx` path (`--gen-net-b`).
+        #[arg(long)]
+        gen_net_b: Option<PathBuf>,
+        /// Seat B override: explicit `board_ebm.onnx` path (`--ebm-net-b`).
+        #[arg(long)]
+        ebm_net_b: Option<PathBuf>,
     },
     /// The step search (best-first) against the old sampled-AZ MCTS, standard
     /// openings with bidding. Old side defaults to the old ladder's eval
@@ -2411,6 +2471,8 @@ struct LatticeGenArgs {
     /// collection (`rooted_q`, mirroring `Stage::CardSettlement` exclusion; default `false`).
     #[arg(long, default_value_t = false)]
     rooted_exclude_ed: bool,
+    #[command(flatten)]
+    gen_cli: GeneralingCliArgs,
 }
 
 /// A match spec naming a lattice net directory (tier1.onnx + tier2.onnx):
@@ -2682,6 +2744,7 @@ async fn main() -> anyhow::Result<()> {
             end_dur_mutant,
             spell_tail_bypass_cap,
             amut,
+            gen_cli,
         } => {
             ensure!(
                 try_spell_mask_for_wave(spells_wave).is_some(),
@@ -2691,8 +2754,24 @@ async fn main() -> anyhow::Result<()> {
                 spells_det_k >= 1,
                 "serve: --spells-det-k must be >= 1, got {spells_det_k}"
             );
+            ensure!(
+                (1..=(B_MAX as u8)).contains(&gen_cli.num_boards),
+                "serve: --num-boards must be in 1..={B_MAX}, got {}",
+                gen_cli.num_boards
+            );
+            let ev_mode = parse_ev_mode(&gen_cli.ev_mode)?;
             set_spells_wave(spells_wave);
             set_spells_det_k(spells_det_k);
+            set_generaling_ui_config(GeneralingUiConfig {
+                generaling: gen_cli.generaling,
+                num_boards: gen_cli.num_boards,
+                ev_mode,
+                split_global: gen_cli.split_global,
+                greedy_techline: gen_cli.greedy_techline,
+                ply3_ebm: gen_cli.ply3_ebm,
+                gen_net: gen_cli.gen_net.map(|p| p.to_string_lossy().into_owned()),
+                ebm_net: gen_cli.ebm_net.map(|p| p.to_string_lossy().into_owned()),
+            });
             if let Some(spec) = lattice_net {
                 // CUDA graphs on unless set (2026-11-05: a single game is 3.3x faster with them; matches had them via
                 // chunked_match.py, the UI did not)
@@ -3647,11 +3726,123 @@ async fn main() -> anyhow::Result<()> {
                 minions_engine::pickbench::pick(&pos, &lp, &cfg, std::path::Path::new(&out), std::path::Path::new(&refs))?;
             }
         }
-        Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings, random_maps, water_maps, std_map_frac, turn_cap, points_to_win, eval_rosters, eval_necros, necro_p0, necro_p1, adv_necro_sel, spells_wave, spells_det_k, c_ch1, alpha_ch1, c_ch, alpha_ch, chance_merge, pw_init_k, pw_init_k_deep, spell_settle_mutant, end_dur_mutant, spell_tail_bypass_cap, amut, eval_bid_max, eval_bid_tol, eval_screen_n1, eval_screen_tol, eval_screen_tries } => {
+        Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings, random_maps, water_maps, std_map_frac, turn_cap, points_to_win, eval_rosters, eval_necros, necro_p0, necro_p1, adv_necro_sel, spells_wave, spells_det_k, c_ch1, alpha_ch1, c_ch, alpha_ch, chance_merge, pw_init_k, pw_init_k_deep, spell_settle_mutant, end_dur_mutant, spell_tail_bypass_cap, amut, eval_bid_max, eval_bid_tol, eval_screen_n1, eval_screen_tol, eval_screen_tries, gen_cli, greedy_techline_b, ply3_ebm_b, gen_net_b, ebm_net_b } => {
             ensure!(
                 spells_wave <= MAX_SPELLS_WAVE,
                 "steps-match: --spells-wave must be in 0..={MAX_SPELLS_WAVE}, got {spells_wave}"
             );
+            ensure!(
+                (1..=(B_MAX as u8)).contains(&gen_cli.num_boards),
+                "steps-match: --num-boards must be in 1..={B_MAX}, got {}",
+                gen_cli.num_boards
+            );
+            let ev_mode = parse_ev_mode(&gen_cli.ev_mode)?;
+            if gen_cli.generaling {
+                if env_var_os("LATTICE_CUDA_GRAPH").is_none() {
+                    env_set_var("LATTICE_CUDA_GRAPH", "1");
+                }
+                LAZY_WITNESS.store(!no_lazy_witness, Relaxed);
+                let sessions = env_var("LATTICE_SESSIONS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1);
+                let load_gen_player = |spec: &str,
+                                       seat_n1: u32,
+                                       seat_inf: usize,
+                                       seat_greedy: bool,
+                                       seat_ply3: bool,
+                                       seat_gen_net: Option<&Path>,
+                                       seat_ebm_net: Option<&Path>|
+                 -> Result<GeneralingPlayer> {
+                    let dir = Path::new(spec);
+                    let (board_eval, gen_eval): (Arc<dyn LatticeEval>, Arc<dyn GeneralingEval>) =
+                        if spec == "dummy" || !dir.is_dir() {
+                            let bridge: Arc<dyn LatticeEval> = Arc::new(DummyBoardEval);
+                            let ge: Arc<dyn GeneralingEval> =
+                                Arc::new(DummyGenEval { enable_ebm: seat_ply3 });
+                            (bridge, ge)
+                        } else {
+                            let mut ort = OrtLatticeEval::load(dir, &ep, true, sessions)?;
+                            if let Some(gp) = seat_gen_net {
+                                ort.load_gen_core_override(gp)?;
+                            }
+                            if let Some(ep_path) = seat_ebm_net {
+                                ort.load_board_ebm_override(ep_path)?;
+                            }
+                            let has_gc = ort.has_gen_core();
+                            let ort_arc = Arc::new(ort);
+                            let be: Arc<dyn LatticeEval> = ort_arc.clone();
+                            let ge: Arc<dyn GeneralingEval> = if has_gc {
+                                ort_arc
+                            } else {
+                                Arc::new(DummyGenEval { enable_ebm: seat_ply3 })
+                            };
+                            (be, ge)
+                        };
+                    Ok(GeneralingPlayer {
+                        board_eval,
+                        gen_eval,
+                        n1_stage1: seat_n1.clamp(16, 128),
+                        n1_stage2: seat_n1.max(1),
+                        inflight: seat_inf.max(1),
+                        params: T1Params::default(),
+                        ev_mode,
+                        greedy_techline: seat_greedy,
+                        ply3_ebm: seat_ply3,
+                    })
+                };
+                let t = Instant::now();
+                let ga = load_gen_player(
+                    &a,
+                    n1,
+                    lattice_inflight,
+                    gen_cli.greedy_techline,
+                    gen_cli.ply3_ebm,
+                    gen_cli.gen_net.as_deref(),
+                    gen_cli.ebm_net.as_deref(),
+                )?;
+                let gb = load_gen_player(
+                    &b,
+                    n1_b.unwrap_or(n1),
+                    lattice_inflight_b.unwrap_or(lattice_inflight),
+                    greedy_techline_b,
+                    ply3_ebm_b,
+                    gen_net_b.as_deref().or(gen_cli.gen_net.as_deref()),
+                    ebm_net_b.as_deref().or(gen_cli.ebm_net.as_deref()),
+                )?;
+                let mcfg = GeneralingMatchConfig {
+                    pairs,
+                    num_boards: gen_cli.num_boards,
+                    points_to_win,
+                    turn_cap,
+                    spells_wave,
+                    handicap: handicap.max(0) as u16,
+                    random_maps,
+                    water_maps,
+                    threads,
+                    seed,
+                };
+                let res = play_generaling_match(&ga, &gb, &mcfg)?;
+                let score = res.score_a();
+                let total_g = (2 * pairs.max(1)) as f64;
+                let se = (score * (1.0 - score) / total_g).sqrt();
+                println!(
+                    "A {a} (greedy={}, ply3_ebm={})\nB {b} (greedy={}, ply3_ebm={})\n\
+                     A score {score:.3} +- {se:.3} over {} games (A wins {}, B wins {}, draws {}, boards {}, turns {}) in {:.1}s",
+                    gen_cli.greedy_techline,
+                    gen_cli.ply3_ebm,
+                    greedy_techline_b,
+                    ply3_ebm_b,
+                    2 * pairs.max(1),
+                    res.a_wins,
+                    res.b_wins,
+                    res.draws,
+                    gen_cli.num_boards,
+                    res.total_turns,
+                    t.elapsed().as_secs_f64()
+                );
+                exit_now(0);
+            }
             set_match_adv_necro_sel(adv_necro_sel);
             set_match_spells_wave(spells_wave);
             set_match_spells_det_k(spells_det_k);
@@ -3890,21 +4081,45 @@ async fn main() -> anyhow::Result<()> {
             let LatticeGenArgs {
             out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
             temp1, temp1_min_frac, phase5, explore, pcr_prob, pcr_n1, pcr_fast_value, decided_n1, decided_margin, decided_spread, decided_skip_rooted, turn_cap, points_to_win, mp_probs, decided_min_turn, decided_skip_quota, t1_early_n1, t1_early_turns, pick_lcb_c, pick_lcb_min_n, latgen_core_pool_burst, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, open_turns_spread, open_turns_zero_frac, turns_left_median, open_money_jitter, t1_final, drain_games, carryover, carryover_in, carryover_out, var_out, var_per_turn, var_early_mult, var_t1_prob, var_t1_temp, var_t2_temp, var_dir_alpha, var_dir_frac, var_no_chosen, random_start_parity, free_root_widen, early_widen_stop, deep_workers, deep_games, deep_n1, deep_backup_p, deep_t2_backfill, even_open_tau, even_open_tol, secs,
-            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, keep_tree_protect_top, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_fates, rooted_cap_moves, rooted_cap_spawns, rooted_nodes_max, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to, random_map_frac, water_frac, std_map_frac, arb_roster, roster_mix, necro_mix, adv_necro_sel, necro_pick_start_prob, necro_used_sample_prob, spells_wave, spells_det_k, rooted_det_k, c_ch1, alpha_ch1, c_ch, alpha_ch, chance_merge, pw_init_k, pw_init_k_deep, spell_settle_mutant, end_dur_mutant, spell_tail_bypass_cap, amut, t1_joint_telemetry, t1_cs_ply2_eb, t1_cs_eb_n0, t1_ed_to_t2, rooted_exclude_ed,
+            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, keep_tree_protect_top, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_fates, rooted_cap_moves, rooted_cap_spawns, rooted_nodes_max, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to, random_map_frac, water_frac, std_map_frac, arb_roster, roster_mix, necro_mix, adv_necro_sel, necro_pick_start_prob, necro_used_sample_prob, spells_wave, spells_det_k, rooted_det_k, c_ch1, alpha_ch1, c_ch, alpha_ch, chance_merge, pw_init_k, pw_init_k_deep, spell_settle_mutant, end_dur_mutant, spell_tail_bypass_cap, amut, t1_joint_telemetry, t1_cs_ply2_eb, t1_cs_eb_n0, t1_ed_to_t2, rooted_exclude_ed, gen_cli,
             } = *lg;
-            minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
+            ensure!(
+                (1..=(B_MAX as u8)).contains(&gen_cli.num_boards),
+                "lattice-gen: --num-boards must be in 1..={B_MAX}, got {}",
+                gen_cli.num_boards
+            );
+            let ev_mode = parse_ev_mode(&gen_cli.ev_mode)?;
+            LAZY_WITNESS.store(!no_lazy_witness, Relaxed);
             if cuda_graph {
-                std::env::set_var("LATTICE_CUDA_GRAPH", "1");
+                env_set_var("LATTICE_CUDA_GRAPH", "1");
             }
             if t2_cache_mb > 0 {
-                std::env::set_var("LATTICE_T2_CACHE_MB", t2_cache_mb.to_string());
+                env_set_var("LATTICE_T2_CACHE_MB", t2_cache_mb.to_string());
             }
             // A directory is the lattice nets (tier1/tier2.onnx); a file a steps value net behind the bridge.
-            let bridge: std::sync::Arc<dyn minions_engine::lattice::LatticeEval> = if std::path::Path::new(&onnx).is_dir() {
-                std::sync::Arc::new(minions_engine::lattice_ort::OrtLatticeEval::load(std::path::Path::new(&onnx), &lattice_ep, true, lattice_sessions)?)
+            let mut gen_eval_opt: Option<Arc<dyn GeneralingEval>> = None;
+            let bridge: Arc<dyn LatticeEval> = if onnx == "dummy" {
+                gen_eval_opt = Some(Arc::new(DummyGenEval {
+                    enable_ebm: gen_cli.ply3_ebm,
+                }));
+                Arc::new(DummyBoardEval)
+            } else if Path::new(&onnx).is_dir() {
+                let mut ort = OrtLatticeEval::load(Path::new(&onnx), &lattice_ep, true, lattice_sessions)?;
+                if let Some(ref gp) = gen_cli.gen_net {
+                    ort.load_gen_core_override(gp)?;
+                }
+                if let Some(ref ep_path) = gen_cli.ebm_net {
+                    ort.load_board_ebm_override(ep_path)?;
+                }
+                let has_gc = ort.has_gen_core();
+                let ort_arc = Arc::new(ort);
+                if has_gc {
+                    gen_eval_opt = Some(ort_arc.clone());
+                }
+                ort_arc
             } else {
                 let eval = load_step_eval_runners(&onnx, &ep, batcher)?;
-                std::sync::Arc::new(minions_engine::lattice::StepsBridge { eval })
+                Arc::new(StepsBridge { eval })
             };
             let bridge: std::sync::Arc<dyn minions_engine::lattice::LatticeEval> = match &sink_values {
                 Some(net) => std::sync::Arc::new(minions_engine::lattice::HybridEval {
@@ -4133,13 +4348,19 @@ async fn main() -> anyhow::Result<()> {
                 t1_ed_to_t2,
                 rooted_exclude_ed,
                 end_dur_mutant: spells_wave >= 1 && end_dur_mutant,
+                generaling: gen_cli.generaling,
+                num_boards: gen_cli.num_boards,
+                ev_mode,
+                split_global: gen_cli.split_global,
+                greedy_techline: gen_cli.greedy_techline,
+                ply3_ebm: gen_cli.ply3_ebm,
                 open_workers: if open_workers > 0 { open_workers } else { std::thread::available_parallelism().map_or(8, |n| n.get()) },
             };
-            let t_gen = std::time::Instant::now();
+            let t_gen = Instant::now();
             // A clone: main keeps the evaluator (ORT/TensorRT runners) alive to the _exit below. Moved, its last reference
             // dropped inside generate and ran the teardown anyway (2026-11-10, board10 gen 3: glibc heap corruption
             // reported there, past a complete generation).
-            minions_engine::latgen::generate(&cfg, bridge.clone())?;
+            generate_with_gen_eval(&cfg, bridge.clone(), gen_eval_opt)?;
             eprintln!("{}", minions_engine::lattice_ort::runner_report(t_gen.elapsed().as_secs_f64()));
             // Everything is written. TensorRT/CUDA teardown can hang and
             // crash (signal 11 after a 2.5 min hang, 2026-10-17, past a
@@ -6571,5 +6792,87 @@ mod tests {
             panic!("expected StepsMatch");
         };
         assert!(adv_necro_sel);
+    }
+
+    #[test]
+    fn generaling_cli_flags_wire_into_gen_match_and_ui() {
+        let cli_lg = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/g",
+            "--onnx",
+            "dummy",
+            "--generaling",
+            "--num-boards",
+            "3",
+            "--gen-net",
+            "/tmp/gen_core.onnx",
+            "--ebm-net",
+            "/tmp/board_ebm.onnx",
+            "--ev-mode",
+            "boltzmann",
+            "--split-global",
+            "--greedy-techline",
+            "--ply3-ebm",
+        ]);
+        let Cmd::LatticeGen(lg) = cli_lg.cmd else {
+            panic!("expected LatticeGen");
+        };
+        assert!(lg.gen_cli.generaling);
+        assert_eq!(lg.gen_cli.num_boards, 3);
+        assert_eq!(lg.gen_cli.ev_mode, "boltzmann");
+        assert!(lg.gen_cli.split_global);
+        assert!(lg.gen_cli.greedy_techline);
+        assert!(lg.gen_cli.ply3_ebm);
+        assert_eq!(lg.gen_cli.gen_net, Some(PathBuf::from("/tmp/gen_core.onnx")));
+        assert_eq!(lg.gen_cli.ebm_net, Some(PathBuf::from("/tmp/board_ebm.onnx")));
+
+        let cli_lm = parse_cli(&[
+            "minions-engine",
+            "lattice-match",
+            "--a",
+            "dummy",
+            "--b",
+            "dummy",
+            "--generaling",
+            "--num-boards",
+            "2",
+            "--ev-mode",
+            "comonotone",
+            "--split-global",
+            "--greedy-techline-b",
+            "--ply3-ebm",
+        ]);
+        let Cmd::StepsMatch {
+            gen_cli,
+            greedy_techline_b,
+            ..
+        } = cli_lm.cmd
+        else {
+            panic!("expected StepsMatch via lattice-match alias");
+        };
+        assert!(gen_cli.generaling);
+        assert_eq!(gen_cli.num_boards, 2);
+        assert!(gen_cli.split_global);
+        assert!(gen_cli.ply3_ebm);
+        assert!(greedy_techline_b);
+
+        let cli_ui = parse_cli(&[
+            "minions-engine",
+            "lattice-ui",
+            "--generaling",
+            "--num-boards",
+            "5",
+            "--ev-mode",
+            "comonotone",
+            "--split-global",
+        ]);
+        let Cmd::Serve { gen_cli, .. } = cli_ui.cmd else {
+            panic!("expected Serve via lattice-ui alias");
+        };
+        assert!(gen_cli.generaling);
+        assert_eq!(gen_cli.num_boards, 5);
+        assert!(gen_cli.split_global);
     }
 }

@@ -30345,7 +30345,7 @@ fn is_pcb_move_legal(state: &MinionsState, mv: &MinionsMove) -> bool {
                 && state
                     .spells
                     .as_deref()
-                    .is_some_and(|sp| matches!(sp.cold.offered, Some((a, b)) if a != b));
+                    .is_some_and(|sp| sp.cold.offered.is_some_and(|p| p.has_distinct()));
             !must_pick_offer
         }
         // `CastSpell`, `CastSpell2`, `Cycle`, `Exile` already take O(1) direct arms in `Minions::is_legal`.
@@ -30558,7 +30558,7 @@ mod tests {
     use crate::lattice::{Cursor, ExpandOut, Kind, Lattice, Need, ValueOut};
     use crate::map::{dist, idx, N, NO_CELL, NUM_CELLS};
     use crate::spells::{
-        SpawnGrant, SpellId, SpellState, BANNER_STICKY, DUR_DOOM_SHIFT, DUR_FROZEN_SYM,
+        OfferPool, SpawnGrant, SpellId, SpellState, BANNER_STICKY, DUR_DOOM_SHIFT, DUR_FROZEN_SYM,
         DUR_LUMBERING, DUR_SHACKLE, DUR_WING_CLIP, FULL_46_SPELL_MASK, WAVE2_SPELL_MASK,
         WAVE3_SPELL_MASK,
     };
@@ -32827,7 +32827,7 @@ mod tests {
             // Probe `EndPhase` blocked by distinct offered spell pair in `PHASE_SPAWN`.
             if cur.phase == PHASE_SPAWN {
                 cur.spells.as_deref_mut().unwrap().cold_mut().offered =
-                    Some((SpellId::Reposition, SpellId::Portal));
+                    Some(OfferPool::from_pair(SpellId::Reposition, SpellId::Portal));
                 assert_eq!(
                     is_pcb_move_legal(&cur, &MinionsMove::EndPhase),
                     Minions::is_legal(&cur, &MinionsMove::EndPhase)
@@ -33154,10 +33154,12 @@ mod tests {
                 // Offered spell pair edge cases (None, identical, distinct).
                 match rng.gen_range(0..3u8) {
                     1 => {
-                        sp.cold_mut().offered = Some((SpellId::Reposition, SpellId::Reposition));
+                        sp.cold_mut().offered =
+                            Some(OfferPool::from_pair(SpellId::Reposition, SpellId::Reposition));
                     }
                     2 => {
-                        sp.cold_mut().offered = Some((SpellId::Reposition, SpellId::Portal));
+                        sp.cold_mut().offered =
+                            Some(OfferPool::from_pair(SpellId::Reposition, SpellId::Portal));
                     }
                     _ => {}
                 }

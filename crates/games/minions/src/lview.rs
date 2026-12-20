@@ -38,9 +38,9 @@ use crate::game::{byte_mask, cell_side, cell_unit, MinionsState, EXHAUSTED, MAX_
 use crate::map::{NO_CELL, NUM_CELLS};
 use crate::pcb::{PcbCtx, CAT3_RAISE, NUM_CAT3};
 use crate::spells::{
-    encode_rdur_cell_with_terrain, init_offer_alive, multiset_total, EnemyDisp, SpellId,
-    SpellTurnSpec, UnitDur, NUM_SPELLS, OFFER_MASK_A, OFFER_MASK_B, OFFER_MASK_NONE,
-    RDUR_CHANNELS, RSPELL_CHANNELS, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
+    encode_rdur_cell_with_terrain, init_offer_alive, multiset_total, offer_slot_bit, EnemyDisp,
+    SpellId, SpellTurnSpec, UnitDur, NUM_SPELLS, OFFER_MASK_NONE, RDUR_CHANNELS, RSPELL_CHANNELS,
+    TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
 use crate::steps::{
     project_end_terrains_and_blockades, write_mp_scalars, SpellEvalCtx, Stage, StepState,
@@ -1438,7 +1438,7 @@ fn project_node_spells(
     stage: Stage,
     include_settlement: bool,
     apply_offer_pick: bool,
-    offer_alive: u8,
+    offer_alive: u32,
     extra_phi_drop: u8,
     sc: &mut [f32; N_GLOBAL_SCALARS],
     nspell: &mut [[u8; NUM_SPELLS]; RSPELL_CHANNELS],
@@ -1453,13 +1453,20 @@ fn project_node_spells(
         return;
     };
     *nspell = obs.encode_rspell();
-    let resolved_offer = match (obs.offered, offer_alive) {
-        (Some((a, b)), OFFER_MASK_A) => Some((a, b)),
-        (Some((a, b)), OFFER_MASK_B) => Some((b, a)),
-        (Some((a, b)), _) if apply_offer_pick && sp_spec.pick_offer == 1 => Some((a, b)),
-        (Some((a, b)), _) if apply_offer_pick && sp_spec.pick_offer == 2 => Some((b, a)),
-        _ => None,
-    };
+    let resolved_offer_idx: Option<usize> = obs.offered.and_then(|pool| {
+        if offer_alive.count_ones() == 1 {
+            let idx = offer_alive.trailing_zeros() as usize;
+            (idx < pool.len()).then_some(idx)
+        } else if apply_offer_pick && sp_spec.pick_offer >= 1 {
+            let idx = (sp_spec.pick_offer - 1) as usize;
+            (idx < pool.len()).then_some(idx)
+        } else {
+            None
+        }
+    });
+    let resolved_offer: Option<(SpellId, usize)> = obs.offered.and_then(|pool| {
+        resolved_offer_idx.and_then(|idx| pool.get(idx).map(|sp| (sp, idx)))
+    });
     let (board_terrains, board_blk) = project_end_terrains_and_blockades(board_for_durs, sp_spec);
     let mut dirty: Bb = board_blk;
     for &tc in &board_terrains {
@@ -1568,8 +1575,12 @@ fn project_node_spells(
     // Wave 43 phantom-copy fix: `ctx.rem_hand` ALREADY added `+1` to `kept` before subtracting
     // spent spells when `resolved_offer` is `Some((kept, passed))`; only update `my_passed` and
     // clear `offer_mask` here (never re-add `kept` to `my_hand`!).
-    if let Some((_, passed)) = resolved_offer {
-        my_passed[passed.index()] = my_passed[passed.index()].saturating_add(1);
+    if let (Some(pool), Some((_, kept_idx))) = (obs.offered, resolved_offer) {
+        for (j, &sp) in pool.as_slice().iter().enumerate() {
+            if j != kept_idx {
+                my_passed[sp.index()] = my_passed[sp.index()].saturating_add(1);
+            }
+        }
         offer_mask = [0; NUM_SPELLS];
     }
     *nspell = [my_hand, pub_spent, my_passed, offer_mask];
@@ -2976,9 +2987,10 @@ fn project_terminal_decl_spells(
         spells.pick_offer,
     ) {
         (None, _) => OFFER_MASK_NONE,
-        (Some(_), 1) => OFFER_MASK_A,
-        (Some(_), 2) => OFFER_MASK_B,
-        (Some((a, b)), _) => init_offer_alive(Some((a, b))),
+        (Some(pool), p) if p >= 1 && (p as usize) <= pool.len() => {
+            offer_slot_bit(pool.canon_idx(p - 1))
+        }
+        (Some(pool), _) => init_offer_alive(Some(pool)),
     };
     project_node_spells(
         base,
@@ -5006,8 +5018,8 @@ mod exile_tests {
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, N, NO_CELL, NUM_CELLS};
     use crate::spells::{
-        encode_rdur_cell_with_terrain, DurCast, EnemyDisp, SpellId, SpellState, TerrainOp,
-        UnitDur, FULL_46_SPELL_MASK, NUM_SPELLS, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
+        encode_rdur_cell_with_terrain, DurCast, EnemyDisp, OfferPool, SpellId, SpellState,
+        TerrainOp, UnitDur, FULL_46_SPELL_MASK, NUM_SPELLS, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
         WAVE2_SPELL_MASK,
     };
     use crate::steps::{
@@ -5208,7 +5220,7 @@ mod exile_tests {
         c.passed[1] = [0; NUM_SPELLS];
         c.passed[1][SpellId::Drain as usize] = 2;
         c.pub_passed_cnt[1] = 2;
-        c.offered = Some((SpellId::Shield, SpellId::Drain));
+        c.offered = Some(OfferPool::from_pair(SpellId::Shield, SpellId::Drain));
 
         // Perturb ONLY opponent hidden state (`hands[1]` identities with same size, `passed[1]`,
         // `deck_counts`, `deck_seed`): ArbTurnInputs and ArbNodeInputs MUST be bit-identical!
@@ -5292,7 +5304,7 @@ mod exile_tests {
             c.hands[1][SpellId::FreezeRay as usize] = 2;
             c.passed[1] = [0; NUM_SPELLS];
             c.passed[1][SpellId::Drain as usize] = 1;
-            c.offered = Some((SpellId::Shield, SpellId::Weaken));
+            c.offered = Some(OfferPool::from_pair(SpellId::Shield, SpellId::Weaken));
         }
 
         let mut spec = TurnSpec::empty();

@@ -38,23 +38,27 @@ use serde_json::{json, Value};
 
 use crate::bfs::{Evaluator, Params, SearchStats, Tree};
 use crate::bitboard::Bb;
+use crate::cgt::EvMode;
 use crate::game::{Minions, MinionsMove, MinionsState, BID_MAX, BID_MIN, MAX_TURNS};
 use crate::latgen::{
-    lattice_bid_on_map_cap, parse_necro_mix, pick_ordinal, sample_necro_mix_for_wave,
-    NecroMixRegime,
+    init_generaling_match_state, lattice_bid_on_map_cap, parse_necro_mix, pick_ordinal,
+    sample_necro_mix_for_wave, NecroMixRegime,
 };
 use crate::lattice::{
     necro_kill, set_nnue_walk_tl, set_spawn_inherit_tl, ExpandReq, Kind, Lattice, LatticeEval, Need,
 };
 use crate::lattice_ui::{board_hex, turn_label, turn_label_node};
 use crate::map::{generate_random_map, StandardMap, DEFAULT_GRAVEYARD_BB, STANDARD_MAPS};
+use crate::multiboard::B_MAX;
 use crate::selfplay::random_opening_on_map;
 use crate::spells::MAX_SPELLS_WAVE;
 use crate::steps::{
     attack_part, exact_sat_fallback_count, finish_moves_fail_count, set_dp_tl, set_no_handoff_tl,
     Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16,
 };
-use crate::tier1::{set_t1_nnue_tl, SpecialTurn, T1Params, Tier1};
+use crate::tier1::{
+    set_t1_nnue_tl, GeneralingEval, SpecialTurn, T1Params, Tier1, TwoStageConfig,
+};
 use crate::turn::{realize, TurnSpec};
 use crate::units::{
     asym4_kw_vs_rg_roster, classic_roster, sample_roster, sample_roster_for_wave, NecroSpec,
@@ -4077,6 +4081,175 @@ pub fn play_match_with_rosters_necros_screened(
     Ok((score / (2 * pairs) as f64, wdl))
 }
 
+/// One seat in a paired Generaling + Multi-Board match (`lattice-match --generaling`).
+#[derive(Clone)]
+pub struct GeneralingPlayer {
+    pub board_eval: Arc<dyn LatticeEval>,
+    pub gen_eval: Arc<dyn GeneralingEval>,
+    pub n1_stage1: u32,
+    pub n1_stage2: u32,
+    pub inflight: usize,
+    pub params: T1Params,
+    pub ev_mode: EvMode,
+    pub greedy_techline: bool,
+    pub ply3_ebm: bool,
+}
+
+/// Configuration for [`play_generaling_match`].
+#[derive(Clone, Debug)]
+pub struct GeneralingMatchConfig {
+    pub pairs: usize,
+    pub num_boards: u8,
+    pub points_to_win: u8,
+    pub turn_cap: u16,
+    pub spells_wave: u8,
+    pub handicap: u16,
+    pub random_maps: bool,
+    pub water_maps: bool,
+    pub threads: usize,
+    pub seed: u64,
+}
+
+/// Summary counts returned by [`play_generaling_match`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GeneralingMatchResult {
+    pub a_wins: u32,
+    pub b_wins: u32,
+    pub draws: u32,
+    pub total_turns: u64,
+}
+
+impl GeneralingMatchResult {
+    #[inline]
+    pub fn score_a(&self) -> f64 {
+        let total = f64::from(self.a_wins + self.b_wins + self.draws);
+        if total <= 0.0 {
+            0.5
+        } else {
+            (f64::from(self.a_wins) + 0.5 * f64::from(self.draws)) / total
+        }
+    }
+}
+
+/// Play `cfg.pairs` color-swapped paired games between `a` and `b` using [`Tier1::run_two_stage`]
+/// (supporting Phase 1.0 head-to-head vs `--greedy-techline`, Phase 1.1 `--ply3-ebm`, and
+/// Phase 2 multi-board `B = 1..=5`).
+pub fn play_generaling_match(
+    a: &GeneralingPlayer,
+    b: &GeneralingPlayer,
+    cfg: &GeneralingMatchConfig,
+) -> Result<GeneralingMatchResult> {
+    let pairs = cfg.pairs.max(1);
+    let nb = cfg.num_boards.clamp(1, B_MAX as u8);
+    let threads = cfg.threads.max(1).min(pairs);
+    let next_pair = AtomicUsize::new(0);
+
+    let per_thread: Result<Vec<GeneralingMatchResult>> = thread_scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let np_ref = &next_pair;
+            handles.push(scope.spawn(move || -> Result<GeneralingMatchResult> {
+                let mut acc = GeneralingMatchResult::default();
+                let max_plies = if cfg.turn_cap == 0 {
+                    200u32
+                } else {
+                    u32::from(cfg.turn_cap).saturating_mul(2).saturating_add(8)
+                };
+                loop {
+                    let pair_idx = np_ref.fetch_add(1, Relaxed);
+                    if pair_idx >= pairs {
+                        break;
+                    }
+                    let pair_seed =
+                        cfg.seed ^ ((pair_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let mut start_rng = ChaCha8Rng::seed_from_u64(pair_seed);
+                    let rmap_frac = if cfg.random_maps || cfg.water_maps {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let water_frac = if cfg.water_maps { 1.0 } else { 0.0 };
+                    let start_ms = init_generaling_match_state(
+                        nb,
+                        cfg.points_to_win,
+                        cfg.turn_cap,
+                        cfg.spells_wave,
+                        cfg.handicap,
+                        rmap_frac,
+                        water_frac,
+                        &mut start_rng,
+                    )?;
+
+                    for swap_idx in 0..2u8 {
+                        let mut ms = start_ms.clone();
+                        let (p0, p1) = if swap_idx == 0 { (a, b) } else { (b, a) };
+                        for ply in 0..max_plies {
+                            if ms.winner != 0 {
+                                break;
+                            }
+                            let mover = if ms.side == 0 { p0 } else { p1 };
+                            let ts_cfg = TwoStageConfig {
+                                t1_params: mover.params.clone(),
+                                n1_stage1: mover.n1_stage1,
+                                n1_stage2: mover.n1_stage2,
+                                inflight: mover.inflight.max(1),
+                                ev_mode: mover.ev_mode,
+                                ply3_ebm: mover.ply3_ebm,
+                                greedy_techline: mover.greedy_techline,
+                                self_play: false,
+                                seed: pair_seed
+                                    ^ (u64::from(swap_idx).wrapping_shl(48))
+                                    ^ (u64::from(ply).wrapping_mul(0x517c_c1b7_2722_0a95)),
+                                ..TwoStageConfig::default()
+                            };
+                            let _ = Tier1::run_two_stage(
+                                &mut ms,
+                                mover.board_eval.as_ref(),
+                                mover.gen_eval.as_ref(),
+                                &ts_cfg,
+                            )?;
+                            acc.total_turns += 1;
+                        }
+                        let a_is_side0 = swap_idx == 0;
+                        match ms.winner {
+                            1 => {
+                                if a_is_side0 {
+                                    acc.a_wins += 1;
+                                } else {
+                                    acc.b_wins += 1;
+                                }
+                            }
+                            2 => {
+                                if a_is_side0 {
+                                    acc.b_wins += 1;
+                                } else {
+                                    acc.a_wins += 1;
+                                }
+                            }
+                            _ => acc.draws += 1,
+                        }
+                    }
+                }
+                Ok(acc)
+            }));
+        }
+        let mut outs = Vec::with_capacity(handles.len());
+        for h in handles {
+            outs.push(h.join().map_err(|_| anyhow!("generaling match thread panicked"))??);
+        }
+        Ok(outs)
+    });
+
+    let mut total = GeneralingMatchResult::default();
+    for r in per_thread? {
+        total.a_wins += r.a_wins;
+        total.b_wins += r.b_wins;
+        total.draws += r.draws;
+        total.total_turns += r.total_turns;
+    }
+    Ok(total)
+}
+
 /// The step player (seat A, `steps`) against the old sampled-AZ MCTS
 /// (`seat` with `params`). Pairs share a bid start (each side's own bid,
 /// averaged) with seats swapped. Each round, the old MCTS moves in every live
@@ -5666,7 +5839,7 @@ mod rmap_match_tests {
         let total6 = multiset_total(&sp6.cold.deck_counts)
             + multiset_total(&sp6.cold.hands[0])
             + multiset_total(&sp6.cold.hands[1])
-            + u16::from(sp6.cold.offered.is_some()) * 2;
+            + sp6.cold.offered.map_or(0u16, |p| p.len() as u16);
         assert_eq!(total6, 132);
         // Existing spells on an opened state are preserved verbatim (not overwritten by fallback).
         let s6_preserved = stamp_opening_turn_cap_wave(s6.clone(), 40, 2, 6);

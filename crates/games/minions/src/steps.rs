@@ -96,11 +96,11 @@ use crate::sat::{
 };
 use crate::spells::{
     canonicalize_repeat_bounced, compat_offer_pick_idx, determinize_for_mover, init_offer_alive,
-    is_canonical_noop_cast, multiset_total, CombatSpellPlan, DurCast, EnemyDisp, PhiEval,
-    SpellColdState, SpellId, SpellState, SpellTurnSpec, TerrainOp, UnitDur, CAT2A_SPELL_MASK,
-    CAT3_SPELL_MASK, MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS, MAX_END_TERRAIN_OPS, MAX_ENEMY_DISPS,
-    MAX_VOLUNTARY_DISCARDS, NUM_SPELLS, OFFER_MASK_A, OFFER_MASK_B, OFFER_MASK_BOTH,
-    OFFER_MASK_NONE, TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
+    is_canonical_noop_cast, multiset_total, offer_slot_bit, CombatSpellPlan, DurCast, EnemyDisp,
+    OfferPool, PhiEval, SmallVec4, SpellColdState, SpellId, SpellState, SpellTurnSpec, TerrainOp,
+    UnitDur, CAT2A_SPELL_MASK, CAT3_SPELL_MASK, MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS,
+    MAX_END_TERRAIN_OPS, MAX_ENEMY_DISPS, MAX_OFFER, MAX_VOLUNTARY_DISCARDS, NUM_SPELLS,
+    OFFER_MASK_BOTH, OFFER_MASK_NONE, TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
     TERRAIN_OP_TERRAFORM,
 };
 use crate::tally::{
@@ -329,12 +329,10 @@ pub(crate) struct CsState {
     pub terr_alt_committed: [u8; 5],
     /// Fixed combat Cat 2a spends (non-disp + combat-disp) when `combat_pareto` has `<= 1` plan (`B8c`).
     pub combat_cat2a_fixed: [u8; 5],
-    /// Per-branch optimal (min-`Phi`, order-independent) post-combat Cat-2a card counts
-    /// `[Stumble, DoubleStumble, ForceBack, WildCard, Trap]` for branches A and B (`W43A-9`).
-    pub cs_cat2a_a: [u8; 5],
-    pub cs_cat2a_b: [u8; 5],
-    /// True iff `cs_cat2a_a`/`cs_cat2a_b` carry per-branch post-combat Cat-2a assignments before S0.
-    pub cs_cat2a_split: bool,
+    /// Per-slot optimal (min-`Phi`, order-independent) post-combat Cat-2a card counts
+    /// `[Stumble, DoubleStumble, ForceBack, WildCard, Trap]` when branches diverge (`W43A-9`, `N`-offer).
+    /// `None` when not split (zero heap allocation on 99.9% of turns, keeps `CsState <= 384B`).
+    pub cs_cat2a_by_slot: Option<Box<[[u8; 5]; MAX_OFFER]>>,
     /// Bitmask of `cs_terrain_ops` indices that have a friendly `Terraform` alternative (`#1621 M6`).
     pub cs_tf_alt_mask: u8,
     /// Bitmask of `end_terrain_ops` indices that have a friendly `Terraform` alternative (`#1621 M6`).
@@ -368,9 +366,7 @@ impl CsState {
             origs: [NO_CELL; CS_INLINE_CAP],
             terr_alt_committed: [0; 5],
             combat_cat2a_fixed: [0; 5],
-            cs_cat2a_a: [0; 5],
-            cs_cat2a_b: [0; 5],
-            cs_cat2a_split: false,
+            cs_cat2a_by_slot: None,
             cs_tf_alt_mask: 0,
             end_tf_alt_mask: 0,
             combat_n_disps: 0,
@@ -979,9 +975,53 @@ fn retreated_orig_bb_for_moves(moves: &[MinionsMove]) -> Bb {
     ret_bb
 }
 
-/// Compute the exact Wave-43 2-bit `offer_alive` mask for combat + pre-PCB CS terrain + Cat-2a
+/// Generalized `N`-offer stage evaluator matching `SpellDeferredOffer.lean`'s
+/// `evalStageDeferred_N` with `baseCheck`-first short-circuit whenever `k_rel >= 1`:
+///
+/// - Always runs `baseCheck = check_with_extra(None)` FIRST!
+/// - If `baseCheck == true` (~90% of nodes), hand-monotonicity guarantees ALL alive canonical
+///   bits survive in **`1` solver call** for any `N <= MAX_OFFER`.
+/// - Otherwise (`baseCheck == false`), checks only the `k_rel` stage-touching alive slots
+///   (dropping non-touching alive slots without extra calls), for worst-case `<= 1 + k_rel` calls.
+///
+/// Returns `(surviving_alive_mask, num_calls)`.
+pub fn eval_stage_deferred_n<T, F>(
+    offered: OfferPool,
+    alive: u32,
+    touches_stage: T,
+    mut check_with_extra: F,
+) -> (u32, usize)
+where
+    T: Fn(SpellId) -> bool,
+    F: FnMut(Option<SpellId>) -> bool,
+{
+    let alive_canon = alive & offered.canon_mask();
+    if alive_canon == 0 {
+        return (0, 0);
+    }
+    if check_with_extra(None) {
+        return (alive_canon, 1);
+    }
+    let mut calls = 1usize;
+    let mut surviving = 0u32;
+    let mut m = alive_canon;
+    while m != 0 {
+        let i = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let card = offered.cards[i];
+        if touches_stage(card) {
+            calls += 1;
+            if check_with_extra(Some(card)) {
+                surviving |= 1u32 << i;
+            }
+        }
+    }
+    (surviving, calls)
+}
+
+/// Compute the exact `u32` `offer_alive` mask for combat + pre-PCB CS terrain + Cat-2a
 /// spends against turn-start `base` (honoring `cs_tf_alt_mask` toggles between `MatchingSpell`
-/// and `Terraform` so `(Firestorm, Terraform)` offers preserve both branches).
+/// and `Terraform` so `(Firestorm, Terraform)` offers preserve all compatible branches).
 #[allow(clippy::too_many_arguments)]
 fn compute_combat_cs_offer_alive(
     base: &MinionsState,
@@ -993,7 +1033,7 @@ fn compute_combat_cs_offer_alive(
     cs_ops: &[TerrainOp],
     cs_tf_alt_mask: u8,
     used_mw: bool,
-) -> u8 {
+) -> u32 {
     let mut alive = compute_combat_plan_offer_alive(
         base,
         combat_cards,
@@ -1010,7 +1050,7 @@ fn compute_combat_cs_offer_alive(
     let Some(sp) = base.spells.as_deref() else {
         return alive;
     };
-    let Some((oa, ob)) = sp.cold.offered else {
+    let Some(pool) = sp.cold.offered else {
         return OFFER_MASK_NONE;
     };
     let active = sp.cold.active_mask;
@@ -1056,11 +1096,11 @@ fn compute_combat_cs_offer_alive(
             _ => {}
         }
     }
-    let check_extra = |kept: SpellId| -> bool {
+    let check_extra = |kept: Option<SpellId>| -> bool {
         let mut rem = [0u8; NUM_SPELLS];
         for sid in 0..NUM_SPELLS {
             let avail = if (active & (1u64 << sid)) != 0 {
-                base_hand[sid].saturating_add(u8::from(kept.index() == sid))
+                base_hand[sid].saturating_add(u8::from(kept.is_some_and(|k| k.index() == sid)))
             } else {
                 0
             };
@@ -1092,12 +1132,13 @@ fn compute_combat_cs_offer_alive(
         }
         false
     };
-    if (alive & OFFER_MASK_A) != 0 && !check_extra(oa) {
-        alive &= !OFFER_MASK_A;
-    }
-    if (alive & OFFER_MASK_B) != 0 && !check_extra(ob) {
-        alive &= !OFFER_MASK_B;
-    }
+    let touches = |s: SpellId| -> bool {
+        extra_spent[s.index()] > 0
+            || (n_alt > 0
+                && (s == SpellId::Terraform
+                    || alt_spell_sids[..n_alt].contains(&s.index())))
+    };
+    alive = eval_stage_deferred_n(pool, alive, touches, check_extra).0;
     alive
 }
 
@@ -1123,7 +1164,7 @@ fn cat2a_non_cantrip_cards(c2a: &[u8; 5]) -> u8 {
 fn build_combat_plan_from_extracted(
     ext: &ExtractedCombatSpends,
     actions: &[MinionsMove],
-    offer_alive: u8,
+    offer_alive: u32,
 ) -> CombatSpellPlan {
     let mut attacked_mask: Bb = 0;
     for c in cells(ext.post_state.side_bb(0)) {
@@ -1176,9 +1217,13 @@ fn replay_pcb_moves_on_s_cs(
     let mut s_post = s_cs.clone();
     let applied_pick: Option<SpellId> = if let Some(pick_idx) = ctx.offer_pick_idx {
         if s_post.spells_enabled {
-            if let Some((oa, ob)) = s_post.spells.as_deref().and_then(|sp| sp.cold.offered) {
-                s_post.apply_in_place(&MinionsMove::PickSpell { idx: pick_idx });
-                Some(if pick_idx == 0 { oa } else { ob })
+            if let Some(pool) = s_post.spells.as_deref().and_then(|sp| sp.cold.offered) {
+                if let Some(kept) = pool.get(pick_idx as usize) {
+                    s_post.apply_in_place(&MinionsMove::PickSpell { idx: pick_idx });
+                    Some(kept)
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -1387,12 +1432,11 @@ impl SpellEvalCtx {
         };
         let (extra, has_offer) = match offer_opt {
             None => (None, false),
-            Some((a, b)) if a == b => (Some(a), true),
-            Some((a, b)) => {
-                if spec.pick_offer == 1 {
-                    (Some(a), true)
-                } else if spec.pick_offer == 2 {
-                    (Some(b), true)
+            Some(pool) if pool.is_empty() => (None, false),
+            Some(pool) if pool.all_same() => (Some(pool.cards[0]), true),
+            Some(pool) => {
+                if spec.pick_offer >= 1 && (spec.pick_offer as usize) <= pool.len() {
+                    (pool.get((spec.pick_offer - 1) as usize), true)
                 } else {
                     (None, true)
                 }
@@ -1751,19 +1795,21 @@ pub(crate) fn apply_spell_turn_spec(
     // 0. Wave 43 canonical Move-#0 `PickSpell`: apply before `ManaWell`, combat/CS/Cat2a/Repeat,
     //    Hook(f2) `WingClip`, and `apply_end_durations_and_settlement` (only if `offered.is_some()`
     //    to avoid double-apply when caller already materialized Move #0).
-    if let Some((a, b)) = s.spells.as_deref().and_then(|st| st.cold.offered) {
-        let idx = if a == b {
-            0u8
-        } else if sp.pick_offer == 2 {
-            1u8
-        } else {
-            0u8
-        };
-        let pick_mv = MinionsMove::PickSpell { idx };
-        if Minions::is_legal(s, &pick_mv) {
-            s.apply_in_place(&pick_mv);
-            if let Some(ref mut a_vec) = actions {
-                a_vec.push(pick_mv);
+    if let Some(pool) = s.spells.as_deref().and_then(|st| st.cold.offered) {
+        if !pool.is_empty() {
+            let idx = if pool.all_same() {
+                0u8
+            } else if sp.pick_offer >= 1 && (sp.pick_offer as usize) <= pool.len() {
+                pool.canon_idx(sp.pick_offer - 1)
+            } else {
+                0u8
+            };
+            let pick_mv = MinionsMove::PickSpell { idx };
+            if Minions::is_legal(s, &pick_mv) {
+                s.apply_in_place(&pick_mv);
+                if let Some(ref mut a_vec) = actions {
+                    a_vec.push(pick_mv);
+                }
             }
         }
     }
@@ -2545,8 +2591,17 @@ fn has_affordable_cat2a_for_ward(base: &MinionsState, ward: u8) -> bool {
     };
     match sp.cold.offered {
         None => check_branch(None),
-        Some((oa, ob)) if oa == ob => check_branch(Some(oa)),
-        Some((oa, ob)) => check_branch(Some(oa)) || check_branch(Some(ob)),
+        Some(pool) => {
+            let mut m = pool.canon_mask();
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if check_branch(Some(pool.cards[i])) {
+                    return true;
+                }
+            }
+            false
+        }
     }
 }
 
@@ -2582,8 +2637,16 @@ fn max_normalize_mana_gain_for_state(base: &TurnBase, clearable_masks: u16) -> u
         };
         match sp.cold.offered {
             None => gain_branch(None),
-            Some((oa, ob)) if oa == ob => gain_branch(Some(oa)),
-            Some((oa, ob)) => gain_branch(Some(oa)).max(gain_branch(Some(ob))),
+            Some(pool) => {
+                let mut best = 0u8;
+                let mut m = pool.canon_mask();
+                while m != 0 {
+                    let i = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    best = best.max(gain_branch(Some(pool.cards[i])));
+                }
+                best
+            }
         }
     })
 }
@@ -2994,12 +3057,17 @@ impl<'a> MoveDisprover<'a> {
 pub(crate) struct PostCombatBundle {
     pub(crate) post: Option<Arc<MinionsState>>,
     pub(crate) pcb_ctx: Option<Arc<PcbCtx>>,
-    /// Wave 43: optional secondary `PcbCtx` ONLY when `offer_alive == 0b11` and BOTH distinct
-    /// offers touch PCB without either budget dominating the other (~8% of offer pairs).
-    pub(crate) pcb_ctx_b: Option<Arc<PcbCtx>>,
-    /// Wave 43: when `offer_alive == 0b11` and ONE offer touches PCB (dominating the other),
-    /// records `(sub_bit, sub_budget)` so `PCB_DONE` narrows `offer_alive` with 0 extra branching.
-    pub(crate) pcb_sub_budget: Option<(u8, Cat3Budget)>,
+    /// Bitmask of offer slots covered by `pcb_ctx` when `pcb_alt_ctxs` is non-empty (`0` = all alive).
+    pub(crate) pcb_primary_mask: u32,
+    /// Generalized `N`-offer antichain secondary PCB contexts `(slot_mask, ctx)`.
+    /// Empty in the 0/1-element fast path (~92% of nodes, zero heap allocation).
+    pub(crate) pcb_alt_ctxs: SmallVec4<(u32, Arc<PcbCtx>)>,
+    /// Base-hand PCB context used for `baseCheck`-first short-circuit when `pcb_alt_ctxs` is
+    /// non-empty (1 solver call on ~90% of multi-PCB nodes!).
+    pub(crate) pcb_base_ctx: Option<Arc<PcbCtx>>,
+    /// Generalized `N`-offer dominated sub-budgets `(sub_slot_mask, sub_budget)` so `PCB_DONE`
+    /// narrows `offer_alive` with 0 extra branching.
+    pub(crate) pcb_sub_budgets: SmallVec4<(u32, Cat3Budget)>,
     pub(crate) pcb_pareto: Option<Arc<PcbParetoState>>,
     pub(crate) combat_pareto: Option<Arc<CombatParetoState>>,
     pub(crate) cs_state: Option<Arc<CsState>>,
@@ -3010,8 +3078,9 @@ impl PostCombatBundle {
     fn is_empty(&self) -> bool {
         self.post.is_none()
             && self.pcb_ctx.is_none()
-            && self.pcb_ctx_b.is_none()
-            && self.pcb_sub_budget.is_none()
+            && self.pcb_alt_ctxs.is_empty()
+            && self.pcb_base_ctx.is_none()
+            && self.pcb_sub_budgets.is_empty()
             && self.pcb_pareto.is_none()
             && self.combat_pareto.is_none()
             && self.cs_state.is_none()
@@ -3062,9 +3131,9 @@ pub struct StepState {
     pub stage: Stage,
     /// Sub-phase within `Stage::CardSettlement` (`SPELL_PHASE_NONE` elsewhere).
     pub spell_phase: u8,
-    /// Wave-43 2-bit deferred start-of-turn offer mask (`0` = no offer, `0b01` = A / `A==B`,
-    /// `0b10` = B, `0b11` = both distinct A & B). Fits existing padding before `idx: usize` (0B).
-    pub offer_alive: u8,
+    /// Generalized `u32` deferred start-of-turn offer mask (`bit i` = canonical slot `i` alive,
+    /// `0..len <= 24`; `0` = no offer). Fits existing padding before `idx: usize` (0B).
+    pub offer_alive: u32,
     pub idx: usize,
     /// Destinations claimed by decided friendly moves.
     pub claimed: Bb,
@@ -3141,11 +3210,11 @@ pub(crate) enum LazyPcbPrecheck {
         wit: Option<PcbFastWitness>,
         fast_accepted: bool,
     },
-    /// Dual-ctx (`pcb_ctx_b.is_some()`) feasible at Tier-1 on at least one alive offer branch,
+    /// Multi-ctx (`!pcb_alt_ctxs.is_empty()`) feasible at Tier-1 on at least one alive offer branch,
     /// carrying the W43-G5 narrowed `offer_alive` mask (bits cleared ONLY on hard `Infeasible`)
-    /// and the surviving single-ctx witness if narrowed to 1 bit.
+    /// and the surviving single-ctx witness if narrowed to 1 group.
     DualFeasible {
-        alive_next: u8,
+        alive_next: u32,
         wit: Option<PcbFastWitness>,
     },
 }
@@ -3154,8 +3223,10 @@ pub(crate) enum LazyPcbPrecheck {
 /// worker thread with ZERO `StepState` clones.
 pub(crate) struct LazyPcbWorkerProbe {
     pub(crate) ctx: Arc<PcbCtx>,
-    pub(crate) ctx_b: Option<Arc<PcbCtx>>,
-    pub(crate) offer_alive: u8,
+    pub(crate) primary_mask: u32,
+    pub(crate) alt_ctxs: SmallVec4<(u32, Arc<PcbCtx>)>,
+    pub(crate) base_ctx: Option<Arc<PcbCtx>>,
+    pub(crate) offer_alive: u32,
     pub(crate) nm_next: u8,
     pub(crate) spawns_next: [u8; NUM_CELLS],
     pub(crate) p_nm: u8,
@@ -4490,17 +4561,16 @@ impl StepState {
                     }
                 }
                 Stage::PostCombatBoard => {
-                    let has_dual_pcb = self.pcb_ctx_b().is_some();
-                    let lazy_settle_pcb = lazy_next && lazy_witness() && !has_dual_pcb;
+                    let has_multi_pcb = self.has_multi_pcb();
+                    let lazy_settle_pcb = lazy_next && lazy_witness() && !has_multi_pcb;
                     let mut fallback_lazy_settle = false;
-                    if has_dual_pcb && lazy_next && lazy_witness() {
-                        if let (Some(ctx_a), Some(ctx_b)) =
-                            (self.pcb_ctx_arc().cloned(), self.pcb_ctx_b_arc().cloned())
-                        {
-                            let a_alive = (self.offer_alive & OFFER_MASK_A) != 0;
-                            let b_alive = (self.offer_alive & OFFER_MASK_B) != 0;
-                            let has_two_o1 = (a_alive && self.pcb_has_at_least_two_o1_plausible(&ctx_a))
-                                || (b_alive && self.pcb_has_at_least_two_o1_plausible(&ctx_b));
+                    if has_multi_pcb && lazy_next && lazy_witness() {
+                        let branches = self.pcb_alive_branches();
+                        if !branches.is_empty() {
+                            let has_two_o1 = branches
+                                .as_slice()
+                                .iter()
+                                .any(|(_, c)| self.pcb_has_at_least_two_o1_plausible(c));
                             if has_two_o1 {
                                 if dual_prechecked_feasible || witness_certified_pcb {
                                     return;
@@ -4508,32 +4578,43 @@ impl StepState {
                                 let nm = self.pcb_necro_move();
                                 if !allow_lazy_pcb_dead
                                     && nm == NO_MOVE
-                                    && ((a_alive && self.pcb_has_two_free_necro_root_moves(&ctx_a))
-                                        || (b_alive
-                                            && self.pcb_has_two_free_necro_root_moves(&ctx_b)))
+                                    && branches
+                                        .as_slice()
+                                        .iter()
+                                        .any(|(_, c)| self.pcb_has_two_free_necro_root_moves(c))
                                 {
                                     return;
                                 }
-                                let va = if a_alive {
-                                    pcb_partial_witness_lazy_tier1(&ctx_a, nm, &self.spec.spawns).0
-                                } else {
-                                    PcbFeasVerdict::Infeasible
-                                };
-                                let vb = if b_alive {
-                                    pcb_partial_witness_lazy_tier1(&ctx_b, nm, &self.spec.spawns).0
-                                } else {
-                                    PcbFeasVerdict::Infeasible
-                                };
-                                if va == PcbFeasVerdict::Feasible || vb == PcbFeasVerdict::Feasible
-                                {
+                                // `baseCheck`-first short-circuit: 1 solver call on ~90% of multi-PCB nodes!
+                                if let Some(bctx) = self.pcb_base_ctx() {
+                                    if pcb_partial_witness_lazy_tier1(bctx, nm, &self.spec.spawns).0
+                                        == PcbFeasVerdict::Feasible
+                                    {
+                                        return;
+                                    }
+                                }
+                                let mut any_feas = false;
+                                let mut all_infeas = true;
+                                for (_, cx) in branches.as_slice() {
+                                    match pcb_partial_witness_lazy_tier1(cx, nm, &self.spec.spawns).0 {
+                                        PcbFeasVerdict::Feasible => {
+                                            any_feas = true;
+                                            all_infeas = false;
+                                            break;
+                                        }
+                                        PcbFeasVerdict::Capped => {
+                                            all_infeas = false;
+                                        }
+                                        PcbFeasVerdict::Infeasible => {}
+                                    }
+                                }
+                                if any_feas {
                                     return;
                                 }
-                                if va == PcbFeasVerdict::Infeasible
-                                    && vb == PcbFeasVerdict::Infeasible
-                                {
+                                if all_infeas {
                                     debug_assert!(
                                         allow_lazy_pcb_dead,
-                                        "PostCombatBoard dual-ctx settled with 0 legal options"
+                                        "PostCombatBoard multi-ctx settled with 0 legal options"
                                     );
                                     self.invalid = true;
                                     return;
@@ -4623,16 +4704,15 @@ impl StepState {
                     );
                     if opts.is_empty() {
                         if witness_certified_pcb {
-                            let is_infeas = self.pcb_ctx().is_some_and(|ctx| {
-                                pcb_feasible_uncapped_tri(ctx, self.pcb_necro_move(), &self.spec.spawns)
-                                    == PcbFeasVerdict::Infeasible
-                            }) && self.pcb_ctx_b().is_none_or(|ctx_b| {
-                                pcb_feasible_uncapped_tri(
-                                    ctx_b,
-                                    self.pcb_necro_move(),
-                                    &self.spec.spawns,
-                                ) == PcbFeasVerdict::Infeasible
-                            });
+                            let branches = self.pcb_alive_branches();
+                            let is_infeas = !branches.is_empty()
+                                && branches.as_slice().iter().all(|(_, cx)| {
+                                    pcb_feasible_uncapped_tri(
+                                        cx,
+                                        self.pcb_necro_move(),
+                                        &self.spec.spawns,
+                                    ) == PcbFeasVerdict::Infeasible
+                                });
                             if !is_infeas {
                                 return;
                             }
@@ -4651,7 +4731,7 @@ impl StepState {
                     if opts.len() == 1 && !lazy_has_more {
                         let (choice, cell) = opts[0];
                         self.apply_pcb_choice_inner(choice, cell);
-                        if !self.invalid && self.stage == Stage::PostCombatBoard && self.pcb_ctx_b().is_some() {
+                        if !self.invalid && self.stage == Stage::PostCombatBoard && self.has_multi_pcb() {
                             let (wit_opt, dual_ok) = self.narrow_dual_pcb_after_step(false);
                             if wit_opt.is_some() {
                                 precomputed_pcb_witness = wit_opt;
@@ -4659,7 +4739,7 @@ impl StepState {
                             dual_prechecked_feasible = dual_ok;
                         }
                     } else {
-                        if !has_dual_pcb {
+                        if !has_multi_pcb {
                             if let Some(ref w) = witness_opt {
                                 self.pcb_fast = PcbFastAccept::from_witness(w).map(Arc::new);
                             }
@@ -4774,23 +4854,127 @@ impl StepState {
     }
 
     #[inline]
+    pub(crate) fn has_multi_pcb(&self) -> bool {
+        self.pc
+            .as_deref()
+            .is_some_and(|pc| !pc.pcb_alt_ctxs.is_empty())
+    }
+
+    #[inline]
     pub(crate) fn pcb_ctx_b(&self) -> Option<&PcbCtx> {
-        self.pc.as_deref().and_then(|pc| pc.pcb_ctx_b.as_deref())
+        self.pc
+            .as_deref()
+            .and_then(|pc| pc.pcb_alt_ctxs.first().map(|(_, c)| c.as_ref()))
     }
 
     #[inline]
-    pub(crate) fn pcb_ctx_b_arc(&self) -> Option<&Arc<PcbCtx>> {
-        self.pc.as_deref().and_then(|pc| pc.pcb_ctx_b.as_ref())
+    pub(crate) fn pcb_alt_ctxs(&self) -> &[(u32, Arc<PcbCtx>)] {
+        self.pc
+            .as_deref()
+            .map_or(&[], |pc| pc.pcb_alt_ctxs.as_slice())
     }
 
     #[inline]
-    pub(crate) fn pcb_sub_budget(&self) -> Option<(u8, Cat3Budget)> {
-        self.pc.as_deref().and_then(|pc| pc.pcb_sub_budget)
+    pub(crate) fn pcb_primary_mask(&self) -> u32 {
+        self.pc.as_deref().map_or(self.offer_alive, |pc| {
+            if pc.pcb_alt_ctxs.is_empty() {
+                self.offer_alive
+            } else {
+                pc.pcb_primary_mask
+            }
+        })
     }
 
-    /// Turn-start 1-of-2 spell offer pair read strictly from `self.base`.
     #[inline]
-    pub(crate) fn offered_pair(&self) -> Option<(SpellId, SpellId)> {
+    pub(crate) fn pcb_base_ctx(&self) -> Option<&PcbCtx> {
+        self.pc.as_deref().and_then(|pc| pc.pcb_base_ctx.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn pcb_base_ctx_arc(&self) -> Option<&Arc<PcbCtx>> {
+        self.pc.as_deref().and_then(|pc| pc.pcb_base_ctx.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn pcb_sub_budgets(&self) -> &[(u32, Cat3Budget)] {
+        self.pc
+            .as_deref()
+            .map_or(&[], |pc| pc.pcb_sub_budgets.as_slice())
+    }
+
+    /// Return all alive `(slot_mask, Arc<PcbCtx>)` branches for the current `PostCombatBoard` node
+    /// (zero heap allocations for up to 4 antichain branches).
+    pub(crate) fn pcb_alive_branches(&self) -> SmallVec4<(u32, Arc<PcbCtx>)> {
+        let mut out = SmallVec4::new();
+        let Some(pc) = self.pc.as_deref() else {
+            return out;
+        };
+        let Some(ref primary) = pc.pcb_ctx else {
+            return out;
+        };
+        if pc.pcb_alt_ctxs.is_empty() {
+            out.push((self.offer_alive, Arc::clone(primary)));
+            return out;
+        }
+        let pm = pc.pcb_primary_mask & self.offer_alive;
+        if pm != 0 {
+            out.push((pm, Arc::clone(primary)));
+        }
+        for (m, c) in pc.pcb_alt_ctxs.as_slice() {
+            let am = *m & self.offer_alive;
+            if am != 0 {
+                out.push((am, Arc::clone(c)));
+            }
+        }
+        out
+    }
+
+    /// Prune multi-PCB contexts to match updated `self.offer_alive`, collapsing to the 1-ctx
+    /// fast path (`pcb_alt_ctxs.is_empty()`) whenever only 1 antichain group survives.
+    pub(crate) fn prune_multi_pcb_to_alive(&mut self) {
+        if !self.has_multi_pcb() {
+            return;
+        }
+        let alive = self.offer_alive;
+        let pc = self.pc_mut();
+        let mut surviving: SmallVec4<(u32, Arc<PcbCtx>)> = SmallVec4::new();
+        if let Some(primary) = pc.pcb_ctx.take() {
+            let pm = pc.pcb_primary_mask & alive;
+            if pm != 0 {
+                surviving.push((pm, primary));
+            }
+        }
+        let old_alts = take(&mut pc.pcb_alt_ctxs);
+        for (m, c) in old_alts.as_slice() {
+            let am = *m & alive;
+            if am != 0 {
+                surviving.push((am, Arc::clone(c)));
+            }
+        }
+        let sl = surviving.as_slice();
+        if sl.is_empty() {
+            pc.pcb_ctx = None;
+            pc.pcb_primary_mask = 0;
+            pc.pcb_alt_ctxs.clear();
+            pc.pcb_base_ctx = None;
+            self.invalid = true;
+            return;
+        }
+        pc.pcb_ctx = Some(Arc::clone(&sl[0].1));
+        pc.pcb_primary_mask = sl[0].0;
+        pc.pcb_alt_ctxs.clear();
+        for (m, c) in &sl[1..] {
+            pc.pcb_alt_ctxs.push((*m, Arc::clone(c)));
+        }
+        if pc.pcb_alt_ctxs.is_empty() {
+            pc.pcb_primary_mask = alive;
+            pc.pcb_base_ctx = None;
+        }
+    }
+
+    /// Turn-start spell [`OfferPool`] read strictly from `self.base`.
+    #[inline]
+    pub(crate) fn offered_pool(&self) -> Option<OfferPool> {
         if !self.base.spells_enabled {
             return None;
         }
@@ -4932,19 +5116,20 @@ impl StepState {
                         .saturating_add(u8::from(extra == Some(SpellId::ManaWell)));
                     rep_cnt > self.spec.spells.repeat_spent && mw_cnt > 0
                 };
-                match self.offered_pair() {
+                match self.offered_pool() {
                     None => {
                         if check_branch(None) {
                             return true;
                         }
                     }
-                    Some((oa, ob)) => {
-                        if ((self.offer_alive & OFFER_MASK_A) != 0 && check_branch(Some(oa)))
-                            || (ob != oa
-                                && (self.offer_alive & OFFER_MASK_B) != 0
-                                && check_branch(Some(ob)))
-                        {
-                            return true;
+                    Some(pool) => {
+                        let mut m = self.offer_alive & pool.canon_mask();
+                        while m != 0 {
+                            let i = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            if check_branch(Some(pool.cards[i])) {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -5058,45 +5243,133 @@ impl StepState {
                 && a.c_raise >= b.c_raise
         };
 
-        let mut ctx_b_opt: Option<PcbCtx> = None;
-        let mut sub_budget: Option<(u8, Cat3Budget)> = None;
-        let ctx = if self.offer_alive == OFFER_MASK_BOTH && self.offered_pair().is_some() {
-            let (ctx_sp_a, ctx_sp_b) =
-                self.eval_spell_ctx_alive(&s_cs_arc, &self.spec.spells, false, extra_phi_drop);
-            let ctx_a = build_ctx_for(ctx_sp_a, Some(0));
-            let ctx_b = build_ctx_for(ctx_sp_b, Some(1));
-            let eff_a = ctx_a.effective_budget();
-            let eff_b = ctx_b.effective_budget();
-            if eff_a == eff_b {
-                ctx_a
-            } else if budget_ge(&eff_a, &eff_b) {
-                sub_budget = Some((OFFER_MASK_B, ctx_b.budget));
-                ctx_a
-            } else if budget_ge(&eff_b, &eff_a) {
-                sub_budget = Some((OFFER_MASK_A, ctx_a.budget));
-                ctx_b
+        let mut alt_ctxs: SmallVec4<(u32, Arc<PcbCtx>)> = SmallVec4::new();
+        let mut sub_budgets: SmallVec4<(u32, Cat3Budget)> = SmallVec4::new();
+        let mut primary_mask = self.offer_alive;
+        let mut base_ctx_opt: Option<Arc<PcbCtx>> = None;
+
+        let ctx: Arc<PcbCtx> = if let Some(pool) = self.offered_pool() {
+            let alive_canon = self.offer_alive & pool.canon_mask();
+            if alive_canon.count_ones() >= 2 {
+                // Build deduplicated `(mask, ctx, eff_budget)` groups across all alive offer slots.
+                let mut groups: Vec<(u32, PcbCtx, Cat3Budget)> = Vec::new();
+                let mut m = alive_canon;
+                while m != 0 {
+                    let i = m.trailing_zeros() as u8;
+                    m &= m - 1;
+                    let slot_bit = offer_slot_bit(i);
+                    let ctx_sp = self.eval_spell_ctx_branch(
+                        &s_cs_arc,
+                        &self.spec.spells,
+                        false,
+                        extra_phi_drop,
+                        slot_bit,
+                    );
+                    let c = build_ctx_for(ctx_sp, Some(i));
+                    let eff = c.effective_budget();
+                    if let Some(existing) = groups.iter_mut().find(|(_, _, e)| *e == eff) {
+                        existing.0 |= slot_bit;
+                    } else {
+                        groups.push((slot_bit, c, eff));
+                    }
+                }
+                // Partition into maximal antichain groups vs strictly dominated sub-groups.
+                let ng = groups.len();
+                let mut is_dominated = vec![false; ng];
+                for i in 0..ng {
+                    for j in 0..ng {
+                        if i != j && budget_ge(&groups[j].2, &groups[i].2) {
+                            is_dominated[i] = true;
+                            break;
+                        }
+                    }
+                }
+                let mut maximal_indices: Vec<usize> = Vec::new();
+                for i in 0..ng {
+                    if !is_dominated[i] {
+                        maximal_indices.push(i);
+                    }
+                }
+                if maximal_indices.is_empty() {
+                    maximal_indices.push(0);
+                }
+                // Fold strictly dominated sub-budgets into `sub_budgets` (narrowed at `PCB_DONE`)
+                // and merge their slot bits into their dominating maximal group.
+                let mut max_masks: Vec<u32> = maximal_indices.iter().map(|&i| groups[i].0).collect();
+                for i in 0..ng {
+                    if is_dominated[i] {
+                        sub_budgets.push((groups[i].0, groups[i].1.budget));
+                        if let Some((mi, _)) = maximal_indices
+                            .iter()
+                            .enumerate()
+                            .find(|(_, &mj)| budget_ge(&groups[mj].2, &groups[i].2))
+                        {
+                            max_masks[mi] |= groups[i].0;
+                        }
+                    }
+                }
+                let mut max_arcs: Vec<(u32, Arc<PcbCtx>)> = Vec::with_capacity(maximal_indices.len());
+                let mut opt_groups: Vec<Option<PcbCtx>> =
+                    groups.into_iter().map(|(_, c, _)| Some(c)).collect();
+                for (mi, &gi) in maximal_indices.iter().enumerate() {
+                    let c = opt_groups[gi].take().expect("maximal pcb ctx");
+                    max_arcs.push((max_masks[mi], Arc::new(c)));
+                }
+                if max_arcs.len() >= 2 {
+                    // Build base-hand `PcbCtx` (no extra offer card, `h0 = base_h0 + 1`) for
+                    // `baseCheck`-first short-circuit (`1` solver call on ~90% of multi-PCB nodes!).
+                    let base_sp = self.eval_spell_ctx_branch(
+                        &s_cs_arc,
+                        &self.spec.spells,
+                        false,
+                        extra_phi_drop,
+                        OFFER_MASK_NONE,
+                    );
+                    let base_c = build_ctx_for(base_sp, None);
+                    // Only attach `base_ctx` when its effective budget is `<=` every maximal branch
+                    // (guaranteed by hand-monotonicity unless `cs_cat2a_split` diverged).
+                    let b_eff = base_c.effective_budget();
+                    if max_arcs
+                        .iter()
+                        .all(|(_, cx)| budget_ge(&cx.effective_budget(), &b_eff))
+                    {
+                        base_ctx_opt = Some(Arc::new(base_c));
+                    }
+                }
+                primary_mask = max_arcs[0].0;
+                let primary_arc = Arc::clone(&max_arcs[0].1);
+                for (am, ac) in &max_arcs[1..] {
+                    alt_ctxs.push((*am, Arc::clone(ac)));
+                }
+                primary_arc
             } else {
-                ctx_b_opt = Some(ctx_b);
-                ctx_a
+                let pick_idx = compat_offer_pick_idx(Some(pool), self.offer_alive);
+                let ctx_sp =
+                    self.eval_spell_ctx(&s_cs_arc, &self.spec.spells, false, extra_phi_drop);
+                Arc::new(build_ctx_for(ctx_sp, pick_idx))
             }
         } else {
-            let pick_idx = compat_offer_pick_idx(self.offered_pair(), self.offer_alive);
             let ctx_sp = self.eval_spell_ctx(&s_cs_arc, &self.spec.spells, false, extra_phi_drop);
-            build_ctx_for(ctx_sp, pick_idx)
+            Arc::new(build_ctx_for(ctx_sp, None))
         };
 
-        if let Some(ref ctx_b) = ctx_b_opt {
-            // Dual-ctx forced spawns & necro move MUST be the intersection of `ctx_a` and `ctx_b`.
-            let mut forced_sp = [0u8; NUM_CELLS];
-            for c in 0..NUM_CELLS {
-                if ctx.forced_spawns[c] == ctx_b.forced_spawns[c] {
-                    forced_sp[c] = ctx.forced_spawns[c];
+        if !alt_ctxs.is_empty() {
+            // Multi-ctx forced spawns & necro move MUST be the intersection across all antichain ctxs.
+            let mut forced_sp = ctx.forced_spawns;
+            for (_, ac) in alt_ctxs.as_slice() {
+                for c in 0..NUM_CELLS {
+                    if forced_sp[c] != ac.forced_spawns[c] {
+                        forced_sp[c] = 0;
+                    }
                 }
             }
             self.spec.spawns = forced_sp;
             if ctx.necro_orig != NO_CELL
                 && ctx.forced_necro_move != NO_MOVE
-                && ctx.forced_necro_move == ctx_b.forced_necro_move
+                && alt_ctxs
+                    .as_slice()
+                    .iter()
+                    .all(|(_, ac)| ac.forced_necro_move == ctx.forced_necro_move)
             {
                 self.spec.moves[ctx.necro_orig as usize] = ctx.forced_necro_move;
             }
@@ -5111,9 +5384,11 @@ impl StepState {
         self.spawn_cells = CellList::new();
         {
             let pc = self.pc_mut();
-            pc.pcb_ctx = Some(Arc::new(ctx));
-            pc.pcb_ctx_b = ctx_b_opt.map(Arc::new);
-            pc.pcb_sub_budget = sub_budget;
+            pc.pcb_ctx = Some(ctx);
+            pc.pcb_primary_mask = primary_mask;
+            pc.pcb_alt_ctxs = alt_ctxs;
+            pc.pcb_base_ctx = base_ctx_opt;
+            pc.pcb_sub_budgets = sub_budgets;
             pc.pcb_pareto = None;
         }
         self.pcb_fast = None;
@@ -5200,7 +5475,7 @@ impl StepState {
         let mut combat_cat2a_fixed = [0u8; 5];
         let mut combat_delta_after_no_well = 0i32;
         let mut combat_delta_after_with_well = 0i32;
-        let offered = self.offered_pair();
+        let offered = self.offered_pool();
         let mut combat_offer_alive = self.offer_alive;
         let mut skip_single_plan_narrow = false;
         if s_cs_opt.is_none() {
@@ -5236,13 +5511,10 @@ impl StepState {
                                 | MinionsMove::CastSpell3 { .. }
                         )
                     });
-                    // W43A-10 + W43A-R1: on `0b11` plans, try unpicked replay first (preserving
-                    // unpicked `s_cs.cold.offered` on same-turn `board_reset`), and if `uses_spell`
-                    // fails due to mana-debt collateral (`hand_size + 1` needed), retry with
-                    // `compat_offer_pick_idx(offered, p.offer_alive)` (`Some(0)`).
-                    let pick_idx = if uses_spell
-                        && (p.offer_alive == OFFER_MASK_A || p.offer_alive == OFFER_MASK_B)
-                    {
+                    // W43A-10 + W43A-R1: try unpicked replay first when all canonical slots are alive,
+                    // retrying with `compat_offer_pick_idx` if `uses_spell` needs collateral.
+                    let all_canon_alive = offered.is_some_and(|pool| p.offer_alive == pool.canon_mask());
+                    let pick_idx = if uses_spell && !all_canon_alive && p.offer_alive != OFFER_MASK_NONE {
                         compat_offer_pick_idx(offered, p.offer_alive)
                     } else {
                         None
@@ -5256,7 +5528,7 @@ impl StepState {
                     .or_else(|| {
                         if uses_spell
                             && pick_idx.is_none()
-                            && p.offer_alive == OFFER_MASK_BOTH
+                            && all_canon_alive
                             && offered.is_some()
                         {
                             extract_combat_plan_spends_with_pick(
@@ -5444,10 +5716,11 @@ impl StepState {
                     let used_mw_a = ext.post_state.spells.as_deref().is_some_and(|sp| sp.inf_mana)
                         && !self.base.side_has_inf_mana(0);
                     let mut combined_dual = false;
-                    // W43A-8: when Step 2 uses an offered card under `0b11` (e.g. `(Stumble, ForceBack)`),
-                    // ALSO probe the complementary offer branch so Branch B is never silently dropped!
-                    if let Some((oa, ob)) = offered {
-                        if oa != ob && combat_offer_alive == OFFER_MASK_BOTH {
+                    // W43A-8: when Step 2 uses an offered card under `>= 2` alive slots,
+                    // ALSO probe complementary stage-touching offer branches so none are silently dropped!
+                    if let Some(pool) = offered {
+                        let alive_canon = combat_offer_alive & pool.canon_mask();
+                        if alive_canon.count_ones() >= 2 {
                             let active = self
                                 .base
                                 .spells
@@ -5470,14 +5743,17 @@ impl StepState {
                                 0,
                                 used_mw_a,
                             );
-                            let probe_idx: Option<u8> = if alive_a == OFFER_MASK_A && touches_step2(ob)
-                            {
-                                Some(1)
-                            } else if alive_a == OFFER_MASK_B && touches_step2(oa) {
-                                Some(0)
-                            } else {
-                                None
-                            };
+                            let missing = alive_canon & !alive_a;
+                            let mut probe_idx: Option<u8> = None;
+                            let mut mm = missing;
+                            while mm != 0 {
+                                let i = mm.trailing_zeros() as u8;
+                                mm &= mm - 1;
+                                if touches_step2(pool.cards[i as usize]) {
+                                    probe_idx = Some(i);
+                                    break;
+                                }
+                            }
                             if let Some(other_idx) = probe_idx {
                                 let mut s_other: MinionsState = (**self.base).clone();
                                 s_other.apply_in_place(&MinionsMove::PickSpell { idx: other_idx });
@@ -5668,7 +5944,8 @@ impl StepState {
                         res_b.cs_tf_alt_mask,
                         used_mw_b0,
                     );
-                    if alive_b0 == OFFER_MASK_BOTH && alive_a0 != OFFER_MASK_BOTH {
+                    let full_canon = offered.map_or(OFFER_MASK_BOTH, |p| p.canon_mask());
+                    if alive_b0 == full_canon && alive_a0 != full_canon {
                         swap(&mut res_a, &mut res_b);
                     }
                     // Merge `MatchingSpell` vs `Terraform` toggle when both branches clear the
@@ -5892,7 +6169,7 @@ impl StepState {
         let board_reset = (!self.base.post_reset_same_turn && s_cs.post_reset_same_turn)
             || s_cs.scores != self.base.scores;
         if s_cs.winner != 0 || board_reset || s_cs.side != 0 {
-            if let Some((oa, ob)) = offered {
+            if let Some(pool) = offered {
                 let s_cs_picked = s_cs
                     .spells
                     .as_deref()
@@ -5900,14 +6177,21 @@ impl StepState {
                 if s_cs_picked {
                     let base_sp = self.base.spells.as_deref().unwrap();
                     let s_sp = s_cs.spells.as_deref().unwrap();
-                    let pick_code = if oa == ob {
+                    let pick_code = if pool.all_same() {
                         1u8
-                    } else if s_sp.cold.passed[0][ob.index()] > base_sp.cold.passed[0][ob.index()] {
-                        1u8
-                    } else if s_sp.cold.passed[0][oa.index()] > base_sp.cold.passed[0][oa.index()] {
-                        2u8
                     } else {
-                        compat_offer_pick_idx(Some((oa, ob)), self.offer_alive).map_or(1, |i| i + 1)
+                        let mut pool_cnt = [0u8; NUM_SPELLS];
+                        for &c in pool.as_slice() {
+                            pool_cnt[c.index()] = pool_cnt[c.index()].saturating_add(1);
+                        }
+                        let found = pool.as_slice().iter().enumerate().find_map(|(i, &c)| {
+                            let ci = c.index();
+                            let delta = s_sp.cold.passed[0][ci].saturating_sub(base_sp.cold.passed[0][ci]);
+                            (delta + 1 == pool_cnt[ci]).then_some(pool.canon_idx(i as u8) + 1)
+                        });
+                        found.unwrap_or_else(|| {
+                            compat_offer_pick_idx(Some(pool), self.offer_alive).map_or(1, |i| i + 1)
+                        })
                     };
                     self.spec.spells.pick_offer = pick_code;
                 }
@@ -5958,8 +6242,10 @@ impl StepState {
         self.pc = Some(Arc::new(PostCombatBundle {
             post: Some(Arc::new(s_cs)),
             pcb_ctx: None,
-            pcb_ctx_b: None,
-            pcb_sub_budget: None,
+            pcb_primary_mask: 0,
+            pcb_alt_ctxs: SmallVec4::new(),
+            pcb_base_ctx: None,
+            pcb_sub_budgets: SmallVec4::new(),
             pcb_pareto: None,
             combat_pareto: combat_pareto_opt.map(Arc::new),
             cs_state: Some(Arc::new(cs_st)),
@@ -5988,7 +6274,7 @@ impl StepState {
         let mut combat_delta_after_no_well = 0i32;
         let mut combat_delta_after_with_well = 0i32;
         let mut combat_disps: Vec<EnemyDisp> = Vec::new();
-        let offered = self.offered_pair();
+        let offered = self.offered_pool();
         let mut skip_single_plan_narrow = false;
         let spell_assist = has_spell_combat_assist(&self.base);
         let clearable = terrain_clear_masks(&self.base) > 1;
@@ -6022,11 +6308,8 @@ impl StepState {
                                 | MinionsMove::CastSpell3 { .. }
                         )
                     });
-                    // W43A-10 + W43A-R1: try unpicked replay first on `0b11` plans, retrying with
-                    // `PickSpell(0)` only if `uses_spell` needs the pending offer as collateral.
-                    let pick_idx = if uses_spell
-                        && (p.offer_alive == OFFER_MASK_A || p.offer_alive == OFFER_MASK_B)
-                    {
+                    let all_canon_alive = offered.is_some_and(|pool| p.offer_alive == pool.canon_mask());
+                    let pick_idx = if uses_spell && !all_canon_alive && p.offer_alive != OFFER_MASK_NONE {
                         compat_offer_pick_idx(offered, p.offer_alive)
                     } else {
                         None
@@ -6040,7 +6323,7 @@ impl StepState {
                     .or_else(|| {
                         if uses_spell
                             && pick_idx.is_none()
-                            && p.offer_alive == OFFER_MASK_BOTH
+                            && all_canon_alive
                             && offered.is_some()
                         {
                             extract_combat_plan_spends_with_pick(
@@ -6494,7 +6777,7 @@ impl StepState {
             || post.scores != self.base.scores;
         if post.winner != 0 || board_reset || post.side != 0 {
             // W43A-6(b) + W43A-10: set `pick_offer` on early exit iff `post` actually picked an offer.
-            if let Some((oa, ob)) = offered {
+            if let Some(pool) = offered {
                 let post_picked = post
                     .spells
                     .as_deref()
@@ -6502,14 +6785,21 @@ impl StepState {
                 if post_picked {
                     let base_sp = self.base.spells.as_deref().unwrap();
                     let p_sp = post.spells.as_deref().unwrap();
-                    let pick_code = if oa == ob {
+                    let pick_code = if pool.all_same() {
                         1u8
-                    } else if p_sp.cold.passed[0][ob.index()] > base_sp.cold.passed[0][ob.index()] {
-                        1u8
-                    } else if p_sp.cold.passed[0][oa.index()] > base_sp.cold.passed[0][oa.index()] {
-                        2u8
                     } else {
-                        compat_offer_pick_idx(Some((oa, ob)), self.offer_alive).map_or(1, |i| i + 1)
+                        let mut pool_cnt = [0u8; NUM_SPELLS];
+                        for &c in pool.as_slice() {
+                            pool_cnt[c.index()] = pool_cnt[c.index()].saturating_add(1);
+                        }
+                        let found = pool.as_slice().iter().enumerate().find_map(|(i, &c)| {
+                            let ci = c.index();
+                            let delta = p_sp.cold.passed[0][ci].saturating_sub(base_sp.cold.passed[0][ci]);
+                            (delta + 1 == pool_cnt[ci]).then_some(pool.canon_idx(i as u8) + 1)
+                        });
+                        found.unwrap_or_else(|| {
+                            compat_offer_pick_idx(Some(pool), self.offer_alive).map_or(1, |i| i + 1)
+                        })
                     };
                     self.spec.spells.pick_offer = pick_code;
                 }
@@ -6558,8 +6848,10 @@ impl StepState {
             self.pc = Some(Arc::new(PostCombatBundle {
                 post: Some(Arc::new(post)),
                 pcb_ctx: None,
-                pcb_ctx_b: None,
-                pcb_sub_budget: None,
+                pcb_primary_mask: 0,
+                pcb_alt_ctxs: SmallVec4::new(),
+                pcb_base_ctx: None,
+                pcb_sub_budgets: SmallVec4::new(),
                 pcb_pareto: None,
                 combat_pareto: combat_pareto_opt.map(Arc::new),
                 cs_state: Some(Arc::new(cs_st)),
@@ -8345,15 +8637,14 @@ impl StepState {
         spec: &SpellTurnSpec,
         include_settlement: bool,
         extra_phi_drop: u8,
-        branch_mask: u8,
+        branch_mask: u32,
     ) -> Option<SpellEvalCtx> {
         let (da_no, da_with, c_n_disps, c_c2a, split_c2a) =
             self.cs_state().map_or((0, 0, 0, [0; 5], None), |cs| {
-                let split = if cs.cs_cat2a_split && self.stage != Stage::CardSettlement {
-                    if branch_mask == OFFER_MASK_A {
-                        Some(cs.cs_cat2a_a)
-                    } else if branch_mask == OFFER_MASK_B {
-                        Some(cs.cs_cat2a_b)
+                let split = if let Some(ref by_slot) = cs.cs_cat2a_by_slot {
+                    if self.stage != Stage::CardSettlement && branch_mask.count_ones() == 1 {
+                        let slot = branch_mask.trailing_zeros() as usize;
+                        (slot < MAX_OFFER).then_some(by_slot[slot])
                     } else {
                         None
                     }
@@ -8379,13 +8670,14 @@ impl StepState {
         } else {
             spec
         };
-        let (offer_extra, has_offer) = match self.offered_pair() {
+        let (offer_extra, has_offer) = match self.offered_pool() {
             None => (None, false),
-            Some((a, b)) => {
-                if branch_mask == OFFER_MASK_A {
-                    (Some(a), true)
-                } else if branch_mask == OFFER_MASK_B {
-                    (Some(b), true)
+            Some(pool) if pool.is_empty() => (None, false),
+            Some(pool) => {
+                if branch_mask.count_ones() == 1 {
+                    (pool.get(branch_mask.trailing_zeros() as usize), true)
+                } else if pool.all_same() && branch_mask != OFFER_MASK_NONE {
+                    (Some(pool.cards[0]), true)
                 } else {
                     (None, true)
                 }
@@ -8407,29 +8699,31 @@ impl StepState {
     }
 
     /// Exact, order-independent multiset Cat-2a solver for post-combat `CS_DISP` displacements on
-    /// offer branch `branch_mask` (`W43A-9`): evaluates all feasible `[Stumble, DoubleStumble,
-    /// ForceBack, WildCard, Trap]` counts against `(base_hand + {branch_extra}) - combat_cat2a_fixed`
-    /// and per-enemy non-lethal `Trap` capacity, returning the feasible assignment maximizing
-    /// remaining `Phi` (or `None` if infeasible on this branch).
+    /// offer branch `branch_mask` (`W43A-9`, generalized `N`-offer): evaluates all feasible
+    /// `[Stumble, DoubleStumble, ForceBack, WildCard, Trap]` counts against
+    /// `(base_hand + {branch_extra}) - combat_cat2a_fixed` and per-enemy non-lethal `Trap`
+    /// capacity, returning the feasible assignment maximizing remaining `Phi` (or `None` if
+    /// infeasible on this branch).
     fn optimal_post_disp_cat2a_for_branch(
         &self,
         post: &MinionsState,
         spec_with_disps: &SpellTurnSpec,
         cs_ref: Option<&CsState>,
         extra_disp: Option<(u8, u32, u16)>,
-        branch_mask: u8,
+        branch_mask: u32,
         extra_phi_drop: u8,
     ) -> Option<[u8; 5]> {
         let base_sp = self.base.spells.as_deref()?;
         let active = base_sp.cold.active_mask;
         let base_hand = &base_sp.cold.hands[0];
-        let (offer_extra, has_offer) = match self.offered_pair() {
+        let (offer_extra, has_offer) = match self.offered_pool() {
             None => (None, false),
-            Some((oa, ob)) => {
-                if branch_mask == OFFER_MASK_A {
-                    (Some(oa), true)
-                } else if branch_mask == OFFER_MASK_B {
-                    (Some(ob), true)
+            Some(pool) if pool.is_empty() => (None, false),
+            Some(pool) => {
+                if branch_mask.count_ones() == 1 {
+                    (pool.get(branch_mask.trailing_zeros() as usize), true)
+                } else if pool.all_same() && branch_mask != OFFER_MASK_NONE {
+                    (Some(pool.cards[0]), true)
                 } else {
                     (None, true)
                 }
@@ -8596,50 +8890,47 @@ impl StepState {
         best.map(|(_, c2a)| c2a)
     }
 
-    fn eval_spell_ctx_alive(
+    /// Evaluate [`SpellEvalCtx`] for every alive canonical offer slot (`(slot_bit, ctx)`),
+    /// or `[(OFFER_MASK_NONE, ctx)]` when no offer is pending.
+    fn eval_spell_ctx_alive_slots(
         &self,
         board_for_durs: &MinionsState,
         spec: &SpellTurnSpec,
         include_settlement: bool,
         extra_phi_drop: u8,
-    ) -> (Option<SpellEvalCtx>, Option<SpellEvalCtx>) {
-        match self.offered_pair() {
-            None => (
-                self.eval_spell_ctx_branch(
+    ) -> SmallVec4<(u32, SpellEvalCtx)> {
+        let mut out = SmallVec4::new();
+        match self.offered_pool() {
+            None => {
+                if let Some(c) = self.eval_spell_ctx_branch(
                     board_for_durs,
                     spec,
                     include_settlement,
                     extra_phi_drop,
                     OFFER_MASK_NONE,
-                ),
-                None,
-            ),
-            Some(_) => {
-                let ca = if (self.offer_alive & OFFER_MASK_A) != 0 {
-                    self.eval_spell_ctx_branch(
+                ) {
+                    out.push((OFFER_MASK_NONE, c));
+                }
+            }
+            Some(pool) => {
+                let mut m = self.offer_alive & pool.canon_mask();
+                while m != 0 {
+                    let i = m.trailing_zeros() as u8;
+                    m &= m - 1;
+                    let sb = offer_slot_bit(i);
+                    if let Some(c) = self.eval_spell_ctx_branch(
                         board_for_durs,
                         spec,
                         include_settlement,
                         extra_phi_drop,
-                        OFFER_MASK_A,
-                    )
-                } else {
-                    None
-                };
-                let cb = if (self.offer_alive & OFFER_MASK_B) != 0 {
-                    self.eval_spell_ctx_branch(
-                        board_for_durs,
-                        spec,
-                        include_settlement,
-                        extra_phi_drop,
-                        OFFER_MASK_B,
-                    )
-                } else {
-                    None
-                };
-                (ca, cb)
+                        sb,
+                    ) {
+                        out.push((sb, c));
+                    }
+                }
             }
         }
+        out
     }
 
     fn eval_spell_ctx(
@@ -8649,7 +8940,7 @@ impl StepState {
         include_settlement: bool,
         extra_phi_drop: u8,
     ) -> Option<SpellEvalCtx> {
-        let mask = match self.offered_pair() {
+        let mask = match self.offered_pool() {
             None => OFFER_MASK_NONE,
             Some(_) => self.offer_alive,
         };
@@ -8961,7 +9252,7 @@ impl StepState {
         Option<PcbRealization>,
         [u8; NUM_SPELLS],
         (i32, i32, [u8; 5]),
-        u8,
+        u32,
     )> {
         let Some(post) = self.post() else {
             return Vec::new();
@@ -8971,15 +9262,21 @@ impl StepState {
         };
         let active = base_sp.cold.active_mask;
         let base_hand = base_sp.cold.hands[0];
-        let offered = self.offered_pair();
+        let offered = self.offered_pool();
         let offer_alive = self.offer_alive;
         let offer_extra_cnt = |sid: usize| -> u8 {
             match offered {
                 None => 0,
-                Some((oa, ob)) => {
-                    let has_a = (offer_alive & OFFER_MASK_A) != 0 && oa.index() == sid;
-                    let has_b = ob != oa && (offer_alive & OFFER_MASK_B) != 0 && ob.index() == sid;
-                    u8::from(has_a || has_b)
+                Some(pool) => {
+                    let mut m = offer_alive & pool.canon_mask();
+                    while m != 0 {
+                        let i = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        if pool.cards[i].index() == sid {
+                            return 1;
+                        }
+                    }
+                    0
                 }
             }
         };
@@ -9008,26 +9305,19 @@ impl StepState {
             .map_or(0, |cs| cs.used_chippers);
         let pcb_choices: Vec<(Option<PcbRealization>, Bb)> = match self.pcb_pareto() {
             Some(pp) if !pp.realizations.is_empty() => {
-                let ctx_a_opt = self.pcb_ctx();
-                let ctx_b_opt = self.pcb_ctx_b();
+                let branches = self.pcb_alive_branches();
                 let necro_mv = self.pcb_necro_move();
                 pp.realizations
                     .iter()
                     .map(|r| {
                         let mut ret_bb: Bb = 0;
                         if r.counts[CAT3_RETREAT] > 0 {
-                            let chosen_ctx = match (ctx_a_opt, ctx_b_opt) {
-                                (Some(ca), Some(cb)) => {
-                                    if r.fits_budget(&ca.budget) {
-                                        Some(ca)
-                                    } else {
-                                        Some(cb)
-                                    }
-                                }
-                                (Some(ca), None) => Some(ca),
-                                (None, Some(cb)) => Some(cb),
-                                (None, None) => None,
-                            };
+                            let chosen_ctx = branches
+                                .as_slice()
+                                .iter()
+                                .find(|(_, c)| r.fits_budget(&c.budget))
+                                .or_else(|| branches.first())
+                                .map(|(_, c)| c.as_ref());
                             if let Some(ctx) = chosen_ctx {
                                 if let Ok(mvs) = pcb_realize_to_moves(
                                     &pp.s_cs,
@@ -9182,7 +9472,7 @@ impl StepState {
             Option<PcbRealization>,
             [u8; NUM_SPELLS],
             (i32, i32, [u8; 5]),
-            u8,
+            u32,
         )> = Vec::new();
         let (cs_repeat_fixed, cs_delta_no, cs_delta_with) = self
             .cs_state()
@@ -9385,26 +9675,33 @@ impl StepState {
                                     ev.phi.is_legal(ev.count_s)
                                 }
                             };
-                            let cand_alive: u8 = match offered {
+                            let cand_alive: u32 = match offered {
                                 None => {
                                     if !check_branch(None, false) {
                                         continue;
                                     }
                                     OFFER_MASK_NONE
                                 }
-                                Some((oa, ob)) => {
-                                    let mut ca = offer_alive;
+                                Some(pool) => {
+                                    let mut ca = offer_alive & pool.canon_mask();
                                     if let Some((cp, _)) = cp_opt {
                                         ca &= cp.offer_alive;
                                     }
-                                    if (ca & OFFER_MASK_A) != 0 && !check_branch(Some(oa), true) {
-                                        ca &= !OFFER_MASK_A;
+                                    if ca == OFFER_MASK_NONE {
+                                        continue;
                                     }
-                                    if ob != oa
-                                        && (ca & OFFER_MASK_B) != 0
-                                        && !check_branch(Some(ob), true)
-                                    {
-                                        ca &= !OFFER_MASK_B;
+                                    // `baseCheck`-first short-circuit: 1 check when base hand suffices!
+                                    if !check_branch(None, true) {
+                                        let mut surv = OFFER_MASK_NONE;
+                                        let mut m = ca;
+                                        while m != 0 {
+                                            let i = m.trailing_zeros() as usize;
+                                            m &= m - 1;
+                                            if check_branch(Some(pool.cards[i]), true) {
+                                                surv |= 1u32 << i;
+                                            }
+                                        }
+                                        ca = surv;
                                     }
                                     if ca == OFFER_MASK_NONE {
                                         continue;
@@ -9450,9 +9747,9 @@ impl StepState {
         chosen_sp: SpellTurnSpec,
         pcb_opt: Option<&PcbRealization>,
         delta_meta: (i32, i32, [u8; 5]),
-        cand_alive: u8,
+        cand_alive: u32,
     ) -> bool {
-        if self.offered_pair().is_some() {
+        if self.offered_pool().is_some() {
             self.offer_alive &= cand_alive;
             if self.offer_alive == OFFER_MASK_NONE {
                 return false;
@@ -9473,6 +9770,7 @@ impl StepState {
             cs.combat_delta_after_no_well = delta_meta.0;
             cs.combat_delta_after_with_well = delta_meta.1;
             cs.combat_cat2a_fixed = delta_meta.2;
+            cs.cs_cat2a_by_slot = None;
         }
         true
     }
@@ -9493,7 +9791,7 @@ impl StepState {
                     .map_or([0; 5], |cs| cs.combat_cat2a_fixed);
                 self.spec.spells.cat2a_cards = base_c2a;
                 if let Some(cs) = self.cs_state_mut() {
-                    cs.cs_cat2a_split = false;
+                    cs.cs_cat2a_by_slot = None;
                 }
             }
             self.spell_phase = SPELL_PHASE_S0_ALT_CARD;
@@ -9537,33 +9835,25 @@ impl StepState {
     /// Materialize a selected unique `PcbRealization` `r*` into `self.spec.spells` and `self.post`
     /// (`M6`), clearing `self.pcb_pareto`.
     fn finalize_pcb_realization(&mut self, r: &PcbRealization) -> bool {
-        let ctx_a_opt = self.pcb_ctx();
-        let ctx_b_opt = self.pcb_ctx_b();
-        let Some(ctx) = (match (ctx_a_opt, ctx_b_opt) {
-            (Some(ca), Some(cb)) => {
-                if (self.offer_alive & OFFER_MASK_A) != 0 && r.fits_budget(&ca.budget) {
-                    Some(ca)
-                } else if (self.offer_alive & OFFER_MASK_B) != 0 && r.fits_budget(&cb.budget) {
-                    Some(cb)
-                } else {
-                    None
-                }
-            }
-            (Some(ca), None) => Some(ca),
-            (None, Some(cb)) => Some(cb),
-            (None, None) => None,
-        }) else {
+        let branches = self.pcb_alive_branches();
+        let Some(ctx_arc) = branches
+            .as_slice()
+            .iter()
+            .find(|(_, c)| r.fits_budget(&c.budget))
+            .map(|(_, c)| Arc::clone(c))
+            .or_else(|| (!self.has_multi_pcb()).then(|| self.pcb_ctx_arc().cloned()).flatten())
+        else {
             return false;
         };
         let Some(pareto) = self.pcb_pareto() else {
             return false;
         };
         let necro_move = self.pcb_necro_move();
-        let Ok(moves) = pcb_realize_to_moves(&pareto.s_cs, ctx, necro_move, &self.spec.spawns, r)
+        let Ok(moves) = pcb_realize_to_moves(&pareto.s_cs, &ctx_arc, necro_move, &self.spec.spawns, r)
         else {
             return false;
         };
-        let Some(s_post) = replay_pcb_moves_on_s_cs(&pareto.s_cs, ctx, &moves) else {
+        let Some(s_post) = replay_pcb_moves_on_s_cs(&pareto.s_cs, &ctx_arc, &moves) else {
             return false;
         };
         self.spec.spells.pcb_cards = r.counts;
@@ -9573,8 +9863,9 @@ impl StepState {
             let pc = self.pc_mut();
             pc.post = Some(Arc::new(s_post));
             pc.pcb_pareto = None;
-            pc.pcb_ctx_b = None;
-            pc.pcb_sub_budget = None;
+            pc.pcb_alt_ctxs.clear();
+            pc.pcb_base_ctx = None;
+            pc.pcb_sub_budgets.clear();
         }
         true
     }
@@ -9582,9 +9873,13 @@ impl StepState {
     /// Apply a precomputed [`PcbDoneMemoVal`] on `Stage::PostCombatBoard`, transitioning to
     /// `Stage::EndDurations` without re-querying `PCB_DONE_MEMO`.
     fn apply_pcb_done_val(&mut self, val: PcbDoneMemoVal) {
-        // Wave 43: in the 1-touching PCB dominance case (`pcb_sub_budget`), check whether ANY
-        // realization in `M_pcb(dom)` fits `sub_budget`; if none fits, narrow `offer_alive`!
-        if let Some((sub_bit, sub_budget)) = self.pcb_sub_budget() {
+        // Generalized `N`-offer dominance narrowing: for each dominated `(sub_mask, sub_budget)`,
+        // check whether ANY realization in `M_pcb` fits `sub_budget`; if none fits, clear `sub_mask`!
+        let sub_budgets: SmallVec4<(u32, Cat3Budget)> = self
+            .pc
+            .as_deref()
+            .map_or_else(SmallVec4::new, |pc| pc.pcb_sub_budgets.clone());
+        for &(sub_mask, sub_budget) in sub_budgets.as_slice() {
             let sub_fits = if let Some(ref pareto) = val.pcb_pareto {
                 pareto
                     .realizations
@@ -9600,7 +9895,7 @@ impl StepState {
                 single_r.fits_budget(&sub_budget)
             };
             if !sub_fits {
-                self.offer_alive &= !sub_bit;
+                self.offer_alive &= !sub_mask;
             }
         }
         if val.ret_orig_bb != 0 {
@@ -9615,13 +9910,15 @@ impl StepState {
         {
             let pc = self.pc_mut();
             pc.post = Some(val.s_post);
-            pc.pcb_sub_budget = None;
+            pc.pcb_sub_budgets.clear();
             if let Some(pareto) = val.pcb_pareto {
                 pc.pcb_pareto = Some(pareto);
             } else {
                 pc.pcb_pareto = None;
                 pc.pcb_ctx = None;
-                pc.pcb_ctx_b = None;
+                pc.pcb_primary_mask = 0;
+                pc.pcb_alt_ctxs.clear();
+                pc.pcb_base_ctx = None;
             }
         }
         self.stage = Stage::EndDurations;
@@ -9629,68 +9926,64 @@ impl StepState {
         self.idx = 0;
     }
 
-    /// Wave 43 dual-ctx PCB helper: narrow `offer_alive` strictly on hard `Infeasible` (`W43-G5`)
-    /// after a non-DONE PCB choice, dropping the dead `PcbCtx` once 1-bit remains.
-    /// When `allow_lazy_dead == true` and NEITHER alive branch proves `Feasible` at Tier-1
-    /// (`(Capped, Capped)` / `(Capped, Infeasible)` / `(Infeasible, Capped)`), marks `self.invalid`
-    /// identically to single-ctx lazy PCB instead of cascading into eager depth-2 enumeration.
-    /// Returns `(surviving_single_ctx_wit, dual_branch_feasible)`.
+    /// Generalized `N`-offer multi-ctx PCB helper with `baseCheck`-first short-circuit:
+    /// narrows `offer_alive` strictly on hard `Infeasible` (`W43-G5`) after a non-DONE PCB choice,
+    /// collapsing to the 1-ctx fast path once only 1 antichain group survives.
     fn narrow_dual_pcb_after_step(
         &mut self,
         allow_lazy_dead: bool,
     ) -> (Option<PcbFastWitness>, bool) {
-        let (Some(ctx_a), Some(ctx_b)) = (self.pcb_ctx_arc().cloned(), self.pcb_ctx_b_arc().cloned())
-        else {
+        if !self.has_multi_pcb() {
             return (None, false);
-        };
-        let nm = self.pcb_necro_move();
-        let (va, wa) = if (self.offer_alive & OFFER_MASK_A) != 0 {
-            pcb_partial_witness_lazy_tier1(&ctx_a, nm, &self.spec.spawns)
-        } else {
-            (
-                PcbFeasVerdict::Infeasible,
-                PcbFastWitness {
-                    fast_accept_bb: [0; NUM_UNITS],
-                    fast_necro_bb: 0,
-                    has_witness: false,
-                },
-            )
-        };
-        let (vb, wb) = if (self.offer_alive & OFFER_MASK_B) != 0 {
-            pcb_partial_witness_lazy_tier1(&ctx_b, nm, &self.spec.spawns)
-        } else {
-            (
-                PcbFeasVerdict::Infeasible,
-                PcbFastWitness {
-                    fast_accept_bb: [0; NUM_UNITS],
-                    fast_necro_bb: 0,
-                    has_witness: false,
-                },
-            )
-        };
-        // W43-G5: ONLY clear a bit on hard `Infeasible`, NEVER on `Capped`!
-        if va == PcbFeasVerdict::Infeasible {
-            self.offer_alive &= !OFFER_MASK_A;
         }
-        if vb == PcbFeasVerdict::Infeasible {
-            self.offer_alive &= !OFFER_MASK_B;
+        let nm = self.pcb_necro_move();
+        // `baseCheck`-first short-circuit: if base hand alone is Feasible, ALL alive groups
+        // survive by hand-monotonicity in 1 solver call!
+        if let Some(bctx) = self.pcb_base_ctx() {
+            if pcb_partial_witness_lazy_tier1(bctx, nm, &self.spec.spawns).0
+                == PcbFeasVerdict::Feasible
+            {
+                return (None, true);
+            }
+        }
+        let branches = self.pcb_alive_branches();
+        let mut any_feas = false;
+        let mut surviving_wits: SmallVec4<(u32, Option<PcbFastWitness>)> = SmallVec4::new();
+        for (mask, cx) in branches.as_slice() {
+            let (v, w) = pcb_partial_witness_lazy_tier1(cx, nm, &self.spec.spawns);
+            match v {
+                PcbFeasVerdict::Feasible => {
+                    any_feas = true;
+                    surviving_wits.push((*mask, w.has_witness.then_some(w)));
+                }
+                PcbFeasVerdict::Infeasible => {
+                    // W43-G5: ONLY clear bits on hard `Infeasible`, NEVER on `Capped`!
+                    self.offer_alive &= !*mask;
+                }
+                PcbFeasVerdict::Capped => {
+                    surviving_wits.push((*mask, None));
+                }
+            }
         }
         if self.offer_alive == OFFER_MASK_NONE {
             self.invalid = true;
             return (None, false);
         }
-        let any_feas = va == PcbFeasVerdict::Feasible || vb == PcbFeasVerdict::Feasible;
         if allow_lazy_dead && !any_feas {
             self.invalid = true;
             return (None, false);
         }
-        if self.offer_alive == OFFER_MASK_A {
-            self.pc_mut().pcb_ctx_b = None;
-            return (wa.has_witness.then_some(wa), false);
-        } else if self.offer_alive == OFFER_MASK_B {
-            let pc = self.pc_mut();
-            pc.pcb_ctx = pc.pcb_ctx_b.take();
-            return (wb.has_witness.then_some(wb), false);
+        self.prune_multi_pcb_to_alive();
+        if self.invalid {
+            return (None, false);
+        }
+        if !self.has_multi_pcb() {
+            let wit = surviving_wits
+                .as_slice()
+                .iter()
+                .find(|(m, _)| (*m & self.offer_alive) != 0)
+                .and_then(|(_, w)| w.clone());
+            return (wit, false);
         }
         (None, any_feas)
     }
@@ -9708,32 +10001,36 @@ impl StepState {
                 return;
             };
             let necro_move = self.pcb_necro_move();
-            if let Some(ctx_b) = self.pcb_ctx_b_arc().cloned() {
-                let m_a = if (self.offer_alive & OFFER_MASK_A) != 0 {
-                    pcb_enumerate_pareto(&s_cs_arc, &ctx_a, necro_move, &self.spec.spawns)
-                } else {
-                    Vec::new()
-                };
-                let m_b = if (self.offer_alive & OFFER_MASK_B) != 0 {
-                    pcb_enumerate_pareto(&s_cs_arc, &ctx_b, necro_move, &self.spec.spawns)
-                } else {
-                    Vec::new()
-                };
-                if m_a.is_empty() {
-                    self.offer_alive &= !OFFER_MASK_A;
+            if self.has_multi_pcb() {
+                let branches = self.pcb_alive_branches();
+                let mut m_all: Vec<PcbRealization> = Vec::new();
+                let mut surviving_ctxs: SmallVec4<(u32, Arc<PcbCtx>)> = SmallVec4::new();
+                for (mask, cx) in branches.as_slice() {
+                    let m_i = pcb_enumerate_pareto(&s_cs_arc, cx, necro_move, &self.spec.spawns);
+                    if m_i.is_empty() {
+                        self.offer_alive &= !*mask;
+                    } else {
+                        surviving_ctxs.push((*mask, Arc::clone(cx)));
+                        for r in m_i {
+                            if !m_all.contains(&r) {
+                                m_all.push(r);
+                            }
+                        }
+                    }
                 }
-                if m_b.is_empty() {
-                    self.offer_alive &= !OFFER_MASK_B;
-                }
-                if self.offer_alive == OFFER_MASK_NONE {
+                if self.offer_alive == OFFER_MASK_NONE || surviving_ctxs.is_empty() {
                     self.invalid = true;
                     return;
                 }
-                if self.offer_alive == OFFER_MASK_A {
-                    self.pc_mut().pcb_ctx_b = None;
+                self.prune_multi_pcb_to_alive();
+                if self.invalid {
+                    return;
+                }
+                if !self.has_multi_pcb() {
+                    let only_ctx = self.pcb_ctx_arc().cloned().expect("surviving pcb ctx");
                     match pcb_done_memo_get_or_compute(
                         &s_cs_arc,
-                        &ctx_a,
+                        &only_ctx,
                         necro_move,
                         &self.spec.spawns,
                     ) {
@@ -9741,27 +10038,6 @@ impl StepState {
                         PcbDoneMemoOutcome::Valid(val) => self.apply_pcb_done_val(val),
                     }
                     return;
-                }
-                if self.offer_alive == OFFER_MASK_B {
-                    let pc = self.pc_mut();
-                    pc.pcb_ctx = pc.pcb_ctx_b.take();
-                    match pcb_done_memo_get_or_compute(
-                        &s_cs_arc,
-                        &ctx_b,
-                        necro_move,
-                        &self.spec.spawns,
-                    ) {
-                        PcbDoneMemoOutcome::Invalid => self.invalid = true,
-                        PcbDoneMemoOutcome::Valid(val) => self.apply_pcb_done_val(val),
-                    }
-                    return;
-                }
-                // Both branches survive: merge `M_pcb(A) ∪ M_pcb(B)` (deduped).
-                let mut m_all = m_a;
-                for r in m_b {
-                    if !m_all.contains(&r) {
-                        m_all.push(r);
-                    }
                 }
                 let mut forced = m_all[0].counts;
                 let mut min_phi_drop = m_all[0].phi_drop;
@@ -9779,11 +10055,11 @@ impl StepState {
                     + forced[CAT3_FAR]
                     + forced[CAT3_RAISE];
                 let extra_phi_drop = min_phi_drop.saturating_sub(forced_phi_drop);
-                let first_ctx: &PcbCtx = if m_all[0].fits_budget(&ctx_a.budget) {
-                    &ctx_a
-                } else {
-                    &ctx_b
-                };
+                let first_ctx: &PcbCtx = surviving_ctxs
+                    .as_slice()
+                    .iter()
+                    .find(|(_, c)| m_all[0].fits_budget(&c.budget))
+                    .map_or(&ctx_a, |(_, c)| c.as_ref());
                 let Ok(moves) = pcb_realize_to_moves(
                     &s_cs_arc,
                     first_ctx,
@@ -10024,7 +10300,6 @@ impl StepState {
         let (Some(post), Some(ctx)) = (self.post(), self.pcb_ctx()) else {
             return PcbFeasVerdict::Infeasible;
         };
-        let ctx_b_opt = self.pcb_ctx_b();
         let necro_move = self.pcb_necro_move();
         let eval_ctx = |c: &PcbCtx, use_fast: bool| -> PcbFeasVerdict {
             if choice == PCB_DONE_CHOICE {
@@ -10060,26 +10335,27 @@ impl StepState {
                 PcbFeasVerdict::Infeasible
             }
         };
-        let Some(ctx_b) = ctx_b_opt else {
+        if !self.has_multi_pcb() {
             return eval_ctx(ctx, true);
-        };
-        let va = if (self.offer_alive & OFFER_MASK_A) != 0 {
-            eval_ctx(ctx, false)
-        } else {
-            PcbFeasVerdict::Infeasible
-        };
-        if va == PcbFeasVerdict::Feasible {
-            return PcbFeasVerdict::Feasible;
         }
-        let vb = if (self.offer_alive & OFFER_MASK_B) != 0 {
-            eval_ctx(ctx_b, false)
+        // `baseCheck`-first short-circuit for multi-PCB option feasibility.
+        if let Some(bctx) = self.pcb_base_ctx() {
+            if eval_ctx(bctx, false) == PcbFeasVerdict::Feasible {
+                return PcbFeasVerdict::Feasible;
+            }
+        }
+        let mut any_capped = false;
+        for (_, cx) in self.pcb_alive_branches().as_slice() {
+            match eval_ctx(cx, false) {
+                PcbFeasVerdict::Feasible => return PcbFeasVerdict::Feasible,
+                PcbFeasVerdict::Capped => any_capped = true,
+                PcbFeasVerdict::Infeasible => {}
+            }
+        }
+        if any_capped {
+            PcbFeasVerdict::Capped
         } else {
             PcbFeasVerdict::Infeasible
-        };
-        match (va, vb) {
-            (_, PcbFeasVerdict::Feasible) => PcbFeasVerdict::Feasible,
-            (PcbFeasVerdict::Capped, _) | (_, PcbFeasVerdict::Capped) => PcbFeasVerdict::Capped,
-            _ => PcbFeasVerdict::Infeasible,
         }
     }
 
@@ -10121,9 +10397,11 @@ impl StepState {
                         false
                     }
                 };
-                if let Some(ctx_b) = self.pcb_ctx_b() {
-                    ((self.offer_alive & OFFER_MASK_A) != 0 && check_esc(ctx))
-                        || ((self.offer_alive & OFFER_MASK_B) != 0 && check_esc(ctx_b))
+                if self.has_multi_pcb() {
+                    self.pcb_alive_branches()
+                        .as_slice()
+                        .iter()
+                        .any(|(_, cx)| check_esc(cx))
                 } else {
                     check_esc(ctx)
                 }
@@ -10173,25 +10451,21 @@ impl StepState {
             let Some(ctx) = self.pcb_ctx() else {
                 return (Vec::new(), None, false);
             };
-            if let Some(ctx_b) = self.pcb_ctx_b() {
-                let mut opts = if (self.offer_alive & OFFER_MASK_A) != 0 {
-                    self.pcb_options_mode_with_witness(post, ctx, limit, lazy_pcb, false, None).0
-                } else {
-                    Vec::new()
-                };
-                if limit < usize::MAX && opts.len() >= limit {
-                    opts.sort_unstable();
-                    opts.dedup();
-                    if opts.len() >= limit {
-                        opts.truncate(limit);
-                        return (opts, None, false);
-                    }
-                }
-                if (self.offer_alive & OFFER_MASK_B) != 0 {
-                    let opts_b = self
-                        .pcb_options_mode_with_witness(post, ctx_b, limit, lazy_pcb, false, None)
+            if self.has_multi_pcb() {
+                let mut opts = Vec::new();
+                for (_, cx) in self.pcb_alive_branches().as_slice() {
+                    let opts_i = self
+                        .pcb_options_mode_with_witness(post, cx, limit, lazy_pcb, false, None)
                         .0;
-                    opts.extend(opts_b);
+                    opts.extend(opts_i);
+                    if limit < usize::MAX && opts.len() >= limit {
+                        opts.sort_unstable();
+                        opts.dedup();
+                        if opts.len() >= limit {
+                            opts.truncate(limit);
+                            return (opts, None, false);
+                        }
+                    }
                 }
                 opts.sort_unstable();
                 opts.dedup();
@@ -11499,17 +11773,13 @@ impl StepState {
             let Some(ctx) = self.pcb_ctx() else {
                 return Vec::new();
             };
-            if let Some(ctx_b) = self.pcb_ctx_b() {
-                let mut opts = if (self.offer_alive & OFFER_MASK_A) != 0 {
-                    self.pcb_options_mode_with_witness(post, ctx, limit, lazy_pcb, false, None).0
-                } else {
-                    Vec::new()
-                };
-                if (self.offer_alive & OFFER_MASK_B) != 0 {
-                    let opts_b = self
-                        .pcb_options_mode_with_witness(post, ctx_b, limit, lazy_pcb, false, None)
+            if self.has_multi_pcb() {
+                let mut opts = Vec::new();
+                for (_, cx) in self.pcb_alive_branches().as_slice() {
+                    let opts_i = self
+                        .pcb_options_mode_with_witness(post, cx, limit, lazy_pcb, false, None)
                         .0;
-                    opts.extend(opts_b);
+                    opts.extend(opts_i);
                 }
                 opts.sort_unstable();
                 opts.dedup();
@@ -11527,8 +11797,9 @@ impl StepState {
         };
         let extra_phi_drop = self.pcb_extra_phi_drop();
         if self.stage == Stage::CombatSpells || self.stage == Stage::EndDurations {
-            if self.offer_alive == OFFER_MASK_BOTH {
-                if let Some((oa, ob)) = self.offered_pair() {
+            if let Some(pool) = self.offered_pool() {
+                let alive_canon = self.offer_alive & pool.canon_mask();
+                if alive_canon.count_ones() >= 2 {
                     let active = sp.cold.active_mask;
                     let touches = |s: SpellId| -> bool {
                         if (active & s.bit()) == 0 {
@@ -11544,42 +11815,64 @@ impl StepState {
                                 || (27..=44).contains(&s.index())
                         }
                     };
-                    let ta = touches(oa);
-                    let tb = ob != oa && touches(ob);
-                    let cs_split = self.cs_state().is_some_and(|cs| cs.cs_cat2a_split);
-                    let (ctx_a_opt, ctx_b_opt) =
-                        self.eval_spell_ctx_alive(post, &self.spec.spells, false, extra_phi_drop);
-                    if (ta && tb) || cs_split {
-                        let mut out = Vec::new();
-                        if let Some(ref ca) = ctx_a_opt {
-                            self.spell_options_stage_for_ctx(
-                                post,
-                                sp,
-                                ca,
-                                OFFER_MASK_A,
-                                extra_phi_drop,
-                                limit,
-                                early,
-                                &mut out,
-                            );
+                    let cs_split = self
+                        .cs_state()
+                        .is_some_and(|cs| cs.cs_cat2a_by_slot.is_some());
+                    let mut touching_slots: SmallVec4<u8> = SmallVec4::new();
+                    let mut first_non_touching: Option<u8> = None;
+                    let mut m = alive_canon;
+                    while m != 0 {
+                        let i = m.trailing_zeros() as u8;
+                        m &= m - 1;
+                        if touches(pool.cards[i as usize]) {
+                            touching_slots.push(i);
+                        } else if first_non_touching.is_none() {
+                            first_non_touching = Some(i);
                         }
-                        if !(early && out.len() >= limit) {
-                            if let Some(ref cb) = ctx_b_opt {
-                                // Use a separate vector for Branch B so a duplicate `DONE` entry
-                                // shared with Branch A never trips `early && out.len() >= limit`
-                                // before Branch B's first non-DONE spell is emitted!
-                                let mut out_b = Vec::new();
+                    }
+                    if cs_split || touching_slots.len() >= 2 {
+                        // Collect options across all touching slots (or all alive slots if cs_split).
+                        let mut out = Vec::new();
+                        let mut iter_mask = if cs_split {
+                            alive_canon
+                        } else {
+                            let mut tm = 0u32;
+                            for &i in touching_slots.as_slice() {
+                                tm |= offer_slot_bit(i);
+                            }
+                            tm
+                        };
+                        while iter_mask != 0 {
+                            let i = iter_mask.trailing_zeros() as u8;
+                            iter_mask &= iter_mask - 1;
+                            let sb = offer_slot_bit(i);
+                            if let Some(c) = self.eval_spell_ctx_branch(
+                                post,
+                                &self.spec.spells,
+                                false,
+                                extra_phi_drop,
+                                sb,
+                            ) {
+                                let mut out_i = Vec::new();
                                 self.spell_options_stage_for_ctx(
                                     post,
                                     sp,
-                                    cb,
-                                    OFFER_MASK_B,
+                                    &c,
+                                    sb,
                                     extra_phi_drop,
                                     limit,
                                     early,
-                                    &mut out_b,
+                                    &mut out_i,
                                 );
-                                out.extend(out_b);
+                                out.extend(out_i);
+                                if early {
+                                    out.sort_unstable();
+                                    out.dedup();
+                                    if out.len() >= limit {
+                                        out.truncate(limit);
+                                        return out;
+                                    }
+                                }
                             }
                         }
                         out.sort_unstable();
@@ -11589,19 +11882,27 @@ impl StepState {
                         }
                         return out;
                     }
-                    let (chosen_ctx, chosen_mask) = if !ta && tb {
-                        (ctx_b_opt.as_ref(), OFFER_MASK_B)
-                    } else {
-                        (ctx_a_opt.as_ref(), OFFER_MASK_A)
-                    };
-                    let Some(ctx) = chosen_ctx else {
+                    // 0 or 1 stage-touching offer slot: that slot dominates all non-touching slots!
+                    let chosen_slot = touching_slots
+                        .first()
+                        .copied()
+                        .or(first_non_touching)
+                        .unwrap_or(0);
+                    let chosen_mask = offer_slot_bit(chosen_slot);
+                    let Some(ctx) = self.eval_spell_ctx_branch(
+                        post,
+                        &self.spec.spells,
+                        false,
+                        extra_phi_drop,
+                        chosen_mask,
+                    ) else {
                         return Vec::new();
                     };
                     let mut out = Vec::new();
                     self.spell_options_stage_for_ctx(
                         post,
                         sp,
-                        ctx,
+                        &ctx,
                         chosen_mask,
                         extra_phi_drop,
                         limit,
@@ -11653,24 +11954,24 @@ impl StepState {
                         let all_same_eff = exact_matches[1..]
                             .iter()
                             .all(|&i| Self::s0_cands_same_effect(first, &cands[i]));
+                        let union_em = exact_matches
+                            .iter()
+                            .fold(OFFER_MASK_NONE, |acc, &i| acc | cands[i].4);
                         let sep_by_offer = !all_same_eff
-                            && self.offer_alive == OFFER_MASK_BOTH
-                            && self.offered_pair().is_some_and(|(a, b)| a != b)
-                            && exact_matches
-                                .iter()
-                                .any(|&i| cands[i].4 != OFFER_MASK_BOTH)
-                            && exact_matches
-                                .iter()
-                                .any(|&i| (cands[i].4 & OFFER_MASK_A) != 0)
-                            && exact_matches
-                                .iter()
-                                .any(|&i| (cands[i].4 & OFFER_MASK_B) != 0);
+                            && self.offered_pool().is_some_and(|p| {
+                                let ac = self.offer_alive & p.canon_mask();
+                                ac.count_ones() >= 2
+                                    && exact_matches.iter().any(|&i| (cands[i].4 & ac) != ac)
+                                    && (union_em & ac).count_ones() >= 2
+                            });
                         if sep_by_offer {
-                            if let Some((a, b)) = self.offered_pair() {
-                                let lo = (a as u8).min(b as u8);
-                                let hi = (a as u8).max(b as u8);
-                                out.push((SETTLE_PICK_OFFER_CHOICE, lo));
-                                out.push((SETTLE_PICK_OFFER_CHOICE, hi));
+                            if let Some(pool) = self.offered_pool() {
+                                let mut m = self.offer_alive & union_em & pool.canon_mask();
+                                while m != 0 {
+                                    let i = m.trailing_zeros() as usize;
+                                    m &= m - 1;
+                                    out.push((SETTLE_PICK_OFFER_CHOICE, pool.cards[i] as u8));
+                                }
                             }
                         } else {
                             out.push((SETTLE_SKIP_OR_RANDOM_CHOICE, 0));
@@ -11678,25 +11979,24 @@ impl StepState {
                     }
                 }
                 SPELL_PHASE_S1_WELL => {
-                    let (ca_opt, cb_opt) =
-                        self.eval_spell_ctx_alive(post, &self.spec.spells, true, 0);
-                    let mw_bounced = ca_opt
-                        .as_ref()
-                        .or(cb_opt.as_ref())
-                        .is_some_and(|c| c.mw_bounced);
-                    let no_ok = ca_opt.as_ref().is_some_and(|c| c.phi.no_well_ok(c.count_s))
-                        || cb_opt.as_ref().is_some_and(|c| c.phi.no_well_ok(c.count_s));
-                    let any_opt = ca_opt.as_ref().is_some_and(|c| c.phi.mana_well_optional())
-                        || cb_opt.as_ref().is_some_and(|c| c.phi.mana_well_optional());
+                    let ctxs = self.eval_spell_ctx_alive_slots(post, &self.spec.spells, true, 0);
+                    let mw_bounced = ctxs.as_slice().iter().any(|(_, c)| c.mw_bounced);
+                    let no_ok = ctxs
+                        .as_slice()
+                        .iter()
+                        .any(|(_, c)| c.phi.no_well_ok(c.count_s));
+                    let any_opt = ctxs
+                        .as_slice()
+                        .iter()
+                        .any(|(_, c)| c.phi.mana_well_optional());
                     if !mw_bounced && no_ok && any_opt {
                         out.push((SETTLE_USE_WELL_CHOICE, 0));
                         out.push((SETTLE_SKIP_OR_RANDOM_CHOICE, 0));
                     }
                 }
                 SPELL_PHASE_S2_DEBT => {
-                    let (ca_opt, cb_opt) =
-                        self.eval_spell_ctx_alive(post, &self.spec.spells, true, 0);
-                    let Some(c0) = ca_opt.as_ref().or(cb_opt.as_ref()) else {
+                    let ctxs = self.eval_spell_ctx_alive_slots(post, &self.spec.spells, true, 0);
+                    let Some((_, c0)) = ctxs.first() else {
                         return out;
                     };
                     if c0.cur_mana < 0
@@ -11707,12 +12007,10 @@ impl StepState {
                         if rem_total > 0 && (-c0.cur_mana) < rem_total {
                             let mut non_cantrips = Vec::new();
                             for sid in 0..NUM_SPELLS as u8 {
-                                let avail = ca_opt
-                                    .as_ref()
-                                    .is_some_and(|c| c.rem_hand[sid as usize] > 0)
-                                    || cb_opt
-                                        .as_ref()
-                                        .is_some_and(|c| c.rem_hand[sid as usize] > 0);
+                                let avail = ctxs
+                                    .as_slice()
+                                    .iter()
+                                    .any(|(_, c)| c.rem_hand[sid as usize] > 0);
                                 if avail {
                                     let sp_id = SpellId::from_u8(sid).expect("valid spell id");
                                     if !sp_id.is_cantrip() {
@@ -11730,13 +12028,14 @@ impl StepState {
                     }
                 }
                 SPELL_PHASE_S3_OFFER => {
-                    if self.offer_alive == OFFER_MASK_BOTH {
-                        if let Some((a, b)) = self.offered_pair() {
-                            if a != b {
-                                let lo = (a as u8).min(b as u8);
-                                let hi = (a as u8).max(b as u8);
-                                out.push((SETTLE_PICK_OFFER_CHOICE, lo));
-                                out.push((SETTLE_PICK_OFFER_CHOICE, hi));
+                    if let Some(pool) = self.offered_pool() {
+                        let alive_canon = self.offer_alive & pool.canon_mask();
+                        if alive_canon.count_ones() >= 2 {
+                            let mut m = alive_canon;
+                            while m != 0 {
+                                let i = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                out.push((SETTLE_PICK_OFFER_CHOICE, pool.cards[i] as u8));
                             }
                         }
                     }
@@ -11754,7 +12053,7 @@ impl StepState {
         post: &MinionsState,
         sp: &SpellState,
         ctx: &SpellEvalCtx,
-        branch_mask: u8,
+        branch_mask: u32,
         extra_phi_drop: u8,
         limit: usize,
         early: bool,
@@ -12708,14 +13007,14 @@ impl StepState {
             Option<PcbRealization>,
             [u8; NUM_SPELLS],
             (i32, i32, [u8; 5]),
-            u8,
+            u32,
         ),
         b: &(
             SpellTurnSpec,
             Option<PcbRealization>,
             [u8; NUM_SPELLS],
             (i32, i32, [u8; 5]),
-            u8,
+            u32,
         ),
     ) -> bool {
         a.0.combat_cards == b.0.combat_cards
@@ -12779,23 +13078,21 @@ impl StepState {
                 let all_same_eff = cands[1..]
                     .iter()
                     .all(|c| Self::s0_cands_same_effect(&cands[0], c));
-                if !all_same_eff
-                    && self.offer_alive == OFFER_MASK_BOTH
-                    && self.offered_pair().is_some_and(|(a, b)| a != b)
-                    && cands.iter().any(|c| c.4 != OFFER_MASK_BOTH)
-                    && cands.iter().any(|c| (c.4 & OFFER_MASK_A) != 0)
-                    && cands.iter().any(|c| (c.4 & OFFER_MASK_B) != 0)
-                {
-                    // W43A-11: distinct effects separated by offer branch (e.g. `Repeat->Fester`
-                    // `[0b01]` vs `Repeat->Dismember` `[0b10]`) MUST expose `SETTLE_PICK_OFFER_CHOICE`
-                    // in `S0_ALT_CARD` rather than silently dropping one branch!
+                let union_cands = cands.iter().fold(OFFER_MASK_NONE, |acc, c| acc | c.4);
+                let sep_by_offer = !all_same_eff
+                    && self.offered_pool().is_some_and(|p| {
+                        let ac = self.offer_alive & p.canon_mask();
+                        ac.count_ones() >= 2
+                            && cands.iter().any(|c| (c.4 & ac) != ac)
+                            && (union_cands & ac).count_ones() >= 2
+                    });
+                if sep_by_offer {
+                    // W43A-11: distinct effects separated by offer branch MUST expose
+                    // `SETTLE_PICK_OFFER_CHOICE` in `S0_ALT_CARD` rather than silently dropping one!
                     return false;
                 }
                 let (best_idx, union_alive) = if all_same_eff {
-                    (
-                        0usize,
-                        cands.iter().fold(OFFER_MASK_NONE, |acc, c| acc | c.4),
-                    )
+                    (0usize, union_cands)
                 } else {
                     let bi = cands
                         .iter()
@@ -12820,21 +13117,18 @@ impl StepState {
             return false;
         }
         let post = self.post().expect("spell state checked above");
-        let (ca_opt, cb_opt) = self.eval_spell_ctx_alive(post, &self.spec.spells, true, 0);
-        if ca_opt.is_none() && cb_opt.is_none() {
+        let ctxs = self.eval_spell_ctx_alive_slots(post, &self.spec.spells, true, 0);
+        if ctxs.is_empty() {
             self.invalid = true;
             return false;
         }
-        let offered = self.offered_pair();
+        let offered = self.offered_pool();
         match self.spell_phase {
             SPELL_PHASE_NONE | SPELL_PHASE_S1_WELL => {
                 self.spell_phase = SPELL_PHASE_S1_WELL;
-                let mw_bounced = ca_opt
-                    .as_ref()
-                    .or(cb_opt.as_ref())
-                    .is_some_and(|c| c.mw_bounced);
+                let mw_bounced = ctxs.as_slice().iter().any(|(_, c)| c.mw_bounced);
                 if offered.is_none() {
-                    let ctx = ca_opt.as_ref().expect("no-offer ctx");
+                    let ctx = &ctxs.as_slice()[0].1;
                     if !ctx.phi.is_legal(ctx.count_s) {
                         self.invalid = true;
                         return false;
@@ -12851,18 +13145,23 @@ impl StepState {
                     self.spell_phase = SPELL_PHASE_S2_DEBT;
                     return true;
                 }
-                let no_a = !mw_bounced
-                    && ca_opt.as_ref().is_some_and(|c| c.phi.no_well_ok(c.count_s));
-                let no_b = !mw_bounced
-                    && cb_opt.as_ref().is_some_and(|c| c.phi.no_well_ok(c.count_s));
-                let with_a = ca_opt
-                    .as_ref()
-                    .is_some_and(|c| c.phi.with_well_ok(c.count_s));
-                let with_b = cb_opt
-                    .as_ref()
-                    .is_some_and(|c| c.phi.with_well_ok(c.count_s));
-                let no_mask = (u8::from(no_a) | (u8::from(no_b) << 1)) & self.offer_alive;
-                let with_mask = (u8::from(with_a) | (u8::from(with_b) << 1)) & self.offer_alive;
+                let mut no_mask = OFFER_MASK_NONE;
+                let mut with_mask = OFFER_MASK_NONE;
+                let mut opt_mask = OFFER_MASK_NONE;
+                for (sb, c) in ctxs.as_slice() {
+                    if !mw_bounced && c.phi.no_well_ok(c.count_s) {
+                        no_mask |= *sb;
+                    }
+                    if c.phi.with_well_ok(c.count_s) {
+                        with_mask |= *sb;
+                    }
+                    if c.phi.mana_well_optional() {
+                        opt_mask |= *sb;
+                    }
+                }
+                no_mask &= self.offer_alive;
+                with_mask &= self.offer_alive;
+                opt_mask &= self.offer_alive;
                 if (no_mask | with_mask) == OFFER_MASK_NONE {
                     self.invalid = true;
                     return false;
@@ -12873,9 +13172,6 @@ impl StepState {
                     self.spell_phase = SPELL_PHASE_S2_DEBT;
                     return true;
                 }
-                let opt_a = ca_opt.as_ref().is_some_and(|c| c.phi.mana_well_optional());
-                let opt_b = cb_opt.as_ref().is_some_and(|c| c.phi.mana_well_optional());
-                let opt_mask = (u8::from(opt_a) | (u8::from(opt_b) << 1)) & self.offer_alive;
                 if opt_mask != OFFER_MASK_NONE {
                     return false;
                 }
@@ -12885,7 +13181,7 @@ impl StepState {
                 true
             }
             SPELL_PHASE_S2_DEBT => {
-                let c0 = ca_opt.as_ref().or(cb_opt.as_ref()).expect("alive ctx");
+                let c0 = &ctxs.as_slice()[0].1;
                 if c0.cur_mana >= 0
                     || self.spec.spells.settle_random != 0
                     || (self.spec.spells.n_discards as usize) >= MAX_VOLUNTARY_DISCARDS
@@ -12916,45 +13212,39 @@ impl StepState {
                     }
                     (distinct_nc, only_nc, has_cantrip)
                 };
-                match (ca_opt.as_ref(), cb_opt.as_ref()) {
-                    (Some(ca), Some(cb)) => {
-                        let (da, oa, ha) = scan_hand(&ca.rem_hand);
-                        let (db, ob, hb) = scan_hand(&cb.rem_hand);
-                        if da == 0 && db == 0 {
-                            self.spec.spells.settle_random = 1;
-                            self.spell_phase = SPELL_PHASE_S3_OFFER;
-                            return true;
-                        }
-                        if da == 1 && !ha && db == 1 && !hb && oa == ob {
-                            let _ = self
-                                .spec
-                                .spells
-                                .push_discard(SpellId::from_u8(oa).expect("valid spell id"));
-                            return true;
-                        }
-                        false
+                let mut all_zero_nc = true;
+                let mut common_forced: Option<u8> = None;
+                let mut forced_ok = true;
+                for (_, c) in ctxs.as_slice() {
+                    let (d_nc, only_nc, has_cantrip) = scan_hand(&c.rem_hand);
+                    if d_nc > 0 {
+                        all_zero_nc = false;
                     }
-                    (Some(c), None) | (None, Some(c)) => {
-                        let (d_nc, only_nc, has_cantrip) = scan_hand(&c.rem_hand);
-                        if d_nc == 0 {
-                            self.spec.spells.settle_random = 1;
-                            self.spell_phase = SPELL_PHASE_S3_OFFER;
-                            return true;
+                    if d_nc == 1 && !has_cantrip {
+                        match common_forced {
+                            None => common_forced = Some(only_nc),
+                            Some(prev) if prev == only_nc => {}
+                            Some(_) => forced_ok = false,
                         }
-                        if d_nc == 1 && !has_cantrip {
-                            let _ = self
-                                .spec
-                                .spells
-                                .push_discard(SpellId::from_u8(only_nc).expect("valid spell id"));
-                            return true;
-                        }
-                        false
-                    }
-                    (None, None) => {
-                        self.invalid = true;
-                        false
+                    } else {
+                        forced_ok = false;
                     }
                 }
+                if all_zero_nc {
+                    self.spec.spells.settle_random = 1;
+                    self.spell_phase = SPELL_PHASE_S3_OFFER;
+                    return true;
+                }
+                if forced_ok {
+                    if let Some(only_nc) = common_forced {
+                        let _ = self
+                            .spec
+                            .spells
+                            .push_discard(SpellId::from_u8(only_nc).expect("valid spell id"));
+                        return true;
+                    }
+                }
+                false
             }
             SPELL_PHASE_S3_OFFER => match offered {
                 None => {
@@ -12962,23 +13252,24 @@ impl StepState {
                     self.spell_phase = SPELL_PHASE_DONE;
                     true
                 }
-                Some((a, b)) => {
-                    if self.offer_alive == OFFER_MASK_A || a == b {
-                        // Forced A or auto-collapsed `A == B`: 0 NN branching.
-                        self.spec.spells.pick_offer = 1;
-                        self.offer_alive = OFFER_MASK_A;
-                        self.spell_phase = SPELL_PHASE_DONE;
-                        true
-                    } else if self.offer_alive == OFFER_MASK_B {
-                        // Forced B: 0 NN branching.
-                        self.spec.spells.pick_offer = 2;
-                        self.spell_phase = SPELL_PHASE_DONE;
-                        true
-                    } else if self.offer_alive == OFFER_MASK_BOTH {
-                        // Both distinct A & B remain viable at EOT: 2-way NN choice.
-                        false
-                    } else {
+                Some(pool) => {
+                    let alive_canon = self.offer_alive & pool.canon_mask();
+                    if alive_canon == OFFER_MASK_NONE {
                         self.invalid = true;
+                        false
+                    } else if pool.all_same() || alive_canon.count_ones() == 1 {
+                        // Forced single surviving canonical slot or all-identical row: 0 NN branching.
+                        let idx = if pool.all_same() {
+                            0u8
+                        } else {
+                            alive_canon.trailing_zeros() as u8
+                        };
+                        self.spec.spells.pick_offer = idx + 1;
+                        self.offer_alive = offer_slot_bit(idx);
+                        self.spell_phase = SPELL_PHASE_DONE;
+                        true
+                    } else {
+                        // >= 2 distinct alive slots remain viable at EOT: NN choice.
                         false
                     }
                 }
@@ -13075,16 +13366,22 @@ impl StepState {
                                 }
                                 next_phi.is_legal(ctx.count_s + 1)
                             };
-                            if self.offer_alive == OFFER_MASK_BOTH {
-                                let (ca, cb) = self.eval_spell_ctx_alive(
-                                    &post_arc,
-                                    &self.spec.spells,
-                                    false,
-                                    extra_phi,
-                                );
-                                let ok_a = check_norm_branch(ca.as_ref());
-                                let ok_b = check_norm_branch(cb.as_ref());
-                                self.offer_alive &= u8::from(ok_a) | (u8::from(ok_b) << 1);
+                            if self.offer_alive.count_ones() >= 2 {
+                                let mut surv = OFFER_MASK_NONE;
+                                for (sb, ctx) in self
+                                    .eval_spell_ctx_alive_slots(
+                                        &post_arc,
+                                        &self.spec.spells,
+                                        false,
+                                        extra_phi,
+                                    )
+                                    .as_slice()
+                                {
+                                    if check_norm_branch(Some(ctx)) {
+                                        surv |= *sb;
+                                    }
+                                }
+                                self.offer_alive &= surv;
                                 if self.offer_alive == OFFER_MASK_NONE {
                                     self.invalid = true;
                                     return;
@@ -13151,51 +13448,40 @@ impl StepState {
                                 .is_legal(ctx.count_s + i32::from(src.cards))
                                 .then_some(pareto)
                         };
-                        let chosen: Option<(TerrainOp, bool)> = if self.offer_alive == OFFER_MASK_BOTH
+                        let chosen: Option<(TerrainOp, bool)> = if self.offer_alive.count_ones() >= 2
                         {
-                            let (ca, cb) = self.eval_spell_ctx_alive(
-                                &post_arc,
-                                &self.spec.spells,
-                                false,
-                                extra_phi,
-                            );
-                            let pa = ca.as_ref().and_then(eval_reloc_branch);
-                            let pb = cb.as_ref().and_then(eval_reloc_branch);
-                            self.offer_alive &=
-                                u8::from(pa.is_some()) | (u8::from(pb.is_some()) << 1);
-                            match (pa, pb) {
-                                (Some(a), Some(b)) => {
-                                    let sa = a.primary.unwrap();
-                                    let sb = b.primary.unwrap();
-                                    if sa.op == TERRAIN_OP_SPELL && sb.op == TERRAIN_OP_TERRAFORM {
-                                        Some((TerrainOp::new(kind, sa.op, cell, sa.anchor), true))
-                                    } else if sa.op == TERRAIN_OP_TERRAFORM
-                                        && sb.op == TERRAIN_OP_SPELL
-                                    {
-                                        Some((TerrainOp::new(kind, sb.op, cell, sb.anchor), true))
-                                    } else {
-                                        Some((
-                                            TerrainOp::new(kind, sa.op, cell, sa.anchor),
-                                            a.alt_terraform.is_some() || b.alt_terraform.is_some(),
-                                        ))
+                            let mut surv = OFFER_MASK_NONE;
+                            let mut saw_spell = false;
+                            let mut saw_tf = false;
+                            let mut any_alt = false;
+                            let mut first_op: Option<TerrainOp> = None;
+                            for (sb, ctx) in self
+                                .eval_spell_ctx_alive_slots(
+                                    &post_arc,
+                                    &self.spec.spells,
+                                    false,
+                                    extra_phi,
+                                )
+                                .as_slice()
+                            {
+                                if let Some(p) = eval_reloc_branch(ctx) {
+                                    surv |= *sb;
+                                    let s = p.primary.unwrap();
+                                    if s.op == TERRAIN_OP_SPELL {
+                                        saw_spell = true;
+                                    } else if s.op == TERRAIN_OP_TERRAFORM {
+                                        saw_tf = true;
+                                    }
+                                    if p.alt_terraform.is_some() {
+                                        any_alt = true;
+                                    }
+                                    if first_op.is_none() || s.op == TERRAIN_OP_SPELL {
+                                        first_op = Some(TerrainOp::new(kind, s.op, cell, s.anchor));
                                     }
                                 }
-                                (Some(a), None) => {
-                                    let sa = a.primary.unwrap();
-                                    Some((
-                                        TerrainOp::new(kind, sa.op, cell, sa.anchor),
-                                        a.alt_terraform.is_some(),
-                                    ))
-                                }
-                                (None, Some(b)) => {
-                                    let sb = b.primary.unwrap();
-                                    Some((
-                                        TerrainOp::new(kind, sb.op, cell, sb.anchor),
-                                        b.alt_terraform.is_some(),
-                                    ))
-                                }
-                                (None, None) => None,
                             }
+                            self.offer_alive &= surv;
+                            first_op.map(|op| (op, any_alt || (saw_spell && saw_tf)))
                         } else {
                             self.eval_spell_ctx(&post_arc, &self.spec.spells, false, extra_phi)
                                 .and_then(|ctx| eval_reloc_branch(&ctx))
@@ -13284,53 +13570,49 @@ impl StepState {
                                 let fixed_c2a = self
                                     .cs_state()
                                     .map_or([0; 5], |cs| cs.combat_cat2a_fixed);
-                                if self.offer_alive == OFFER_MASK_BOTH {
-                                    let (opt_a, opt_b) = self.post().map_or((None, None), |p| {
-                                        (
-                                            self.optimal_post_disp_cat2a_for_branch(
-                                                p,
-                                                &self.spec.spells,
-                                                self.cs_state(),
-                                                None,
-                                                OFFER_MASK_A,
-                                                extra_phi,
-                                            ),
-                                            self.optimal_post_disp_cat2a_for_branch(
-                                                p,
-                                                &self.spec.spells,
-                                                self.cs_state(),
-                                                None,
-                                                OFFER_MASK_B,
-                                                extra_phi,
-                                            ),
-                                        )
-                                    });
-                                    self.offer_alive &= u8::from(opt_a.is_some())
-                                        | (u8::from(opt_b.is_some()) << 1);
-                                    match (opt_a, opt_b) {
-                                        (Some(ca), Some(cb)) => {
+                                if self.offer_alive.count_ones() >= 2 {
+                                    if let Some(pool) = self.offered_pool() {
+                                        let mut surv = OFFER_MASK_NONE;
+                                        let mut by_slot = [[0u8; 5]; MAX_OFFER];
+                                        let mut first_c: Option<[u8; 5]> = None;
+                                        let mut any_diff = false;
+                                        let mut m = self.offer_alive & pool.canon_mask();
+                                        while m != 0 {
+                                            let i = m.trailing_zeros() as usize;
+                                            m &= m - 1;
+                                            let sb = offer_slot_bit(i as u8);
+                                            let opt_i = self.post().and_then(|p| {
+                                                self.optimal_post_disp_cat2a_for_branch(
+                                                    p,
+                                                    &self.spec.spells,
+                                                    self.cs_state(),
+                                                    None,
+                                                    sb,
+                                                    extra_phi,
+                                                )
+                                            });
+                                            if let Some(ci) = opt_i {
+                                                surv |= sb;
+                                                by_slot[i] = ci;
+                                                match first_c {
+                                                    None => first_c = Some(ci),
+                                                    Some(fc) if fc != ci => any_diff = true,
+                                                    Some(_) => {}
+                                                }
+                                            }
+                                        }
+                                        self.offer_alive &= surv;
+                                        if let Some(fc) = first_c {
                                             for i in 0..5 {
                                                 self.spec.spells.cat2a_cards[i] =
-                                                    fixed_c2a[i].saturating_add(ca[i]);
+                                                    fixed_c2a[i].saturating_add(fc[i]);
                                             }
                                             if let Some(cs) = self.cs_state_mut() {
-                                                cs.cs_cat2a_a = ca;
-                                                cs.cs_cat2a_b = cb;
-                                                cs.cs_cat2a_split = ca != cb;
+                                                cs.cs_cat2a_by_slot =
+                                                    any_diff.then(|| Box::new(by_slot));
                                             }
                                             applied = true;
                                         }
-                                        (Some(c), None) | (None, Some(c)) => {
-                                            for i in 0..5 {
-                                                self.spec.spells.cat2a_cards[i] =
-                                                    fixed_c2a[i].saturating_add(c[i]);
-                                            }
-                                            if let Some(cs) = self.cs_state_mut() {
-                                                cs.cs_cat2a_split = false;
-                                            }
-                                            applied = true;
-                                        }
-                                        (None, None) => {}
                                     }
                                 } else {
                                     let opt_c = self.post().and_then(|p| {
@@ -13349,7 +13631,7 @@ impl StepState {
                                                 fixed_c2a[i].saturating_add(c[i]);
                                         }
                                         if let Some(cs) = self.cs_state_mut() {
-                                            cs.cs_cat2a_split = false;
+                                            cs.cs_cat2a_by_slot = None;
                                         }
                                         applied = true;
                                     }
@@ -13367,7 +13649,7 @@ impl StepState {
                 }
             }
             Stage::PostCombatBoard => {
-                let has_dual_pcb = self.pcb_ctx_b().is_some();
+                let has_dual_pcb = self.has_multi_pcb();
                 let det_fast_accepted = !has_dual_pcb
                     && allow_lazy_pcb_dead
                     && !self.invalid
@@ -13381,7 +13663,7 @@ impl StepState {
                             && self.is_fast_accepted_pcb_option(choice, cell, parent_fast)));
                 self.apply_pcb_choice_inner(choice, cell);
                 if !self.invalid && self.stage == Stage::PostCombatBoard && choice != PCB_DONE_CHOICE {
-                    if self.pcb_ctx_b().is_some() {
+                    if self.has_multi_pcb() {
                         let (wit_opt, dual_ok) =
                             self.narrow_dual_pcb_after_step(allow_lazy_pcb_dead);
                         if self.invalid {
@@ -13418,14 +13700,13 @@ impl StepState {
             }
             Stage::EndDurations => {
                 let narrow_end_dur_spell = |st: &mut StepState, spell: SpellId, target: u8| -> bool {
-                    if st.offer_alive != OFFER_MASK_BOTH {
+                    if st.offer_alive.count_ones() < 2 {
                         return true;
                     }
                     let Some(post) = st.post().cloned() else {
                         return false;
                     };
                     let extra_phi = st.pcb_extra_phi_drop();
-                    let (ca, cb) = st.eval_spell_ctx_alive(&post, &st.spec.spells, false, extra_phi);
                     let is_c = i32::from(spell.is_cantrip());
                     let ward = if spell.is_enemy_target()
                         && (target as usize) < NUM_CELLS
@@ -13462,9 +13743,32 @@ impl StepState {
                         }
                         next_phi.is_legal(ctx.count_s + 1)
                     };
-                    let ok_a = ok_branch(ca.as_ref());
-                    let ok_b = ok_branch(cb.as_ref());
-                    st.offer_alive &= u8::from(ok_a) | (u8::from(ok_b) << 1);
+                    // `baseCheck`-first short-circuit when no `cs_cat2a_by_slot` split exists!
+                    let has_cs_split = st
+                        .cs_state()
+                        .is_some_and(|cs| cs.cs_cat2a_by_slot.is_some());
+                    if !has_cs_split {
+                        let base_ctx = st.eval_spell_ctx_branch(
+                            &post,
+                            &st.spec.spells,
+                            false,
+                            extra_phi,
+                            OFFER_MASK_NONE,
+                        );
+                        if ok_branch(base_ctx.as_ref()) {
+                            return true;
+                        }
+                    }
+                    let mut surv = OFFER_MASK_NONE;
+                    for (sb, ctx) in st
+                        .eval_spell_ctx_alive_slots(&post, &st.spec.spells, false, extra_phi)
+                        .as_slice()
+                    {
+                        if ok_branch(Some(ctx)) {
+                            surv |= *sb;
+                        }
+                    }
+                    st.offer_alive &= surv;
                     st.offer_alive != OFFER_MASK_NONE
                 };
                 if choice == END_DUR_DONE_CHOICE {
@@ -13630,51 +13934,40 @@ impl StepState {
                             }
                             next_phi.is_legal(ctx.count_s + add_c).then_some(pareto)
                         };
-                        let chosen: Option<(TerrainOp, bool)> = if self.offer_alive == OFFER_MASK_BOTH
+                        let chosen: Option<(TerrainOp, bool)> = if self.offer_alive.count_ones() >= 2
                         {
-                            let (ca, cb) = self.eval_spell_ctx_alive(
-                                post,
-                                &self.spec.spells,
-                                false,
-                                extra_phi,
-                            );
-                            let pa = ca.as_ref().and_then(eval_end_terr);
-                            let pb = cb.as_ref().and_then(eval_end_terr);
-                            self.offer_alive &=
-                                u8::from(pa.is_some()) | (u8::from(pb.is_some()) << 1);
-                            match (pa, pb) {
-                                (Some(a), Some(b)) => {
-                                    let sa = a.primary.unwrap();
-                                    let sb = b.primary.unwrap();
-                                    if sa.op == TERRAIN_OP_SPELL && sb.op == TERRAIN_OP_TERRAFORM {
-                                        Some((TerrainOp::new(kind, sa.op, cell, sa.anchor), true))
-                                    } else if sa.op == TERRAIN_OP_TERRAFORM
-                                        && sb.op == TERRAIN_OP_SPELL
-                                    {
-                                        Some((TerrainOp::new(kind, sb.op, cell, sb.anchor), true))
-                                    } else {
-                                        Some((
-                                            TerrainOp::new(kind, sa.op, cell, sa.anchor),
-                                            a.alt_terraform.is_some() || b.alt_terraform.is_some(),
-                                        ))
+                            let mut surv = OFFER_MASK_NONE;
+                            let mut saw_spell = false;
+                            let mut saw_tf = false;
+                            let mut any_alt = false;
+                            let mut first_op: Option<TerrainOp> = None;
+                            for (sb, ctx) in self
+                                .eval_spell_ctx_alive_slots(
+                                    post,
+                                    &self.spec.spells,
+                                    false,
+                                    extra_phi,
+                                )
+                                .as_slice()
+                            {
+                                if let Some(p) = eval_end_terr(ctx) {
+                                    surv |= *sb;
+                                    let s = p.primary.unwrap();
+                                    if s.op == TERRAIN_OP_SPELL {
+                                        saw_spell = true;
+                                    } else if s.op == TERRAIN_OP_TERRAFORM {
+                                        saw_tf = true;
+                                    }
+                                    if p.alt_terraform.is_some() {
+                                        any_alt = true;
+                                    }
+                                    if first_op.is_none() || s.op == TERRAIN_OP_SPELL {
+                                        first_op = Some(TerrainOp::new(kind, s.op, cell, s.anchor));
                                     }
                                 }
-                                (Some(a), None) => {
-                                    let sa = a.primary.unwrap();
-                                    Some((
-                                        TerrainOp::new(kind, sa.op, cell, sa.anchor),
-                                        a.alt_terraform.is_some(),
-                                    ))
-                                }
-                                (None, Some(b)) => {
-                                    let sb = b.primary.unwrap();
-                                    Some((
-                                        TerrainOp::new(kind, sb.op, cell, sb.anchor),
-                                        b.alt_terraform.is_some(),
-                                    ))
-                                }
-                                (None, None) => None,
                             }
+                            self.offer_alive &= surv;
+                            first_op.map(|op| (op, any_alt || (saw_spell && saw_tf)))
                         } else {
                             self.eval_spell_ctx(post, &self.spec.spells, false, extra_phi)
                                 .and_then(|ctx| eval_end_terr(&ctx))
@@ -13736,17 +14029,13 @@ impl StepState {
                             return;
                         }
                     } else if choice == SETTLE_PICK_OFFER_CHOICE {
-                        // W43A-11: disambiguate offer-separated S0 candidates (e.g. `Repeat->Fester`
-                        // `[0b01]` vs `Repeat->Dismember` `[0b10]`) without dropping either branch!
-                        if let Some((oa, ob)) = self.offered_pair() {
-                            let bit = if cell == oa as u8 {
-                                OFFER_MASK_A
-                            } else if ob != oa && cell == ob as u8 {
-                                OFFER_MASK_B
-                            } else {
-                                OFFER_MASK_NONE
-                            };
-                            if (self.offer_alive & bit) != 0 {
+                        // W43A-11: disambiguate offer-separated S0 candidates without dropping branches!
+                        if let Some(pool) = self.offered_pool() {
+                            let target_sp = SpellId::from_u8(cell);
+                            let bit = target_sp
+                                .and_then(|s| pool.first_alive_slot_for(s, self.offer_alive & pool.canon_mask()))
+                                .map_or(OFFER_MASK_NONE, offer_slot_bit);
+                            if bit != OFFER_MASK_NONE {
                                 self.offer_alive = bit;
                             } else {
                                 self.invalid = true;
@@ -13801,25 +14090,23 @@ impl StepState {
                 }
                 SPELL_PHASE_S1_WELL => {
                     let use_well = choice == SETTLE_USE_WELL_CHOICE;
-                    if self.offer_alive == OFFER_MASK_BOTH {
+                    if self.offer_alive.count_ones() >= 2 {
                         if let Some(post) = self.post().cloned() {
-                            let (ca, cb) =
-                                self.eval_spell_ctx_alive(&post, &self.spec.spells, true, 0);
-                            let ok_a = ca.as_ref().is_some_and(|c| {
-                                if use_well {
+                            let mut surv = OFFER_MASK_NONE;
+                            for (sb, c) in self
+                                .eval_spell_ctx_alive_slots(&post, &self.spec.spells, true, 0)
+                                .as_slice()
+                            {
+                                let ok = if use_well {
                                     c.phi.with_well_ok(c.count_s)
                                 } else {
                                     c.phi.no_well_ok(c.count_s)
+                                };
+                                if ok {
+                                    surv |= *sb;
                                 }
-                            });
-                            let ok_b = cb.as_ref().is_some_and(|c| {
-                                if use_well {
-                                    c.phi.with_well_ok(c.count_s)
-                                } else {
-                                    c.phi.no_well_ok(c.count_s)
-                                }
-                            });
-                            self.offer_alive &= u8::from(ok_a) | (u8::from(ok_b) << 1);
+                            }
+                            self.offer_alive &= surv;
                             if self.offer_alive == OFFER_MASK_NONE {
                                 self.invalid = true;
                                 return;
@@ -13834,16 +14121,21 @@ impl StepState {
                         self.spec.spells.settle_random = 1;
                         self.spell_phase = SPELL_PHASE_S3_OFFER;
                     } else if choice == SETTLE_DISCARD_CHOICE {
-                        if self.offer_alive == OFFER_MASK_BOTH {
+                        if self.offer_alive.count_ones() >= 2 {
                             if let Some(post) = self.post().cloned() {
-                                let (ca, cb) =
-                                    self.eval_spell_ctx_alive(&post, &self.spec.spells, true, 0);
                                 let sid = cell as usize;
-                                let ok_a = sid < NUM_SPELLS
-                                    && ca.as_ref().is_some_and(|c| c.rem_hand[sid] > 0);
-                                let ok_b = sid < NUM_SPELLS
-                                    && cb.as_ref().is_some_and(|c| c.rem_hand[sid] > 0);
-                                self.offer_alive &= u8::from(ok_a) | (u8::from(ok_b) << 1);
+                                let mut surv = OFFER_MASK_NONE;
+                                if sid < NUM_SPELLS {
+                                    for (sb, c) in self
+                                        .eval_spell_ctx_alive_slots(&post, &self.spec.spells, true, 0)
+                                        .as_slice()
+                                    {
+                                        if c.rem_hand[sid] > 0 {
+                                            surv |= *sb;
+                                        }
+                                    }
+                                }
+                                self.offer_alive &= surv;
                                 if self.offer_alive == OFFER_MASK_NONE {
                                     self.invalid = true;
                                     return;
@@ -13866,19 +14158,17 @@ impl StepState {
                 }
                 SPELL_PHASE_S3_OFFER => {
                     if choice == SETTLE_PICK_OFFER_CHOICE {
-                        let offered = self.offered_pair();
-                        let pick_code = match offered {
-                            Some((a, _)) if a as u8 == cell => 1,
-                            Some((_, b)) if b as u8 == cell => 2,
-                            _ => 1,
-                        };
-                        self.spec.spells.pick_offer = pick_code;
+                        let offered = self.offered_pool();
+                        let picked_idx = offered.and_then(|pool| {
+                            SpellId::from_u8(cell).and_then(|s| {
+                                pool.first_alive_slot_for(s, self.offer_alive & pool.canon_mask())
+                                    .or_else(|| pool.first_alive_slot_for(s, pool.canon_mask()))
+                            })
+                        });
+                        let idx = picked_idx.unwrap_or(0);
+                        self.spec.spells.pick_offer = idx + 1;
                         if offered.is_some() {
-                            self.offer_alive = if pick_code == 2 {
-                                OFFER_MASK_B
-                            } else {
-                                OFFER_MASK_A
-                            };
+                            self.offer_alive = offer_slot_bit(idx);
                         }
                         self.spell_phase = SPELL_PHASE_DONE;
                     } else {
@@ -13946,7 +14236,7 @@ impl StepState {
         let mut fast_accepted_pcb = false;
         let mut dual_prechecked_feasible = false;
         if c.stage == Stage::PostCombatBoard {
-            if c.pcb_ctx_b().is_some() {
+            if c.has_multi_pcb() {
                 let (wit_opt, dual_ok) = c.narrow_dual_pcb_after_step(false);
                 if c.invalid {
                     return (c, false);
@@ -13954,11 +14244,8 @@ impl StepState {
                 if wit_opt.is_some() {
                     precomputed_pcb_witness = wit_opt;
                 }
-                if c.pcb_ctx_b().is_none() {
-                    // Narrowed to 1 surviving branch (`OFFER_MASK_A` or `OFFER_MASK_B`) whose
-                    // `PcbCtx` is now in `c.pcb_ctx()`. If `narrow_dual_pcb_after_step` had no
-                    // concrete witness (either `Capped` or warm `PCB_FEAS_CACHE` hit without
-                    // fast-cache witness), run the single-ctx Tier-1 -> escalated -> uncapped path!
+                if !c.has_multi_pcb() {
+                    // Narrowed to 1 surviving branch whose `PcbCtx` is now in `c.pcb_ctx()`.
                     if precomputed_pcb_witness.is_none() {
                         let Some(ctx) = c.pcb_ctx() else {
                             c.invalid = true;
@@ -14010,44 +14297,32 @@ impl StepState {
                     if !dual_ok {
                         let nm = c.pcb_necro_move();
                         let mut any_ok = false;
-                        let mut wit_a: Option<PcbFastWitness> = None;
-                        let mut wit_b: Option<PcbFastWitness> = None;
-                        for (mask_bit, ctx_opt) in [
-                            (OFFER_MASK_A, c.pcb_ctx_arc().cloned()),
-                            (OFFER_MASK_B, c.pcb_ctx_b_arc().cloned()),
-                        ] {
-                            if (c.offer_alive & mask_bit) == 0 {
-                                continue;
-                            }
-                            let Some(ctx) = ctx_opt else {
-                                continue;
-                            };
-                            let (v2, w2) = pcb_partial_witness_escalated(&ctx, nm, &c.spec.spawns);
+                        let mut wits: SmallVec4<(u32, Option<PcbFastWitness>)> = SmallVec4::new();
+                        let branches = c.pcb_alive_branches();
+                        for (mask_bit, ctx) in branches.as_slice() {
+                            let (v2, w2) = pcb_partial_witness_escalated(ctx, nm, &c.spec.spawns);
                             match v2 {
                                 PcbFeasVerdict::Feasible => {
                                     any_ok = true;
                                     escalated = true;
-                                    if w2.has_witness {
-                                        if mask_bit == OFFER_MASK_A {
-                                            wit_a = Some(w2);
-                                        } else {
-                                            wit_b = Some(w2);
-                                        }
-                                    }
+                                    wits.push((*mask_bit, w2.has_witness.then_some(w2)));
                                 }
                                 PcbFeasVerdict::Infeasible => {
-                                    c.offer_alive &= !mask_bit;
+                                    c.offer_alive &= !*mask_bit;
                                 }
                                 PcbFeasVerdict::Capped => {
-                                    match pcb_feasible_uncapped_tri(&ctx, nm, &c.spec.spawns) {
+                                    match pcb_feasible_uncapped_tri(ctx, nm, &c.spec.spawns) {
                                         PcbFeasVerdict::Feasible => {
                                             any_ok = true;
                                             escalated = true;
+                                            wits.push((*mask_bit, None));
                                         }
                                         PcbFeasVerdict::Infeasible => {
-                                            c.offer_alive &= !mask_bit;
+                                            c.offer_alive &= !*mask_bit;
                                         }
-                                        PcbFeasVerdict::Capped => {}
+                                        PcbFeasVerdict::Capped => {
+                                            wits.push((*mask_bit, None));
+                                        }
                                     }
                                 }
                             }
@@ -14056,15 +14331,18 @@ impl StepState {
                             c.invalid = true;
                             return (c, false);
                         }
-                        if c.offer_alive == OFFER_MASK_A {
-                            c.pc_mut().pcb_ctx_b = None;
-                            precomputed_pcb_witness = wit_a;
-                        } else if c.offer_alive == OFFER_MASK_B {
-                            let pc = c.pc_mut();
-                            pc.pcb_ctx = pc.pcb_ctx_b.take();
-                            precomputed_pcb_witness = wit_b;
+                        c.prune_multi_pcb_to_alive();
+                        if c.invalid {
+                            return (c, false);
                         }
-                        dual_prechecked_feasible = c.pcb_ctx_b().is_some();
+                        if !c.has_multi_pcb() {
+                            precomputed_pcb_witness = wits
+                                .as_slice()
+                                .iter()
+                                .find(|(m, _)| (*m & c.offer_alive) != 0)
+                                .and_then(|(_, w)| w.clone());
+                        }
+                        dual_prechecked_feasible = c.has_multi_pcb();
                     }
                 }
             } else {
@@ -14284,19 +14562,19 @@ impl StepState {
             }
             true
         };
-        let (admit_a, admit_b) = if let Some(ctx_b) = self.pcb_ctx_b() {
-            let ok_a = (self.offer_alive & OFFER_MASK_A) != 0 && ctx_admits_target(ctx);
-            let ok_b = (self.offer_alive & OFFER_MASK_B) != 0 && ctx_admits_target(ctx_b);
-            if !ok_a && !ok_b {
+        let mut admitted_mask = OFFER_MASK_NONE;
+        if self.has_multi_pcb() {
+            for (m, cx) in self.pcb_alive_branches().as_slice() {
+                if ctx_admits_target(cx) {
+                    admitted_mask |= *m;
+                }
+            }
+            if admitted_mask == OFFER_MASK_NONE {
                 return None;
             }
-            (ok_a, ok_b)
-        } else {
-            if !ctx_admits_target(ctx) {
-                return None;
-            }
-            (true, false)
-        };
+        } else if !ctx_admits_target(ctx) {
+            return None;
+        }
         let mut c = self.child_raw_pooled_arc(self.witness.clone());
         c.spec.spawns = *target_spawns;
         if ctx.necro_orig != NO_CELL && target_necro_move != NO_MOVE {
@@ -14308,27 +14586,18 @@ impl StepState {
                 return None;
             }
             c.settle_with_mode(true, false, None);
-        } else if let (Some(ctx_a_arc), Some(ctx_b_arc)) =
-            (c.pcb_ctx_arc().cloned(), c.pcb_ctx_b_arc().cloned())
-        {
+        } else if c.has_multi_pcb() {
+            let branches = c.pcb_alive_branches();
             let mut any_feas = false;
-            let mut wit_a: Option<PcbFastWitness> = None;
-            let mut wit_b: Option<PcbFastWitness> = None;
-            let mut capped_ctxs: [Option<Arc<PcbCtx>>; 2] = [None, None];
-            let mut n_capped = 0usize;
-            for (mask_bit, admitted, cx_arc) in [
-                (OFFER_MASK_A, admit_a, ctx_a_arc),
-                (OFFER_MASK_B, admit_b, ctx_b_arc),
-            ] {
-                if (c.offer_alive & mask_bit) == 0 {
-                    continue;
-                }
-                if !admitted {
-                    c.offer_alive &= !mask_bit;
+            let mut wits: SmallVec4<(u32, Option<PcbFastWitness>)> = SmallVec4::new();
+            let mut capped_ctxs: SmallVec4<Arc<PcbCtx>> = SmallVec4::new();
+            for (mask_bit, cx_arc) in branches.as_slice() {
+                if (*mask_bit & admitted_mask) == 0 {
+                    c.offer_alive &= !*mask_bit;
                     continue;
                 }
                 let (v1, w1) =
-                    pcb_partial_witness_lazy_tier1(&cx_arc, target_necro_move, target_spawns);
+                    pcb_partial_witness_lazy_tier1(cx_arc, target_necro_move, target_spawns);
                 #[cfg(test)]
                 let v1 = if TEST_FORCE_PCB_JUMP_CAPPED.with(Cell::get) {
                     PcbFeasVerdict::Capped
@@ -14338,20 +14607,14 @@ impl StepState {
                 match v1 {
                     PcbFeasVerdict::Feasible => {
                         any_feas = true;
-                        if w1.has_witness {
-                            if mask_bit == OFFER_MASK_A {
-                                wit_a = Some(w1);
-                            } else {
-                                wit_b = Some(w1);
-                            }
-                        }
+                        wits.push((*mask_bit, w1.has_witness.then_some(w1)));
                     }
                     PcbFeasVerdict::Infeasible => {
-                        c.offer_alive &= !mask_bit;
+                        c.offer_alive &= !*mask_bit;
                     }
                     PcbFeasVerdict::Capped => {
                         let (v2, w2) = pcb_partial_witness_escalated(
-                            &cx_arc,
+                            cx_arc,
                             target_necro_move,
                             target_spawns,
                         );
@@ -14364,20 +14627,14 @@ impl StepState {
                         match v2 {
                             PcbFeasVerdict::Feasible => {
                                 any_feas = true;
-                                if w2.has_witness {
-                                    if mask_bit == OFFER_MASK_A {
-                                        wit_a = Some(w2);
-                                    } else {
-                                        wit_b = Some(w2);
-                                    }
-                                }
+                                wits.push((*mask_bit, w2.has_witness.then_some(w2)));
                             }
                             PcbFeasVerdict::Infeasible => {
-                                c.offer_alive &= !mask_bit;
+                                c.offer_alive &= !*mask_bit;
                             }
                             PcbFeasVerdict::Capped => {
                                 let vu = pcb_feasible_uncapped_tri(
-                                    &cx_arc,
+                                    cx_arc,
                                     target_necro_move,
                                     target_spawns,
                                 );
@@ -14390,13 +14647,13 @@ impl StepState {
                                 match vu {
                                     PcbFeasVerdict::Feasible => {
                                         any_feas = true;
+                                        wits.push((*mask_bit, None));
                                     }
                                     PcbFeasVerdict::Infeasible => {
-                                        c.offer_alive &= !mask_bit;
+                                        c.offer_alive &= !*mask_bit;
                                     }
                                     PcbFeasVerdict::Capped => {
-                                        capped_ctxs[n_capped] = Some(cx_arc);
-                                        n_capped += 1;
+                                        capped_ctxs.push(Arc::clone(cx_arc));
                                     }
                                 }
                             }
@@ -14407,27 +14664,26 @@ impl StepState {
             if c.offer_alive == OFFER_MASK_NONE {
                 return None;
             }
-            if c.offer_alive == OFFER_MASK_A {
-                c.pc_mut().pcb_ctx_b = None;
-            } else if c.offer_alive == OFFER_MASK_B {
-                let pc = c.pc_mut();
-                pc.pcb_ctx = pc.pcb_ctx_b.take();
+            c.prune_multi_pcb_to_alive();
+            if c.invalid {
+                return None;
             }
             if any_feas {
-                let precomputed = if c.offer_alive == OFFER_MASK_A {
-                    wit_a
-                } else if c.offer_alive == OFFER_MASK_B {
-                    wit_b
+                let precomputed = if !c.has_multi_pcb() {
+                    wits.as_slice()
+                        .iter()
+                        .find(|(m, _)| (*m & c.offer_alive) != 0)
+                        .and_then(|(_, w)| w.clone())
                 } else {
                     None
                 };
-                let dual_ok = c.pcb_ctx_b().is_some();
+                let dual_ok = c.has_multi_pcb();
                 c.settle_with_mode_ex(true, true, precomputed, false, false, dual_ok);
             } else {
                 let Some(w) = witness else {
                     return None;
                 };
-                let certified = capped_ctxs[..n_capped].iter().flatten().any(|cx| {
+                let certified = capped_ctxs.as_slice().iter().any(|cx| {
                     self.verify_pcb_witness_certifies_target(
                         cx,
                         target_necro_move,
@@ -14598,7 +14854,7 @@ impl StepState {
     /// allocation, dropping invalid `PCB_DONE` kids with 0 `StepState` clones and returning the
     /// ready [`PcbDoneMemoVal`] for direct in-place application on valid kids.
     pub(crate) fn precheck_lazy_pcb_done(&self) -> LazyPcbDonePrecheck {
-        if self.stage != Stage::PostCombatBoard || self.pcb_ctx_b().is_some() {
+        if self.stage != Stage::PostCombatBoard || self.has_multi_pcb() {
             return LazyPcbDonePrecheck::NotApplicable;
         }
         if self.invalid {
@@ -14627,7 +14883,7 @@ impl StepState {
     /// [`PcbDoneMemoVal`] directly, and otherwise offloads `pcb_done_memo_get_or_compute` via a
     /// lightweight [`LazyPcbDoneWorkerProbe`] (ZERO `StepState` clones).
     pub(crate) fn plan_lazy_pcb_done_job(&self) -> LazyPcbDoneJobPlan {
-        if self.stage != Stage::PostCombatBoard || self.pcb_ctx_b().is_some() {
+        if self.stage != Stage::PostCombatBoard || self.has_multi_pcb() {
             return LazyPcbDoneJobPlan::NotApplicable;
         }
         if self.invalid {
@@ -14697,8 +14953,8 @@ impl StepState {
         if self.stage != Stage::PostCombatBoard || choice == PCB_DONE_CHOICE || !lazy_witness() {
             return LazyPcbPrecheck::NotApplicable;
         }
-        if let Some(ctx_b_arc) = self.pcb_ctx_b_arc() {
-            let Some((ctx_a_arc, nm_next, spawns_opt, _, _, _)) =
+        if self.has_multi_pcb() {
+            let Some((_, nm_next, spawns_opt, _, _, _)) =
                 self.eval_lazy_pcb_option(choice, cell)
             else {
                 return LazyPcbPrecheck::Dead {
@@ -14707,54 +14963,61 @@ impl StepState {
                 };
             };
             let spawns_next: &[u8; NUM_CELLS] = spawns_opt.as_ref().unwrap_or(&self.spec.spawns);
-            let a_alive = (self.offer_alive & OFFER_MASK_A) != 0;
-            let b_alive = (self.offer_alive & OFFER_MASK_B) != 0;
-            let ca = if a_alive {
-                pcb_feasible_cached_lookup(ctx_a_arc, nm_next, spawns_next, false)
-            } else {
-                Some(PcbFeasVerdict::Infeasible)
-            };
-            let cb = if b_alive {
-                pcb_feasible_cached_lookup(ctx_b_arc, nm_next, spawns_next, false)
-            } else {
-                Some(PcbFeasVerdict::Infeasible)
-            };
-            if ca == Some(PcbFeasVerdict::Infeasible) && cb == Some(PcbFeasVerdict::Infeasible) {
+            let branches = self.pcb_alive_branches();
+            let mut all_cached_infeas = !branches.is_empty();
+            let mut any_cached_feas = false;
+            for (_, cx) in branches.as_slice() {
+                match pcb_feasible_cached_lookup(cx, nm_next, spawns_next, false) {
+                    Some(PcbFeasVerdict::Infeasible) => {}
+                    Some(PcbFeasVerdict::Feasible) => {
+                        all_cached_infeas = false;
+                        any_cached_feas = true;
+                    }
+                    _ => {
+                        all_cached_infeas = false;
+                    }
+                }
+            }
+            if all_cached_infeas {
                 return LazyPcbPrecheck::Dead {
                     exact_infeasible: true,
                     capped: false,
                 };
             }
-            if ca != Some(PcbFeasVerdict::Feasible)
-                && cb != Some(PcbFeasVerdict::Feasible)
-                && is_capped_dead()
-            {
+            if !any_cached_feas && is_capped_dead() {
                 return LazyPcbPrecheck::Dead {
                     exact_infeasible: false,
                     capped: false,
                 };
             }
-            let empty_wit = PcbFastWitness {
-                fast_accept_bb: [0; NUM_UNITS],
-                fast_necro_bb: 0,
-                has_witness: false,
-            };
-            let (va, wa) = if a_alive {
-                pcb_partial_witness_lazy_tier1(ctx_a_arc, nm_next, spawns_next)
-            } else {
-                (PcbFeasVerdict::Infeasible, empty_wit.clone())
-            };
-            let (vb, wb) = if b_alive {
-                pcb_partial_witness_lazy_tier1(ctx_b_arc, nm_next, spawns_next)
-            } else {
-                (PcbFeasVerdict::Infeasible, empty_wit)
-            };
-            let mut alive_next = self.offer_alive;
-            if va == PcbFeasVerdict::Infeasible {
-                alive_next &= !OFFER_MASK_A;
+            // `baseCheck`-first short-circuit: 1 solver call when base hand suffices!
+            if let Some(bctx) = self.pcb_base_ctx() {
+                if pcb_partial_witness_lazy_tier1(bctx, nm_next, spawns_next).0
+                    == PcbFeasVerdict::Feasible
+                {
+                    return LazyPcbPrecheck::DualFeasible {
+                        alive_next: self.offer_alive,
+                        wit: None,
+                    };
+                }
             }
-            if vb == PcbFeasVerdict::Infeasible {
-                alive_next &= !OFFER_MASK_B;
+            let mut alive_next = self.offer_alive;
+            let mut any_feas = false;
+            let mut surv_wits: SmallVec4<(u32, Option<PcbFastWitness>)> = SmallVec4::new();
+            for (mask, cx) in branches.as_slice() {
+                let (v, w) = pcb_partial_witness_lazy_tier1(cx, nm_next, spawns_next);
+                match v {
+                    PcbFeasVerdict::Feasible => {
+                        any_feas = true;
+                        surv_wits.push((*mask, w.has_witness.then_some(w)));
+                    }
+                    PcbFeasVerdict::Infeasible => {
+                        alive_next &= !*mask;
+                    }
+                    PcbFeasVerdict::Capped => {
+                        surv_wits.push((*mask, None));
+                    }
+                }
             }
             if alive_next == OFFER_MASK_NONE {
                 return LazyPcbPrecheck::Dead {
@@ -14762,16 +15025,14 @@ impl StepState {
                     capped: false,
                 };
             }
-            if va != PcbFeasVerdict::Feasible && vb != PcbFeasVerdict::Feasible {
+            if !any_feas {
                 return LazyPcbPrecheck::Dead {
                     exact_infeasible: false,
                     capped: true,
                 };
             }
-            let wit = if alive_next == OFFER_MASK_A {
-                wa.has_witness.then_some(wa)
-            } else if alive_next == OFFER_MASK_B {
-                wb.has_witness.then_some(wb)
+            let wit = if surv_wits.len() == 1 {
+                surv_wits.as_slice()[0].1.clone()
             } else {
                 None
             };
@@ -14828,7 +15089,7 @@ impl StepState {
         if self.stage != Stage::PostCombatBoard || choice == PCB_DONE_CHOICE || !lazy_witness() {
             return LazyPcbJobPlan::NotApplicable;
         }
-        if let Some(ctx_b_arc) = self.pcb_ctx_b_arc() {
+        if self.has_multi_pcb() {
             let Some((ctx_a_arc, nm_next, spawns_opt, p_nm, _, _)) =
                 self.eval_lazy_pcb_option(choice, cell)
             else {
@@ -14837,24 +15098,26 @@ impl StepState {
                 };
             };
             let spawns_ref: &[u8; NUM_CELLS] = spawns_opt.as_ref().unwrap_or(&self.spec.spawns);
-            let ca = if (self.offer_alive & OFFER_MASK_A) != 0 {
-                pcb_feasible_cached_lookup(ctx_a_arc, nm_next, spawns_ref, false)
-            } else {
-                Some(PcbFeasVerdict::Infeasible)
-            };
-            let cb = if (self.offer_alive & OFFER_MASK_B) != 0 {
-                pcb_feasible_cached_lookup(ctx_b_arc, nm_next, spawns_ref, false)
-            } else {
-                Some(PcbFeasVerdict::Infeasible)
-            };
-            if ca == Some(PcbFeasVerdict::Infeasible) && cb == Some(PcbFeasVerdict::Infeasible) {
+            let branches = self.pcb_alive_branches();
+            if !branches.is_empty()
+                && branches.as_slice().iter().all(|(_, cx)| {
+                    pcb_feasible_cached_lookup(cx, nm_next, spawns_ref, false)
+                        == Some(PcbFeasVerdict::Infeasible)
+                })
+            {
                 return LazyPcbJobPlan::Dead {
                     exact_infeasible: true,
                 };
             }
+            let mut alt_ctxs = SmallVec4::new();
+            for (m, cx) in self.pcb_alt_ctxs() {
+                alt_ctxs.push((*m, Arc::clone(cx)));
+            }
             return LazyPcbJobPlan::NeedsWorkerProbe(LazyPcbWorkerProbe {
                 ctx: Arc::clone(ctx_a_arc),
-                ctx_b: Some(Arc::clone(ctx_b_arc)),
+                primary_mask: self.pcb_primary_mask(),
+                alt_ctxs,
+                base_ctx: self.pcb_base_ctx_arc().cloned(),
                 offer_alive: self.offer_alive,
                 nm_next,
                 spawns_next: spawns_opt.unwrap_or(self.spec.spawns),
@@ -14886,7 +15149,9 @@ impl StepState {
         }
         LazyPcbJobPlan::NeedsWorkerProbe(LazyPcbWorkerProbe {
             ctx: Arc::clone(ctx_arc),
-            ctx_b: None,
+            primary_mask: self.offer_alive,
+            alt_ctxs: SmallVec4::new(),
+            base_ctx: None,
             offer_alive: self.offer_alive,
             nm_next,
             spawns_next: spawns_opt.unwrap_or(self.spec.spawns),
@@ -14894,27 +15159,24 @@ impl StepState {
         })
     }
 
-    /// Apply a pre-checked feasible dual-ctx `Stage::PostCombatBoard` non-`PCB_DONE_CHOICE` option
+    /// Apply a pre-checked feasible multi-ctx `Stage::PostCombatBoard` non-`PCB_DONE_CHOICE` option
     /// into a freshly pooled child (ONE `StepState` clone, zero duplicate Tier-1 probes).
     pub(crate) fn spell_child_pooled_prechecked_dual_pcb(
         &self,
         choice: u8,
         cell: u8,
-        alive_next: u8,
+        alive_next: u32,
         wit: Option<PcbFastWitness>,
     ) -> PooledState {
         let mut c = self.child_raw_pooled_arc(self.witness.clone());
         c.apply_pcb_choice_inner(choice, cell);
         if !c.invalid && c.stage == Stage::PostCombatBoard {
             c.offer_alive = alive_next;
-            if alive_next == OFFER_MASK_A {
-                c.pc_mut().pcb_ctx_b = None;
-            } else if alive_next == OFFER_MASK_B {
-                let pc = c.pc_mut();
-                pc.pcb_ctx = pc.pcb_ctx_b.take();
+            c.prune_multi_pcb_to_alive();
+            if !c.invalid {
+                let dual_ok = c.has_multi_pcb();
+                c.settle_with_mode_ex(true, true, wit, false, false, dual_ok);
             }
-            let dual_ok = c.pcb_ctx_b().is_some();
-            c.settle_with_mode_ex(true, true, wit, false, false, dual_ok);
         }
         c
     }
@@ -16098,7 +16360,7 @@ fn combat_seed_targets_split(
                     || sp
                         .cold
                         .offered
-                        .is_some_and(|(a, b)| a == SpellId::Cleave || b == SpellId::Cleave))
+                        .is_some_and(|pool| pool.contains(SpellId::Cleave)))
             {
                 hard |= staying_enemies & dilate(removal);
             }
@@ -16185,7 +16447,7 @@ struct CombatCoreBoardKey {
     staying_dmg_hi_bb: Bb,
     active_mask: u64,
     my_hand: [u8; NUM_SPELLS],
-    offered: Option<(SpellId, SpellId)>,
+    offered: Option<OfferPool>,
     cells: [u8; NUM_CELLS],
     pstate: [u8; NUM_CELLS],
     unit_durs: Option<Box<[UnitDur; NUM_CELLS]>>,
@@ -16435,10 +16697,13 @@ fn combat_core_prefix_hash(base: &MinionsState, staying_enemies: Bb, removal: Bb
     );
     if let Some(sp) = base.spells.as_deref() {
         let t_word = u32::from_le_bytes(sp.terrains) as u64;
-        let off_word = sp
-            .cold
-            .offered
-            .map_or(0u64, |(a, b)| 1u64 | ((a.index() as u64) << 8) | ((b.index() as u64) << 16));
+        let off_word = sp.cold.offered.map_or(0u64, |pool| {
+            let mut w = 1u64 | ((pool.len() as u64) << 4);
+            for (i, &c) in pool.as_slice().iter().enumerate() {
+                w ^= mix64(u64::from(c as u8) | ((i as u64) << 8) | 0x0FFE_0000);
+            }
+            w
+        });
         h ^= mix64(
             t_word
                 ^ ((sp.mana as u8 as u64) << 32)
@@ -19089,7 +19354,7 @@ fn replay_verified_sat_order(
             && s.spells_enabled
             && s.spells
                 .as_deref()
-                .is_some_and(|sp| matches!(sp.cold.offered, Some((a, b)) if a != b));
+                .is_some_and(|sp| sp.cold.offered.is_some_and(|p| p.has_distinct()));
         if !unpicked_distinct_offer {
             if !Minions::is_legal(&s, &MinionsMove::EndPhase) {
                 return None;
@@ -19698,12 +19963,12 @@ pub fn turn_actions(real: &MinionsState, done: &TurnSpec) -> Result<Vec<MinionsM
     // Wave 43 canonical Move-#0 `PickSpell` hoist for `pcb_mode == 0`.
     let mut hoisted_pick: Option<MinionsMove> = None;
     let base = if base_raw.spells_enabled {
-        if let Some((a, b)) = base_raw.spells.as_deref().and_then(|sp| sp.cold.offered) {
-            if a == b || done.spells.pick_offer != 0 {
-                let idx = if a == b {
+        if let Some(pool) = base_raw.spells.as_deref().and_then(|sp| sp.cold.offered) {
+            if !pool.is_empty() && (pool.all_same() || done.spells.pick_offer != 0) {
+                let idx = if pool.all_same() {
                     0u8
-                } else if done.spells.pick_offer == 2 {
-                    1u8
+                } else if done.spells.pick_offer >= 1 && (done.spells.pick_offer as usize) <= pool.len() {
+                    pool.canon_idx(done.spells.pick_offer - 1)
                 } else {
                     0u8
                 };
@@ -26741,7 +27006,7 @@ impl SpellBudget {
         // Wave 43 (W43A-5): optimistically include start-of-turn playable offer (`+1` copy of `oa`,
         // `+1` of `ob` if `ob != oa`) so `FateSpellHallNodeCtx` / `spell_hall_feasible_spec` never
         // falsely prunes a fate that depends on casting the offered card!
-        if let Some((oa, ob)) = sp.cold.offered {
+        if let Some(pool) = sp.cold.offered {
             let mut add_offer_card = |spell: SpellId| {
                 if (active & spell.bit()) == 0 {
                     return;
@@ -26760,9 +27025,11 @@ impl SpellBudget {
                     b.hand_mw = b.hand_mw.saturating_add(1);
                 }
             };
-            add_offer_card(oa);
-            if ob != oa {
-                add_offer_card(ob);
+            let mut cm = pool.canon_mask();
+            while cm != 0 {
+                let i = cm.trailing_zeros() as usize;
+                cm &= cm - 1;
+                add_offer_card(pool.cards[i]);
             }
         }
         b
@@ -36528,7 +36795,7 @@ mod spells_wave1_tests {
     };
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NUM_CELLS};
-    use crate::spells::{SpellId, SpellState, UnitDur, WAVE1_SPELL_MASK};
+    use crate::spells::{OfferPool, SpellId, SpellState, UnitDur, WAVE1_SPELL_MASK};
     use crate::turn::{TurnSpec, MOVE_OFF, TARGET_KILL, TARGET_STAY};
     use crate::units::{Attack, Unit, NECRO_BASIC, NECRO_MANA};
 
@@ -36651,7 +36918,7 @@ mod spells_wave1_tests {
         // S3: distinct offered pair -> 2 choices.
         let mut s_off = spell_post_state(2, &[], None);
         s_off.spells.as_deref_mut().unwrap().cold_mut().offered =
-            Some((SpellId::Shield, SpellId::Weaken));
+            Some(OfferPool::from_pair(SpellId::Shield, SpellId::Weaken));
         let mut st_off = StepState::begin(&s_off, 4);
         st_off.stage = Stage::CardSettlement;
         st_off.spell_phase = SPELL_PHASE_S3_OFFER;
@@ -45186,7 +45453,7 @@ mod wave31_t1_terrain_steps_tests {
         clear_pcb_fast_cache, clear_pcb_feas_cache, insert_pcb_feas_cache_for_test,
         pcb_feasible_cached_lookup, PcbCtx, PcbFeasVerdict,
     };
-    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::spells::{OfferPool, SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::turn::{offset_index, TurnSpec, MOVE_EXILE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON};
     use crate::units::{
         TerrainKind, Unit, NECRO_BASIC, NECRO_TERRAIN, NUM_BUYABLE,
@@ -45533,7 +45800,7 @@ mod wave31_t1_terrain_steps_tests {
                 c.hands[1][SpellId::Fester.index()] = (wi as u8) + 1;
                 c.passed[1][SpellId::Shield.index()] = wi as u8;
                 c.pub_spent[SpellId::Cleave.index()] = wi as u8;
-                c.offered = Some((SpellId::Shield, SpellId::Drain));
+                c.offered = Some(OfferPool::from_pair(SpellId::Shield, SpellId::Drain));
                 for &(sid, cnt) in hand {
                     c.hands[0][sid.index()] = cnt;
                 }
@@ -53326,7 +53593,7 @@ mod wave43_deferred_offer_tests {
         verify as sat_verify, Fix, SatResult, TEST_FORCE_VERIFY_FAILS, TEST_PARETO_MAX_OVERRIDE,
     };
     use crate::spells::{
-        compat_offer_pick_idx, SpellId, SpellState, CAT3_SPELL_MASK, DUR_LUMBERING,
+        compat_offer_pick_idx, OfferPool, SpellId, SpellState, CAT3_SPELL_MASK, DUR_LUMBERING,
         FULL_46_SPELL_MASK, NUM_SPELLS, OFFER_MASK_A, OFFER_MASK_B, OFFER_MASK_BOTH,
         OFFER_MASK_NONE,
     };
@@ -53377,7 +53644,7 @@ mod wave43_deferred_offer_tests {
         sp.mana = mana;
         {
             let c = sp.cold_mut();
-            c.offered = offered;
+            c.offered = offered.map(|(oa, ob)| OfferPool::from_pair(oa, ob));
             if let Some((oa, ob)) = offered {
                 c.deck_counts[oa.index()] = c.deck_counts[oa.index()].saturating_sub(1);
                 c.deck_counts[ob.index()] = c.deck_counts[ob.index()].saturating_sub(1);
@@ -53441,7 +53708,7 @@ mod wave43_deferred_offer_tests {
         {
             let sp = t0.spells.as_deref_mut().unwrap();
             sp.mana = 0;
-            sp.cold_mut().offered = Some((SpellId::Shield, SpellId::Drain));
+            sp.cold_mut().offered = Some(OfferPool::from_pair(SpellId::Shield, SpellId::Drain));
         }
         let legal0 = Minions::legal_moves(&t0);
         assert!(legal0.contains(&MinionsMove::PickSpell { idx: 0 }));
@@ -54088,7 +54355,7 @@ mod wave43_deferred_offer_tests {
                 } else {
                     combat_pool[rng.gen_range(0..combat_pool.len())]
                 };
-                c.offered = Some((oa, ob));
+                c.offered = Some(OfferPool::from_pair(oa, ob));
             }
             base.prime_nw_hist();
 
@@ -54250,7 +54517,10 @@ mod wave43_deferred_offer_tests {
                 // Verify Lattice builds cleanly on the deferred root with 0 errors.
                 let lat = Lattice::new_unpooled(st_def).expect("Lattice::new_unpooled");
                 assert_ne!(lat.nodes[0].state().offer_alive, OFFER_MASK_NONE);
-                let _ = compat_offer_pick_idx(Some((oa, ob)), lat.nodes[0].state().offer_alive);
+                let _ = compat_offer_pick_idx(
+                    Some(OfferPool::from_pair(oa, ob)),
+                    lat.nodes[0].state().offer_alive,
+                );
             }
         }
         assert!(total_sinks_verified >= 24, "expected >= 24 verified Wave-43 sinks");
@@ -54598,7 +54868,7 @@ mod wave43_deferred_offer_tests {
         //    `combat_decide_with_terrain` must NOT stamp spurious `pick_offer = 1` or `PickSpell(0)`!
         let mut base2 = base.clone();
         if let Some(sp) = base2.spells.as_deref_mut() {
-            sp.cold_mut().offered = Some((SpellId::Shield, SpellId::Weaken));
+            sp.cold_mut().offered = Some(OfferPool::from_pair(SpellId::Shield, SpellId::Weaken));
         }
         base2.prime_nw_hist();
         let ctx2 = TerrainClearCtx::new(&base2);
@@ -55073,7 +55343,7 @@ mod wave43_deferred_offer_tests {
         );
         assert_eq!(
             next.spells.as_deref().and_then(|sp| sp.cold.offered),
-            Some((SpellId::Dismember, SpellId::Terraform)),
+            Some(OfferPool::from_pair(SpellId::Dismember, SpellId::Terraform)),
             "W43A-10: post-reset continuation must preserve offered=(Dismember, Terraform)!"
         );
     }
@@ -55574,5 +55844,464 @@ mod w47_step_label_tests {
             st.with_next(target_cell).step_label(1),
             format!("cast shield {}", cell_name(target_cell))
         );
+    }
+}
+
+#[cfg(test)]
+mod generaling_deferred_offer_and_doom_tests {
+    use playground_core::Game;
+    use rand::Rng;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        eval_stage_deferred_n, turn_actions, Stage, StepState, CS_DONE_CHOICE,
+        END_DUR_DONE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_PICK_OFFER_CHOICE,
+        SPELL_PHASE_S3_OFFER,
+    };
+    use crate::bitboard::{bit, dilate};
+    use crate::direct_spell_dp::clear_direct_dp_memo;
+    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SPAWN};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::pcb::PcbCtx;
+    use crate::sat::{clear_pareto_memo, clear_sat_lru_caches};
+    use crate::spells::{
+        OfferPool, SpellId, SpellState, DUR_DOOM_SHIFT, FULL_46_SPELL_MASK, MAX_OFFER, NUM_SPELLS,
+    };
+    use crate::turn::{MOVE_EXILE, TARGET_KILL, TARGET_STAY};
+    use crate::units::{
+        Unit, UnitTable, CAT_HAUNT, CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON,
+        CLASSIC_WARG, NECRO_BASIC, NUM_BUYABLE,
+    };
+
+    #[test]
+    fn eval_stage_deferred_n_base_check_short_circuit_and_parity() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0xDEFE_22ED_2026);
+        let rel_spells = [
+            SpellId::Reposition,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+            SpellId::Portal,
+            SpellId::LesserSpawn,
+            SpellId::Spawn,
+        ];
+        let irrel_spells = [
+            SpellId::Shield,
+            SpellId::Protection,
+            SpellId::Weaken,
+            SpellId::Nerf,
+            SpellId::Drain,
+            SpellId::Fester,
+        ];
+
+        for len in 2..=MAX_OFFER {
+            for trial in 0..8usize {
+                let mut pool = OfferPool::EMPTY;
+                for _ in 0..len {
+                    let sp = if rng.gen_bool(0.35) {
+                        rel_spells[rng.gen_range(0..rel_spells.len())]
+                    } else {
+                        irrel_spells[rng.gen_range(0..irrel_spells.len())]
+                    };
+                    assert!(pool.push(sp));
+                }
+                let canon = pool.canon_mask();
+                // Random non-empty alive subset of canonical slots.
+                let mut alive = 0u32;
+                let mut cm = canon;
+                while cm != 0 {
+                    let b = cm & cm.wrapping_neg();
+                    cm ^= b;
+                    if rng.gen_bool(0.7) {
+                        alive |= b;
+                    }
+                }
+                if alive == 0 {
+                    alive = canon;
+                }
+                let is_rel = |sp: SpellId| -> bool { rel_spells.contains(&sp) };
+                // Pick a random monotone predicate: `base_ok`, plus per-relevant-spell pass bit.
+                let base_ok = trial < 4;
+                let mut rel_ok_mask = 0u64;
+                for &rs in &rel_spells {
+                    if base_ok || rng.gen_bool(0.5) {
+                        rel_ok_mask |= rs.bit();
+                    }
+                }
+
+                // Count alive relevant canonical slots (`k_rel`).
+                let mut k_rel = 0usize;
+                let mut m = alive & canon;
+                while m != 0 {
+                    let i = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if pool.get(i).is_some_and(is_rel) {
+                        k_rel += 1;
+                    }
+                }
+
+                let (surv, calls) = eval_stage_deferred_n(pool, alive, is_rel, |extra| match extra {
+                    None => base_ok,
+                    Some(sp) => base_ok || (rel_ok_mask & sp.bit()) != 0,
+                });
+
+                // Exact brute-force parity over every canonical alive slot!
+                let mut expected = 0u32;
+                let mut m2 = alive & canon;
+                while m2 != 0 {
+                    let i = m2.trailing_zeros() as usize;
+                    m2 &= m2 - 1;
+                    let sp = pool.get(i).unwrap();
+                    let ok = if is_rel(sp) {
+                        base_ok || (rel_ok_mask & sp.bit()) != 0
+                    } else {
+                        base_ok
+                    };
+                    if ok {
+                        expected |= 1u32 << i;
+                    }
+                }
+                assert_eq!(surv, expected, "parity mismatch for len={len} trial={trial}");
+                if base_ok {
+                    assert_eq!(
+                        calls, 1,
+                        "baseCheck-first short-circuit must use EXACTLY 1 call when base_ok=true (len={len}, k_rel={k_rel})"
+                    );
+                } else {
+                    assert!(
+                        calls <= 1 + k_rel,
+                        "baseCheck-first must use <= 1 + k_rel calls (got {calls} > 1 + {k_rel})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_pcb_offer_pool_antichain_3_plus_cat3_and_base_check() {
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // 6-card OfferPool with 3+ incomparable Cat-3 spells (`Reposition`, `Farspawn`,
+        // `RaiseZombie`, `Portal`) plus duplicate `Reposition` at slots 0 and 4 and irrelevant `Shield` at slot 3!
+        let pool = OfferPool::from_slice(&[
+            SpellId::Reposition,  // slot 0 (canonical)
+            SpellId::Farspawn,    // slot 1 (canonical)
+            SpellId::RaiseZombie, // slot 2 (canonical)
+            SpellId::Shield,      // slot 3 (canonical, irrelevant to PCB)
+            SpellId::Reposition,  // slot 4 (duplicate of slot 0!)
+            SpellId::Portal,      // slot 5 (canonical)
+        ]);
+        let canon = pool.canon_mask();
+        assert_eq!(canon, 0b10_1111u32);
+
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        let n0 = idx(1, 1);
+        let z0 = idx(5, 1);
+        let n1 = idx(8, 8);
+        // Surround `n0=(1,1)` with a full 1-ring water moat so neither base spawn nor
+        // `Reposition` (which still needs a legal adj-1 spawn hex!) can place a 2nd Zombie at
+        // `far_cell=(1,3)` — ONLY `Farspawn` (slot 1, spawn range 2 across water)!
+        s.water = dilate(bit(n0)) & !bit(n0);
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = false;
+        s.money = [2, 0]; // enough for 1 Zombie (cannot chain-spawn)
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[z0 as usize] = encode_cell(0, Unit::SKELETON); // non-spawner so ONLY n0 can spawn!
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 0x3C30_0001);
+        sp.mana = 4;
+        {
+            let c = sp.cold_mut();
+            c.hands[0] = [0; NUM_SPELLS];
+            c.offered = Some(pool);
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+
+        // Walk cleanly from turn start to `Stage::PostCombatBoard`.
+        let mut st = StepState::begin(&s, 0x3C30_0002);
+        assert_eq!(st.offer_alive, canon);
+        for _ in 0..32 {
+            if st.stage == Stage::PostCombatBoard {
+                break;
+            }
+            match st.stage {
+                Stage::Fates => st = st.child(TARGET_STAY),
+                Stage::Moves => st = st.child(0), // stay in place
+                Stage::CombatSpells => st = st.spell_child(CS_DONE_CHOICE, 0),
+                _ => break,
+            }
+        }
+        assert_eq!(st.stage, Stage::PostCombatBoard);
+        assert_eq!(st.offer_alive, canon);
+        // Must have built multiple incomparable Cat-3 `PcbCtx` entries (`pcb_alt_ctxs` >= 3) plus `pcb_base_ctx`!
+        assert!(
+            st.pcb_alt_ctxs().len() >= 3,
+            "expected >= 3 incomparable Cat-3 alt contexts, got {}",
+            st.pcb_alt_ctxs().len()
+        );
+        assert!(
+            st.pcb_base_ctx().is_some(),
+            "multi-context PCB bundle must build pcb_base_ctx for baseCheck-first short-circuit"
+        );
+        // `pcb_sub_budgets()` must be well-formed (every mask subset of canon).
+        for &(m, _) in st.pcb_sub_budgets() {
+            assert_eq!(m & !canon, 0);
+        }
+
+        // 1. Base-feasible PCB action (Necro stays in place -> `PCB_NECRO_BASE_CHOICE`):
+        //    `baseCheck`-first keeps ALL canonical offer slots alive!
+        let st_stay = st.spell_child(PCB_NECRO_BASE_CHOICE, n0);
+        assert_eq!(
+            st_stay.offer_alive, canon,
+            "base-feasible PCB choice must preserve all canonical offer slots"
+        );
+
+        // 2. Choose `Farspawn`-only spawn: Zombie at `idx(1, 3)` (dist 2 across n0's full water moat)
+        //    -> narrows `offer_alive` strictly to Farspawn slot 1 (`1 << 1`)!
+        let far_cell = idx(1, 3);
+        let st_far = st_stay.spell_child(Unit::ZOMBIE.0, far_cell);
+        assert_eq!(st_far.stage, Stage::PostCombatBoard);
+        assert_eq!(
+            st_far.offer_alive,
+            1u32 << 1,
+            "Farspawn-across-water board must narrow offer_alive strictly to Farspawn slot 1"
+        );
+
+        // Place Skeleton at `z0` (`(5,1)`) and finish PCB -> EndDurations -> CardSettlement -> next turn!
+        let mut cur = st_far.spell_child(Unit::SKELETON.0, z0);
+        for _ in 0..32 {
+            if cur.flipped != st.flipped || cur.is_terminal() {
+                break;
+            }
+            match cur.stage {
+                Stage::PostCombatBoard => cur = cur.spell_child(PCB_DONE_CHOICE, 0),
+                Stage::EndDurations => cur = cur.spell_child(END_DUR_DONE_CHOICE, 0),
+                Stage::CardSettlement => {
+                    let opts = cur.spell_options();
+                    assert!(!opts.is_empty());
+                    if cur.spell_phase == SPELL_PHASE_S3_OFFER {
+                        let pick = opts
+                            .iter()
+                            .copied()
+                            .find(|&(ch, _)| ch == SETTLE_PICK_OFFER_CHOICE)
+                            .expect("S3_OFFER pick option");
+                        cur = cur.spell_child(pick.0, pick.1);
+                    } else {
+                        cur = cur.spell_child(opts[0].0, opts[0].1);
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert_ne!(cur.flipped, st.flipped, "expected completed turn flipping to opponent");
+        let done = cur.done();
+        assert_eq!(done.spells.pick_offer, 2, "pick_offer must be slot 1 + 1 = 2 (Farspawn)");
+        let acts = turn_actions(&s, done).expect("turn_actions ok");
+        let mut replay = s.clone();
+        for mv in &acts {
+            assert!(
+                Minions::is_legal(&replay, mv),
+                "illegal move {mv} in multi-PCB replay"
+            );
+            replay.apply_in_place(mv);
+        }
+        assert_eq!(replay.side, 1);
+        assert_eq!(replay.piece_at(far_cell), Some((0, Unit::ZOMBIE)));
+        assert_eq!(replay.piece_at(z0), Some((0, Unit::SKELETON)));
+    }
+
+    /// Phase-0 empirical check on `ImpendingDoom` ordering inside `Stage::PostCombatBoard`:
+    /// Verifies BOTH:
+    /// 1. Exiling a doomed friendly Blink unit (`Ghost`, `rebate = 4`) during `Stage::Moves`
+    ///    (`PHASE_ATTACK`) awards the mid-turn doom rebate BEFORE `enter_post_combat_board`, so
+    ///    `Stage::PostCombatBoard` DOES spend that same-turn doom rebate on a same-turn Buy+Spawn
+    ///    (even when starting with `money = 0`).
+    /// 2. If the doomed unit survives `Stage::Moves` un-exiled, `PcbCtx` (`Stage::PostCombatBoard`)
+    ///    sets `can_exile_u = !is_necro && !doomed`, so `Stage::PostCombatBoard` itself does NOT
+    ///    exile doomed units to generate new mid-turn doom rebate — whereas raw `Minions` rules in
+    ///    `PHASE_SPAWN` DO allow `Exile(doomed)` -> `Buy` -> `Spawn` on the same turn!
+    #[test]
+    fn phase0_impending_doom_exile_and_buy_inside_pcb() {
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        clear_direct_dp_memo();
+
+        // Roster including real catalog Blink+rebate unit `CAT_HAUNT` (`rebate = 1`, `blink = true`)
+        // alongside classic units; side 0 starts with `money = 1` (insufficient for $2 Zombie until
+        // exiling the doomed Haunt yields +1 mid-turn doom rebate -> $2 total!).
+        let roster = UnitTable::from_slice(&[
+            CLASSIC_SKELETON,
+            CLASSIC_SERPENT,
+            CLASSIC_WARG,
+            CLASSIC_GHOST,
+            CAT_HAUNT,
+        ]);
+        let haunt_unit = Unit::slot(4);
+        let avail_mask = roster.all_buyable_mask();
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_roster(roster, [avail_mask, avail_mask])
+            .with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.graveyards = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = false;
+        s.money = [1, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let n0 = idx(1, 1);
+        let haunt_c = idx(2, 1);
+        let enemy_adj = idx(3, 1); // puts doomed Haunt into `combat_mask` so `Stage::Moves` decides it!
+        let n1 = idx(7, 7);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[haunt_c as usize] = encode_cell(0, haunt_unit);
+        s.cells[enemy_adj as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 0xD00B_0001);
+        sp.has_any_dur = true;
+        sp.unit_durs[haunt_c as usize].flags |= 1u8 << DUR_DOOM_SHIFT;
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+
+        let haunt_rebate = u16::from(s.unit_def_for(0, haunt_unit).rebate);
+        let zombie_cost = s.buyable_stats(Unit::ZOMBIE).cost;
+        assert_eq!(haunt_rebate, 1);
+        assert_eq!(zombie_cost, 2);
+        assert_eq!(s.max_collectable_doom_rebate(0), haunt_rebate);
+
+        // Subtest A: Put a friendly Skeleton at `(3, 2)` to kill `enemy_adj=(3, 1)` so `haunt_c=(2, 1)`
+        // is inside `combat_mask` (`Stage::Moves` decides `haunt_c` and offers `MOVE_EXILE`!).
+        let killer_c = idx(3, 2);
+        s.cells[killer_c as usize] = encode_cell(0, Unit::SKELETON); // atk 5 kills enemy Zombie (def 1)
+        let start_a = StepState::begin(&s, 0xD00B_0002);
+        let mut st_a = start_a.clone();
+        for _ in 0..16 {
+            if st_a.stage == Stage::PostCombatBoard || st_a.stage == Stage::Spawns {
+                break;
+            }
+            match st_a.stage {
+                Stage::Fates => {
+                    let e = st_a.enemies[st_a.idx];
+                    if e == enemy_adj {
+                        st_a = st_a.child(TARGET_KILL);
+                    } else {
+                        st_a = st_a.child(TARGET_STAY);
+                    }
+                }
+                Stage::Moves => {
+                    let cur_c = st_a.friends[st_a.idx];
+                    if cur_c == haunt_c && st_a.options().contains(&MOVE_EXILE) {
+                        st_a = st_a.child(MOVE_EXILE);
+                    } else {
+                        st_a = st_a.child(0);
+                    }
+                }
+                Stage::CombatSpells => st_a = st_a.spell_child(CS_DONE_CHOICE, 0),
+                _ => break,
+            }
+        }
+        assert!(
+            matches!(st_a.stage, Stage::PostCombatBoard | Stage::Spawns),
+            "expected PostCombatBoard or Spawns, got {:?}",
+            st_a.stage
+        );
+        let post_a = st_a.post().expect("post state");
+        assert_eq!(
+            post_a.money[0],
+            1 + haunt_rebate,
+            "mid-turn doom rebate must be in money[0] upon entering PCB/Spawns"
+        );
+        // Spend the same-turn doom rebate to buy & spawn a Zombie on `haunt_c` (adjacent to `n0`)!
+        if st_a.stage == Stage::PostCombatBoard {
+            st_a = st_a.spell_child(PCB_NECRO_BASE_CHOICE, n0);
+            st_a = st_a.spell_child(Unit::ZOMBIE.0, haunt_c);
+            if st_a.flipped == start_a.flipped && st_a.stage == Stage::PostCombatBoard {
+                st_a = st_a.spell_child(PCB_DONE_CHOICE, 0);
+            }
+        } else {
+            while st_a.flipped == start_a.flipped && st_a.stage == Stage::Spawns {
+                let c = st_a.spawn_cells[st_a.idx];
+                if c == haunt_c {
+                    st_a = st_a.child(Unit::ZOMBIE.0);
+                } else {
+                    st_a = st_a.child(0);
+                }
+            }
+        }
+        for _ in 0..16 {
+            if st_a.flipped != start_a.flipped || st_a.is_terminal() {
+                break;
+            }
+            if st_a.stage.is_joint_stage() {
+                let opts = st_a.spell_options();
+                st_a = st_a.spell_child(opts[0].0, opts[0].1);
+            } else {
+                let opts = st_a.options();
+                st_a = st_a.child(opts[0]);
+            }
+        }
+        assert_ne!(
+            st_a.flipped, start_a.flipped,
+            "expected turn completion flipping to opponent"
+        );
+        let acts_a = turn_actions(&s, st_a.done()).expect("turn_actions ok");
+        let delta_a = s
+            .step_board_for_match(1, &acts_a, 0)
+            .expect("step_board_for_match accepts same-turn doom-rebate buy");
+        assert_eq!(delta_a.doom_rebate_collected, haunt_rebate);
+        assert_eq!(delta_a.buy_spend, zombie_cost);
+        assert_eq!(delta_a.adjusted_spend_me, zombie_cost);
+        assert_eq!(delta_a.next_board.piece_at(haunt_c), Some((0, Unit::ZOMBIE)));
+
+        // Subtest B: Hold doomed Haunt in `Stage::Moves` -> `PcbCtx` forbids exiling doomed units
+        // inside `Stage::PostCombatBoard` itself (`u.doomed == true && !u.has_blink`), whereas raw
+        // `Minions` rules in `PHASE_SPAWN` allow `Exile(haunt_c)` + `Buy(Zombie)` + `Spawn(Zombie)`.
+        let mut s_spawn = s.clone();
+        s_spawn.phase = PHASE_SPAWN;
+        let ctx_b = PcbCtx::new(&s_spawn, &s_spawn, 0);
+        let haunt_u = ctx_b
+            .units
+            .iter()
+            .find(|u| u.pos == haunt_c)
+            .expect("haunt in PcbCtx");
+        assert!(haunt_u.doomed, "PcbCtx must mark doomed Haunt as doomed");
+        assert!(!haunt_u.has_blink, "PcbCtx disables blink-exile on doomed Haunt");
+        assert_eq!(
+            ctx_b.money_0, 1,
+            "PcbCtx sees money_0 = 1 when doomed Haunt was not exiled in Moves"
+        );
+        // Raw rules in PHASE_SPAWN still allow Exile -> Buy -> Spawn!
+        let delta_raw_spawn = s_spawn
+            .step_board_for_match(
+                1,
+                &[
+                    MinionsMove::Exile { at: haunt_c },
+                    MinionsMove::Buy(Unit::ZOMBIE),
+                    MinionsMove::Spawn {
+                        unit: Unit::ZOMBIE,
+                        at: haunt_c,
+                    },
+                    MinionsMove::EndPhase,
+                ],
+                0,
+            )
+            .expect("raw PHASE_SPAWN Exile(doomed)->Buy->Spawn is legal");
+        assert_eq!(delta_raw_spawn.doom_rebate_collected, haunt_rebate);
+        assert_eq!(delta_raw_spawn.buy_spend, zombie_cost);
+        assert_eq!(delta_raw_spawn.adjusted_spend_me, zombie_cost);
     }
 }
