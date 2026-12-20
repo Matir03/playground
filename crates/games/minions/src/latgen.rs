@@ -84,7 +84,7 @@ use crate::lattice::{
     WalkParams, AMUT_STAGE_NAMES, AMUT_STATS, DEATH_CAUSE, KTH_KID_BYTES, NONE,
     T1_CS_MIN_KID_VISITS, T1_CS_MIN_TOTAL_VISITS,
 };
-use crate::lattice_ort::{clear_ort_tls_caches, eval_arb_roster, eval_lview_v2_opt};
+use crate::lattice_ort::{clear_ort_tls_caches, eval_arb_roster, eval_lview_v2_opt, GEN_CTX_DIM};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
 use crate::lview::{
     arb_decl_inputs, arb_node_inputs, arb_turn_inputs, decl_features_ver, decl_state,
@@ -116,9 +116,9 @@ use crate::t2route;
 use crate::tally::flush as flush_tally;
 use crate::techline::{TechlineConfig, TechlineState};
 use crate::tier1::{
-    edge_v, ChanceKind, DummyGenEval, GeneralingEval, MlbdSample, Mlg1Sample, Mlg2Sample, Need1,
-    SpecialTurn, T1Params, Tier1, TwoStageConfig, Visit, MLGC_MAGIC, MLGC_REC_BYTES, MLGC_VERSION,
-    XWORLD_SHARED_STATS,
+    edge_v, ChanceKind, DummyGenEval, GenCtxGuard, GeneralingEval, MlbdSample, Mlg1Sample,
+    Mlg2Sample, Need1, SpecialTurn, T1Params, Tier1, TwoStageConfig, Visit, MLGC_MAGIC,
+    MLGC_REC_BYTES, MLGC_VERSION, XWORLD_SHARED_STATS,
 };
 use crate::turn::{realize as realize_turn, TurnSpec, NO_MOVE};
 use crate::units::{
@@ -11315,6 +11315,131 @@ fn write_versioned_chunk(
     Ok(())
 }
 
+/// Build a fresh Stage-2 Rooted T2 lattice for `generate_generaling` matching
+/// `Worker::make_rooted_lattice` (`board10_spells` 1:1).
+fn make_generaling_rooted_lattice(
+    cfg: &GenConfig,
+    use_match_equity: bool,
+    s: StepState,
+    trunk: Option<Trunk>,
+) -> Result<Lattice> {
+    let mut lat = Lattice::new(s)?;
+    lat.set_max_evict_level(1);
+    lat.set_sink_trunks_override(Some(SinkTrunks::Off));
+    lat.use_match_equity = use_match_equity;
+    lat.quick = cfg.t1.quick;
+    lat.quick_stages = cfg.t1.quick_stages;
+    lat.value_prior_tau = cfg.t1.t2_value_prior_tau;
+    lat.puct_temp = cfg.t1.t2_puct_temp;
+    lat.puct_cool = cfg.t1.t2_puct_cool;
+    lat.prior_floor = if cfg.rooted_prior_floor >= 0.0 {
+        cfg.rooted_prior_floor
+    } else {
+        cfg.t1.t2_prior_floor
+    };
+    lat.var_order = cfg.t1.t2_var_order;
+    lat.combat_split = cfg.t1.combat_split;
+    lat.r_synergy = cfg.t1.t2_r_synergy;
+    lat.exp_credit = cfg.t1.t2_exp_credit;
+    lat.ply_dedup = cfg.t1.ply_dedup;
+    lat.quick_visited_plain = cfg.t1.quick_visited_plain;
+    lat.inhibit_repeats = cfg.t1.t2_inhibit;
+    lat.spawn_inherit_buy_eval = cfg.t1.t2_spawn_buy_eval;
+    lat.keep_taken_returns = cfg.t1.t2_keep_taken_returns;
+    lat.canon_spawns = cfg.t1.canon_spawns;
+    lat.incremental = true;
+    lat.trunk = trunk;
+    let rk = cfg.effective_rooted_det_k();
+    if lat.start.base.spells_enabled && rk > 1 {
+        let seed = cfg.seed
+            ^ lat.start.salt
+            ^ u64::from(lat.start.base.turn).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ 0xA1A2_51E1_1D37_0001;
+        let worlds = lat.start.base.state.sample_spell_worlds(rk, seed);
+        lat.set_spell_worlds(worlds, false);
+    }
+    Ok(lat)
+}
+
+/// Drive one Rooted T2 search at node `at` inside `lat` using batched `eval.submit_with_trunks`
+/// (with `state_trunks = false` and `lat.sink_value_states` / `lat.feed_value_multi` for
+/// paired-CRN spell worlds), respecting `max_secs` cleanly.
+fn run_generaling_rooted_node(
+    lat: &mut Lattice,
+    at: u32,
+    rp: &RootedParams,
+    eval: &dyn LatticeEval,
+    max_secs: f64,
+) -> Result<Option<T2Record>> {
+    let mut r = Rooted::new(at);
+    let mut needs = Vec::new();
+    let started = Instant::now();
+    let mut slots_buf: Vec<(u8, u8)> = Vec::new();
+    let mut slot_ranges: Vec<Range<usize>> = Vec::new();
+    let mut want_trunks: Vec<bool> = Vec::new();
+    loop {
+        if max_secs > 0.0 && started.elapsed().as_secs_f64() >= max_secs {
+            return Ok(None);
+        }
+        needs.clear();
+        if lat.advance_rooted(&mut r, rp, &mut needs)? {
+            return Ok(r.record.take());
+        }
+        let mut ex_nodes: Vec<u32> = Vec::new();
+        let mut val_nodes: Vec<u32> = Vec::new();
+        for need in needs.drain(..) {
+            match need {
+                Need::Expand(n) => ex_nodes.push(n),
+                Need::Value(n) => val_nodes.push(n),
+                _ => {}
+            }
+        }
+        if ex_nodes.is_empty() && val_nodes.is_empty() {
+            continue;
+        }
+        slots_buf.clear();
+        slot_ranges.clear();
+        for &n in &ex_nodes {
+            let s0 = slots_buf.len();
+            let (sl, _) = lat.request(n);
+            slots_buf.extend_from_slice(&sl);
+            slot_ranges.push(s0..slots_buf.len());
+        }
+        for &n in &val_nodes {
+            lat.ensure_sink_worlds(n);
+        }
+        let mut ex_reqs: Vec<ExpandReq<'_>> = Vec::with_capacity(ex_nodes.len());
+        for (&n, sr) in ex_nodes.iter().zip(&slot_ranges) {
+            ex_reqs.push(ExpandReq {
+                root: &lat.start,
+                node: lat.nodes[n as usize].state(),
+                slots: &slots_buf[sr.clone()],
+                trunk: lat.trunk.clone(),
+            });
+        }
+        let mut states: Vec<&StepState> = Vec::with_capacity(val_nodes.len());
+        let mut val_counts: Vec<usize> = Vec::with_capacity(val_nodes.len());
+        for &n in &val_nodes {
+            let ws = lat.sink_value_states(n);
+            val_counts.push(ws.len());
+            states.extend(ws);
+        }
+        want_trunks.clear();
+        want_trunks.resize(states.len(), false);
+        let (outs, vals) = eval
+            .submit_with_trunks(&ex_reqs, &states, &want_trunks)?
+            .wait()?;
+        for (&n, out) in ex_nodes.iter().zip(&outs) {
+            lat.feed_expand(n, out);
+        }
+        let mut vpos = 0usize;
+        for (&n, &cnt) in val_nodes.iter().zip(&val_counts) {
+            lat.feed_value_multi(n, &vals[vpos..vpos + cnt]);
+            vpos += cnt;
+        }
+    }
+}
+
 /// Self-play driver for `--generaling` (`B = 1..=5`), writing `MLG1` (`gen_t1/`), `MLG2`
 /// (`gen_t2/`), and `MLBD` (`board_ebm/`) chunks tagged with unique `game_id: u64`, stripping
 /// 1-ply creation samples, enforcing `T1_MIN_VISITS >= 16` on emitted `MLG1` records, AND
@@ -11362,6 +11487,7 @@ fn generate_generaling(
         t2_rosters: Vec<[u8; MLRS_REC_BYTES]>,
         t2_cnt: u32,
         t2_kids_cnt: u32,
+        t2_zero_kn_dropped: u32,
         t1e_buf: Vec<u8>,
         t1e_gctx_buf: Vec<u8>,
         t1e_rosters: Vec<[u8; MLRS_REC_BYTES]>,
@@ -11373,6 +11499,74 @@ fn generate_generaling(
         games: u64,
     }
 
+    struct GenRootedGroup {
+        start: StepState,
+        trunk: Option<Trunk>,
+        keys: Vec<(
+            Key,
+            Option<CsNodeKey>,
+            Option<PcbNodeKey>,
+            Option<SpellNodeKey>,
+            Option<Arc<TurnSpec>>,
+        )>,
+        stages: Vec<Stage>,
+        root_entry: [u8; MLRS_REC_BYTES],
+        root_side: u8,
+        root_gctx: [u8; MLGC_REC_BYTES],
+        ctx_pair: [[f32; GEN_CTX_DIM]; 2],
+    }
+
+    let push_t2_rec = |rec: &T2Record,
+                       root_entry: [u8; MLRS_REC_BYTES],
+                       root_side: u8,
+                       root_turn_in: &ArbTurnInputs,
+                       root_gctx: &[u8; MLGC_REC_BYTES],
+                       t2_roster_map: &mut HashMap<[u8; MLRS_REC_BYTES], u32>,
+                       out: &mut WorkerOut| {
+        if rec.kids.is_empty()
+            || rec.kids.len() > usize::from(u16::MAX)
+            || !rec.q.is_finite()
+        {
+            return;
+        }
+        if rec.kids.iter().all(|k| k.2 <= 0.0) {
+            out.t2_zero_kn_dropped = out.t2_zero_kn_dropped.saturating_add(1);
+            return;
+        }
+        let ridx_t2 = match t2_roster_map.get(&root_entry) {
+            Some(&id) => id,
+            None => {
+                let id = out.t2_rosters.len() as u32;
+                out.t2_rosters.push(root_entry);
+                t2_roster_map.insert(root_entry, id);
+                id
+            }
+        };
+        let node_in = arb_node_inputs(&rec.node);
+        encode_mla2_record_v2(
+            ridx_t2 as u16,
+            root_side,
+            stage_code(rec.node.stage),
+            T2_SINK_TARGETS,
+            rec.kids.len() as u16,
+            rec.node.base.turn,
+            rec.n,
+            rec.q,
+            root_turn_in,
+            &node_in,
+            &mut out.t2_buf,
+        );
+        for &(cell, slot, kn, tv, _) in &rec.kids {
+            let ns = net_slot_for(NET_SLOTS_ARB_K104, rec.node.stage, slot);
+            out.t2_kids_buf.extend_from_slice(&[cell, ns, 0, 0]);
+            out.t2_kids_buf.extend_from_slice(&kn.to_le_bytes());
+            out.t2_kids_buf.extend_from_slice(&tv.to_le_bytes());
+            out.t2_kids_cnt = out.t2_kids_cnt.saturating_add(1);
+        }
+        out.t2_gctx_buf.extend_from_slice(root_gctx);
+        out.t2_cnt = out.t2_cnt.saturating_add(1);
+    };
+
     let worker_results: Vec<WorkerOut> = thread::scope(|scope| -> Result<Vec<WorkerOut>> {
         let mut handles = Vec::with_capacity(workers);
         for wid in 0..workers {
@@ -11381,6 +11575,7 @@ fn generate_generaling(
             let stop_ref = &stop_flag;
             let tot_mlg1_ref = &total_mlg1;
             let tot_games_ref = &total_games;
+            let push_t2_ref = &push_t2_rec;
             handles.push(scope.spawn(move || -> Result<WorkerOut> {
                 let mut w_rng = ChaCha8Rng::seed_from_u64(
                     cfg.seed ^ ((wid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
@@ -11402,6 +11597,7 @@ fn generate_generaling(
                     t2_rosters: Vec::new(),
                     t2_cnt: 0,
                     t2_kids_cnt: 0,
+                    t2_zero_kn_dropped: 0,
                     t1e_buf: Vec::new(),
                     t1e_gctx_buf: Vec::new(),
                     t1e_rosters: Vec::new(),
@@ -11415,6 +11611,7 @@ fn generate_generaling(
                 let mut t1_roster_map: HashMap<[u8; MLRS_REC_BYTES], u32> = HashMap::new();
                 let mut t2_roster_map: HashMap<[u8; MLRS_REC_BYTES], u32> = HashMap::new();
                 let mut t1e_roster_map: HashMap<[u8; MLRS_REC_BYTES], u32> = HashMap::new();
+                let mut rooted_groups: Vec<GenRootedGroup> = Vec::new();
 
                 for g_i in 0..games_per_worker {
                     if stop_ref.load(Relaxed) {
@@ -11470,8 +11667,22 @@ fn generate_generaling(
                         if cfg.secs > 0.0 && start_time.elapsed().as_secs_f64() >= cfg.secs {
                             break;
                         }
+                        let mut t1_params = cfg.t1.clone();
+                        t1_params.fv2_root_energy = true;
+                        t1_params.spells_det_k =
+                            if cfg.spells_wave >= 1 && t1_params.c_ch1 == 0.0 {
+                                cfg.spells_det_k.max(1)
+                            } else {
+                                1
+                            };
+                        if cfg.keep_tree_protect_top > 0 {
+                            t1_params.keep_tree_protect_top = cfg.keep_tree_protect_top;
+                        }
+                        if cfg.end_dur_mutant && cfg.spells_wave >= 1 {
+                            t1_params.end_dur_mutant = true;
+                        }
                         let ts_cfg = TwoStageConfig {
-                            t1_params: cfg.t1.clone(),
+                            t1_params,
                             n1_stage1,
                             n1_stage2,
                             inflight: cfg.inflight1.max(1),
@@ -11503,10 +11714,10 @@ fn generate_generaling(
 
                         // Harvest full Stage-2 `t1/` + `t2/` + `t1e/` + 1:1 `MLGC` v1 `.gctx` sidecars
                         let gctx_by_side = turn_out.stage2_gctx_by_side;
-                        for mut t1_tree in turn_out.board_t1_trees {
-                            if let Some(lat) = t1_tree.nodes[0].lattice.as_mut() {
-                                lat.restore_states();
-                            }
+                        let s2_ctx_by_side = turn_out.stage2_ctx_by_side;
+                        let chosen_sinks = turn_out.board_chosen_sinks;
+                        for (b_idx, mut t1_tree) in turn_out.board_t1_trees.into_iter().enumerate()
+                        {
                             let root_st = t1_tree.nodes[0].state().clone();
                             let root_flipped_idx = usize::from(root_st.flipped);
                             let root_gctx = gctx_by_side[root_flipped_idx];
@@ -11548,174 +11759,460 @@ fn generate_generaling(
                                 ));
                             }
 
-                            // (b) Stage-2 `t2/` (`MLA2 v2` + `.kids` `MLTK` + 1:1 `MLGC`)
-                            if let Some(lat) = t1_tree.nodes[0].lattice.as_ref() {
-                                let turns: Vec<(Key, f32, f32)> = t1_tree.nodes[0]
-                                    .children
-                                    .iter()
-                                    .filter_map(|&c| {
-                                        let ch = &t1_tree.nodes[c as usize];
-                                        (ch.n > 0 && ch.sink != NONE).then(|| {
-                                            (
-                                                lat.nodes[ch.sink as usize].key,
-                                                ch.q_for_parent() as f32,
-                                                ch.n as f32,
-                                            )
-                                        })
-                                    })
-                                    .collect();
-                                if !turns.is_empty() {
-                                    let ridx_t2 = match t2_roster_map.get(&root_entry) {
-                                        Some(&id) => id,
-                                        None => {
-                                            let id = out.t2_rosters.len() as u32;
-                                            out.t2_rosters.push(root_entry);
-                                            t2_roster_map.insert(root_entry, id);
-                                            id
-                                        }
+                            // (b1) Stage-2 multi-ply joint-stage `t2/` harvest (`CardSettlement` + `EndDurations`),
+                            // matching `board10_spells` (`latgen.rs:9078-9115`) 1:1
+                            if t1_tree.nodes[0].lattice.is_some()
+                                && root_st.base.spells_enabled
+                                && root_st.stage != Stage::PickNecro
+                                && (cfg.t1_card_settle_t2 || cfg.t1_ed_to_t2)
+                            {
+                                let need_ply2 =
+                                    (cfg.t1_card_settle_t2 && cfg.t1_cs_ply2_eb) || cfg.t1_ed_to_t2;
+                                let ply2_turns = need_ply2.then(|| {
+                                    extract_t1_root_turns(&t1_tree, true, T1_CS_MIN_KID_VISITS)
+                                });
+                                let cs_turns = (cfg.t1_card_settle_t2 && !cfg.t1_cs_ply2_eb)
+                                    .then(|| {
+                                        extract_t1_root_turns(&t1_tree, false, T1_CS_MIN_KID_VISITS)
+                                    });
+                                let lat = t1_tree.lattice_mut(0);
+                                if cfg.t1_card_settle_t2 {
+                                    let cs_recs = if cfg.t1_cs_ply2_eb {
+                                        lat.t1_joint_stage_records(
+                                            Stage::CardSettlement,
+                                            ply2_turns.as_deref().unwrap_or(&[]),
+                                            cfg.rooted.tau,
+                                            true,
+                                            T1_CS_MIN_KID_VISITS,
+                                            T1_CS_MIN_TOTAL_VISITS,
+                                            cfg.t1_cs_eb_n0,
+                                        )
+                                    } else {
+                                        lat.t1_card_settlement_records(
+                                            cs_turns.as_deref().unwrap_or(&[]),
+                                            cfg.rooted.tau,
+                                            false,
+                                        )
                                     };
-                                    for ln in &lat.nodes {
-                                        if ln.kind != Kind::Inner || !ln.expanded {
-                                            continue;
-                                        }
-                                        let below: Vec<&(Key, f32, f32)> =
-                                            turns.iter().filter(|t| t.0.includes(&ln.key)).collect();
-                                        let n_sum: f32 = below.iter().map(|t| t.2).sum();
-                                        if below.is_empty() || n_sum < 2.0 {
-                                            continue;
-                                        }
-                                        let q_node = below
-                                            .iter()
-                                            .map(|t| t.1)
-                                            .fold(f32::NEG_INFINITY, f32::max);
-                                        if !q_node.is_finite() {
-                                            continue;
-                                        }
-                                        let mut kids_out: Vec<(u8, u8, f32, f32)> = Vec::new();
-                                        for kd in &ln.kids {
-                                            if kd.dead {
-                                                continue;
+                                    for rec in &cs_recs {
+                                        push_t2_ref(
+                                            rec,
+                                            root_entry,
+                                            root_side,
+                                            &root_turn_in,
+                                            &root_gctx,
+                                            &mut t2_roster_map,
+                                            &mut out,
+                                        );
+                                    }
+                                }
+                                if cfg.t1_ed_to_t2 {
+                                    let ed_recs = lat.t1_joint_stage_records(
+                                        Stage::EndDurations,
+                                        ply2_turns.as_deref().unwrap_or(&[]),
+                                        cfg.rooted.tau,
+                                        true,
+                                        T1_CS_MIN_KID_VISITS,
+                                        T1_CS_MIN_TOTAL_VISITS,
+                                        cfg.t1_cs_eb_n0,
+                                    );
+                                    for rec in &ed_recs {
+                                        push_t2_ref(
+                                            rec,
+                                            root_entry,
+                                            root_side,
+                                            &root_turn_in,
+                                            &root_gctx,
+                                            &mut t2_roster_map,
+                                            &mut out,
+                                        );
+                                    }
+                                }
+                            }
+
+                            // (b2) Queue Stage-2 Rooted T2 candidates along the played turn's path
+                            // (+ top-4 root children's `CombatSpells`), matching `board10_spells` 1:1
+                            if cfg.rooted_frac > 0.0 && t1_tree.nodes[0].lattice.is_some() {
+                                let target = chosen_sinks
+                                    .get(b_idx)
+                                    .copied()
+                                    .filter(|&s| s != NONE)
+                                    .or_else(|| {
+                                        t1_tree
+                                            .best_child()
+                                            .map(|c| t1_tree.nodes[c as usize].sink)
+                                            .filter(|&s| s != NONE)
+                                    })
+                                    .unwrap_or(NONE);
+                                if target != NONE {
+                                    let mut top4: Vec<(u32, u32, u32)> = t1_tree.nodes[0]
+                                        .children
+                                        .iter()
+                                        .filter_map(|&c| {
+                                            let cn = &t1_tree.nodes[c as usize];
+                                            let csink = cn.sink;
+                                            if csink == NONE || csink == target {
+                                                return None;
                                             }
-                                            let mut kn = 0.0f32;
-                                            let mut kv = f32::NEG_INFINITY;
-                                            for t in &below {
-                                                if (t.0.mask >> kd.var) & 1 == 1
-                                                    && t.0.get(kd.var as usize) == kd.choice
-                                                {
-                                                    kn += t.2;
-                                                    if t.1 > kv {
-                                                        kv = t.1;
+                                            let done_n = cn.n.saturating_sub(cn.inflight);
+                                            Some((done_n, cn.n, csink))
+                                        })
+                                        .collect();
+                                    top4.sort_unstable_by(|a, b| {
+                                        b.0.cmp(&a.0)
+                                            .then_with(|| b.1.cmp(&a.1))
+                                            .then_with(|| a.2.cmp(&b.2))
+                                    });
+                                    top4.truncate(4);
+                                    let lat = t1_tree.lattice_mut(0);
+                                    if (target as usize) < lat.nodes.len() {
+                                        let mut nodes = lat.path_to_filtered(
+                                            target,
+                                            cfg.rooted.skip_forced,
+                                            &mut w_rng,
+                                        )?;
+                                        nodes.retain(|&n| {
+                                            let stg = lat.nodes[n as usize].stage;
+                                            stg != Stage::CardSettlement
+                                                && (!cfg.rooted_exclude_ed
+                                                    || stg != Stage::EndDurations)
+                                        });
+                                        let f = cfg.rooted_frac;
+                                        if lat.start.stage != Stage::PickNecro && f < 1.0 {
+                                            nodes.retain(|_| w_rng.gen::<f64>() < f);
+                                        }
+                                        let mut keys = Vec::with_capacity(nodes.len());
+                                        let mut stages = Vec::with_capacity(nodes.len());
+                                        let mut seen_nodes: HashSet<u32> =
+                                            HashSet::with_capacity(nodes.len());
+                                        let mut seen_keys: HashSet<(
+                                            Key,
+                                            Option<CsNodeKey>,
+                                            Option<PcbNodeKey>,
+                                            Option<SpellNodeKey>,
+                                        )> = HashSet::with_capacity(nodes.len());
+                                        if !nodes.is_empty() {
+                                            lat.ensure_state(target);
+                                            let w = Some(Arc::new(
+                                                *lat.nodes[target as usize].state().done(),
+                                            ));
+                                            for n in nodes {
+                                                let nd = &lat.nodes[n as usize];
+                                                let cs_k = lat.node_cs_key(n);
+                                                let pcb_k = lat.node_pcb_key(n);
+                                                let sp_k = lat.node_spell_key(n);
+                                                seen_nodes.insert(n);
+                                                if seen_keys.insert((
+                                                    nd.key,
+                                                    cs_k.clone(),
+                                                    pcb_k.clone(),
+                                                    sp_k.clone(),
+                                                )) {
+                                                    keys.push((
+                                                        nd.key,
+                                                        cs_k,
+                                                        pcb_k,
+                                                        sp_k,
+                                                        w.clone(),
+                                                    ));
+                                                    stages.push(nd.stage);
+                                                }
+                                            }
+                                        }
+                                        if lat.start.base.spells_enabled
+                                            && lat.start.stage != Stage::PickNecro
+                                        {
+                                            for (_, _, c_sink) in top4 {
+                                                if (c_sink as usize) >= lat.nodes.len() {
+                                                    continue;
+                                                }
+                                                let extra = lat.path_to_filtered(
+                                                    c_sink,
+                                                    true,
+                                                    &mut w_rng,
+                                                )?;
+                                                let spell_nodes: Vec<u32> = extra
+                                                    .into_iter()
+                                                    .filter(|&n| {
+                                                        !seen_nodes.contains(&n)
+                                                            && lat.nodes[n as usize].stage
+                                                                == Stage::CombatSpells
+                                                            && (f >= 1.0 || w_rng.gen::<f64>() < f)
+                                                    })
+                                                    .collect();
+                                                if spell_nodes.is_empty() {
+                                                    continue;
+                                                }
+                                                lat.ensure_state(c_sink);
+                                                let wit_c = Some(Arc::new(
+                                                    *lat.nodes[c_sink as usize].state().done(),
+                                                ));
+                                                for n in spell_nodes {
+                                                    let nd = &lat.nodes[n as usize];
+                                                    let cs_k = lat.node_cs_key(n);
+                                                    let pcb_k = lat.node_pcb_key(n);
+                                                    let sp_k = lat.node_spell_key(n);
+                                                    seen_nodes.insert(n);
+                                                    if seen_keys.insert((
+                                                        nd.key,
+                                                        cs_k.clone(),
+                                                        pcb_k.clone(),
+                                                        sp_k.clone(),
+                                                    )) {
+                                                        keys.push((
+                                                            nd.key,
+                                                            cs_k,
+                                                            pcb_k,
+                                                            sp_k,
+                                                            wit_c.clone(),
+                                                        ));
+                                                        stages.push(nd.stage);
                                                     }
                                                 }
                                             }
-                                            let tv = if kv.is_finite() { kv } else { -1.0 };
-                                            kids_out.push((kd.cell, kd.choice, kn, tv));
                                         }
-                                        if kids_out.is_empty()
-                                            || kids_out.len() > usize::from(u16::MAX)
+                                        if !keys.is_empty() {
+                                            let b_ctx = b_idx.min(B_MAX - 1);
+                                            rooted_groups.push(GenRootedGroup {
+                                                start: lat.start.clone(),
+                                                trunk: lat.trunk.clone(),
+                                                keys,
+                                                stages,
+                                                root_entry,
+                                                root_side,
+                                                root_gctx,
+                                                ctx_pair: [
+                                                    s2_ctx_by_side[0][b_ctx],
+                                                    s2_ctx_by_side[1][b_ctx],
+                                                ],
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+
+                            // (b3) Optional `t2_backfill` (when `--t2-backfill > 0`, or fallback when Rooted T2 is off)
+                            let run_backfill = cfg.t2_backfill > 0 || cfg.rooted_frac <= 0.0;
+                            if run_backfill
+                                && t1_tree.nodes[0].children.len() >= 2
+                                && t1_tree.nodes[0].lattice.is_some()
+                            {
+                                let turns: Vec<(u32, Key, f32, f32)> = {
+                                    let lat = t1_tree.lattice(0);
+                                    t1_tree.nodes[0]
+                                        .children
+                                        .iter()
+                                        .filter_map(|&c| {
+                                            let ch = &t1_tree.nodes[c as usize];
+                                            if ch.sink == NONE {
+                                                return None;
+                                            }
+                                            Some((
+                                                ch.sink,
+                                                lat.nodes[ch.sink as usize].key,
+                                                ch.q_for_parent() as f32,
+                                                ch.ne() as f32,
+                                            ))
+                                        })
+                                        .collect()
+                                };
+                                let mut cand: Vec<(f32, u32)> = Vec::new();
+                                {
+                                    let lat = t1_tree.lattice(0);
+                                    for (j, nd) in lat.nodes.iter().enumerate() {
+                                        if nd.kind != Kind::Inner
+                                            || !nd.expanded
+                                            || nd.kids.len() < 2
                                         {
                                             continue;
                                         }
-                                        let nst = ln.state();
-                                        let node_in = arb_node_inputs(nst);
-                                        encode_mla2_record_v2(
-                                            ridx_t2 as u16,
-                                            root_side,
-                                            stage_code(nst.stage),
-                                            T2_SINK_TARGETS,
-                                            kids_out.len() as u16,
-                                            nst.base.turn,
-                                            n_sum,
-                                            q_node,
-                                            &root_turn_in,
-                                            &node_in,
-                                            &mut out.t2_buf,
-                                        );
-                                        for &(cell, slot, kn, tv) in &kids_out {
-                                            let ns = net_slot_for(
-                                                NET_SLOTS_ARB_K104,
-                                                nst.stage,
-                                                slot,
-                                            );
-                                            out.t2_kids_buf.extend_from_slice(&[cell, ns, 0, 0]);
-                                            out.t2_kids_buf.extend_from_slice(&kn.to_le_bytes());
-                                            out.t2_kids_buf.extend_from_slice(&tv.to_le_bytes());
-                                            out.t2_kids_cnt = out.t2_kids_cnt.saturating_add(1);
+                                        let is_spell = nd.stage.is_joint_stage();
+                                        let n: f32 = turns
+                                            .iter()
+                                            .filter(|t| {
+                                                if is_spell {
+                                                    lat.joint_node_is_ancestor(j as u32, t.0)
+                                                } else {
+                                                    t.1.includes(&nd.key)
+                                                        && (nd.stage != Stage::Spawns
+                                                            || lat.nodes[t.0 as usize].cs_id
+                                                                == nd.cs_id)
+                                                }
+                                            })
+                                            .map(|t| t.3)
+                                            .sum();
+                                        if n > 0.0 {
+                                            cand.push((n, j as u32));
                                         }
-                                        out.t2_gctx_buf.extend_from_slice(&root_gctx);
-                                        out.t2_cnt = out.t2_cnt.saturating_add(1);
                                     }
                                 }
-
-                                // (c) Stage-2 `t1e/` (`MLAE v2`, 1 `MLGC` record per group!)
-                                let nd = &t1_tree.nodes[0];
-                                let pri = t1_tree.priors(0);
-                                let sink_kids: Vec<(usize, u32)> = nd
-                                    .children
-                                    .iter()
-                                    .enumerate()
-                                    .filter_map(|(k, &c)| {
-                                        let ch = &t1_tree.nodes[c as usize];
-                                        (ch.sink != NONE && ch.ne() > 0.0).then_some((k, c))
-                                    })
-                                    .collect();
-                                if sink_kids.len() >= 2 {
-                                    let ridx_t1e = match t1e_roster_map.get(&root_entry) {
-                                        Some(&id) => id,
-                                        None => {
-                                            let id = out.t1e_rosters.len() as u32;
-                                            out.t1e_rosters.push(root_entry);
-                                            t1e_roster_map.insert(root_entry, id);
-                                            id
-                                        }
-                                    };
-                                    let root_ne: f64 = sink_kids
+                                cand.sort_by(|a, b| b.0.total_cmp(&a.0));
+                                let max_t2 = cfg.t2_backfill.max(1) as usize;
+                                for &(n_sum, j) in cand.iter().take(max_t2) {
+                                    t1_tree.lattice_mut(0).ensure_state(j);
+                                    let lat = t1_tree.lattice(0);
+                                    let nd = &lat.nodes[j as usize];
+                                    let is_spell = nd.stage.is_joint_stage();
+                                    let below: Vec<&(u32, Key, f32, f32)> = turns
                                         .iter()
-                                        .map(|&(_, c)| t1_tree.nodes[c as usize].ne())
-                                        .sum();
-                                    encode_mlae_record_v2(
-                                        0,
+                                        .filter(|t| {
+                                            if is_spell {
+                                                lat.joint_node_is_ancestor(j, t.0)
+                                            } else {
+                                                t.1.includes(&nd.key)
+                                                    && (nd.stage != Stage::Spawns
+                                                        || lat.nodes[t.0 as usize].cs_id
+                                                            == nd.cs_id)
+                                            }
+                                        })
+                                        .collect();
+                                    let q_node = below
+                                        .iter()
+                                        .map(|t| t.2)
+                                        .fold(f32::NEG_INFINITY, f32::max);
+                                    if !q_node.is_finite() {
+                                        continue;
+                                    }
+                                    let kids_out: Vec<(u8, u8, f32, f32, f32)> = nd
+                                        .kids
+                                        .iter()
+                                        .filter(|kd| !kd.dead)
+                                        .map(|kd| {
+                                            let (mut kn, mut kq, mut ks) =
+                                                (0f32, f32::NEG_INFINITY, 0f32);
+                                            for t in &below {
+                                                let matched = if is_spell {
+                                                    lat.joint_kid_matches_node(
+                                                        j, kd.choice, kd.cell, t.0,
+                                                    )
+                                                } else {
+                                                    (t.1.mask >> kd.var) & 1 == 1
+                                                        && t.1.get(kd.var as usize) == kd.choice
+                                                };
+                                                if matched {
+                                                    kn += t.3;
+                                                    kq = kq.max(t.2);
+                                                    ks += 1.0;
+                                                }
+                                            }
+                                            (
+                                                kd.cell,
+                                                kd.choice,
+                                                kn,
+                                                if ks > 0.0 { kq } else { -1.0 },
+                                                ks,
+                                            )
+                                        })
+                                        .collect();
+                                    if kids_out.iter().filter(|x| x.4 > 0.0).count() == 0 {
+                                        continue;
+                                    }
+                                    let rec = T2Record {
+                                        node: nd.state().clone(),
+                                        kids: kids_out,
+                                        n: n_sum,
+                                        q: q_node,
+                                        ns: below.len() as f32,
+                                    };
+                                    push_t2_ref(
+                                        &rec,
+                                        root_entry,
                                         root_side,
-                                        ridx_t1e as u16,
-                                        [root_ne as f32, nd.q() as f32, f32::NAN, 1.0],
-                                        &root_turn_in.rscal,
-                                        &root_turn_in.rboard,
-                                        &root_turn_in.rterr,
-                                        &root_turn_in.rreinf,
-                                        &root_turn_in.rspell,
-                                        &root_turn_in.rdur,
-                                        &mut out.t1e_buf,
+                                        &root_turn_in,
+                                        &root_gctx,
+                                        &mut t2_roster_map,
+                                        &mut out,
                                     );
-                                    out.t1e_rec_cnt = out.t1e_rec_cnt.saturating_add(1);
-                                    for &(k, c) in &sink_kids {
-                                        let ch = &t1_tree.nodes[c as usize];
-                                        let node_in = arb_decl_inputs(&nd.state, ch.state.done());
-                                        let sv = lat.nodes[ch.sink as usize]
-                                            .value
-                                            .unwrap_or(f32::NAN);
-                                        let p_k = pri.get(k).copied().unwrap_or(0.0) as f32;
+                                }
+                            }
+
+                            // (c) Stage-2 `t1e/` (`MLAE v2`, 1 `MLGC` record per group!), matching legacy `energy_group` 1:1
+                            if t1_tree.nodes[0].lattice.is_some() {
+                                let nd = &t1_tree.nodes[0];
+                                if nd.n >= 1
+                                    && nd.children.len() >= 2
+                                    && nd.terminal.is_none()
+                                    && !nd.state.is_terminal()
+                                    && nd.state.stage != Stage::PickNecro
+                                {
+                                    let (real_kids_cnt, real_kids_ne) = nd.children.iter().fold(
+                                        (0usize, 0.0f64),
+                                        |(cnt, ne), &c| {
+                                            let ch = &t1_tree.nodes[c as usize];
+                                            if ch.sink != NONE {
+                                                (cnt + 1, ne + ch.ne())
+                                            } else {
+                                                (cnt, ne)
+                                            }
+                                        },
+                                    );
+                                    let root_ne = if real_kids_cnt < nd.children.len() {
+                                        real_kids_ne
+                                    } else {
+                                        nd.ne()
+                                    };
+                                    let min_v_ok = cfg.energy_min_visits == 0
+                                        || real_kids_ne >= f64::from(cfg.energy_min_visits);
+                                    if real_kids_cnt >= 2 && root_ne > 0.0 && min_v_ok {
+                                        let pri = t1_tree.priors(0);
+                                        let lat = t1_tree.lattice(0);
+                                        let ridx_t1e = match t1e_roster_map.get(&root_entry) {
+                                            Some(&id) => id,
+                                            None => {
+                                                let id = out.t1e_rosters.len() as u32;
+                                                out.t1e_rosters.push(root_entry);
+                                                t1e_roster_map.insert(root_entry, id);
+                                                id
+                                            }
+                                        };
                                         encode_mlae_record_v2(
-                                            1,
+                                            0,
                                             root_side,
                                             ridx_t1e as u16,
-                                            [
-                                                ch.ne() as f32,
-                                                ch.q_for_parent() as f32,
-                                                sv,
-                                                p_k,
-                                            ],
-                                            &node_in.nscal,
-                                            &node_in.nfinal,
-                                            &node_in.nflags,
-                                            &node_in.nreinf,
-                                            &node_in.nspell,
-                                            &node_in.ndur,
+                                            [root_ne as f32, nd.q() as f32, f32::NAN, 1.0],
+                                            &root_turn_in.rscal,
+                                            &root_turn_in.rboard,
+                                            &root_turn_in.rterr,
+                                            &root_turn_in.rreinf,
+                                            &root_turn_in.rspell,
+                                            &root_turn_in.rdur,
                                             &mut out.t1e_buf,
                                         );
                                         out.t1e_rec_cnt = out.t1e_rec_cnt.saturating_add(1);
+                                        for (k, &c) in nd.children.iter().enumerate() {
+                                            let ch = &t1_tree.nodes[c as usize];
+                                            if ch.sink == NONE {
+                                                continue;
+                                            }
+                                            let node_in =
+                                                arb_decl_inputs(&nd.state, ch.state.done());
+                                            let sv = lat.nodes[ch.sink as usize]
+                                                .value
+                                                .unwrap_or(f32::NAN);
+                                            let p_k = pri.get(k).copied().unwrap_or(0.0) as f32;
+                                            encode_mlae_record_v2(
+                                                1,
+                                                root_side,
+                                                ridx_t1e as u16,
+                                                [
+                                                    ch.ne() as f32,
+                                                    ch.q_for_parent() as f32,
+                                                    sv,
+                                                    p_k,
+                                                ],
+                                                &node_in.nscal,
+                                                &node_in.nfinal,
+                                                &node_in.nflags,
+                                                &node_in.nreinf,
+                                                &node_in.nspell,
+                                                &node_in.ndur,
+                                                &mut out.t1e_buf,
+                                            );
+                                            out.t1e_rec_cnt = out.t1e_rec_cnt.saturating_add(1);
+                                        }
+                                        out.t1e_gctx_buf.extend_from_slice(&root_gctx);
+                                        out.t1e_groups = out.t1e_groups.saturating_add(1);
                                     }
-                                    out.t1e_gctx_buf.extend_from_slice(&root_gctx);
-                                    out.t1e_groups = out.t1e_groups.saturating_add(1);
                                 }
                             }
                         }
@@ -11788,6 +12285,90 @@ fn generate_generaling(
                     out.games += 1;
                     tot_games_ref.fetch_add(1, Relaxed);
                 }
+
+                // Stage-2 Rooted T2 phase (stage-balanced across all 6 buckets, wrapped in exact
+                // per-board `GenCtxGuard::enter_pair`, emitting 1:1 `MLGC` v1 `.gctx` sidecars!)
+                if !rooted_groups.is_empty() {
+                    let mut r_handles: Vec<(usize, usize, Stage)> = Vec::new();
+                    for (gi, grp) in rooted_groups.iter().enumerate() {
+                        for (ki, &st) in grp.stages.iter().enumerate() {
+                            r_handles.push((gi, ki, st));
+                        }
+                    }
+                    r_handles.shuffle(&mut w_rng);
+                    let selected_handles: Vec<(usize, usize)> = if cfg.rooted_per_t1 > 0.0 {
+                        let base_t1 = out.t1_cnt.max(out.turns as u32) as f64;
+                        let want = (cfg.rooted_per_t1 * base_t1).round().max(1.0) as usize;
+                        if cfg.rooted_stage_balance {
+                            let items: Vec<((usize, usize), Stage)> = r_handles
+                                .into_iter()
+                                .map(|(gi, ki, st)| ((gi, ki), st))
+                                .collect();
+                            let (sel, _, _) = select_stage_balanced_6(items, want);
+                            sel
+                        } else {
+                            let mut sel: Vec<(usize, usize)> =
+                                r_handles.into_iter().map(|(gi, ki, _)| (gi, ki)).collect();
+                            sel.truncate(want);
+                            sel
+                        }
+                    } else {
+                        r_handles.into_iter().map(|(gi, ki, _)| (gi, ki)).collect()
+                    };
+                    let mut sel_by_grp: Vec<Vec<usize>> = vec![Vec::new(); rooted_groups.len()];
+                    for (gi, ki) in selected_handles {
+                        sel_by_grp[gi].push(ki);
+                    }
+                    let use_me = eval_w.use_match_equity_wrapper();
+                    for (grp, mut sel) in rooted_groups.into_iter().zip(sel_by_grp.into_iter()) {
+                        if sel.is_empty() {
+                            continue;
+                        }
+                        sel.sort_unstable();
+                        let _ctx_guard = GenCtxGuard::enter_pair(
+                            Some(gen_eval_w.as_ref()),
+                            Some(grp.ctx_pair),
+                        );
+                        let root_turn_in = arb_turn_inputs(&grp.start.base);
+                        for ki in sel {
+                            let Ok(mut lat) = make_generaling_rooted_lattice(
+                                cfg,
+                                use_me,
+                                grp.start.clone(),
+                                grp.trunk.clone(),
+                            ) else {
+                                continue;
+                            };
+                            let (key, cs_k, pcb_k, sp_k, wit) = &grp.keys[ki];
+                            let reached = lat.reach_with_witness_full(
+                                key,
+                                cs_k.as_ref(),
+                                pcb_k.as_ref(),
+                                sp_k.as_ref(),
+                                wit.as_deref(),
+                            );
+                            if let Ok(Some(at)) = reached {
+                                if let Ok(Some(rec)) = run_generaling_rooted_node(
+                                    &mut lat,
+                                    at,
+                                    &cfg.rooted,
+                                    eval_w.as_ref(),
+                                    cfg.rooted_search_max_secs,
+                                ) {
+                                    push_t2_ref(
+                                        &rec,
+                                        grp.root_entry,
+                                        grp.root_side,
+                                        &root_turn_in,
+                                        &grp.root_gctx,
+                                        &mut t2_roster_map,
+                                        &mut out,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 Ok(out)
             }));
         }
@@ -11809,6 +12390,7 @@ fn generate_generaling(
     let mut merged_mlbd_cnt = 0u32;
     let mut total_t1_cnt = 0u32;
     let mut total_t2_cnt = 0u32;
+    let mut total_t2_zero_kn_dropped = 0u32;
     let mut total_t1e_groups = 0u32;
     let mut s1_sum = 0.0f64;
     let mut s2_sum = 0.0f64;
@@ -11950,6 +12532,7 @@ fn generate_generaling(
 
             total_t1_cnt = total_t1_cnt.saturating_add(wr.t1_cnt);
             total_t2_cnt = total_t2_cnt.saturating_add(wr.t2_cnt);
+            total_t2_zero_kn_dropped = total_t2_zero_kn_dropped.saturating_add(wr.t2_zero_kn_dropped);
             total_t1e_groups = total_t1e_groups.saturating_add(wr.t1e_groups);
         }
     }
@@ -11991,7 +12574,7 @@ fn generate_generaling(
     eprintln!(
         "  {el:.1}s: generaling games {done_games}, turns {total_turns}, boards {nb}, \
          MLG1 {merged_mlg1_cnt}, MLG2 {merged_mlg2_cnt}, MLBD {merged_mlbd_cnt}, \
-         board t1 {total_t1_cnt} t2 {total_t2_cnt} t1e_grp {total_t1e_groups}, \
+         board t1 {total_t1_cnt} t2 {total_t2_cnt} (zero_kn_drop {total_t2_zero_kn_dropped}) t1e_grp {total_t1e_groups}, \
          mean(stage1_gen_v - stage2_board_v)={avg_delta:+.4}, pub_cache=[{pub_stats}], t0_cache=[{t0_stats}]"
     );
     Ok(())
@@ -25454,6 +26037,13 @@ mod generaling_chunk_tests {
         cfg.n1 = 24;
         cfg.turn_cap = 2;
         cfg.t1_min_visits = 16;
+        cfg.t2_backfill = 0;
+        cfg.rooted_frac = 1.0;
+        cfg.rooted_per_t1 = 3.0;
+        cfg.rooted.min_per_kid = 2;
+        cfg.rooted.skip_forced = true;
+        cfg.rooted_stage_balance = true;
+        cfg.t1_ed_to_t2 = true;
         cfg.ply3_ebm = true;
         let eval: Arc<dyn LatticeEval> = Arc::new(DummyBoardEval);
         generate_with_gen_eval(&cfg, eval, Some(Arc::new(DummyGenEval::default()))).unwrap();
@@ -25517,7 +26107,26 @@ mod generaling_chunk_tests {
         let t2_cnt = u32::from_le_bytes(t2_bytes[8..12].try_into().unwrap()) as usize;
         assert_eq!(u32::from_le_bytes(t2_bytes[12..16].try_into().unwrap()) as usize, MLA2_REC_BYTES_V2);
         assert!(t2_cnt > 0, "expected >= 1 record in t2/");
-        assert!(dir.join("t2/chunk_0_00000.kids").exists());
+        let t2_kids_bytes = fs::read(dir.join("t2/chunk_0_00000.kids")).expect("t2 kids must exist");
+        assert_eq!(&t2_kids_bytes[0..4], b"MLTK");
+        let t2_kids_cnt = u32::from_le_bytes(t2_kids_bytes[8..12].try_into().unwrap()) as usize;
+        let mut kid_off = 0usize;
+        for i in 0..t2_cnt {
+            let rec_off = 16 + i * MLA2_REC_BYTES_V2;
+            let nk = u16::from_le_bytes([t2_bytes[rec_off + 6], t2_bytes[rec_off + 7]]) as usize;
+            assert!(nk > 0, "t2 record {i} must have > 0 kids");
+            let mut pos_kn = 0usize;
+            for k in 0..nk {
+                let koff = 16 + (kid_off + k) * 12;
+                let kn = f32::from_le_bytes(t2_kids_bytes[koff + 4..koff + 8].try_into().unwrap());
+                if kn > 0.0 {
+                    pos_kn += 1;
+                }
+            }
+            assert!(pos_kn > 0, "t2 record {i} must have zero_kn == 0 (at least one kid with kn > 0)");
+            kid_off += nk;
+        }
+        assert_eq!(kid_off, t2_kids_cnt, "t2 kid sum must equal MLTK header count");
         check_gctx(&dir.join("t2/chunk_0_00000.gctx"), t2_cnt);
 
         // t1e/ (MLAE v2 + 1:1 per-group gctx)

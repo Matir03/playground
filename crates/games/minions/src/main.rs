@@ -2477,6 +2477,78 @@ struct LatticeGenArgs {
 
 /// A match spec naming a lattice net directory (tier1.onnx + tier2.onnx):
 /// its tier-1 net as a steps value net (for bids) and the lattice player.
+/// Parse optional `board10_spells` lattice-player prefix spec (`t2temp=`, `t2vprior=`,
+/// `pw=`, `rorder:`, `quick:`, `quicks=`, `quickp:`, `shadowq:`, `energy:`, `t1x=`,
+/// `vprior=`) for `lattice-match --generaling`, returning `(net_dir_or_dummy, params, t2temp, t2vtau)`.
+fn parse_generaling_spec(spec: &str) -> Result<(&str, T1Params, Option<f32>, Option<f32>)> {
+    let (spec, t2temp) = match spec.strip_prefix("t2temp=").and_then(|r| r.split_once(':')) {
+        Some((t, s)) => (s, Some(t.parse::<f32>()?)),
+        None => (spec, None),
+    };
+    let (spec, t2vtau) = match spec.strip_prefix("t2vprior=").and_then(|r| r.split_once(':')) {
+        Some((t, s)) => (s, Some(t.parse::<f32>()?)),
+        None => (spec, None),
+    };
+    let (spec, pw) = match spec.strip_prefix("pw=").and_then(|r| r.split_once(':')) {
+        Some((t, s)) => {
+            let (c, a) = t
+                .split_once([',', '/'])
+                .ok_or_else(|| anyhow!("pw=<c>,<alpha>"))?;
+            (s, Some((c.parse::<f32>()?, a.parse::<f32>()?)))
+        }
+        None => (spec, None),
+    };
+    let (spec, random_order) = match spec.strip_prefix("rorder:") {
+        Some(s) => (s, true),
+        None => (spec, false),
+    };
+    let (spec, quick) = match spec.strip_prefix("quick:") {
+        Some(s) => (s, true),
+        None => (spec, false),
+    };
+    let (spec, quick, quick_stages) =
+        match spec.strip_prefix("quicks=").and_then(|r| r.split_once(':')) {
+            Some((st, r)) => (r, true, stage_mask(st)?),
+            None => (spec, quick, 0u8),
+        };
+    let (spec, quick, quick_visited_plain) = match spec.strip_prefix("quickp:") {
+        Some(s) => (s, true, true),
+        None => (spec, quick, false),
+    };
+    let (spec, shadow_quick) = match spec.strip_prefix("shadowq:") {
+        Some(s) => (s, true),
+        None => (spec, false),
+    };
+    let (spec, energy) = match spec.strip_prefix("energy:") {
+        Some(s) => (s, true),
+        None => (spec, false),
+    };
+    let (spec, t1x) = match spec.strip_prefix("t1x=").and_then(|r| r.split_once(':')) {
+        Some((x, r)) => (r, parse_t1x_pairs(x)?),
+        None => (spec, Vec::new()),
+    };
+    let (spec, vtau) = match spec.strip_prefix("vprior=").and_then(|r| r.split_once(':')) {
+        Some((t, s)) => (s, t.parse::<f32>()?),
+        None => (spec, 0.0),
+    };
+    let mut params = T1Params {
+        energy_prior: energy,
+        value_prior_tau: vtau,
+        random_order,
+        quick,
+        quick_stages,
+        quick_visited_plain,
+        shadow_quick,
+        ..Default::default()
+    };
+    if let Some((c, a)) = pw {
+        params.pw_c = c;
+        params.pw_alpha = a;
+    }
+    apply_t1x(&mut params, &t1x)?;
+    Ok((spec, params, t2temp, t2vtau))
+}
+
 /// Anything else is a steps spec, passed through.
 fn lattice_play(spec: &str, n1: u32, inflight: usize) -> Result<(String, Option<LatticePlay>)> {
     let (name, play, _meta) = lattice_play_with_meta(spec, n1, inflight)?;
@@ -3754,15 +3826,69 @@ async fn main() -> anyhow::Result<()> {
                                        seat_gen_net: Option<&Path>,
                                        seat_ebm_net: Option<&Path>|
                  -> Result<GeneralingPlayer> {
-                    let dir = Path::new(spec);
+                    let (net_spec, mut params, t2temp, t2vtau) = parse_generaling_spec(spec)?;
+                    if let Some(v) = c_ch1 {
+                        if params.c_ch1 == 0.0 {
+                            params.c_ch1 = v;
+                            if let Some(a) = alpha_ch1 {
+                                params.alpha_ch1 = a;
+                            }
+                        }
+                    } else if let Some(a) = alpha_ch1 {
+                        params.alpha_ch1 = a;
+                    }
+                    if let Some(v) = c_ch {
+                        if params.c_ch == 0.0 {
+                            params.c_ch = v;
+                            if let Some(a) = alpha_ch {
+                                params.alpha_ch = a;
+                            }
+                        }
+                    } else if let Some(a) = alpha_ch {
+                        params.alpha_ch = a;
+                    }
+                    if chance_merge {
+                        params.chance_merge = true;
+                    }
+                    if let Some(v) = pw_init_k {
+                        if params.pw_init_k <= 1 {
+                            params.pw_init_k = v.max(1);
+                        }
+                    }
+                    if let Some(v) = pw_init_k_deep {
+                        if params.pw_init_k_deep <= 1 {
+                            params.pw_init_k_deep = v.max(1);
+                        }
+                    }
+                    if spell_settle_mutant {
+                        params.spell_settle_mutant = true;
+                    }
+                    if end_dur_mutant {
+                        params.end_dur_mutant = true;
+                    }
+                    if spell_tail_bypass_cap > 0 && params.spell_tail_bypass_cap == 0 {
+                        params.spell_tail_bypass_cap = spell_tail_bypass_cap;
+                    }
+                    if amut {
+                        params.amut = true;
+                    }
+                    if spells_wave >= 1 && params.c_ch1 == 0.0 {
+                        params.spells_det_k = spells_det_k.max(1);
+                    }
+                    let dir = Path::new(net_spec);
                     let (board_eval, gen_eval): (Arc<dyn LatticeEval>, Arc<dyn GeneralingEval>) =
-                        if spec == "dummy" || !dir.is_dir() {
+                        if net_spec == "dummy" {
                             let bridge: Arc<dyn LatticeEval> = Arc::new(DummyBoardEval);
                             let ge: Arc<dyn GeneralingEval> =
                                 Arc::new(DummyGenEval { enable_ebm: seat_ply3 });
                             (bridge, ge)
                         } else {
+                            ensure!(
+                                dir.is_dir(),
+                                "steps-match --generaling: net directory not found: '{net_spec}' (from spec '{spec}')"
+                            );
                             let mut ort = OrtLatticeEval::load(dir, &ep, true, sessions)?;
+                            ort.set_t2_prior(t2temp, t2vtau);
                             if let Some(gp) = seat_gen_net {
                                 ort.load_gen_core_override(gp)?;
                             }
@@ -3785,7 +3911,7 @@ async fn main() -> anyhow::Result<()> {
                         n1_stage1: seat_n1.clamp(16, 128),
                         n1_stage2: seat_n1.max(1),
                         inflight: seat_inf.max(1),
-                        params: T1Params::default(),
+                        params,
                         ev_mode,
                         greedy_techline: seat_greedy,
                         ply3_ebm: seat_ply3,
@@ -6874,5 +7000,32 @@ mod tests {
         assert!(gen_cli.generaling);
         assert_eq!(gen_cli.num_boards, 5);
         assert!(gen_cli.split_global);
+    }
+
+    #[test]
+    fn generaling_match_spec_parses_board10_spells_t1_params() {
+        let full_spec = "pw=16/0.5:quickp:t1x=bp=16+rp=0.40+rl=2+take=1+t2pf=0.02+dc=4+cth=1+tsa=0.0008+tsb=0.0001+cpool=1+cpcs=2.5+cpew=0.035+cpburst=16+cpbscreen=4+cpbmin=2+cpdmin=48+cpbcap=0.5+e1n=0.025+e1nc=1+e1nstrict=1+pd=1+kws=1+csplit=1+t2ec=1+t2kr=1+pdc=256+mut=0.5+mf=1+mgt=1.5+vpnoinh=1+mutd=0+c=1.0+ews=1+cch1=2.0+ach1=0.5+cch=1.0+ach2=0.5+chm=1+smut=1+stbc=2+amut=1:vprior=100:/tmp/g0";
+        let (path, params, t2temp, t2vtau) = parse_generaling_spec(full_spec).unwrap();
+        assert_eq!(path, "/tmp/g0");
+        assert!(t2temp.is_none() && t2vtau.is_none());
+        assert_eq!(params.pw_c, 16.0);
+        assert_eq!(params.pw_alpha, 0.5);
+        assert_eq!(params.value_prior_tau, 100.0);
+        assert!(params.quick && params.quick_visited_plain);
+        assert_eq!(params.backup_p, 16.0);
+        assert_eq!(params.pw_c_deep, 4.0);
+        assert!(params.core_thompson && params.core_pool);
+        assert_eq!(params.core_pool_burst, 16);
+        assert_eq!(params.core_pool_burst_screen, 4);
+        assert_eq!(params.energy_1n, 0.025);
+        assert!(params.energy_1n_core && params.energy_1n_core_strict);
+        assert_eq!(params.c_ch1, 2.0);
+        assert_eq!(params.c_ch, 1.0);
+        assert!(params.chance_merge && params.spell_settle_mutant && params.amut);
+        assert_eq!(params.spell_tail_bypass_cap, 2);
+
+        let (dummy_path, dummy_params, _, _) = parse_generaling_spec("dummy").unwrap();
+        assert_eq!(dummy_path, "dummy");
+        assert_eq!(dummy_params.pw_c, T1Params::default().pw_c);
     }
 }

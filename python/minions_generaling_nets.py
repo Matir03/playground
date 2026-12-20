@@ -162,6 +162,179 @@ def extract_w_scal_global(t2, folded=None, include_nw_money_split=True):
     return w_glob
 
 
+def perturb_global_scalars_cf(
+    rscal,
+    nscal=None,
+    grp=None,
+    generator=None,
+    p_cf=1.0,
+    money_sigma=6.0,
+    money_max=25.0,
+    p_uniform_money=0.30,
+    p_turn_perturb=0.50,
+    p_score_perturb=0.50,
+    max_turns=30,
+):
+    """Physically consistent counterfactual perturbation of global `(money, turns_left, scores)` scalars.
+
+    Perturbs `rscal` at `GLOBAL_RSCAL_IDX = [0, 1, 4, 13, 14, 15, 16, 17]` AND `rscal[:, 5]` (`nw_diff`)
+    by exact integer dollar/turn/point deltas matching `crates/games/minions/src/lview.rs`
+    (`precompute_arb_base`, `write_arb_mp_scalars`, `arb_decided_and_scalars_with_board`,
+    `arb_post_only_scalars`, `arb_pcb_scalars`, `arb_decl_inputs`):
+      - `rscal_cf[:, 0] = rscal[:, 0] + dm0` (`>= 0`, exact $1 steps `/ 10.0`)
+      - `rscal_cf[:, 1] = rscal[:, 1] + dm1` (`>= 0`, exact $1 steps `/ 10.0`)
+      - `rscal_cf[:, 5] = rscal[:, 5] + 0.5 * ((r0_cf - r0) - (r1_cf - r1))`
+      - `rscal_cf[:, 4] = turns_left_cf / 30.0` (integer in `1..max_turns`)
+      - `rscal_cf[:, 13] = pts_me_cf / 3.0`, `rscal_cf[:, 14] = pts_opp_cf / 3.0`,
+        `rscal_cf[:, 15] = (pts_opp_cf - pts_me_cf) / 3.0`,
+        `rscal_cf[:, 16] = float(pts_me_cf > 1)`, `rscal_cf[:, 17] = float(pts_opp_cf > 1)`
+
+    When `nscal` is provided:
+      - `grp is None` (T2, 1:1 with `rscal`): clamps `dm0_int >= -min(m0, n0_int)` and
+        `dm1_int >= -min(m1, n1_int)` so BOTH `rscal_cf` and `nscal_cf` stay `>= 0` (100% affordable,
+        no `saturating_sub` clipping), shifting `nscal[:, 0]`, `nscal[:, 1]`, `nscal[:, 5]` by the
+        exact same `(dm0, dm1)` and copying `rscal_cf[:, 4]` and `rscal_cf[:, 13:18]` into `nscal_cf`.
+      - `grp is not None` (T1E, `M` children mapped to `B` roots via `grp`): clamps
+        `dm0_int[g] >= -min(m0[g], second_max_n0[g])` (guaranteeing `>= 2` affordable children per
+        group!) and `dm1_int[g] >= -min(m1[g], min_c n1_c[g])`, returning `child_keep[M]` indicating
+        every child physically affordable under `(r0_cf, r1_cf)` (`n0_cf >= 0` and `n1_cf >= 0`).
+
+    Guarantees `canonicalize_rscal_global(rscal_cf, strip_money_from_nw=True)` matches
+    `canonicalize_rscal_global(rscal, strip_money_from_nw=True)` (bit-exact on all non-`r5` indices,
+    and within <= 2 ULP on `r5` with exact integer `round(20*r5)` invariance).
+    """
+    dev = rscal.device
+    dt = rscal.dtype
+    B = int(rscal.shape[0])
+    rscal_f = rscal.float()
+    rscal_cf = rscal_f.clone()
+    nscal_cf = nscal.float().clone() if nscal is not None else None
+
+    if B == 0 or float(p_cf) <= 0.0:
+        cf_mask = torch.zeros(B, dtype=torch.bool, device=dev)
+        if nscal is None:
+            return rscal_cf.to(dtype=dt), cf_mask
+        if grp is None:
+            return rscal_cf.to(dtype=dt), nscal_cf.to(dtype=nscal.dtype), cf_mask
+        child_keep = torch.ones(int(nscal.shape[0]), dtype=torch.bool, device=dev)
+        return rscal_cf.to(dtype=dt), nscal_cf.to(dtype=nscal.dtype), cf_mask, child_keep
+
+    if float(p_cf) >= 1.0:
+        cf_mask = torch.ones(B, dtype=torch.bool, device=dev)
+    else:
+        cf_mask = torch.rand(B, generator=generator, device=dev) < float(p_cf)
+
+    m0 = torch.round(rscal_f[:, 0] * 10.0)
+    m1 = torch.round(rscal_f[:, 1] * 10.0)
+    m_max = float(money_max)
+
+    # Sample counterfactual money targets (70% local integer jitter N(0, money_sigma), 30% uniform 0..20)
+    u_mode0 = torch.rand(B, generator=generator, device=dev)
+    u_mode1 = torch.rand(B, generator=generator, device=dev)
+    jit0 = torch.round(torch.randn(B, generator=generator, device=dev) * float(money_sigma))
+    jit1 = torch.round(torch.randn(B, generator=generator, device=dev) * float(money_sigma))
+    uni_hi = max(1, min(int(round(m_max)), 20) + 1)
+    uni0 = torch.randint(0, uni_hi, (B,), generator=generator, device=dev).float()
+    uni1 = torch.randint(0, uni_hi, (B,), generator=generator, device=dev).float()
+    cand_m0 = torch.where(u_mode0 < float(p_uniform_money), uni0, m0 + jit0).clamp(0.0, m_max)
+    cand_m1 = torch.where(u_mode1 < float(p_uniform_money), uni1, m1 + jit1).clamp(0.0, m_max)
+    dm0_int = cand_m0 - m0
+    dm1_int = cand_m1 - m1
+
+    child_keep = None
+    if nscal is not None:
+        nscal_f = nscal.float()
+        n0_int = torch.round(nscal_f[:, 0] * 10.0)
+        n1_int = torch.round(nscal_f[:, 1] * 10.0)
+        if grp is None:
+            min_m0 = torch.minimum(m0, n0_int)
+            min_m1 = torch.minimum(m1, n1_int)
+            dm0_int = torch.maximum(dm0_int, -min_m0)
+            dm1_int = torch.maximum(dm1_int, -min_m1)
+        else:
+            grp_l = grp.long()
+            # Lower bound on dm1_int[g]: keep ALL children n1_cf >= 0
+            min_n1_g = torch.full((B,), 1e6, device=dev, dtype=torch.float32)
+            min_n1_g.scatter_reduce_(0, grp_l, n1_int, reduce="amin", include_self=True)
+            min_n1_g = torch.where(min_n1_g > 1e5, m1, min_n1_g)
+            dm1_int = torch.maximum(dm1_int, -torch.minimum(m1, min_n1_g))
+            # Lower bound on dm0_int[g]: keep >= 2 physically affordable children per group
+            sec_max_n0 = torch.zeros(B, device=dev, dtype=torch.float32)
+            for g in range(B):
+                n0_g = n0_int[grp_l == g]
+                if int(n0_g.numel()) >= 2:
+                    top2 = torch.topk(n0_g, k=2, largest=True).values
+                    sec_max_n0[g] = top2[1]
+                elif int(n0_g.numel()) == 1:
+                    sec_max_n0[g] = n0_g[0]
+            dm0_int = torch.maximum(dm0_int, -torch.minimum(m0, sec_max_n0))
+
+    dm0_int = torch.where(cf_mask, dm0_int, torch.zeros_like(dm0_int))
+    dm1_int = torch.where(cf_mask, dm1_int, torch.zeros_like(dm1_int))
+
+    # Apply exact money + nw_diff deltas to rscal_cf
+    r0_new = (m0 + dm0_int).clamp(min=0.0) / 10.0
+    r1_new = (m1 + dm1_int).clamp(min=0.0) / 10.0
+    r0_cf = torch.where(cf_mask, r0_new, rscal_f[:, 0])
+    r1_cf = torch.where(cf_mask, r1_new, rscal_f[:, 1])
+    dr0 = r0_cf - rscal_f[:, 0]
+    dr1 = r1_cf - rscal_f[:, 1]
+    rscal_cf[:, 0] = r0_cf
+    rscal_cf[:, 1] = r1_cf
+    rscal_cf[:, 5] = rscal_f[:, 5] + 0.5 * (dr0 - dr1)
+
+    # Turns-left perturbation (`rscal[:, 4] = turns_left / 30.0`, 50% endgame 1..29, 50% full 30)
+    turn_m = cf_mask & (torch.rand(B, generator=generator, device=dev) < float(p_turn_perturb))
+    if bool(turn_m.any()):
+        mt = int(max_turns)
+        tl_end = torch.randint(1, max(2, mt), (B,), generator=generator, device=dev).float()
+        tl_full = torch.full((B,), float(mt), device=dev, dtype=torch.float32)
+        tl_cf = torch.where(torch.rand(B, generator=generator, device=dev) < 0.5, tl_end, tl_full)
+        rscal_cf[:, 4] = torch.where(turn_m, tl_cf / float(mt), rscal_cf[:, 4])
+
+    # Multi-point score perturbation (`rscal[:, 13..18]`, matching `write_arb_mp_scalars` in lview.rs)
+    score_m = cf_mask & (torch.rand(B, generator=generator, device=dev) < float(p_score_perturb))
+    if bool(score_m.any()):
+        p_me_uni = torch.randint(1, 4, (B,), generator=generator, device=dev).float()
+        p_op_uni = torch.randint(1, 4, (B,), generator=generator, device=dev).float()
+        is_mp11 = torch.rand(B, generator=generator, device=dev) < 0.40
+        p_me_cf = torch.where(is_mp11, torch.ones_like(p_me_uni), p_me_uni)
+        p_op_cf = torch.where(is_mp11, torch.ones_like(p_op_uni), p_op_uni)
+        rscal_cf[:, 13] = torch.where(score_m, p_me_cf / 3.0, rscal_cf[:, 13])
+        rscal_cf[:, 14] = torch.where(score_m, p_op_cf / 3.0, rscal_cf[:, 14])
+        rscal_cf[:, 15] = torch.where(score_m, (p_op_cf - p_me_cf) / 3.0, rscal_cf[:, 15])
+        rscal_cf[:, 16] = torch.where(score_m, (p_me_cf > 1.0).float(), rscal_cf[:, 16])
+        rscal_cf[:, 17] = torch.where(score_m, (p_op_cf > 1.0).float(), rscal_cf[:, 17])
+
+    if nscal is None:
+        return rscal_cf.to(dtype=dt), cf_mask
+
+    nscal_f = nscal.float()
+    idx_r = grp.long() if grp is not None else torch.arange(B, device=dev, dtype=torch.long)
+    cf_n = cf_mask[idx_r]
+    dm0_n = dm0_int[idx_r]
+    dm1_n = dm1_int[idx_r]
+    n0_int = torch.round(nscal_f[:, 0] * 10.0)
+    n1_int = torch.round(nscal_f[:, 1] * 10.0)
+    n0_raw = n0_int + dm0_n
+    n1_raw = n1_int + dm1_n
+    if grp is not None:
+        child_keep = (n0_raw >= 0.0) & (n1_raw >= 0.0)
+    n0_cf = torch.where(cf_n, n0_raw.clamp(min=0.0) / 10.0, nscal_f[:, 0])
+    n1_cf = torch.where(cf_n, n1_raw.clamp(min=0.0) / 10.0, nscal_f[:, 1])
+    dn0 = n0_cf - nscal_f[:, 0]
+    dn1 = n1_cf - nscal_f[:, 1]
+    nscal_cf[:, 0] = n0_cf
+    nscal_cf[:, 1] = n1_cf
+    nscal_cf[:, 5] = nscal_f[:, 5] + 0.5 * (dn0 - dn1)
+    nscal_cf[:, 4] = torch.where(cf_n, rscal_cf[idx_r, 4], nscal_f[:, 4])
+    nscal_cf[:, 13:18] = torch.where(cf_n.unsqueeze(1), rscal_cf[idx_r, 13:18], nscal_f[:, 13:18])
+
+    if grp is None:
+        return rscal_cf.to(dtype=dt), nscal_cf.to(dtype=nscal.dtype), cf_mask
+    return rscal_cf.to(dtype=dt), nscal_cf.to(dtype=nscal.dtype), cf_mask, child_keep
+
+
 # =============================================================================
 # 1. Offer-Scaled SpellEncoder (`2.0 / clamp_min(offer_total, 2.0)`)
 # =============================================================================
@@ -2692,6 +2865,26 @@ def _energy_distill_loss(e_s, e_t, grp, n_groups, var_match_w=5e-3):
     return l_c + l_p + float(var_match_w) * l_v
 
 
+def _energy_cf_delta_loss(e_s_orig, e_s_cf, e_t_orig, e_t_cf, grp, n_groups):
+    """Shift-invariant counterfactual energy-sensitivity delta loss: matches per-group centered
+    `(e_cf - e_orig)` between student and frozen teacher across surviving affordable children."""
+    eso = e_s_orig.float()
+    esc = e_s_cf.float()
+    eto = e_t_orig.detach().float()
+    etc = e_t_cf.detach().float()
+    losses = []
+    for g in range(int(n_groups)):
+        sel = grp == g
+        if int(sel.sum()) < 2:
+            continue
+        de_s = (esc[sel] - esc[sel].mean()) - (eso[sel] - eso[sel].mean())
+        de_t = (etc[sel] - etc[sel].mean()) - (eto[sel] - eto[sel].mean())
+        losses.append((de_s - de_t).pow(2).mean())
+    if not losses:
+        return esc.sum() * 0.0
+    return torch.stack(losses).mean()
+
+
 def run_split_global_distill(
     t0_net,
     trunk,
@@ -2800,14 +2993,32 @@ def run_split_global_distill(
     t2_batch_sz = int(args.batch)
     t1_batch_sz = int(args.t1_batch)
     e_batch_sz = min(int(args.energy_batch), 32)
-    steps = max(1, int(round(float(args.epochs) * len(valid_t2_idx) / max(t2_batch_sz, 1))))
-    warmup = max(1, int(round(0.05 * steps)))
+    use_cf = bool(getattr(args, "distill_cf", False))
+    cf_delta_w = float(getattr(args, "distill_cf_delta_weight", 1.0))
+    cf_score_prob = float(getattr(args, "distill_cf_score_prob", 0.0))
+    eval_every = int(getattr(args, "distill_eval_every", 0))
+    distill_steps_override = int(getattr(args, "distill_steps", 0))
+    if distill_steps_override > 0:
+        steps = distill_steps_override
+    else:
+        steps = max(1, int(round(float(args.epochs) * len(valid_t2_idx) / max(t2_batch_sz, 1))))
+    warmup = max(1, int(round((0.10 if use_cf else 0.05) * steps)))
+
+    if use_cf:
+        print(
+            f"Phase-0 counterfactual (money, scores, turns) distillation ENABLED: "
+            f"steps={steps}, warmup={warmup}, cf_delta_w={cf_delta_w}, "
+            f"cf_score_prob={cf_score_prob}, eval_every={eval_every}",
+            flush=True,
+        )
+
+    lr_min_frac = 0.10 if use_cf else 0.05
 
     def _lr_mult(step_i):
         if step_i < warmup:
             return float(step_i + 1) / float(warmup)
         prog = float(step_i - warmup) / max(float(steps - warmup), 1.0)
-        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+        return lr_min_frac + (1.0 - lr_min_frac) * 0.5 * (1.0 + math.cos(math.pi * prog))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, _lr_mult)
     swa_start_step = int(round(0.7 * steps)) if steps >= 20 else steps
@@ -2820,6 +3031,7 @@ def run_split_global_distill(
     rng_np = np.random.default_rng(int(args.seed) + 2026)
     g_t1 = torch.Generator(device=dev).manual_seed(int(args.seed) + 1)
     g_t2 = torch.Generator(device=dev).manual_seed(int(args.seed) + 2)
+    g_cf = torch.Generator(device=dev).manual_seed(int(args.seed) + 3)
 
     log_every = max(1, steps // 10)
     for step in range(steps):
@@ -2839,37 +3051,86 @@ def run_split_global_distill(
         bi1 = torch.randint(len(recs_t1), (min(t1_batch_sz, len(recs_t1)),), generator=g_t1, device=dev)
         rb1, rt1, rsc1, rr1, rtbl1, t0c1_t, rn1 = t1_set.batch_inputs(t0_t, bi1)
         rsp1, rdur1 = t1_set.batch_spell_inputs(bi1)
-        with torch.no_grad(), amp_ctx():
-            h1_t, bp1_t, rs1_t = trunk_t.forward_trunk_with_base(rb1, rt1, rsc1, rr1, rtbl1, t0c1_t, rnecro=rn1, rdur=rdur1)
-            vn1_t, vp1_t = t2_t.forward_root_from_base(h1_t, bp1_t, rs1_t, rsc1, rr1, t0c1_t, rspell=rsp1, rdur=rdur1)
-            v1_t_log = (vn1_t if t1_node else vp1_t).float()
-            v1_t_p = torch.sigmoid(v1_t_log)
+        if use_cf:
+            rsc1_cf, _ = perturb_global_scalars_cf(
+                rsc1, generator=g_cf, p_cf=1.0, p_score_perturb=cf_score_prob
+            )
+            with torch.no_grad(), amp_ctx():
+                h1_t, bp1_t, rs1_t = trunk_t.forward_trunk_with_base(rb1, rt1, rsc1, rr1, rtbl1, t0c1_t, rnecro=rn1, rdur=rdur1)
+                vn1_t, vp1_t = t2_t.forward_root_from_base(h1_t, bp1_t, rs1_t, rsc1, rr1, t0c1_t, rspell=rsp1, rdur=rdur1)
+                v1_t_log = (vn1_t if t1_node else vp1_t).float()
+                v1_t_p = torch.sigmoid(v1_t_log)
+                h1_tc, bp1_tc, rs1_tc = trunk_t.forward_trunk_with_base(rb1, rt1, rsc1_cf, rr1, rtbl1, t0c1_t, rnecro=rn1, rdur=rdur1)
+                vn1_tc, vp1_tc = t2_t.forward_root_from_base(h1_tc, bp1_tc, rs1_tc, rsc1_cf, rr1, t0c1_t, rspell=rsp1, rdur=rdur1)
+                v1_tc_log = (vn1_tc if t1_node else vp1_tc).float()
+                v1_tc_p = torch.sigmoid(v1_tc_log)
 
-        with amp_ctx():
-            t0c1_s, _, _, _ = bank.eval_t0(t0_net, t1_set.rids[bi1])
-            rsc1_c = canonicalize_rscal_global(rsc1, strip_money_from_nw=True)
-            h1_s, bp1_s, rs1_s = trunk.forward_trunk_with_base(rb1, rt1, rsc1_c, rr1, rtbl1, t0c1_s, rnecro=rn1, rdur=rdur1)
-            gscal1 = extract_global_scal(rsc1)
-            z0_1 = torch.zeros(len(bi1), D_EMB, device=dev, dtype=gscal1.dtype)
-            fgb1 = gen_bundle.post_film(gscal1, z0_1, z0_1)
-            pidx1 = torch.arange(len(bi1), device=dev, dtype=torch.int32)
-            v1_s_log = adapter.forward_root_logits(
-                h1_s, bp1_s, rs1_s, rsc1_c, rr1, t0c1_s, pidx1, rsp1, gscal1, fgb1, rdur=rdur1, pos_value=pos_value
-            ).float()
-            v1_s_p = torch.sigmoid(v1_s_log)
+            with amp_ctx():
+                t0c1_s, _, _, _ = bank.eval_t0(t0_net, t1_set.rids[bi1])
+                rsc1_c = canonicalize_rscal_global(rsc1, strip_money_from_nw=True)
+                h1_s, bp1_s, rs1_s = trunk.forward_trunk_with_base(rb1, rt1, rsc1_c, rr1, rtbl1, t0c1_s, rnecro=rn1, rdur=rdur1)
+                nb1 = len(bi1)
+                gscal1_both = torch.cat([extract_global_scal(rsc1), extract_global_scal(rsc1_cf)], dim=0)
+                z0_1b = torch.zeros(2 * nb1, D_EMB, device=dev, dtype=gscal1_both.dtype)
+                fgb1_both = gen_bundle.post_film(gscal1_both, z0_1b, z0_1b)
+                pidx1_base = torch.arange(nb1, device=dev, dtype=torch.int32)
+                pidx1_both = torch.cat([pidx1_base, pidx1_base], dim=0)
+                rsp1_both = torch.cat([rsp1, rsp1], dim=0)
+                v1_sb_log = adapter.forward_root_logits(
+                    h1_s, bp1_s, rs1_s, rsc1_c, rr1, t0c1_s, pidx1_both, rsp1_both,
+                    gscal1_both, fgb1_both, rdur=rdur1, pos_value=pos_value,
+                ).float()
+                v1_s_log, v1_sc_log = v1_sb_log[:nb1], v1_sb_log[nb1:]
+                v1_s_p = torch.sigmoid(v1_s_log)
+                v1_sc_p = torch.sigmoid(v1_sc_log)
 
-        l_t1 = 2.5 * (v1_s_p - v1_t_p).pow(2).mean() + 0.25 * (v1_s_log - v1_t_log).pow(2).mean()
-        sr_m = t1_has_search[bi1]
-        if bool(sr_m.any()):
-            l_t1 = l_t1 + 0.25 * (v1_s_p[sr_m] - t1_targets[bi1][sr_m]).pow(2).mean()
-        oc_m = t1_has_out[bi1]
-        if bool(oc_m.any()):
-            l_t1 = l_t1 + 0.15 * (v1_s_p[oc_m] - t1_out[bi1][oc_m]).pow(2).mean()
+            l_t1_o = 2.5 * (v1_s_p - v1_t_p).pow(2).mean() + 0.25 * (v1_s_log - v1_t_log).pow(2).mean()
+            l_t1_c = 2.5 * (v1_sc_p - v1_tc_p).pow(2).mean() + 0.25 * (v1_sc_log - v1_tc_log).pow(2).mean()
+            l_t1_d = (
+                2.5 * ((v1_sc_p - v1_s_p) - (v1_tc_p - v1_t_p)).pow(2).mean()
+                + 0.25 * ((v1_sc_log - v1_s_log) - (v1_tc_log - v1_t_log)).pow(2).mean()
+            )
+            l_t1 = 0.5 * (l_t1_o + l_t1_c) + cf_delta_w * l_t1_d
+            # Real search/outcome calibration strictly on UNPERTURBED original rows only
+            sr_m = t1_has_search[bi1]
+            if bool(sr_m.any()):
+                l_t1 = l_t1 + 0.10 * (v1_s_p[sr_m] - t1_targets[bi1][sr_m]).pow(2).mean()
+            oc_m = t1_has_out[bi1]
+            if bool(oc_m.any()):
+                l_t1 = l_t1 + 0.05 * (v1_s_p[oc_m] - t1_out[bi1][oc_m]).pow(2).mean()
+        else:
+            with torch.no_grad(), amp_ctx():
+                h1_t, bp1_t, rs1_t = trunk_t.forward_trunk_with_base(rb1, rt1, rsc1, rr1, rtbl1, t0c1_t, rnecro=rn1, rdur=rdur1)
+                vn1_t, vp1_t = t2_t.forward_root_from_base(h1_t, bp1_t, rs1_t, rsc1, rr1, t0c1_t, rspell=rsp1, rdur=rdur1)
+                v1_t_log = (vn1_t if t1_node else vp1_t).float()
+                v1_t_p = torch.sigmoid(v1_t_log)
+
+            with amp_ctx():
+                t0c1_s, _, _, _ = bank.eval_t0(t0_net, t1_set.rids[bi1])
+                rsc1_c = canonicalize_rscal_global(rsc1, strip_money_from_nw=True)
+                h1_s, bp1_s, rs1_s = trunk.forward_trunk_with_base(rb1, rt1, rsc1_c, rr1, rtbl1, t0c1_s, rnecro=rn1, rdur=rdur1)
+                gscal1 = extract_global_scal(rsc1)
+                z0_1 = torch.zeros(len(bi1), D_EMB, device=dev, dtype=gscal1.dtype)
+                fgb1 = gen_bundle.post_film(gscal1, z0_1, z0_1)
+                pidx1 = torch.arange(len(bi1), device=dev, dtype=torch.int32)
+                v1_s_log = adapter.forward_root_logits(
+                    h1_s, bp1_s, rs1_s, rsc1_c, rr1, t0c1_s, pidx1, rsp1, gscal1, fgb1, rdur=rdur1, pos_value=pos_value
+                ).float()
+                v1_s_p = torch.sigmoid(v1_s_log)
+
+            l_t1 = 2.5 * (v1_s_p - v1_t_p).pow(2).mean() + 0.25 * (v1_s_log - v1_t_log).pow(2).mean()
+            sr_m = t1_has_search[bi1]
+            if bool(sr_m.any()):
+                l_t1 = l_t1 + 0.25 * (v1_s_p[sr_m] - t1_targets[bi1][sr_m]).pow(2).mean()
+            oc_m = t1_has_out[bi1]
+            if bool(oc_m.any()):
+                l_t1 = l_t1 + 0.15 * (v1_s_p[oc_m] - t1_out[bi1][oc_m]).pow(2).mean()
         l_t1_scaled = float(args.t1_weight) * l_t1
         scaler.scale(l_t1_scaled).backward()
 
         # --- Stream 2: T2 distillation (prior KL + kid value MSE + node value MSE) ---
-        bi2_pos = torch.randint(len(valid_t2_idx), (min(t2_batch_sz, len(valid_t2_idx)),), generator=g_t2, device=dev)
+        b2_n = min(max(t2_batch_sz // 2, 1), len(valid_t2_idx)) if use_cf else min(t2_batch_sz, len(valid_t2_idx))
+        bi2_pos = torch.randint(len(valid_t2_idx), (b2_n,), generator=g_t2, device=dev)
         bi2 = valid_t2_idx[bi2_pos]
         t0c2_t, t0s2_t, rtbl2, rn2 = bank.eval_t0(t0_t, t2_set.rids[bi2])
         rb2 = t2_set.rboard[bi2].to(torch.int32)
@@ -2885,39 +3146,96 @@ def run_split_global_distill(
         nsp2 = t2_set.nspell[bi2]
         rec_of, kid_idx = t2_set.batch(bi2)
         kflat = t2_set.kflat[kid_idx].long()
-
-        with torch.no_grad(), amp_ctx():
-            h2_t, bp2_t, _ = trunk_t.forward_trunk_with_base(rb2, rt2, rsc2, rr2, rtbl2, t0c2_t, rnecro=rn2, rdur=rdur2)
-            lg2_t, vl2_t, v2_t_log, _ = t2_t(
-                h2_t, rb2, rt2, rtbl2, t0c2_t, t0s2_t, nf2, nfl2, nr2, nsc2,
-                rnecro=rn2, base_p=bp2_t, need_ehead=False, rdur=rdur2, ndur=ndur2, nspell=nsp2,
-            )
-            lt_k = lg2_t[rec_of, kflat].float()
-            vt_k = torch.sigmoid(vl2_t[rec_of, kflat].float())
-            v2_t_p = torch.sigmoid(v2_t_log.float())
-
-        with amp_ctx():
-            t0c2_s, t0s2_s, _, _ = bank.eval_t0(t0_net, t2_set.rids[bi2])
-            rsc2_c = canonicalize_rscal_global(rsc2, strip_money_from_nw=True)
-            h2_s, bp2_s, _ = trunk.forward_trunk_with_base(rb2, rt2, rsc2_c, rr2, rtbl2, t0c2_s, rnecro=rn2, rdur=rdur2)
-            gscal2 = extract_global_scal(rsc2)
-            z0_2 = torch.zeros(len(bi2), D_EMB, device=dev, dtype=gscal2.dtype)
-            fgb2 = gen_bundle.post_film(gscal2, z0_2, z0_2)
-            hidx2 = torch.arange(len(bi2), device=dev, dtype=torch.int32)
-            lg2_s, vl2_s, v2_s_log, _ = adapter.forward_t2_dense(
-                h2_s, bp2_s, t0c2_s, t0s2_s, rtbl2, hidx2, nf2, nfl2, nr2, nsc2, fgb2,
-                rnecro=rn2, rdur=rdur2, ndur=ndur2, nspell=nsp2, need_ehead=False,
-            )
-            ls_k = lg2_s[rec_of, kflat].float()
-            vs_k = torch.sigmoid(vl2_s[rec_of, kflat].float())
-            v2_s_p = torch.sigmoid(v2_s_log.float())
-
-        # Vectorized per-cell softmax KL + per-group centered kid-logit MSE (`#131.1`)
-        # (stages 0..3: per-cell group = rec_of * CELLS + kcell; stages 4..7: joint group_cell = 0)
         stage_b2 = t2_set.stage_t[bi2]
         g_cell2 = torch.where(stage_b2[rec_of] >= 4, torch.zeros_like(rec_of), t2_set.kcell[kid_idx].long())
-        grp2 = rec_of * CELLS + g_cell2
-        ng2 = len(bi2) * CELLS
+
+        if use_cf:
+            nb2 = len(bi2)
+            rsc2_cf, nsc2_cf, _ = perturb_global_scalars_cf(
+                rsc2, nsc2, generator=g_cf, p_cf=1.0, p_score_perturb=cf_score_prob
+            )
+            with torch.no_grad(), amp_ctx():
+                h2_t, bp2_t, _ = trunk_t.forward_trunk_with_base(rb2, rt2, rsc2, rr2, rtbl2, t0c2_t, rnecro=rn2, rdur=rdur2)
+                lg2_to, vl2_to, v2_to_log, _ = t2_t(
+                    h2_t, rb2, rt2, rtbl2, t0c2_t, t0s2_t, nf2, nfl2, nr2, nsc2,
+                    rnecro=rn2, base_p=bp2_t, need_ehead=False, rdur=rdur2, ndur=ndur2, nspell=nsp2,
+                )
+                lt_ko = lg2_to[rec_of, kflat].float()
+                vt_ko = torch.sigmoid(vl2_to[rec_of, kflat].float())
+                v2_to_p = torch.sigmoid(v2_to_log.float())
+
+                h2_tc, bp2_tc, _ = trunk_t.forward_trunk_with_base(rb2, rt2, rsc2_cf, rr2, rtbl2, t0c2_t, rnecro=rn2, rdur=rdur2)
+                lg2_tc, vl2_tc, v2_tc_log, _ = t2_t(
+                    h2_tc, rb2, rt2, rtbl2, t0c2_t, t0s2_t, nf2, nfl2, nr2, nsc2_cf,
+                    rnecro=rn2, base_p=bp2_tc, need_ehead=False, rdur=rdur2, ndur=ndur2, nspell=nsp2,
+                )
+                lt_kc = lg2_tc[rec_of, kflat].float()
+                vt_kc = torch.sigmoid(vl2_tc[rec_of, kflat].float())
+                v2_tc_p = torch.sigmoid(v2_tc_log.float())
+
+            with amp_ctx():
+                t0c2_s, t0s2_s, _, _ = bank.eval_t0(t0_net, t2_set.rids[bi2])
+                rsc2_c = canonicalize_rscal_global(rsc2, strip_money_from_nw=True)
+                h2_s, bp2_s, _ = trunk.forward_trunk_with_base(rb2, rt2, rsc2_c, rr2, rtbl2, t0c2_s, rnecro=rn2, rdur=rdur2)
+                gscal2_b = torch.cat([extract_global_scal(rsc2), extract_global_scal(rsc2_cf)], dim=0)
+                z0_2b = torch.zeros(2 * nb2, D_EMB, device=dev, dtype=gscal2_b.dtype)
+                fgb2_b = gen_bundle.post_film(gscal2_b, z0_2b, z0_2b)
+                hidx2_base = torch.arange(nb2, device=dev, dtype=torch.int32)
+                hidx2_b = torch.cat([hidx2_base, hidx2_base], dim=0)
+                lg2_sb, vl2_sb, v2_sb_log, _ = adapter.forward_t2_dense(
+                    h2_s, bp2_s, t0c2_s, t0s2_s, rtbl2, hidx2_b,
+                    torch.cat([nf2, nf2], dim=0), torch.cat([nfl2, nfl2], dim=0),
+                    torch.cat([nr2, nr2], dim=0), torch.cat([nsc2, nsc2_cf], dim=0),
+                    fgb2_b, rnecro=rn2, rdur=rdur2,
+                    ndur=torch.cat([ndur2, ndur2], dim=0), nspell=torch.cat([nsp2, nsp2], dim=0),
+                    need_ehead=False,
+                )
+                ls_ko = lg2_sb[rec_of, kflat].float()
+                ls_kc = lg2_sb[rec_of + nb2, kflat].float()
+                vs_ko = torch.sigmoid(vl2_sb[rec_of, kflat].float())
+                vs_kc = torch.sigmoid(vl2_sb[rec_of + nb2, kflat].float())
+                v2_so_p = torch.sigmoid(v2_sb_log[:nb2].float())
+                v2_sc_p = torch.sigmoid(v2_sb_log[nb2:].float())
+
+            lt_k = torch.cat([lt_ko, lt_kc], dim=0)
+            ls_k = torch.cat([ls_ko, ls_kc], dim=0)
+            vt_k = torch.cat([vt_ko, vt_kc], dim=0)
+            vs_k = torch.cat([vs_ko, vs_kc], dim=0)
+            v2_t_p = torch.cat([v2_to_p, v2_tc_p], dim=0)
+            v2_s_p = torch.cat([v2_so_p, v2_sc_p], dim=0)
+            grp2_o = rec_of * CELLS + g_cell2
+            grp2 = torch.cat([grp2_o, grp2_o + nb2 * CELLS], dim=0)
+            ng2 = 2 * nb2 * CELLS
+        else:
+            with torch.no_grad(), amp_ctx():
+                h2_t, bp2_t, _ = trunk_t.forward_trunk_with_base(rb2, rt2, rsc2, rr2, rtbl2, t0c2_t, rnecro=rn2, rdur=rdur2)
+                lg2_t, vl2_t, v2_t_log, _ = t2_t(
+                    h2_t, rb2, rt2, rtbl2, t0c2_t, t0s2_t, nf2, nfl2, nr2, nsc2,
+                    rnecro=rn2, base_p=bp2_t, need_ehead=False, rdur=rdur2, ndur=ndur2, nspell=nsp2,
+                )
+                lt_k = lg2_t[rec_of, kflat].float()
+                vt_k = torch.sigmoid(vl2_t[rec_of, kflat].float())
+                v2_t_p = torch.sigmoid(v2_t_log.float())
+
+            with amp_ctx():
+                t0c2_s, t0s2_s, _, _ = bank.eval_t0(t0_net, t2_set.rids[bi2])
+                rsc2_c = canonicalize_rscal_global(rsc2, strip_money_from_nw=True)
+                h2_s, bp2_s, _ = trunk.forward_trunk_with_base(rb2, rt2, rsc2_c, rr2, rtbl2, t0c2_s, rnecro=rn2, rdur=rdur2)
+                gscal2 = extract_global_scal(rsc2)
+                z0_2 = torch.zeros(len(bi2), D_EMB, device=dev, dtype=gscal2.dtype)
+                fgb2 = gen_bundle.post_film(gscal2, z0_2, z0_2)
+                hidx2 = torch.arange(len(bi2), device=dev, dtype=torch.int32)
+                lg2_s, vl2_s, v2_s_log, _ = adapter.forward_t2_dense(
+                    h2_s, bp2_s, t0c2_s, t0s2_s, rtbl2, hidx2, nf2, nfl2, nr2, nsc2, fgb2,
+                    rnecro=rn2, rdur=rdur2, ndur=ndur2, nspell=nsp2, need_ehead=False,
+                )
+                ls_k = lg2_s[rec_of, kflat].float()
+                vs_k = torch.sigmoid(vl2_s[rec_of, kflat].float())
+                v2_s_p = torch.sigmoid(v2_s_log.float())
+            grp2 = rec_of * CELLS + g_cell2
+            ng2 = len(bi2) * CELLS
+
+        # Vectorized per-cell softmax KL + per-group centered kid-logit MSE (`#131.1`)
         cnt_g = torch.zeros(ng2, device=dev, dtype=torch.int64).index_add_(0, grp2, torch.ones_like(grp2))
         n_active_g = (cnt_g >= 2).sum().float().clamp_min(1.0)
         max_t = torch.full((ng2,), -1e9, device=dev).scatter_reduce_(0, grp2, lt_k, reduce="amax", include_self=True)
@@ -2938,6 +3256,9 @@ def run_split_global_distill(
         l_klog = (((ls_k - mean_s[grp2]) - (lt_k - mean_t[grp2])).pow(2) * act_k).sum() / act_k.sum().clamp_min(1.0)
         l_kv = 2.5 * (vs_k - vt_k).pow(2).mean()
         l_v2 = 2.5 * (v2_s_p - v2_t_p).pow(2).mean()
+        if use_cf and cf_delta_w > 0.0:
+            l_kv = l_kv + 2.5 * cf_delta_w * ((vs_kc - vs_ko) - (vt_kc - vt_ko)).pow(2).mean()
+            l_v2 = l_v2 + 2.5 * cf_delta_w * ((v2_sc_p - v2_so_p) - (v2_tc_p - v2_to_p)).pow(2).mean()
         l_t2 = float(args.prior_weight) * (15.0 * l_kl + 0.5 * l_klog) + float(args.value_weight) * (l_kv + l_v2)
         scaler.scale(l_t2).backward()
 
@@ -2970,25 +3291,76 @@ def run_split_global_distill(
             nf_c, nfl_c, nr_c, nsc_c = es._gather_rows_dev(c_rows, include_rids=False)
             nsp_c, ndur_c = es._gather_spell_rows_dev(c_rows)
 
-            with torch.no_grad(), amp_ctx():
-                h_et, bp_et, _ = trunk_t.forward_trunk_with_base(rboard_r, rterr_r, rscal_r, rreinf_r, rtbl_r, t0c_rt, rnecro=rnecro_r, rdur=rdur_r)
-                e_t = t2_t.forward_energy_factored(
-                    h_et, bp_et, t0c_rt, rtbl_r, grp_e, nf_c, nfl_c, nsc_c, nr_c,
-                    rnecro_roots=rnecro_r, rdur_roots=rdur_r, nspell=nsp_c, ndur=ndur_c,
-                ).float()
+            if use_cf:
+                rscal_rcf, nsc_ccf, _, child_keep = perturb_global_scalars_cf(
+                    rscal_r, nsc_c, grp=grp_e, generator=g_cf, p_cf=1.0, p_score_perturb=cf_score_prob
+                )
+                grp_cf = grp_e[child_keep]
+                nf_cf = nf_c[child_keep]
+                nfl_cf = nfl_c[child_keep]
+                nr_cf = nr_c[child_keep]
+                nsc_cf_k = nsc_ccf[child_keep]
+                nsp_cf = nsp_c[child_keep] if nsp_c is not None else None
+                ndur_cf = ndur_c[child_keep] if ndur_c is not None else None
 
-            with amp_ctx():
-                t0c_rs, _, _, _ = bank.eval_t0(t0_net, rids_r)
-                rsc_rc = canonicalize_rscal_global(rscal_r, strip_money_from_nw=True)
-                h_es, bp_es, _ = trunk.forward_trunk_with_base(rboard_r, rterr_r, rsc_rc, rreinf_r, rtbl_r, t0c_rs, rnecro=rnecro_r, rdur=rdur_r)
-                gscal_r = extract_global_scal(rscal_r)
-                z0_r = torch.zeros(len(gb_np), D_EMB, device=dev, dtype=gscal_r.dtype)
-                fgb_r = gen_bundle.post_film(gscal_r, z0_r, z0_r)
-                e_s = adapter.forward_energy_factored(
-                    h_es, bp_es, t0c_rs, rtbl_r, grp_e, nf_c, nfl_c, nsc_c, nr_c,
-                    fgb_r, rnecro_roots=rnecro_r, rdur_roots=rdur_r, nspell=nsp_c, ndur=ndur_c,
-                ).float()
-            l_en = float(args.energy_weight) * 2.5 * _energy_distill_loss(e_s, e_t, grp_e, len(gb_np), var_match_w=5e-3)
+                with torch.no_grad(), amp_ctx():
+                    h_et, bp_et, _ = trunk_t.forward_trunk_with_base(rboard_r, rterr_r, rscal_r, rreinf_r, rtbl_r, t0c_rt, rnecro=rnecro_r, rdur=rdur_r)
+                    e_t = t2_t.forward_energy_factored(
+                        h_et, bp_et, t0c_rt, rtbl_r, grp_e, nf_c, nfl_c, nsc_c, nr_c,
+                        rnecro_roots=rnecro_r, rdur_roots=rdur_r, nspell=nsp_c, ndur=ndur_c,
+                    ).float()
+                    h_etc, bp_etc, _ = trunk_t.forward_trunk_with_base(rboard_r, rterr_r, rscal_rcf, rreinf_r, rtbl_r, t0c_rt, rnecro=rnecro_r, rdur=rdur_r)
+                    e_tc = t2_t.forward_energy_factored(
+                        h_etc, bp_etc, t0c_rt, rtbl_r, grp_cf, nf_cf, nfl_cf, nsc_cf_k, nr_cf,
+                        rnecro_roots=rnecro_r, rdur_roots=rdur_r, nspell=nsp_cf, ndur=ndur_cf,
+                    ).float()
+
+                with amp_ctx():
+                    t0c_rs, _, _, _ = bank.eval_t0(t0_net, rids_r)
+                    rsc_rc = canonicalize_rscal_global(rscal_r, strip_money_from_nw=True)
+                    h_es, bp_es, _ = trunk.forward_trunk_with_base(rboard_r, rterr_r, rsc_rc, rreinf_r, rtbl_r, t0c_rs, rnecro=rnecro_r, rdur=rdur_r)
+                    gscal_r = extract_global_scal(rscal_r)
+                    gscal_rcf = extract_global_scal(rscal_rcf)
+                    z0_r = torch.zeros(len(gb_np), D_EMB, device=dev, dtype=gscal_r.dtype)
+                    fgb_r = gen_bundle.post_film(gscal_r, z0_r, z0_r)
+                    fgb_rcf = gen_bundle.post_film(gscal_rcf, z0_r, z0_r)
+                    e_s = adapter.forward_energy_factored(
+                        h_es, bp_es, t0c_rs, rtbl_r, grp_e, nf_c, nfl_c, nsc_c, nr_c,
+                        fgb_r, rnecro_roots=rnecro_r, rdur_roots=rdur_r, nspell=nsp_c, ndur=ndur_c,
+                    ).float()
+                    e_sc = adapter.forward_energy_factored(
+                        h_es, bp_es, t0c_rs, rtbl_r, grp_cf, nf_cf, nfl_cf, nsc_cf_k, nr_cf,
+                        fgb_rcf, rnecro_roots=rnecro_r, rdur_roots=rdur_r, nspell=nsp_cf, ndur=ndur_cf,
+                    ).float()
+                l_en_core = (
+                    0.5 * _energy_distill_loss(e_s, e_t, grp_e, len(gb_np), var_match_w=5e-3)
+                    + 0.5 * _energy_distill_loss(e_sc, e_tc, grp_cf, len(gb_np), var_match_w=5e-3)
+                )
+                if cf_delta_w > 0.0:
+                    l_en_core = l_en_core + 0.5 * cf_delta_w * _energy_cf_delta_loss(
+                        e_s[child_keep], e_sc, e_t[child_keep], e_tc, grp_cf, len(gb_np)
+                    )
+                l_en = float(args.energy_weight) * 2.5 * l_en_core
+            else:
+                with torch.no_grad(), amp_ctx():
+                    h_et, bp_et, _ = trunk_t.forward_trunk_with_base(rboard_r, rterr_r, rscal_r, rreinf_r, rtbl_r, t0c_rt, rnecro=rnecro_r, rdur=rdur_r)
+                    e_t = t2_t.forward_energy_factored(
+                        h_et, bp_et, t0c_rt, rtbl_r, grp_e, nf_c, nfl_c, nsc_c, nr_c,
+                        rnecro_roots=rnecro_r, rdur_roots=rdur_r, nspell=nsp_c, ndur=ndur_c,
+                    ).float()
+
+                with amp_ctx():
+                    t0c_rs, _, _, _ = bank.eval_t0(t0_net, rids_r)
+                    rsc_rc = canonicalize_rscal_global(rscal_r, strip_money_from_nw=True)
+                    h_es, bp_es, _ = trunk.forward_trunk_with_base(rboard_r, rterr_r, rsc_rc, rreinf_r, rtbl_r, t0c_rs, rnecro=rnecro_r, rdur=rdur_r)
+                    gscal_r = extract_global_scal(rscal_r)
+                    z0_r = torch.zeros(len(gb_np), D_EMB, device=dev, dtype=gscal_r.dtype)
+                    fgb_r = gen_bundle.post_film(gscal_r, z0_r, z0_r)
+                    e_s = adapter.forward_energy_factored(
+                        h_es, bp_es, t0c_rs, rtbl_r, grp_e, nf_c, nfl_c, nsc_c, nr_c,
+                        fgb_r, rnecro_roots=rnecro_r, rdur_roots=rdur_r, nspell=nsp_c, ndur=ndur_c,
+                    ).float()
+                l_en = float(args.energy_weight) * 2.5 * _energy_distill_loss(e_s, e_t, grp_e, len(gb_np), var_match_w=5e-3)
             scaler.scale(l_en).backward()
             l_en_val = float(l_en.detach())
 
@@ -3022,6 +3394,13 @@ def run_split_global_distill(
                 f"l_v2={float(l_v2.detach()):.4f} l_en={l_en_val:.4f} lr={sched.get_last_lr()[0]:.2e}",
                 flush=True,
             )
+
+        if eval_every > 0 and fixed_holdout_dir and (step + 1) % eval_every == 0 and (step + 1) < steps:
+            ho_mid = evaluate_split_global_vs_teacher(
+                t0_t, trunk_t, t2_t, t0_net, trunk, t2, gen_bundle.post_film,
+                fixed_holdout_dir, dev, t1_node=t1_node, max_t1=2048, max_t2=2048, max_e=256,
+            )
+            print(f"  step {step + 1}/{steps} fixed_holdout MID:", json.dumps(ho_mid), flush=True)
 
     if swa_state is not None and swa_count > 1:
         with torch.no_grad():
@@ -3125,6 +3504,9 @@ def run_split_global_distill(
         "dur_feat_dim": int(t2_cpu.dur_feat_dim),
         "flags_dim": int(t2_cpu.flags_dim),
         "distill_teacher": os.path.abspath(teacher_dir),
+        "distill_cf": bool(use_cf),
+        "distill_cf_delta_weight": float(cf_delta_w) if use_cf else 0.0,
+        "distill_cf_score_prob": float(cf_score_prob) if use_cf else 0.0,
         "trunk_lr_scale": eff_trunk_scale,
         "bn_stats_crc": int(bn_crc_after),
         "opt_warm_saved": opt_payload_out is not None,
@@ -3859,6 +4241,8 @@ def run_split_global_rl_train(
         t2.eval()
         gen_bundle.eval()
         ex = {}
+        if torch.device(dev).type == "cuda":
+            torch.cuda.empty_cache()
         try:
             with torch.no_grad(), L._fp32():
                 prior_sum = h_sum = 0.0
@@ -3868,8 +4252,8 @@ def run_split_global_rl_train(
                 n_val = n_node = 0
                 if ds is not None and len(ho):
                     has_sp_ds = bool(getattr(ds, "has_spells", False))
-                    for i in range(0, len(ho), 2048):
-                        b = ho[i : i + 2048]
+                    for i in range(0, len(ho), 512):
+                        b = ho[i : i + 512]
                         nb = len(b)
                         with amp_ctx():
                             t0_ctx, t0_slot, rtbl, rnecro = ds.bank.eval_t0(t0_net, ds.rids[b])
@@ -3928,13 +4312,14 @@ def run_split_global_rl_train(
                             node_exc += ne_
                             node_mse += nm_
                             n_node += nq
+                        del h, base_p, logit, vlog, v, lg, vl, lp, tgt, t0_ctx, t0_slot, rtbl
 
                 t1_bce = t1_exc = t1_mse = pv_bce = 0.0
                 omse_sum = 0.0
                 omse_cnt = 0
                 if xs1 is not None and len(ho1):
-                    for i in range(0, len(ho1), 2048):
-                        b = ho1[i : i + 2048]
+                    for i in range(0, len(ho1), 512):
+                        b = ho1[i : i + 512]
                         yb = ys1[b]
                         with amp_ctx():
                             rb, rt, rs, rr, rtbl, rt0_ctx, rnecro = xs1.batch_inputs(t0_net, b)
@@ -3964,6 +4349,7 @@ def run_split_global_rl_train(
                         if bool(om.any()):
                             omse_sum += (torch.sigmoid(v1_l[om]) - out1[b][om].float()).pow(2).sum().item()
                             omse_cnt += int(om.sum().item())
+                        del h1, b28, rstat, v_node, v_pos, v1_l, pv_l
                 n_ho1 = len(ho1_search)
                 y_ho = ys1[ho1_search].clamp(1e-6, 1 - 1e-6) if n_ho1 else torch.empty(0, device=dev)
                 h1_ent = -(y_ho * y_ho.log() + (1 - y_ho) * (1 - y_ho).log()).mean().item() if n_ho1 else 0.0
@@ -3978,8 +4364,8 @@ def run_split_global_rl_train(
                     ho_chunk_kids = max(args.energy_chunk_kids, 8192) if args.energy_chunk_kids else 0
                     ce_sum = hf_sum = 0.0
                     sh_np = np.zeros(7, dtype=np.float64)
-                    for i in range(0, len(hoe_eval), 128):
-                        gb_cpu = hoe_eval[i : i + 128]
+                    for i in range(0, len(hoe_eval), 64):
+                        gb_cpu = hoe_eval[i : i + 64]
                         _, rboard_r, rterr_r, rreinf_r, rscal_r = es.root_rows_dev(gb_cpu)
                         _, rdur_r = es.root_spell_rows_dev(gb_cpu)
                         rids_r_cpu = es.rids_cpu[es.root_cpu[gb_cpu]]
@@ -4111,8 +4497,12 @@ def run_split_global_rl_train(
         finally:
             for m, t_ in zip(mods_, modes):
                 m.training = t_
+            if torch.device(dev).type == "cuda":
+                torch.cuda.empty_cache()
 
     def _eval_fixed_holdout():
+        if torch.device(dev).type == "cuda":
+            torch.cuda.empty_cache()
         fdir = args.fixed_holdout_dir
         f_bank = L.RosterBank(d_unit=d_unit)
         f_recs, f_kids, f_t2_rids = L.load_t2_arb([fdir], f_bank, sub=args.t2_sub, n_scalars=ns)
@@ -4149,14 +4539,19 @@ def run_split_global_rl_train(
             f_ho_g1_idx = np.arange(len(f_r_g1), dtype=np.int64)
         f_ho_bd_idx = np.arange(len(f_r_bd), dtype=np.int64)
         has_f_gen = bool(len(f_ho_g1_idx) or len(f_g2_groups) or len(f_ho_bd_idx))
-        return holdout(
-            ds=ds_f, ho=ho_f, xs1=xs1_f, ys1=ys1_f, vis1=vis1_f, out1=out1_f, has_out1=has_out1_f, stage1=stage1_f,
-            has_fast_vis=has_fast_vis_f, ho1=ho1_f, ho1_search=ho1_search_f, es=es_f, hoe_cpu=hoe_f_cpu,
-            include_gen=has_f_gen,
-            r_g1_h=f_r_g1, ho_g1_idx_h=f_ho_g1_idx, r_g2_h=f_r_g2, g2_groups_ho_h=f_g2_groups,
-            r_bd_h=f_r_bd, ho_bd_idx_h=f_ho_bd_idx,
-            t2_gctx_h=f_t2_gctx, t1_gctx_h=f_t1_gctx, e_gctx_h=f_e_gctx,
-        )
+        try:
+            return holdout(
+                ds=ds_f, ho=ho_f, xs1=xs1_f, ys1=ys1_f, vis1=vis1_f, out1=out1_f, has_out1=has_out1_f, stage1=stage1_f,
+                has_fast_vis=has_fast_vis_f, ho1=ho1_f, ho1_search=ho1_search_f, es=es_f, hoe_cpu=hoe_f_cpu,
+                include_gen=has_f_gen,
+                r_g1_h=f_r_g1, ho_g1_idx_h=f_ho_g1_idx, r_g2_h=f_r_g2, g2_groups_ho_h=f_g2_groups,
+                r_bd_h=f_r_bd, ho_bd_idx_h=f_ho_bd_idx,
+                t2_gctx_h=f_t2_gctx, t1_gctx_h=f_t1_gctx, e_gctx_h=f_e_gctx,
+            )
+        finally:
+            del ds_f, xs1_f, es_f, f_bank, ho_f, ys1_f, out1_f, has_out1_f, vis1_f
+            if torch.device(dev).type == "cuda":
+                torch.cuda.empty_cache()
 
     base = None if args.skip_holdout_before else holdout()
     if base is not None:

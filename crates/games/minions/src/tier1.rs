@@ -15865,12 +15865,12 @@ impl GeneralingEval for OrtLatticeEval {
 /// entry is `[other_boards_b (0..64), techline_ctx (64..128)]`) for Stage-2 per-board search
 /// (`StepState::flipped == false => side0`, `true => side1`) and restoring `None` (zeros)
 /// unconditionally on drop.
-struct GenCtxGuard<'a> {
+pub(crate) struct GenCtxGuard<'a> {
     eval: Option<&'a dyn GeneralingEval>,
 }
 
 impl<'a> GenCtxGuard<'a> {
-    fn enter_pair(
+    pub(crate) fn enter_pair(
         eval: Option<&'a dyn GeneralingEval>,
         pair: Option<[[f32; GEN_CTX_DIM]; 2]>,
     ) -> Self {
@@ -16776,9 +16776,15 @@ pub struct TwoStageTurnOut {
     pub mlg2_samples: Vec<Mlg2Sample>,
     pub mlbd_samples: Vec<MlbdSample>,
     pub board_t1_trees: Vec<Tier1>,
+    /// Chosen root lattice sink ID (`NONE` if fallback pass) for each board in `board_t1_trees`.
+    pub board_chosen_sinks: Vec<u32>,
     /// Post-generaling Stage-2 raw `MLGC` v1 sidecar records (`[abs_side 0, abs_side 1]`, 1,400 B each),
     /// indexed by `usize::from(node_flipped)` when harvesting Stage-2 `t1/`, `t2/`, `t1e/` `.gctx` files.
     pub stage2_gctx_by_side: [[u8; MLGC_REC_BYTES]; 2],
+    /// Post-generaling Stage-2 per-side `ctx_128` vectors (`[abs_side 0, abs_side 1][board]`),
+    /// passed to `GenCtxGuard::enter_pair` during Stage-2 Rooted T2 harvesting so rooted
+    /// evaluations see the exact same `film_gb` conditioning as Stage-2 search.
+    pub stage2_ctx_by_side: [[[f32; GEN_CTX_DIM]; B_MAX]; 2],
 }
 
 /// One realized sink cached in a board's shared Ply-1 Money Menu (`M_eff_max`).
@@ -18920,7 +18926,9 @@ impl Tier1 {
                 mlg2_samples,
                 mlbd_samples,
                 board_t1_trees: Vec::new(),
+                board_chosen_sinks: Vec::new(),
                 stage2_gctx_by_side: [[0u8; MLGC_REC_BYTES]; 2],
+                stage2_ctx_by_side: [[[0.0; GEN_CTX_DIM]; B_MAX]; 2],
             });
         }
 
@@ -18968,6 +18976,7 @@ impl Tier1 {
 
         let mut deltas = Vec::with_capacity(num_boards);
         let mut board_t1_trees = Vec::with_capacity(num_boards);
+        let mut board_chosen_sinks = Vec::with_capacity(num_boards);
         let stage2_board_v: f32;
 
         if num_boards == 1 {
@@ -19002,6 +19011,7 @@ impl Tier1 {
 
             // Realize best legal child (strictly enforcing adjusted_spend_me <= m_eff_rem!)
             let mut chosen_delta: Option<BoardDelta> = None;
+            let mut chosen_sink = NONE;
             let mut candidates: Vec<u32> = Vec::new();
             if let Some(bc) = t1.best_child() {
                 candidates.push(bc);
@@ -19034,6 +19044,7 @@ impl Tier1 {
                     {
                         if d.adjusted_spend_me <= state.m_eff_rem {
                             chosen_delta = Some(d);
+                            chosen_sink = sink_id;
                             break;
                         }
                     }
@@ -19048,6 +19059,7 @@ impl Tier1 {
                 }
             };
             deltas.push(delta0);
+            board_chosen_sinks.push(chosen_sink);
             board_t1_trees.push(t1);
         } else {
             // Phase 2 Multi-Board (B = 2..5): Allocated-budget per-board search + Ply-1 offer matching
@@ -19152,6 +19164,10 @@ impl Tier1 {
                         per_board_opts[b].push((BoardDelta::from(sd), 0.45));
                     }
                 }
+                let best_sink = t1_b
+                    .best_child()
+                    .map_or(NONE, |c| t1_b.nodes[c as usize].sink);
+                board_chosen_sinks.push(best_sink);
                 board_t1_trees.push(t1_b);
             }
             stage2_board_v = sum_board_v / (num_boards as f32);
@@ -19299,7 +19315,9 @@ impl Tier1 {
             mlg2_samples,
             mlbd_samples,
             board_t1_trees,
+            board_chosen_sinks,
             stage2_gctx_by_side,
+            stage2_ctx_by_side: s2_ctx_by_side,
         })
     }
 }

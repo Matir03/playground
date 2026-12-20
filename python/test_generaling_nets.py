@@ -20,6 +20,7 @@ Run:
   CUDA_VISIBLE_DEVICES="" python/.venv/bin/python python/test_generaling_nets.py
 """
 
+import inspect
 import itertools
 import os
 import sys
@@ -1747,6 +1748,153 @@ class TestGeneralingNets(unittest.TestCase):
             # All 7 ONNX exports pass hygiene
             for fn in ("t0.onnx", "tier1_board.onnx", "tier1_world_head.onnx", "tier2.onnx", "tier2_energy.onnx", "gen_core.onnx", "board_ebm.onnx"):
                 _assert_onnx_hygiene(os.path.join(out_dir, fn))
+
+    def test_12_counterfactual_global_scalars_and_holdout_chunks(self):
+        """Verify counterfactual `(money, scores, turns)` perturbation exact physical consistency
+        for T1, T2, and T1E, `canonicalize_rscal_global` invariance, shift-invariant `_energy_cf_delta_loss`,
+        and `holdout()` OOM chunk-size bounds (<= 512)."""
+        torch.manual_seed(1212)
+        ns = L.N_GLOBAL_SCALARS_S50
+        B = 64
+        # Build realistic Rust-exact integer-backed rscal
+        rscal = torch.randn(B, ns) * 0.25
+        m0 = torch.randint(0, 18, (B,)).float()
+        m1 = torch.randint(0, 18, (B,)).float()
+        board_nw = torch.randint(-40, 41, (B,)).float()
+        tl = torch.randint(1, 31, (B,)).float()
+        p_me = torch.randint(1, 4, (B,)).float()
+        p_op = torch.randint(1, 4, (B,)).float()
+        rscal[:, 0] = m0 / 10.0
+        rscal[:, 1] = m1 / 10.0
+        rscal[:, 4] = tl / 30.0
+        rscal[:, 5] = (board_nw + m0 - m1) / 20.0
+        rscal[:, 13] = p_me / 3.0
+        rscal[:, 14] = p_op / 3.0
+        rscal[:, 15] = (p_op - p_me) / 3.0
+        rscal[:, 16] = (p_me > 1.0).float()
+        rscal[:, 17] = (p_op > 1.0).float()
+
+        untouched_idx = [i for i in range(ns) if i not in GN.GLOBAL_RSCAL_IDX and i != 5]
+        g = torch.Generator().manual_seed(42)
+
+        # 1. p_cf=0.0 is a bit-exact no-op
+        r_noop, m_noop = GN.perturb_global_scalars_cf(rscal, generator=g, p_cf=0.0)
+        self.assertTrue(torch.equal(r_noop, rscal))
+        self.assertFalse(bool(m_noop.any()))
+
+        # 2. T1 counterfactual (`nscal=None`)
+        r_cf1, cf_m1 = GN.perturb_global_scalars_cf(rscal, generator=g, p_cf=1.0)
+        self.assertTrue(bool(cf_m1.all()))
+        self.assertTrue(bool((r_cf1[:, 0] >= 0.0).all()))
+        self.assertTrue(bool((r_cf1[:, 1] >= 0.0).all()))
+        self.assertTrue(bool((r_cf1[:, 4] >= 1.0 / 30.0 - 1e-6).all()))
+        self.assertTrue(bool((r_cf1[:, 4] <= 1.0 + 1e-6).all()))
+        # Exact mp relations matching write_arb_mp_scalars in lview.rs
+        self.assertLess(float((r_cf1[:, 15] - (r_cf1[:, 14] - r_cf1[:, 13])).abs().max()), 1e-6)
+        p_me_cf = torch.round(r_cf1[:, 13] * 3.0)
+        p_op_cf = torch.round(r_cf1[:, 14] * 3.0)
+        self.assertTrue(torch.equal(r_cf1[:, 16], (p_me_cf > 1.0).float()))
+        self.assertTrue(torch.equal(r_cf1[:, 17], (p_op_cf > 1.0).float()))
+        # Exact nw_diff delta & canonicalize_rscal_global invariance
+        dr0 = r_cf1[:, 0] - rscal[:, 0]
+        dr1 = r_cf1[:, 1] - rscal[:, 1]
+        self.assertLess(float((r_cf1[:, 5] - (rscal[:, 5] + 0.5 * (dr0 - dr1))).abs().max()), 1e-6)
+        canon_orig = GN.canonicalize_rscal_global(rscal, strip_money_from_nw=True)
+        canon_cf = GN.canonicalize_rscal_global(r_cf1, strip_money_from_nw=True)
+        self.assertTrue(torch.equal(canon_cf[:, untouched_idx], canon_orig[:, untouched_idx]))
+        self.assertTrue(torch.equal(canon_cf[:, list(GN.GLOBAL_RSCAL_IDX)], canon_orig[:, list(GN.GLOBAL_RSCAL_IDX)]))
+        self.assertLess(float((canon_cf[:, 5] - canon_orig[:, 5]).abs().max()), 5e-7)
+        self.assertTrue(torch.equal(torch.round(canon_cf[:, 5] * 20.0), torch.round(canon_orig[:, 5] * 20.0)))
+        self.assertTrue(torch.equal(r_cf1[:, untouched_idx], rscal[:, untouched_idx]))
+
+        # 3. T2 counterfactual (`nscal` 1:1 with spent money n0 <= r0 & opp rebates n1 >= r1)
+        nscal = rscal.clone()
+        spent = torch.minimum(m0, torch.randint(0, 12, (B,)).float())
+        reb = torch.randint(0, 6, (B,)).float()
+        n_m0 = m0 - spent
+        n_m1 = m1 + reb
+        n_board_nw = board_nw + spent - reb
+        nscal[:, 0] = n_m0 / 10.0
+        nscal[:, 1] = n_m1 / 10.0
+        nscal[:, 5] = (n_board_nw + n_m0 - n_m1) / 20.0
+        r_cf2, n_cf2, _ = GN.perturb_global_scalars_cf(rscal, nscal=nscal, generator=g, p_cf=1.0)
+        self.assertTrue(bool((r_cf2[:, 0] >= 0.0).all()))
+        self.assertTrue(bool((r_cf2[:, 1] >= 0.0).all()))
+        self.assertTrue(bool((n_cf2[:, 0] >= 0.0).all()))
+        self.assertTrue(bool((n_cf2[:, 1] >= 0.0).all()))
+        # Exact same money deltas applied to rscal and nscal (no saturating_sub clipping!)
+        self.assertLess(float(((n_cf2[:, 0] - nscal[:, 0]) - (r_cf2[:, 0] - rscal[:, 0])).abs().max()), 1e-6)
+        self.assertLess(float(((n_cf2[:, 1] - nscal[:, 1]) - (r_cf2[:, 1] - rscal[:, 1])).abs().max()), 1e-6)
+        self.assertLess(float(((n_cf2[:, 5] - nscal[:, 5]) - (r_cf2[:, 5] - rscal[:, 5])).abs().max()), 1e-6)
+        self.assertTrue(torch.equal(n_cf2[:, 4], r_cf2[:, 4]))
+        self.assertTrue(torch.equal(n_cf2[:, 13:18], r_cf2[:, 13:18]))
+        self.assertTrue(torch.equal(n_cf2[:, untouched_idx], nscal[:, untouched_idx]))
+        # Canonicalized root still invariant
+        canon_cf2 = GN.canonicalize_rscal_global(r_cf2, strip_money_from_nw=True)
+        self.assertLess(float((canon_cf2 - canon_orig).abs().max()), 5e-7)
+
+        # 4. T1E counterfactual (`nscal` with `grp`, including children spending all money n0==0)
+        G = 16
+        rscal_e = rscal[:G].clone()
+        rscal_e[:, 0] = torch.randint(4, 15, (G,)).float() / 10.0
+        rscal_e[:, 5] = (board_nw[:G] + torch.round(rscal_e[:, 0] * 10.0) - torch.round(rscal_e[:, 1] * 10.0)) / 20.0
+        nscal_rows, grp_rows = [], []
+        for gi in range(G):
+            m0_g = int(round(float(rscal_e[gi, 0]) * 10.0))
+            m1_g = int(round(float(rscal_e[gi, 1]) * 10.0))
+            # 6 children per group: one spends all money (n0=0), others spend 0..m0_g
+            spends = [m0_g, max(0, m0_g - 1), max(0, m0_g - 2), max(0, m0_g - 3), 1, 0]
+            for sp in spends:
+                row = rscal_e[gi].clone()
+                nm0 = float(m0_g - sp)
+                nm1 = float(m1_g + (sp % 3))
+                row[0] = nm0 / 10.0
+                row[1] = nm1 / 10.0
+                row[5] = (board_nw[gi] + nm0 - nm1) / 20.0
+                nscal_rows.append(row)
+                grp_rows.append(gi)
+        nscal_e = torch.stack(nscal_rows, dim=0)
+        grp_e = torch.tensor(grp_rows, dtype=torch.long)
+        r_cfe, n_cfe, _, keep = GN.perturb_global_scalars_cf(rscal_e, nscal=nscal_e, grp=grp_e, generator=g, p_cf=1.0)
+        for gi in range(G):
+            self.assertGreaterEqual(int(keep[grp_e == gi].sum()), 2, f"T1E group {gi} must keep >= 2 affordable kids")
+        kept_grp = grp_e[keep]
+        self.assertTrue(bool((n_cfe[keep, 0] >= 0.0).all()))
+        self.assertTrue(bool((n_cfe[keep, 1] >= 0.0).all()))
+        self.assertLess(
+            float(((n_cfe[keep, 0] - nscal_e[keep, 0]) - (r_cfe[kept_grp, 0] - rscal_e[kept_grp, 0])).abs().max()),
+            1e-6,
+        )
+        self.assertLess(
+            float(((n_cfe[keep, 5] - nscal_e[keep, 5]) - (r_cfe[kept_grp, 5] - rscal_e[kept_grp, 5])).abs().max()),
+            1e-6,
+        )
+        self.assertTrue(torch.equal(n_cfe[keep, 4], r_cfe[kept_grp, 4]))
+        self.assertTrue(torch.equal(n_cfe[keep, 13:18], r_cfe[kept_grp, 13:18]))
+        # Shift invariance of _energy_cf_delta_loss
+        e_so = torch.randn(int(keep.sum()))
+        e_sc = torch.randn(int(keep.sum()))
+        e_to = torch.randn(int(keep.sum()))
+        e_tc = torch.randn(int(keep.sum()))
+        l0 = GN._energy_cf_delta_loss(e_so, e_sc, e_to, e_tc, kept_grp, G)
+        l1 = GN._energy_cf_delta_loss(e_so + 7.5, e_sc - 13.2, e_to + 4.1, e_tc + 9.9, kept_grp, G)
+        self.assertLess(float((l0 - l1).abs()), 1e-5)
+
+        # 5. p_score_perturb=0.0 leaves multi-point score scalars rscal/nscal[13:18] bit-exact untouched
+        r_cf_ns, n_cf_ns, _ = GN.perturb_global_scalars_cf(
+            rscal, nscal=nscal, generator=g, p_cf=1.0, p_score_perturb=0.0
+        )
+        self.assertTrue(torch.equal(r_cf_ns[:, 13:18], rscal[:, 13:18]))
+        self.assertTrue(torch.equal(n_cf_ns[:, 13:18], nscal[:, 13:18]))
+        self.assertGreater(float((r_cf_ns[:, 0] - rscal[:, 0]).abs().max()), 0.0)
+
+        # 6. Holdout chunking OOM guard verification: no 2048 chunk left in holdout()
+        src = inspect.getsource(GN.run_split_global_rl_train)
+        self.assertNotIn("range(0, len(ho), 2048)", src)
+        self.assertNotIn("range(0, len(ho1), 2048)", src)
+        self.assertIn("range(0, len(ho), 512)", src)
+        self.assertIn("range(0, len(ho1), 512)", src)
+        self.assertIn("torch.cuda.empty_cache()", src)
 
 
 if __name__ == "__main__":
