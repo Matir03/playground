@@ -1004,6 +1004,60 @@ impl T1Params {
                             || self.core_pool_ew_rel != 0.0
                             || self.core_pool_burst_screen > 0))))
     }
+
+    /// Canonical `s*`-era (`board10_spells` `aab0502`) Tier-1 search parameters:
+    /// matches `SEARCH_FLAGS` and `PW_SPEC` (`VP`) in `scripts/minions/board10_spells/cycle.sh` 1:1.
+    pub fn s_era_default() -> Self {
+        Self {
+            c_puct: 1.0,
+            pw_c: 16.0,
+            pw_alpha: 0.5,
+            value_prior_tau: 100.0,
+            quick: true,
+            quick_visited_plain: true,
+            reuse_p: 0.40,
+            reuse_level: 2,
+            t2_take: true,
+            t2_prior_floor: 0.02,
+            pw_c_deep: 4.0,
+            core_thompson: true,
+            ts_a: 0.0008,
+            ts_b: 0.0001,
+            core_pool: true,
+            core_pool_c: 2.5,
+            core_pool_ew: 0.035,
+            core_pool_burst: 16,
+            core_pool_burst_screen: 4,
+            core_pool_burst_min_revisits: 2,
+            core_pool_deep_min: 48,
+            core_pool_burst_cap: 0.5,
+            energy_1n: 0.025,
+            energy_1n_core: true,
+            energy_1n_core_strict: true,
+            ply_dedup: true,
+            kill_reuse_dead: true,
+            combat_split: true,
+            t2_exp_credit: 1,
+            t2_keep_taken_returns: true,
+            pri_denom_cap: 256.0,
+            mutant_p: 0.5,
+            mutant_fast: true,
+            mutant_guide_temp: 1.5,
+            var_priors_skip_inherit: true,
+            mutant_p_deep: 0.0,
+            early_widen_stop: true,
+            c_ch1: 2.0,
+            alpha_ch1: 0.5,
+            c_ch: 1.0,
+            alpha_ch: 0.5,
+            chance_merge: true,
+            spell_settle_mutant: true,
+            spell_tail_bypass_cap: 2,
+            amut: true,
+            backup_p: 16.0,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for T1Params {
@@ -16691,7 +16745,7 @@ pub struct TwoStageConfig {
 impl Default for TwoStageConfig {
     fn default() -> Self {
         Self {
-            t1_params: T1Params::default(),
+            t1_params: T1Params::s_era_default(),
             n1_stage1: 64,
             n1_stage2: 200,
             menu_visits: 64,
@@ -33966,5 +34020,76 @@ mod generaling_two_stage_tests {
         }
         assert_eq!(ms.side, 1);
         assert_eq!(ms.phase, TurnPhase::Generaling);
+    }
+
+    #[test]
+    fn s_era_default_matches_board10_spells_and_two_stage_default() {
+        let p = T1Params::s_era_default();
+        assert_eq!(p.c_puct, 1.0);
+        assert_eq!(p.pw_c, 16.0);
+        assert_eq!(p.pw_alpha, 0.5);
+        assert_eq!(p.value_prior_tau, 100.0);
+        assert!(p.quick);
+        assert!(p.quick_visited_plain);
+        assert_eq!(p.reuse_p, 0.40);
+        assert_eq!(p.reuse_level, 2);
+        assert!(p.t2_take);
+        assert_eq!(p.t2_prior_floor, 0.02);
+        assert_eq!(p.pw_c_deep, 4.0);
+        assert!(p.core_thompson);
+        assert_eq!(p.ts_a, 0.0008);
+        assert_eq!(p.ts_b, 0.0001);
+        assert!(p.core_pool);
+        assert_eq!(p.core_pool_c, 2.5);
+        assert_eq!(p.core_pool_ew, 0.035);
+        assert_eq!(p.core_pool_burst, 16);
+        assert_eq!(p.core_pool_burst_screen, 4);
+        assert_eq!(p.core_pool_burst_min_revisits, 2);
+        assert_eq!(p.core_pool_deep_min, 48);
+        assert_eq!(p.core_pool_burst_cap, 0.5);
+        assert_eq!(p.energy_1n, 0.025);
+        assert!(p.energy_1n_core);
+        assert!(p.energy_1n_core_strict);
+        assert!(p.ply_dedup);
+        assert!(p.kill_reuse_dead);
+        assert!(p.combat_split);
+        assert_eq!(p.t2_exp_credit, 1);
+        assert!(p.t2_keep_taken_returns);
+        assert_eq!(p.pri_denom_cap, 256.0);
+        assert_eq!(p.mutant_p, 0.5);
+        assert!(p.mutant_fast);
+        assert_eq!(p.mutant_guide_temp, 1.5);
+        assert!(p.var_priors_skip_inherit);
+        assert_eq!(p.mutant_p_deep, 0.0);
+        assert!(p.early_widen_stop);
+        assert_eq!(p.c_ch1, 2.0);
+        assert_eq!(p.alpha_ch1, 0.5);
+        assert_eq!(p.c_ch, 1.0);
+        assert_eq!(p.alpha_ch, 0.5);
+        assert!(p.chance_merge);
+        assert!(p.spell_settle_mutant);
+        assert_eq!(p.spell_tail_bypass_cap, 2);
+        assert!(p.amut);
+        assert_eq!(p.backup_p, 16.0);
+        assert!(p.wants_energy());
+
+        // Legacy Default::default() remains intact for existing unit tests.
+        let leg = T1Params::default();
+        assert_eq!(leg.c_puct, 1.5);
+        assert_eq!(leg.pw_c, 1.0);
+        assert!(!leg.quick);
+        assert!(!leg.core_pool);
+        assert_eq!(leg.backup_p, 0.0);
+
+        // TwoStageConfig::default() inherits T1Params::s_era_default().
+        let ts = TwoStageConfig::default();
+        assert_eq!(ts.t1_params.pw_c, 16.0);
+        assert_eq!(ts.t1_params.c_puct, 1.0);
+        assert_eq!(ts.t1_params.value_prior_tau, 100.0);
+        assert_eq!(ts.t1_params.backup_p, 16.0);
+        assert!(ts.t1_params.core_pool);
+        assert!(ts.t1_params.core_thompson);
+        assert!(ts.t1_params.amut);
+        assert_eq!(ts.t1_params.c_ch1, 2.0);
     }
 }

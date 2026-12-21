@@ -10529,12 +10529,25 @@ def _run_arb_roster_main(
                 "run python/upgrade_necro_sel.py first."
             )
     spells_enabled = (n_global_scalars == N_GLOBAL_SCALARS_S50 and lv_slots >= LV_SLOTS_SPELLS_K98)
-    t1_split_world = bool(
-        getattr(args, "t1_split_world", False)
-        or has_t1_split_world(args.t1)
+    explicit = getattr(args, "_explicit_cli_flags", frozenset())
+    want_split_global_pre = bool(getattr(args, "t1_split_global", False))
+    has_ckpt_split_world = bool(
+        has_t1_split_world(args.t1)
         or has_t1_split_world(args.init)
         or (args.average and any(has_t1_split_world(d) for d in args.average))
     )
+    if "t1_split_world" in explicit:
+        t1_split_world = bool(args.t1_split_world)
+    elif not spells_enabled or args.t1_trunk:
+        t1_split_world = False
+    elif want_split_global_pre or has_ckpt_split_world:
+        t1_split_world = True
+    elif probe_n1 is not None and any(
+        k == "spell_film.weight" or k.startswith("spell_enc.") for k in probe_n1
+    ):
+        t1_split_world = False
+    else:
+        t1_split_world = bool(getattr(args, "t1_split_world", False))
     if t1_split_world:
         assert not (t1_split_world and args.t1_trunk), "--t1-split-world is incompatible with --t1-trunk"
         assert spells_enabled, "--t1-split-world requires spells_enabled (s50/k98 or s50/k104)"
@@ -10565,7 +10578,13 @@ def _run_arb_roster_main(
     trunk = TrunkArb(net1, update_unused_head_bn=not args.t1_trunk).to(dev)
     c_trunk = net1.stem[0].out_channels
     ch, blocks, heads = parse_arch(args.arch)
-    energy_arch = args.energy_arch or energy_arch_of(args.init or avg_last_t2)
+    ckpt_t2_ref = args.init or avg_last_t2
+    if "energy_arch" in explicit:
+        energy_arch = args.energy_arch or energy_arch_of(ckpt_t2_ref)
+    elif ckpt_t2_ref:
+        energy_arch = energy_arch_of(ckpt_t2_ref)
+    else:
+        energy_arch = args.energy_arch or "orig"
     t2 = T2NetArb(
         c_trunk, ch, blocks, lview=True, heads=heads,
         energy_arch=energy_arch, vhead_res=vhead_res, kid_move_gather=kid_move_gather, kid_adv=kid_adv,
@@ -11746,8 +11765,98 @@ def _run_arb_roster_main(
     print("final", json.dumps(final_summary))
 
 
-def main():
+# Canonical s*-era (board10_spells aab0502) training defaults.
+# Applied automatically under `--preset s-era` (the default preset);
+# pass `--preset legacy` or explicit `--flag` / `--no-flag` to override.
+S_ERA_LEARN_DEFAULTS = {
+    "outcome_weight": 0.2,
+    "outcome_discount": True,
+    "t1_visit_n0": 16.0,
+    "t1_int_min_visits": 16,
+    "energy_weight": 0.2,
+    "energy_arch": "conv3x3_pool",
+    "energy_target": "pairwise_ver",
+    "energy_tau": 0.05,
+    "energy_min_group_visits": 150,
+    "energy_chunk_kids": 4096,
+    "energy_strat_top": 32,
+    "energy_pair_rel": True,
+    "energy_batch": 128,
+    "energy_var_l2": 5e-3,
+    "energy_within_fate_weight": 0.1,
+    "energy_within_fate_dq": 0.015,
+    "energy_wf_min_visits": 4,
+    "energy_detach": True,
+    "energy_max_gens": 4,
+    "t2_per_record_norm": True,
+    "t2_stage_weights": "1.0,1.0,1.0",
+    "swa_start": 0.5,
+    "adam_no_decay_1d": True,
+    "opt_warm_schedule": "cosine",
+    "value_loss": "mse",
+    "freeze_bn": True,
+    "hash_holdout": True,
+    "holdout_energy_max": 512,
+    "t1_split_world": True,
+    "t1_node": True,
+    "gpool": True,
+    "gpool_se": True,
+    "kid_move_gather": True,
+    "lview": True,
+    "lview_v2": True,
+    "norm": "bn",
+    "t1_batch": 512,
+    "batch": 512,
+    "lr": 1.5e-4,
+}
+
+LEGACY_LEARN_DEFAULTS = {
+    "outcome_weight": 0.0,
+    "outcome_discount": False,
+    "t1_visit_n0": 0.0,
+    "t1_int_min_visits": 0,
+    "energy_weight": 1.0,
+    "energy_arch": None,
+    "energy_target": "visits",
+    "energy_tau": 0.02,
+    "energy_min_group_visits": 0,
+    "energy_chunk_kids": 2048,
+    "energy_strat_top": 0,
+    "energy_pair_rel": False,
+    "energy_batch": 64,
+    "energy_var_l2": 0.0,
+    "energy_within_fate_weight": 0.0,
+    "energy_within_fate_dq": 0.006,
+    "energy_wf_min_visits": 0,
+    "energy_detach": False,
+    "energy_max_gens": 0,
+    "t2_per_record_norm": False,
+    "t2_stage_weights": "",
+    "swa_start": 0.0,
+    "adam_no_decay_1d": False,
+    "opt_warm_schedule": "cosine",
+    "value_loss": "mse",
+    "freeze_bn": False,
+    "hash_holdout": False,
+    "holdout_energy_max": 0,
+    "t1_split_world": False,
+    "t1_node": False,
+    "gpool": False,
+    "gpool_se": False,
+    "kid_move_gather": False,
+    "lview": False,
+    "lview_v2": False,
+    "norm": None,
+    "t1_batch": 256,
+    "batch": 512,
+    "lr": 1e-3,
+}
+
+
+def build_arg_parser():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--preset", choices=("s-era", "legacy"), default=None,
+                    help="training defaults preset: 's-era' (canonical board10_spells aab0502 recipe in S_ERA_LEARN_DEFAULTS; auto-selected when omitted with --arb-roster + --spells-enabled/--t1-split-global/--generaling) or 'legacy' (pre-s-era defaults); any explicit CLI flag overrides the preset")
     ap.add_argument("--data", nargs="+", help="lattice-gen output dirs (their t1/ and t2/)")
     ap.add_argument("--t2-sub", default="t2", help="tier-2 records subdir(s), comma-separated: t2, t2m (rooted records with mean targets, lattice-gen --rooted-mean-too), t2b (back-filled from tier 1, lattice-gen --t2-backfill)")
     ap.add_argument("--t1", help="tier-1 steps net.pt to start from (default: random init)")
@@ -11762,40 +11871,40 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--epochs", type=float, default=2.0, help="passes over the tier-2 records")
     ap.add_argument("--steps-from", choices=("all", "other"), default="all", help="with --t2h-share: 'other' counts --epochs as passes over the non-harvested records at their (1 - share) of each batch, so adding harvested data keeps the steps over the rest unchanged")
-    ap.add_argument("--batch", type=int, default=512, help="tier-2 records per step")
-    ap.add_argument("--t1-batch", type=int, default=256, help="tier-1 records per step")
+    ap.add_argument("--batch", type=int, default=None, help="tier-2 records per step (s-era default: 512)")
+    ap.add_argument("--t1-batch", type=int, default=None, help="tier-1 records per step (s-era default: 512; legacy: 256)")
     ap.add_argument("--t1-weight", type=float, default=1.0)
-    ap.add_argument("--freeze-bn", action="store_true", help="keep BatchNorm statistics fixed (layers in eval mode) while training the weights")
+    ap.add_argument("--freeze-bn", action=argparse.BooleanOptionalAction, default=None, help="keep BatchNorm statistics fixed (layers in eval mode) while training the weights (s-era default: True)")
     ap.add_argument("--bn-momentum", type=float, default=None, help="BatchNorm EMA momentum during training when --freeze-bn is off (default None = unchanged PyTorch default 0.1)")
     ap.add_argument("--norm", choices=["bn", "fixup", "fixscale", "onenorm"], default=None,
-                    help="normalization (KataGo's kinds; see minions_steps_learner.NORM); default: the --t1/--init checkpoint's, else bn")
-    ap.add_argument("--gpool", action="store_true", help="global pooling bias in every residual block (trunk and tier 2; zero-initialized, so older checkpoints load as they were); on automatically for checkpoints that have it")
-    ap.add_argument("--gpool-se", action="store_true", help="zero-init multiplicative SE gate y * (1 + tanh(se(pool))) beside additive gp in ResBlock (PosNet & T2Net); auto-detected on resume")
+                    help="normalization (KataGo's kinds; see minions_steps_learner.NORM); s-era default: bn")
+    ap.add_argument("--gpool", action=argparse.BooleanOptionalAction, default=None, help="global pooling bias in every residual block (trunk and tier 2; zero-initialized, so older checkpoints load as they were); s-era default: True")
+    ap.add_argument("--gpool-se", action=argparse.BooleanOptionalAction, default=None, help="zero-init multiplicative SE gate y * (1 + tanh(se(pool))) beside additive gp in ResBlock (PosNet & T2Net); s-era default: True")
     ap.add_argument("--hex-planes", action="store_true", help="bake 3 static canonical hex-geometry planes (deg/6, (x+y)/(2N-2), |x-y|/(N-1)) into PosNet.inputs (3 new stem channels zero-init on warm-start)")
     ap.add_argument("--vhead-res", action="store_true", help="zero-init residual Conv3x3Pool branch added to T2Net vconv+vfc scalar values (exact 0.0 step-0 diff)")
-    ap.add_argument("--kid-move-gather", action="store_true", help="zero-init 16d Q(src).K(dst) bilinear gather over static MOVE_DEST[CELLS, 37] added to move prior & value logits")
+    ap.add_argument("--kid-move-gather", action=argparse.BooleanOptionalAction, default=None, help="zero-init 16d Q(src).K(dst) bilinear gather over static MOVE_DEST[CELLS, 37] added to move prior & value logits (s-era default: True)")
     ap.add_argument("--kid-adv", action="store_true", help="anchor T2Net kid value logits as vlog = sv[:, 0].detach() + delta_kid (detached so child-value grads do not flood v1)")
     ap.add_argument("--t1-rich-head", action="store_true", help="use Conv3x3Pool-style RichValueHead on PosNet (with --t1-trunk) instead of 1x1 ReLU ValueHead")
     ap.add_argument("--pos-tf", type=int, default=0, help="append K zero-init HexBiasTfBlock(ch, heads=4) blocks to PosNet ONLY (static learned relative hex-distance bias)")
     ap.add_argument("--distill-t1", default="", help="frozen teacher net dir (net.pt, t2.pt, meta.json): blend teacher v1 targets into t1 loss via --distill-weight")
     ap.add_argument("--distill-weight", type=float, default=0.5, help="blend weight in [0, 1] on --distill-t1 teacher v1 targets (default 0.5)")
     ap.add_argument("--bn-recal-sub", default="", help="the BatchNorm re-estimate's tier-2 batches from these record dirs (e.g. t2b: lattice nodes self-play search expanded) instead of the training records")
-    ap.add_argument("--bn-recal", type=int, default=200, help="re-estimate BatchNorm statistics exactly over this many batches after training (0 = keep the moving estimate)")
+    ap.add_argument("--bn-recal", type=int, default=None, help="re-estimate BatchNorm statistics exactly over this many batches after training (0 = keep the moving estimate; default 200; passing >0 explicitly without --freeze-bn disables preset --freeze-bn)")
     ap.add_argument("--prior-weight", type=float, default=1.0)
     ap.add_argument("--t1-from-t2", action="store_true", help="no separate tier-1 value: tier 1 is the tier-2 head's node value at the lattice root (turn records train it there)")
     ap.add_argument("--value-prior-tau", type=float, default=0.0, help="export with value-based search priors at this temperature (lattice.json); the prior head is then unused")
-    ap.add_argument("--lview", action="store_true", help="lattice-view records (lview.rs): per-kind output slots, a position-value output (tier 1 reads it) and an energy output trained on t1e/ groups")
-    ap.add_argument("--lview-v2", action="store_true", help="lattice-view v2 encoding (plane 24 spawn-skip, stage/net-worth/necro-escape/gy scalars); auto-preserved whenever input checkpoint meta.json/lattice.json has lview_v2: true")
+    ap.add_argument("--lview", action=argparse.BooleanOptionalAction, default=None, help="lattice-view records (lview.rs): per-kind output slots, a position-value output (tier 1 reads it) and an energy output trained on t1e/ groups (s-era default: True)")
+    ap.add_argument("--lview-v2", action=argparse.BooleanOptionalAction, default=None, help="lattice-view v2 encoding (plane 24 spawn-skip, stage/net-worth/necro-escape/gy scalars); s-era default: True")
     ap.add_argument("--n-scalars", type=int, choices=VALID_N_SCALARS, default=None, help="input scalar count (16 legacy or 22 multi-point; default: infer from --t1/--init/--average, defaulting to 16 on legacy checkpoints, or 22 from scratch)")
     ap.add_argument("--lv-slots", type=int, choices=VALID_LV_SLOTS, default=None, help="lview kid slot count (46 legacy or 47 with LV_EXILE_SLOT=46; default: infer from --init/--average, defaulting to 46 on legacy checkpoints, or 47 from scratch)")
-    ap.add_argument("--outcome-weight", type=float, default=0.0, help="blend weight in [0, 1] on real game outcome loss for t1 records stamped with stepsp::outcome_code at offset 14 (bits 0-1: 1=loss 0.0, 2=draw 0.5, 3=win 1.0; 0=unknown/legacy uses search target only)")
-    ap.add_argument("--outcome-weight-min", type=float, default=None, help="opt-in depth-ramped outcome weight at turn 0 (requires --outcome-weight-max; linear in clamp(turn / 29, 0, 1); default None = legacy scalar --outcome-weight)")
-    ap.add_argument("--outcome-weight-max", type=float, default=None, help="opt-in depth-ramped outcome weight at turn >= 29 (requires --outcome-weight-min; linear in clamp(turn / 29, 0, 1); default None = legacy scalar --outcome-weight)")
-    ap.add_argument("--outcome-discount", action="store_true", help="discount --outcome-weight targets to exact steps.rs terminal_value scale (DEPTH_LAMBDA=0.5, MAX_TURNS=30) using rec['turn'] + (outcome >> 2); default False keeps raw {0, 0.5, 1} parity")
+    ap.add_argument("--outcome-weight", type=float, default=None, help="blend weight in [0, 1] on real game outcome loss for t1 records stamped with stepsp::outcome_code at offset 14 (s-era default: 0.2; legacy: 0.0)")
+    ap.add_argument("--outcome-weight-min", type=float, default=None, help="opt-in depth-ramped outcome weight at turn 0 (requires --outcome-weight-max; linear in clamp(turn / 29, 0, 1); default None = scalar --outcome-weight)")
+    ap.add_argument("--outcome-weight-max", type=float, default=None, help="opt-in depth-ramped outcome weight at turn >= 29 (requires --outcome-weight-min; linear in clamp(turn / 29, 0, 1); default None = scalar --outcome-weight)")
+    ap.add_argument("--outcome-discount", action=argparse.BooleanOptionalAction, default=None, help="discount --outcome-weight targets to exact steps.rs terminal_value scale (DEPTH_LAMBDA=0.5, MAX_TURNS=30) using rec['turn'] + (outcome >> 2); s-era default: True")
     ap.add_argument("--t1-trunk", action="store_true", help="tier 1 is the trunk's own value head, trained on the tier-1 targets alone (not the tier-2 node value, whose rooted records carry best-completion targets); overrides --t1-node / --lview's position value for export")
-    ap.add_argument("--t1-node", action="store_true", help="--lview: export tier 1 as the node value at the root (as --t1-from-t2) instead of the position-value output")
+    ap.add_argument("--t1-node", action=argparse.BooleanOptionalAction, default=None, help="--lview: export tier 1 as the node value at the root (as --t1-from-t2) instead of the position-value output (s-era default: True)")
     ap.add_argument("--t1-int8", action="store_true", help="opt-in INT8 Q/DQ (opset 17) on PosNetArb 128->128 3x3 ResBlock convs in tier1.onnx (calibrated at 99.99%% percentile on 512 real arb24 T1 positions; writes t1_int8: true to lattice.json; default off)")
-    ap.add_argument("--t1-split-world", action="store_true", help="split Spell-Era Tier 1 into public-only PosNetArb trunk (tier1_board.onnx, no rspell) + shared-T2 per-world hand head (tier1_world_head.onnx); requires --arb-roster, spells_enabled, and not --t1-trunk")
+    ap.add_argument("--t1-split-world", action=argparse.BooleanOptionalAction, default=None, help="split Spell-Era Tier 1 into public-only PosNetArb trunk (tier1_board.onnx, no rspell) + shared-T2 per-world hand head (tier1_world_head.onnx); s-era default: True (when spells_enabled and not --t1-trunk)")
     ap.add_argument("--t1-split-global", action="store_true", help="split global scalars out of PosNetArb stem (canonical mu_glob + board_nw_diff) with in-graph PostCacheFiLM (global_scal[B,8], ctx_128[B,128]) and embedded FP32 w_scal_global in tier1_world_head.onnx")
     ap.add_argument("--distill-teacher", default="", help="frozen teacher checkpoint dir (e.g. nets/gens114) for Phase-0 --t1-split-global offline distillation (frozen BN, shift-invariant centered energy + pairwise ranking)")
     ap.add_argument("--distill-cf", action="store_true", help="enable physically consistent paired counterfactual (money, scores, turns) Phase-0 distillation against --distill-teacher")
@@ -11807,60 +11916,60 @@ def main():
     ap.add_argument("--generaling", action="store_true", help="train Engine 1 (gen_core.onnx) + Engine 2 (board_ebm.onnx) on MLG1/MLG2/MLBD chunks with game_id-disjoint holdout")
     ap.add_argument("--gen-init", default="", help="path to gen.pt (GeneralingBundle weights); auto-discovered beside --init/--t1 when omitted")
     ap.add_argument("--teacher", help="an old-view lattice net dir (net.pt, t2.pt, meta.json): tier-2 targets are its outputs on the same nodes (records need --teacher-view .old files); the position value learns its tier-1 value")
-    ap.add_argument("--energy-weight", type=float, default=1.0)
+    ap.add_argument("--energy-weight", type=float, default=None, help="energy loss weight (s-era default: 0.2; legacy: 1.0)")
     ap.add_argument("--energy-arch", choices=("orig", "conv3x3_pool"), default=None,
-                    help="T2Net.ehead architecture (default: --init dir's meta.json energy_arch, else orig)")
-    ap.add_argument("--energy-target", choices=["visits", "visits1", "smooth", "value", "cq", "boltz_ver_neg", "pairwise_ver"], default="visits",
-                    help="energy targets over a turn start's tier-1 children: visit shares (visits1: without each child's first visit), softmax(value / --energy-tau), completed-Q (Gumbel), boltz_ver_neg (verified n>=2 + up to 48 bad n<2 negatives), or pairwise_ver (verified-vs-verified + verified-vs-bad-unverified logistic ranking)")
-    ap.add_argument("--energy-tau", type=float, default=0.02)
-    ap.add_argument("--energy-batch", type=int, default=64, help="energy groups per step")
-    ap.add_argument("--energy-chunk-kids", type=int, default=2048, help="tier 2 runs the energy batch in chunks of whole groups with at most this many children, back-propagating each (same loss; bounds VRAM; 0 = one pass)")
-    ap.add_argument("--energy-min-group-visits", type=int, default=0, help="train and report energy only on groups whose children's visits total at least this (e.g. 800: searched roots only)")
+                    help="T2Net.ehead architecture (s-era default: conv3x3_pool; preserves checkpoint arch when omitted with --init)")
+    ap.add_argument("--energy-target", choices=["visits", "visits1", "smooth", "value", "cq", "boltz_ver_neg", "pairwise_ver"], default=None,
+                    help="energy targets over a turn start's tier-1 children (s-era default: pairwise_ver; legacy: visits)")
+    ap.add_argument("--energy-tau", type=float, default=None, help="energy target temperature (s-era default: 0.05; legacy: 0.02)")
+    ap.add_argument("--energy-batch", type=int, default=None, help="energy groups per step (s-era default: 128; legacy: 64)")
+    ap.add_argument("--energy-chunk-kids", type=int, default=None, help="tier 2 runs the energy batch in chunks of whole groups with at most this many children (s-era default: 4096; legacy: 2048; 0 = one pass)")
+    ap.add_argument("--energy-min-group-visits", type=int, default=None, help="train and report energy only on groups whose children's visits total at least this (s-era default: 150; legacy: 0)")
     ap.add_argument("--energy-only", action="store_true", help="train the energy head (T2Net.ehead) alone, on the energy loss, with trunk/body frozen (ehead's own BatchNorm trains and re-calibrates before save; the other outputs stay exactly as they were); steps = --epochs passes over the energy groups")
-    ap.add_argument("--energy-detach", action="store_true", help="detach trunk and T2Net block features before T2Net.ehead during energy_loss (zero energy gradient into PosNet/T2Net body and zero body backward compute)")
-    ap.add_argument("--energy-max-gens", type=int, default=0, help="load t1e/ energy data only from the newest K --data dirs (0 = all dirs; t1/t2 still use all --data dirs)")
-    ap.add_argument("--energy-strat-top", type=int, default=0, help="pairwise_ver: when > 0 and >96 verified kids, keep top min(K,96) by descending visits (deterministic index tie-break) + uniform random remainder up to 96 (0 = legacy uniform)")
-    ap.add_argument("--energy-pair-rel", action="store_true", help="pairwise_ver: weight each valid pair (a, b) by dq / sqrt(tau2(n_a) + tau2(n_b) + 0.04^2) where tau2(n) = 0.032 / max(n-1, 1)^0.53")
-    ap.add_argument("--energy-within-fate-weight", type=float, default=0.0, help="pairwise_ver: blend weight w in [0, 1] on within-Fate pairs (exact lview planes 13..16) with dq > --energy-within-fate-dq: (1-w)*loss_all + w*loss_within_fate (0 = legacy)")
-    ap.add_argument("--energy-within-fate-dq", type=float, default=0.006, help="pairwise_ver: minimum dq threshold for within-Fate pairs when --energy-within-fate-weight > 0 (default 0.006)")
-    ap.add_argument("--energy-wf-min-visits", type=int, default=0, help="pairwise_ver: require min(n_i, n_j) >= K visits on within-Fate pairs when --energy-within-fate-weight > 0 (0 = off / legacy)")
+    ap.add_argument("--energy-detach", action=argparse.BooleanOptionalAction, default=None, help="detach trunk and T2Net block features before T2Net.ehead during energy_loss (s-era default: True)")
+    ap.add_argument("--energy-max-gens", type=int, default=None, help="load t1e/ energy data only from the newest K --data dirs (s-era default: 4; 0 = all dirs)")
+    ap.add_argument("--energy-strat-top", type=int, default=None, help="pairwise_ver: when > 0 and >96 verified kids, keep top min(K,96) by descending visits + uniform random remainder up to 96 (s-era default: 32; 0 = legacy uniform)")
+    ap.add_argument("--energy-pair-rel", action=argparse.BooleanOptionalAction, default=None, help="pairwise_ver: weight each valid pair (a, b) by dq / sqrt(tau2(n_a) + tau2(n_b) + 0.04^2) (s-era default: True)")
+    ap.add_argument("--energy-within-fate-weight", type=float, default=None, help="pairwise_ver: blend weight w in [0, 1] on within-Fate pairs with dq > --energy-within-fate-dq (s-era default: 0.1; legacy: 0.0)")
+    ap.add_argument("--energy-within-fate-dq", type=float, default=None, help="pairwise_ver: minimum dq threshold for within-Fate pairs when --energy-within-fate-weight > 0 (s-era default: 0.015; legacy: 0.006)")
+    ap.add_argument("--energy-wf-min-visits", type=int, default=None, help="pairwise_ver: require min(n_i, n_j) >= K visits on within-Fate pairs when --energy-within-fate-weight > 0 (s-era default: 4; legacy: 0)")
     ap.add_argument("--energy-v0-distill-weight", type=float, default=0.0, help="additive listwise KL(softmax(sv / --energy-v0-tau) || softmax(e)) distillation weight on all n==1 kids with finite sv per t1e group (0 = off / legacy)")
     ap.add_argument("--energy-v0-tau", type=float, default=0.05, help="temperature for --energy-v0-distill-weight target softmax(sv / tau) (default 0.05)")
     ap.add_argument("--energy-l2", type=float, default=0.0, help="L2 regularization weight W * e_ver.pow(2).mean() inside energy_loss (0 = off)")
-    ap.add_argument("--energy-var-l2", type=float, default=0.0, help="pairwise_ver: shift-invariant within-group centered variance penalty W * ((e_ver - e_ver_mean)^2).mean() anchoring e_sd without fighting arbitrary DC logit offset (0 = off / legacy)")
+    ap.add_argument("--energy-var-l2", type=float, default=None, help="pairwise_ver: shift-invariant within-group centered variance penalty W * ((e_ver - e_ver_mean)^2).mean() anchoring e_sd (s-era default: 5e-3; legacy: 0.0)")
     ap.add_argument("--energy-bn-recal", type=int, default=100, help="cumulative BatchNorm re-estimate batches for t2.ehead alone when --energy-only or fresh ehead under --freeze-bn (0 = off)")
     ap.add_argument("--energy-recal-kids", type=int, default=0, help="the same for the BatchNorm re-estimate (no gradients; 0 = one pass)")
     ap.add_argument("--energy-recal-batch", type=int, default=0,
                     help="energy groups per BatchNorm re-estimate pass (0 = --energy-batch); large-tree groups (~700 children) need fewer")
     ap.add_argument("--t1-min-visits", type=int, default=0, help="train tier 1 only on value targets searched at least this deep (the holdout keeps them all)")
-    ap.add_argument("--t1-int-min-visits", type=int, default=0, help="drop outcome==0 interior T1 records with visits < K at load time (0 = off / legacy; fixed holdout unaffected)")
-    ap.add_argument("--t1-visit-n0", type=float, default=0.0, help="when > 0, weight per-sample t1 loss by mean-normalized w = n / (n + n0) using t1 record visits (0 = off)")
+    ap.add_argument("--t1-int-min-visits", type=int, default=None, help="drop outcome==0 interior T1 records with visits < K at load time (s-era default: 16; legacy: 0)")
+    ap.add_argument("--t1-visit-n0", type=float, default=None, help="when > 0, weight per-sample t1 loss by mean-normalized w = n / (n + n0) using t1 record visits (s-era default: 16.0; legacy: 0.0)")
     ap.add_argument("--node-visit-n0", type=float, default=0.0, help="when > 0, weight per-sample t2_node loss by mean-normalized w = n / (n + n0) using t2 root visits (0 = off)")
     ap.add_argument("--t1-root-visits", type=int, default=600, help="holdout also reports tier 1 on targets at least this deep (searched roots)")
     ap.add_argument("--min-cell-support", type=int, default=1, help="prior targets only for cells where at least this many kids have visits")
-    ap.add_argument("--t2-per-record-norm", action="store_true", help="normalize T2 l_prior per active record (mean over active cells of each record, then mean over active records) and l_val per record (mean over valid kids of each record, then mean over active records)")
-    ap.add_argument("--t2-stage-weights", default="", help="comma-separated Fates,Moves,Spawns loss weights applied per record in l_prior, l_val, and l_node (e.g. '1.5,1.5,0.5'; empty = uniform 1,1,1)")
+    ap.add_argument("--t2-per-record-norm", action=argparse.BooleanOptionalAction, default=None, help="normalize T2 l_prior and l_val per active record (s-era default: True)")
+    ap.add_argument("--t2-stage-weights", default=None, help="comma-separated Fates,Moves,Spawns loss weights applied per record in l_prior, l_val, and l_node (s-era default: '1.0,1.0,1.0')")
     ap.add_argument("--t2-stage-tau", default="0,0,0,0,0,0,0,0", help="8 comma-separated policy target re-tempering taus for stages 0..7 (recomputed from stored tau=0.02 weights in FP32 log-space, strictly gated on sub=='t2' & sink==1 & tau_s>0; default all zeros = disabled)")
     ap.add_argument("--value-weight", type=float, default=1.0, help="tier-2 child and node values")
-    ap.add_argument("--value-loss", choices=("bce", "mse"), default="mse", help="loss on every soft value target (tier-2 kid and node values, tier 1, teachers); mse is scaled by --mse-scale (see vloss); the CDF head stays BCE")
+    ap.add_argument("--value-loss", choices=("bce", "mse"), default=None, help="loss on every soft value target (s-era default: mse)")
     ap.add_argument("--mse-scale", type=float, default=2.5)
     ap.add_argument("--freeze-trunk", action="store_true", help="train tier 2 only, on a fixed tier 1")
     ap.add_argument("--t2-detach", action="store_true", help="tier-2 losses do not train the shared trunk (tier 1 learns from its own targets only)")
     ap.add_argument("--all-visit-targets", action="store_true", help="also train values on older records, whose values averaged every visit")
     ap.add_argument("--anchor", type=float, default=0.0, help="blend the trained weights toward the starting ones: w = a * w0 + (1 - a) * w")
-    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--lr", type=float, default=None, help="learning rate (s-era default: 1.5e-4; legacy: 1e-3)")
     ap.add_argument("--wd", type=float, default=1e-4)
     ap.add_argument("--opt-init", default="", help="path to previous gen's opt.pt to warm-start AdamW state when compatible (auto-resets cleanly on arch/config/BN-refold mismatch or missing file)")
-    ap.add_argument("--opt-warm-schedule", choices=("cosine", "constant", "onecycle"), default="cosine",
-                    help="LR schedule when warm --opt-init state loads: cosine (smooth 15%% 0.50->0.70*lr + 85%% cosine->0.30*lr, mean~0.515*lr), constant (flat 0.50*lr), or onecycle (pct_start=0.20)")
-    ap.add_argument("--adam-no-decay-1d", action="store_true", help="split AdamW param groups so 1D/0D params (BN weights/biases, biases) use weight_decay=0.0 while ndim>=2 weights use --wd")
-    ap.add_argument("--swa-start", type=float, default=0.0, help="when in (0, 1), uniformly average trainable model weights over steps int(F*steps)..steps and swap in before BN recal / holdout / export (0 = off; zero theta_init weight)")
+    ap.add_argument("--opt-warm-schedule", choices=("cosine", "constant", "onecycle"), default=None,
+                    help="LR schedule when warm --opt-init state loads (s-era default: cosine)")
+    ap.add_argument("--adam-no-decay-1d", action=argparse.BooleanOptionalAction, default=None, help="split AdamW param groups so 1D/0D params use weight_decay=0.0 while ndim>=2 weights use --wd (s-era default: True)")
+    ap.add_argument("--swa-start", type=float, default=None, help="when in (0, 1), uniformly average trainable model weights over steps int(F*steps)..steps (s-era default: 0.5; legacy: 0.0)")
     ap.add_argument("--ema-decay", type=float, default=0.0, help="when in (0, 1), bias-corrected EMA ema/(1-D^k) starting at step 1 (zero theta_init weight), swapped in before BN recal / holdout / export (0 = off; mutually exclusive with --swa-start)")
     ap.add_argument("--grad-clip", type=float, default=0.0, help="when > 0, clip global gradient norm per logical param group to this value before opt.step (0 = off)")
     ap.add_argument("--sh4-clamp", type=float, default=8.0, help="clamp argument of sinh in sh4_g to [-C, +C] (default 8.0 = legacy exact)")
     ap.add_argument("--holdout-every", type=int, default=20)
-    ap.add_argument("--hash-holdout", action="store_true", help="assign holdout membership deterministically via CRC32 of canonical board-state bytes (sorted active[:n_active] + scalars) across t2, t1, and t1e (zero duplicate position leakage, sliding-window invariant; default False = legacy idx % holdout_every == 0)")
-    ap.add_argument("--holdout-energy-max", type=int, default=0, help="cap held-out energy groups evaluated in holdout() via uniform strided subsample across gens (0 = all held-out energy groups)")
+    ap.add_argument("--hash-holdout", action=argparse.BooleanOptionalAction, default=None, help="assign holdout membership deterministically via CRC32 of canonical board-state bytes across t2, t1, and t1e (s-era default: True)")
+    ap.add_argument("--holdout-energy-max", type=int, default=None, help="cap held-out energy groups evaluated in holdout() via uniform strided subsample across gens (s-era default: 512; 0 = all)")
     ap.add_argument("--skip-holdout-before", action="store_true", help="skip the initial holdout() evaluation before training (saves ~10-25s/gen; holdout_before is recorded as null in meta.json)")
     ap.add_argument("--fixed-holdout-dir", default=None, help="frozen never-trained data dir (with t1/, t2/, optional t1e/) evaluated after training without training on it; prints 'fixed_holdout after: <json>'")
     ap.add_argument("--export-only", action="store_true", help="export --t1/--init (or random weights) to --out")
@@ -11899,7 +12008,49 @@ def main():
     ap.add_argument("--amp", choices=("auto", "bf16", "fp16", "off"), default="auto",
                     help="mixed precision on CUDA (auto: bf16 when supported else fp16; off on CPU); losses, holdout, and ONNX export stay fp32")
     ap.add_argument("--vram-frac", type=float, default=0.7, help="cap on this process's share of GPU memory (1 = none); a full 8 GB card preceded two host crashes. 0.75 let the caching allocator hold ~4.4 GB beside 3 matches (7.9 GB total, 2026-10-14). Peak allocated grows with children per energy group: 2.8 GB at 18/group (c4 widening), 3.77 GB at 36/group (c16; 0.45 OOMed), 4.46 GB at 49/group (gen 960, with expandable segments; it OOMed at 0.6 without them). Self-play waits for training and no new match chunk starts during it, so the card holds the learner plus at most one running match")
-    args = ap.parse_args()
+    return ap
+
+
+def parse_learner_args(argv=None):
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    if args.preset is None:
+        is_s_era_invocation = bool(
+            args.arb_roster and (args.spells_enabled or args.t1_split_global or args.generaling)
+        )
+        args.preset = "s-era" if is_s_era_invocation else "legacy"
+    explicit = {k for k in S_ERA_LEARN_DEFAULTS if getattr(args, k) is not None}
+    explicit_bn_recal = args.bn_recal is not None
+    if args.bn_recal is None:
+        args.bn_recal = 200
+    defaults = S_ERA_LEARN_DEFAULTS if args.preset == "s-era" else LEGACY_LEARN_DEFAULTS
+    for k, v in defaults.items():
+        if getattr(args, k) is None:
+            setattr(args, k, v)
+    # Under s-era, when loading an existing checkpoint without explicit --norm, keep norm=None so
+    # norm_of(...) auto-detects the checkpoint's normalization (e.g. fixup vs bn).
+    if args.preset == "s-era" and "norm" not in explicit and (args.init or args.t1 or args.average):
+        args.norm = None
+    # When --bn-recal (> 0) or --bn-momentum is explicitly passed without explicit --freeze-bn,
+    # auto-disable preset freeze_bn so explicit BN recalibration / momentum takes effect.
+    if "freeze_bn" not in explicit and (
+        (explicit_bn_recal and args.bn_recal > 0) or (args.bn_momentum is not None)
+    ):
+        args.freeze_bn = False
+    # If --ema-decay > 0 was requested without explicit --swa-start, disable preset SWA cleanly.
+    if args.ema_decay > 0.0 and "swa_start" not in explicit:
+        args.swa_start = 0.0
+    # Phase-0 offline distillation (--distill-teacher) uses teacher-energy scaling calibrated at energy_weight=1.0
+    # unless explicitly overridden on CLI.
+    if args.distill_teacher and "energy_weight" not in explicit:
+        args.energy_weight = 1.0
+    args._explicit_cli_flags = frozenset(explicit)
+    return args
+
+
+def main():
+    args = parse_learner_args()
+    print(f"learner preset: {args.preset}", flush=True)
     if not (0.0 <= args.outcome_weight <= 1.0):
         sys.exit(f"--outcome-weight must be in [0, 1], got {args.outcome_weight}")
     if (args.outcome_weight_min is None) != (args.outcome_weight_max is None):
@@ -12048,11 +12199,12 @@ def main():
             hex_planes, t1_rich_head, pos_tf, vhead_res, kid_move_gather, kid_adv,
             t2_stage_weights, use_ow_ramp, t2_stage_tau=t2_stage_tau,
         )
+    explicit = getattr(args, "_explicit_cli_flags", frozenset())
     if t2_stage_tau is not None:
         sys.exit("--t2-stage-tau requires --arb-roster")
     if args.t1_int8:
         sys.exit("--t1-int8 requires --arb-roster")
-    if args.t1_split_world:
+    if args.t1_split_world and "t1_split_world" in explicit:
         sys.exit("--t1-split-world requires --arb-roster")
     if args.t1_split_global or args.distill_teacher or args.generaling:
         sys.exit("--t1-split-global / --distill-teacher / --generaling require --arb-roster")
@@ -12104,7 +12256,13 @@ def main():
     trunk = Trunk(net1, update_unused_head_bn=not args.t1_trunk).to(dev)
     c_trunk = net1.stem[0].out_channels
     ch, blocks, heads = parse_arch(args.arch)
-    energy_arch = args.energy_arch or energy_arch_of(args.init or avg_last_t2)
+    ckpt_t2_ref = args.init or avg_last_t2
+    if "energy_arch" in explicit:
+        energy_arch = args.energy_arch or energy_arch_of(ckpt_t2_ref)
+    elif ckpt_t2_ref:
+        energy_arch = energy_arch_of(ckpt_t2_ref)
+    else:
+        energy_arch = args.energy_arch or "orig"
     if args.lview and energy_arch != "orig":
         print(f"energy_arch: {energy_arch}")
     t2 = T2Net(

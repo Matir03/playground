@@ -570,6 +570,7 @@ class TestSpellsNN(unittest.TestCase):
                 "--lr", "1.5e-4", "--wd", "1e-4",
                 "--epochs", "1", "--batch", "8", "--t1-batch", "8", "--energy-batch", "4",
                 "--bn-recal", "2", "--energy-bn-recal", "2", "--holdout-every", "4",
+                "--no-hash-holdout", "--energy-min-group-visits", "0",
                 "--out", out_dir,
             ]
             env = os.environ.copy()
@@ -1178,6 +1179,7 @@ class TestSpellsNN(unittest.TestCase):
                 "--lr", "1.5e-4", "--wd", "1e-4",
                 "--epochs", "1", "--batch", "8", "--t1-batch", "8", "--energy-batch", "4",
                 "--bn-recal", "2", "--energy-bn-recal", "2", "--holdout-every", "4",
+                "--no-hash-holdout", "--energy-min-group-visits", "0",
                 "--out", out_dir,
             ]
             env = os.environ.copy()

@@ -5,7 +5,11 @@
 #
 # Production invariants:
 # - `choom -n 0` OOM guard, `LATTICE_STATIC_TRT=1`, `--cuda-graph`, isolated `TMPDIR`, `flock`
-# - `T1_MIN_VISITS=16`, `--energy-var-l2 5e-3`, `--t1-split-global`, `--generaling`
+# - Canonical `s*`-era (`board10_spells` `aab0502`) defaults baked into BOTH Rust
+#   (`T1Params::s_era_default()`, `GenConfig::s_era_default()`, bare `lattice-match` specs) and
+#   Python (`S_ERA_LEARN_DEFAULTS` via `--preset s-era`: `pairwise_ver`, `energy_detach`,
+#   `energy_weight=0.2`, `energy_var_l2=5e-3`, `within_fate`, `outcome_weight=0.2`, `swa_start=0.5`,
+#   `freeze_bn`, `t2_per_record_norm`, `adam_no_decay_1d`, `opt_warm_schedule=cosine`, etc.)
 # - Permanent `game_id: u64`-disjoint `fixed_holdout`
 # - Automatic `g1, g2, ...` promotion gates via `lattice-match --generaling` (vs champion &
 #   vs `--greedy-techline-b` Phase-1.0 baseline)
@@ -62,25 +66,17 @@ export STEPS_PLAN_VERIFY_DEEP=${STEPS_PLAN_VERIFY_DEEP:-1}
 export OOM_ADJ=${OOM_ADJ:-0}
 export TMPDIR="${TMPDIR:-$D/tmp}"
 
-# Generaling + Multi-Board parameters
+# Generaling + Multi-Board parameters (Rust `s*`-era defaults handle T1Params/ROOTED/spells search)
 export SPELLS_WAVE=${SPELLS_WAVE:-6}
 export SPELLS_DET_K=${SPELLS_DET_K:-4}
 export SPELLS_SP_DET_K=${SPELLS_SP_DET_K:-4}
-export SPELLS_C_CH1=${SPELLS_C_CH1:-2.0}
-export SPELLS_ALPHA_CH1=${SPELLS_ALPHA_CH1:-0.5}
-export SPELLS_C_CH=${SPELLS_C_CH:-1.0}
-export SPELLS_ALPHA_CH=${SPELLS_ALPHA_CH:-0.5}
-export SPELLS_CHANCE_MERGE=${SPELLS_CHANCE_MERGE:-1}
-export SPELL_SETTLE_MUTANT=${SPELL_SETTLE_MUTANT:-1}
-export SPELL_TAIL_BYPASS_CAP=${SPELL_TAIL_BYPASS_CAP:-2}
-export SPELL_ANY_MUTANT=${SPELL_ANY_MUTANT:-1}
 export NUM_BOARDS=${NUM_BOARDS:-1}
 export EV_MODE=${EV_MODE:-comonotone}
 export PLY3_EBM=${PLY3_EBM:-0}
 export POINTS_TO_WIN=${POINTS_TO_WIN:-1}
 export TURN_CAP=${TURN_CAP:-50}
 
-# Self-play & training hyperparameters (exact board10_spells T1Params parity)
+# Self-play & training hyperparameters (inheriting canonical s*-era defaults from Rust & Python)
 export WORKERS=${WORKERS:-8}
 export GAMES_PER_WORKER=${GAMES_PER_WORKER:-8}
 export N1=${N1:-200}
@@ -88,42 +84,12 @@ export INFLIGHT=${INFLIGHT:-16}
 export TARGET_T1=${TARGET_T1:-2400}
 export GEN_SECS=${GEN_SECS:-0}
 export T1_MIN_VISITS=${T1_MIN_VISITS:-16}
-export T2_BACKFILL=${T2_BACKFILL:-0}
-export T2_CACHE_MB=${T2_CACHE_MB:-1024}
-export ROOTED_PER_T1=${ROOTED_PER_T1:-3}
-export ROOTED_MIN=${ROOTED_MIN:-10}
-export ROOTED_SKIP_FORCED=${ROOTED_SKIP_FORCED:-1}
-export ROOTED_MIN_FATES=${ROOTED_MIN_FATES:-12}
-export ROOTED_MIN_MOVES=${ROOTED_MIN_MOVES:-8}
-export ROOTED_MIN_SPAWNS=${ROOTED_MIN_SPAWNS:-6}
-export ROOTED_CAP_FATES=${ROOTED_CAP_FATES:-384}
-export ROOTED_CAP_MOVES=${ROOTED_CAP_MOVES:-512}
-export ROOTED_CAP_SPAWNS=${ROOTED_CAP_SPAWNS:-640}
-export ROOTED_NODES_MAX=${ROOTED_NODES_MAX:-10240}
-export ROOTED_SPAWN_DEBIAS=${ROOTED_SPAWN_DEBIAS:-1}
-export ROOTED_STAGE_BALANCE=${ROOTED_STAGE_BALANCE:-1}
-export ROOTED_PRIOR_FLOOR=${ROOTED_PRIOR_FLOOR:-0.02}
-export ROOTED_CAP_ROTATE=${ROOTED_CAP_ROTATE:-1}
-export ROOTED_N=${ROOTED_N:-0}
-export ROOTED_BUDGET=${ROOTED_BUDGET:-10240}
-export ROOTED_SEARCH_MAX_SECS=${ROOTED_SEARCH_MAX_SECS:-20}
-export ROOTED_INFLIGHT=${ROOTED_INFLIGHT:-24}
-export ROOTED_DET_K=${ROOTED_DET_K:-0}
-export ROOTED_EXCLUDE_ED=${ROOTED_EXCLUDE_ED:-0}
-export T1_CS_PLY2_EB=${T1_CS_PLY2_EB:-0}
-export T1_CS_EB_N0=${T1_CS_EB_N0:-8.0}
-export T1_ED_TO_T2=${T1_ED_TO_T2:-1}
-export PW_C=${PW_C:-16}
-export PW_ALPHA=${PW_ALPHA:-0.5}
-export C1=${C1:-1.0}
-export VPRIOR=${VPRIOR:-100}
-export BACKUP_P=${BACKUP_P:-16}
-export ENERGY_MIN_VISITS=${ENERGY_MIN_VISITS:-0}
-export ENERGY_VAR_L2=${ENERGY_VAR_L2:-5e-3}
+export LEARN_PRESET=${LEARN_PRESET:-s-era}
+export ENERGY_MIN_GROUP_VISITS=${ENERGY_MIN_GROUP_VISITS:-$((N1 * 3 / 4))}
 export LR=${LR:-1.5e-4}
 export EPOCHS=${EPOCHS:-1.0}
-export T1_BATCH=${T1_BATCH:-256}
-export T2_BATCH=${T2_BATCH:-256}
+export T1_BATCH=${T1_BATCH:-512}
+export T2_BATCH=${T2_BATCH:-512}
 export T1_ARCH=${T1_ARCH:-pos:128x10}
 export T2_ARCH=${T2_ARCH:-48x6}
 export WINDOW=${WINDOW:-12}
@@ -143,185 +109,11 @@ export HOLDOUT_SEED=${HOLDOUT_SEED:-999999}
 export RANDOM_MAP_FRAC=${RANDOM_MAP_FRAC:-1.0}
 export WATER_FRAC=${WATER_FRAC:-1.0}
 
-# Stage-2 T1Params search recipe (exact 1:1 parity with scripts/minions/board10_spells/cycle.sh)
-T2_PRIOR_FLOOR=${T2_PRIOR_FLOOR:-0.02}
-REUSE_P=${REUSE_P:-0.40}
-PW_C_DEEP=${PW_C_DEEP:-4}
-CORE_POOL=${CORE_POOL:-1}
-CORE_POOL_C=${CORE_POOL_C:-2.5}
-CORE_POOL_EW=${CORE_POOL_EW:-0.035}
-CORE_POOL_BURST=${CORE_POOL_BURST:-16}
-CORE_POOL_BURST_SCREEN=${CORE_POOL_BURST_SCREEN:-4}
-CORE_POOL_BURST_MIN_REVISITS=${CORE_POOL_BURST_MIN_REVISITS:-2}
-CORE_POOL_DEEP_MIN=${CORE_POOL_DEEP_MIN:-48}
-CORE_POOL_BURST_CAP=${CORE_POOL_BURST_CAP:-0.5}
-EARLY_WIDEN_STOP=${EARLY_WIDEN_STOP:-1}
-CORE_THOMPSON=${CORE_THOMPSON:-1}
-TS_A=${TS_A:-0.0008}
-TS_B=${TS_B:-0.0001}
-VAR_PRIORS_SKIP_INHERIT=${VAR_PRIORS_SKIP_INHERIT:-1}
-ENERGY_1N=${ENERGY_1N:-0.025}
-ENERGY_1N_CORE=${ENERGY_1N_CORE:-1}
-ENERGY_1N_CORE_STRICT=${ENERGY_1N_CORE_STRICT:-1}
-PLY_DEDUP=${PLY_DEDUP:-1}
-KILL_REUSE_DEAD=${KILL_REUSE_DEAD:-1}
-COMBAT_SPLIT=${COMBAT_SPLIT:-1}
-T2_EXP_CREDIT=${T2_EXP_CREDIT:-1}
-T2_KEEP_TAKEN_RETURNS=${T2_KEEP_TAKEN_RETURNS:-1}
-PRI_DENOM_CAP=${PRI_DENOM_CAP:-256}
-MUTANT_P=${MUTANT_P:-0.5}
-MUTANT_FAST=${MUTANT_FAST:-1}
-MUTANT_GUIDE_TEMP=${MUTANT_GUIDE_TEMP:-1.5}
-MUTANT_P_DEEP=${MUTANT_P_DEEP:-0}
-
-ROOTED_FLAGS="--rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-inflight $ROOTED_INFLIGHT"
-if [ "$ROOTED_SKIP_FORCED" = 1 ]; then ROOTED_FLAGS="$ROOTED_FLAGS --rooted-skip-forced"; fi
-if [ "$ROOTED_MIN_FATES" != 0 ]; then ROOTED_FLAGS="$ROOTED_FLAGS --rooted-min-fates $ROOTED_MIN_FATES"; fi
-if [ "$ROOTED_MIN_MOVES" != 0 ]; then ROOTED_FLAGS="$ROOTED_FLAGS --rooted-min-moves $ROOTED_MIN_MOVES"; fi
-if [ "$ROOTED_MIN_SPAWNS" != 0 ]; then ROOTED_FLAGS="$ROOTED_FLAGS --rooted-min-spawns $ROOTED_MIN_SPAWNS"; fi
-if [ "$ROOTED_CAP_FATES" != 0 ]; then ROOTED_FLAGS="$ROOTED_FLAGS --rooted-cap-fates $ROOTED_CAP_FATES"; fi
-if [ "$ROOTED_CAP_MOVES" != 0 ]; then ROOTED_FLAGS="$ROOTED_FLAGS --rooted-cap-moves $ROOTED_CAP_MOVES"; fi
-if [ "$ROOTED_CAP_SPAWNS" != 0 ]; then ROOTED_FLAGS="$ROOTED_FLAGS --rooted-cap-spawns $ROOTED_CAP_SPAWNS"; fi
-if [ "$ROOTED_NODES_MAX" != 0 ]; then ROOTED_FLAGS="$ROOTED_FLAGS --rooted-nodes-max $ROOTED_NODES_MAX"; fi
-if [ "$ROOTED_SPAWN_DEBIAS" = 1 ]; then ROOTED_FLAGS="$ROOTED_FLAGS --rooted-spawn-debias"; fi
-if [ "$ROOTED_STAGE_BALANCE" = 1 ]; then ROOTED_FLAGS="$ROOTED_FLAGS --rooted-stage-balance"; fi
-if [ -n "${ROOTED_PRIOR_FLOOR:-}" ] && [ "$ROOTED_PRIOR_FLOOR" != "-1" ] && [ "$ROOTED_PRIOR_FLOOR" != "-1.0" ]; then
-  ROOTED_FLAGS="$ROOTED_FLAGS --rooted-prior-floor $ROOTED_PRIOR_FLOOR"
-fi
-if [ "$ROOTED_CAP_ROTATE" = 1 ]; then ROOTED_FLAGS="$ROOTED_FLAGS --rooted-cap-rotate"; fi
-if [ "$ROOTED_SEARCH_MAX_SECS" != 0 ] && [ "$ROOTED_SEARCH_MAX_SECS" != "0.0" ]; then
-  ROOTED_FLAGS="$ROOTED_FLAGS --rooted-search-max-secs $ROOTED_SEARCH_MAX_SECS"
-fi
-if [ "$ROOTED_DET_K" != 0 ]; then ROOTED_FLAGS="$ROOTED_FLAGS --rooted-det-k $ROOTED_DET_K"; fi
-if [ "$ROOTED_EXCLUDE_ED" = 1 ]; then ROOTED_FLAGS="$ROOTED_FLAGS --rooted-exclude-ed"; fi
-if [ "$T1_CS_PLY2_EB" = 1 ]; then ROOTED_FLAGS="$ROOTED_FLAGS --t1-cs-ply2-eb"; fi
-if [ "$T1_ED_TO_T2" = 1 ]; then ROOTED_FLAGS="$ROOTED_FLAGS --t1-ed-to-t2"; fi
-if [ "$T1_CS_PLY2_EB" = 1 ] || [ "$T1_ED_TO_T2" = 1 ]; then
-  ROOTED_FLAGS="$ROOTED_FLAGS --t1-cs-eb-n0 $T1_CS_EB_N0"
-fi
-export ROOTED_FLAGS="${ROOTED_FLAGS_OVERRIDE:-$ROOTED_FLAGS}"
-
-SEARCH_FLAGS_DEFAULT="--pw-c $PW_C --pw-alpha $PW_ALPHA --value-prior-tau $VPRIOR --t2-backfill $T2_BACKFILL --t2-cache-mb $T2_CACHE_MB --energy-min-visits $ENERGY_MIN_VISITS $ROOTED_FLAGS --quick --quick-visited-plain --reuse-p $REUSE_P --reuse-level 2 --t2-take --t2-prior-floor $T2_PRIOR_FLOOR"
-GATE_T1X="bp=${BACKUP_P}+rp=$REUSE_P+rl=2+take=1+t2pf=$T2_PRIOR_FLOOR"
-if [ "$PW_C_DEEP" != 0 ] && [ "$PW_C_DEEP" != "0.0" ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --pw-c-deep $PW_C_DEEP"
-  GATE_T1X="${GATE_T1X}+dc=$PW_C_DEEP"
-fi
-if [ "$CORE_THOMPSON" = 1 ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --core-thompson --ts-a $TS_A --ts-b $TS_B"
-  GATE_T1X="${GATE_T1X}+cth=1+tsa=$TS_A+tsb=$TS_B"
-fi
-if [ "$CORE_POOL" = 1 ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --core-pool --core-pool-c $CORE_POOL_C --core-pool-ew $CORE_POOL_EW"
-  GATE_T1X="${GATE_T1X}+cpool=1+cpcs=$CORE_POOL_C+cpew=$CORE_POOL_EW"
-  if [ "$CORE_POOL_BURST" != 0 ]; then
-    SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --core-pool-burst $CORE_POOL_BURST"
-    GATE_T1X="${GATE_T1X}+cpburst=$CORE_POOL_BURST"
-    if [ "$CORE_POOL_BURST_SCREEN" != 0 ]; then
-      SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --core-pool-burst-screen $CORE_POOL_BURST_SCREEN"
-      GATE_T1X="${GATE_T1X}+cpbscreen=$CORE_POOL_BURST_SCREEN"
-    fi
-    if [ "$CORE_POOL_BURST_MIN_REVISITS" != 0 ]; then
-      SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --core-pool-burst-min-revisits $CORE_POOL_BURST_MIN_REVISITS"
-      GATE_T1X="${GATE_T1X}+cpbmin=$CORE_POOL_BURST_MIN_REVISITS"
-    fi
-  fi
-  if [ "$CORE_POOL_DEEP_MIN" != 0 ]; then
-    SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --core-pool-deep-min $CORE_POOL_DEEP_MIN"
-    GATE_T1X="${GATE_T1X}+cpdmin=$CORE_POOL_DEEP_MIN"
-  fi
-  if [ "$CORE_POOL_BURST_CAP" != 0 ] && [ "$CORE_POOL_BURST_CAP" != "0.0" ]; then
-    SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --core-pool-burst-cap $CORE_POOL_BURST_CAP"
-    GATE_T1X="${GATE_T1X}+cpbcap=$CORE_POOL_BURST_CAP"
-  fi
-fi
-if [ "$ENERGY_1N" != 0 ] && [ "$ENERGY_1N" != "0.0" ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --energy-1n $ENERGY_1N"
-  GATE_T1X="${GATE_T1X}+e1n=$ENERGY_1N"
-  if [ "$ENERGY_1N_CORE" = 1 ]; then
-    SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --energy-1n-core"
-    GATE_T1X="${GATE_T1X}+e1nc=1"
-    if [ "$ENERGY_1N_CORE_STRICT" = 1 ]; then
-      SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --energy-1n-core-strict"
-      GATE_T1X="${GATE_T1X}+e1nstrict=1"
-    fi
-  fi
-fi
-if [ "$PLY_DEDUP" = 1 ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --ply-dedup"
-  GATE_T1X="${GATE_T1X}+pd=1"
-fi
-if [ "$KILL_REUSE_DEAD" = 1 ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --kill-reuse-dead"
-  GATE_T1X="${GATE_T1X}+kws=1"
-fi
-if [ "$COMBAT_SPLIT" = 1 ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --combat-split"
-  GATE_T1X="${GATE_T1X}+csplit=1"
-fi
-if [ "$T2_EXP_CREDIT" != 0 ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --t2-exp-credit $T2_EXP_CREDIT"
-  GATE_T1X="${GATE_T1X}+t2ec=$T2_EXP_CREDIT"
-fi
-if [ "$T2_KEEP_TAKEN_RETURNS" = 1 ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --t2-keep-taken-returns"
-  GATE_T1X="${GATE_T1X}+t2kr=1"
-fi
-if [ "$PRI_DENOM_CAP" != 0 ] && [ "$PRI_DENOM_CAP" != "0.0" ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --pri-denom-cap $PRI_DENOM_CAP"
-  GATE_T1X="${GATE_T1X}+pdc=$PRI_DENOM_CAP"
-fi
-if [ "$MUTANT_P" != 0 ] && [ "$MUTANT_P" != "0.0" ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --mutant-p $MUTANT_P"
-  GATE_T1X="${GATE_T1X}+mut=$MUTANT_P"
-  if [ "$MUTANT_FAST" = 1 ]; then
-    SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --mutant-fast"
-    GATE_T1X="${GATE_T1X}+mf=1"
-  fi
-  if [ "$MUTANT_GUIDE_TEMP" != 0 ] && [ "$MUTANT_GUIDE_TEMP" != "0.0" ]; then
-    SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --mutant-guide-temp $MUTANT_GUIDE_TEMP"
-    GATE_T1X="${GATE_T1X}+mgt=$MUTANT_GUIDE_TEMP"
-  fi
-  if [ "$VAR_PRIORS_SKIP_INHERIT" = 1 ]; then
-    SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --var-priors-skip-inherit"
-    GATE_T1X="${GATE_T1X}+vpnoinh=1"
-  fi
-  if [ "$MUTANT_P_DEEP" != -1 ] && [ "$MUTANT_P_DEEP" != "-1.0" ]; then
-    SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --mutant-p-deep $MUTANT_P_DEEP"
-    GATE_T1X="${GATE_T1X}+mutd=$MUTANT_P_DEEP"
-  fi
-fi
-if [ "$C1" != "1.5" ] && [ -n "$C1" ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --c1 $C1"
-  GATE_T1X="${GATE_T1X}+c=$C1"
-fi
-if [ "$EARLY_WIDEN_STOP" = 1 ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --early-widen-stop"
-  GATE_T1X="${GATE_T1X}+ews=1"
-fi
-if [ "$SPELLS_C_CH1" != 0 ] && [ "$SPELLS_C_CH1" != "0.0" ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --c-ch1 $SPELLS_C_CH1 --alpha-ch1 $SPELLS_ALPHA_CH1 --c-ch $SPELLS_C_CH --alpha-ch $SPELLS_ALPHA_CH"
-  GATE_T1X="${GATE_T1X}+cch1=$SPELLS_C_CH1+ach1=$SPELLS_ALPHA_CH1+cch=$SPELLS_C_CH+ach2=$SPELLS_ALPHA_CH+chm=$SPELLS_CHANCE_MERGE"
-  if [ "$SPELLS_CHANCE_MERGE" = 1 ]; then
-    SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --chance-merge"
-  fi
-fi
-if [ "$SPELL_SETTLE_MUTANT" = 1 ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --spell-settle-mutant"
-  GATE_T1X="${GATE_T1X}+smut=1"
-fi
-if [ "$SPELL_TAIL_BYPASS_CAP" != 0 ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --spell-tail-bypass-cap $SPELL_TAIL_BYPASS_CAP"
-  GATE_T1X="${GATE_T1X}+stbc=$SPELL_TAIL_BYPASS_CAP"
-fi
-if [ "$SPELL_ANY_MUTANT" = 1 ]; then
-  SEARCH_FLAGS_DEFAULT="$SEARCH_FLAGS_DEFAULT --amut"
-  GATE_T1X="${GATE_T1X}+amut=1"
-fi
-export SEARCH_FLAGS="${SEARCH_FLAGS:-$SEARCH_FLAGS_DEFAULT}"
-VP_TAIL=""
-if [ "$VPRIOR" != 0 ]; then VP_TAIL="vprior=$VPRIOR:"; fi
-export VP="${VP:-pw=$PW_C/$PW_ALPHA:quickp:t1x=${GATE_T1X}:${VP_TAIL}}"
+# Optional override hooks (empty by default: Rust GenConfig/T1Params::s_era_default() &
+# Python S_ERA_LEARN_DEFAULTS supply the exact canonical board10_spells aab0502 recipe).
+export SEARCH_FLAGS="${SEARCH_FLAGS:-}"
+export VP="${VP:-}"
+export LEARN_FLAGS="${LEARN_FLAGS:-}"
 
 if ! [[ "$NUM_BOARDS" =~ ^[1-5]$ ]]; then
   echo "ERROR: NUM_BOARDS must be in 1..5 (got '$NUM_BOARDS')" >&2
@@ -348,6 +140,10 @@ if [ ! -x "$BIN" ]; then
       cargo build --release -p minions-engine --features board10 --bin minions-engine || exit 1
     cp -f /home/matir/playground/target-gen/release/minions-engine "$BIN"
   fi
+fi
+if ! "$BIN" lattice-gen --help 2>&1 | grep -q -- "--legacy-defaults"; then
+  echo "ERROR: $BIN lacks s*-era defaults (--legacy-defaults missing); rebuild minions-engine.gen" >&2
+  exit 1
 fi
 
 # Resolve seed net g0 from Phase-0 distilled checkpoint if g0 does not exist yet
@@ -479,17 +275,18 @@ train_gen() {
     rm -rf "$D/nets/g$g.tmp"
     # shellcheck disable=SC2086
     if run_oom "$PY" python/minions_lattice_learner.py \
+      --preset "$LEARN_PRESET" \
       --data $data \
       --arb-roster --spells-enabled \
-      --t1-split-world --t1-split-global --generaling --t1-node \
+      --t1-split-global --generaling \
       --t0 "$prev/t0.pt" --t1 "$prev/net.pt" --t1-arch "$T1_ARCH" \
       --init "$prev/t2.pt" --arch "$T2_ARCH" \
       "${gen_init_args[@]}" "${opt_args[@]}" "${ho_args[@]}" \
       --out "$D/nets/g$g.tmp" \
       --epochs "$EPOCHS" --lr "$LR" --seed "$g" \
       --t1-batch "$T1_BATCH" --batch "$T2_BATCH" \
-      --energy-var-l2 "$ENERGY_VAR_L2" \
-      --freeze-bn \
+      --energy-min-group-visits "$ENERGY_MIN_GROUP_VISITS" \
+      $LEARN_FLAGS \
       > "$D/nets/g$g.train.log" 2>&1; then
       ok=1
       break
@@ -508,7 +305,7 @@ train_gen() {
   rm -rf "$D/nets/g$g"
   mv "$D/nets/g$g.tmp" "$D/nets/g$g"
   [ "$CHAIN" = 1 ] && echo "$g" > "$D/chain"
-  (grep -E '^(t2:|holdout|fixed_holdout|gen_|grad_norm:)' "$D/nets/g$g.train.log" || true) | sed 's/^/  /'
+  (grep -E '^(learner preset:|split-global RL config:|\[opt-init\]|swa |t2:|holdout|fixed_holdout|gen_|grad_norm:)' "$D/nets/g$g.train.log" || true) | sed 's/^/  /'
   return 0
 }
 
@@ -552,9 +349,9 @@ gate_gen() {
   fi
 }
 
-echo "=== board10_gen_v1 cycle start: start=g$gen champ=g$(champ) boards=$NUM_BOARDS wave=$SPELLS_WAVE det_k=$SPELLS_SP_DET_K ev_mode=$EV_MODE ply3_ebm=$PLY3_EBM N1=$N1 T1_MIN_VISITS=$T1_MIN_VISITS T2_BACKFILL=$T2_BACKFILL PW=${PW_C}/${PW_ALPHA} VPRIOR=$VPRIOR energy_var_l2=$ENERGY_VAR_L2 oom_adj=$OOM_ADJ ($(date '+%m-%d %T'))"
-echo "===   SEARCH_FLAGS=$SEARCH_FLAGS"
-echo "===   VP=$VP"
+echo "=== board10_gen_v1 cycle start: start=g$gen champ=g$(champ) boards=$NUM_BOARDS wave=$SPELLS_WAVE det_k=$SPELLS_SP_DET_K ev_mode=$EV_MODE ply3_ebm=$PLY3_EBM N1=$N1 T1_MIN_VISITS=$T1_MIN_VISITS oom_adj=$OOM_ADJ ($(date '+%m-%d %T'))"
+echo "===   s*-era defaults active: search=Rust(T1Params/GenConfig::s_era_default) train=Python(preset=$LEARN_PRESET, epochs=$EPOCHS, lr=$LR, t1_batch=$T1_BATCH, t2_batch=$T2_BATCH, energy_min_group_visits=$ENERGY_MIN_GROUP_VISITS)"
+echo "===   overrides: SEARCH_FLAGS='${SEARCH_FLAGS}' VP='${VP}' LEARN_FLAGS='${LEARN_FLAGS}'"
 
 # Generate permanent game_id-disjoint fixed_holdout once BEFORE the g1+ training loop
 # (strictly disjoint seed & directory; NEVER copied from $D/data/g1..gN!).
@@ -567,7 +364,7 @@ if [ ! -f "$FIXED_HOLDOUT_DIR/GAME_ID_DISJOINT_LOCKED" ]; then
     --onnx "$D/nets/g0" \
     --workers "$HOLDOUT_WORKERS" --games "$HOLDOUT_GAMES_PER_WORKER" \
     --secs 0 \
-    --n1 "$N1" --inflight "$INFLIGHT" --backup-p "$BACKUP_P" \
+    --n1 "$N1" --inflight "$INFLIGHT" \
     --t1-min-visits "$T1_MIN_VISITS" \
     --cuda-graph --lview --arb-roster \
     --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_SP_DET_K" \
@@ -604,7 +401,7 @@ while [ ! -f "$D/STOP" ]; do
       --out "$D/data/g$gen" \
       --onnx "$D/nets/g$sp" \
       --workers "$WORKERS" --games "$GAMES_PER_WORKER" \
-      --n1 "$N1" --inflight "$INFLIGHT" --backup-p "$BACKUP_P" \
+      --n1 "$N1" --inflight "$INFLIGHT" \
       --target-t1 "$TARGET_T1" --secs "$GEN_SECS" \
       --t1-min-visits "$T1_MIN_VISITS" \
       --cuda-graph --lview --arb-roster \

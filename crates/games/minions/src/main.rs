@@ -16,31 +16,36 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
-use std::thread::spawn as thread_spawn;
+use std::thread::{available_parallelism, spawn as thread_spawn};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, ensure, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use minions_engine::bfs::{Evaluator, MaterialEval, Params as BfsParams};
 use minions_engine::bitboard::bit;
+use minions_engine::cdf::CdfHead;
 use minions_engine::cgt::EvMode;
+use minions_engine::cheap::CheapCfg;
 use minions_engine::game::{
     encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, BID_MAX, BID_MIN, EXHAUSTED,
     MAX_TURNS, MOVED, PHASE_ATTACK, PHASE_SPAWN,
 };
 use minions_engine::latgen::{
     build_var_pool, generate_with_gen_eval, parse_mp_probs, parse_necro_mix, parse_roster_mix,
-    NecroMixRegime, VarPoolConfig, DEFAULT_NECRO_MIX, DEFAULT_ROSTER_MIX, HANDICAP_MEAN,
-    HANDICAP_STD,
+    GenConfig, NecroMixRegime, VarPoolConfig, DEFAULT_NECRO_MIX, DEFAULT_ROSTER_MIX,
+    HANDICAP_MEAN, HANDICAP_STD, S_ERA_T2_CACHE_MB,
 };
-use minions_engine::lattice::{LatticeEval, RootedParams, StepsBridge, T1_JOINT_DEFAULT_EB_N0};
-use minions_engine::lattice_ort::OrtLatticeEval;
+use minions_engine::lattice::{
+    HybridEval, LatticeEval, RootedParams, StepsBridge, WalkParams,
+};
+use minions_engine::lattice_ort::{runner_report, OrtLatticeEval};
 use minions_engine::lattice_ui::{
     configure_with_meta, serve_http as serve_lattice_http, set_generaling_ui_config,
     set_spells_det_k, set_spells_wave, GeneralingUiConfig, NetMeta,
 };
 use minions_engine::map::{idx, N as MAP_N, NO_CELL, NUM_CELLS};
 use minions_engine::multiboard::B_MAX;
+use minions_engine::nnue8::{Net8, TrunkHead};
 use minions_engine::spells::{
     try_spell_mask_for_wave, SpellId, SpellState, MAX_SPELLS_WAVE, NUM_SPELLS,
     WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
@@ -52,6 +57,8 @@ use minions_engine::stepsp::{
     set_match_spells_det_k, set_match_spells_wave, EvalScreenConfig, GeneralingMatchConfig,
     GeneralingPlayer, LatticePlay, Player,
 };
+use minions_engine::t2nnue::{NnueSplit, T2Nnue};
+use minions_engine::t2route::{RoutedEval, T2Route};
 use minions_engine::tier1::{DummyBoardEval, DummyGenEval, GeneralingEval, T1Params};
 use minions_engine::units::{
     Attack, NecroSpec, TerrainKind, Unit, UnitDef, UnitTable, ADV_NECRO_FULL_NAMES, BUYABLE,
@@ -153,9 +160,9 @@ struct LatticeGenPhase5Args {
     #[arg(long, default_value_t = 20.0)]
     rooted_search_max_secs: f64,
     /// Balance rooted T2 target selection across Fates/Moves/Spawns (~33% each,
-    /// redistributing any stage deficit cleanly across remaining stages).
-    #[arg(long)]
-    rooted_stage_balance: bool,
+    /// redistributing any stage deficit cleanly across remaining stages; `s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    rooted_stage_balance: Option<bool>,
 }
 
 #[derive(Args)]
@@ -184,13 +191,13 @@ struct LatticeGenExploreArgs {
     #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
     decided_rooted_prob: f32,
     /// Rotate depth-0 round-robin live kids by a deterministic hash offset when `--rooted-cap-moves`/
-    /// `--rooted-cap-spawns` truncates `live` (`RootedParams::cap_rotate`, default `false`).
-    #[arg(long)]
-    rooted_cap_rotate: bool,
+    /// `--rooted-cap-spawns` truncates `live` (`RootedParams::cap_rotate`, `s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    rooted_cap_rotate: Option<bool>,
     /// Dedicated per-variable uniform prior floor for `advance_rooted` downstream PUCT
-    /// (`< 0.0` = inherit `--t2-prior-floor`).
-    #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
-    rooted_prior_floor: f32,
+    /// (`s*`-era default `0.02`; `< 0.0` = inherit `--t2-prior-floor`).
+    #[arg(long, allow_hyphen_values = true)]
+    rooted_prior_floor: Option<f32>,
     /// Smooth exponential decay timescale in turns for root visit temperature
     /// (`0.0` = legacy piecewise schedule; when `> 0.0`,
     /// `tau(t) = temp1 + (max(temp1_early, temp1) - temp1) * exp(-t / temp1_decay)`).
@@ -331,6 +338,9 @@ enum Cmd {
         /// Track B2: Minimal unified any-substage ancestor mutant under `spells_enabled` (`amut=1`, default `false`).
         #[arg(long, default_value_t = false)]
         amut: bool,
+        /// Opt out of `s*`-era search defaults and start lattice players from bare `T1Params::default()`.
+        #[arg(long, default_value_t = false)]
+        legacy_defaults: bool,
         #[command(flatten)]
         gen_cli: GeneralingCliArgs,
     },
@@ -1360,6 +1370,9 @@ enum Cmd {
         /// Seat B override: explicit `board_ebm.onnx` path (`--ebm-net-b`).
         #[arg(long)]
         ebm_net_b: Option<PathBuf>,
+        /// Opt out of `s*`-era search defaults and start match players from bare `T1Params::default()`.
+        #[arg(long, default_value_t = false)]
+        legacy_defaults: bool,
     },
     /// The step search (best-first) against the old sampled-AZ MCTS, standard
     /// openings with bidding. Old side defaults to the old ladder's eval
@@ -1619,6 +1632,10 @@ struct LatticeGenArgs {
     /// a steps-mode value net (`value_sparse.onnx`) behind the bridge.
     #[arg(long)]
     onnx: String,
+    /// Opt out of canonical `s*`-era (`board10_spells`) search & rooted-T2 defaults and
+    /// fall back to bare legacy `GenConfig::default()` / `T1Params::default()`.
+    #[arg(long, default_value_t = false)]
+    legacy_defaults: bool,
     #[arg(long, default_value = "trt")]
     ep: String,
     #[arg(long, default_value_t = 2)]
@@ -1630,23 +1647,26 @@ struct LatticeGenArgs {
     games: usize,
     #[arg(long, default_value_t = 400)]
     n1: u32,
-    /// Tier-1 visits and tier-2 walk descents in flight per game.
-    #[arg(long, default_value_t = 8)]
-    inflight: usize,
+    /// Tier-1 visits and tier-2 walk descents in flight per game (`s*`-era default `16`).
+    #[arg(long)]
+    inflight: Option<usize>,
     #[arg(long, default_value_t = 20)]
     n2: u32,
-    #[arg(long, default_value_t = 1.5)]
-    c1: f32,
+    /// Tier-1 PUCT constant (`s*`-era default `1.0`).
+    #[arg(long)]
+    c1: Option<f32>,
     #[arg(long, default_value_t = 1.5)]
     c2: f32,
-    #[arg(long, default_value_t = 1.0)]
-    pw_c: f32,
-    #[arg(long, default_value_t = 0.5)]
-    pw_alpha: f32,
-    /// Tier-1 power-mean backup exponent (`T1Params::backup_p`; 0 =
+    /// Tier-1 progressive widening coefficient (`s*`-era default `16.0`).
+    #[arg(long)]
+    pw_c: Option<f32>,
+    /// Tier-1 progressive widening exponent (`s*`-era default `0.5`).
+    #[arg(long)]
+    pw_alpha: Option<f32>,
+    /// Tier-1 power-mean backup exponent (`T1Params::backup_p`; `s*`-era default `16.0`, 0 =
     /// means, inf = max); the records' tier-1 targets follow it.
-    #[arg(long, default_value_t = 0.0)]
-    backup_p: f64,
+    #[arg(long)]
+    backup_p: Option<f64>,
     /// Below the root (`T1Params::backup_p_deep`; negative: as --backup-p, 0: means).
     #[arg(long, default_value_t = -1.0)]
     backup_p_deep: f64,
@@ -1663,24 +1683,24 @@ struct LatticeGenArgs {
     frac_visits: u8,
     #[arg(long, default_value_t = 1.0)]
     frac_temp: f32,
-    /// Single-commitment mutant widenings (`T1Params::mutant_p`).
-    #[arg(long, default_value_t = 0.0)]
-    mutant_p: f32,
-    /// Direct fast single-commitment mutants (`T1Params::mutant_fast`: zero reach/tier-2 evals).
+    /// Single-commitment mutant widenings (`T1Params::mutant_p`; `s*`-era default `0.5`).
     #[arg(long)]
-    mutant_fast: bool,
+    mutant_p: Option<f32>,
+    /// Direct fast single-commitment mutants (`T1Params::mutant_fast`; `s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    mutant_fast: Option<bool>,
     /// Speculative concurrent fast-mutant widenings while short of turns (`T1Params::mutant_cap`).
     #[arg(long, default_value_t = 0)]
     mutant_cap: u32,
-    /// > 0: guide fast-mutant choices by cached tier-2 `logp` (`T1Params::mutant_guide_temp`).
-    #[arg(long, default_value_t = 0.0)]
-    mutant_guide_temp: f32,
-    /// Skip `VarPriors` updates on `LATTICE_SPAWN_INHERIT=1` inherited expansions (`T1Params::var_priors_skip_inherit`).
+    /// > 0: guide fast-mutant choices by cached tier-2 `logp` (`T1Params::mutant_guide_temp`; `s*`-era default `1.5`).
     #[arg(long)]
-    var_priors_skip_inherit: bool,
-    /// >= 0.0: override `--mutant-p` on interior nodes `t > 0` (`< 0.0` = inherit; `T1Params::mutant_p_deep`).
-    #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
-    mutant_p_deep: f32,
+    mutant_guide_temp: Option<f32>,
+    /// Skip `VarPriors` updates on `LATTICE_SPAWN_INHERIT=1` inherited expansions (`T1Params::var_priors_skip_inherit`; `s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    var_priors_skip_inherit: Option<bool>,
+    /// >= 0.0: override `--mutant-p` on interior nodes `t > 0` (`< 0.0` = inherit; `T1Params::mutant_p_deep`; `s*`-era default `0.0`).
+    #[arg(long, allow_hyphen_values = true)]
+    mutant_p_deep: Option<f32>,
     /// > 0: suppress root mutants until at least this many root turns are discovered (`T1Params::mutant_warmup`).
     #[arg(long, default_value_t = 0)]
     mutant_warmup: u32,
@@ -1695,9 +1715,9 @@ struct LatticeGenArgs {
     /// `T1Params::shrink_est_min` (0: shrink toward the node's own net value).
     #[arg(long, default_value_t = 0)]
     shrink_est_min: u32,
-    /// Widening below the root (`T1Params::pw_c_deep`, `pw_alpha_deep`; 0: as --pw-c / --pw-alpha).
-    #[arg(long, default_value_t = 0.0)]
-    pw_c_deep: f32,
+    /// Widening below the root (`T1Params::pw_c_deep`, `pw_alpha_deep`; `s*`-era default `pw_c_deep = 4.0`).
+    #[arg(long)]
+    pw_c_deep: Option<f32>,
     #[arg(long, default_value_t = 0.0)]
     pw_alpha_deep: f32,
     #[arg(long, default_value_t = 20)]
@@ -1708,15 +1728,12 @@ struct LatticeGenArgs {
     energy_prior: bool,
     #[arg(long, default_value_t = 1.0)]
     energy_temp: f32,
-    /// Tier-1 priors softmax(child value / this); 100 is effectively
-    /// uniform, which beat the lattice-path prior 0.573 over 384 games
-    /// (gen408/418, n1 100/200). 0: the path prior.
-    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-    value_prior_tau: f32,
-    /// Quick tier-2 descents (`Lattice::quick`) everywhere: the tier-1
-    /// searches' widenings, the rooted tier-2 phase and anchors.
-    #[arg(long)]
-    quick: bool,
+    /// Tier-1 priors softmax(child value / this); `s*`-era default `100.0` (0: the path prior).
+    #[arg(long, allow_hyphen_values = true)]
+    value_prior_tau: Option<f32>,
+    /// Quick tier-2 descents (`Lattice::quick`; `s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    quick: Option<bool>,
     /// Tier-2 prior from the kids' values, log_softmax(v / tau) per variable (`Lattice::value_prior_tau`; 0 = the net's prior).
     #[arg(long, default_value_t = 0.0)]
     t2_value_prior_tau: f32,
@@ -1726,82 +1743,82 @@ struct LatticeGenArgs {
     /// Tier-2 PUCT visit-adaptive cooling (`Lattice::puct_cool`, `T_eff = t2_puct_temp + t2_puct_cool * ln(1 + descents)`; 0.0 = off).
     #[arg(long, default_value_t = 0.0)]
     t2_puct_cool: f32,
-    /// Tier-2 PUCT per-variable (or joint canonical) uniform mixture prior floor over live kids (`Lattice::prior_floor`; 0.0 = off).
-    #[arg(long, default_value_t = 0.0)]
-    t2_prior_floor: f32,
+    /// Tier-2 PUCT per-variable (or joint canonical) uniform mixture prior floor over live kids (`Lattice::prior_floor`; `s*`-era default `0.02`).
+    #[arg(long)]
+    t2_prior_floor: Option<f32>,
     /// Tier-2 PUCT variable ordering (`Lattice::var_order`: 0=all compete, 1=max-entropy, 2=min-entropy, 3=rand-node, 4=rand-visit).
     #[arg(long, default_value_t = 0)]
     t2_var_order: u8,
-    /// Split `Stage::Moves` into combat-relevant moves then check-free non-combat moves (`Lattice::combat_split`).
-    #[arg(long)]
-    combat_split: bool,
+    /// Split `Stage::Moves` into combat-relevant moves then check-free non-combat moves (`Lattice::combat_split`; `s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    combat_split: Option<bool>,
     /// Weight on child-node `R` (log root-mass) synergy residual in tier-2 PUCT (`Lattice::r_synergy`; 0.0 = off).
     #[arg(long, default_value_t = 0.0)]
     t2_r_synergy: f32,
-    /// Tier-2 expansion pseudo-visit credit (`Lattice::exp_credit`: 0=legacy kid_n uniform sum, 1=1-count prior-weighted k.v, 2=1-count per-var max k.v).
-    #[arg(long, default_value_t = 0)]
-    t2_exp_credit: u8,
-    /// Ignore `MinionsState.ply` in Tier-1/Lattice post-turn position dedup.
+    /// Tier-2 expansion pseudo-visit credit (`Lattice::exp_credit`; `s*`-era default `1`).
     #[arg(long)]
-    ply_dedup: bool,
-    /// Clear `prefix` references to exhausted `vis.wstart` when `reuse_start` hits `Need::Dead`.
-    #[arg(long)]
-    kill_reuse_dead: bool,
+    t2_exp_credit: Option<u8>,
+    /// Ignore `MinionsState.ply` in Tier-1/Lattice post-turn position dedup (`s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    ply_dedup: Option<bool>,
+    /// Clear `prefix` references to exhausted `vis.wstart` when `reuse_start` hits `Need::Dead` (`s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    kill_reuse_dead: Option<bool>,
     /// Bypass `LATTICE_SPAWN_INHERIT` on actual purchases (`choice != 0`) so post-purchase nodes get fresh GPU evals.
     #[arg(long)]
     t2_spawn_buy_eval: bool,
-    /// With --t2-take: taken sinks keep their returns in the tier-2 statistics (`Lattice::keep_taken_returns`).
-    #[arg(long)]
-    t2_keep_taken_returns: bool,
+    /// With --t2-take: taken sinks keep their returns in the tier-2 statistics (`Lattice::keep_taken_returns`; `s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    t2_keep_taken_returns: Option<bool>,
     /// Canonical purchase-action spawn stage (`Lattice::canon_spawns`): buy (cell, unit) above the last cell, or stop.
     #[arg(long)]
     canon_spawns: bool,
-    /// Cap `cache.pri_sum` denominator in Tier-1 PUCT `select()` (0.0 = uncapped).
-    #[arg(long, default_value_t = 0.0)]
-    pri_denom_cap: f64,
+    /// Cap `cache.pri_sum` denominator in Tier-1 PUCT `select()` (`s*`-era default `256.0`, 0.0 = uncapped).
+    #[arg(long)]
+    pri_denom_cap: Option<f64>,
     /// With --quick: only at nodes of these stages (letters f, m, s; `Lattice::quick_stages`; empty = all).
     #[arg(long, default_value = "")]
     quick_stages: String,
-    /// With --quick: plain PUCT at visited nodes (`Lattice::quick_visited_plain`).
-    #[arg(long)]
-    quick_visited_plain: bool,
+    /// With --quick: plain PUCT at visited nodes (`Lattice::quick_visited_plain`; `s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    quick_visited_plain: Option<bool>,
     /// Tier 2: a turn already returned backs up 0 (`Lattice::inhibit_repeats`).
     #[arg(long)]
     t2_inhibit: bool,
-    /// Tier 2: turns returned to tier 1 are taken out of the lattice (`Lattice::take`). Default ON (user
-    /// 2026-11-03: repeats must be structurally impossible); `--t2-take false` to disable.
-    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
-    t2_take: bool,
-    /// Widenings restart from a child's partial turn with this probability (`T1Params::reuse_p`; 0 = off).
-    #[arg(long, default_value_t = 0.0)]
-    reuse_p: f32,
-    /// The partial turn reused: 1 = fates complete, 2 = fates and moves, 3 = fates and combat moves (`T1Params::reuse_level`).
-    #[arg(long, default_value_t = 1)]
-    reuse_level: u8,
-    /// Draw reused/mutated Cores at the Core level (`max_q(core)` Thompson draw over Cores; `T1Params::core_thompson`).
+    /// Tier 2: turns returned to tier 1 are taken out of the lattice (`Lattice::take`). Default ON;
+    /// `--t2-take false` to disable.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    t2_take: Option<bool>,
+    /// Widenings restart from a child's partial turn with this probability (`T1Params::reuse_p`; `s*`-era default `0.40`).
     #[arg(long)]
-    core_thompson: bool,
-    /// Thompson variance slope `ts_a` (`sd^2 = ts_a / n + ts_b`; `T1Params::ts_a`).
-    #[arg(long, default_value_t = 0.0044)]
-    ts_a: f32,
-    /// Thompson variance floor `ts_b` (`sd^2 = ts_a / n + ts_b`; `T1Params::ts_b`).
-    #[arg(long, default_value_t = 0.0009)]
-    ts_b: f32,
+    reuse_p: Option<f32>,
+    /// The partial turn reused: 1 = fates complete, 2 = fates and moves, 3 = fates and combat moves (`T1Params::reuse_level`; `s*`-era default `2`).
+    #[arg(long)]
+    reuse_level: Option<u8>,
+    /// Draw reused/mutated Cores at the Core level (`max_q(core)` Thompson draw over Cores; `T1Params::core_thompson`; `s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    core_thompson: Option<bool>,
+    /// Thompson variance slope `ts_a` (`sd^2 = ts_a / n + ts_b`; `T1Params::ts_a`; `s*`-era default `0.0008`).
+    #[arg(long)]
+    ts_a: Option<f32>,
+    /// Thompson variance floor `ts_b` (`sd^2 = ts_a / n + ts_b`; `T1Params::ts_b`; `s*`-era default `0.0001`).
+    #[arg(long)]
+    ts_b: Option<f32>,
     /// Restrict fast mutants to check-free followup vars (`NonCombatMoves` + `Spawns`) with 1-var & 2-var edits (`T1Params::fmut_followup`).
     #[arg(long)]
     fmut_followup: bool,
-    /// Root-only per-Core reserve pool (`CorePool[C]`) with progressive promotion (`T1Params::core_pool`).
+    /// Root-only per-Core reserve pool (`CorePool[C]`) with progressive promotion (`T1Params::core_pool`; `s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    core_pool: Option<bool>,
+    /// Per-Core progressive promotion slope `c` in `M_C(N_C) = 2 + ceil(c * sqrt(N_C))` (`T1Params::core_pool_c`; `s*`-era default `2.5`).
     #[arg(long)]
-    core_pool: bool,
-    /// Per-Core progressive promotion slope `c` in `M_C(N_C) = 2 + ceil(c * sqrt(N_C))` (`T1Params::core_pool_c`).
-    #[arg(long, default_value_t = 2.5)]
-    core_pool_c: f32,
-    /// > 0 (with `--core-pool`): check-free followup burst size generated per Core milestone (`T1Params::core_pool_burst`).
-    #[arg(long, default_value_t = 0)]
-    core_pool_burst: u32,
-    /// != 0.0 (with `--core-pool`): decoupled within-Core energy z-score weight for `CorePool[C]` promotion ordering (`T1Params::core_pool_ew`).
-    #[arg(long, default_value_t = 0.0)]
-    core_pool_ew: f32,
+    core_pool_c: Option<f32>,
+    /// > 0 (with `--core-pool`): check-free followup burst size generated per Core milestone (`T1Params::core_pool_burst`; `s*`-era default `16`).
+    #[arg(long)]
+    core_pool_burst: Option<u32>,
+    /// != 0.0 (with `--core-pool`): decoupled within-Core energy z-score weight for `CorePool[C]` promotion ordering (`T1Params::core_pool_ew`; `s*`-era default `0.035`).
+    #[arg(long)]
+    core_pool_ew: Option<f32>,
     /// != 0.0 (with `--core-pool`): self-calibrating within-Core energy bonus `cpew_rel * std_C(v0) * z_C(E)` (`T1Params::core_pool_ew_rel`).
     #[arg(long, default_value_t = 0.0)]
     core_pool_ew_rel: f32,
@@ -1811,18 +1828,18 @@ struct LatticeGenArgs {
     /// > 0 (with `--core-pool`): cap parked candidates per Core in `CorePool[C]` (`T1Params::core_pool_max_park`; 0 = uncapped).
     #[arg(long, default_value_t = 0)]
     core_pool_max_park: u32,
-    /// > 0 (with `--core-pool` + `--core-pool-burst`): require Core revisits `R_C >= this` before firing bursts (`T1Params::core_pool_burst_min_revisits`; 0 = legacy `N_C >= 4`).
-    #[arg(long, default_value_t = 0)]
-    core_pool_burst_min_revisits: u32,
-    /// > 0 (with `--core-pool` + `--core-pool-burst`): two-stage `M -> Top-K` energy-only burst screening (`T1Params::core_pool_burst_screen`).
-    #[arg(long, default_value_t = 0)]
-    core_pool_burst_screen: u32,
-    /// > 0 (with `--core-pool`): allow `CorePool` + within-Core z-scored Energy on interior nodes once completed visits >= this (`T1Params::core_pool_deep_min`; 0 = root-only).
-    #[arg(long, default_value_t = 0)]
-    core_pool_deep_min: u32,
-    /// > 0.0 (with `--core-pool`): shared width budget cap for `CorePool` burst promotions (`T1Params::core_pool_burst_cap`; 0 = uncapped).
-    #[arg(long, default_value_t = 0.0)]
-    core_pool_burst_cap: f32,
+    /// > 0 (with `--core-pool` + `--core-pool-burst`): require Core revisits `R_C >= this` before firing bursts (`T1Params::core_pool_burst_min_revisits`; `s*`-era default `2`).
+    #[arg(long)]
+    core_pool_burst_min_revisits: Option<u32>,
+    /// > 0 (with `--core-pool` + `--core-pool-burst`): two-stage `M -> Top-K` energy-only burst screening (`T1Params::core_pool_burst_screen`; `s*`-era default `4`).
+    #[arg(long)]
+    core_pool_burst_screen: Option<u32>,
+    /// > 0 (with `--core-pool`): allow `CorePool` + within-Core z-scored Energy on interior nodes once completed visits >= this (`T1Params::core_pool_deep_min`; `s*`-era default `48`).
+    #[arg(long)]
+    core_pool_deep_min: Option<u32>,
+    /// > 0.0 (with `--core-pool`): shared width budget cap for `CorePool` burst promotions (`T1Params::core_pool_burst_cap`; `s*`-era default `0.5`).
+    #[arg(long)]
+    core_pool_burst_cap: Option<f32>,
     /// Root-only 2-level `Core -> Followup` hierarchical PUCT selection (`T1Params::core_bandit`).
     #[arg(long)]
     core_bandit: bool,
@@ -1832,15 +1849,15 @@ struct LatticeGenArgs {
     /// Optional Level-2 prior-denominator cap override in `--core-bandit` (`T1Params::core_pdc`; 0 = global pdc, <0 = |c|*sqrt(N)).
     #[arg(long, default_value_t = 0.0)]
     core_pdc: f64,
-    /// Root-only decaying `1/n_i` additive z-scored energy bonus in `select()` (`T1Params::energy_1n`; 0.0 = off).
-    #[arg(long, default_value_t = 0.0)]
-    energy_1n: f32,
-    /// Use within-Core `z_C(E)` instead of global root `z(E)` for `--energy-1n` (`T1Params::energy_1n_core`).
+    /// Root-only decaying `1/n_i` additive z-scored energy bonus in `select()` (`T1Params::energy_1n`; `s*`-era default `0.025`).
     #[arg(long)]
-    energy_1n_core: bool,
-    /// Strict within-Core `--energy-1n-core`: return `0.0` (never global fallback) when a Core has `< 3` active children (`T1Params::energy_1n_core_strict`).
-    #[arg(long)]
-    energy_1n_core_strict: bool,
+    energy_1n: Option<f32>,
+    /// Use within-Core `z_C(E)` instead of global root `z(E)` for `--energy-1n` (`T1Params::energy_1n_core`; `s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    energy_1n_core: Option<bool>,
+    /// Strict within-Core `--energy-1n-core`: return `0.0` (never global fallback) when a Core has `< 3` active children (`T1Params::energy_1n_core_strict`; `s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    energy_1n_core_strict: Option<bool>,
     /// Phase 1A selection-only hierarchical Student-t IRLS sibling repricing at root `t == 0` (`T1Params::sib_reprice`).
     #[arg(long)]
     sib_reprice: bool,
@@ -1935,9 +1952,9 @@ struct LatticeGenArgs {
     /// Minimum root-child visits for `--pick-lcb-c` (falls back to all `n >= 1`; `T1Params::pick_lcb_min_n`).
     #[arg(long, default_value_t = 15)]
     pick_lcb_min_n: u32,
-    /// Wire `CorePool` followup bursts (`--core-pool-burst`) into self-play (default off for legacy A/B parity).
-    #[arg(long)]
-    latgen_core_pool_burst: bool,
+    /// Wire `CorePool` followup bursts (`--core-pool-burst`) into self-play (`s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    latgen_core_pool_burst: Option<bool>,
     /// Stepwise self-play: play each turn one lattice commitment at a
     /// time, a full search at each (latgen::GenConfig::stepwise).
     #[arg(long)]
@@ -2092,9 +2109,9 @@ struct LatticeGenArgs {
     /// --pw-c K (and --pw-c-deep/--pw-alpha-deep below) the root takes K turns, then spends --n1 visits on them.
     #[arg(long)]
     free_root_widen: bool,
-    /// No new root turn once it could not overtake the most visited one with the visits left (`t1x ews=1`).
-    #[arg(long)]
-    early_widen_stop: bool,
+    /// No new root turn once it could not overtake the most visited one with the visits left (`t1x ews=1`; `s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    early_widen_stop: Option<bool>,
     /// Deep policy games beside the value games, batched together (GenConfig::deep_workers): extra workers,
     /// games each, visits per turn, tier-1 backup p; they keep the played subtree and write under out/deep/.
     #[arg(long, default_value_t = 0)]
@@ -2143,19 +2160,19 @@ struct LatticeGenArgs {
     #[arg(long)]
     cuda_graph: bool,
     /// Lattice nets: cache tier-2 expansions across lattices, up to this
-    /// many MB (0: off). Exact: a hit returns the outputs the net gave.
-    #[arg(long, default_value_t = 0)]
-    t2_cache_mb: usize,
+    /// many MB (`s*`-era default `1024`, 0: off). Exact: a hit returns the outputs the net gave.
+    #[arg(long)]
+    t2_cache_mb: Option<usize>,
     #[arg(long, default_value_t = 20000)]
     chunk_records: usize,
     /// Also record non-root tier-1 turns with at least this many visits
-    /// as tier-1 value targets (0 = roots only).
-    #[arg(long, default_value_t = 16)]
-    t1_min_visits: u32,
+    /// as tier-1 value targets (`s*`-era default `16`, 0 = roots only).
+    #[arg(long)]
+    t1_min_visits: Option<u32>,
     /// Tier-2 records back-filled from each searched turn's tier-1
-    /// search, at most this many a turn, in t2b/ (`GenConfig::t2_backfill`; 0 = none).
-    #[arg(long, default_value_t = 0)]
-    t2_backfill: u32,
+    /// search, at most this many a turn, in t2b/ (`GenConfig::t2_backfill`; `s*`-era default `0`).
+    #[arg(long)]
+    t2_backfill: Option<u32>,
     /// Stepwise self-play's harvest of tier-2 records with at least this
     /// many tier-1 visits below them, in t2h/ (`GenConfig::harvest_min`; 0 = off).
     #[arg(long, default_value_t = 0)]
@@ -2187,9 +2204,9 @@ struct LatticeGenArgs {
     /// Keep the played turn's tier-1 search for the next turn (`GenConfig::keep_tree`).
     #[arg(long)]
     keep_tree: bool,
-    /// Protect the top-K root children by visit count from cold interior lattice compaction (`0` = legacy off; recommended `4`).
-    #[arg(long, default_value_t = 0)]
-    keep_tree_protect_top: usize,
+    /// Protect the top-K root children by visit count from cold interior lattice compaction (`s*`-era default `4`, 0 = off).
+    #[arg(long)]
+    keep_tree_protect_top: Option<usize>,
     /// Stepwise: every tier-1 node is a tier-1 record once, with its final statistics, when it leaves the search (`GenConfig::harvest_t1`).
     #[arg(long)]
     harvest_t1: bool,
@@ -2234,38 +2251,38 @@ struct LatticeGenArgs {
     /// modes): self-play queues each node on the path to each chosen turn
     /// with this probability, and after --secs each queued node gets a
     /// tier-2 search of its own rooted there, from scratch, ending at
-    /// complete turns valued by tier 1 (0 = off).
-    #[arg(long, default_value_t = 0.0)]
-    rooted_frac: f64,
-    /// Tier-2 phase: descents per node (--rooted-min from each live kid
-    /// first, the rest PUCT from the node).
-    #[arg(long, default_value_t = 128)]
-    rooted_n: u32,
-    #[arg(long, default_value_t = 1)]
-    rooted_min: u32,
-    /// Skip all-forced nodes in `path_to_filtered` and skip 1-choice forced kids in `advance_rooted` (`RootedParams::skip_forced`).
+    /// complete turns valued by tier 1 (`s*`-era default `1.0`, 0 = off).
     #[arg(long)]
-    rooted_skip_forced: bool,
-    /// Stage-adaptive `--rooted-min` overrides (`0` = fall back to `--rooted-min`).
-    #[arg(long, default_value_t = 0)]
-    rooted_min_fates: u32,
-    #[arg(long, default_value_t = 0)]
-    rooted_min_moves: u32,
-    #[arg(long, default_value_t = 0)]
-    rooted_min_spawns: u32,
-    /// Stage-adaptive max total descents per rooted node (`0` = uncapped).
-    #[arg(long, default_value_t = 0)]
-    rooted_cap_fates: u32,
-    #[arg(long, default_value_t = 0)]
-    rooted_cap_moves: u32,
-    #[arg(long, default_value_t = 0)]
-    rooted_cap_spawns: u32,
-    /// Per-rooted-search lattice node ceiling (`0` = env/default `LATTICE_ROOTED_NODES_MAX`).
-    #[arg(long, default_value_t = 0)]
-    rooted_nodes_max: usize,
-    /// Debias `Stage::Spawns` `skip` (`choice == 0`) max returns via matched-sample-size U-statistic (`RootedParams::spawn_debias`).
+    rooted_frac: Option<f64>,
+    /// Tier-2 phase: descents per node (`s*`-era default `0`: only `--rooted-min` / stage caps).
     #[arg(long)]
-    rooted_spawn_debias: bool,
+    rooted_n: Option<u32>,
+    /// Tier-2 phase: minimum descents per live kid (`s*`-era default `10`).
+    #[arg(long)]
+    rooted_min: Option<u32>,
+    /// Skip all-forced nodes in `path_to_filtered` and skip 1-choice forced kids in `advance_rooted` (`RootedParams::skip_forced`; `s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    rooted_skip_forced: Option<bool>,
+    /// Stage-adaptive `--rooted-min` overrides (`s*`-era defaults `12`/`8`/`6`, 0 = fall back to `--rooted-min`).
+    #[arg(long)]
+    rooted_min_fates: Option<u32>,
+    #[arg(long)]
+    rooted_min_moves: Option<u32>,
+    #[arg(long)]
+    rooted_min_spawns: Option<u32>,
+    /// Stage-adaptive max total descents per rooted node (`s*`-era defaults `384`/`512`/`640`, 0 = uncapped).
+    #[arg(long)]
+    rooted_cap_fates: Option<u32>,
+    #[arg(long)]
+    rooted_cap_moves: Option<u32>,
+    #[arg(long)]
+    rooted_cap_spawns: Option<u32>,
+    /// Per-rooted-search lattice node ceiling (`s*`-era default `10240`, 0 = env/default `LATTICE_ROOTED_NODES_MAX`).
+    #[arg(long)]
+    rooted_nodes_max: Option<usize>,
+    /// Debias `Stage::Spawns` `skip` (`choice == 0`) max returns via matched-sample-size U-statistic (`RootedParams::spawn_debias`; `s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    rooted_spawn_debias: Option<bool>,
     /// Tier-2 phase: prior targets = per-cell softmax of the kids' best
     /// complete turns at this temperature (0: their shares of the turns
     /// found).
@@ -2284,18 +2301,15 @@ struct LatticeGenArgs {
     /// (0 = off; needs a lattice-view net with an energy output).
     #[arg(long, default_value_t = 0.0)]
     rooted_energy_temp: f64,
-    /// Tier-2 phase: seconds (the nodes left are dropped), searches per
-    /// worker at a time, descents in flight per search, and expansions
-    /// per search before falling back to witness-following.
-    #[arg(long, default_value_t = 300.0)]
-    rooted_secs: f64,
-    /// Tier-2 phase: search this many nodes per tier-1 record (drawn at
-    /// random from the queue, so --rooted-frac must queue enough; 0: the
-    /// whole queue). With --rooted-secs 0 there is no time limit.
-    #[arg(long, default_value_t = 0.0)]
-    rooted_per_t1: f64,
-    #[arg(long, default_value_t = 16)]
-    rooted_tasks: usize,
+    /// Tier-2 phase: seconds (`s*`-era default `0.0` = no limit when `--rooted-per-t1 > 0`).
+    #[arg(long)]
+    rooted_secs: Option<f64>,
+    /// Tier-2 phase: search this many nodes per tier-1 record (`s*`-era default `3.0`, 0: the whole queue).
+    #[arg(long)]
+    rooted_per_t1: Option<f64>,
+    /// Searches per worker at a time in the rooted tier-2 phase (`s*`-era default `8`).
+    #[arg(long)]
+    rooted_tasks: Option<usize>,
     /// Variant tier-2 records (`GenConfig::rooted_keep`; 0 = off): with --rooted-n 1024 and 512, t2/ holds today's
     /// 512-descent records, t2x/ the best 512 of 1024 by static value.
     #[arg(long, default_value_t = 0)]
@@ -2315,10 +2329,12 @@ struct LatticeGenArgs {
     /// --rooted-n 0: every kid judged on D descents of its own, not on the prior-guided rest).
     #[arg(long)]
     kth_own: bool,
-    #[arg(long, default_value_t = 8)]
-    rooted_inflight: usize,
-    #[arg(long, default_value_t = 4000)]
-    rooted_budget: u32,
+    /// Rooted T2 descents in flight per search (`s*`-era default `24`).
+    #[arg(long)]
+    rooted_inflight: Option<usize>,
+    /// Rooted T2 expansion budget per search (`s*`-era default `10240`).
+    #[arg(long)]
+    rooted_budget: Option<u32>,
     /// The walk's descents select on the lattice's accumulated statistics
     /// (the tier-1 search's included) instead of a fresh per-ply search.
     #[arg(long)]
@@ -2346,9 +2362,9 @@ struct LatticeGenArgs {
     #[arg(long)]
     lview: bool,
     /// Interior tier-1 turns with at least this many visits also write
-    /// energy groups (0: the root's only).
-    #[arg(long, default_value_t = 8)]
-    energy_min_visits: u32,
+    /// energy groups (`s*`-era default `0`: the root's only).
+    #[arg(long)]
+    energy_min_visits: Option<u32>,
     /// Tier-2 records also carry the old (steps) view of root and node
     /// (`.old` side files), for training against an old-view teacher.
     #[arg(long)]
@@ -2409,45 +2425,45 @@ struct LatticeGenArgs {
     /// Spell Era wave (`0` = off / legacy v1 `s36`, `1..=6` = Waves 1..=6 + v2 binary records; `6` = Full 46 `s50/k104/d20`).
     #[arg(long, default_value_t = 0)]
     spells_wave: u8,
-    /// Paired-CRN PIMC root determinization count `K` for Spell Era self-play & rooted T2 (`1` = off / single-world).
-    #[arg(long, default_value_t = 1)]
-    spells_det_k: usize,
+    /// Paired-CRN PIMC root determinization count `K` for Spell Era self-play & rooted T2 (`s*`-era default `4` when `--spells-wave >= 1`).
+    #[arg(long)]
+    spells_det_k: Option<usize>,
     /// Opt-in rooted T2 determinization count override (`0` = inherit `--spells-det-k`; `1` = single-world; `>= 2` = `K` paired-CRN worlds).
     #[arg(long, default_value_t = 0)]
     rooted_det_k: usize,
-    /// Ply-1 PW chance widening coefficient (`> 0.0` activates unbounded PW chance nodes; `0.0` = legacy fixed-K).
-    #[arg(long, default_value_t = 0.0)]
-    c_ch1: f32,
-    /// Ply-1 PW chance widening exponent (default `0.5`).
-    #[arg(long, default_value_t = 0.5)]
-    alpha_ch1: f32,
-    /// Ply >= 2 PW chance widening coefficient (`> 0.0` activates Ply >= 2 offer/merged PW chance nodes).
-    #[arg(long, default_value_t = 0.0)]
-    c_ch: f32,
-    /// Ply >= 2 PW chance widening exponent (default `0.5`).
-    #[arg(long, default_value_t = 0.5)]
-    alpha_ch: f32,
-    /// Enable flag-gated cross-turn public-state merging at Hero's turn starts (`chm=1`, default `false`).
-    #[arg(long, default_value_t = false)]
-    chance_merge: bool,
+    /// Ply-1 PW chance widening coefficient (`s*`-era default `2.0` when `--spells-wave >= 1`; `0.0` = legacy fixed-K).
+    #[arg(long)]
+    c_ch1: Option<f32>,
+    /// Ply-1 PW chance widening exponent (`s*`-era default `0.5`).
+    #[arg(long)]
+    alpha_ch1: Option<f32>,
+    /// Ply >= 2 PW chance widening coefficient (`s*`-era default `1.0` when `--spells-wave >= 1`).
+    #[arg(long)]
+    c_ch: Option<f32>,
+    /// Ply >= 2 PW chance widening exponent (`s*`-era default `0.5`).
+    #[arg(long)]
+    alpha_ch: Option<f32>,
+    /// Enable flag-gated cross-turn public-state merging at Hero's turn starts (`chm=1`, `s*`-era default `true` when `--spells-wave >= 1`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    chance_merge: Option<bool>,
     /// Ply-1 PW chance Visit-1 multi-draw probe count (`chik`, default `1` = off).
     #[arg(long, default_value_t = 1)]
     pw_init_k: u16,
     /// Ply >= 2 PW chance Visit-1 multi-draw probe count (`chik2`, default `1` = off).
     #[arg(long, default_value_t = 1)]
     pw_init_k_deep: u16,
-    /// Enable zero-SAT `Stage::CardSettlement` sibling mutant (`smut=1`, default `false`).
-    #[arg(long, default_value_t = false)]
-    spell_settle_mutant: bool,
+    /// Enable zero-SAT `Stage::CardSettlement` sibling mutant (`smut=1`, `s*`-era default `true` when `--spells-wave >= 1`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    spell_settle_mutant: Option<bool>,
     /// Enable zero-SAT `Stage::EndDurations` target-mutant (`emut=1`, default `false`).
     #[arg(long, default_value_t = false)]
     end_dur_mutant: bool,
-    /// Track B1: Bounded top-4 spell-tail `CorePool` bypass cap `B` (`stbc=B`, default `0` = legacy uncapped).
-    #[arg(long, default_value_t = 0)]
-    spell_tail_bypass_cap: u32,
-    /// Track B2: Minimal unified any-substage ancestor mutant under `spells_enabled` (`amut=1`, default `false`).
-    #[arg(long, default_value_t = false)]
-    amut: bool,
+    /// Track B1: Bounded top-4 spell-tail `CorePool` bypass cap `B` (`stbc=B`, `s*`-era default `2` when `--spells-wave >= 1`).
+    #[arg(long)]
+    spell_tail_bypass_cap: Option<u32>,
+    /// Track B2: Minimal unified any-substage ancestor mutant under `spells_enabled` (`amut=1`, `s*`-era default `true` when `--spells-wave >= 1`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    amut: Option<bool>,
     /// Track A5 (Phase 1a): Write multi-ply T1 joint-stage (`EndDurations` + diagnostic
     /// `CardSettlement`) telemetry records to non-trained `t2j/` and log `done_n>=2` vs
     /// `ply2_n>=2` summary stats (default `false`; strictly 0 change to live `t2/`).
@@ -2458,15 +2474,14 @@ struct LatticeGenArgs {
     /// Empirical-Bayes policy shrinkage (default `false`).
     #[arg(long, default_value_t = false)]
     t1_cs_ply2_eb: bool,
-    /// Track A5: Empirical-Bayes shrinkage pseudocount `n0` for `--t1-cs-ply2-eb` /
-    /// `--t1-joint-telemetry` / `--t1-ed-to-t2` (default `8.0`).
-    #[arg(long, default_value_t = T1_JOINT_DEFAULT_EB_N0)]
-    t1_cs_eb_n0: f64,
+    /// Track A5: Empirical-Bayes shrinkage pseudocount `n0` (`s*`-era default `8.0`).
+    #[arg(long)]
+    t1_cs_eb_n0: Option<f64>,
     /// Track B3a (Phase 3a): Harvest multi-ply `Stage::EndDurations` T2 records (`ply2_n>=2`,
     /// `mean=true`, EB shrinkage `t1_cs_eb_n0` on `wt` only) from T1 directly into live `t2/`
-    /// (default `false`).
-    #[arg(long, default_value_t = false)]
-    t1_ed_to_t2: bool,
+    /// (`s*`-era default `true`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    t1_ed_to_t2: Option<bool>,
     /// Track B3a (Phase 3a): Exclude `Stage::EndDurations` from 1-ply rooted T2 candidate
     /// collection (`rooted_q`, mirroring `Stage::CardSettlement` exclusion; default `false`).
     #[arg(long, default_value_t = false)]
@@ -2475,103 +2490,28 @@ struct LatticeGenArgs {
     gen_cli: GeneralingCliArgs,
 }
 
-/// A match spec naming a lattice net directory (tier1.onnx + tier2.onnx):
-/// its tier-1 net as a steps value net (for bids) and the lattice player.
-/// Parse optional `board10_spells` lattice-player prefix spec (`t2temp=`, `t2vprior=`,
-/// `pw=`, `rorder:`, `quick:`, `quicks=`, `quickp:`, `shadowq:`, `energy:`, `t1x=`,
-/// `vprior=`) for `lattice-match --generaling`, returning `(net_dir_or_dummy, params, t2temp, t2vtau)`.
-fn parse_generaling_spec(spec: &str) -> Result<(&str, T1Params, Option<f32>, Option<f32>)> {
-    let (spec, t2temp) = match spec.strip_prefix("t2temp=").and_then(|r| r.split_once(':')) {
-        Some((t, s)) => (s, Some(t.parse::<f32>()?)),
-        None => (spec, None),
-    };
-    let (spec, t2vtau) = match spec.strip_prefix("t2vprior=").and_then(|r| r.split_once(':')) {
-        Some((t, s)) => (s, Some(t.parse::<f32>()?)),
-        None => (spec, None),
-    };
-    let (spec, pw) = match spec.strip_prefix("pw=").and_then(|r| r.split_once(':')) {
-        Some((t, s)) => {
-            let (c, a) = t
-                .split_once([',', '/'])
-                .ok_or_else(|| anyhow!("pw=<c>,<alpha>"))?;
-            (s, Some((c.parse::<f32>()?, a.parse::<f32>()?)))
-        }
-        None => (spec, None),
-    };
-    let (spec, random_order) = match spec.strip_prefix("rorder:") {
-        Some(s) => (s, true),
-        None => (spec, false),
-    };
-    let (spec, quick) = match spec.strip_prefix("quick:") {
-        Some(s) => (s, true),
-        None => (spec, false),
-    };
-    let (spec, quick, quick_stages) =
-        match spec.strip_prefix("quicks=").and_then(|r| r.split_once(':')) {
-            Some((st, r)) => (r, true, stage_mask(st)?),
-            None => (spec, quick, 0u8),
-        };
-    let (spec, quick, quick_visited_plain) = match spec.strip_prefix("quickp:") {
-        Some(s) => (s, true, true),
-        None => (spec, quick, false),
-    };
-    let (spec, shadow_quick) = match spec.strip_prefix("shadowq:") {
-        Some(s) => (s, true),
-        None => (spec, false),
-    };
-    let (spec, energy) = match spec.strip_prefix("energy:") {
-        Some(s) => (s, true),
-        None => (spec, false),
-    };
-    let (spec, t1x) = match spec.strip_prefix("t1x=").and_then(|r| r.split_once(':')) {
-        Some((x, r)) => (r, parse_t1x_pairs(x)?),
-        None => (spec, Vec::new()),
-    };
-    let (spec, vtau) = match spec.strip_prefix("vprior=").and_then(|r| r.split_once(':')) {
-        Some((t, s)) => (s, t.parse::<f32>()?),
-        None => (spec, 0.0),
-    };
-    let mut params = T1Params {
-        energy_prior: energy,
-        value_prior_tau: vtau,
-        random_order,
-        quick,
-        quick_stages,
-        quick_visited_plain,
-        shadow_quick,
-        ..Default::default()
-    };
-    if let Some((c, a)) = pw {
-        params.pw_c = c;
-        params.pw_alpha = a;
-    }
-    apply_t1x(&mut params, &t1x)?;
-    Ok((spec, params, t2temp, t2vtau))
+/// Parsed prefix overrides from a lattice / generaling player spec string.
+struct ParsedLatticeSpec<'a> {
+    spec: &'a str,
+    params: T1Params,
+    t2temp: Option<f32>,
+    t2vtau: Option<f32>,
+    secs: f64,
+    tscdf: Option<f32>,
+    t1x_keys: Vec<String>,
 }
 
-/// Anything else is a steps spec, passed through.
-fn lattice_play(spec: &str, n1: u32, inflight: usize) -> Result<(String, Option<LatticePlay>)> {
-    let (name, play, _meta) = lattice_play_with_meta(spec, n1, inflight)?;
-    Ok((name, play))
-}
-
-fn lattice_play_with_meta(
-    spec: &str,
-    n1: u32,
-    inflight: usize,
-) -> Result<(String, Option<LatticePlay>, Option<NetMeta>)> {
-    // `bridge:<steps net>`: the lattice search on a steps value net (tier-1
-    // values, tier-2 child values on partial turns, uniform priors).
-    if let Some(net) = spec.strip_prefix("bridge:") {
-        let eval: std::sync::Arc<dyn minions_engine::lattice::LatticeEval> =
-            std::sync::Arc::new(minions_engine::lattice::StepsBridge { eval: load_step_eval_runners(net, "trt", 1)? });
-        let play = LatticePlay { eval, n1, inflight, params: Default::default(), secs: 0.0, cheap: None };
-        return Ok((net.to_string(), Some(play), None));
-    }
-    // `secs=<s>:<spec>`: search s seconds a turn instead of n1 visits;
-    // `pw=<c>,<alpha>:<spec>`: tier-1 widening k(N) = ceil(c * N^alpha).
-    // `t2temp=<t>:` divides tier 2's prior logits by t (`inf`: uniform tier-2
-    // priors); `t2vprior=<tau>:` makes them the kids' values over tau.
+/// Parse optional `board10_spells` lattice-player prefix spec (`legacy:`, `t2temp=`,
+/// `t2vprior=`, `secs=`, `pw=`, `rorder:`, `quick:`, `noquick:`, `quicks=`, `quickp:`,
+/// `noquickp:`, `shadowq:`, `ts:`, `ts=`, `tscdf:`, `energy:`, `t1x=`, `vprior=`).
+///
+/// Defaults to [`T1Params::s_era_default`] unless `legacy_defaults` is true or the spec
+/// starts with `legacy:`. Every explicit prefix overrides only its own field(s).
+fn parse_lattice_spec_params(spec: &str, legacy_defaults: bool) -> Result<ParsedLatticeSpec<'_>> {
+    let (spec, use_legacy) = match spec.strip_prefix("legacy:") {
+        Some(s) => (s, true),
+        None => (spec, legacy_defaults),
+    };
     let (spec, t2temp) = match spec.strip_prefix("t2temp=").and_then(|r| r.split_once(':')) {
         Some((t, s)) => (s, Some(t.parse::<f32>()?)),
         None => (spec, None),
@@ -2586,54 +2526,54 @@ fn lattice_play_with_meta(
     };
     let (spec, pw) = match spec.strip_prefix("pw=").and_then(|r| r.split_once(':')) {
         Some((t, s)) => {
-            // `/` also separates them (a match's `--b` list splits on commas).
-            let (c, a) = t.split_once([',', '/']).ok_or_else(|| anyhow::anyhow!("pw=<c>,<alpha>"))?;
+            let (c, a) = t
+                .split_once([',', '/'])
+                .ok_or_else(|| anyhow!("pw=<c>,<alpha>"))?;
             (s, Some((c.parse::<f32>()?, a.parse::<f32>()?)))
         }
         None => (spec, None),
     };
-    // `rorder:<spec>`: tier-2 lattices over a random variable order (an
-    // ablation of the order-free lattice), combinable with the prefixes below.
     let (spec, random_order) = match spec.strip_prefix("rorder:") {
-        Some(s) => (s, true),
-        None => (spec, false),
+        Some(s) => (s, Some(true)),
+        None => (spec, None),
     };
-    // `quick:<spec>`: quick tier-2 descents (`Lattice::quick`).
-    let (spec, quick) = match spec.strip_prefix("quick:") {
-        Some(s) => (s, true),
-        None => (spec, false),
-    };
-    // `quicks=<stages>:<spec>`: quick descents only at nodes of the given
-    // stages (letters f, m, s; `Lattice::quick_stages`), plain PUCT elsewhere.
-    let (spec, quick, quick_stages) = match spec.strip_prefix("quicks=").and_then(|r| r.split_once(':')) {
-        Some((st, r)) => (r, true, stage_mask(st)?),
-        None => (spec, quick, 0u8),
-    };
-    // `quickp:<spec>`: quick descents at fresh nodes only, plain PUCT at
-    // visited ones (`Lattice::quick_visited_plain`); combinable with quicks=.
-    let (spec, quick, quick_visited_plain) = match spec.strip_prefix("quickp:") {
-        Some(s) => (s, true, true),
-        None => (spec, quick, false),
-    };
-    // `shadowq:<spec>`: plain descents count where quick ones would have
-    // diverged (`Lattice::shadow_quick`; reported at the end).
-    let (spec, shadow_quick) = match spec.strip_prefix("shadowq:") {
-        Some(s) => (s, true),
-        None => (spec, false),
-    };
-    // `ts:<spec>` / `ts=<beta>/<min children>/<a>/<b>/<drift>/<floor c>/<select only>:<spec>`: Thompson-
-    // sampling selection and widening (`T1Params::ts`); unset fields keep
-    // their defaults.
-    let (spec, ts) = if let Some(r) = spec.strip_prefix("ts:") {
-        (r, Some(Vec::new()))
-    } else if let Some((t, r)) = spec.strip_prefix("ts=").and_then(|r| r.split_once(':')) {
-        (r, Some(t.split('/').map(|x| x.parse::<f32>()).collect::<Result<Vec<_>, _>>()?))
+    let (spec, quick_override) = if let Some(s) = spec.strip_prefix("noquick:") {
+        (s, Some((false, Some(false))))
+    } else if let Some(s) = spec.strip_prefix("quick:") {
+        (s, Some((true, None)))
     } else {
         (spec, None)
     };
-    // `tscdf:` / `tscdf=<k0>:`: Thompson sampling (as `ts:`) with each
-    // node's distribution from the net's --cdf head (`<lattice dir>/cdf.bin`,
-    // python/minions_cdf_export.py); k0 shrinks a child's spread with visits.
+    let (spec, quick_stages) =
+        match spec.strip_prefix("quicks=").and_then(|r| r.split_once(':')) {
+            Some((st, r)) => (r, Some(stage_mask(st)?)),
+            None => (spec, None),
+        };
+    let (spec, quickp_override) = if let Some(s) = spec.strip_prefix("noquickp:") {
+        (s, Some((None, false)))
+    } else if let Some(s) = spec.strip_prefix("quickp:") {
+        (s, Some((Some(true), true)))
+    } else {
+        (spec, None)
+    };
+    let (spec, shadow_quick) = match spec.strip_prefix("shadowq:") {
+        Some(s) => (s, Some(true)),
+        None => (spec, None),
+    };
+    let (spec, ts) = if let Some(r) = spec.strip_prefix("ts:") {
+        (r, Some(Vec::new()))
+    } else if let Some((t, r)) = spec.strip_prefix("ts=").and_then(|r| r.split_once(':')) {
+        (
+            r,
+            Some(
+                t.split('/')
+                    .map(|x| x.parse::<f32>())
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+        )
+    } else {
+        (spec, None)
+    };
     let (spec, tscdf) = if let Some(r) = spec.strip_prefix("tscdf:") {
         (r, Some(1.0f32))
     } else if let Some((t, r)) = spec.strip_prefix("tscdf=").and_then(|r| r.split_once(':')) {
@@ -2641,104 +2581,48 @@ fn lattice_play_with_meta(
     } else {
         (spec, None)
     };
-    // `energy:<lattice dir>`: tier-1 priors from the net's energies;
-    // `vprior=<tau>:<lattice dir>`: from the children's static values.
     let (spec, energy) = match spec.strip_prefix("energy:") {
-        Some(s) => (s, true),
-        None => (spec, false),
+        Some(s) => (s, Some(true)),
+        None => (spec, None),
     };
-    // `t1x=<key>=<value>,...:<spec>`: tier-1 widening variants (the user's
-    // 2026-10-23 list), each alone or together: wopt (widening values are
-    // options), ov1 (with wopt, a child's first visit replaces its value by
-    // its own tier-1 value), skid (new turns valued by the tier-2 kid value), az/as0/as1
-    // (early-stopped widenings, `T1Params::abort_z`), rp/rl (widenings from
-    // a child's partial turn, `T1Params::reuse_p`).
     let (spec, t1x) = match spec.strip_prefix("t1x=").and_then(|r| r.split_once(':')) {
         Some((x, r)) => (r, parse_t1x_pairs(x)?),
         None => (spec, Vec::new()),
     };
     let (spec, vtau) = match spec.strip_prefix("vprior=").and_then(|r| r.split_once(':')) {
-        Some((t, s)) => (s, t.parse::<f32>()?),
-        None => (spec, 0.0),
-    };
-    // `cheap=<tau1>@<n8 file>:<lattice dir>`: the cheap two-tier search (cheap.rs): an nnue8 walk as tier 2, tier-1
-    // priors softmax(turn values / tau1), the lattice dir's net for tier-1 values only.
-    // `cheapg=`: the same, every new turn valued by the GPU at its widening.
-    let (spec, cheapg) = match spec.strip_prefix("cheapg=") {
-        Some(r) => (r, true),
-        None => (spec, false),
-    };
-    let spec_c = if cheapg { format!("cheap={spec}") } else { spec.to_string() };
-    let spec = spec_c.as_str();
-    let (spec, cheap) = match spec.strip_prefix("cheap=").and_then(|r| r.split_once(':')) {
-        Some((x, r)) => {
-            let (t, f) = x.split_once('@').ok_or_else(|| anyhow::anyhow!("cheap=<tau1>@<file>"))?;
-            let net = std::sync::Arc::new(minions_engine::nnue8::Net8::load(std::path::Path::new(f))?);
-            let mut c = minions_engine::cheap::CheapCfg::new(net);
-            // a trunk-conditioned NNUE: its head beside it
-            let hp = std::path::Path::new(f).with_file_name("n8head.bin");
-            if hp.exists() {
-                c.head = Some(std::sync::Arc::new(minions_engine::nnue8::TrunkHead::load(&hp)?));
-            }
-            // `<tau1>/<ratio>`: equal-time tier 2 (walk time = ratio x GPU time); more options as
-            // `<tau1>,r=<ratio>,k=<pool k>,c2=..,t2=..,c1=..,fpu=..,tries=..`
-            let mut it = t.split(',');
-            let t = it.next().unwrap_or("0.05");
-            let (t, ratio) = match t.split_once('/') {
-                Some((t, r)) => (t, Some(r.parse::<f32>()?)),
-                None => (t, None),
-            };
-            c.tau1 = t.parse::<f32>()?;
-            c.t2_ratio = ratio;
-            for kv in it {
-                let (k, v) = kv.split_once('=').ok_or_else(|| anyhow::anyhow!("cheap option {kv}: want key=value"))?;
-                c.set_opt(k, v)?;
-            }
-            c.gpu_widen |= cheapg;
-            (r, Some(c))
-        }
+        Some((t, s)) => (s, Some(t.parse::<f32>()?)),
         None => (spec, None),
     };
-    // `t2nnue=<tau>@<file>:<lattice dir>`: tier 2 from a CPU NNUE (t2nnue.rs), priors values / tau.
-    let (spec, t2nnue) = match spec.strip_prefix("t2nnue=").and_then(|r| r.split_once(':')) {
-        Some((x, r)) => {
-            let (t, f) = x.split_once('@').ok_or_else(|| anyhow::anyhow!("t2nnue=<tau>@<file>"))?;
-            (r, Some((t.parse::<f32>()?, std::sync::Arc::new(minions_engine::t2nnue::T2Nnue::load(std::path::Path::new(f))?))))
-        }
-        None => (spec, None),
+    let mut params = if use_legacy {
+        T1Params::default()
+    } else {
+        T1Params::s_era_default()
     };
-    // `t2r=<stages>@<n8.bin>:`: tier-2 expansions of the listed stages (f, m, s) from the CPU NNUE, the rest on the
-    // GPU (t2route.rs; the self-play side is LATTICE_NNUE).
-    let (spec, t2r) = match spec.strip_prefix("t2r=").and_then(|r| r.split_once(':')) {
-        Some((x, r)) => {
-            let (st, f) = x.split_once('@').ok_or_else(|| anyhow::anyhow!("t2r=<stages>@<n8.bin>"))?;
-            (r, Some(std::sync::Arc::new(minions_engine::t2route::T2Route::new(std::path::Path::new(f), st)?)))
-        }
-        None => (spec, None),
-    };
-    let dir = Path::new(spec);
-    if !dir.join("tier1.onnx").is_file()
-        && !(dir.join("tier1_board.onnx").is_file() && dir.join("tier1_world_head.onnx").is_file())
-    {
-        return Ok((spec.to_string(), None, None));
-    }
-    // LATTICE_SESSIONS: runner sessions for matches and tools (lattice-gen has --lattice-sessions).
-    let sessions = env_var("LATTICE_SESSIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-    let mut ev = OrtLatticeEval::load(dir, "trt", true, sessions)?;
-    ev.set_t2_prior(t2temp, t2vtau);
-    let meta = NetMeta::from_ort_eval(dir, &ev);
-    let eval: std::sync::Arc<dyn minions_engine::lattice::LatticeEval> = match t2nnue {
-        Some((tau, nnue)) => std::sync::Arc::new(minions_engine::t2nnue::NnueSplit { gpu: std::sync::Arc::new(ev), nnue, tau }),
-        None => std::sync::Arc::new(ev),
-    };
-    let eval: std::sync::Arc<dyn minions_engine::lattice::LatticeEval> = match t2r {
-        Some(route) => std::sync::Arc::new(minions_engine::t2route::RoutedEval { gpu: eval, route }),
-        None => eval,
-    };
-    let mut params = minions_engine::tier1::T1Params { energy_prior: energy, value_prior_tau: vtau, random_order, quick, quick_stages, quick_visited_plain, shadow_quick, ..Default::default() };
     if let Some((c, a)) = pw {
         params.pw_c = c;
         params.pw_alpha = a;
+    }
+    if let Some(ro) = random_order {
+        params.random_order = ro;
+    }
+    if let Some((q, qp)) = quick_override {
+        params.quick = q;
+        if let Some(qpv) = qp {
+            params.quick_visited_plain = qpv;
+        }
+    }
+    if let Some(qs) = quick_stages {
+        params.quick = true;
+        params.quick_stages = qs;
+    }
+    if let Some((q_opt, qpv)) = quickp_override {
+        if let Some(q) = q_opt {
+            params.quick = q;
+        }
+        params.quick_visited_plain = qpv;
+    }
+    if let Some(sq) = shadow_quick {
+        params.shadow_quick = sq;
     }
     if let Some(v) = ts {
         params.ts = true;
@@ -2764,19 +2648,694 @@ fn lattice_play_with_meta(
             params.ts_select_only = x != 0.0;
         }
     }
+    if let Some(en) = energy {
+        params.energy_prior = en;
+    }
+    let t1x_keys: Vec<String> = t1x.iter().map(|(k, _)| k.clone()).collect();
+    apply_t1x(&mut params, &t1x)?;
+    if let Some(vt) = vtau {
+        params.value_prior_tau = vt;
+    }
+    Ok(ParsedLatticeSpec {
+        spec,
+        params,
+        t2temp,
+        t2vtau,
+        secs,
+        tscdf,
+        t1x_keys,
+    })
+}
+
+/// Apply global match-level spell CLI overrides on top of parsed per-seat [`T1Params`],
+/// letting explicit per-seat `t1x=` keys take precedence over global CLI flags.
+#[allow(clippy::too_many_arguments)]
+fn apply_match_spell_cli_overrides(
+    params: &mut T1Params,
+    t1x_keys: &[String],
+    c_ch1: Option<f32>,
+    alpha_ch1: Option<f32>,
+    c_ch: Option<f32>,
+    alpha_ch: Option<f32>,
+    chance_merge: bool,
+    pw_init_k: Option<u16>,
+    pw_init_k_deep: Option<u16>,
+    spell_settle_mutant: bool,
+    end_dur_mutant: bool,
+    spell_tail_bypass_cap: u32,
+    amut: bool,
+) {
+    let has_key = |k: &str| t1x_keys.iter().any(|x| x == k);
+    if let Some(v) = c_ch1 {
+        if !has_key("cch1") {
+            params.c_ch1 = v;
+            if let Some(a) = alpha_ch1 {
+                if !has_key("ach1") {
+                    params.alpha_ch1 = a;
+                }
+            }
+        }
+    } else if let Some(a) = alpha_ch1 {
+        if !has_key("ach1") {
+            params.alpha_ch1 = a;
+        }
+    }
+    if let Some(v) = c_ch {
+        if !has_key("cch") {
+            params.c_ch = v;
+            if let Some(a) = alpha_ch {
+                if !has_key("ach2") && !has_key("ach") {
+                    params.alpha_ch = a;
+                }
+            }
+        }
+    } else if let Some(a) = alpha_ch {
+        if !has_key("ach2") && !has_key("ach") {
+            params.alpha_ch = a;
+        }
+    }
+    if chance_merge && !has_key("chm") {
+        params.chance_merge = true;
+    }
+    if let Some(v) = pw_init_k {
+        if !has_key("chik") {
+            params.pw_init_k = v.max(1);
+        }
+    }
+    if let Some(v) = pw_init_k_deep {
+        if !has_key("chik2") {
+            params.pw_init_k_deep = v.max(1);
+        }
+    }
+    if spell_settle_mutant && !has_key("smut") {
+        params.spell_settle_mutant = true;
+    }
+    if end_dur_mutant && !has_key("emut") {
+        params.end_dur_mutant = true;
+    }
+    if spell_tail_bypass_cap > 0 && !has_key("stbc") {
+        params.spell_tail_bypass_cap = spell_tail_bypass_cap;
+    }
+    if amut && !has_key("amut") {
+        params.amut = true;
+    }
+}
+
+/// Parse optional `board10_spells` lattice-player prefix spec for `lattice-match --generaling`,
+/// returning `(net_dir_or_dummy, params, t2temp, t2vtau)`.
+/// Defaults to [`T1Params::s_era_default`] unless `legacy:` prefix is present.
+#[cfg(test)]
+fn parse_generaling_spec(spec: &str) -> Result<(&str, T1Params, Option<f32>, Option<f32>)> {
+    let parsed = parse_lattice_spec_params(spec, false)?;
+    Ok((parsed.spec, parsed.params, parsed.t2temp, parsed.t2vtau))
+}
+
+/// Anything else is a steps spec, passed through.
+fn lattice_play(spec: &str, n1: u32, inflight: usize) -> Result<(String, Option<LatticePlay>)> {
+    let (name, play, _meta, _keys) = lattice_play_with_meta_mode(spec, n1, inflight, false)?;
+    Ok((name, play))
+}
+
+fn lattice_play_with_keys(
+    spec: &str,
+    n1: u32,
+    inflight: usize,
+    legacy_defaults: bool,
+) -> Result<(String, Option<LatticePlay>, Vec<String>)> {
+    let (name, play, _meta, keys) =
+        lattice_play_with_meta_mode(spec, n1, inflight, legacy_defaults)?;
+    Ok((name, play, keys))
+}
+
+fn lattice_play_with_meta_mode(
+    spec: &str,
+    n1: u32,
+    inflight: usize,
+    legacy_defaults: bool,
+) -> Result<(String, Option<LatticePlay>, Option<NetMeta>, Vec<String>)> {
+    // `bridge:<steps net>`: the lattice search on a steps value net (tier-1
+    // values, tier-2 child values on partial turns, uniform priors).
+    if let Some(net) = spec.strip_prefix("bridge:") {
+        let eval: Arc<dyn LatticeEval> = Arc::new(StepsBridge {
+            eval: load_step_eval_runners(net, "trt", 1)?,
+        });
+        let play = LatticePlay {
+            eval,
+            n1,
+            inflight,
+            params: T1Params::default(),
+            secs: 0.0,
+            cheap: None,
+        };
+        return Ok((net.to_string(), Some(play), None, Vec::new()));
+    }
+    let parsed = parse_lattice_spec_params(spec, legacy_defaults)?;
+    let spec = parsed.spec;
+    let mut params = parsed.params;
+    let t2temp = parsed.t2temp;
+    let t2vtau = parsed.t2vtau;
+    let secs = parsed.secs;
+    let tscdf = parsed.tscdf;
+    let t1x_keys = parsed.t1x_keys;
+    // `cheap=<tau1>@<n8 file>:<lattice dir>`: the cheap two-tier search (cheap.rs): an nnue8 walk as tier 2, tier-1
+    // priors softmax(turn values / tau1), the lattice dir's net for tier-1 values only.
+    // `cheapg=`: the same, every new turn valued by the GPU at its widening.
+    let (spec, cheapg) = match spec.strip_prefix("cheapg=") {
+        Some(r) => (r, true),
+        None => (spec, false),
+    };
+    let spec_c = if cheapg {
+        format!("cheap={spec}")
+    } else {
+        spec.to_string()
+    };
+    let spec = spec_c.as_str();
+    let (spec, cheap) = match spec.strip_prefix("cheap=").and_then(|r| r.split_once(':')) {
+        Some((x, r)) => {
+            let (t, f) = x
+                .split_once('@')
+                .ok_or_else(|| anyhow!("cheap=<tau1>@<file>"))?;
+            let net = Arc::new(Net8::load(Path::new(f))?);
+            let mut c = CheapCfg::new(net);
+            // a trunk-conditioned NNUE: its head beside it
+            let hp = Path::new(f).with_file_name("n8head.bin");
+            if hp.exists() {
+                c.head = Some(Arc::new(TrunkHead::load(&hp)?));
+            }
+            // `<tau1>/<ratio>`: equal-time tier 2 (walk time = ratio x GPU time); more options as
+            // `<tau1>,r=<ratio>,k=<pool k>,c2=..,t2=..,c1=..,fpu=..,tries=..`
+            let mut it = t.split(',');
+            let t = it.next().unwrap_or("0.05");
+            let (t, ratio) = match t.split_once('/') {
+                Some((t, r)) => (t, Some(r.parse::<f32>()?)),
+                None => (t, None),
+            };
+            c.tau1 = t.parse::<f32>()?;
+            c.t2_ratio = ratio;
+            for kv in it {
+                let (k, v) = kv
+                    .split_once('=')
+                    .ok_or_else(|| anyhow!("cheap option {kv}: want key=value"))?;
+                c.set_opt(k, v)?;
+            }
+            c.gpu_widen |= cheapg;
+            (r, Some(c))
+        }
+        None => (spec, None),
+    };
+    // `t2nnue=<tau>@<file>:<lattice dir>`: tier 2 from a CPU NNUE (t2nnue.rs), priors values / tau.
+    let (spec, t2nnue) = match spec.strip_prefix("t2nnue=").and_then(|r| r.split_once(':')) {
+        Some((x, r)) => {
+            let (t, f) = x
+                .split_once('@')
+                .ok_or_else(|| anyhow!("t2nnue=<tau>@<file>"))?;
+            (r, Some((t.parse::<f32>()?, Arc::new(T2Nnue::load(Path::new(f))?))))
+        }
+        None => (spec, None),
+    };
+    // `t2r=<stages>@<n8.bin>:`: tier-2 expansions of the listed stages (f, m, s) from the CPU NNUE, the rest on the
+    // GPU (t2route.rs; the self-play side is LATTICE_NNUE).
+    let (spec, t2r) = match spec.strip_prefix("t2r=").and_then(|r| r.split_once(':')) {
+        Some((x, r)) => {
+            let (st, f) = x
+                .split_once('@')
+                .ok_or_else(|| anyhow!("t2r=<stages>@<n8.bin>"))?;
+            (r, Some(Arc::new(T2Route::new(Path::new(f), st)?)))
+        }
+        None => (spec, None),
+    };
+    let dir = Path::new(spec);
+    if !dir.join("tier1.onnx").is_file()
+        && !(dir.join("tier1_board.onnx").is_file() && dir.join("tier1_world_head.onnx").is_file())
+    {
+        return Ok((spec.to_string(), None, None, t1x_keys));
+    }
+    // LATTICE_SESSIONS: runner sessions for matches and tools (lattice-gen has --lattice-sessions).
+    let sessions = env_var("LATTICE_SESSIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let mut ev = OrtLatticeEval::load(dir, "trt", true, sessions)?;
+    ev.set_t2_prior(t2temp, t2vtau);
+    let meta = NetMeta::from_ort_eval(dir, &ev);
+    let eval: Arc<dyn LatticeEval> = match t2nnue {
+        Some((tau, nnue)) => Arc::new(NnueSplit {
+            gpu: Arc::new(ev),
+            nnue,
+            tau,
+        }),
+        None => Arc::new(ev),
+    };
+    let eval: Arc<dyn LatticeEval> = match t2r {
+        Some(route) => Arc::new(RoutedEval { gpu: eval, route }),
+        None => eval,
+    };
     if let Some(k0) = tscdf {
         params.ts = true;
         params.ts_k0 = k0;
-        params.ts_cdf = Some(std::sync::Arc::new(minions_engine::cdf::CdfHead::load(&dir.join("cdf.bin"))?));
+        params.ts_cdf = Some(Arc::new(CdfHead::load(&dir.join("cdf.bin"))?));
     }
-    apply_t1x(&mut params, &t1x)?;
     let cheap = cheap.map(|mut c| {
         c.pw_c = params.pw_c;
         c.pw_alpha = params.pw_alpha;
         c
     });
-    let play = LatticePlay { eval, n1, inflight, params, secs, cheap };
-    Ok((dir.join("value_sparse.onnx").to_string_lossy().into_owned(), Some(play), Some(meta)))
+    let play = LatticePlay {
+        eval,
+        n1,
+        inflight,
+        params,
+        secs,
+        cheap,
+    };
+    Ok((
+        dir.join("value_sparse.onnx").to_string_lossy().into_owned(),
+        Some(play),
+        Some(meta),
+        t1x_keys,
+    ))
+}
+
+/// Resolve [`LatticeGenArgs`] into `(GenConfig, t2_cache_mb)`.
+///
+/// Defaults to [`GenConfig::s_era_default`] (`S_ERA_T2_CACHE_MB = 1024`) unless
+/// `--legacy-defaults` is passed, with any explicit CLI flag overriding its field on top.
+fn resolve_lattice_gen_config(lg: &LatticeGenArgs) -> Result<(GenConfig, usize)> {
+    ensure!(
+        (1..=(B_MAX as u8)).contains(&lg.gen_cli.num_boards),
+        "lattice-gen: --num-boards must be in 1..={B_MAX}, got {}",
+        lg.gen_cli.num_boards
+    );
+    ensure!(
+        lg.points_to_win >= 1,
+        "--points-to-win must be >= 1, got {}",
+        lg.points_to_win
+    );
+    ensure!(
+        lg.spells_wave <= MAX_SPELLS_WAVE,
+        "lattice-gen: --spells-wave must be in 0..={MAX_SPELLS_WAVE}, got {}",
+        lg.spells_wave
+    );
+    let ev_mode = parse_ev_mode(&lg.gen_cli.ev_mode)?;
+    let mp_probs = match lg.mp_probs.as_deref() {
+        Some(spec) => parse_mp_probs(spec)?,
+        None => Vec::new(),
+    };
+    let roster_mix = if lg.arb_roster {
+        parse_roster_mix(&lg.roster_mix)?
+    } else {
+        Vec::new()
+    };
+    let necro_mix = parse_necro_mix(&lg.necro_mix)?;
+    let base = if lg.legacy_defaults {
+        GenConfig::default()
+    } else {
+        GenConfig::s_era_default()
+    };
+    let t2_cache_mb = lg
+        .t2_cache_mb
+        .unwrap_or(if lg.legacy_defaults { 0 } else { S_ERA_T2_CACHE_MB });
+    let inflight = lg.inflight.unwrap_or(base.inflight1);
+    let keep_tree_protect_top = lg
+        .keep_tree_protect_top
+        .unwrap_or(base.keep_tree_protect_top);
+    let spells_on = lg.spells_wave >= 1;
+    let target_shrink = if lg.target_shrink.is_empty() {
+        None
+    } else {
+        let f: Vec<&str> = lg.target_shrink.split(':').collect();
+        ensure!(f.len() == 3, "--target-shrink n0:kappa:est_min");
+        Some((f[0].parse()?, f[1].parse()?, f[2].parse()?))
+    };
+    let cfg = GenConfig {
+        out: PathBuf::from(&lg.out),
+        workers: lg.workers,
+        games: lg.games,
+        n1: lg.n1,
+        inflight1: inflight,
+        t1: T1Params {
+            c_puct: lg.c1.unwrap_or(base.t1.c_puct),
+            pw_c: lg.pw_c.unwrap_or(base.t1.pw_c),
+            pw_alpha: lg.pw_alpha.unwrap_or(base.t1.pw_alpha),
+            backup_p: lg.backup_p.unwrap_or(base.t1.backup_p),
+            backup_p_deep: lg.backup_p_deep,
+            widen_option: lg.widen_option,
+            widen_weight: lg.widen_weight,
+            frac_visits: lg.frac_visits,
+            frac_temp: lg.frac_temp,
+            mutant_p: lg.mutant_p.unwrap_or(base.t1.mutant_p),
+            mutant_fast: lg.mutant_fast.unwrap_or(base.t1.mutant_fast),
+            mutant_cap: lg.mutant_cap,
+            mutant_guide_temp: lg.mutant_guide_temp.unwrap_or(base.t1.mutant_guide_temp),
+            var_priors_skip_inherit: lg
+                .var_priors_skip_inherit
+                .unwrap_or(base.t1.var_priors_skip_inherit),
+            mutant_p_deep: lg.mutant_p_deep.unwrap_or(base.t1.mutant_p_deep),
+            mutant_warmup: lg.mutant_warmup,
+            shrink_n0: lg.shrink_n0,
+            shrink_kappa: lg.shrink_kappa,
+            shrink_n0_deep: lg.shrink_n0_deep,
+            shrink_est_min: lg.shrink_est_min,
+            pw_c_deep: lg.pw_c_deep.unwrap_or(base.t1.pw_c_deep),
+            pw_alpha_deep: lg.pw_alpha_deep,
+            retries: lg.retries,
+            c2: lg.c2,
+            energy_prior: lg.energy_prior,
+            energy_temp: lg.energy_temp,
+            value_prior_tau: lg.value_prior_tau.unwrap_or(base.t1.value_prior_tau),
+            quick: lg.quick.unwrap_or(base.t1.quick),
+            quick_stages: stage_mask(&lg.quick_stages)?,
+            quick_visited_plain: lg
+                .quick_visited_plain
+                .unwrap_or(base.t1.quick_visited_plain),
+            t2_inhibit: lg.t2_inhibit,
+            t2_take: lg.t2_take.unwrap_or(base.t1.t2_take),
+            reuse_p: lg.reuse_p.unwrap_or(base.t1.reuse_p),
+            reuse_level: lg.reuse_level.unwrap_or(base.t1.reuse_level),
+            core_thompson: lg.core_thompson.unwrap_or(base.t1.core_thompson),
+            ts_a: lg.ts_a.unwrap_or(base.t1.ts_a),
+            ts_b: lg.ts_b.unwrap_or(base.t1.ts_b),
+            fmut_followup: lg.fmut_followup,
+            core_pool: lg.core_pool.unwrap_or(base.t1.core_pool),
+            core_pool_c: lg.core_pool_c.unwrap_or(base.t1.core_pool_c),
+            core_pool_burst: lg.core_pool_burst.unwrap_or(base.t1.core_pool_burst),
+            core_pool_ew: lg.core_pool_ew.unwrap_or(base.t1.core_pool_ew),
+            core_pool_ew_rel: lg.core_pool_ew_rel,
+            core_pool_revisit_cap: lg.core_pool_revisit_cap,
+            core_pool_max_park: lg.core_pool_max_park,
+            core_pool_burst_min_revisits: lg
+                .core_pool_burst_min_revisits
+                .unwrap_or(base.t1.core_pool_burst_min_revisits),
+            core_pool_burst_screen: lg
+                .core_pool_burst_screen
+                .unwrap_or(base.t1.core_pool_burst_screen),
+            core_pool_deep_min: lg.core_pool_deep_min.unwrap_or(base.t1.core_pool_deep_min),
+            core_pool_burst_cap: lg
+                .core_pool_burst_cap
+                .unwrap_or(base.t1.core_pool_burst_cap),
+            core_bandit: lg.core_bandit,
+            core_c: lg.core_c,
+            core_pdc: lg.core_pdc,
+            energy_1n: lg.energy_1n.unwrap_or(base.t1.energy_1n),
+            energy_1n_core: lg.energy_1n_core.unwrap_or(base.t1.energy_1n_core),
+            energy_1n_core_strict: lg
+                .energy_1n_core_strict
+                .unwrap_or(base.t1.energy_1n_core_strict),
+            sib_reprice: lg.sib_reprice,
+            sib_reprice_scale: lg.sib_reprice_scale,
+            sib_reprice_nu: lg.sib_reprice_nu,
+            sib_reprice_mode: lg.sib_reprice_mode,
+            sib_reprice_core_min: lg.sib_reprice_core_min,
+            sib_reprice_min_evidence: lg.sib_reprice_min_evidence,
+            sib_reprice_beta: lg.sib_reprice_beta,
+            sib_reprice_interior: lg.sib_reprice_interior,
+            sib_reprice_mut: lg.sib_reprice_mut,
+            sib_escape_k: lg.sib_escape_k,
+            sib_escape_min: lg.sib_escape_min,
+            sib_escape_const: lg.sib_escape_const,
+            t2_value_prior_tau: lg.t2_value_prior_tau,
+            t2_puct_temp: lg.t2_puct_temp,
+            t2_puct_cool: lg.t2_puct_cool,
+            t2_prior_floor: lg.t2_prior_floor.unwrap_or(base.t1.t2_prior_floor),
+            t2_var_order: lg.t2_var_order,
+            combat_split: lg.combat_split.unwrap_or(base.t1.combat_split),
+            t2_r_synergy: lg.t2_r_synergy,
+            t2_exp_credit: lg.t2_exp_credit.unwrap_or(base.t1.t2_exp_credit),
+            ply_dedup: lg.ply_dedup.unwrap_or(base.t1.ply_dedup),
+            kill_reuse_dead: lg.kill_reuse_dead.unwrap_or(base.t1.kill_reuse_dead),
+            t2_spawn_buy_eval: lg.t2_spawn_buy_eval,
+            t2_keep_taken_returns: lg
+                .t2_keep_taken_returns
+                .unwrap_or(base.t1.t2_keep_taken_returns),
+            canon_spawns: lg.canon_spawns,
+            pri_denom_cap: lg.pri_denom_cap.unwrap_or(base.t1.pri_denom_cap),
+            early_widen_stop: lg.early_widen_stop.unwrap_or(base.t1.early_widen_stop),
+            keep_tree_protect_top,
+            pick_lcb_c: lg.pick_lcb_c,
+            pick_lcb_min_n: lg.pick_lcb_min_n,
+            c_ch1: if spells_on {
+                lg.c_ch1.unwrap_or(base.t1.c_ch1)
+            } else {
+                0.0
+            },
+            alpha_ch1: lg.alpha_ch1.unwrap_or(base.t1.alpha_ch1),
+            c_ch: if spells_on {
+                lg.c_ch.unwrap_or(base.t1.c_ch)
+            } else {
+                0.0
+            },
+            alpha_ch: lg.alpha_ch.unwrap_or(base.t1.alpha_ch),
+            chance_merge: spells_on && lg.chance_merge.unwrap_or(base.t1.chance_merge),
+            pw_init_k: if spells_on { lg.pw_init_k.max(1) } else { 1 },
+            pw_init_k_deep: if spells_on {
+                lg.pw_init_k_deep.max(1)
+            } else {
+                1
+            },
+            spell_settle_mutant: spells_on
+                && lg
+                    .spell_settle_mutant
+                    .unwrap_or(base.t1.spell_settle_mutant),
+            end_dur_mutant: spells_on && lg.end_dur_mutant,
+            spell_tail_bypass_cap: if spells_on {
+                lg.spell_tail_bypass_cap
+                    .unwrap_or(base.t1.spell_tail_bypass_cap)
+            } else {
+                0
+            },
+            amut: spells_on && lg.amut.unwrap_or(base.t1.amut),
+            if_ratio: env_var("LATTICE_IFR")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.0),
+            if_min: env_var("LATTICE_IFM")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(16),
+            ..base.t1
+        },
+        walk: WalkParams {
+            n2: lg.n2,
+            c2: lg.c2,
+            temp: lg.temp2,
+            dir_alpha: lg.dir2_alpha,
+            dir_frac: lg.dir2_frac,
+            inflight: lg.walk_inflight.unwrap_or(inflight),
+            sd_descents: lg.sd_descents,
+            sd_tau: lg.sd_tau,
+            fresh: !lg.walk_accumulated,
+            first_step: !lg.walk_marginal,
+            cq: lg.walk_cq,
+            ..WalkParams::default()
+        },
+        temp1: lg.temp1,
+        temp1_min_frac: lg.temp1_min_frac,
+        temp1_early: lg.phase5.temp1_early,
+        temp1_early_turns: lg.phase5.temp1_early_turns,
+        temp1_greedy_turn: lg.phase5.temp1_greedy_turn,
+        temp1_decay: lg.explore.temp1_decay,
+        root_q_temp: lg.explore.root_q_temp,
+        root_q_temp_min: lg.explore.root_q_temp_min,
+        root_q_decay: lg.explore.root_q_decay,
+        traj_eps: lg.explore.traj_eps,
+        traj_eps_temp: lg.explore.traj_eps_temp,
+        mask_explore_dq: lg.explore.mask_explore_dq,
+        pcr_prob: lg.pcr_prob,
+        pcr_n1: lg.pcr_n1,
+        pcr_fast_value: lg.pcr_fast_value,
+        decided_n1: lg.decided_n1,
+        decided_margin: lg.decided_margin,
+        decided_spread: lg.decided_spread,
+        decided_skip_rooted: lg.decided_skip_rooted,
+        decided_rooted_prob: lg.explore.decided_rooted_prob,
+        rooted_prior_floor: lg
+            .explore
+            .rooted_prior_floor
+            .unwrap_or(base.rooted_prior_floor),
+        decided_min_turn: lg.decided_min_turn,
+        turn_cap: lg.turn_cap,
+        points_to_win: lg.points_to_win,
+        mp_probs,
+        decided_min_child_visits: lg.phase5.decided_min_child_visits,
+        decided_skip_quota: lg.decided_skip_quota,
+        t1_early_n1: lg.t1_early_n1,
+        t1_early_turns: lg.t1_early_turns,
+        keep_tree_protect_top,
+        latgen_core_pool_burst: lg
+            .latgen_core_pool_burst
+            .unwrap_or(base.latgen_core_pool_burst),
+        dir1_alpha: lg.dir1_alpha,
+        dir1_frac: lg.dir1_frac,
+        dir1_early_turns: lg.phase5.dir1_early_turns,
+        from_end_mean: lg.from_end_mean,
+        from_end_median: lg.from_end_median,
+        start_turn_mean: lg.start_turn_mean,
+        start_turn_max: lg.start_turn_max,
+        open_turns_median: lg.open_turns_median,
+        open_turns_spread: lg.open_turns_spread,
+        open_turns_zero_frac: lg.open_turns_zero_frac,
+        turns_left_median: lg.turns_left_median,
+        open_money_jitter: lg.open_money_jitter,
+        t1_final: lg.t1_final,
+        drain_games: lg.drain_games,
+        carryover_in: lg.carryover_in.clone().or_else(|| lg.carryover.clone()),
+        carryover_out: lg.carryover_out.clone().or_else(|| lg.carryover.clone()),
+        var_out: lg.var_out.clone(),
+        var_per_turn: lg.var_per_turn,
+        var_early_mult: lg.var_early_mult,
+        var_t1_prob: lg.var_t1_prob,
+        var_t1_temp: lg.var_t1_temp,
+        var_t2_temp: lg.var_t2_temp,
+        var_dir_alpha: lg.var_dir_alpha,
+        var_dir_frac: lg.var_dir_frac,
+        var_no_chosen: lg.var_no_chosen,
+        random_start_parity: lg.random_start_parity,
+        free_root_widen: lg.free_root_widen,
+        deep_workers: lg.deep_workers,
+        deep_games: lg.deep_games,
+        deep_n1: lg.deep_n1,
+        deep_backup_p: lg.deep_backup_p,
+        deep_t2_backfill: lg.deep_t2_backfill,
+        deep_game: false,
+        even_open_tau: lg.even_open_tau,
+        even_open_tol: lg.even_open_tol,
+        secs: lg.secs,
+        target_t2: lg.target_t2,
+        target_t1: lg.target_t1,
+        seed: lg.seed,
+        chunk_records: lg.chunk_records,
+        t1_min_visits: lg.t1_min_visits.unwrap_or(base.t1_min_visits),
+        t2_backfill: lg.t2_backfill.unwrap_or(base.t2_backfill),
+        harvest_min: lg.harvest_min,
+        harvest_turn_min: lg.harvest_turn_min,
+        harvest_kids: lg.harvest_kids,
+        harvest_prior: lg.harvest_prior,
+        harvest_t2like: lg.harvest_t2like,
+        harvest_t2desc: lg.harvest_t2desc,
+        harvest_exhausted: lg.harvest_exhausted,
+        harvest_kid_turns: lg.harvest_kid_turns,
+        harvest_implicit: lg.harvest_implicit,
+        keep_tree: lg.keep_tree,
+        harvest_t1: lg.harvest_t1,
+        target_shrink,
+        kid_floor: lg.kid_floor,
+        t1_turn_min: lg.t1_turn_min,
+        view_min_visits: lg.view_min_visits,
+        t2_from_t1: lg.t2_from_t1,
+        distill_tau: lg.distill_tau,
+        distill_frac: lg.distill_frac,
+        sd_frac: lg.sd_frac,
+        lview: lg.lview,
+        energy_min_visits: lg.energy_min_visits.unwrap_or(base.energy_min_visits),
+        teacher_view: lg.teacher_view,
+        pipeline: lg.pipeline,
+        openings: lg.openings,
+        pool: if lg.from_start {
+            None
+        } else {
+            lg.pool.clone()
+        },
+        refill_to: lg.refill_to,
+        rooted_frac: lg.rooted_frac.unwrap_or(base.rooted_frac),
+        anchor: lg.anchor,
+        game_log: lg.game_log,
+        game_log_t2_every: lg.game_log_t2_every,
+        from_start: lg.from_start,
+        random_handicap: lg.random_handicap,
+        handicap_std: lg.handicap_std,
+        handicap: lg.handicap,
+        handicap_range: lg.phase5.handicap_range,
+        open_even_bid_frac: lg.phase5.open_even_bid_frac,
+        open_even_bid_turns: lg.phase5.open_even_bid_turns,
+        open_even_bid_zero_frac: lg.phase5.open_even_bid_zero_frac,
+        open_even_bid_jitter_frac: lg.phase5.open_even_bid_jitter_frac,
+        even_bid_screen_max: lg.phase5.open_even_bid_max,
+        even_bid_screen_tol: lg.phase5.open_even_bid_tol,
+        even_bid_screen_tries: lg.phase5.open_even_bid_tries,
+        ramp_secs: lg.ramp_secs,
+        stepwise: lg.stepwise,
+        step_search: lg.step_search,
+        step_n1: lg.step_n1,
+        step_temp: lg.step_temp,
+        step_dir_alpha: lg.step_dir_alpha,
+        step_dir_frac: lg.step_dir_frac,
+        step_uniform_frac: lg.step_uniform_frac,
+        rooted: RootedParams {
+            n: lg.rooted_n.unwrap_or(base.rooted.n),
+            min_per_kid: lg.rooted_min.unwrap_or(base.rooted.min_per_kid),
+            c2: lg.c2,
+            inflight: lg.rooted_inflight.unwrap_or(base.rooted.inflight),
+            tau: lg.rooted_tau,
+            budget: lg.rooted_budget.unwrap_or(base.rooted.budget),
+            mean_too: lg.rooted_mean_too,
+            energy_temp: lg.rooted_energy_temp,
+            skip_forced: lg.rooted_skip_forced.unwrap_or(base.rooted.skip_forced),
+            min_fates: lg.rooted_min_fates.unwrap_or(base.rooted.min_fates),
+            min_moves: lg.rooted_min_moves.unwrap_or(base.rooted.min_moves),
+            min_spawns: lg.rooted_min_spawns.unwrap_or(base.rooted.min_spawns),
+            cap_fates: lg.rooted_cap_fates.unwrap_or(base.rooted.cap_fates),
+            cap_moves: lg.rooted_cap_moves.unwrap_or(base.rooted.cap_moves),
+            cap_spawns: lg.rooted_cap_spawns.unwrap_or(base.rooted.cap_spawns),
+            nodes_max: lg.rooted_nodes_max.unwrap_or(base.rooted.nodes_max),
+            spawn_debias: lg.rooted_spawn_debias.unwrap_or(base.rooted.spawn_debias),
+            cap_rotate: lg
+                .explore
+                .rooted_cap_rotate
+                .unwrap_or(base.rooted.cap_rotate),
+            ..base.rooted
+        },
+        rooted_secs: lg.rooted_secs.unwrap_or(base.rooted_secs),
+        rooted_search_max_secs: lg.phase5.rooted_search_max_secs,
+        rooted_per_t1: lg.rooted_per_t1.unwrap_or(base.rooted_per_t1),
+        rooted_stage_balance: lg
+            .phase5
+            .rooted_stage_balance
+            .unwrap_or(base.rooted_stage_balance),
+        rooted_tasks: lg.rooted_tasks.unwrap_or(base.rooted_tasks),
+        rooted_keep: lg.rooted_keep,
+        rank_visits: lg.rank_visits,
+        rank_orders: lg.rank_orders,
+        rank_lcb_c: lg.rank_lcb_c.clone(),
+        kth_cdf: (!lg.kth_cdf.is_empty()).then(|| PathBuf::from(&lg.kth_cdf)),
+        kth_own: lg.kth_own,
+        random_map_frac: lg.random_map_frac,
+        water_frac: lg.water_frac,
+        std_map_frac: lg.std_map_frac,
+        arb_roster: lg.arb_roster,
+        roster_mix,
+        necro_mix,
+        adv_necro_sel: lg.adv_necro_sel,
+        necro_pick_start_prob: lg.necro_pick_start_prob,
+        necro_used_sample_prob: lg
+            .necro_used_sample_prob
+            .unwrap_or(if lg.adv_necro_sel { 0.5 } else { 0.0 }),
+        spells_wave: lg.spells_wave,
+        spells_det_k: if spells_on {
+            lg.spells_det_k.unwrap_or(base.spells_det_k).max(1)
+        } else {
+            1
+        },
+        rooted_det_k: if spells_on { lg.rooted_det_k } else { 0 },
+        t1_card_settle_t2: true,
+        t1_joint_telemetry: lg.t1_joint_telemetry,
+        t1_cs_ply2_eb: lg.t1_cs_ply2_eb,
+        t1_cs_eb_n0: lg.t1_cs_eb_n0.unwrap_or(base.t1_cs_eb_n0),
+        t1_ed_to_t2: lg.t1_ed_to_t2.unwrap_or(base.t1_ed_to_t2),
+        rooted_exclude_ed: lg.rooted_exclude_ed,
+        end_dur_mutant: spells_on && lg.end_dur_mutant,
+        generaling: lg.gen_cli.generaling,
+        num_boards: lg.gen_cli.num_boards,
+        ev_mode,
+        split_global: lg.gen_cli.split_global,
+        greedy_techline: lg.gen_cli.greedy_techline,
+        ply3_ebm: lg.gen_cli.ply3_ebm,
+        open_workers: if lg.open_workers > 0 {
+            lg.open_workers
+        } else {
+            available_parallelism().map_or(8, |n| n.get())
+        },
+    };
+    Ok((cfg, t2_cache_mb))
 }
 
 #[tokio::main]
@@ -2816,6 +3375,7 @@ async fn main() -> anyhow::Result<()> {
             end_dur_mutant,
             spell_tail_bypass_cap,
             amut,
+            legacy_defaults,
             gen_cli,
         } => {
             ensure!(
@@ -2851,43 +3411,24 @@ async fn main() -> anyhow::Result<()> {
                     env_set_var("LATTICE_CUDA_GRAPH", "1");
                 }
                 LAZY_WITNESS.store(true, Relaxed);
-                // A bare dir: the cycle's gate settings (start_cycle.sh's PW_SPEC, VPRIOR).
-                let spec = if spec.contains(':') { spec } else { format!("pw=16/0.5:vprior=100:{spec}") };
-                let (name, play, meta) = lattice_play_with_meta(&spec, lattice_n1, lattice_inflight)?;
+                let (name, play, meta, t1x_keys) =
+                    lattice_play_with_meta_mode(&spec, lattice_n1, lattice_inflight, legacy_defaults)?;
                 let mut play = play.ok_or_else(|| anyhow!("{spec}: not a lattice player"))?;
-                if let Some(v) = c_ch1 {
-                    play.params.c_ch1 = v;
-                }
-                if let Some(v) = alpha_ch1 {
-                    play.params.alpha_ch1 = v;
-                }
-                if let Some(v) = c_ch {
-                    play.params.c_ch = v;
-                }
-                if let Some(v) = alpha_ch {
-                    play.params.alpha_ch = v;
-                }
-                if chance_merge {
-                    play.params.chance_merge = true;
-                }
-                if let Some(v) = pw_init_k {
-                    play.params.pw_init_k = v.max(1);
-                }
-                if let Some(v) = pw_init_k_deep {
-                    play.params.pw_init_k_deep = v.max(1);
-                }
-                if spell_settle_mutant {
-                    play.params.spell_settle_mutant = true;
-                }
-                if end_dur_mutant {
-                    play.params.end_dur_mutant = true;
-                }
-                if spell_tail_bypass_cap > 0 {
-                    play.params.spell_tail_bypass_cap = spell_tail_bypass_cap;
-                }
-                if amut {
-                    play.params.amut = true;
-                }
+                apply_match_spell_cli_overrides(
+                    &mut play.params,
+                    &t1x_keys,
+                    c_ch1,
+                    alpha_ch1,
+                    c_ch,
+                    alpha_ch,
+                    chance_merge,
+                    pw_init_k,
+                    pw_init_k_deep,
+                    spell_settle_mutant,
+                    end_dur_mutant,
+                    spell_tail_bypass_cap,
+                    amut,
+                );
                 eprintln!(
                     "net seat: lattice player {name}, n1 {lattice_n1}, spells_wave {spells_wave}, spells_det_k {spells_det_k}, c_ch1 {}, c_ch {}, chm {}, chik {}, chik2 {}, smut {}, emut {}, stbc {}, amut {}",
                     play.params.c_ch1, play.params.c_ch, play.params.chance_merge, play.params.pw_init_k, play.params.pw_init_k_deep, play.params.spell_settle_mutant, play.params.end_dur_mutant, play.params.spell_tail_bypass_cap, play.params.amut
@@ -3798,7 +4339,7 @@ async fn main() -> anyhow::Result<()> {
                 minions_engine::pickbench::pick(&pos, &lp, &cfg, std::path::Path::new(&out), std::path::Path::new(&refs))?;
             }
         }
-        Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings, random_maps, water_maps, std_map_frac, turn_cap, points_to_win, eval_rosters, eval_necros, necro_p0, necro_p1, adv_necro_sel, spells_wave, spells_det_k, c_ch1, alpha_ch1, c_ch, alpha_ch, chance_merge, pw_init_k, pw_init_k_deep, spell_settle_mutant, end_dur_mutant, spell_tail_bypass_cap, amut, eval_bid_max, eval_bid_tol, eval_screen_n1, eval_screen_tol, eval_screen_tries, gen_cli, greedy_techline_b, ply3_ebm_b, gen_net_b, ebm_net_b } => {
+        Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings, random_maps, water_maps, std_map_frac, turn_cap, points_to_win, eval_rosters, eval_necros, necro_p0, necro_p1, adv_necro_sel, spells_wave, spells_det_k, c_ch1, alpha_ch1, c_ch, alpha_ch, chance_merge, pw_init_k, pw_init_k_deep, spell_settle_mutant, end_dur_mutant, spell_tail_bypass_cap, amut, eval_bid_max, eval_bid_tol, eval_screen_n1, eval_screen_tol, eval_screen_tries, gen_cli, greedy_techline_b, ply3_ebm_b, gen_net_b, ebm_net_b, legacy_defaults } => {
             ensure!(
                 spells_wave <= MAX_SPELLS_WAVE,
                 "steps-match: --spells-wave must be in 0..={MAX_SPELLS_WAVE}, got {spells_wave}"
@@ -3826,52 +4367,26 @@ async fn main() -> anyhow::Result<()> {
                                        seat_gen_net: Option<&Path>,
                                        seat_ebm_net: Option<&Path>|
                  -> Result<GeneralingPlayer> {
-                    let (net_spec, mut params, t2temp, t2vtau) = parse_generaling_spec(spec)?;
-                    if let Some(v) = c_ch1 {
-                        if params.c_ch1 == 0.0 {
-                            params.c_ch1 = v;
-                            if let Some(a) = alpha_ch1 {
-                                params.alpha_ch1 = a;
-                            }
-                        }
-                    } else if let Some(a) = alpha_ch1 {
-                        params.alpha_ch1 = a;
-                    }
-                    if let Some(v) = c_ch {
-                        if params.c_ch == 0.0 {
-                            params.c_ch = v;
-                            if let Some(a) = alpha_ch {
-                                params.alpha_ch = a;
-                            }
-                        }
-                    } else if let Some(a) = alpha_ch {
-                        params.alpha_ch = a;
-                    }
-                    if chance_merge {
-                        params.chance_merge = true;
-                    }
-                    if let Some(v) = pw_init_k {
-                        if params.pw_init_k <= 1 {
-                            params.pw_init_k = v.max(1);
-                        }
-                    }
-                    if let Some(v) = pw_init_k_deep {
-                        if params.pw_init_k_deep <= 1 {
-                            params.pw_init_k_deep = v.max(1);
-                        }
-                    }
-                    if spell_settle_mutant {
-                        params.spell_settle_mutant = true;
-                    }
-                    if end_dur_mutant {
-                        params.end_dur_mutant = true;
-                    }
-                    if spell_tail_bypass_cap > 0 && params.spell_tail_bypass_cap == 0 {
-                        params.spell_tail_bypass_cap = spell_tail_bypass_cap;
-                    }
-                    if amut {
-                        params.amut = true;
-                    }
+                    let parsed = parse_lattice_spec_params(spec, legacy_defaults)?;
+                    let net_spec = parsed.spec;
+                    let mut params = parsed.params;
+                    let t2temp = parsed.t2temp;
+                    let t2vtau = parsed.t2vtau;
+                    apply_match_spell_cli_overrides(
+                        &mut params,
+                        &parsed.t1x_keys,
+                        c_ch1,
+                        alpha_ch1,
+                        c_ch,
+                        alpha_ch,
+                        chance_merge,
+                        pw_init_k,
+                        pw_init_k_deep,
+                        spell_settle_mutant,
+                        end_dur_mutant,
+                        spell_tail_bypass_cap,
+                        amut,
+                    );
                     if spells_wave >= 1 && params.c_ch1 == 0.0 {
                         params.spells_det_k = spells_det_k.max(1);
                     }
@@ -4042,53 +4557,24 @@ async fn main() -> anyhow::Result<()> {
             let player = |spec: &str, expansions: u64, power: f32, two: bool, n1: u32, inflight: usize| -> Result<Player> {
                 let params = BfsParams { heads, power, ..Default::default() };
                 let two_tier = two.then(|| tt.clone());
-                let (spec, mut lattice) = lattice_play(spec, n1, inflight)?;
+                let (spec, mut lattice, t1x_keys) =
+                    lattice_play_with_keys(spec, n1, inflight, legacy_defaults)?;
                 if let Some(lp) = lattice.as_mut() {
-                    if let Some(v) = c_ch1 {
-                        if lp.params.c_ch1 == 0.0 {
-                            lp.params.c_ch1 = v;
-                            if let Some(a) = alpha_ch1 {
-                                lp.params.alpha_ch1 = a;
-                            }
-                        }
-                    } else if let Some(a) = alpha_ch1 {
-                        lp.params.alpha_ch1 = a;
-                    }
-                    if let Some(v) = c_ch {
-                        if lp.params.c_ch == 0.0 {
-                            lp.params.c_ch = v;
-                            if let Some(a) = alpha_ch {
-                                lp.params.alpha_ch = a;
-                            }
-                        }
-                    } else if let Some(a) = alpha_ch {
-                        lp.params.alpha_ch = a;
-                    }
-                    if chance_merge {
-                        lp.params.chance_merge = true;
-                    }
-                    if let Some(v) = pw_init_k {
-                        if lp.params.pw_init_k <= 1 {
-                            lp.params.pw_init_k = v.max(1);
-                        }
-                    }
-                    if let Some(v) = pw_init_k_deep {
-                        if lp.params.pw_init_k_deep <= 1 {
-                            lp.params.pw_init_k_deep = v.max(1);
-                        }
-                    }
-                    if spell_settle_mutant {
-                        lp.params.spell_settle_mutant = true;
-                    }
-                    if end_dur_mutant {
-                        lp.params.end_dur_mutant = true;
-                    }
-                    if spell_tail_bypass_cap > 0 && lp.params.spell_tail_bypass_cap == 0 {
-                        lp.params.spell_tail_bypass_cap = spell_tail_bypass_cap;
-                    }
-                    if amut {
-                        lp.params.amut = true;
-                    }
+                    apply_match_spell_cli_overrides(
+                        &mut lp.params,
+                        &t1x_keys,
+                        c_ch1,
+                        alpha_ch1,
+                        c_ch,
+                        alpha_ch,
+                        chance_merge,
+                        pw_init_k,
+                        pw_init_k_deep,
+                        spell_settle_mutant,
+                        end_dur_mutant,
+                        spell_tail_bypass_cap,
+                        amut,
+                    );
                 }
                 let eval = resolve_step_eval(&spec, &ep, 1, lattice.is_some())?;
                 Ok(Player { eval, expansions, params, two_tier, lattice, solver: false })
@@ -4204,19 +4690,9 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Cmd::LatticeGen(lg) => {
-            let LatticeGenArgs {
-            out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
-            temp1, temp1_min_frac, phase5, explore, pcr_prob, pcr_n1, pcr_fast_value, decided_n1, decided_margin, decided_spread, decided_skip_rooted, turn_cap, points_to_win, mp_probs, decided_min_turn, decided_skip_quota, t1_early_n1, t1_early_turns, pick_lcb_c, pick_lcb_min_n, latgen_core_pool_burst, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, open_turns_spread, open_turns_zero_frac, turns_left_median, open_money_jitter, t1_final, drain_games, carryover, carryover_in, carryover_out, var_out, var_per_turn, var_early_mult, var_t1_prob, var_t1_temp, var_t2_temp, var_dir_alpha, var_dir_frac, var_no_chosen, random_start_parity, free_root_widen, early_widen_stop, deep_workers, deep_games, deep_n1, deep_backup_p, deep_t2_backfill, even_open_tau, even_open_tol, secs,
-            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, keep_tree_protect_top, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_fates, rooted_cap_moves, rooted_cap_spawns, rooted_nodes_max, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to, random_map_frac, water_frac, std_map_frac, arb_roster, roster_mix, necro_mix, adv_necro_sel, necro_pick_start_prob, necro_used_sample_prob, spells_wave, spells_det_k, rooted_det_k, c_ch1, alpha_ch1, c_ch, alpha_ch, chance_merge, pw_init_k, pw_init_k_deep, spell_settle_mutant, end_dur_mutant, spell_tail_bypass_cap, amut, t1_joint_telemetry, t1_cs_ply2_eb, t1_cs_eb_n0, t1_ed_to_t2, rooted_exclude_ed, gen_cli,
-            } = *lg;
-            ensure!(
-                (1..=(B_MAX as u8)).contains(&gen_cli.num_boards),
-                "lattice-gen: --num-boards must be in 1..={B_MAX}, got {}",
-                gen_cli.num_boards
-            );
-            let ev_mode = parse_ev_mode(&gen_cli.ev_mode)?;
-            LAZY_WITNESS.store(!no_lazy_witness, Relaxed);
-            if cuda_graph {
+            let (cfg, t2_cache_mb) = resolve_lattice_gen_config(&lg)?;
+            LAZY_WITNESS.store(!lg.no_lazy_witness, Relaxed);
+            if lg.cuda_graph {
                 env_set_var("LATTICE_CUDA_GRAPH", "1");
             }
             if t2_cache_mb > 0 {
@@ -4224,17 +4700,22 @@ async fn main() -> anyhow::Result<()> {
             }
             // A directory is the lattice nets (tier1/tier2.onnx); a file a steps value net behind the bridge.
             let mut gen_eval_opt: Option<Arc<dyn GeneralingEval>> = None;
-            let bridge: Arc<dyn LatticeEval> = if onnx == "dummy" {
+            let bridge: Arc<dyn LatticeEval> = if lg.onnx == "dummy" {
                 gen_eval_opt = Some(Arc::new(DummyGenEval {
-                    enable_ebm: gen_cli.ply3_ebm,
+                    enable_ebm: lg.gen_cli.ply3_ebm,
                 }));
                 Arc::new(DummyBoardEval)
-            } else if Path::new(&onnx).is_dir() {
-                let mut ort = OrtLatticeEval::load(Path::new(&onnx), &lattice_ep, true, lattice_sessions)?;
-                if let Some(ref gp) = gen_cli.gen_net {
+            } else if Path::new(&lg.onnx).is_dir() {
+                let mut ort = OrtLatticeEval::load(
+                    Path::new(&lg.onnx),
+                    &lg.lattice_ep,
+                    true,
+                    lg.lattice_sessions,
+                )?;
+                if let Some(ref gp) = lg.gen_cli.gen_net {
                     ort.load_gen_core_override(gp)?;
                 }
-                if let Some(ref ep_path) = gen_cli.ebm_net {
+                if let Some(ref ep_path) = lg.gen_cli.ebm_net {
                     ort.load_board_ebm_override(ep_path)?;
                 }
                 let has_gc = ort.has_gen_core();
@@ -4244,250 +4725,24 @@ async fn main() -> anyhow::Result<()> {
                 }
                 ort_arc
             } else {
-                let eval = load_step_eval_runners(&onnx, &ep, batcher)?;
+                let eval = load_step_eval_runners(&lg.onnx, &lg.ep, lg.batcher)?;
                 Arc::new(StepsBridge { eval })
             };
-            let bridge: std::sync::Arc<dyn minions_engine::lattice::LatticeEval> = match &sink_values {
-                Some(net) => std::sync::Arc::new(minions_engine::lattice::HybridEval {
+            let bridge: Arc<dyn LatticeEval> = match &lg.sink_values {
+                Some(net) => Arc::new(HybridEval {
                     expand: bridge,
-                    values: std::sync::Arc::new(minions_engine::lattice::StepsBridge { eval: load_step_eval_runners(net, &ep, batcher)? }),
+                    values: Arc::new(StepsBridge {
+                        eval: load_step_eval_runners(net, &lg.ep, lg.batcher)?,
+                    }),
                 }),
                 None => bridge,
-            };
-            let mp_probs = match mp_probs.as_deref() {
-                Some(spec) => parse_mp_probs(spec)?,
-                None => Vec::new(),
-            };
-            let roster_mix = if arb_roster {
-                parse_roster_mix(&roster_mix)?
-            } else {
-                Vec::new()
-            };
-            let necro_mix = parse_necro_mix(&necro_mix)?;
-            ensure!(
-                points_to_win >= 1,
-                "--points-to-win must be >= 1, got {points_to_win}"
-            );
-            ensure!(
-                spells_wave <= MAX_SPELLS_WAVE,
-                "lattice-gen: --spells-wave must be in 0..={MAX_SPELLS_WAVE}, got {spells_wave}"
-            );
-            let cfg = minions_engine::latgen::GenConfig {
-                out: out.into(),
-                workers,
-                games,
-                n1,
-                inflight1: inflight,
-                t1: T1Params { c_puct: c1, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries, c2, energy_prior, energy_temp, value_prior_tau, quick, quick_stages: stage_mask(&quick_stages)?, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, early_widen_stop, keep_tree_protect_top, pick_lcb_c, pick_lcb_min_n, c_ch1: if spells_wave >= 1 { c_ch1 } else { 0.0 }, alpha_ch1, c_ch: if spells_wave >= 1 { c_ch } else { 0.0 }, alpha_ch, chance_merge: spells_wave >= 1 && chance_merge, pw_init_k: if spells_wave >= 1 { pw_init_k.max(1) } else { 1 }, pw_init_k_deep: if spells_wave >= 1 { pw_init_k_deep.max(1) } else { 1 }, spell_settle_mutant: spells_wave >= 1 && spell_settle_mutant, end_dur_mutant: spells_wave >= 1 && end_dur_mutant, spell_tail_bypass_cap: if spells_wave >= 1 { spell_tail_bypass_cap } else { 0 }, amut: spells_wave >= 1 && amut, if_ratio: env_var("LATTICE_IFR").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), if_min: env_var("LATTICE_IFM").ok().and_then(|v| v.parse().ok()).unwrap_or(16), ..Default::default() },
-                walk: minions_engine::lattice::WalkParams {
-                    n2,
-                    c2,
-                    temp: temp2,
-                    dir_alpha: dir2_alpha,
-                    dir_frac: dir2_frac,
-                    inflight: walk_inflight.unwrap_or(inflight),
-                    sd_descents,
-                    sd_tau,
-                    fresh: !walk_accumulated,
-                    first_step: !walk_marginal,
-                    cq: walk_cq,
-                    ..minions_engine::lattice::WalkParams::default()
-                },
-                temp1,
-                temp1_min_frac,
-                temp1_early: phase5.temp1_early,
-                temp1_early_turns: phase5.temp1_early_turns,
-                temp1_greedy_turn: phase5.temp1_greedy_turn,
-                temp1_decay: explore.temp1_decay,
-                root_q_temp: explore.root_q_temp,
-                root_q_temp_min: explore.root_q_temp_min,
-                root_q_decay: explore.root_q_decay,
-                traj_eps: explore.traj_eps,
-                traj_eps_temp: explore.traj_eps_temp,
-                mask_explore_dq: explore.mask_explore_dq,
-                pcr_prob,
-                pcr_n1,
-                pcr_fast_value,
-                decided_n1,
-                decided_margin,
-                decided_spread,
-                decided_skip_rooted,
-                decided_rooted_prob: explore.decided_rooted_prob,
-                rooted_prior_floor: explore.rooted_prior_floor,
-                decided_min_turn,
-                turn_cap,
-                points_to_win,
-                mp_probs,
-                decided_min_child_visits: phase5.decided_min_child_visits,
-                decided_skip_quota,
-                t1_early_n1,
-                t1_early_turns,
-                keep_tree_protect_top,
-                latgen_core_pool_burst,
-                dir1_alpha,
-                dir1_frac,
-                dir1_early_turns: phase5.dir1_early_turns,
-                from_end_mean,
-                from_end_median,
-                start_turn_mean,
-                start_turn_max,
-                open_turns_median,
-                open_turns_spread,
-                open_turns_zero_frac,
-                turns_left_median,
-                open_money_jitter,
-                t1_final,
-                drain_games,
-                carryover_in: carryover_in.or_else(|| carryover.clone()),
-                carryover_out: carryover_out.or(carryover),
-                var_out,
-                var_per_turn,
-                var_early_mult,
-                var_t1_prob,
-                var_t1_temp,
-                var_t2_temp,
-                var_dir_alpha,
-                var_dir_frac,
-                var_no_chosen,
-                random_start_parity,
-                free_root_widen,
-                deep_workers,
-                deep_games,
-                deep_n1,
-                deep_backup_p,
-                deep_t2_backfill,
-                deep_game: false,
-                even_open_tau,
-                even_open_tol,
-                secs,
-                target_t2,
-                target_t1,
-                seed,
-                chunk_records,
-                t1_min_visits,
-                t2_backfill,
-                harvest_min,
-                harvest_turn_min,
-                harvest_kids,
-                harvest_prior,
-                harvest_t2like,
-                harvest_t2desc,
-                harvest_exhausted,
-                harvest_kid_turns,
-                harvest_implicit,
-                keep_tree,
-                harvest_t1,
-                target_shrink: if target_shrink.is_empty() {
-                    None
-                } else {
-                    let f: Vec<&str> = target_shrink.split(':').collect();
-                    anyhow::ensure!(f.len() == 3, "--target-shrink n0:kappa:est_min");
-                    Some((f[0].parse()?, f[1].parse()?, f[2].parse()?))
-                },
-                kid_floor,
-                t1_turn_min,
-                view_min_visits,
-                t2_from_t1,
-                distill_tau,
-                distill_frac,
-                sd_frac,
-                lview,
-                energy_min_visits,
-                teacher_view,
-                pipeline,
-                openings,
-                pool: if from_start { None } else { pool },
-                refill_to,
-                rooted_frac,
-                anchor,
-                game_log,
-                game_log_t2_every,
-                from_start,
-                random_handicap,
-                handicap_std,
-                handicap,
-                handicap_range: phase5.handicap_range,
-                open_even_bid_frac: phase5.open_even_bid_frac,
-                open_even_bid_turns: phase5.open_even_bid_turns,
-                open_even_bid_zero_frac: phase5.open_even_bid_zero_frac,
-                open_even_bid_jitter_frac: phase5.open_even_bid_jitter_frac,
-                even_bid_screen_max: phase5.open_even_bid_max,
-                even_bid_screen_tol: phase5.open_even_bid_tol,
-                even_bid_screen_tries: phase5.open_even_bid_tries,
-                ramp_secs,
-                stepwise,
-                step_search,
-                step_n1,
-                step_temp,
-                step_dir_alpha,
-                step_dir_frac,
-                step_uniform_frac,
-                rooted: RootedParams {
-                    n: rooted_n,
-                    min_per_kid: rooted_min,
-                    c2,
-                    inflight: rooted_inflight,
-                    tau: rooted_tau,
-                    budget: rooted_budget,
-                    mean_too: rooted_mean_too,
-                    energy_temp: rooted_energy_temp,
-                    skip_forced: rooted_skip_forced,
-                    min_fates: rooted_min_fates,
-                    min_moves: rooted_min_moves,
-                    min_spawns: rooted_min_spawns,
-                    cap_fates: rooted_cap_fates,
-                    cap_moves: rooted_cap_moves,
-                    cap_spawns: rooted_cap_spawns,
-                    nodes_max: rooted_nodes_max,
-                    spawn_debias: rooted_spawn_debias,
-                    cap_rotate: explore.rooted_cap_rotate,
-                    ..RootedParams::default()
-                },
-                rooted_secs,
-                rooted_search_max_secs: phase5.rooted_search_max_secs,
-                rooted_per_t1,
-                rooted_stage_balance: phase5.rooted_stage_balance,
-                rooted_tasks,
-                rooted_keep,
-                rank_visits,
-                rank_orders,
-                rank_lcb_c,
-                kth_cdf: (!kth_cdf.is_empty()).then(|| std::path::PathBuf::from(&kth_cdf)),
-                kth_own,
-                random_map_frac,
-                water_frac,
-                std_map_frac,
-                arb_roster,
-                roster_mix,
-                necro_mix,
-                adv_necro_sel,
-                necro_pick_start_prob,
-                necro_used_sample_prob: necro_used_sample_prob
-                    .unwrap_or(if adv_necro_sel { 0.5 } else { 0.0 }),
-                spells_wave,
-                spells_det_k: if spells_wave >= 1 { spells_det_k.max(1) } else { 1 },
-                rooted_det_k: if spells_wave >= 1 { rooted_det_k } else { 0 },
-                t1_card_settle_t2: true,
-                t1_joint_telemetry,
-                t1_cs_ply2_eb,
-                t1_cs_eb_n0,
-                t1_ed_to_t2,
-                rooted_exclude_ed,
-                end_dur_mutant: spells_wave >= 1 && end_dur_mutant,
-                generaling: gen_cli.generaling,
-                num_boards: gen_cli.num_boards,
-                ev_mode,
-                split_global: gen_cli.split_global,
-                greedy_techline: gen_cli.greedy_techline,
-                ply3_ebm: gen_cli.ply3_ebm,
-                open_workers: if open_workers > 0 { open_workers } else { std::thread::available_parallelism().map_or(8, |n| n.get()) },
             };
             let t_gen = Instant::now();
             // A clone: main keeps the evaluator (ORT/TensorRT runners) alive to the _exit below. Moved, its last reference
             // dropped inside generate and ran the teardown anyway (2026-11-10, board10 gen 3: glibc heap corruption
             // reported there, past a complete generation).
             generate_with_gen_eval(&cfg, bridge.clone(), gen_eval_opt)?;
-            eprintln!("{}", minions_engine::lattice_ort::runner_report(t_gen.elapsed().as_secs_f64()));
+            eprintln!("{}", runner_report(t_gen.elapsed().as_secs_f64()));
             // Everything is written. TensorRT/CUDA teardown can hang and
             // crash (signal 11 after a 2.5 min hang, 2026-10-17, past a
             // complete generation), and the cycle takes a non-zero status
@@ -6340,7 +6595,7 @@ mod tests {
         assert_eq!(phase5.temp1_early_turns, 0);
         assert_eq!(phase5.temp1_greedy_turn, 0);
         assert_eq!(phase5.dir1_early_turns, 0);
-        assert!(!phase5.rooted_stage_balance);
+        assert_eq!(phase5.rooted_stage_balance, None);
         assert_eq!(phase5.decided_min_child_visits, 0);
 
         let cli_on = parse_cli(&[
@@ -6382,7 +6637,7 @@ mod tests {
         assert_eq!(phase5.temp1_early_turns, 4);
         assert_eq!(phase5.temp1_greedy_turn, 10);
         assert_eq!(phase5.dir1_early_turns, 4);
-        assert!(phase5.rooted_stage_balance);
+        assert_eq!(phase5.rooted_stage_balance, Some(true));
         assert_eq!(phase5.decided_min_child_visits, 2);
 
         // Invalid ranges are rejected cleanly.
@@ -6846,8 +7101,11 @@ mod tests {
         let Cmd::LatticeGen(lg_def) = cli_def.cmd else {
             panic!("expected LatticeGen");
         };
-        assert_eq!(lg_def.rooted_cap_fates, 0);
-        assert_eq!(lg_def.rooted_nodes_max, 0);
+        assert_eq!(lg_def.rooted_cap_fates, None);
+        assert_eq!(lg_def.rooted_nodes_max, None);
+        let (cfg_def, _) = resolve_lattice_gen_config(&lg_def).unwrap();
+        assert_eq!(cfg_def.rooted.cap_fates, 384);
+        assert_eq!(cfg_def.rooted.nodes_max, 10240);
 
         let cli_set = parse_cli(&[
             "minions-engine",
@@ -6864,8 +7122,8 @@ mod tests {
         let Cmd::LatticeGen(lg_set) = cli_set.cmd else {
             panic!("expected LatticeGen");
         };
-        assert_eq!(lg_set.rooted_cap_fates, 384);
-        assert_eq!(lg_set.rooted_nodes_max, 10240);
+        assert_eq!(lg_set.rooted_cap_fates, Some(384));
+        assert_eq!(lg_set.rooted_nodes_max, Some(10240));
     }
 
     #[test]
@@ -7026,6 +7284,295 @@ mod tests {
 
         let (dummy_path, dummy_params, _, _) = parse_generaling_spec("dummy").unwrap();
         assert_eq!(dummy_path, "dummy");
-        assert_eq!(dummy_params.pw_c, T1Params::default().pw_c);
+        assert_eq!(dummy_params.pw_c, T1Params::s_era_default().pw_c);
+
+        let (leg_path, leg_params, _, _) = parse_generaling_spec("legacy:dummy").unwrap();
+        assert_eq!(leg_path, "dummy");
+        assert_eq!(leg_params.pw_c, T1Params::default().pw_c);
+        assert!(!leg_params.core_pool);
+    }
+
+    #[test]
+    fn s_era_bare_spec_and_overrides_match_board10_spells_1_to_1() {
+        let full_spec = "pw=16/0.5:quickp:t1x=bp=16+rp=0.40+rl=2+take=1+t2pf=0.02+dc=4+cth=1+tsa=0.0008+tsb=0.0001+cpool=1+cpcs=2.5+cpew=0.035+cpburst=16+cpbscreen=4+cpbmin=2+cpdmin=48+cpbcap=0.5+e1n=0.025+e1nc=1+e1nstrict=1+pd=1+kws=1+csplit=1+t2ec=1+t2kr=1+pdc=256+mut=0.5+mf=1+mgt=1.5+vpnoinh=1+mutd=0+c=1.0+ews=1+cch1=2.0+ach1=0.5+cch=1.0+ach2=0.5+chm=1+smut=1+stbc=2+amut=1:vprior=100:/tmp/g1";
+        let (p_full, full_p, _, _) = parse_generaling_spec(full_spec).unwrap();
+        let (p_bare, bare_p, _, _) = parse_generaling_spec("/tmp/g1").unwrap();
+        assert_eq!(p_full, "/tmp/g1");
+        assert_eq!(p_bare, "/tmp/g1");
+
+        // Bare path matches EVERY board10_spells/cycle.sh VP parameter 1:1.
+        assert_eq!(bare_p.c_puct, full_p.c_puct);
+        assert_eq!(bare_p.pw_c, full_p.pw_c);
+        assert_eq!(bare_p.pw_alpha, full_p.pw_alpha);
+        assert_eq!(bare_p.value_prior_tau, full_p.value_prior_tau);
+        assert_eq!(bare_p.quick, full_p.quick);
+        assert_eq!(bare_p.quick_visited_plain, full_p.quick_visited_plain);
+        assert_eq!(bare_p.reuse_p, full_p.reuse_p);
+        assert_eq!(bare_p.reuse_level, full_p.reuse_level);
+        assert_eq!(bare_p.t2_take, full_p.t2_take);
+        assert_eq!(bare_p.t2_prior_floor, full_p.t2_prior_floor);
+        assert_eq!(bare_p.pw_c_deep, full_p.pw_c_deep);
+        assert_eq!(bare_p.core_thompson, full_p.core_thompson);
+        assert_eq!(bare_p.ts_a, full_p.ts_a);
+        assert_eq!(bare_p.ts_b, full_p.ts_b);
+        assert_eq!(bare_p.core_pool, full_p.core_pool);
+        assert_eq!(bare_p.core_pool_c, full_p.core_pool_c);
+        assert_eq!(bare_p.core_pool_ew, full_p.core_pool_ew);
+        assert_eq!(bare_p.core_pool_burst, full_p.core_pool_burst);
+        assert_eq!(bare_p.core_pool_burst_screen, full_p.core_pool_burst_screen);
+        assert_eq!(
+            bare_p.core_pool_burst_min_revisits,
+            full_p.core_pool_burst_min_revisits
+        );
+        assert_eq!(bare_p.core_pool_deep_min, full_p.core_pool_deep_min);
+        assert_eq!(bare_p.core_pool_burst_cap, full_p.core_pool_burst_cap);
+        assert_eq!(bare_p.energy_1n, full_p.energy_1n);
+        assert_eq!(bare_p.energy_1n_core, full_p.energy_1n_core);
+        assert_eq!(bare_p.energy_1n_core_strict, full_p.energy_1n_core_strict);
+        assert_eq!(bare_p.ply_dedup, full_p.ply_dedup);
+        assert_eq!(bare_p.kill_reuse_dead, full_p.kill_reuse_dead);
+        assert_eq!(bare_p.combat_split, full_p.combat_split);
+        assert_eq!(bare_p.t2_exp_credit, full_p.t2_exp_credit);
+        assert_eq!(bare_p.t2_keep_taken_returns, full_p.t2_keep_taken_returns);
+        assert_eq!(bare_p.pri_denom_cap, full_p.pri_denom_cap);
+        assert_eq!(bare_p.mutant_p, full_p.mutant_p);
+        assert_eq!(bare_p.mutant_fast, full_p.mutant_fast);
+        assert_eq!(bare_p.mutant_guide_temp, full_p.mutant_guide_temp);
+        assert_eq!(
+            bare_p.var_priors_skip_inherit,
+            full_p.var_priors_skip_inherit
+        );
+        assert_eq!(bare_p.mutant_p_deep, full_p.mutant_p_deep);
+        assert_eq!(bare_p.early_widen_stop, full_p.early_widen_stop);
+        assert_eq!(bare_p.c_ch1, full_p.c_ch1);
+        assert_eq!(bare_p.alpha_ch1, full_p.alpha_ch1);
+        assert_eq!(bare_p.c_ch, full_p.c_ch);
+        assert_eq!(bare_p.alpha_ch, full_p.alpha_ch);
+        assert_eq!(bare_p.chance_merge, full_p.chance_merge);
+        assert_eq!(bare_p.spell_settle_mutant, full_p.spell_settle_mutant);
+        assert_eq!(bare_p.spell_tail_bypass_cap, full_p.spell_tail_bypass_cap);
+        assert_eq!(bare_p.amut, full_p.amut);
+        assert_eq!(bare_p.backup_p, full_p.backup_p);
+
+        // Partial spec overrides only specified fields on top of s_era_default().
+        let parsed = parse_lattice_spec_params(
+            "noquickp:t1x=c=1.5+bp=8+cpool=0:vprior=50:/tmp/g1",
+            false,
+        )
+        .unwrap();
+        assert_eq!(parsed.spec, "/tmp/g1");
+        assert_eq!(parsed.params.c_puct, 1.5);
+        assert_eq!(parsed.params.backup_p, 8.0);
+        assert!(!parsed.params.core_pool);
+        assert_eq!(parsed.params.value_prior_tau, 50.0);
+        assert!(parsed.params.quick);
+        assert!(!parsed.params.quick_visited_plain);
+        assert_eq!(parsed.params.pw_c, 16.0);
+        assert_eq!(parsed.params.c_ch1, 2.0);
+        assert!(parsed.params.amut);
+
+        // Match CLI override beats s_era_default() when unset in t1x, but per-seat t1x wins if set.
+        let mut p_cli = bare_p.clone();
+        apply_match_spell_cli_overrides(
+            &mut p_cli,
+            &[],
+            Some(3.5),
+            Some(0.6),
+            Some(1.5),
+            None,
+            false,
+            None,
+            None,
+            false,
+            false,
+            4,
+            false,
+        );
+        assert_eq!(p_cli.c_ch1, 3.5);
+        assert_eq!(p_cli.alpha_ch1, 0.6);
+        assert_eq!(p_cli.c_ch, 1.5);
+        assert_eq!(p_cli.spell_tail_bypass_cap, 4);
+
+        let parsed_explicit = parse_lattice_spec_params("t1x=cch1=0:/tmp/g1", false).unwrap();
+        let mut p_seat = parsed_explicit.params;
+        apply_match_spell_cli_overrides(
+            &mut p_seat,
+            &parsed_explicit.t1x_keys,
+            Some(3.5),
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            false,
+            false,
+            0,
+            false,
+        );
+        assert_eq!(p_seat.c_ch1, 0.0);
+    }
+
+    #[test]
+    fn s_era_lattice_gen_cli_defaults_legacy_opt_out_and_overrides() {
+        // Bare lattice-gen --spells-wave 6 resolves to full s*-era defaults.
+        let cli_s = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/out",
+            "--onnx",
+            "dummy",
+            "--spells-wave",
+            "6",
+        ]);
+        let Cmd::LatticeGen(lg_s) = cli_s.cmd else {
+            panic!("expected LatticeGen");
+        };
+        let (cfg, t2_cache_mb) = resolve_lattice_gen_config(&lg_s).unwrap();
+        let exp = GenConfig::s_era_default();
+        assert_eq!(t2_cache_mb, S_ERA_T2_CACHE_MB);
+        assert_eq!(cfg.inflight1, exp.inflight1);
+        assert_eq!(cfg.t2_backfill, exp.t2_backfill);
+        assert_eq!(cfg.energy_min_visits, exp.energy_min_visits);
+        assert_eq!(cfg.t1_min_visits, exp.t1_min_visits);
+        assert_eq!(cfg.keep_tree_protect_top, exp.keep_tree_protect_top);
+        assert_eq!(cfg.latgen_core_pool_burst, exp.latgen_core_pool_burst);
+        assert_eq!(cfg.rooted_frac, exp.rooted_frac);
+        assert_eq!(cfg.rooted_per_t1, exp.rooted_per_t1);
+        assert_eq!(cfg.rooted_secs, exp.rooted_secs);
+        assert_eq!(cfg.rooted_tasks, exp.rooted_tasks);
+        assert_eq!(cfg.rooted_search_max_secs, exp.rooted_search_max_secs);
+        assert_eq!(cfg.rooted_stage_balance, exp.rooted_stage_balance);
+        assert_eq!(cfg.rooted_prior_floor, exp.rooted_prior_floor);
+        assert_eq!(cfg.rooted.n, exp.rooted.n);
+        assert_eq!(cfg.rooted.min_per_kid, exp.rooted.min_per_kid);
+        assert_eq!(cfg.rooted.budget, exp.rooted.budget);
+        assert_eq!(cfg.rooted.inflight, exp.rooted.inflight);
+        assert_eq!(cfg.rooted.skip_forced, exp.rooted.skip_forced);
+        assert_eq!(cfg.rooted.min_fates, exp.rooted.min_fates);
+        assert_eq!(cfg.rooted.min_moves, exp.rooted.min_moves);
+        assert_eq!(cfg.rooted.min_spawns, exp.rooted.min_spawns);
+        assert_eq!(cfg.rooted.cap_fates, exp.rooted.cap_fates);
+        assert_eq!(cfg.rooted.cap_moves, exp.rooted.cap_moves);
+        assert_eq!(cfg.rooted.cap_spawns, exp.rooted.cap_spawns);
+        assert_eq!(cfg.rooted.nodes_max, exp.rooted.nodes_max);
+        assert_eq!(cfg.rooted.spawn_debias, exp.rooted.spawn_debias);
+        assert_eq!(cfg.rooted.cap_rotate, exp.rooted.cap_rotate);
+        assert_eq!(cfg.t1_ed_to_t2, exp.t1_ed_to_t2);
+        assert_eq!(cfg.t1_cs_eb_n0, exp.t1_cs_eb_n0);
+        assert_eq!(cfg.spells_det_k, exp.spells_det_k);
+        assert_eq!(cfg.t1.pw_c, exp.t1.pw_c);
+        assert_eq!(cfg.t1.pw_alpha, exp.t1.pw_alpha);
+        assert_eq!(cfg.t1.c_puct, exp.t1.c_puct);
+        assert_eq!(cfg.t1.value_prior_tau, exp.t1.value_prior_tau);
+        assert_eq!(cfg.t1.backup_p, exp.t1.backup_p);
+        assert_eq!(cfg.t1.quick, exp.t1.quick);
+        assert_eq!(cfg.t1.quick_visited_plain, exp.t1.quick_visited_plain);
+        assert_eq!(cfg.t1.reuse_p, exp.t1.reuse_p);
+        assert_eq!(cfg.t1.reuse_level, exp.t1.reuse_level);
+        assert_eq!(cfg.t1.t2_take, exp.t1.t2_take);
+        assert_eq!(cfg.t1.t2_prior_floor, exp.t1.t2_prior_floor);
+        assert_eq!(cfg.t1.pw_c_deep, exp.t1.pw_c_deep);
+        assert_eq!(cfg.t1.core_thompson, exp.t1.core_thompson);
+        assert_eq!(cfg.t1.ts_a, exp.t1.ts_a);
+        assert_eq!(cfg.t1.ts_b, exp.t1.ts_b);
+        assert_eq!(cfg.t1.core_pool, exp.t1.core_pool);
+        assert_eq!(cfg.t1.core_pool_c, exp.t1.core_pool_c);
+        assert_eq!(cfg.t1.core_pool_ew, exp.t1.core_pool_ew);
+        assert_eq!(cfg.t1.core_pool_burst, exp.t1.core_pool_burst);
+        assert_eq!(cfg.t1.core_pool_burst_screen, exp.t1.core_pool_burst_screen);
+        assert_eq!(
+            cfg.t1.core_pool_burst_min_revisits,
+            exp.t1.core_pool_burst_min_revisits
+        );
+        assert_eq!(cfg.t1.core_pool_deep_min, exp.t1.core_pool_deep_min);
+        assert_eq!(cfg.t1.core_pool_burst_cap, exp.t1.core_pool_burst_cap);
+        assert_eq!(cfg.t1.energy_1n, exp.t1.energy_1n);
+        assert_eq!(cfg.t1.energy_1n_core, exp.t1.energy_1n_core);
+        assert_eq!(cfg.t1.energy_1n_core_strict, exp.t1.energy_1n_core_strict);
+        assert_eq!(cfg.t1.ply_dedup, exp.t1.ply_dedup);
+        assert_eq!(cfg.t1.kill_reuse_dead, exp.t1.kill_reuse_dead);
+        assert_eq!(cfg.t1.combat_split, exp.t1.combat_split);
+        assert_eq!(cfg.t1.t2_exp_credit, exp.t1.t2_exp_credit);
+        assert_eq!(cfg.t1.t2_keep_taken_returns, exp.t1.t2_keep_taken_returns);
+        assert_eq!(cfg.t1.pri_denom_cap, exp.t1.pri_denom_cap);
+        assert_eq!(cfg.t1.mutant_p, exp.t1.mutant_p);
+        assert_eq!(cfg.t1.mutant_fast, exp.t1.mutant_fast);
+        assert_eq!(cfg.t1.mutant_guide_temp, exp.t1.mutant_guide_temp);
+        assert_eq!(
+            cfg.t1.var_priors_skip_inherit,
+            exp.t1.var_priors_skip_inherit
+        );
+        assert_eq!(cfg.t1.mutant_p_deep, exp.t1.mutant_p_deep);
+        assert_eq!(cfg.t1.early_widen_stop, exp.t1.early_widen_stop);
+        assert_eq!(cfg.t1.c_ch1, exp.t1.c_ch1);
+        assert_eq!(cfg.t1.alpha_ch1, exp.t1.alpha_ch1);
+        assert_eq!(cfg.t1.c_ch, exp.t1.c_ch);
+        assert_eq!(cfg.t1.alpha_ch, exp.t1.alpha_ch);
+        assert_eq!(cfg.t1.chance_merge, exp.t1.chance_merge);
+        assert_eq!(cfg.t1.spell_settle_mutant, exp.t1.spell_settle_mutant);
+        assert_eq!(cfg.t1.spell_tail_bypass_cap, exp.t1.spell_tail_bypass_cap);
+        assert_eq!(cfg.t1.amut, exp.t1.amut);
+
+        // --legacy-defaults restores bare legacy defaults.
+        let cli_leg = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/out",
+            "--onnx",
+            "dummy",
+            "--legacy-defaults",
+        ]);
+        let Cmd::LatticeGen(lg_leg) = cli_leg.cmd else {
+            panic!("expected LatticeGen");
+        };
+        let (cfg_leg, cache_leg) = resolve_lattice_gen_config(&lg_leg).unwrap();
+        assert_eq!(cache_leg, 0);
+        assert_eq!(cfg_leg.t1.pw_c, 1.0);
+        assert_eq!(cfg_leg.t1.c_puct, 1.5);
+        assert!(!cfg_leg.t1.core_pool);
+        assert_eq!(cfg_leg.rooted_frac, 0.0);
+        assert!(!cfg_leg.t1_ed_to_t2);
+
+        // Explicit CLI flags (including boolean false and adjacent bare bools) override s*-era defaults.
+        let cli_ov = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/out",
+            "--onnx",
+            "dummy",
+            "--spells-wave",
+            "6",
+            "--quick",
+            "false",
+            "--core-pool=false",
+            "--ply-dedup",
+            "--pw-c",
+            "8",
+            "--t2-cache-mb",
+            "0",
+            "--rooted-frac",
+            "0.0",
+            "--t1-ed-to-t2",
+            "false",
+        ]);
+        let Cmd::LatticeGen(lg_ov) = cli_ov.cmd else {
+            panic!("expected LatticeGen");
+        };
+        let (cfg_ov, cache_ov) = resolve_lattice_gen_config(&lg_ov).unwrap();
+        assert!(!cfg_ov.t1.quick);
+        assert!(!cfg_ov.t1.core_pool);
+        assert!(cfg_ov.t1.ply_dedup);
+        assert_eq!(cfg_ov.t1.pw_c, 8.0);
+        assert_eq!(cache_ov, 0);
+        assert_eq!(cfg_ov.rooted_frac, 0.0);
+        assert!(!cfg_ov.t1_ed_to_t2);
+        // Unspecified fields remain s*-era defaults.
+        assert!(cfg_ov.t1.core_thompson);
+        assert_eq!(cfg_ov.t1.backup_p, 16.0);
+        assert_eq!(cfg_ov.t1.c_ch1, 2.0);
     }
 }

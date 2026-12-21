@@ -1896,6 +1896,296 @@ class TestGeneralingNets(unittest.TestCase):
         self.assertIn("range(0, len(ho1), 512)", src)
         self.assertIn("torch.cuda.empty_cache()", src)
 
+    def test_13_s_era_defaults_and_pairwise_ver_in_rl(self):
+        """Verify canonical `S_ERA_LEARN_DEFAULTS` (board10_spells aab0502):
+        1. `parse_learner_args` defaults to `--preset s-era` and populates EVERY canonical key.
+        2. `--preset legacy` restores pre-s-era defaults, `--no-...` / explicit flags override
+           individual keys, `--distill-teacher` preserves `energy_weight=1.0`, and `--ema-decay`
+           auto-disables preset SWA cleanly.
+        3. `_split_global_energy_loss_arb(..., detach_body=True)` executes `pairwise_ver` +
+           `within_fate` + `pair_rel` + `var_l2` with ZERO grad into `t0/trunk/t2.blocks/post_film`
+           and strictly non-zero grad into `t2.ehead`.
+        4. Bare CLI `minions_lattice_learner.py --arb-roster --spells-enabled --t1-split-global
+           --generaling` (with NO extra energy/outcome/SWA/opt flags!) executes
+           `run_split_global_rl_train` with full `S_ERA_LEARN_DEFAULTS` active (including
+           `pairwise_ver`, `energy_detach`, `within_fate`, `swa_start=0.5`, `opt_warm_schedule=cosine`,
+           `freeze_bn=True`) and warm-loads `opt.pt` on g2 with `warm_cosine`!"""
+        import glob as _glob
+        import json
+        import subprocess
+
+        expected_s_era = {
+            "outcome_weight": 0.2,
+            "outcome_discount": True,
+            "t1_visit_n0": 16.0,
+            "t1_int_min_visits": 16,
+            "energy_weight": 0.2,
+            "energy_arch": "conv3x3_pool",
+            "energy_target": "pairwise_ver",
+            "energy_tau": 0.05,
+            "energy_min_group_visits": 150,
+            "energy_chunk_kids": 4096,
+            "energy_strat_top": 32,
+            "energy_pair_rel": True,
+            "energy_batch": 128,
+            "energy_var_l2": 5e-3,
+            "energy_within_fate_weight": 0.1,
+            "energy_within_fate_dq": 0.015,
+            "energy_wf_min_visits": 4,
+            "energy_detach": True,
+            "energy_max_gens": 4,
+            "t2_per_record_norm": True,
+            "t2_stage_weights": "1.0,1.0,1.0",
+            "swa_start": 0.5,
+            "adam_no_decay_1d": True,
+            "opt_warm_schedule": "cosine",
+            "value_loss": "mse",
+            "freeze_bn": True,
+            "hash_holdout": True,
+            "holdout_energy_max": 512,
+            "t1_split_world": True,
+            "t1_node": True,
+            "gpool": True,
+            "gpool_se": True,
+            "kid_move_gather": True,
+            "lview": True,
+            "lview_v2": True,
+            "norm": "bn",
+            "t1_batch": 512,
+            "batch": 512,
+            "lr": 1.5e-4,
+        }
+        self.assertEqual(L.S_ERA_LEARN_DEFAULTS, expected_s_era)
+
+        # 1. Implicit preset scoping:
+        #    - --arb-roster + (--spells-enabled | --t1-split-global | --generaling) -> s-era (all 39 keys)
+        #    - bare non-spells legacy call -> legacy (protects pre-spells scripts)
+        #    - explicit --preset s-era / --preset legacy always wins
+        a_def = L.parse_learner_args(["--arb-roster", "--spells-enabled", "--out", "/tmp/unused_sera"])
+        self.assertEqual(a_def.preset, "s-era")
+        for k, v in expected_s_era.items():
+            self.assertEqual(getattr(a_def, k), v, f"default s-era mismatch on {k}")
+
+        a_sg = L.parse_learner_args(["--arb-roster", "--t1-split-global", "--generaling", "--out", "/tmp/unused_sg"])
+        self.assertEqual(a_sg.preset, "s-era")
+        for k, v in expected_s_era.items():
+            self.assertEqual(getattr(a_sg, k), v, f"split-global s-era mismatch on {k}")
+
+        a_pre = L.parse_learner_args(["--out", "/tmp/unused_pre_spells"])
+        self.assertEqual(a_pre.preset, "legacy")
+        for k, v in L.LEGACY_LEARN_DEFAULTS.items():
+            self.assertEqual(getattr(a_pre, k), v, f"implicit legacy mismatch on {k}")
+
+        # 2. Explicit legacy opt-out, BooleanOptionalAction overrides, and safety guards
+        a_leg = L.parse_learner_args([
+            "--arb-roster", "--spells-enabled", "--preset", "legacy", "--out", "/tmp/unused_leg"
+        ])
+        self.assertEqual(a_leg.preset, "legacy")
+        for k, v in L.LEGACY_LEARN_DEFAULTS.items():
+            self.assertEqual(getattr(a_leg, k), v, f"legacy mismatch on {k}")
+
+        a_ovr = L.parse_learner_args([
+            "--arb-roster", "--spells-enabled", "--out", "/tmp/unused_ovr",
+            "--no-energy-detach", "--no-freeze-bn", "--no-outcome-discount",
+            "--no-t1-split-world", "--no-hash-holdout", "--no-adam-no-decay-1d",
+            "--energy-target", "visits", "--energy-min-group-visits", "0", "--lr", "3e-4",
+        ])
+        self.assertFalse(a_ovr.energy_detach)
+        self.assertFalse(a_ovr.freeze_bn)
+        self.assertFalse(a_ovr.outcome_discount)
+        self.assertFalse(a_ovr.t1_split_world)
+        self.assertFalse(a_ovr.hash_holdout)
+        self.assertFalse(a_ovr.adam_no_decay_1d)
+        self.assertEqual(a_ovr.energy_target, "visits")
+        self.assertEqual(a_ovr.energy_min_group_visits, 0)
+        self.assertAlmostEqual(a_ovr.lr, 3e-4)
+        # Un-overridden keys stay at s-era defaults
+        self.assertAlmostEqual(a_ovr.outcome_weight, 0.2)
+        self.assertAlmostEqual(a_ovr.swa_start, 0.5)
+
+        # Checkpoint --norm preservation & explicit --bn-recal / --bn-momentum -> freeze_bn=False
+        a_ckpt_norm = L.parse_learner_args([
+            "--arb-roster", "--spells-enabled", "--init", "/tmp/ckpt/t2.pt", "--out", "/tmp/unused_norm"
+        ])
+        self.assertIsNone(a_ckpt_norm.norm)
+        a_bnr = L.parse_learner_args([
+            "--arb-roster", "--spells-enabled", "--bn-recal", "2", "--out", "/tmp/unused_bnr"
+        ])
+        self.assertFalse(a_bnr.freeze_bn)
+        a_bnm = L.parse_learner_args([
+            "--arb-roster", "--spells-enabled", "--bn-momentum", "0.02", "--out", "/tmp/unused_bnm"
+        ])
+        self.assertFalse(a_bnm.freeze_bn)
+
+        a_dist = L.parse_learner_args([
+            "--arb-roster", "--spells-enabled", "--t1-split-global",
+            "--out", "/tmp/unused_dist", "--distill-teacher", "/tmp/teacher"
+        ])
+        self.assertAlmostEqual(a_dist.energy_weight, 1.0)
+        a_dist_ew = L.parse_learner_args([
+            "--arb-roster", "--spells-enabled", "--t1-split-global",
+            "--out", "/tmp/unused_dist2", "--distill-teacher", "/tmp/teacher", "--energy-weight", "0.4"
+        ])
+        self.assertAlmostEqual(a_dist_ew.energy_weight, 0.4)
+
+        a_ema = L.parse_learner_args([
+            "--arb-roster", "--spells-enabled", "--out", "/tmp/unused_ema", "--ema-decay", "0.99"
+        ])
+        self.assertAlmostEqual(a_ema.swa_start, 0.0)
+
+        # 3 & 4. Direct energy_detach gradient isolation + bare CLI end-to-end RL test
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        fh_dir = os.path.join(repo_root, "data/models/minions/board10_spells/fixed_holdout")
+        if not os.path.isdir(fh_dir):
+            self.skipTest("board10_spells/fixed_holdout not present")
+
+        with tempfile.TemporaryDirectory(prefix="s_era_rl_") as td:
+            data_dir = os.path.join(td, "data")
+            for sub in ("t1", "t2", "t1e"):
+                os.makedirs(os.path.join(data_dir, sub), exist_ok=True)
+                bins = sorted(_glob.glob(os.path.join(fh_dir, sub, "chunk_*.bin")))
+                self.assertTrue(len(bins) > 0, f"missing {sub} chunk in {fh_dir}")
+                stem = os.path.basename(bins[0])[:-4]
+                for src_p in sorted(_glob.glob(os.path.join(fh_dir, sub, stem + ".*"))):
+                    os.symlink(src_p, os.path.join(data_dir, sub, os.path.basename(src_p)))
+
+            # Minimal MLG1/MLG2/MLBD so --generaling joint path also runs
+            rng = np.random.default_rng(1313)
+            r1 = np.zeros(12, dtype=GN.MLG1_DTYPE)
+            r1["game_id"] = np.repeat(np.arange(1, 5, dtype=np.uint64), 3)
+            r1["num_boards"] = 1
+            r1["visits"] = 24
+            r1["search_q"] = rng.uniform(0.2, 0.8, size=12).astype(np.float32)
+            r1["outcome"] = 0.5
+            r1["t1_world_v"] = 0.5
+            r1["tech_slots"] = rng.uniform(-1.0, 1.0, size=(12, GN.MAX_TECHLINE, GN.TECH_SLOT_DIM)).astype(np.float32)
+            r1["gen_scal"] = rng.uniform(-1.0, 1.0, size=(12, GN.GEN_SCAL_DIM)).astype(np.float32)
+            r1["board_mask"][:, 0] = 1.0
+            r1["pool_h128"] = rng.uniform(0.0, 1.0, size=(12, GN.B_MAX, 256)).astype(np.float32)
+            r1["hand_b"] = rng.integers(0, 3, size=(12, GN.B_MAX, L.SPELL_CHANNELS, L.NUM_SPELLS), dtype=np.uint8)
+            GN.write_gen_chunk(os.path.join(data_dir, "gen_t1", "chunk_0000.bin"), GN.MLG1_MAGIC, r1)
+
+            # 3. Direct check: detach_body=True + full s-era pairwise_ver + within_fate + pair_rel + var_l2
+            t0, net1, trunk, t2, cfg = _build_tiny_spell_models(seed=1313)
+            bundle = GN.GeneralingBundle(ch_t2=int(t2.ch), trunk_ch=int(net1.ch), spell_enc_init=t2.spell_enc)
+            adapter = GN.SplitGlobalT2Adapter(t2)
+            bank = L.RosterBank(d_unit=cfg["d_unit"])
+            es, _, _ = L.ArbESet.from_dirs([data_dir], bank, torch.device("cpu"), min_visits=150, n_scalars=cfg["n_global_scalars"])
+            bank.to_device(torch.device("cpu"))
+            self.assertGreater(es.n, 0, "expected >=1 t1e group with visits >= 150")
+            saved_et = dict(L.ENERGY_TARGET)
+            try:
+                L.ENERGY_TARGET.update(
+                    kind="pairwise_ver",
+                    tau=0.05,
+                    rng=np.random.default_rng(1313),
+                    strat_top=32,
+                    pair_rel=True,
+                    l2=0.0,
+                    var_l2=5e-3,
+                    within_fate_weight=0.1,
+                    within_fate_dq=0.015,
+                    within_fate_min_visits=4,
+                    v0_distill_weight=0.0,
+                    v0_tau=0.05,
+                )
+                for m in (t0, trunk, t2, bundle):
+                    m.zero_grad(set_to_none=True)
+                le, _ = GN._split_global_energy_loss_arb(
+                    t0, trunk, adapter, bundle.post_film, es,
+                    torch.arange(min(4, es.n), dtype=torch.long),
+                    grad_trunk=True, max_kids=4096, backward_scale=0.2,
+                    detach_body=True,
+                )
+                self.assertTrue(torch.isfinite(le) and float(le) > 0.0)
+                # Body/trunk/post_film MUST have zero energy gradient; ehead MUST have non-zero grad!
+                self.assertIsNone(net1.blocks[0].c1.weight.grad)
+                self.assertIsNone(t2.blocks[0].c1.weight.grad)
+                self.assertIsNone(bundle.post_film.film_proj.weight.grad)
+                ehead_grad_max = max(
+                    float(p.grad.abs().max()) for p in t2.ehead.parameters() if p.grad is not None
+                )
+                self.assertGreater(ehead_grad_max, 0.0)
+            finally:
+                L.ENERGY_TARGET.clear()
+                L.ENERGY_TARGET.update(saved_et)
+
+            # Save tiny seed checkpoint to run bare CLI without ANY extra energy/outcome/SWA/opt flags!
+            seed_dir = os.path.join(td, "seed")
+            out_g1 = os.path.join(td, "out_g1")
+            out_g2 = os.path.join(td, "out_g2")
+            GN.export_split_global_checkpoint(t0, trunk, t2, bundle, seed_dir, pos_value=False, fp16_io=True)
+            bn_crc_seed = L._bn_stats_crc(net1, t2, t0, bundle)
+
+            env = dict(os.environ)
+            env["CUDA_VISIBLE_DEVICES"] = ""
+            env["MINIONS_N"] = "10"
+
+            def _run_bare_cli(prev_dir, out_dir, use_opt=False):
+                cmd = [
+                    sys.executable,
+                    os.path.join(repo_root, "python/minions_lattice_learner.py"),
+                    "--data", data_dir,
+                    "--arb-roster", "--spells-enabled", "--t1-split-global", "--generaling",
+                    "--t0", os.path.join(prev_dir, "t0.pt"),
+                    "--t1", os.path.join(prev_dir, "net.pt"), "--t1-arch", "pos:128x2",
+                    "--init", os.path.join(prev_dir, "t2.pt"), "--arch", "48x2",
+                    "--gen-init", os.path.join(prev_dir, "gen.pt"),
+                    "--out", out_dir,
+                    # Only tiny batch/epochs for fast CPU test; NO energy/outcome/SWA/opt/BN/holdout flags!
+                    "--epochs", "0.02", "--batch", "8", "--t1-batch", "8", "--energy-batch", "4",
+                    "--skip-holdout-before", "--min-prior-share", "0.0", "--seed", "13",
+                ]
+                if use_opt:
+                    cmd.extend(["--opt-init", os.path.join(prev_dir, "opt.pt")])
+                cp = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                self.assertEqual(cp.returncode, 0, f"bare s-era CLI failed:\nSTDOUT:\n{cp.stdout}\nSTDERR:\n{cp.stderr}")
+                return cp
+
+            cp1 = _run_bare_cli(seed_dir, out_g1, use_opt=False)
+            self.assertIn("learner preset: s-era", cp1.stdout)
+            self.assertIn("swa (split-global): swapped uniform average", cp1.stdout)
+            with open(os.path.join(out_g1, "meta.json")) as f:
+                m1 = json.load(f)
+            self.assertEqual(m1["preset"], "s-era")
+            self.assertEqual(m1["energy_target"], "pairwise_ver")
+            self.assertAlmostEqual(m1["energy_weight"], 0.2)
+            self.assertAlmostEqual(m1["energy_tau"], 0.05)
+            self.assertEqual(m1["energy_min_group_visits"], 150)
+            self.assertEqual(m1["energy_chunk_kids"], 4096)
+            self.assertEqual(m1["energy_strat_top"], 32)
+            self.assertTrue(m1["energy_pair_rel"])
+            self.assertAlmostEqual(m1["energy_var_l2"], 5e-3)
+            self.assertAlmostEqual(m1["energy_within_fate_weight"], 0.1)
+            self.assertAlmostEqual(m1["energy_within_fate_dq"], 0.015)
+            self.assertEqual(m1["energy_wf_min_visits"], 4)
+            self.assertTrue(m1["energy_detach"])
+            self.assertEqual(m1["energy_max_gens"], 4)
+            self.assertAlmostEqual(m1["outcome_weight"], 0.2)
+            self.assertTrue(m1["outcome_discount"])
+            self.assertAlmostEqual(m1["t1_visit_n0"], 16.0)
+            self.assertEqual(m1["t1_int_min_visits"], 16)
+            self.assertTrue(m1["t2_per_record_norm"])
+            self.assertEqual(m1["t2_stage_weights"], [1.0, 1.0, 1.0, 1.0])
+            self.assertAlmostEqual(m1["swa_start"], 0.5)
+            self.assertTrue(m1["adam_no_decay_1d"])
+            self.assertEqual(m1["opt_warm_schedule"], "cosine")
+            self.assertEqual(m1["value_loss"], "mse")
+            self.assertTrue(m1["freeze_bn"])
+            self.assertTrue(m1["hash_holdout"])
+            self.assertEqual(m1["holdout_energy_max"], 512)
+            self.assertAlmostEqual(m1["lr"], 1.5e-4)
+            self.assertEqual(m1["bn_stats_crc"], bn_crc_seed)
+
+            # g2 with --opt-init MUST warm-load AdamW with warm_cosine schedule!
+            cp2 = _run_bare_cli(out_g1, out_g2, use_opt=True)
+            self.assertIn("[opt-init] loaded warm AdamW state", cp2.stdout)
+            with open(os.path.join(out_g2, "meta.json")) as f:
+                m2 = json.load(f)
+            self.assertTrue(m2["opt_warm_loaded"])
+            self.assertEqual(m2["opt_schedule"], "warm_cosine")
+            self.assertEqual(m2["bn_stats_crc"], bn_crc_seed)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

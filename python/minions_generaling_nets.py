@@ -4011,6 +4011,47 @@ def run_split_global_rl_train(
 
     t0_wall = time.time()
     assert_no_batchnorm(gen_bundle, "GeneralingBundle")
+    if getattr(args, "value_loss", None) is not None:
+        L.VALUE_LOSS = args.value_loss
+    if getattr(args, "mse_scale", None) is not None:
+        L.MSE_SCALE = float(args.mse_scale)
+    if getattr(args, "sh4_clamp", None) is not None:
+        L.SH4_CLAMP = float(args.sh4_clamp)
+    et_updates = {}
+    for attr, key in (
+        ("energy_target", "kind"),
+        ("energy_tau", "tau"),
+        ("energy_strat_top", "strat_top"),
+        ("energy_pair_rel", "pair_rel"),
+        ("energy_l2", "l2"),
+        ("energy_var_l2", "var_l2"),
+        ("energy_within_fate_weight", "within_fate_weight"),
+        ("energy_within_fate_dq", "within_fate_dq"),
+        ("energy_wf_min_visits", "within_fate_min_visits"),
+        ("energy_v0_distill_weight", "v0_distill_weight"),
+        ("energy_v0_tau", "v0_tau"),
+    ):
+        if hasattr(args, attr):
+            et_updates[key] = getattr(args, attr)
+    if et_updates:
+        L.ENERGY_TARGET.update(et_updates)
+    L.ENERGY_TARGET["rng"] = np.random.default_rng(int(args.seed) + 1337)
+    print(
+        f"split-global RL config: preset={getattr(args, 'preset', 's-era')} "
+        f"energy=({L.ENERGY_TARGET['kind']}, w={args.energy_weight}, tau={L.ENERGY_TARGET['tau']}, "
+        f"min_gv={args.energy_min_group_visits}, batch={args.energy_batch}, chunk={args.energy_chunk_kids}, "
+        f"strat_top={L.ENERGY_TARGET.get('strat_top', 0)}, pair_rel={L.ENERGY_TARGET.get('pair_rel', False)}, "
+        f"var_l2={L.ENERGY_TARGET.get('var_l2', 0.0)}, wf=({L.ENERGY_TARGET.get('within_fate_weight', 0.0)},"
+        f"dq={L.ENERGY_TARGET.get('within_fate_dq', 0.006)},mv={L.ENERGY_TARGET.get('within_fate_min_visits', 0)}), "
+        f"detach={bool(args.energy_detach)}, max_gens={args.energy_max_gens}) "
+        f"t1=(ow={args.outcome_weight}, disc={bool(args.outcome_discount)}, vn0={args.t1_visit_n0}, "
+        f"int_mv={args.t1_int_min_visits}, node={bool(args.t1_node)}) "
+        f"t2=(prn={bool(args.t2_per_record_norm)}, sw={list(t2_stage_weights) if t2_stage_weights is not None else None}) "
+        f"opt=(lr={args.lr}, batch={args.batch}/{args.t1_batch}, swa={args.swa_start}, "
+        f"nd1d={bool(args.adam_no_decay_1d)}, warm={args.opt_warm_schedule}, vloss={L.VALUE_LOSS}, "
+        f"freeze_bn={bool(args.freeze_bn)}, hash_ho={bool(args.hash_holdout)}, ho_emax={args.holdout_energy_max})",
+        flush=True,
+    )
     net1 = trunk.net
     t0_net = t0_net.to(dev)
     trunk = trunk.to(dev)
@@ -5079,9 +5120,37 @@ def run_split_global_rl_train(
         "kid_move_gather": bool(kid_move_gather),
         "kid_adv": bool(kid_adv),
         "energy_arch": energy_arch,
-        "energy_target": args.energy_target,
-        "energy_tau": args.energy_tau,
+        "energy_target": L.ENERGY_TARGET["kind"],
+        "energy_tau": float(L.ENERGY_TARGET["tau"]),
+        "energy_weight": float(args.energy_weight),
+        "energy_min_group_visits": int(args.energy_min_group_visits),
+        "energy_chunk_kids": int(args.energy_chunk_kids),
+        "energy_batch": int(args.energy_batch),
+        "energy_strat_top": int(L.ENERGY_TARGET.get("strat_top", 0)),
+        "energy_pair_rel": bool(L.ENERGY_TARGET.get("pair_rel", False)),
+        "energy_var_l2": float(L.ENERGY_TARGET.get("var_l2", 0.0)),
+        "energy_within_fate_weight": float(L.ENERGY_TARGET.get("within_fate_weight", 0.0)),
+        "energy_within_fate_dq": float(L.ENERGY_TARGET.get("within_fate_dq", 0.006)),
+        "energy_wf_min_visits": int(L.ENERGY_TARGET.get("within_fate_min_visits", 0)),
         "energy_detach": bool(args.energy_detach),
+        "energy_max_gens": int(args.energy_max_gens),
+        "outcome_weight": float(args.outcome_weight),
+        "outcome_discount": bool(args.outcome_discount),
+        "t1_visit_n0": float(args.t1_visit_n0),
+        "t1_int_min_visits": int(args.t1_int_min_visits),
+        "t2_per_record_norm": bool(args.t2_per_record_norm),
+        "t2_stage_weights": list(t2_stage_weights) if t2_stage_weights is not None else None,
+        "swa_start": float(args.swa_start),
+        "adam_no_decay_1d": bool(args.adam_no_decay_1d),
+        "opt_warm_schedule": str(args.opt_warm_schedule),
+        "value_loss": str(L.VALUE_LOSS),
+        "freeze_bn": bool(args.freeze_bn),
+        "hash_holdout": bool(args.hash_holdout),
+        "holdout_energy_max": int(args.holdout_energy_max),
+        "preset": str(getattr(args, "preset", "s-era")),
+        "t1_batch": int(args.t1_batch),
+        "batch": int(args.batch),
+        "lr": float(args.lr),
         "t1_node": bool(args.t1_node),
         "t1_split_world": True,
         "t1_split_global": True,

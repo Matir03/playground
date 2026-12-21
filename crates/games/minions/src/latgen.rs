@@ -82,7 +82,7 @@ use crate::lattice::{
     CsNodeKey, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need, PcbNodeKey, Pending,
     ReachFailDiag, Rooted, RootedParams, SinkTrunks, SpellNodeKey, T2Record, Trunk, Walk,
     WalkParams, AMUT_STAGE_NAMES, AMUT_STATS, DEATH_CAUSE, KTH_KID_BYTES, NONE,
-    T1_CS_MIN_KID_VISITS, T1_CS_MIN_TOTAL_VISITS,
+    T1_CS_MIN_KID_VISITS, T1_CS_MIN_TOTAL_VISITS, T1_JOINT_DEFAULT_EB_N0,
 };
 use crate::lattice_ort::{clear_ort_tls_caches, eval_arb_roster, eval_lview_v2_opt, GEN_CTX_DIM};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
@@ -129,6 +129,10 @@ use crate::units::{
 };
 
 pub const T2_VERSION: u32 = 1;
+
+/// Canonical `s*`-era (`board10_spells` `aab0502`) Tier-2 expansion cache budget in MB
+/// (`--t2-cache-mb 1024` -> `LATTICE_T2_CACHE_MB=1024`).
+pub const S_ERA_T2_CACHE_MB: usize = 1024;
 
 /// Maximum spell-era interior T1 value targets emitted per `RootWorld` or `MergedWorld`
 /// chance parent (`Wave 48`): keeps at most one counterfactual sampled-hand/offer decision
@@ -1133,7 +1137,241 @@ pub struct GenConfig {
     pub ply3_ebm: bool,
 }
 
+impl Default for GenConfig {
+    /// Legacy CLI defaults (matching `T1Params::default()` and `RootedParams::default()`);
+    /// use [`GenConfig::s_era_default`] for canonical `s*`-era production self-play defaults.
+    fn default() -> Self {
+        Self {
+            out: PathBuf::new(),
+            workers: 8,
+            games: 32,
+            n1: 400,
+            inflight1: 8,
+            t1: T1Params::default(),
+            walk: WalkParams {
+                n2: 20,
+                inflight: 8,
+                ..WalkParams::default()
+            },
+            temp1: 1.0,
+            temp1_min_frac: 0.0,
+            temp1_early: 0.0,
+            temp1_early_turns: 0,
+            temp1_greedy_turn: 0,
+            temp1_decay: 0.0,
+            root_q_temp: 0.0,
+            root_q_temp_min: 0.0,
+            root_q_decay: 8.0,
+            traj_eps: 0.0,
+            traj_eps_temp: 0.0,
+            mask_explore_dq: -1.0,
+            pcr_prob: 1.0,
+            pcr_n1: 0,
+            pcr_fast_value: false,
+            decided_n1: 0,
+            decided_margin: 0.23,
+            decided_spread: 0.02,
+            decided_skip_rooted: false,
+            decided_rooted_prob: -1.0,
+            rooted_prior_floor: -1.0,
+            decided_min_turn: 0,
+            turn_cap: MAX_TURNS,
+            points_to_win: 1,
+            mp_probs: Vec::new(),
+            decided_min_child_visits: 0,
+            decided_skip_quota: false,
+            t1_early_n1: 0,
+            t1_early_turns: 8,
+            keep_tree_protect_top: 0,
+            latgen_core_pool_burst: false,
+            dir1_alpha: 0.3,
+            dir1_frac: 0.25,
+            dir1_early_turns: 0,
+            from_end_mean: 10.0,
+            from_end_median: 0.0,
+            start_turn_mean: 0.0,
+            start_turn_max: 0,
+            open_turns_median: 0.0,
+            open_turns_spread: 0.0,
+            open_turns_zero_frac: 0.0,
+            turns_left_median: 0.0,
+            open_money_jitter: 0,
+            t1_final: false,
+            drain_games: false,
+            carryover_in: None,
+            carryover_out: None,
+            var_out: None,
+            var_per_turn: 1.0,
+            var_early_mult: 2.5,
+            var_t1_prob: 0.5,
+            var_t1_temp: 1.0,
+            var_t2_temp: 1.0,
+            var_dir_alpha: 0.3,
+            var_dir_frac: 0.25,
+            var_no_chosen: false,
+            random_start_parity: false,
+            free_root_widen: false,
+            deep_workers: 0,
+            deep_games: 1,
+            deep_n1: 32000,
+            deep_backup_p: 16.0,
+            deep_t2_backfill: 0,
+            deep_game: false,
+            even_open_tau: 0.0,
+            even_open_tol: 0.0,
+            secs: 60.0,
+            target_t2: 0,
+            target_t1: 0,
+            seed: 1,
+            chunk_records: 20000,
+            t1_min_visits: 16,
+            t2_backfill: 0,
+            harvest_min: 0,
+            harvest_turn_min: 16,
+            t1_turn_min: 0,
+            harvest_kids: false,
+            harvest_prior: false,
+            harvest_t2like: false,
+            harvest_t2desc: false,
+            harvest_exhausted: false,
+            harvest_kid_turns: 0,
+            harvest_implicit: false,
+            keep_tree: false,
+            harvest_t1: false,
+            target_shrink: None,
+            kid_floor: 0,
+            view_min_visits: 0,
+            t2_from_t1: false,
+            distill_tau: 0.0,
+            distill_frac: 0.25,
+            sd_frac: 0.0,
+            lview: false,
+            energy_min_visits: 8,
+            teacher_view: false,
+            pipeline: 2,
+            openings: 768,
+            open_workers: 8,
+            pool: None,
+            refill_to: 0,
+            rooted_frac: 0.0,
+            stepwise: false,
+            anchor: false,
+            game_log: false,
+            game_log_t2_every: 10,
+            from_start: false,
+            ramp_secs: 0.0,
+            handicap_std: HANDICAP_STD,
+            handicap: None,
+            handicap_range: None,
+            random_handicap: false,
+            open_even_bid_frac: 0.0,
+            open_even_bid_turns: 2,
+            open_even_bid_zero_frac: 0.0,
+            open_even_bid_jitter_frac: 0.0,
+            even_bid_screen_max: 6,
+            even_bid_screen_tol: 0.08,
+            even_bid_screen_tries: 8,
+            step_search: false,
+            step_n1: 0,
+            step_temp: 1.0,
+            step_dir_alpha: 0.3,
+            step_dir_frac: 0.25,
+            step_uniform_frac: 0.0,
+            rooted: RootedParams::default(),
+            rooted_secs: 300.0,
+            rooted_search_max_secs: 20.0,
+            rooted_per_t1: 0.0,
+            rooted_stage_balance: false,
+            rooted_tasks: 16,
+            rooted_keep: 0,
+            rank_visits: 0,
+            rank_orders: false,
+            rank_lcb_c: vec![0.02, 0.05],
+            kth_cdf: None,
+            kth_own: false,
+            random_map_frac: 0.0,
+            water_frac: 0.0,
+            std_map_frac: 0.0,
+            arb_roster: false,
+            roster_mix: Vec::new(),
+            necro_mix: default_necro_mix(),
+            adv_necro_sel: false,
+            necro_pick_start_prob: 0.0,
+            necro_used_sample_prob: 0.0,
+            spells_wave: 0,
+            spells_det_k: 1,
+            rooted_det_k: 0,
+            t1_card_settle_t2: true,
+            t1_joint_telemetry: false,
+            t1_cs_ply2_eb: false,
+            t1_cs_eb_n0: T1_JOINT_DEFAULT_EB_N0,
+            t1_ed_to_t2: false,
+            rooted_exclude_ed: false,
+            end_dur_mutant: false,
+            generaling: false,
+            num_boards: 1,
+            ev_mode: EvMode::ChainComonotone,
+            split_global: false,
+            greedy_techline: false,
+            ply3_ebm: false,
+        }
+    }
+}
+
 impl GenConfig {
+    /// Canonical `s*`-era (`board10_spells` `aab0502`) self-play & rooted-T2 defaults:
+    /// matches `SEARCH_FLAGS`, `T2_RECORDS`/`ROOTED`, and `T1_ED_TO_T2` in
+    /// `scripts/minions/board10_spells/cycle.sh` 1:1.
+    pub fn s_era_default() -> Self {
+        Self {
+            inflight1: 16,
+            t1: T1Params::s_era_default(),
+            walk: WalkParams {
+                n2: 20,
+                inflight: 16,
+                ..WalkParams::default()
+            },
+            t2_backfill: 0,
+            energy_min_visits: 0,
+            t1_min_visits: 16,
+            keep_tree_protect_top: 4,
+            latgen_core_pool_burst: true,
+            rooted_frac: 1.0,
+            rooted_per_t1: 3.0,
+            rooted_secs: 0.0,
+            rooted_tasks: 8,
+            rooted_search_max_secs: 20.0,
+            rooted_stage_balance: true,
+            rooted_prior_floor: 0.02,
+            rooted: RootedParams {
+                n: 0,
+                min_per_kid: 10,
+                inflight: 24,
+                budget: 10240,
+                skip_forced: true,
+                min_fates: 12,
+                min_moves: 8,
+                min_spawns: 6,
+                cap_fates: 384,
+                cap_moves: 512,
+                cap_spawns: 640,
+                nodes_max: 10240,
+                spawn_debias: true,
+                cap_rotate: true,
+                ..RootedParams::default()
+            },
+            spells_wave: 6,
+            spells_det_k: 4,
+            rooted_det_k: 0,
+            t1_card_settle_t2: true,
+            t1_cs_ply2_eb: false,
+            t1_cs_eb_n0: 8.0,
+            t1_ed_to_t2: true,
+            rooted_exclude_ed: false,
+            ..Self::default()
+        }
+    }
+
     #[inline]
     pub fn carryover_enabled(&self) -> bool {
         self.carryover_in.is_some() || self.carryover_out.is_some()
@@ -26011,12 +26249,15 @@ mod generaling_chunk_tests {
 
     use crate::latgen::tests::base_cfg;
     use crate::latgen::{
-        generate_with_gen_eval, ARB_BIN_VERSION_V2, GEN_BIN_VERSION, MLA2_MAGIC,
+        generate_with_gen_eval, GenConfig, ARB_BIN_VERSION_V2, GEN_BIN_VERSION, MLA2_MAGIC,
         MLA2_REC_BYTES_V2, MLAE_MAGIC, MLAE_REC_BYTES_V2, MLBD_MAGIC, MLBD_REC_BYTES, MLG1_MAGIC,
         MLG1_REC_BYTES, MLG2_MAGIC, MLG2_REC_BYTES, MSTA_MAGIC, MSTA_REC_BYTES_V2,
+        S_ERA_T2_CACHE_MB,
     };
     use crate::lattice::LatticeEval;
-    use crate::tier1::{DummyBoardEval, DummyGenEval, MLGC_MAGIC, MLGC_REC_BYTES, MLGC_VERSION};
+    use crate::tier1::{
+        DummyBoardEval, DummyGenEval, T1Params, MLGC_MAGIC, MLGC_REC_BYTES, MLGC_VERSION,
+    };
 
     #[test]
     fn generaling_mlg1_mlg2_mlbd_binary_layout_and_single_game_smoke() {
@@ -26145,5 +26386,75 @@ mod generaling_chunk_tests {
         check_gctx(&dir.join("t1e/chunk_0_00000.gctx"), t1e_groups);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s_era_gen_config_default_matches_board10_spells_1_to_1() {
+        let cfg = GenConfig::s_era_default();
+        assert_eq!(S_ERA_T2_CACHE_MB, 1024);
+        assert_eq!(cfg.inflight1, 16);
+        assert_eq!(cfg.t2_backfill, 0);
+        assert_eq!(cfg.energy_min_visits, 0);
+        assert_eq!(cfg.t1_min_visits, 16);
+        assert_eq!(cfg.keep_tree_protect_top, 4);
+        assert!(cfg.latgen_core_pool_burst);
+
+        // Rooted T2 recipe
+        assert_eq!(cfg.rooted_frac, 1.0);
+        assert_eq!(cfg.rooted_per_t1, 3.0);
+        assert_eq!(cfg.rooted_secs, 0.0);
+        assert_eq!(cfg.rooted_tasks, 8);
+        assert_eq!(cfg.rooted_search_max_secs, 20.0);
+        assert!(cfg.rooted_stage_balance);
+        assert_eq!(cfg.rooted_prior_floor, 0.02);
+        assert_eq!(cfg.rooted.n, 0);
+        assert_eq!(cfg.rooted.min_per_kid, 10);
+        assert_eq!(cfg.rooted.budget, 10240);
+        assert_eq!(cfg.rooted.inflight, 24);
+        assert!(cfg.rooted.skip_forced);
+        assert_eq!(cfg.rooted.min_fates, 12);
+        assert_eq!(cfg.rooted.min_moves, 8);
+        assert_eq!(cfg.rooted.min_spawns, 6);
+        assert_eq!(cfg.rooted.cap_fates, 384);
+        assert_eq!(cfg.rooted.cap_moves, 512);
+        assert_eq!(cfg.rooted.cap_spawns, 640);
+        assert_eq!(cfg.rooted.nodes_max, 10240);
+        assert!(cfg.rooted.spawn_debias);
+        assert!(cfg.rooted.cap_rotate);
+
+        // Spell & multi-ply T2 harvesting
+        assert_eq!(cfg.spells_wave, 6);
+        assert_eq!(cfg.spells_det_k, 4);
+        assert_eq!(cfg.rooted_det_k, 0);
+        assert!(cfg.t1_card_settle_t2);
+        assert!(!cfg.t1_cs_ply2_eb);
+        assert_eq!(cfg.t1_cs_eb_n0, 8.0);
+        assert!(cfg.t1_ed_to_t2);
+        assert!(!cfg.rooted_exclude_ed);
+
+        // Embedded T1Params matches T1Params::s_era_default()
+        let p = &cfg.t1;
+        let expected = T1Params::s_era_default();
+        assert_eq!(p.pw_c, expected.pw_c);
+        assert_eq!(p.pw_alpha, expected.pw_alpha);
+        assert_eq!(p.value_prior_tau, expected.value_prior_tau);
+        assert_eq!(p.c_puct, expected.c_puct);
+        assert_eq!(p.backup_p, expected.backup_p);
+        assert_eq!(p.core_pool, expected.core_pool);
+        assert_eq!(p.core_thompson, expected.core_thompson);
+        assert_eq!(p.energy_1n, expected.energy_1n);
+        assert_eq!(p.c_ch1, expected.c_ch1);
+        assert_eq!(p.c_ch, expected.c_ch);
+        assert_eq!(p.chance_merge, expected.chance_merge);
+        assert_eq!(p.spell_settle_mutant, expected.spell_settle_mutant);
+        assert_eq!(p.spell_tail_bypass_cap, expected.spell_tail_bypass_cap);
+        assert_eq!(p.amut, expected.amut);
+
+        // Legacy GenConfig::default() stays intact.
+        let leg = GenConfig::default();
+        assert_eq!(leg.t1.pw_c, 1.0);
+        assert_eq!(leg.energy_min_visits, 8);
+        assert_eq!(leg.rooted_frac, 0.0);
+        assert!(!leg.t1_ed_to_t2);
     }
 }
