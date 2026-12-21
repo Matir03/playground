@@ -125,28 +125,28 @@ struct LatticeGenPhase5Args {
     /// Exclusive upper turn bound for applying `--dir1-frac` (`0` = legacy all turns).
     #[arg(long, default_value_t = 0)]
     dir1_early_turns: u32,
-    /// Minimum completed child visits (`done_n >= n`) in `is_decided_turn` spread check, requiring at least 2 verified children (`0` = legacy all children).
-    #[arg(long, default_value_t = 0)]
-    decided_min_child_visits: u32,
+    /// Minimum completed child visits (`done_n >= n`) in `is_decided_turn` spread check, requiring at least 2 verified children (`s*`-era default `2`, `0` = legacy all children).
+    #[arg(long)]
+    decided_min_child_visits: Option<u32>,
     /// Uniform inclusive handicap range `min,max` (dollars to blue, e.g. `2,3`),
     /// overriding `--handicap`/`--random-handicap` and suppressing turn-0 `--open-money-jitter`.
     #[arg(long, allow_hyphen_values = true, value_parser = parse_handicap_range)]
     handicap_range: Option<(i16, i16)>,
-    /// Fraction of new games (`0.0..=1.0`, `0.0` = off) that play `--open-even-bid-turns`
-    /// ordinal-sampled opening turns and apply `lattice_even_bid` (`EVEN_BID_TARGET`).
-    #[arg(long, default_value_t = 0.0)]
-    open_even_bid_frac: f64,
+    /// Fraction of new games (`0.0..=1.0`, `s*`-era default `1.0`, `0.0` = off) that apply
+    /// even-bid openings (`EVEN_BID_TARGET`).
+    #[arg(long)]
+    open_even_bid_frac: Option<f64>,
     /// Number of opening turns played before applying even-bid (default `2`).
     #[arg(long, default_value_t = 2)]
     open_even_bid_turns: u32,
-    /// Conditional fraction of even-bid games (`0.0..=1.0`, default `0.0`) started at Turn 0
+    /// Conditional fraction of even-bid games (`0.0..=1.0`, `s*`-era default `0.20`) started at Turn 0
     /// (`h = 0`, `open_turns = 0`, screen `baseline = 3`) with zero cash inflation.
-    #[arg(long, default_value_t = 0.0)]
-    open_even_bid_zero_frac: f64,
-    /// Fraction of even-bid openings (`0.0..=1.0`, `0.0` = off) receiving `+-1` dollar
+    #[arg(long)]
+    open_even_bid_zero_frac: Option<f64>,
+    /// Fraction of even-bid openings (`0.0..=1.0`, `s*`-era default `0.25`, `0.0` = off) receiving `+-1` dollar
     /// cash jitter on top of the even bid for money-slope calibration.
-    #[arg(long, default_value_t = 0.0)]
-    open_even_bid_jitter_frac: f64,
+    #[arg(long)]
+    open_even_bid_jitter_frac: Option<f64>,
     /// Pre-screen max `|bid - baseline|` for even-bid openings (`0` = off; default `6`).
     #[arg(long, alias = "even-bid-screen-max", default_value_t = 6)]
     open_even_bid_max: i16,
@@ -187,9 +187,9 @@ struct LatticeGenExploreArgs {
     #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
     mask_explore_dq: f32,
     /// Probability in `[0.0, 1.0]` of queueing rooted T2 supervision on decided-stopped turns
-    /// (`< 0.0` = legacy `--decided-skip-rooted` bool).
-    #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
-    decided_rooted_prob: f32,
+    /// (`s*`-era default `0.10`; `< 0.0` = legacy `--decided-skip-rooted` bool).
+    #[arg(long, allow_hyphen_values = true)]
+    decided_rooted_prob: Option<f32>,
     /// Rotate depth-0 round-robin live kids by a deterministic hash offset when `--rooted-cap-moves`/
     /// `--rooted-cap-spawns` truncates `live` (`RootedParams::cap_rotate`, `s*`-era default `true`).
     #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
@@ -1184,16 +1184,13 @@ enum Cmd {
         /// (at --handicap); 0 = the older starts (--opening-max).
         #[arg(long, default_value_t = 2)]
         opening_turns: u32,
-        /// Dollars to blue at the start of --opening-turns games. Self-play's
-        /// net bid was 2, but yellow then won 30 of 32 equal games; 3-4 is
-        /// about even (2026-10-10).
-        #[arg(long, default_value_t = 3)]
-        handicap: i16,
-        /// After the opening, each side's net bids money to even the
-        /// position (the average applies). Needs a net trained on varied
-        /// starting money.
+        /// Dollars to blue at the start of --opening-turns games (`None` -> `3`, or even-bid in `--generaling`).
         #[arg(long)]
-        even_bid: bool,
+        handicap: Option<i16>,
+        /// After the opening, each side's net bids money to even the
+        /// position (the average applies; `s*`-era default ON for `--generaling`).
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+        even_bid: Option<bool>,
         /// With --opening-turns 0: 0 = standard opening with bidding;
         /// otherwise random openings (with a random handicap).
         #[arg(long, default_value_t = 22)]
@@ -1217,9 +1214,12 @@ enum Cmd {
         power_b: Option<f32>,
         #[arg(long, default_value_t = 32)]
         heads: usize,
-        /// Game-pair threads.
-        #[arg(long, default_value_t = 1)]
-        threads: usize,
+        /// Game-pair threads (`s*`-era default `32` for `--generaling`, else `1` unless set).
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Runner sessions per net (`None` -> `LATTICE_SESSIONS` env or `1` for safe 2-net VRAM).
+        #[arg(long)]
+        lattice_sessions: Option<usize>,
         /// Seat A (and B with --two-tier-b) searches with `two_tier` instead
         /// of best-first, on the same expansion budget.
         #[arg(long)]
@@ -1278,13 +1278,16 @@ enum Cmd {
         /// without replacement (ignored when --openings is set).
         #[arg(long, default_value_t = 0.0)]
         std_map_frac: f64,
-        /// Adjudication turn cap (`0` = no turn cap / unlimited; default `MAX_TURNS = 30`).
-        /// Opening-invariant: stamped as `opening.turn + turn_cap` once the opening completes.
-        #[arg(long, default_value_t = MAX_TURNS)]
-        turn_cap: u16,
+        /// Adjudication turn cap (`0` = no turn cap / unlimited; `s*`-era `--generaling` default `80`, else `MAX_TURNS = 30`).
+        /// Opening-invariant: stamped as `opening.turn + turn_cap * points_to_win` once the opening completes.
+        #[arg(long)]
+        turn_cap: Option<u16>,
         /// Match points required to win (`1` = single board, `2`/`3` = multi-point match; default `1`).
-        #[arg(long, default_value_t = 1)]
-        points_to_win: u8,
+        #[arg(long)]
+        points_to_win: Option<u8>,
+        /// Optional mixture of `points_to_win` targets per pair (e.g. `1:0.75,2:0.20,3:0.05`; overrides `--points-to-win`).
+        #[arg(long, visible_alias = "ptw-mix")]
+        mp_probs: Option<String>,
         /// Optional deterministic per-pair roster split (e.g. `"techline_var:2,random:2,classic:1"`).
         /// Assigns each pair's `(roster, avail)` before opening & color-swap and prints per-split sub-scores.
         #[arg(long)]
@@ -1299,9 +1302,9 @@ enum Cmd {
         /// Optional fixed P1 Necromancer variant name (defaults to `basic` when only `--necro-p0` is set).
         #[arg(long)]
         necro_p1: Option<String>,
-        /// Enable board-reset advanced Necromancer selection (`s36/k73` models only).
-        #[arg(long, default_value_t = false)]
-        adv_necro_sel: bool,
+        /// Enable board-reset advanced Necromancer selection (`s*`-era default ON for `--generaling`).
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+        adv_necro_sel: Option<bool>,
         /// Spell Era wave (`0` = off, `1..=6` = Waves 1..=6; `6` = Full 46 `s50/k104/d20`).
         #[arg(long, default_value_t = 0)]
         spells_wave: u8,
@@ -1640,11 +1643,11 @@ struct LatticeGenArgs {
     ep: String,
     #[arg(long, default_value_t = 2)]
     batcher: usize,
-    #[arg(long, default_value_t = 8)]
-    workers: usize,
-    /// Games per worker.
-    #[arg(long, default_value_t = 32)]
-    games: usize,
+    #[arg(long)]
+    workers: Option<usize>,
+    /// Games per worker (`s*`-era default `5`, legacy `32`).
+    #[arg(long)]
+    games: Option<usize>,
     #[arg(long, default_value_t = 400)]
     n1: u32,
     /// Tier-1 visits and tier-2 walk descents in flight per game (`s*`-era default `16`).
@@ -1912,31 +1915,31 @@ struct LatticeGenArgs {
     /// Record fast PCR turns into `t1/` with `visits = 0` sentinel and exact game-end `outcome_code` + `z` (for outcome-only value training without touching `t1_records`/`t1e`/`t2`).
     #[arg(long)]
     pcr_fast_value: bool,
-    /// Adaptive fast-budget probe visits on decided full turns (`0` = legacy off; recommended `200..250`).
-    #[arg(long, default_value_t = 0)]
-    decided_n1: u32,
-    /// Decided-turn margin: triggers when `(root_q - 0.5).abs() >= decided_margin`.
-    #[arg(long, default_value_t = 0.23)]
-    decided_margin: f32,
-    /// Decided-turn child Q spread cap: triggers when `q_best - q_p75 <= decided_spread`.
-    #[arg(long, default_value_t = 0.02)]
-    decided_spread: f32,
+    /// Adaptive fast-budget probe visits on decided full turns (`s*`-era default `n1 * 3 / 10`; `0` = off).
+    #[arg(long)]
+    decided_n1: Option<u32>,
+    /// Decided-turn margin: triggers when `(root_q - 0.5).abs() >= decided_margin` (`s*`-era default `0.247`).
+    #[arg(long)]
+    decided_margin: Option<f32>,
+    /// Decided-turn child Q spread cap: triggers when `q_best - q_p75 <= decided_spread` (`s*`-era default `0.012`).
+    #[arg(long)]
+    decided_spread: Option<f32>,
     /// Skip queueing `rooted_q` T2 roots on decided-stopped turns.
     #[arg(long)]
     decided_skip_rooted: bool,
-    /// Adjudication turn cap for newly generated games (`0` = no turn cap / unlimited; default `MAX_TURNS = 30`).
+    /// Adjudication turn cap for newly generated games (`0` = no turn cap / unlimited; `s*`-era default `80`, legacy `MAX_TURNS = 30`).
     /// Opening-invariant: stamped as `real.turn + turn_cap * points_to_win` once the opening completes (never re-stamped on carried/pool games).
-    #[arg(long, default_value_t = MAX_TURNS)]
-    turn_cap: u16,
+    #[arg(long)]
+    turn_cap: Option<u16>,
     /// Match points required to win for newly generated games (`1` = single board, `2`/`3` = multi-point match; default `1`).
-    #[arg(long, default_value_t = 1)]
-    points_to_win: u8,
-    /// Optional mixture of `points_to_win` targets per newly generated game (e.g. `1:0.5,2:0.35,3:0.15`; overrides `--points-to-win`).
+    #[arg(long)]
+    points_to_win: Option<u8>,
+    /// Optional mixture of `points_to_win` targets per newly generated game (`s*`-era default `1:0.75,2:0.20,3:0.05`; pass `none` or `--points-to-win` to disable).
     #[arg(long, visible_alias = "ptw-mix")]
     mp_probs: Option<String>,
-    /// Minimum `state.turn` to allow `--decided-n1` early stop and `--decided-skip-rooted` (`0` = legacy all turns).
-    #[arg(long, default_value_t = 0)]
-    decided_min_turn: u32,
+    /// Minimum `state.turn` to allow `--decided-n1` early stop and `--decided-skip-rooted` (`s*`-era default `14`, `0` = legacy all turns).
+    #[arg(long)]
+    decided_min_turn: Option<u32>,
     /// Exclude decided-stopped turns from `--target-t1` stop quota (`t1_records - decided_stops >= target_t1`).
     #[arg(long)]
     decided_skip_quota: bool,
@@ -1989,10 +1992,9 @@ struct LatticeGenArgs {
     /// bid (without --random-handicap).
     #[arg(long)]
     handicap: Option<i16>,
-    /// Each worker starts its games spread over this many seconds (0:
-    /// all at once), so searches peak in memory at different times.
-    #[arg(long, default_value_t = 0.0)]
-    ramp_secs: f64,
+    /// Each worker starts its games spread over this many seconds (`s*`-era default `2.0`, `0` = all at once).
+    #[arg(long)]
+    ramp_secs: Option<f64>,
     /// Stepwise with a full search at each commitment (else: one search a
     /// turn, then commitments sampled from its marginals).
     #[arg(long)]
@@ -2152,13 +2154,12 @@ struct LatticeGenArgs {
     /// computed the one-graph export wrongly for some shapes; use trt).
     #[arg(long, default_value = "trt")]
     lattice_ep: String,
-    #[arg(long, default_value_t = 1)]
-    lattice_sessions: usize,
-    /// Lattice nets on TensorRT: replay CUDA graphs, one per call-size
-    /// bucket (`LATTICE_CG1` / `LATTICE_CG2` / `LATTICE_CG_KIDS`); calls
-    /// past every bucket run plainly.
     #[arg(long)]
-    cuda_graph: bool,
+    lattice_sessions: Option<usize>,
+    /// Lattice nets on TensorRT: replay CUDA graphs, one per call-size
+    /// bucket (`s*`-era default `true`; `--cuda-graph false` or `--legacy-defaults` to disable).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    cuda_graph: Option<bool>,
     /// Lattice nets: cache tier-2 expansions across lattices, up to this
     /// many MB (`s*`-era default `1024`, 0: off). Exact: a hit returns the outputs the net gave.
     #[arg(long)]
@@ -2411,9 +2412,9 @@ struct LatticeGenArgs {
     /// (default `"basic:1"`; Track 2 balanced preset: `"basic:0.25,arcane:0.15,sym_specialist:0.20,asym:0.40"`).
     #[arg(long, default_value = DEFAULT_NECRO_MIX)]
     necro_mix: String,
-    /// Enable board-reset advanced Necromancer selection (`s36/k73` models only).
-    #[arg(long, default_value_t = false)]
-    adv_necro_sel: bool,
+    /// Enable board-reset advanced Necromancer selection (`s*`-era default `true`, legacy `false`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    adv_necro_sel: Option<bool>,
     /// Probability (`0.0..=1.0`, default `0.0`) of starting directly on a fresh post-reset
     /// `Stage::PickNecro` board with `open_turns = 0`.
     #[arg(long, default_value_t = 0.0)]
@@ -2916,6 +2917,45 @@ fn lattice_play_with_meta_mode(
     ))
 }
 
+/// Self-play-only GPU micro-batching pipe/gather defaults applied automatically by
+/// `lattice-gen` (unless `--legacy-defaults` is passed or an env var is explicitly set).
+/// Kept isolated from `lattice-match` / `steps-match` so low-concurrency eval gates retain
+/// their fast standalone defaults without requiring shell `env -u` wrappers.
+const SELFPLAY_BATCHING_ENV_DEFAULTS: &[(&str, &str)] = &[
+    ("LATTICE_PIPE_MIN", "128"),
+    ("LATTICE_PIPE_CAP_US", "10000"),
+    ("LATTICE_T2_IDLE_US", "6000"),
+    ("LATTICE_T2_IDLE_MIN", "96"),
+    ("LATTICE_T1_GATHER_US", "10000"),
+    ("LATTICE_T1_VAL_CACHE", "1"),
+    ("LATTICE_T1_EPOCH_US", "80000"),
+    ("LATTICE_T1_TRUNKS", "1"),
+    ("LATTICE_T1_ALL", "1"),
+    ("LATTICE_T1_MIN", "100000"),
+    ("LATTICE_T1_WAIT_US", "150000"),
+    ("LATTICE_T1_HOLD_IDLE", "1"),
+];
+
+fn apply_selfplay_batching_env_defaults() {
+    for &(k, v) in SELFPLAY_BATCHING_ENV_DEFAULTS {
+        if env_var_os(k).is_none() {
+            env_set_var(k, v);
+        }
+    }
+}
+
+/// Resolve runtime `(lattice_sessions, cuda_graph)` for [`LatticeGenArgs`] (`s*`-era defaults:
+/// `2` sessions + `cuda_graph = true`; `--legacy-defaults`: `1` session + `cuda_graph = false`).
+fn resolve_lattice_gen_runtime(lg: &LatticeGenArgs) -> (usize, bool) {
+    let sessions = lg
+        .lattice_sessions
+        .or_else(|| env_var("LATTICE_SESSIONS").ok().and_then(|v| v.parse().ok()))
+        .unwrap_or(if lg.legacy_defaults { 1 } else { 2 })
+        .max(1);
+    let cuda_graph = lg.cuda_graph.unwrap_or(!lg.legacy_defaults);
+    (sessions, cuda_graph)
+}
+
 /// Resolve [`LatticeGenArgs`] into `(GenConfig, t2_cache_mb)`.
 ///
 /// Defaults to [`GenConfig::s_era_default`] (`S_ERA_T2_CACHE_MB = 1024`) unless
@@ -2926,10 +2966,15 @@ fn resolve_lattice_gen_config(lg: &LatticeGenArgs) -> Result<(GenConfig, usize)>
         "lattice-gen: --num-boards must be in 1..={B_MAX}, got {}",
         lg.gen_cli.num_boards
     );
+    let base = if lg.legacy_defaults {
+        GenConfig::default()
+    } else {
+        GenConfig::s_era_default()
+    };
+    let points_to_win = lg.points_to_win.unwrap_or(base.points_to_win);
     ensure!(
-        lg.points_to_win >= 1,
-        "--points-to-win must be >= 1, got {}",
-        lg.points_to_win
+        points_to_win >= 1,
+        "--points-to-win must be >= 1, got {points_to_win}"
     );
     ensure!(
         lg.spells_wave <= MAX_SPELLS_WAVE,
@@ -2938,8 +2983,15 @@ fn resolve_lattice_gen_config(lg: &LatticeGenArgs) -> Result<(GenConfig, usize)>
     );
     let ev_mode = parse_ev_mode(&lg.gen_cli.ev_mode)?;
     let mp_probs = match lg.mp_probs.as_deref() {
+        Some(spec) if spec.is_empty() || spec.eq_ignore_ascii_case("none") => Vec::new(),
         Some(spec) => parse_mp_probs(spec)?,
-        None => Vec::new(),
+        None => {
+            if lg.points_to_win.is_some() {
+                Vec::new()
+            } else {
+                base.mp_probs.clone()
+            }
+        }
     };
     let roster_mix = if lg.arb_roster {
         parse_roster_mix(&lg.roster_mix)?
@@ -2947,11 +2999,6 @@ fn resolve_lattice_gen_config(lg: &LatticeGenArgs) -> Result<(GenConfig, usize)>
         Vec::new()
     };
     let necro_mix = parse_necro_mix(&lg.necro_mix)?;
-    let base = if lg.legacy_defaults {
-        GenConfig::default()
-    } else {
-        GenConfig::s_era_default()
-    };
     let t2_cache_mb = lg
         .t2_cache_mb
         .unwrap_or(if lg.legacy_defaults { 0 } else { S_ERA_T2_CACHE_MB });
@@ -2960,6 +3007,12 @@ fn resolve_lattice_gen_config(lg: &LatticeGenArgs) -> Result<(GenConfig, usize)>
         .keep_tree_protect_top
         .unwrap_or(base.keep_tree_protect_top);
     let spells_on = lg.spells_wave >= 1;
+    let adv_necro_sel = lg.adv_necro_sel.unwrap_or(base.adv_necro_sel);
+    let decided_n1 = lg.decided_n1.unwrap_or(if lg.legacy_defaults {
+        0
+    } else {
+        lg.n1.saturating_mul(3) / 10
+    });
     let target_shrink = if lg.target_shrink.is_empty() {
         None
     } else {
@@ -2969,8 +3022,8 @@ fn resolve_lattice_gen_config(lg: &LatticeGenArgs) -> Result<(GenConfig, usize)>
     };
     let cfg = GenConfig {
         out: PathBuf::from(&lg.out),
-        workers: lg.workers,
-        games: lg.games,
+        workers: lg.workers.unwrap_or(base.workers),
+        games: lg.games.unwrap_or(base.games),
         n1: lg.n1,
         inflight1: inflight,
         t1: T1Params {
@@ -3143,20 +3196,26 @@ fn resolve_lattice_gen_config(lg: &LatticeGenArgs) -> Result<(GenConfig, usize)>
         pcr_prob: lg.pcr_prob,
         pcr_n1: lg.pcr_n1,
         pcr_fast_value: lg.pcr_fast_value,
-        decided_n1: lg.decided_n1,
-        decided_margin: lg.decided_margin,
-        decided_spread: lg.decided_spread,
+        decided_n1,
+        decided_margin: lg.decided_margin.unwrap_or(base.decided_margin),
+        decided_spread: lg.decided_spread.unwrap_or(base.decided_spread),
         decided_skip_rooted: lg.decided_skip_rooted,
-        decided_rooted_prob: lg.explore.decided_rooted_prob,
+        decided_rooted_prob: lg
+            .explore
+            .decided_rooted_prob
+            .unwrap_or(base.decided_rooted_prob),
         rooted_prior_floor: lg
             .explore
             .rooted_prior_floor
             .unwrap_or(base.rooted_prior_floor),
-        decided_min_turn: lg.decided_min_turn,
-        turn_cap: lg.turn_cap,
-        points_to_win: lg.points_to_win,
+        decided_min_turn: lg.decided_min_turn.unwrap_or(base.decided_min_turn),
+        turn_cap: lg.turn_cap.unwrap_or(base.turn_cap),
+        points_to_win,
         mp_probs,
-        decided_min_child_visits: lg.phase5.decided_min_child_visits,
+        decided_min_child_visits: lg
+            .phase5
+            .decided_min_child_visits
+            .unwrap_or(base.decided_min_child_visits),
         decided_skip_quota: lg.decided_skip_quota,
         t1_early_n1: lg.t1_early_n1,
         t1_early_turns: lg.t1_early_turns,
@@ -3245,14 +3304,23 @@ fn resolve_lattice_gen_config(lg: &LatticeGenArgs) -> Result<(GenConfig, usize)>
         handicap_std: lg.handicap_std,
         handicap: lg.handicap,
         handicap_range: lg.phase5.handicap_range,
-        open_even_bid_frac: lg.phase5.open_even_bid_frac,
+        open_even_bid_frac: lg
+            .phase5
+            .open_even_bid_frac
+            .unwrap_or(base.open_even_bid_frac),
         open_even_bid_turns: lg.phase5.open_even_bid_turns,
-        open_even_bid_zero_frac: lg.phase5.open_even_bid_zero_frac,
-        open_even_bid_jitter_frac: lg.phase5.open_even_bid_jitter_frac,
+        open_even_bid_zero_frac: lg
+            .phase5
+            .open_even_bid_zero_frac
+            .unwrap_or(base.open_even_bid_zero_frac),
+        open_even_bid_jitter_frac: lg
+            .phase5
+            .open_even_bid_jitter_frac
+            .unwrap_or(base.open_even_bid_jitter_frac),
         even_bid_screen_max: lg.phase5.open_even_bid_max,
         even_bid_screen_tol: lg.phase5.open_even_bid_tol,
         even_bid_screen_tries: lg.phase5.open_even_bid_tries,
-        ramp_secs: lg.ramp_secs,
+        ramp_secs: lg.ramp_secs.unwrap_or(base.ramp_secs),
         stepwise: lg.stepwise,
         step_search: lg.step_search,
         step_n1: lg.step_n1,
@@ -3304,11 +3372,11 @@ fn resolve_lattice_gen_config(lg: &LatticeGenArgs) -> Result<(GenConfig, usize)>
         arb_roster: lg.arb_roster,
         roster_mix,
         necro_mix,
-        adv_necro_sel: lg.adv_necro_sel,
+        adv_necro_sel,
         necro_pick_start_prob: lg.necro_pick_start_prob,
         necro_used_sample_prob: lg
             .necro_used_sample_prob
-            .unwrap_or(if lg.adv_necro_sel { 0.5 } else { 0.0 }),
+            .unwrap_or(if adv_necro_sel { 0.5 } else { 0.0 }),
         spells_wave: lg.spells_wave,
         spells_det_k: if spells_on {
             lg.spells_det_k.unwrap_or(base.spells_det_k).max(1)
@@ -4339,7 +4407,7 @@ async fn main() -> anyhow::Result<()> {
                 minions_engine::pickbench::pick(&pos, &lp, &cfg, std::path::Path::new(&out), std::path::Path::new(&refs))?;
             }
         }
-        Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings, random_maps, water_maps, std_map_frac, turn_cap, points_to_win, eval_rosters, eval_necros, necro_p0, necro_p1, adv_necro_sel, spells_wave, spells_det_k, c_ch1, alpha_ch1, c_ch, alpha_ch, chance_merge, pw_init_k, pw_init_k_deep, spell_settle_mutant, end_dur_mutant, spell_tail_bypass_cap, amut, eval_bid_max, eval_bid_tol, eval_screen_n1, eval_screen_tol, eval_screen_tries, gen_cli, greedy_techline_b, ply3_ebm_b, gen_net_b, ebm_net_b, legacy_defaults } => {
+        Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, lattice_sessions, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings, random_maps, water_maps, std_map_frac, turn_cap, points_to_win, mp_probs, eval_rosters, eval_necros, necro_p0, necro_p1, adv_necro_sel, spells_wave, spells_det_k, c_ch1, alpha_ch1, c_ch, alpha_ch, chance_merge, pw_init_k, pw_init_k_deep, spell_settle_mutant, end_dur_mutant, spell_tail_bypass_cap, amut, eval_bid_max, eval_bid_tol, eval_screen_n1, eval_screen_tol, eval_screen_tries, gen_cli, greedy_techline_b, ply3_ebm_b, gen_net_b, ebm_net_b, legacy_defaults } => {
             ensure!(
                 spells_wave <= MAX_SPELLS_WAVE,
                 "steps-match: --spells-wave must be in 0..={MAX_SPELLS_WAVE}, got {spells_wave}"
@@ -4355,10 +4423,40 @@ async fn main() -> anyhow::Result<()> {
                     env_set_var("LATTICE_CUDA_GRAPH", "1");
                 }
                 LAZY_WITNESS.store(!no_lazy_witness, Relaxed);
-                let sessions = env_var("LATTICE_SESSIONS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(1);
+                let sessions = lattice_sessions
+                    .or_else(|| env_var("LATTICE_SESSIONS").ok().and_then(|v| v.parse().ok()))
+                    .unwrap_or(1)
+                    .max(1);
+                let gen_base = if legacy_defaults {
+                    GenConfig::default()
+                } else {
+                    GenConfig::s_era_default()
+                };
+                let eff_threads = threads.unwrap_or(if legacy_defaults { 8 } else { 32 }).max(1);
+                let eff_turn_cap = turn_cap.unwrap_or(gen_base.turn_cap);
+                let eff_p2w = points_to_win.unwrap_or(1);
+                ensure!(eff_p2w >= 1, "--points-to-win must be >= 1, got {eff_p2w}");
+                let eff_mp_probs = match mp_probs.as_deref() {
+                    Some(spec) if spec.is_empty() || spec.eq_ignore_ascii_case("none") => {
+                        Vec::new()
+                    }
+                    Some(spec) => parse_mp_probs(spec)?,
+                    None => {
+                        if points_to_win.is_some() {
+                            Vec::new()
+                        } else {
+                            gen_base.mp_probs.clone()
+                        }
+                    }
+                };
+                let eff_adv_necro = adv_necro_sel.unwrap_or(gen_base.adv_necro_sel);
+                let eff_even_bid = even_bid.unwrap_or(!legacy_defaults && handicap.is_none());
+                let eff_handicap = handicap.unwrap_or(3).max(0) as u16;
+                let eff_bid_max = if eval_bid_max > 0 {
+                    eval_bid_max
+                } else {
+                    gen_base.even_bid_screen_max
+                };
                 let load_gen_player = |spec: &str,
                                        seat_n1: u32,
                                        seat_inf: usize,
@@ -4454,13 +4552,17 @@ async fn main() -> anyhow::Result<()> {
                 let mcfg = GeneralingMatchConfig {
                     pairs,
                     num_boards: gen_cli.num_boards,
-                    points_to_win,
-                    turn_cap,
+                    points_to_win: eff_p2w,
+                    mp_probs: eff_mp_probs,
+                    turn_cap: eff_turn_cap,
                     spells_wave,
-                    handicap: handicap.max(0) as u16,
+                    handicap: eff_handicap,
+                    even_bid: eff_even_bid,
+                    even_bid_max: eff_bid_max,
+                    adv_necro_sel: eff_adv_necro,
                     random_maps,
                     water_maps,
-                    threads,
+                    threads: eff_threads,
                     seed,
                 };
                 let res = play_generaling_match(&ga, &gb, &mcfg)?;
@@ -4469,7 +4571,7 @@ async fn main() -> anyhow::Result<()> {
                 let se = (score * (1.0 - score) / total_g).sqrt();
                 println!(
                     "A {a} (greedy={}, ply3_ebm={})\nB {b} (greedy={}, ply3_ebm={})\n\
-                     A score {score:.3} +- {se:.3} over {} games (A wins {}, B wins {}, draws {}, boards {}, turns {}) in {:.1}s",
+                     A score {score:.3} +- {se:.3} over {} games (A wins {}, B wins {}, draws {}, cap_hits {}, boards {}, turns {}) in {:.1}s",
                     gen_cli.greedy_techline,
                     gen_cli.ply3_ebm,
                     greedy_techline_b,
@@ -4478,11 +4580,21 @@ async fn main() -> anyhow::Result<()> {
                     res.a_wins,
                     res.b_wins,
                     res.draws,
+                    res.cap_hits,
                     gen_cli.num_boards,
                     res.total_turns,
                     t.elapsed().as_secs_f64()
                 );
                 exit_now(0);
+            }
+            let handicap = handicap.unwrap_or(3);
+            let even_bid = even_bid.unwrap_or(false);
+            let threads = threads.unwrap_or(1).max(1);
+            let turn_cap = turn_cap.unwrap_or(MAX_TURNS);
+            let points_to_win = points_to_win.unwrap_or(1);
+            let adv_necro_sel = adv_necro_sel.unwrap_or(false);
+            if let Some(s) = lattice_sessions {
+                env_set_var("LATTICE_SESSIONS", s.max(1).to_string());
             }
             set_match_adv_necro_sel(adv_necro_sel);
             set_match_spells_wave(spells_wave);
@@ -4691,8 +4803,12 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::LatticeGen(lg) => {
             let (cfg, t2_cache_mb) = resolve_lattice_gen_config(&lg)?;
+            let (lattice_sessions, cuda_graph) = resolve_lattice_gen_runtime(&lg);
+            if !lg.legacy_defaults {
+                apply_selfplay_batching_env_defaults();
+            }
             LAZY_WITNESS.store(!lg.no_lazy_witness, Relaxed);
-            if lg.cuda_graph {
+            if cuda_graph {
                 env_set_var("LATTICE_CUDA_GRAPH", "1");
             }
             if t2_cache_mb > 0 {
@@ -4710,7 +4826,7 @@ async fn main() -> anyhow::Result<()> {
                     Path::new(&lg.onnx),
                     &lg.lattice_ep,
                     true,
-                    lg.lattice_sessions,
+                    lattice_sessions,
                 )?;
                 if let Some(ref gp) = lg.gen_cli.gen_net {
                     ort.load_gen_core_override(gp)?;
@@ -6538,7 +6654,7 @@ mod tests {
         };
         assert_eq!(lg.pick_lcb_c, 0.0);
         assert_eq!(lg.pick_lcb_min_n, 15);
-        assert_eq!(lg.decided_min_turn, 0);
+        assert_eq!(lg.decided_min_turn, None);
         assert!(!lg.decided_skip_quota);
         assert_eq!(lg.t1_early_n1, 0);
         assert_eq!(lg.t1_early_turns, 8);
@@ -6567,7 +6683,7 @@ mod tests {
         };
         assert!((lg.pick_lcb_c - 0.12).abs() < 1e-6);
         assert_eq!(lg.pick_lcb_min_n, 20);
-        assert_eq!(lg.decided_min_turn, 14);
+        assert_eq!(lg.decided_min_turn, Some(14));
         assert!(lg.decided_skip_quota);
         assert_eq!(lg.t1_early_n1, 1400);
         assert_eq!(lg.t1_early_turns, 6);
@@ -6588,15 +6704,15 @@ mod tests {
         };
         let phase5 = lg.phase5;
         assert_eq!(phase5.handicap_range, None);
-        assert_eq!(phase5.open_even_bid_frac, 0.0);
+        assert_eq!(phase5.open_even_bid_frac, None);
         assert_eq!(phase5.open_even_bid_turns, 2);
-        assert_eq!(phase5.open_even_bid_jitter_frac, 0.0);
+        assert_eq!(phase5.open_even_bid_jitter_frac, None);
         assert_eq!(phase5.temp1_early, 0.0);
         assert_eq!(phase5.temp1_early_turns, 0);
         assert_eq!(phase5.temp1_greedy_turn, 0);
         assert_eq!(phase5.dir1_early_turns, 0);
         assert_eq!(phase5.rooted_stage_balance, None);
-        assert_eq!(phase5.decided_min_child_visits, 0);
+        assert_eq!(phase5.decided_min_child_visits, None);
 
         let cli_on = parse_cli(&[
             "minions-engine",
@@ -6630,15 +6746,15 @@ mod tests {
         };
         let phase5 = lg.phase5;
         assert_eq!(phase5.handicap_range, Some((2, 3)));
-        assert!((phase5.open_even_bid_frac - 0.80).abs() < 1e-9);
+        assert!((phase5.open_even_bid_frac.unwrap() - 0.80).abs() < 1e-9);
         assert_eq!(phase5.open_even_bid_turns, 2);
-        assert!((phase5.open_even_bid_jitter_frac - 0.25).abs() < 1e-9);
+        assert!((phase5.open_even_bid_jitter_frac.unwrap() - 0.25).abs() < 1e-9);
         assert!((phase5.temp1_early - 0.9).abs() < 1e-9);
         assert_eq!(phase5.temp1_early_turns, 4);
         assert_eq!(phase5.temp1_greedy_turn, 10);
         assert_eq!(phase5.dir1_early_turns, 4);
         assert_eq!(phase5.rooted_stage_balance, Some(true));
-        assert_eq!(phase5.decided_min_child_visits, 2);
+        assert_eq!(phase5.decided_min_child_visits, Some(2));
 
         // Invalid ranges are rejected cleanly.
         assert!(parse_handicap_range("3,2").is_err());
@@ -6766,7 +6882,9 @@ mod tests {
         let Cmd::LatticeGen(lg_def) = cli_lg_def.cmd else {
             panic!("expected LatticeGen");
         };
-        assert_eq!(lg_def.turn_cap, MAX_TURNS);
+        assert_eq!(lg_def.turn_cap, None);
+        let (cfg_def, _) = resolve_lattice_gen_config(&lg_def).unwrap();
+        assert_eq!(cfg_def.turn_cap, 80);
 
         for cap in [0u16, 40, 50] {
             let cap_s = cap.to_string();
@@ -6783,7 +6901,7 @@ mod tests {
             let Cmd::LatticeGen(lg) = cli_lg.cmd else {
                 panic!("expected LatticeGen");
             };
-            assert_eq!(lg.turn_cap, cap);
+            assert_eq!(lg.turn_cap, Some(cap));
 
             let cli_sm = parse_cli(&[
                 "minions-engine",
@@ -6798,7 +6916,7 @@ mod tests {
             let Cmd::StepsMatch { turn_cap, .. } = cli_sm.cmd else {
                 panic!("expected StepsMatch");
             };
-            assert_eq!(turn_cap, cap);
+            assert_eq!(turn_cap, Some(cap));
 
             let cli_vp = parse_cli(&[
                 "minions-engine",
@@ -6830,8 +6948,11 @@ mod tests {
         let Cmd::LatticeGen(lg_def) = cli_lg_def.cmd else {
             panic!("expected LatticeGen");
         };
-        assert_eq!(lg_def.points_to_win, 1);
+        assert_eq!(lg_def.points_to_win, None);
         assert!(lg_def.mp_probs.is_none());
+        let (cfg_mp_def, _) = resolve_lattice_gen_config(&lg_def).unwrap();
+        assert_eq!(cfg_mp_def.points_to_win, 1);
+        assert_eq!(cfg_mp_def.mp_probs, vec![(1, 0.75), (2, 0.20), (3, 0.05)]);
 
         let cli_lg_mp = parse_cli(&[
             "minions-engine",
@@ -6848,7 +6969,7 @@ mod tests {
         let Cmd::LatticeGen(lg_mp) = cli_lg_mp.cmd else {
             panic!("expected LatticeGen");
         };
-        assert_eq!(lg_mp.points_to_win, 2);
+        assert_eq!(lg_mp.points_to_win, Some(2));
         assert_eq!(lg_mp.mp_probs.as_deref(), Some("1:0.5,2:0.35,3:0.15"));
 
         let cli_lg_alias = parse_cli(&[
@@ -6879,7 +7000,7 @@ mod tests {
         let Cmd::StepsMatch { points_to_win, .. } = cli_sm.cmd else {
             panic!("expected StepsMatch");
         };
-        assert_eq!(points_to_win, 3);
+        assert_eq!(points_to_win, Some(3));
     }
 
     #[test]
@@ -6897,7 +7018,7 @@ mod tests {
             panic!("expected LatticeGen");
         };
         assert_eq!(lg_def.roster_mix, DEFAULT_ROSTER_MIX);
-        assert_eq!(lg_def.phase5.open_even_bid_zero_frac, 0.0);
+        assert_eq!(lg_def.phase5.open_even_bid_zero_frac, None);
         assert_eq!(lg_def.phase5.open_even_bid_max, 6);
         assert!((lg_def.phase5.open_even_bid_tol - 0.08).abs() < 1e-6);
         assert_eq!(lg_def.phase5.open_even_bid_tries, 8);
@@ -6927,8 +7048,8 @@ mod tests {
         let Cmd::LatticeGen(lg_on) = cli_on.cmd else {
             panic!("expected LatticeGen");
         };
-        assert!((lg_on.phase5.open_even_bid_frac - 1.0).abs() < 1e-9);
-        assert!((lg_on.phase5.open_even_bid_zero_frac - 0.20).abs() < 1e-9);
+        assert!((lg_on.phase5.open_even_bid_frac.unwrap() - 1.0).abs() < 1e-9);
+        assert!((lg_on.phase5.open_even_bid_zero_frac.unwrap() - 0.20).abs() < 1e-9);
         assert_eq!(lg_on.phase5.open_even_bid_max, 5);
         assert!((lg_on.phase5.open_even_bid_tol - 0.06).abs() < 1e-6);
         assert_eq!(lg_on.phase5.open_even_bid_tries, 10);
@@ -7139,9 +7260,11 @@ mod tests {
         let Cmd::LatticeGen(lg_def) = cli_def.cmd else {
             panic!("expected LatticeGen");
         };
-        assert!(!lg_def.adv_necro_sel);
+        assert_eq!(lg_def.adv_necro_sel, None);
         assert_eq!(lg_def.necro_pick_start_prob, 0.0);
         assert!(lg_def.necro_used_sample_prob.is_none());
+        let (cfg_adv, _) = resolve_lattice_gen_config(&lg_def).unwrap();
+        assert!(cfg_adv.adv_necro_sel);
 
         let cli_on = parse_cli(&[
             "minions-engine",
@@ -7159,7 +7282,7 @@ mod tests {
         let Cmd::LatticeGen(lg_on) = cli_on.cmd else {
             panic!("expected LatticeGen");
         };
-        assert!(lg_on.adv_necro_sel);
+        assert_eq!(lg_on.adv_necro_sel, Some(true));
         assert_eq!(lg_on.necro_pick_start_prob, 0.3);
         assert_eq!(lg_on.necro_used_sample_prob, Some(0.4));
 
@@ -7175,7 +7298,7 @@ mod tests {
         let Cmd::StepsMatch { adv_necro_sel, .. } = cli_sm.cmd else {
             panic!("expected StepsMatch");
         };
-        assert!(adv_necro_sel);
+        assert_eq!(adv_necro_sel, Some(true));
     }
 
     #[test]
@@ -7430,8 +7553,27 @@ mod tests {
             panic!("expected LatticeGen");
         };
         let (cfg, t2_cache_mb) = resolve_lattice_gen_config(&lg_s).unwrap();
+        let (sessions_s, cg_s) = resolve_lattice_gen_runtime(&lg_s);
         let exp = GenConfig::s_era_default();
         assert_eq!(t2_cache_mb, S_ERA_T2_CACHE_MB);
+        assert_eq!(sessions_s, 2);
+        assert!(cg_s);
+        assert_eq!(cfg.workers, 20);
+        assert_eq!(cfg.games, 5);
+        assert_eq!(cfg.turn_cap, 80);
+        assert_eq!(cfg.mp_probs, vec![(1, 0.75), (2, 0.20), (3, 0.05)]);
+        assert!(cfg.adv_necro_sel);
+        assert_eq!(cfg.open_even_bid_frac, 1.0);
+        assert_eq!(cfg.open_even_bid_zero_frac, 0.20);
+        assert_eq!(cfg.open_even_bid_jitter_frac, 0.25);
+        assert_eq!(cfg.even_bid_screen_max, 6);
+        assert_eq!(cfg.ramp_secs, 2.0);
+        assert_eq!(cfg.decided_n1, 120);
+        assert_eq!(cfg.decided_margin, 0.247);
+        assert_eq!(cfg.decided_spread, 0.012);
+        assert_eq!(cfg.decided_min_turn, 14);
+        assert_eq!(cfg.decided_rooted_prob, 0.10);
+        assert_eq!(cfg.decided_min_child_visits, 2);
         assert_eq!(cfg.inflight1, exp.inflight1);
         assert_eq!(cfg.t2_backfill, exp.t2_backfill);
         assert_eq!(cfg.energy_min_visits, exp.energy_min_visits);
@@ -7529,12 +7671,39 @@ mod tests {
             panic!("expected LatticeGen");
         };
         let (cfg_leg, cache_leg) = resolve_lattice_gen_config(&lg_leg).unwrap();
+        let (sessions_leg, cg_leg) = resolve_lattice_gen_runtime(&lg_leg);
         assert_eq!(cache_leg, 0);
+        assert_eq!(sessions_leg, 1);
+        assert!(!cg_leg);
+        assert_eq!(cfg_leg.workers, 8);
+        assert_eq!(cfg_leg.games, 32);
+        assert_eq!(cfg_leg.turn_cap, MAX_TURNS);
+        assert!(cfg_leg.mp_probs.is_empty());
+        assert!(!cfg_leg.adv_necro_sel);
+        assert_eq!(cfg_leg.open_even_bid_frac, 0.0);
+        assert_eq!(cfg_leg.decided_n1, 0);
         assert_eq!(cfg_leg.t1.pw_c, 1.0);
         assert_eq!(cfg_leg.t1.c_puct, 1.5);
         assert!(!cfg_leg.t1.core_pool);
         assert_eq!(cfg_leg.rooted_frac, 0.0);
         assert!(!cfg_leg.t1_ed_to_t2);
+
+        // Dynamic decided_n1 scaling: N1=200 -> 60, N1=400 -> 120.
+        let cli_200 = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/out",
+            "--onnx",
+            "dummy",
+            "--n1",
+            "200",
+        ]);
+        let Cmd::LatticeGen(lg_200) = cli_200.cmd else {
+            panic!("expected LatticeGen");
+        };
+        let (cfg_200, _) = resolve_lattice_gen_config(&lg_200).unwrap();
+        assert_eq!(cfg_200.decided_n1, 60);
 
         // Explicit CLI flags (including boolean false and adjacent bare bools) override s*-era defaults.
         let cli_ov = parse_cli(&[

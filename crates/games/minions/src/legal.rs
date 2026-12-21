@@ -9069,7 +9069,7 @@ pub(crate) fn set_legal_test_override(v: Option<bool>) -> Option<bool> {
 /// witness swap does not certify (eager: slower under lazy witnesses, which leave those options pending).
 fn level() -> u8 {
     static L: OnceLock<u8> = OnceLock::new();
-    *L.get_or_init(|| env::var("STEPS_LEGAL").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    *L.get_or_init(|| env::var("STEPS_LEGAL").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
 }
 
 pub fn on() -> bool {
@@ -10541,10 +10541,10 @@ pub fn query_of(root: &Root, s: &StepState) -> Query {
 // appending (undoing a removal, moving a friend that already moved or attacked, a necromancer kill) is not decided
 // here: the caller falls back to its other checks.
 
-/// `STEPS_INC=1`: the lattice answers option queries from cached contexts first.
+/// `STEPS_INC` (default ON; `0` to disable): the lattice answers option queries from cached contexts first.
 pub fn inc_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("STEPS_INC").is_ok_and(|v| v == "1"))
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env::var("STEPS_INC").map_or(true, |v| v != "0"))
 }
 
 /// Incremental query counters: context hits, context misses rebuilt by [`decide`], misses not rebuilt, fate accepts,

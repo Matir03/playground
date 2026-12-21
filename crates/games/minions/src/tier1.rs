@@ -45,7 +45,10 @@ use crate::cgt::{
     accumulate_node_ev, compose_integer_dp, solve_offer_matching, AbstractMetaState, EbmCandidate,
     EvMode, D_EMB, DEFAULT_MIN_FEAS, REGIME_ME_WIN, REGIME_NONE, REGIME_OPP_WIN,
 };
-use crate::game::{match_equity_state, Minions, MinionsMove, MinionsState, MAX_TURNS};
+use crate::game::{
+    match_equity_even, match_equity_slope, match_equity_state, Minions, MinionsMove, MinionsState,
+    MAX_TURNS,
+};
 use crate::lattice::{
     child_compute, keep_sink_trunks_at, necro_kill_min_rebate, prep_compute,
     resign_pareto_frontier, set_nnue_walk_tl, set_spawn_inherit_tl, step_can_possibly_kill_necro,
@@ -72,6 +75,7 @@ use crate::techline::{
     GeneralingMove, SpecialTech, TechSlot, TechlineConfig, TechlineState, MAX_TECHLINE,
 };
 use crate::turn::{realize, TurnSpec};
+use crate::units::N_ADV_NECROS_FULL;
 
 /// Child node origin tags (`T1Node::origin`), always populated for UI diagnostics.
 pub(crate) const ORIGIN_LATTICE: u8 = 0;
@@ -267,14 +271,14 @@ impl TriedBits {
 
 /// Runtime interior-lattice drop policy under `spells_enabled && !t2_feedback`
 /// (`T1_DROP_INTERIOR`): `0` = off (`compact_cold` only), `1` = Rule A exact only
-/// (exhausted `widen_done`; default), `2` = Rule A + Rule B (cold low-visit interior nodes).
+/// (exhausted `widen_done`), `2` = Rule A + Rule B (cold low-visit interior nodes; default).
 fn t1_drop_interior_mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
         env_var("T1_DROP_INTERIOR")
             .ok()
             .and_then(|v| v.parse::<u8>().ok())
-            .map_or(1, |v| v.min(2))
+            .map_or(2, |v| v.min(2))
     })
 }
 
@@ -293,8 +297,8 @@ fn t1_drop_interior_safe() -> bool {
     })
 }
 
-const DEFAULT_K4_PROG_OPEN_START: u32 = 6;
-const DEFAULT_K4_PROG_OPEN_STEP: u32 = 4;
+const DEFAULT_K4_PROG_OPEN_START: u32 = 4;
+const DEFAULT_K4_PROG_OPEN_STEP: u32 = 2;
 
 /// Progressive `K=4` Ply-1 world opening start threshold (`T1_K4_PROG_OPEN`):
 /// `0` = off (open all `K` worlds eagerly from visit 2),
@@ -15976,7 +15980,12 @@ impl LatticeEval for DummyBoardEval {
                 let base = &s.base.state;
                 let dm = (base.board_material(0) as f32 - base.board_material(1) as f32) * 0.03
                     + (f32::from(base.money[0]) - f32::from(base.money[1])) * 0.04;
-                (1.0 / (1.0 + (-dm).exp())).clamp(0.02, 0.98)
+                let board_v = (1.0 / (1.0 + (-dm).exp())).clamp(0.02, 0.98);
+                if base.points_to_win > 1 {
+                    match_equity_state(base, board_v)
+                } else {
+                    board_v
+                }
             });
             vs.push(ValueOut { v, trunk: None });
         }
@@ -16738,6 +16747,18 @@ pub struct TwoStageConfig {
     pub gen_min_sib_visits: u32,
     /// Outcome masking Q-drop threshold for off-policy generaling exploration.
     pub mask_explore_dq: f32,
+    /// Dynamic Stage-2 decided-turn early-stop probe visits (`0` = off; self-play only).
+    pub decided_n1: u32,
+    /// Decided-turn margin (`|root_q - even_q| >= margin * eq_slope` and `|root_q - 0.5| >= margin`).
+    pub decided_margin: f32,
+    /// Decided-turn child Q spread cap (`q_best - q_p75 <= spread * eq_slope`).
+    pub decided_spread: f32,
+    /// Minimum per-board turns elapsed before `decided_n1` early stop is eligible.
+    pub decided_min_turn: u32,
+    /// Minimum completed child visits (`done_n >= n`) in `is_decided_turn_t1` spread check.
+    pub decided_min_child_visits: u32,
+    /// Turn counter at which the current board started (reset after a multi-point board reset).
+    pub board_start_turn: u16,
     /// Per-turn PRNG seed.
     pub seed: u64,
 }
@@ -16767,6 +16788,12 @@ impl Default for TwoStageConfig {
             gen_explore_eps: 0.05,
             gen_min_sib_visits: 4,
             mask_explore_dq: 0.04,
+            decided_n1: 0,
+            decided_margin: 0.247,
+            decided_spread: 0.012,
+            decided_min_turn: 14,
+            decided_min_child_visits: 2,
+            board_start_turn: 0,
             seed: 1,
         }
     }
@@ -16819,6 +16846,17 @@ pub struct MlbdSample {
     pub next_hand_b: [[u8; NUM_SPELLS]; RSPELL_CHANNELS],
 }
 
+/// Pre-Stage-1 `Stage::PickNecro` board-reset selection tree plus its exact Stage-0
+/// `MLGC` v1 sidecar records and `ctx_pair` (captured BEFORE Stage-1 Generaling mutates
+/// `money` / `techline`).
+pub struct PickNecroTreeOut {
+    pub board_idx: usize,
+    pub tree: Tier1,
+    pub chosen_sink: u32,
+    pub gctx_by_side: [[u8; MLGC_REC_BYTES]; 2],
+    pub ctx_pair: [[f32; GEN_CTX_DIM]; 2],
+}
+
 /// Complete output of one full turn played by [`Tier1::run_two_stage`].
 pub struct TwoStageTurnOut {
     pub generaling_moves: Vec<GeneralingMove>,
@@ -16832,6 +16870,13 @@ pub struct TwoStageTurnOut {
     pub board_t1_trees: Vec<Tier1>,
     /// Chosen root lattice sink ID (`NONE` if fallback pass) for each board in `board_t1_trees`.
     pub board_chosen_sinks: Vec<u32>,
+    /// Whether each board in `board_t1_trees` triggered `decided_n1` early stop in Stage 2.
+    pub board_decided_stopped: Vec<bool>,
+    /// Any pre-Stage-1 `Stage::PickNecro` board-reset selection trees with their Stage-0 `.gctx` & `ctx_pair`.
+    pub pick_necro_trees: Vec<PickNecroTreeOut>,
+    /// Wall-clock nanoseconds spent in Stage 1 (Generaling) vs Stage 2 (BoardPlay).
+    pub stage1_ns: u64,
+    pub stage2_ns: u64,
     /// Post-generaling Stage-2 raw `MLGC` v1 sidecar records (`[abs_side 0, abs_side 1]`, 1,400 B each),
     /// indexed by `usize::from(node_flipped)` when harvesting Stage-2 `t1/`, `t2/`, `t1e/` `.gctx` files.
     pub stage2_gctx_by_side: [[u8; MLGC_REC_BYTES]; 2],
@@ -16839,6 +16884,148 @@ pub struct TwoStageTurnOut {
     /// passed to `GenCtxGuard::enter_pair` during Stage-2 Rooted T2 harvesting so rooted
     /// evaluations see the exact same `film_gb` conditioning as Stage-2 search.
     pub stage2_ctx_by_side: [[[f32; GEN_CTX_DIM]; B_MAX]; 2],
+}
+
+/// Shared decided-turn check used by both `latgen.rs` and `Tier1::run_two_stage` Stage 2.
+pub(crate) fn is_decided_turn_t1(
+    t1: &Tier1,
+    margin: f32,
+    spread: f32,
+    min_child_visits: u32,
+) -> bool {
+    let root = &t1.nodes[0];
+    let scores = root.state.base.scores;
+    let ptw = root.state.base.points_to_win;
+    let even_q = match_equity_even(scores, ptw);
+    let eq_slope = match_equity_slope(scores, ptw);
+    let root_q = t1.root_value();
+    if !root_q.is_finite()
+        || (root_q - even_q).abs() < f64::from(margin) * eq_slope
+        || (root_q - 0.5).abs() < f64::from(margin)
+    {
+        return false;
+    }
+    if root.children.is_empty() {
+        return false;
+    }
+    let mut qs: Vec<f64> = Vec::with_capacity(root.children.len());
+    for &c in &root.children {
+        let ch = &t1.nodes[c as usize];
+        if min_child_visits > 0 && ch.done_n() < min_child_visits {
+            continue;
+        }
+        let Some(q_root) = ch.done_q_for_parent() else {
+            continue;
+        };
+        if q_root.is_finite() {
+            qs.push(q_root);
+        }
+    }
+    if qs.is_empty() {
+        return false;
+    }
+    if qs.len() == 1 {
+        return (min_child_visits == 0 || root.children.len() == 1)
+            && 0.0 <= f64::from(spread) * eq_slope;
+    }
+    qs.sort_by(|a, b| a.total_cmp(b));
+    let q_best = qs[qs.len() - 1];
+    let p75_idx = ((qs.len() - 1) * 3) / 4;
+    let q_p75 = qs[p75_idx];
+    (q_best - q_p75) <= f64::from(spread) * eq_slope
+}
+
+/// Evaluate Turn-0 starting handicaps `h in 0..=max_h` (`money = [4*B, 4*B + h]`) on a freshly
+/// initialized Generaling [`MatchState`] in a single batched evaluation.
+///
+/// Uses `GenCore` (`GenT1`, which sees the shuffled techline AND starting money) when
+/// `gen_eval.has_gen_core()` produces a non-degenerate value spread (`max - min >= 0.005`),
+/// falling back cleanly to batched `T1World` board evaluation across `h in 0..=max_h` when
+/// `GenCore` is untrained (e.g. step-0 `g0` or `DummyGenEval`).
+pub(crate) fn eval_generaling_bid_values(
+    ms: &MatchState,
+    max_h: u16,
+    board_eval: &dyn LatticeEval,
+    gen_eval: &dyn GeneralingEval,
+    seed: u64,
+) -> Result<Vec<f32>> {
+    let num_boards = (ms.num_boards as usize).clamp(1, B_MAX);
+    let n_cand = usize::from(max_h) + 1;
+    let base_m = 4u16.saturating_mul(u16::from(ms.num_boards.clamp(1, B_MAX as u8)));
+
+    if gen_eval.has_gen_core() {
+        let mut board_ss: Vec<StepState> = Vec::with_capacity(num_boards);
+        for b in 0..num_boards {
+            let b_prep = ms.prepare_board_for_play(b, base_m)?;
+            board_ss.push(StepState::begin(&b_prep, seed ^ (b as u64 + 1)));
+        }
+        let ss_refs: Vec<&StepState> = board_ss.iter().collect();
+        if let Ok(pools) = gen_eval.eval_pool_h128_batch(&ss_refs) {
+            let mut pool_arr = [[0.0f32; POOL_H128_DIM]; B_MAX];
+            for b in 0..num_boards {
+                pool_arr[b] = pools[b];
+            }
+            let roster_board = ms.boards[0].as_ref().expect("board 0 must exist").clone();
+            let tl = ms
+                .techline
+                .unwrap_or_else(|| TechlineState::from_order(&[]));
+            let (hand_b, board_mask) = encode_match_hands_and_mask(ms);
+            let mut groups = Vec::with_capacity(n_cand);
+            for h in 0..=max_h {
+                let mut ms_h = ms.clone();
+                ms_h.money = [base_m, base_m.saturating_add(h)];
+                ms_h.refresh_turn_doom_baseline();
+                groups.push(GenCoreGroupIn {
+                    tech_slots: encode_tech_slots(&tl, ms_h.side, &roster_board),
+                    gen_scal: encode_gen_scal(&ms_h, false, 0),
+                    pool_h128: pool_arr,
+                    hand_b,
+                    board_mask,
+                    global_scal: encode_global_scal(&ms_h),
+                    z_override: None,
+                });
+            }
+            if let Ok(out) = gen_eval.eval_gen_core_batch(&groups, &[], &[]) {
+                if out.v_g1.len() == n_cand && out.v_g1.iter().all(|v| v.is_finite()) {
+                    let v_min = out.v_g1.iter().copied().fold(f32::INFINITY, f32::min);
+                    let v_max = out.v_g1.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    if (v_max - v_min) >= 0.005 {
+                        return Ok(out.v_g1);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: single batched T1World evaluation across all `h in 0..=max_h` and all `num_boards`.
+    let mut cand_states: Vec<StepState> = Vec::with_capacity(n_cand * num_boards);
+    for h in 0..=max_h {
+        let mut ms_h = ms.clone();
+        ms_h.money = [base_m, base_m.saturating_add(h)];
+        ms_h.refresh_turn_doom_baseline();
+        for b in 0..num_boards {
+            let alloc = ms_h.m_eff_rem.saturating_sub(ms_h.r_doom_board[b]);
+            let b_prep = ms_h.prepare_board_for_play(b, alloc)?;
+            cand_states.push(StepState::begin(
+                &b_prep,
+                seed ^ (u64::from(h) << 8) ^ (b as u64),
+            ));
+        }
+    }
+    let state_refs: Vec<&StepState> = cand_states.iter().collect();
+    let want_trunks = vec![false; state_refs.len()];
+    let (_, vals) = board_eval
+        .submit_with_trunks(&[], &state_refs, &want_trunks)?
+        .wait()?;
+    let mut out = Vec::with_capacity(n_cand);
+    for h_idx in 0..n_cand {
+        let mut sum = 0.0f32;
+        for b in 0..num_boards {
+            sum += vals[h_idx * num_boards + b].v;
+        }
+        out.push(sum / (num_boards as f32));
+    }
+    Ok(out)
 }
 
 /// One realized sink cached in a board's shared Ply-1 Money Menu (`M_eff_max`).
@@ -16888,6 +17075,17 @@ fn fallback_pass_actions(
     let me = s.side;
     s.money[me as usize] = allocated_budget;
     let mut acts = Vec::with_capacity(6);
+
+    if s.necro_pick_pending[me as usize] {
+        for slot in 0..(N_ADV_NECROS_FULL as u8) {
+            let mv = MinionsMove::PickNecro(slot);
+            if Minions::is_legal(&s, &mv) {
+                s.apply_in_place(&mv);
+                acts.push(mv);
+                break;
+            }
+        }
+    }
 
     if s.spells_enabled {
         if let Some(pool) = s.spells.as_deref().and_then(|sp| sp.cold.offered) {
@@ -17061,7 +17259,9 @@ fn build_ply1_money_menu(
             let cn = &t1.nodes[cid as usize];
             (cn.sink, cn.special_turn.clone())
         };
-        let spec_opt = if sink_id != NONE {
+        let spec_opt = if special_turn.is_some() {
+            Some(TurnSpec::empty())
+        } else if sink_id != NONE {
             if let Some(lat) = t1.nodes[0].lattice.as_deref_mut() {
                 // CRITICAL LATTICE_EVICT=3 invariant: always ensure_state(u) before .state()!
                 lat.ensure_state(sink_id);
@@ -18256,12 +18456,130 @@ impl Tier1 {
         let mut mlg1_samples = Vec::new();
         let mut mlg2_samples = Vec::new();
         let mut mlbd_samples = Vec::new();
+        let mut pick_necro_trees: Vec<PickNecroTreeOut> = Vec::new();
         let mut stage1_gen_v = 0.5f32;
         let mut explore_masked = false;
 
         // =========================================================================
+        // STAGE 0: Resolve any pending `Stage::PickNecro` board resets cleanly
+        // before Stage-1 Money Menu & Stage-2 board play so the player chooses an
+        // unused advanced Necromancer and then plays Turn 0 of the reset board.
+        // =========================================================================
+        let has_pending_necro = (0..num_boards).any(|b| {
+            state.boards[b]
+                .as_ref()
+                .is_some_and(|bd| bd.necro_pick_pending[state.side as usize])
+        });
+        if has_pending_necro {
+            let mut pn_step_by_side: [Vec<StepState>; 2] =
+                [Vec::with_capacity(num_boards), Vec::with_capacity(num_boards)];
+            for abs_side in 0..2u8 {
+                for b in 0..num_boards {
+                    let alloc = state.m_eff_rem.saturating_sub(state.r_doom_board[b]);
+                    let mut b_prep = state.prepare_board_for_play(b, alloc)?;
+                    b_prep.side = abs_side;
+                    pn_step_by_side[abs_side as usize].push(StepState::begin(
+                        &b_prep,
+                        cfg.seed ^ 0x4e45_4352 ^ ((b as u64) + (u64::from(abs_side) << 8)),
+                    ));
+                }
+            }
+            let mut pn_refs: Vec<&StepState> = Vec::with_capacity(2 * num_boards);
+            for abs_side in 0..2usize {
+                for ss in &pn_step_by_side[abs_side] {
+                    pn_refs.push(ss);
+                }
+            }
+            let pn_pools = gen_eval.eval_pool_h128_batch(&pn_refs)?;
+            let mut pn_pools_by_side = [[[0.0f32; POOL_H128_DIM]; B_MAX]; 2];
+            for abs_side in 0..2usize {
+                for b in 0..num_boards {
+                    pn_pools_by_side[abs_side][b] = pn_pools[abs_side * num_boards + b];
+                }
+            }
+            let roster_board0 = state.boards[0].as_ref().expect("board 0 must exist").clone();
+            // Capture Stage-0 MLGC v1 `.gctx` BEFORE any mutation so harvested `PickNecro`
+            // `t1/` + `t2/` records match the exact pre-Stage-1 `pn_ctx_by_side` context!
+            let pn_gctx_by_side = [
+                encode_mlgc_record_for_side(state, 0, &roster_board0),
+                encode_mlgc_record_for_side(state, 1, &roster_board0),
+            ];
+            let (pn_ctx_by_side, _, _) =
+                compute_side_pair_gen_core(state, &pn_pools_by_side, &roster_board0, gen_eval)?;
+            let me = state.side;
+            let pn_visits = cfg.n1_stage2.clamp(16, 64);
+            let pn_inflight = cfg.inflight.clamp(1, 8);
+            for b in 0..num_boards {
+                let pending = state.boards[b]
+                    .as_ref()
+                    .is_some_and(|bd| bd.necro_pick_pending[me as usize]);
+                if !pending {
+                    continue;
+                }
+                let alloc = state.m_eff_rem.saturating_sub(state.r_doom_board[b]);
+                let board_b = state.prepare_board_for_play(b, alloc)?;
+                let start_pn = StepState::begin(
+                    &board_b,
+                    cfg.seed ^ 0x5049_434b ^ ((b as u64 + 1) * 0x9e37),
+                );
+                let pn_ctx_pair = [pn_ctx_by_side[0][b], pn_ctx_by_side[1][b]];
+                let _cg = GenCtxGuard::enter_pair(Some(gen_eval), Some(pn_ctx_pair));
+                let mut t1_pn = Tier1::new(start_pn, cfg.t1_params.clone());
+                t1_pn.run_inflight(board_eval, pn_visits, pn_inflight)?;
+                let mut chosen_slot: Option<u8> = None;
+                let mut chosen_sink = NONE;
+                let mut cand_cids: Vec<u32> = Vec::new();
+                if let Some(bc) = t1_pn.best_child() {
+                    cand_cids.push(bc);
+                }
+                for &c in &t1_pn.nodes[0].children {
+                    if !cand_cids.contains(&c) {
+                        cand_cids.push(c);
+                    }
+                }
+                for cid in cand_cids {
+                    let sink_id = t1_pn.nodes[cid as usize].sink;
+                    if sink_id == NONE {
+                        continue;
+                    }
+                    if let Some(lat) = t1_pn.nodes[0].lattice.as_deref_mut() {
+                        lat.ensure_state(sink_id);
+                        if let Some(nd) = lat.nodes.get(sink_id as usize) {
+                            let slot = nd.state().done().necro_pick;
+                            if Minions::is_legal(&board_b, &MinionsMove::PickNecro(slot)) {
+                                chosen_slot = Some(slot);
+                                chosen_sink = sink_id;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let slot = chosen_slot.unwrap_or_else(|| {
+                    (0..(N_ADV_NECROS_FULL as u8))
+                        .find(|&k| Minions::is_legal(&board_b, &MinionsMove::PickNecro(k)))
+                        .unwrap_or(0)
+                });
+                let mv = MinionsMove::PickNecro(slot);
+                if let Some(ref mut real_b) = state.boards[b] {
+                    if Minions::is_legal(real_b, &mv) {
+                        real_b.apply_in_place(&mv);
+                    }
+                }
+                pick_necro_trees.push(PickNecroTreeOut {
+                    board_idx: b,
+                    tree: t1_pn,
+                    chosen_sink,
+                    gctx_by_side: pn_gctx_by_side,
+                    ctx_pair: pn_ctx_pair,
+                });
+            }
+            state.sync_boards_public_view();
+        }
+
+        // =========================================================================
         // STAGE 1: Sequential Sub-Commit Generaling Loop
         // =========================================================================
+        let t_stage1 = Instant::now();
         let mut cached_menus: Option<Vec<Ply1MoneyMenu>> = None;
         let mut shared_turn_pool = SharedTurnPool::new();
         let mut sub_step = 0u32;
@@ -18966,6 +19284,8 @@ impl Tier1 {
             }
         }
 
+        let stage1_ns = t_stage1.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+
         // =========================================================================
         // STAGE 2: Warm-Started Board Search (B = 1 single-board, B = 2..5 multi-board)
         // =========================================================================
@@ -18981,10 +19301,15 @@ impl Tier1 {
                 mlbd_samples,
                 board_t1_trees: Vec::new(),
                 board_chosen_sinks: Vec::new(),
+                board_decided_stopped: Vec::new(),
+                pick_necro_trees,
+                stage1_ns,
+                stage2_ns: 0,
                 stage2_gctx_by_side: [[0u8; MLGC_REC_BYTES]; 2],
                 stage2_ctx_by_side: [[[0.0; GEN_CTX_DIM]; B_MAX]; 2],
             });
         }
+        let t_stage2 = Instant::now();
 
         let thaum_pen = state.current_thaumaturgy_penalty_per_board();
         let roster_board = state.boards[0].as_ref().expect("board 0 must exist").clone();
@@ -19031,6 +19356,7 @@ impl Tier1 {
         let mut deltas = Vec::with_capacity(num_boards);
         let mut board_t1_trees = Vec::with_capacity(num_boards);
         let mut board_chosen_sinks = Vec::with_capacity(num_boards);
+        let mut board_decided_stopped = Vec::with_capacity(num_boards);
         let stage2_board_v: f32;
 
         if num_boards == 1 {
@@ -19044,8 +19370,36 @@ impl Tier1 {
                 Some(gen_eval),
                 Some([s2_ctx_by_side[0][0], s2_ctx_by_side[1][0]]),
             );
+            let budget0 = cfg.n1_stage2.max(1);
+            let inflight0 = cfg.inflight.max(1);
+            let decided_ok0 = cfg.self_play
+                && cfg.decided_n1 > 0
+                && cfg.decided_n1 < budget0
+                && start0.stage != Stage::PickNecro
+                && u32::from(state.turn.saturating_sub(cfg.board_start_turn))
+                    >= cfg.decided_min_turn;
             let mut t1 = Tier1::new(start0, cfg.t1_params.clone());
-            t1.run_inflight(board_eval, cfg.n1_stage2.max(1), cfg.inflight.max(1))?;
+            let mut stopped_decided0 = false;
+            if decided_ok0 {
+                let probe = cfg.decided_n1.saturating_add(1).min(budget0);
+                t1.run_inflight(board_eval, probe, inflight0)?;
+                if is_decided_turn_t1(
+                    &t1,
+                    cfg.decided_margin,
+                    cfg.decided_spread,
+                    cfg.decided_min_child_visits,
+                ) {
+                    stopped_decided0 = true;
+                } else {
+                    let rem = budget0.saturating_sub(probe);
+                    if rem > 0 {
+                        t1.run_inflight(board_eval, rem, inflight0)?;
+                    }
+                }
+            } else {
+                t1.run_inflight(board_eval, budget0, inflight0)?;
+            }
+            board_decided_stopped.push(stopped_decided0);
             stage2_board_v = t1.root_value() as f32;
 
             // Harvest MLBD Pareto positives + dominating negatives from Stage-2 root
@@ -19080,7 +19434,9 @@ impl Tier1 {
                     let cn = &t1.nodes[cid as usize];
                     (cn.sink, cn.special_turn.clone())
                 };
-                let spec_opt = if sink_id != NONE {
+                let spec_opt = if special.is_some() {
+                    Some(TurnSpec::empty())
+                } else if sink_id != NONE {
                     if let Some(lat) = t1.nodes[0].lattice.as_deref_mut() {
                         lat.ensure_state(sink_id);
                         lat.nodes
@@ -19144,8 +19500,35 @@ impl Tier1 {
                     Some(gen_eval),
                     Some([s2_ctx_by_side[0][b], s2_ctx_by_side[1][b]]),
                 );
+                let decided_ok_b = cfg.self_play
+                    && cfg.decided_n1 > 0
+                    && cfg.decided_n1 < per_board_n1
+                    && start_b.stage != Stage::PickNecro
+                    && u32::from(state.turn.saturating_sub(cfg.board_start_turn))
+                        >= cfg.decided_min_turn;
+                let inflight_b = cfg.inflight.min(8).max(1);
                 let mut t1_b = Tier1::new(start_b, cfg.t1_params.clone());
-                t1_b.run_inflight(board_eval, per_board_n1, cfg.inflight.min(8).max(1))?;
+                let mut stopped_decided_b = false;
+                if decided_ok_b {
+                    let probe = cfg.decided_n1.saturating_add(1).min(per_board_n1);
+                    t1_b.run_inflight(board_eval, probe, inflight_b)?;
+                    if is_decided_turn_t1(
+                        &t1_b,
+                        cfg.decided_margin,
+                        cfg.decided_spread,
+                        cfg.decided_min_child_visits,
+                    ) {
+                        stopped_decided_b = true;
+                    } else {
+                        let rem = per_board_n1.saturating_sub(probe);
+                        if rem > 0 {
+                            t1_b.run_inflight(board_eval, rem, inflight_b)?;
+                        }
+                    }
+                } else {
+                    t1_b.run_inflight(board_eval, per_board_n1, inflight_b)?;
+                }
+                board_decided_stopped.push(stopped_decided_b);
                 sum_board_v += t1_b.root_value() as f32;
 
                 harvest_mlbd_from_stage2_tree(
@@ -19169,7 +19552,9 @@ impl Tier1 {
                         let cn = &t1_b.nodes[cid as usize];
                         (cn.sink, cn.special_turn.clone(), cn.q_for_parent() as f32)
                     };
-                    let spec_opt = if sink_id != NONE {
+                    let spec_opt = if special.is_some() {
+                        Some(TurnSpec::empty())
+                    } else if sink_id != NONE {
                         if let Some(lat) = t1_b.nodes[0].lattice.as_deref_mut() {
                             lat.ensure_state(sink_id);
                             lat.nodes
@@ -19358,6 +19743,7 @@ impl Tier1 {
         if state.winner == 0 && state.phase == TurnPhase::BetweenColorChance {
             state.begin_next_turn_random()?;
         }
+        let stage2_ns = t_stage2.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
 
         Ok(TwoStageTurnOut {
             generaling_moves,
@@ -19370,6 +19756,10 @@ impl Tier1 {
             mlbd_samples,
             board_t1_trees,
             board_chosen_sinks,
+            board_decided_stopped,
+            pick_necro_trees,
+            stage1_ns,
+            stage2_ns,
             stage2_gctx_by_side,
             stage2_ctx_by_side: s2_ctx_by_side,
         })
@@ -33435,8 +33825,10 @@ mod generaling_two_stage_tests {
     use rand_chacha::ChaCha8Rng;
 
     use crate::cgt::EvMode;
+    use super::fallback_pass_actions;
     use crate::game::{MinionsMove, MinionsState, MAX_TURNS};
     use crate::latgen::init_generaling_match_state;
+    use crate::units::NECRO_BASIC;
     use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut};
     use crate::lattice_ort::{
         BoardEbmEvalIn, BoardEbmEvalOut, BoardPropIn, BoardPropOut, GenCoreGroupIn, GenCoreOut,
@@ -33638,7 +34030,7 @@ mod generaling_two_stage_tests {
         }
 
         let mut rng = ChaCha8Rng::seed_from_u64(0xface_0001);
-        let mut ms = init_generaling_match_state(1, 1, 20, 6, 3, 0.0, 0.0, &mut rng).unwrap();
+        let mut ms = init_generaling_match_state(1, 1, 20, 6, 3, 0.0, 0.0, true, &mut rng).unwrap();
         let spy = CtxPerspectiveSpy {
             inner: DummyGenEval { enable_ebm: false },
             seen_eval_rows: Mutex::new(Vec::new()),
@@ -33734,7 +34126,7 @@ mod generaling_two_stage_tests {
     #[test]
     fn generaling_multiboard_stage2_budgets_preserve_asymmetric_allocation() {
         let mut rng = ChaCha8Rng::seed_from_u64(0x6107_7001);
-        let mut ms = init_generaling_match_state(2, 2, 20, 6, 3, 0.0, 0.0, &mut rng).unwrap();
+        let mut ms = init_generaling_match_state(2, 2, 20, 6, 3, 0.0, 0.0, true, &mut rng).unwrap();
         ms.money = [6, 6];
         ms.m_eff_rem = 6;
         ms.r_doom_board = [0; B_MAX];
@@ -33860,7 +34252,7 @@ mod generaling_two_stage_tests {
         }
 
         let mut rng = ChaCha8Rng::seed_from_u64(0x900d_cafe);
-        let mut ms_rich = init_generaling_match_state(1, 1, 20, 6, 3, 0.0, 0.0, &mut rng).unwrap();
+        let mut ms_rich = init_generaling_match_state(1, 1, 20, 6, 3, 0.0, 0.0, true, &mut rng).unwrap();
         ms_rich.money[0] = 12;
         ms_rich.m_eff_rem = 12;
         let mut ms_poor = ms_rich.clone();
@@ -33957,7 +34349,7 @@ mod generaling_two_stage_tests {
     fn generaling_run_two_stage_single_board_selfplay_and_ply3_ebm() {
         for mode in [EvMode::ChainComonotone, EvMode::FeasBoltzmann] {
             let mut rng = ChaCha8Rng::seed_from_u64(0x1111_2222);
-            let mut ms = init_generaling_match_state(1, 1, 20, 6, 3, 0.0, 0.0, &mut rng).unwrap();
+            let mut ms = init_generaling_match_state(1, 1, 20, 6, 3, 0.0, 0.0, true, &mut rng).unwrap();
             let board_eval = DummyBoardEval;
             let gen_eval = DummyGenEval { enable_ebm: true };
             let cfg = TwoStageConfig {
@@ -33992,7 +34384,7 @@ mod generaling_two_stage_tests {
     #[test]
     fn generaling_run_two_stage_multiboard_b3_disjoint_offer_and_budget() {
         let mut rng = ChaCha8Rng::seed_from_u64(0x5555_6666);
-        let mut ms = init_generaling_match_state(3, 2, 20, 6, 3, 0.0, 0.0, &mut rng).unwrap();
+        let mut ms = init_generaling_match_state(3, 2, 20, 6, 3, 0.0, 0.0, true, &mut rng).unwrap();
         let board_eval = DummyBoardEval;
         let gen_eval = DummyGenEval { enable_ebm: true };
         let cfg = TwoStageConfig {
@@ -34091,5 +34483,78 @@ mod generaling_two_stage_tests {
         assert!(ts.t1_params.core_thompson);
         assert!(ts.t1_params.amut);
         assert_eq!(ts.t1_params.c_ch1, 2.0);
+    }
+
+    #[test]
+    fn generaling_pick_necro_board_reset_chooses_adv_necro_without_panic() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x91c4_0001);
+        let mut ms =
+            init_generaling_match_state(1, 2, 160, 6, 3, 0.0, 0.0, true, &mut rng).unwrap();
+        assert!(ms.boards[0].as_ref().unwrap().adv_necro_sel);
+
+        // Simulate a 1-0 board reset with `adv_necro_sel = true` -> both sides owe `PickNecro`.
+        ms.scores = [1, 0];
+        if let Some(ref mut bd) = ms.boards[0] {
+            bd.scores = [1, 0];
+            bd.reset_board(0, false);
+            assert_eq!(bd.necro_pick_pending, [true, true]);
+            assert_eq!(bd.necros, [NECRO_BASIC, NECRO_BASIC]);
+        }
+        ms.side = 0;
+        ms.phase = TurnPhase::Generaling;
+        ms.sync_boards_public_view();
+
+        // Verify fallback_pass_actions on a PickNecro board produces a legal PickNecro turn.
+        let b0_snap = ms.prepare_board_for_play(0, ms.m_eff_rem).unwrap();
+        let fb = fallback_pass_actions(&b0_snap, ms.m_eff_rem, 0, false);
+        assert!(
+            matches!(fb.first(), Some(MinionsMove::PickNecro(_))),
+            "fallback_pass_actions on PickNecro board must start with PickNecro, got {fb:?}"
+        );
+        assert!(b0_snap.step_board_for_match(ms.m_eff_rem, &fb, 0).is_ok());
+
+        let board_eval = DummyBoardEval;
+        let gen_eval = DummyGenEval { enable_ebm: false };
+        let cfg = TwoStageConfig {
+            n1_stage1: 12,
+            n1_stage2: 16,
+            menu_visits: 8,
+            menu_max_sinks: 6,
+            inflight: 2,
+            self_play: true,
+            seed: 0x91c4_0002,
+            ..TwoStageConfig::default()
+        };
+
+        // Turn 0 on reset board (Side 0): picks an advanced Necromancer and plays cleanly.
+        let out0 = Tier1::run_two_stage(&mut ms, &board_eval, &gen_eval, &cfg).unwrap();
+        assert_eq!(out0.pick_necro_trees.len(), 1);
+        assert!(
+            out0.pick_necro_trees[0].gctx_by_side[0]
+                .iter()
+                .any(|&b| b != 0),
+            "Stage-0 PickNecro tree must carry its non-zero pre-Stage-1 MLGC sidecar"
+        );
+        assert_eq!(out0.deltas.len(), 1);
+        let b0_after_s0 = ms.boards[0].as_ref().unwrap();
+        assert!(!b0_after_s0.necro_pick_pending[0]);
+        assert!(b0_after_s0.necro_pick_pending[1]);
+        assert_ne!(
+            b0_after_s0.necros[0], NECRO_BASIC,
+            "Side 0 must choose an advanced Necromancer on board reset"
+        );
+        assert_eq!(ms.side, 1);
+
+        // Turn 1 on reset board (Side 1): picks an advanced Necromancer and plays cleanly.
+        let out1 = Tier1::run_two_stage(&mut ms, &board_eval, &gen_eval, &cfg).unwrap();
+        assert_eq!(out1.pick_necro_trees.len(), 1);
+        assert_eq!(out1.deltas.len(), 1);
+        let b0_after_s1 = ms.boards[0].as_ref().unwrap();
+        assert!(!b0_after_s1.necro_pick_pending[0]);
+        assert!(!b0_after_s1.necro_pick_pending[1]);
+        assert_ne!(
+            b0_after_s1.necros[1], NECRO_BASIC,
+            "Side 1 must choose an advanced Necromancer on board reset"
+        );
     }
 }

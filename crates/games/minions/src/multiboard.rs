@@ -824,9 +824,13 @@ impl MatchState {
         self.money[opp_idx] = self.money[opp_idx].saturating_add(total_rebate_opp.min(u32::from(u16::MAX)) as u16);
 
         // 4. Commit board states with folded match money.
+        // `apply_board_deltas` always advances the turn to `opp`, so clear any board-local
+        // `post_reset_same_turn` marker from a mid-turn Necromancer-kill reset while preserving
+        // `necro_pick_pending` so each side executes `PickNecro` on its next turn on the reset board.
         for (b, d) in deltas.iter().enumerate() {
             let mut nb = d.next_board.clone();
             nb.money = self.money;
+            nb.post_reset_same_turn = false;
             self.boards[b] = Some(nb);
         }
 

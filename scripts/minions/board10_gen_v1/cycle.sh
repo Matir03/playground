@@ -4,15 +4,18 @@
 # seed net `nets/g0` (warm-started from `nets/g0_split_global` / `nets/g0_split_global_v2`).
 #
 # Production invariants:
-# - `choom -n 0` OOM guard, `LATTICE_STATIC_TRT=1`, `--cuda-graph`, isolated `TMPDIR`, `flock`
-# - Canonical `s*`-era (`board10_spells` `aab0502`) defaults baked into BOTH Rust
-#   (`T1Params::s_era_default()`, `GenConfig::s_era_default()`, bare `lattice-match` specs) and
-#   Python (`S_ERA_LEARN_DEFAULTS` via `--preset s-era`: `pairwise_ver`, `energy_detach`,
-#   `energy_weight=0.2`, `energy_var_l2=5e-3`, `within_fate`, `outcome_weight=0.2`, `swa_start=0.5`,
-#   `freeze_bn`, `t2_per_record_norm`, `adam_no_decay_1d`, `opt_warm_schedule=cosine`, etc.)
+# - `choom -n 0` OOM guard, isolated `TMPDIR`, `flock`
+# - ALL canonical `s*`-era search, rooted-T2, rules (`mp_probs`, `adv_necro_sel`, `even_bid`,
+#   `turn_cap=80*p2w`, `decided_n1=3*N1/10`), static TRT 12-engine buckets, and self-play GPU
+#   micro-batching defaults are baked directly into the Rust binary (`minions-engine.gen`), and
+#   canonical training defaults live in Python (`--preset s-era`).
 # - Permanent `game_id: u64`-disjoint `fixed_holdout`
-# - Automatic `g1, g2, ...` promotion gates via `lattice-match --generaling` (vs champion &
-#   vs `--greedy-techline-b` Phase-1.0 baseline)
+# - Every `CHECK_EVERY=4` gens (`g4, g8, g12, ...`):
+#     1. Combined promotion gate (`g$cand` vs champion `g$cur_champ`, `CHECK_PAIRS=20` pairs)
+#     2. Isolated Generaling-Only diagnostic gate (same champion T1/T2 board net; `g$cand` vs
+#        `g$cur_champ` `gen_core.onnx` + `board_ebm.onnx`, `GEN_ONLY_PAIRS=20` pairs)
+#     3. Every `GREEDY_GATE_EVERY=8` gens: vs `--greedy-techline-b` (`GREEDY_PAIRS=20` pairs)
+# - Easy 1-line ramp to full `board10_spells` scale: `N1=400 TARGET_T1=6000 bash cycle.sh`
 # - Clean graceful stop between generations: `touch $D/STOP`
 #
 # NEVER touches live `scripts/minions/board10_spells` or `data/models/minions/board10_spells`!
@@ -45,49 +48,40 @@ if ! flock -n 9; then
 fi
 
 export MINIONS_N=10
-export LATTICE_STATIC_TRT=${LATTICE_STATIC_TRT:-1}
-export LATTICE_CUDA_GRAPH=${LATTICE_CUDA_GRAPH:-1}
-export LATTICE_CG1_BOARD="${LATTICE_CG1_BOARD:-16,32,64,128}"
-export LATTICE_CG1_WORLD="${LATTICE_CG1_WORLD:-32,64,128,256}"
-export LATTICE_EVICT=${LATTICE_EVICT:-3}
-export LATTICE_FOLLOW_SPAWN_MRV=${LATTICE_FOLLOW_SPAWN_MRV:-1}
-export LATTICE_SPAWN_INHERIT=${LATTICE_SPAWN_INHERIT:-1}
-export LATTICE_SINK_TRUNKS=${LATTICE_SINK_TRUNKS:-root}
-export LATTICE_ONE_STREAM=${LATTICE_ONE_STREAM:-1}
-export LATTICE_CUDA_SYNC=${LATTICE_CUDA_SYNC:-yield}
-export STEPS_FATE_DISPROVE=${STEPS_FATE_DISPROVE:-1}
-export STEPS_LEGAL=${STEPS_LEGAL:-1}
-export STEPS_EXACT_MEMO=${STEPS_EXACT_MEMO:-1}
-export STEPS_INC=${STEPS_INC:-1}
-export STEPS_DP_REALIZE=${STEPS_DP_REALIZE:-1}
-export STEPS_PLAN_VERIFY_SHALLOW=${STEPS_PLAN_VERIFY_SHALLOW:-0}
-export STEPS_PLAN_VERIFY_BUDGET=${STEPS_PLAN_VERIFY_BUDGET:-1000}
-export STEPS_PLAN_VERIFY_DEEP=${STEPS_PLAN_VERIFY_DEEP:-1}
 export OOM_ADJ=${OOM_ADJ:-0}
 export TMPDIR="${TMPDIR:-$D/tmp}"
+# Allocator startup knobs (read by glibc/mimalloc before Rust main() runs)
+export MIMALLOC_PURGE_DELAY=${MIMALLOC_PURGE_DELAY:-10}
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-16}"
 
-# Generaling + Multi-Board parameters (Rust `s*`-era defaults handle T1Params/ROOTED/spells search)
+# Generaling + Multi-Board rules & scale knobs (Rust s*-era defaults handle search/batching/TRT)
 export SPELLS_WAVE=${SPELLS_WAVE:-6}
 export SPELLS_DET_K=${SPELLS_DET_K:-4}
 export SPELLS_SP_DET_K=${SPELLS_SP_DET_K:-4}
 export NUM_BOARDS=${NUM_BOARDS:-1}
 export EV_MODE=${EV_MODE:-comonotone}
 export PLY3_EBM=${PLY3_EBM:-0}
-export POINTS_TO_WIN=${POINTS_TO_WIN:-1}
-export TURN_CAP=${TURN_CAP:-50}
+export MP_PROBS="${MP_PROBS:-1:0.75,2:0.20,3:0.05}"
+export ADV_NECRO_SEL=${ADV_NECRO_SEL:-1}
+export TURN_CAP=${TURN_CAP:-80}
+export RANDOM_MAP_FRAC=${RANDOM_MAP_FRAC:-1.0}
+export WATER_FRAC=${WATER_FRAC:-1.0}
 
-# Self-play & training hyperparameters (inheriting canonical s*-era defaults from Rust & Python)
-export WORKERS=${WORKERS:-8}
-export GAMES_PER_WORKER=${GAMES_PER_WORKER:-8}
+# Self-play concurrency & ramp knobs (1-line ramp: `N1=400 TARGET_T1=6000`)
+export WORKERS=${WORKERS:-20}
+export GAMES_PER_WORKER=${GAMES_PER_WORKER:-5}
+export LATTICE_SESSIONS=${LATTICE_SESSIONS:-2}
 export N1=${N1:-200}
 export INFLIGHT=${INFLIGHT:-16}
 export TARGET_T1=${TARGET_T1:-2400}
 export GEN_SECS=${GEN_SECS:-0}
 export T1_MIN_VISITS=${T1_MIN_VISITS:-16}
+
+# Training hyperparameters (`--preset s-era` supplies canonical board10_spells recipe)
 export LEARN_PRESET=${LEARN_PRESET:-s-era}
 export ENERGY_MIN_GROUP_VISITS=${ENERGY_MIN_GROUP_VISITS:-$((N1 * 3 / 4))}
 export LR=${LR:-1.5e-4}
-export EPOCHS=${EPOCHS:-1.0}
+export EPOCHS=${EPOCHS:-0.5}
 export T1_BATCH=${T1_BATCH:-512}
 export T2_BATCH=${T2_BATCH:-512}
 export T1_ARCH=${T1_ARCH:-pos:128x10}
@@ -97,20 +91,25 @@ export MIN_WINDOW=${MIN_WINDOW:-1}
 export KEEP_DATA=${KEEP_DATA:-16}
 export KEEP_TRT_CACHES=${KEEP_TRT_CACHES:-4}
 export CHAIN=${CHAIN:-1}
-export CHECK_EVERY=${CHECK_EVERY:-2}
-export CHECK_PAIRS=${CHECK_PAIRS:-40}
-export EVAL_N1=${EVAL_N1:-200}
+
+# Promotion & diagnostic gates (every 4 gens: g4, g8, g12, ...)
+export CHECK_EVERY=${CHECK_EVERY:-4}
+export CHECK_PAIRS=${CHECK_PAIRS:-20}
+export GEN_ONLY_PAIRS=${GEN_ONLY_PAIRS:-20}
+export EVAL_N1=${EVAL_N1:-$N1}
 export PROMOTE_SCORE=${PROMOTE_SCORE:-0.53}
-export GREEDY_GATE_EVERY=${GREEDY_GATE_EVERY:-4}
+export GREEDY_GATE_EVERY=${GREEDY_GATE_EVERY:-8}
+export GREEDY_PAIRS=${GREEDY_PAIRS:-20}
+export GATE_THREADS=${GATE_THREADS:-32}
+export GATE_SESSIONS=${GATE_SESSIONS:-1}
+
+# Permanent game_id-disjoint fixed_holdout
 export FIXED_HOLDOUT_DIR=${FIXED_HOLDOUT_DIR:-$D/fixed_holdout}
 export HOLDOUT_WORKERS=${HOLDOUT_WORKERS:-4}
 export HOLDOUT_GAMES_PER_WORKER=${HOLDOUT_GAMES_PER_WORKER:-4}
 export HOLDOUT_SEED=${HOLDOUT_SEED:-999999}
-export RANDOM_MAP_FRAC=${RANDOM_MAP_FRAC:-1.0}
-export WATER_FRAC=${WATER_FRAC:-1.0}
 
-# Optional override hooks (empty by default: Rust GenConfig/T1Params::s_era_default() &
-# Python S_ERA_LEARN_DEFAULTS supply the exact canonical board10_spells aab0502 recipe).
+# Optional override hooks (empty by default: Rust & Python own all s*-era defaults)
 export SEARCH_FLAGS="${SEARCH_FLAGS:-}"
 export VP="${VP:-}"
 export LEARN_FLAGS="${LEARN_FLAGS:-}"
@@ -217,6 +216,10 @@ PLY3_FLAG=""
 if [ "$PLY3_EBM" = 1 ]; then
   PLY3_FLAG="--ply3-ebm"
 fi
+ADV_NECRO_FLAG="--adv-necro-sel true"
+if [ "$ADV_NECRO_SEL" = 0 ]; then
+  ADV_NECRO_FLAG="--adv-necro-sel false"
+fi
 
 prune_trt_caches() {
   local cur=$1 keep=${KEEP_TRT_CACHES:-4}
@@ -268,7 +271,7 @@ train_gen() {
     gen_init_args=(--gen-init "$prev/gen.pt")
   fi
 
-  echo "=== g$g: train on$data ($(date +%T))"
+  echo "=== g$g: train on$data (epochs=$EPOCHS) ($(date +%T))"
   touch "$D/training.busy"
   local ok=0
   for try in 1 2; do
@@ -312,18 +315,19 @@ train_gen() {
 gate_gen() {
   local cand=$1 cur_champ
   cur_champ=$(champ)
-  echo "=== g$cand: promotion gate vs champion g$cur_champ ($CHECK_PAIRS pairs, N1=$EVAL_N1, boards=$NUM_BOARDS) ($(date +%T))"
+  echo "=== g$cand: combined promotion gate vs champion g$cur_champ ($CHECK_PAIRS pairs, N1=$EVAL_N1, threads=$GATE_THREADS, sessions=$GATE_SESSIONS, boards=$NUM_BOARDS) ($(date +%T))"
   local log="$D/nets/g$cand.gate.log"
   # shellcheck disable=SC2086
   run_oom "$BIN" lattice-match \
     --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/g$cur_champ" \
     --pairs "$CHECK_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$INFLIGHT" \
     --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
-    --turn-cap "$TURN_CAP" --points-to-win "$POINTS_TO_WIN" \
+    --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
     --random-maps --water-maps \
     --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
-    --threads 4 --seed $((40000 + cand)) > "$log" 2>&1 || return 1
-  cat "$log" | sed 's/^/  /'
+    --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
+    --seed $((40000 + cand)) > "$log" 2>&1 || return 1
+  sed 's/^/  /' "$log"
   local score
   score=$(grep -E '^A score ' "$log" | tail -1 | awk '{print $3}')
   if [ -n "$score" ] && awk -v s="$score" -v thr="$PROMOTE_SCORE" 'BEGIN { exit !(s + 0 >= thr + 0) }'; then
@@ -333,24 +337,49 @@ gate_gen() {
     echo "  held champion g$cur_champ (g$cand score=${score:-n/a} < $PROMOTE_SCORE)"
   fi
 
-  if [ "$cand" = 1 ] || { [ "$GREEDY_GATE_EVERY" -gt 0 ] && [ $((cand % GREEDY_GATE_EVERY)) = 0 ]; }; then
+  # Isolated Generaling-Only diagnostic gate: unconfounded shared g0 board net (fc1[:, 8:] == 0), comparing
+  # candidate gen_core (+ board_ebm when present) against champion gen_core (+ board_ebm).
+  if [ "$GEN_ONLY_PAIRS" -gt 0 ]; then
+    local golog="$D/nets/g$cand.gen_only_gate.log"
+    local ebm_args=()
+    if [ -f "$D/nets/g$cand/board_ebm.onnx" ] && [ -f "$D/nets/g$cur_champ/board_ebm.onnx" ]; then
+      ebm_args=(--ebm-net "$D/nets/g$cand/board_ebm.onnx" --ebm-net-b "$D/nets/g$cur_champ/board_ebm.onnx")
+    fi
+    echo "=== g$cand: isolated Generaling-Only gate vs g$cur_champ (unconfounded shared board net g0, $GEN_ONLY_PAIRS pairs) ($(date +%T))"
+    # shellcheck disable=SC2086
+    run_oom "$BIN" lattice-match \
+      --a "${VP}$D/nets/g0" --b "${VP}$D/nets/g0" \
+      --gen-net "$D/nets/g$cand/gen_core.onnx" --gen-net-b "$D/nets/g$cur_champ/gen_core.onnx" \
+      "${ebm_args[@]}" \
+      --pairs "$GEN_ONLY_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$INFLIGHT" \
+      --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
+      --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
+      --random-maps --water-maps \
+      --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
+      --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
+      --seed $((45000 + cand)) > "$golog" 2>&1 || true
+    sed 's/^/  /' "$golog"
+  fi
+
+  if [ "$GREEDY_GATE_EVERY" -gt 0 ] && [ $((cand % GREEDY_GATE_EVERY)) = 0 ]; then
     local glog="$D/nets/g$cand.greedy_gate.log"
-    echo "=== g$cand: head-to-head vs Greedy-Techline Baseline ($CHECK_PAIRS pairs) ($(date +%T))"
+    echo "=== g$cand: head-to-head vs Greedy-Techline Baseline ($GREEDY_PAIRS pairs) ($(date +%T))"
     # shellcheck disable=SC2086
     run_oom "$BIN" lattice-match \
       --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/g$cand" --greedy-techline-b \
-      --pairs "$CHECK_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$INFLIGHT" \
+      --pairs "$GREEDY_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$INFLIGHT" \
       --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
-      --turn-cap "$TURN_CAP" --points-to-win "$POINTS_TO_WIN" \
+      --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
       --random-maps --water-maps \
       --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
-      --threads 4 --seed $((50000 + cand)) > "$glog" 2>&1 || true
-    cat "$glog" | sed 's/^/  /'
+      --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
+      --seed $((50000 + cand)) > "$glog" 2>&1 || true
+    sed 's/^/  /' "$glog"
   fi
 }
 
-echo "=== board10_gen_v1 cycle start: start=g$gen champ=g$(champ) boards=$NUM_BOARDS wave=$SPELLS_WAVE det_k=$SPELLS_SP_DET_K ev_mode=$EV_MODE ply3_ebm=$PLY3_EBM N1=$N1 T1_MIN_VISITS=$T1_MIN_VISITS oom_adj=$OOM_ADJ ($(date '+%m-%d %T'))"
-echo "===   s*-era defaults active: search=Rust(T1Params/GenConfig::s_era_default) train=Python(preset=$LEARN_PRESET, epochs=$EPOCHS, lr=$LR, t1_batch=$T1_BATCH, t2_batch=$T2_BATCH, energy_min_group_visits=$ENERGY_MIN_GROUP_VISITS)"
+echo "=== board10_gen_v1 cycle start: start=g$gen champ=g$(champ) boards=$NUM_BOARDS wave=$SPELLS_WAVE det_k=$SPELLS_SP_DET_K ev_mode=$EV_MODE ply3_ebm=$PLY3_EBM workers=${WORKERS}x${GAMES_PER_WORKER} sessions=$LATTICE_SESSIONS N1=$N1 TARGET_T1=$TARGET_T1 turn_cap=$TURN_CAP mp_probs=$MP_PROBS adv_necro=$ADV_NECRO_SEL check_every=$CHECK_EVERY oom_adj=$OOM_ADJ ($(date '+%m-%d %T'))"
+echo "===   s*-era defaults baked in Rust (search/TRT/batching/even-bid/decided_n1) & Python (preset=$LEARN_PRESET, epochs=$EPOCHS, lr=$LR, t1_batch=$T1_BATCH, t2_batch=$T2_BATCH, energy_min_group_visits=$ENERGY_MIN_GROUP_VISITS)"
 echo "===   overrides: SEARCH_FLAGS='${SEARCH_FLAGS}' VP='${VP}' LEARN_FLAGS='${LEARN_FLAGS}'"
 
 # Generate permanent game_id-disjoint fixed_holdout once BEFORE the g1+ training loop
@@ -363,12 +392,13 @@ if [ ! -f "$FIXED_HOLDOUT_DIR/GAME_ID_DISJOINT_LOCKED" ]; then
     --out "$FIXED_HOLDOUT_DIR.tmp" \
     --onnx "$D/nets/g0" \
     --workers "$HOLDOUT_WORKERS" --games "$HOLDOUT_GAMES_PER_WORKER" \
+    --lattice-sessions "$LATTICE_SESSIONS" \
     --secs 0 \
     --n1 "$N1" --inflight "$INFLIGHT" \
     --t1-min-visits "$T1_MIN_VISITS" \
-    --cuda-graph --lview --arb-roster \
+    --lview --arb-roster \
     --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_SP_DET_K" \
-    --turn-cap "$TURN_CAP" --points-to-win "$POINTS_TO_WIN" \
+    --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
     --random-map-frac "$RANDOM_MAP_FRAC" --water-frac "$WATER_FRAC" \
     --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
     $SEARCH_FLAGS \
@@ -393,7 +423,7 @@ while [ ! -f "$D/STOP" ]; do
   if ! is_gen_net "$D/nets/g$sp"; then
     exit 1
   fi
-  echo "=== g$gen: generate with g$sp (champion g$(champ), boards=$NUM_BOARDS) ($(date +%T))"
+  echo "=== g$gen: generate with g$sp (champion g$(champ), boards=$NUM_BOARDS, ${WORKERS}x${GAMES_PER_WORKER}, N1=$N1, TARGET_T1=$TARGET_T1) ($(date +%T))"
   for try in 1 2; do
     rm -rf "$D/data/g$gen"
     # shellcheck disable=SC2086
@@ -401,12 +431,13 @@ while [ ! -f "$D/STOP" ]; do
       --out "$D/data/g$gen" \
       --onnx "$D/nets/g$sp" \
       --workers "$WORKERS" --games "$GAMES_PER_WORKER" \
+      --lattice-sessions "$LATTICE_SESSIONS" \
       --n1 "$N1" --inflight "$INFLIGHT" \
       --target-t1 "$TARGET_T1" --secs "$GEN_SECS" \
       --t1-min-visits "$T1_MIN_VISITS" \
-      --cuda-graph --lview --arb-roster \
+      --lview --arb-roster \
       --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_SP_DET_K" \
-      --turn-cap "$TURN_CAP" --points-to-win "$POINTS_TO_WIN" \
+      --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
       --random-map-frac "$RANDOM_MAP_FRAC" --water-frac "$WATER_FRAC" \
       --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
       $SEARCH_FLAGS \
@@ -423,11 +454,11 @@ while [ ! -f "$D/STOP" ]; do
   done
 
   touch "$D/data/g$gen/SPLIT_GLOBAL" "$D/data/g$gen/GENERALING" "$D/data/g$gen/DONE"
-  cat "$D/data/g$gen.log" | tail -5 | sed 's/^/  /'
+  tail -5 "$D/data/g$gen.log" | sed 's/^/  /'
 
   train_gen "$gen" || exit 1
 
-  if [ ! -f "$D/nets/g$gen/COPY" ] && { [ "$gen" = 1 ] || { [ "$CHECK_EVERY" -gt 0 ] && [ $((gen % CHECK_EVERY)) = 0 ]; }; }; then
+  if [ ! -f "$D/nets/g$gen/COPY" ] && [ "$CHECK_EVERY" -gt 0 ] && [ $((gen % CHECK_EVERY)) = 0 ]; then
     gate_gen "$gen" || echo "  warning: gate_gen g$gen exited non-zero"
   fi
 

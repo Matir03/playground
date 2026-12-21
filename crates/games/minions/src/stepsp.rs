@@ -41,8 +41,9 @@ use crate::bitboard::Bb;
 use crate::cgt::EvMode;
 use crate::game::{Minions, MinionsMove, MinionsState, BID_MAX, BID_MIN, MAX_TURNS};
 use crate::latgen::{
-    init_generaling_match_state, lattice_bid_on_map_cap, parse_necro_mix, pick_ordinal,
-    sample_necro_mix_for_wave, NecroMixRegime,
+    apply_generaling_bid_handicap, init_generaling_match_state, lattice_bid_on_map_cap,
+    parse_necro_mix, pick_best_generaling_bid, pick_ordinal, sample_necro_mix_for_wave,
+    sample_p2w_from_probs, NecroMixRegime,
 };
 use crate::lattice::{
     necro_kill, set_nnue_walk_tl, set_spawn_inherit_tl, ExpandReq, Kind, Lattice, LatticeEval, Need,
@@ -57,7 +58,8 @@ use crate::steps::{
     Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16,
 };
 use crate::tier1::{
-    set_t1_nnue_tl, GeneralingEval, SpecialTurn, T1Params, Tier1, TwoStageConfig,
+    eval_generaling_bid_values, set_t1_nnue_tl, GeneralingEval, SpecialTurn, T1Params, Tier1,
+    TwoStageConfig,
 };
 use crate::turn::{realize, TurnSpec};
 use crate::units::{
@@ -4101,9 +4103,13 @@ pub struct GeneralingMatchConfig {
     pub pairs: usize,
     pub num_boards: u8,
     pub points_to_win: u8,
+    pub mp_probs: Vec<(u8, f64)>,
     pub turn_cap: u16,
     pub spells_wave: u8,
     pub handicap: u16,
+    pub even_bid: bool,
+    pub even_bid_max: i16,
+    pub adv_necro_sel: bool,
     pub random_maps: bool,
     pub water_maps: bool,
     pub threads: usize,
@@ -4117,6 +4123,7 @@ pub struct GeneralingMatchResult {
     pub b_wins: u32,
     pub draws: u32,
     pub total_turns: u64,
+    pub cap_hits: u32,
 }
 
 impl GeneralingMatchResult {
@@ -4150,11 +4157,6 @@ pub fn play_generaling_match(
             let np_ref = &next_pair;
             handles.push(scope.spawn(move || -> Result<GeneralingMatchResult> {
                 let mut acc = GeneralingMatchResult::default();
-                let max_plies = if cfg.turn_cap == 0 {
-                    200u32
-                } else {
-                    u32::from(cfg.turn_cap).saturating_mul(2).saturating_add(8)
-                };
                 loop {
                     let pair_idx = np_ref.fetch_add(1, Relaxed);
                     if pair_idx >= pairs {
@@ -4169,16 +4171,50 @@ pub fn play_generaling_match(
                         0.0
                     };
                     let water_frac = if cfg.water_maps { 1.0 } else { 0.0 };
-                    let start_ms = init_generaling_match_state(
+                    let p2w =
+                        sample_p2w_from_probs(&cfg.mp_probs, cfg.points_to_win, &mut start_rng);
+                    let eff_turn_cap = cfg.turn_cap.saturating_mul(u16::from(p2w));
+                    let init_h = if cfg.even_bid { 0 } else { cfg.handicap };
+                    let mut start_ms = init_generaling_match_state(
                         nb,
-                        cfg.points_to_win,
-                        cfg.turn_cap,
+                        p2w,
+                        eff_turn_cap,
                         cfg.spells_wave,
-                        cfg.handicap,
+                        init_h,
                         rmap_frac,
                         water_frac,
+                        cfg.adv_necro_sel,
                         &mut start_rng,
                     )?;
+                    if cfg.even_bid {
+                        let max_h = (cfg.even_bid_max.max(0) as u16).min(20);
+                        let va = eval_generaling_bid_values(
+                            &start_ms,
+                            max_h,
+                            a.board_eval.as_ref(),
+                            a.gen_eval.as_ref(),
+                            pair_seed ^ 0x6269_6441,
+                        )?;
+                        let vb = eval_generaling_bid_values(
+                            &start_ms,
+                            max_h,
+                            b.board_eval.as_ref(),
+                            b.gen_eval.as_ref(),
+                            pair_seed ^ 0x6269_6442,
+                        )?;
+                        let avg: Vec<f32> = va
+                            .iter()
+                            .zip(vb.iter())
+                            .map(|(&x, &y)| 0.5 * (x + y))
+                            .collect();
+                        let (fair_h, _) = pick_best_generaling_bid(&avg, even_bid_target(0));
+                        apply_generaling_bid_handicap(&mut start_ms, fair_h);
+                    }
+                    let max_plies = if eff_turn_cap == 0 {
+                        200u32
+                    } else {
+                        u32::from(eff_turn_cap).saturating_mul(2).saturating_add(8)
+                    };
 
                     for swap_idx in 0..2u8 {
                         let mut ms = start_ms.clone();
@@ -4209,6 +4245,9 @@ pub fn play_generaling_match(
                                 &ts_cfg,
                             )?;
                             acc.total_turns += 1;
+                        }
+                        if ms.turn_cap > 0 && ms.turn >= ms.turn_cap {
+                            acc.cap_hits = acc.cap_hits.saturating_add(1);
                         }
                         let a_is_side0 = swap_idx == 0;
                         match ms.winner {
@@ -4246,6 +4285,7 @@ pub fn play_generaling_match(
         total.b_wins += r.b_wins;
         total.draws += r.draws;
         total.total_turns += r.total_turns;
+        total.cap_hits += r.cap_hits;
     }
     Ok(total)
 }

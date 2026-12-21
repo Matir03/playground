@@ -21375,7 +21375,7 @@ pub(crate) fn fate_disprove_on() -> bool {
     }
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| {
-        env::var("STEPS_FATE_DISPROVE").is_ok_and(|v| v == "1")
+        env::var("STEPS_FATE_DISPROVE").map_or(true, |v| v != "0")
             && env::var("STEPS_DISPROVE").ok().is_none_or(|v| v != "0")
     })
 }
@@ -22397,7 +22397,7 @@ fn exact_memo_on() -> bool {
         return v;
     }
     static V: OnceLock<bool> = OnceLock::new();
-    let on = *V.get_or_init(|| env::var("STEPS_EXACT_MEMO").is_ok_and(|v| v == "1"));
+    let on = *V.get_or_init(|| env::var("STEPS_EXACT_MEMO").map_or(true, |v| v != "0"));
     if flip_applies("xmemo") {
         return flip_arm() == 1;
     }
@@ -23484,9 +23484,9 @@ pub fn necro_declared(base: &MinionsState, spec: &TurnSpec) -> bool {
 /// `STEPS_DP_REALIZE=1`: complete declarations without the necromancer declared are decided by [`dp_realize`]
 /// (exact there, ~2 us vs ~112 us for the 1000-node search), in the exact search and the fast realizers.
 pub fn dp_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static V: OnceLock<bool> = OnceLock::new();
     DP_TL.with(|c| c.get()).unwrap_or_else(|| {
-        *V.get_or_init(|| std::env::var("STEPS_DP_REALIZE").is_ok_and(|v| v == "1"))
+        *V.get_or_init(|| env::var("STEPS_DP_REALIZE").map_or(true, |v| v != "0"))
     })
 }
 

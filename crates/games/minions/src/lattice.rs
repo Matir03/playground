@@ -25,7 +25,7 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
-use std::env::{self, var as env_var};
+use std::env::var as env_var;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::mem::{align_of, needs_drop, replace, size_of, take, MaybeUninit};
 use std::ops::{Index, IndexMut, Range};
@@ -264,7 +264,7 @@ pub fn evict_level() -> u8 {
         env_var("LATTICE_EVICT")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
+            .unwrap_or(3)
     })
 }
 
@@ -4627,12 +4627,12 @@ fn follow_exclude() -> bool {
     *V.get_or_init(|| std::env::var("LATTICE_FOLLOW_EXCLUDE").map_or(true, |v| v != "0"))
 }
 
-/// Opt-in (`LATTICE_FOLLOW_SPAWN_MRV=1`, default off): in non-canonical `Stage::Spawns` follow
-/// mode with `take_mode`, restrict each step to a single MRV spawn variable to prevent `2^m`
-/// permutation DAG give-ups.
+/// `LATTICE_FOLLOW_SPAWN_MRV` (default ON; `0` to disable): in non-canonical `Stage::Spawns`
+/// follow mode with `take_mode`, restrict each step to a single MRV spawn variable to prevent
+/// `2^m` permutation DAG give-ups.
 fn follow_spawn_mrv() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| env::var("LATTICE_FOLLOW_SPAWN_MRV").is_ok_and(|v| v == "1"))
+    *V.get_or_init(|| env_var("LATTICE_FOLLOW_SPAWN_MRV").map_or(true, |v| v != "0"))
 }
 
 /// One descent in progress: where it is, the `(node, kid)` path from where
@@ -8489,7 +8489,7 @@ pub fn spawn_inherit_on() -> bool {
     if flip_applies("si") {
         return flip_arm() == 1;
     }
-    *V.get_or_init(|| std::env::var("LATTICE_SPAWN_INHERIT").is_ok_and(|v| v == "1"))
+    *V.get_or_init(|| env_var("LATTICE_SPAWN_INHERIT").map_or(true, |v| v != "0"))
 }
 
 thread_local! {
@@ -8607,8 +8607,10 @@ pub enum SinkTrunks {
 fn parse_sink_trunks(val: Option<&str>) -> SinkTrunks {
     match val.map(|v| v.trim()) {
         Some("0") => SinkTrunks::Off,
+        Some("1") => SinkTrunks::All,
+        Some(v) if v.eq_ignore_ascii_case("all") => SinkTrunks::All,
         Some(v) if v.eq_ignore_ascii_case("root") => SinkTrunks::Root,
-        _ => SinkTrunks::All,
+        _ => SinkTrunks::Root,
     }
 }
 
@@ -34960,6 +34962,7 @@ pub(crate) mod tests {
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
     use std::collections::{HashMap, HashSet};
+    use std::env;
     use std::time::Instant;
 
     /// Deterministic pseudo-random logits and values from the node's view.
@@ -43935,7 +43938,7 @@ mod opt4_cpu_lattice_tests {
         assert_eq!(parse_sink_trunks(Some("root")), SinkTrunks::Root);
         assert_eq!(parse_sink_trunks(Some("ROOT")), SinkTrunks::Root);
         assert_eq!(parse_sink_trunks(Some("1")), SinkTrunks::All);
-        assert_eq!(parse_sink_trunks(None), SinkTrunks::All);
+        assert_eq!(parse_sink_trunks(None), SinkTrunks::Root);
 
         let mid = combat_midgame_state(77);
         let dummy_trunk: Trunk = Arc::from(vec![f16::from_f32(1.0); 8]);
