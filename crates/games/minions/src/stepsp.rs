@@ -58,8 +58,8 @@ use crate::steps::{
     Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16,
 };
 use crate::tier1::{
-    eval_generaling_bid_values, set_t1_nnue_tl, GeneralingEval, SpecialTurn, T1Params, Tier1,
-    TwoStageConfig,
+    effective_menu_visits, eval_generaling_bid_values, set_t1_nnue_tl, GeneralingEval, SpecialTurn,
+    T1Params, Tier1, TwoStageConfig,
 };
 use crate::turn::{realize, TurnSpec};
 use crate::units::{
@@ -4228,6 +4228,7 @@ pub fn play_generaling_match(
                                 t1_params: mover.params.clone(),
                                 n1_stage1: mover.n1_stage1,
                                 n1_stage2: mover.n1_stage2,
+                                menu_visits: effective_menu_visits(mover.n1_stage2, None),
                                 inflight: mover.inflight.max(1),
                                 ev_mode: mover.ev_mode,
                                 ply3_ebm: mover.ply3_ebm,

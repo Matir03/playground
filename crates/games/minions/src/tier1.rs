@@ -16768,7 +16768,7 @@ impl Default for TwoStageConfig {
         Self {
             t1_params: T1Params::s_era_default(),
             n1_stage1: 64,
-            n1_stage2: 200,
+            n1_stage2: 400,
             menu_visits: 64,
             menu_max_sinks: 16,
             inflight: 16,
@@ -16797,6 +16797,16 @@ impl Default for TwoStageConfig {
             seed: 1,
         }
     }
+}
+
+/// Scale Stage-1 Ply-1 Money Menu screening visits cleanly with `n1_stage2` when no explicit
+/// `--menu-visits` override is given: `(n1_stage2 / 2).clamp(16, 64)` (`40` at `N1=80`, `64`
+/// at `N1=200/400`), or `override_mv.max(8)` when explicitly configured.
+#[inline]
+pub fn effective_menu_visits(n1_stage2: u32, override_mv: Option<u32>) -> u32 {
+    override_mv
+        .unwrap_or_else(|| (n1_stage2 / 2).clamp(16, 64))
+        .max(8)
 }
 
 /// Harvested `MLG1` record payload (converted to exact binary `MLG1` chunk by `latgen.rs`).
@@ -17243,7 +17253,7 @@ fn build_ply1_money_menu(
     screen_params.pw_alpha = 0.0;
     let mut t1 = Tier1::new(start, screen_params);
     let screen_visits = menu_visits.max(8);
-    let _ = t1.run_inflight(board_eval, screen_visits, 4);
+    let _ = t1.run_inflight(board_eval, screen_visits, 16);
 
     let mut lattice_sink_count = 0usize;
     let mut child_ids: Vec<u32> = t1.nodes[0].children.clone();
@@ -17736,6 +17746,8 @@ struct Stage1Node {
     /// Cached `GenCore` outputs for this node (`v_g1`, per-side `ctx_by_side[0..2][0..B]`, `z_boards`).
     v_g1: f32,
     t1_world_v: f32,
+    /// Memoized deterministic `BoardExact` leaf value when `!cfg.ply3_ebm` (`PLY3_EBM=0`).
+    cached_exact_v: Option<f64>,
     ctx_by_side: [[[f32; GEN_CTX_DIM]; B_MAX]; 2],
     z_boards: [[f32; D_EMB]; B_MAX],
     /// Abstract Ply 3+ state attached to `T1NodeKind::BoardAbstract { abstract_depth }` nodes.
@@ -17759,6 +17771,7 @@ impl Stage1Node {
             rev_cached_cards: VecDeque::new(),
             v_g1: 0.5,
             t1_world_v: -1.0,
+            cached_exact_v: None,
             ctx_by_side: [[[0.0; GEN_CTX_DIM]; B_MAX]; 2],
             z_boards: [[0.0; D_EMB]; B_MAX],
             abs_meta: None,
@@ -18422,6 +18435,33 @@ fn harvest_mlbd_from_stage2_tree(
     }
 }
 
+/// Key `(avail_this_turn, per_board_hand_sizes)` for reusing `pool_h128` across Stage-1 substeps
+/// and into Stage 2 under split-global (`tier1_board.onnx`). Public spell hand sizes (`rscal[44]`,
+/// `rscal[45]`) feed `PosNetArb.stem -> pool_h128` and are NOT stripped by `GLOBAL_RSCAL_IDX`, so
+/// any hand-size change (e.g. `ActivateMetamagic` -> `SpellRevealChance`) invalidates the cache.
+#[inline]
+fn match_pool_h128_cache_key(
+    state: &MatchState,
+    num_boards: usize,
+) -> ([u32; 2], [[u8; 2]; B_MAX]) {
+    let cur_avail = state.techline.map_or_else(
+        || state.boards[0].as_ref().map_or([0, 0], |bd| bd.avail),
+        |tl| tl.avail_this_turn,
+    );
+    let mut hand_sizes = [[0u8; 2]; B_MAX];
+    for b in 0..num_boards.min(B_MAX) {
+        if let Some(ref bd) = state.boards[b] {
+            if bd.spells_enabled {
+                if let Some(ref sp) = bd.spells {
+                    hand_sizes[b][0] = sp.cold.hand_size(0).min(u16::from(u8::MAX)) as u8;
+                    hand_sizes[b][1] = sp.cold.hand_size(1).min(u16::from(u8::MAX)) as u8;
+                }
+            }
+        }
+    }
+    (cur_avail, hand_sizes)
+}
+
 impl Tier1 {
     /// Factored Two-Stage Generaling + Multi-Board Search driver:
     /// - **Stage 1 (Sequential Sub-Commit Loop):** `while state.phase == TurnPhase::Generaling`,
@@ -18580,12 +18620,23 @@ impl Tier1 {
         // STAGE 1: Sequential Sub-Commit Generaling Loop
         // =========================================================================
         let t_stage1 = Instant::now();
+        let can_cache_pools = gen_eval.t1_split_global();
         let mut cached_menus: Option<Vec<Ply1MoneyMenu>> = None;
+        let mut cached_pools_by_side: Option<(
+            ([u32; 2], [[u8; 2]; B_MAX]),
+            [[[f32; POOL_H128_DIM]; B_MAX]; 2],
+        )> = None;
+        let mut fast_path_end_gen_snap: Option<(
+            u16,
+            u8,
+            u8,
+            [[f32; TECH_SLOT_DIM]; MAX_TECHLINE],
+            [f32; GEN_SCAL_DIM],
+        )> = None;
         let mut shared_turn_pool = SharedTurnPool::new();
-        let mut sub_step = 0u32;
+        let mut stage1_ran = false;
 
         while state.phase == TurnPhase::Generaling && state.winner == 0 {
-            sub_step += 1;
             if cfg.greedy_techline {
                 let Some(mv) = select_greedy_techline_move(state) else {
                     break;
@@ -18603,35 +18654,71 @@ impl Tier1 {
                 break;
             }
 
-            // Compute current board pool_h128[0..B] for BOTH absolute sides (0 and 1) FIRST so
-            // BOTH `build_ply1_money_menu` (screened under true `FilmGuard::enter_pair`) AND every
-            // Stage-1 exact leaf receive perspective-matched `film_gb_by_side[side]`!
-            let mut root_step_states_by_side: [Vec<StepState>; 2] =
-                [Vec::with_capacity(num_boards), Vec::with_capacity(num_boards)];
-            for abs_side in 0..2u8 {
-                for b in 0..num_boards {
-                    let alloc = state.m_eff_rem.saturating_sub(state.r_doom_board[b]);
-                    let mut b_prep = state.prepare_board_for_play(b, alloc)?;
-                    b_prep.side = abs_side;
-                    root_step_states_by_side[abs_side as usize].push(StepState::begin(
-                        &b_prep,
-                        cfg.seed ^ ((b as u64) + (u64::from(abs_side) << 8)),
-                    ));
-                }
+            // S3: On B=1 at true substep 0 ONLY (`!stage1_ran && generaling_moves.is_empty()`,
+            // never after `SpellRevealChance`!) when forced `EndGeneraling`, skip
+            // `build_ply1_money_menu` + Stage-1 MCTS and synthesize its exact `Mlg1Sample` in
+            // Stage 2 using the pre-`EndGeneraling` techline state and Stage-2 `stage2_board_v`.
+            if num_boards == 1
+                && !stage1_ran
+                && generaling_moves.is_empty()
+                && legal_root.len() == 1
+                && legal_root[0] == GeneralingMove::EndGeneraling
+            {
+                let tl_pre = state
+                    .techline
+                    .unwrap_or_else(|| TechlineState::from_order(&[]));
+                let roster_pre = state.boards[0].as_ref().expect("board 0 must exist");
+                fast_path_end_gen_snap = Some((
+                    state.turn,
+                    state.num_boards,
+                    state.side,
+                    encode_tech_slots(&tl_pre, state.side, roster_pre),
+                    encode_gen_scal(state, false, 0),
+                ));
+                generaling_moves.push(GeneralingMove::EndGeneraling);
+                state.apply_generaling_move(GeneralingMove::EndGeneraling)?;
+                break;
             }
-            let mut all_ss_refs: Vec<&StepState> = Vec::with_capacity(2 * num_boards);
-            for abs_side in 0..2usize {
-                for ss in &root_step_states_by_side[abs_side] {
-                    all_ss_refs.push(ss);
+
+            // Compute or reuse current board pool_h128[0..B] for BOTH absolute sides (0 and 1):
+            // ONLY cache when `gen_eval.t1_split_global()`, keyed on `(avail_this_turn,
+            // per_board_hand_sizes)` because `rscal[44]`/`rscal[45]` feed `PosNetArb.stem`.
+            let pool_key = match_pool_h128_cache_key(state, num_boards);
+            let pools_by_side = match cached_pools_by_side {
+                Some((k, cached)) if can_cache_pools && k == pool_key => cached,
+                _ => {
+                    let mut root_step_states_by_side: [Vec<StepState>; 2] =
+                        [Vec::with_capacity(num_boards), Vec::with_capacity(num_boards)];
+                    for abs_side in 0..2u8 {
+                        for b in 0..num_boards {
+                            let alloc = state.m_eff_rem.saturating_sub(state.r_doom_board[b]);
+                            let mut b_prep = state.prepare_board_for_play(b, alloc)?;
+                            b_prep.side = abs_side;
+                            root_step_states_by_side[abs_side as usize].push(StepState::begin(
+                                &b_prep,
+                                cfg.seed ^ ((b as u64) + (u64::from(abs_side) << 8)),
+                            ));
+                        }
+                    }
+                    let mut all_ss_refs: Vec<&StepState> = Vec::with_capacity(2 * num_boards);
+                    for abs_side in 0..2usize {
+                        for ss in &root_step_states_by_side[abs_side] {
+                            all_ss_refs.push(ss);
+                        }
+                    }
+                    let all_pools = gen_eval.eval_pool_h128_batch(&all_ss_refs)?;
+                    let mut computed = [[[0.0f32; POOL_H128_DIM]; B_MAX]; 2];
+                    for abs_side in 0..2usize {
+                        for b in 0..num_boards {
+                            computed[abs_side][b] = all_pools[abs_side * num_boards + b];
+                        }
+                    }
+                    if can_cache_pools {
+                        cached_pools_by_side = Some((pool_key, computed));
+                    }
+                    computed
                 }
-            }
-            let all_pools = gen_eval.eval_pool_h128_batch(&all_ss_refs)?;
-            let mut pools_by_side = [[[0.0f32; POOL_H128_DIM]; B_MAX]; 2];
-            for abs_side in 0..2usize {
-                for b in 0..num_boards {
-                    pools_by_side[abs_side][b] = all_pools[abs_side * num_boards + b];
-                }
-            }
+            };
             let pool_h128_arr = pools_by_side[state.side as usize];
             let (hand_b_arr, board_mask_arr) = encode_match_hands_and_mask(state);
             let roster_board = state.boards[0].as_ref().expect("board 0 must exist").clone();
@@ -18826,9 +18913,19 @@ impl Tier1 {
             let min_root_budget = min_sib.saturating_mul(tree[0].children.len() as u32);
             let total_visits = cfg.n1_stage1.max(min_root_budget).max(4);
 
+            let forced_k1_exact = !cfg.ply3_ebm
+                && tree[0].children.len() == 1
+                && matches!(tree[tree[0].children[0]].kind, T1NodeKind::BoardExact);
+            let mut forced_k1_early_stopped = false;
+
             for _visit_i in 0..total_visits {
-                // Early-stop in eval mode when only 1 legal generaling move exists
-                if !cfg.self_play && tree[0].children.len() <= 1 && tree[0].n >= 2 {
+                // S3: Early-stop forced single-move `BoardExact` roots (`k == 1`) after 1 clean
+                // post-creation evaluation (`n >= 2`) when `!cfg.ply3_ebm`: with deterministic
+                // leaf evaluation, `tree[0].multi_ply_q()` at `n == 2` is exact, and `MLG2` has
+                // zero ranking signal on 1 child. Keep full visits when `cfg.ply3_ebm` is enabled
+                // or when the single child is non-`BoardExact`.
+                if forced_k1_exact && tree[0].n >= 2 {
+                    forced_k1_early_stopped = true;
                     break;
                 }
                 let mut path: Vec<usize> = vec![0];
@@ -19113,6 +19210,13 @@ impl Tier1 {
                                 path.push(cur);
                                 continue;
                             }
+                            // S1 (100% bit-exact): when `!cfg.ply3_ebm` (`PLY3_EBM=0`),
+                            // `BoardExact` is a pure deterministic leaf; reuse its memoized value.
+                            if !cfg.ply3_ebm {
+                                if let Some(cached_v) = tree[cur].cached_exact_v {
+                                    break cached_v;
+                                }
+                            }
                             let ctx_pair = tree[cur].ctx_by_side;
                             let zb = tree[cur].z_boards;
                             let st_leaf = tree[cur].state.clone();
@@ -19126,6 +19230,9 @@ impl Tier1 {
                                 cfg,
                             )?;
                             tree[cur].t1_world_v = v as f32;
+                            if !cfg.ply3_ebm {
+                                tree[cur].cached_exact_v = Some(v);
+                            }
                             if cfg.ply3_ebm && gen_eval.has_board_ebm() {
                                 if let Some(meta) = abs_meta_opt {
                                     let mut abs_node = Stage1Node::new(
@@ -19236,23 +19343,32 @@ impl Tier1 {
             if step_masked {
                 explore_masked = true;
             }
-            if sub_step == 1 {
+            if !stage1_ran {
                 stage1_gen_v = tree[0].multi_ply_q() as f32;
+                stage1_ran = true;
             }
 
-            // Record MLG1 root sample & MLG2 sibling group (stripping 1-ply creation sample!)
+            // Record MLG1 root sample & MLG2 sibling group (stripping 1-ply creation sample!).
+            // For deterministic `k == 1` early-stopped roots, stamp `total_visits.max(16)` so
+            // neither `latgen.rs` (`min_t1_visits`) nor Python (`r_g1["visits"] >= t1_min_visits`)
+            // drops exact forced-continuation value targets.
             let local_root_idx = mlg1_samples.len();
             let tl_root = state.techline.unwrap_or_else(|| TechlineState::from_order(&[]));
             let root_t1_world_v = root_children
                 .iter()
                 .filter_map(|&c| (tree[c].t1_world_v >= 0.0).then_some(tree[c].t1_world_v))
                 .fold(-1.0f32, f32::max);
+            let recorded_visits = if forced_k1_early_stopped {
+                total_visits.max(16)
+            } else {
+                tree[0].n
+            };
             mlg1_samples.push(Mlg1Sample {
                 turn: state.turn,
                 num_boards: state.num_boards,
                 abs_depth: 0,
                 hand_is_sample: 0,
-                visits: tree[0].n,
+                visits: recorded_visits,
                 search_q: tree[0].multi_ply_q() as f32,
                 t1_world_v: root_t1_world_v,
                 mover_side: state.side,
@@ -19278,9 +19394,11 @@ impl Tier1 {
             generaling_moves.push(chosen_mv);
             state.apply_generaling_move(chosen_mv)?;
             if state.phase == TurnPhase::SpellRevealChance {
-                // Sample REAL own-deck reveal (zero opp-hand reweighting!) and invalidate Money Menu
+                // Sample REAL own-deck reveal (zero opp-hand reweighting!) and invalidate Money
+                // Menu AND `cached_pools_by_side` (hand-size `rscal[44]`/`rscal[45]` changed).
                 let _ = state.resolve_spell_reveal_random()?;
                 cached_menus = None;
+                cached_pools_by_side = None;
             }
         }
 
@@ -19319,34 +19437,42 @@ impl Tier1 {
             encode_mlgc_record_for_side(state, 1, &roster_board),
         ];
 
-        // Compute final post-generaling pool_h128 + BOTH absolute sides' film_gb (`[side0, side1]`)
-        // so Stage-2 `Tier1` passes `film_side0` to side-0 rows and `film_side1` to side-1 rows!
-        let mut s2_step_states_by_side: [Vec<StepState>; 2] =
-            [Vec::with_capacity(num_boards), Vec::with_capacity(num_boards)];
-        for abs_side in 0..2u8 {
-            for b in 0..num_boards {
-                let alloc = state.m_eff_rem.saturating_sub(state.r_doom_board[b]);
-                let mut b_prep = state.prepare_board_for_play(b, alloc)?;
-                b_prep.side = abs_side;
-                s2_step_states_by_side[abs_side as usize].push(StepState::begin(
-                    &b_prep,
-                    cfg.seed ^ ((b as u64 + 17) + (u64::from(abs_side) << 8)),
-                ));
+        // Compute or reuse final post-generaling pool_h128 + BOTH absolute sides' film_gb
+        // (`[side0, side1]`) so Stage-2 `Tier1` passes `film_side0` to side-0 rows and
+        // `film_side1` to side-1 rows!
+        let s2_pool_key = match_pool_h128_cache_key(state, num_boards);
+        let s2_pools_by_side = match cached_pools_by_side {
+            Some((k, cached)) if can_cache_pools && k == s2_pool_key => cached,
+            _ => {
+                let mut s2_step_states_by_side: [Vec<StepState>; 2] =
+                    [Vec::with_capacity(num_boards), Vec::with_capacity(num_boards)];
+                for abs_side in 0..2u8 {
+                    for b in 0..num_boards {
+                        let alloc = state.m_eff_rem.saturating_sub(state.r_doom_board[b]);
+                        let mut b_prep = state.prepare_board_for_play(b, alloc)?;
+                        b_prep.side = abs_side;
+                        s2_step_states_by_side[abs_side as usize].push(StepState::begin(
+                            &b_prep,
+                            cfg.seed ^ ((b as u64 + 17) + (u64::from(abs_side) << 8)),
+                        ));
+                    }
+                }
+                let mut s2_all_refs: Vec<&StepState> = Vec::with_capacity(2 * num_boards);
+                for abs_side in 0..2usize {
+                    for ss in &s2_step_states_by_side[abs_side] {
+                        s2_all_refs.push(ss);
+                    }
+                }
+                let s2_all_pools = gen_eval.eval_pool_h128_batch(&s2_all_refs)?;
+                let mut computed = [[[0.0f32; POOL_H128_DIM]; B_MAX]; 2];
+                for abs_side in 0..2usize {
+                    for b in 0..num_boards {
+                        computed[abs_side][b] = s2_all_pools[abs_side * num_boards + b];
+                    }
+                }
+                computed
             }
-        }
-        let mut s2_all_refs: Vec<&StepState> = Vec::with_capacity(2 * num_boards);
-        for abs_side in 0..2usize {
-            for ss in &s2_step_states_by_side[abs_side] {
-                s2_all_refs.push(ss);
-            }
-        }
-        let s2_all_pools = gen_eval.eval_pool_h128_batch(&s2_all_refs)?;
-        let mut s2_pools_by_side = [[[0.0f32; POOL_H128_DIM]; B_MAX]; 2];
-        for abs_side in 0..2usize {
-            for b in 0..num_boards {
-                s2_pools_by_side[abs_side][b] = s2_all_pools[abs_side * num_boards + b];
-            }
-        }
+        };
         let s2_pools = s2_pools_by_side[state.side as usize];
         let (s2_hands, s2_mask) = encode_match_hands_and_mask(state);
         let (s2_ctx_by_side, s2_tech_ctx_by_side, _) =
@@ -19401,6 +19527,30 @@ impl Tier1 {
             }
             board_decided_stopped.push(stopped_decided0);
             stage2_board_v = t1.root_value() as f32;
+
+            // S3: Synthesize the exact `Mlg1Sample` for the substep-0 `B == 1` forced-`EndGeneraling`
+            // fast-path using the pre-`EndGeneraling` techline state and Stage-2's exact value &
+            // `pool_h128` so zero forced-continuation `MLG1` targets are dropped.
+            if let Some((fp_turn, fp_nb, fp_side, fp_tech_slots, fp_gen_scal)) =
+                fast_path_end_gen_snap
+            {
+                mlg1_samples.push(Mlg1Sample {
+                    turn: fp_turn,
+                    num_boards: fp_nb,
+                    abs_depth: 0,
+                    hand_is_sample: 0,
+                    visits: cfg.n1_stage1.max(16),
+                    search_q: stage2_board_v,
+                    t1_world_v: stage2_board_v,
+                    mover_side: fp_side,
+                    tech_slots: fp_tech_slots,
+                    gen_scal: fp_gen_scal,
+                    board_mask: s2_mask,
+                    pool_h128: s2_pools,
+                    hand_b: s2_hands,
+                    explore_masked: false,
+                });
+            }
 
             // Harvest MLBD Pareto positives + dominating negatives from Stage-2 root
             harvest_mlbd_from_stage2_tree(
@@ -19748,7 +19898,11 @@ impl Tier1 {
         Ok(TwoStageTurnOut {
             generaling_moves,
             deltas,
-            stage1_gen_v,
+            stage1_gen_v: if stage1_ran {
+                stage1_gen_v
+            } else {
+                stage2_board_v
+            },
             stage2_board_v,
             explore_masked,
             mlg1_samples,
@@ -33818,14 +33972,16 @@ mod w46_wave46_tests {
 
 #[cfg(test)]
 mod generaling_two_stage_tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use std::sync::Mutex;
 
     use anyhow::Result;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
-    use crate::cgt::EvMode;
-    use super::fallback_pass_actions;
+    use crate::cgt::{EvMode, D_EMB};
+    use super::{fallback_pass_actions, match_pool_h128_cache_key, max_possible_completion_refunds};
     use crate::game::{MinionsMove, MinionsState, MAX_TURNS};
     use crate::latgen::init_generaling_match_state;
     use crate::units::NECRO_BASIC;
@@ -33839,7 +33995,9 @@ mod generaling_two_stage_tests {
     use crate::multiboard::{BoardDelta, MatchState, TurnPhase, B_MAX};
     use crate::spells::{NUM_SPELLS, RSPELL_CHANNELS};
     use crate::steps::StepState;
-    use crate::techline::{GeneralingMove, TechlineConfig, TechlineState, MAX_TECHLINE};
+    use crate::techline::{
+        GeneralingMove, SpecialTech, TechlineConfig, TechlineState, MAX_TECHLINE,
+    };
     use crate::tier1::{
         build_abstract_meta_from_post_states, build_ply1_money_menu, eval_stage1_board_exact_leaf,
         mean_centered_energy_priors, plan_stage2_multiboard_budgets,
@@ -34370,12 +34528,28 @@ mod generaling_two_stage_tests {
             assert_eq!(out.deltas.len(), 1);
             assert!(!out.mlg1_samples.is_empty());
             assert!(!out.mlg2_samples.is_empty());
-            assert!(out.mlg1_samples[0].visits >= 16);
+            let mut sib_counts: HashMap<usize, usize> = HashMap::new();
             for s2 in &out.mlg2_samples {
-                if s2.local_root_idx == 0 {
-                    assert!(s2.visits >= 4, "self-play root sibling must have >= 4 visits");
+                *sib_counts.entry(s2.local_root_idx).or_insert(0) += 1;
+            }
+            let mut saw_branching = false;
+            for (idx, s1) in out.mlg1_samples.iter().enumerate() {
+                assert!(s1.search_q.is_finite());
+                assert!(
+                    s1.visits >= 16,
+                    "every MLG1 root (including forced k==1 with ply3_ebm=true) must keep visits >= 16, got {}",
+                    s1.visits
+                );
+                if sib_counts.get(&idx).copied().unwrap_or(0) > 1 {
+                    saw_branching = true;
+                    for s2 in &out.mlg2_samples {
+                        if s2.local_root_idx == idx {
+                            assert!(s2.visits >= 4, "self-play root sibling must have >= 4 visits");
+                        }
+                    }
                 }
             }
+            assert!(saw_branching, "expected at least one k>=2 branching generaling root");
             assert_eq!(ms.side, 1);
             assert_eq!(ms.phase, TurnPhase::Generaling);
         }
@@ -34555,6 +34729,558 @@ mod generaling_two_stage_tests {
         assert_ne!(
             b0_after_s1.necros[1], NECRO_BASIC,
             "Side 1 must choose an advanced Necromancer on board reset"
+        );
+    }
+
+    #[test]
+    fn generaling_s1_board_exact_leaf_memoization_bit_exact() {
+        struct CountingGenEval {
+            inner: DummyGenEval,
+            eval_val_calls: AtomicUsize,
+            pool_calls: AtomicUsize,
+        }
+        impl GeneralingEval for CountingGenEval {
+            fn t1_split_global(&self) -> bool {
+                self.inner.t1_split_global()
+            }
+            fn has_gen_core(&self) -> bool {
+                self.inner.has_gen_core()
+            }
+            fn has_board_ebm(&self) -> bool {
+                false
+            }
+            fn set_active_ctx(&self, ctx: Option<[f32; GEN_CTX_DIM]>) {
+                self.inner.set_active_ctx(ctx);
+            }
+            fn set_active_ctx_pair(&self, pair: Option<[[f32; GEN_CTX_DIM]; 2]>) {
+                self.inner.set_active_ctx_pair(pair);
+            }
+            fn eval_pool_h128_batch(&self, states: &[&StepState]) -> Result<Vec<[f32; POOL_H128_DIM]>> {
+                self.pool_calls.fetch_add(1, Relaxed);
+                self.inner.eval_pool_h128_batch(states)
+            }
+            fn eval_values_with_ctx(
+                &self,
+                states: &[&StepState],
+                ctx_128: &[[f32; GEN_CTX_DIM]],
+            ) -> Result<Vec<f32>> {
+                self.eval_val_calls.fetch_add(1, Relaxed);
+                self.inner.eval_values_with_ctx(states, ctx_128)
+            }
+            fn eval_techline_ctx(
+                &self,
+                tech_slots: &[[f32; TECH_SLOT_DIM]; MAX_TECHLINE],
+                gen_scal: &[f32; GEN_SCAL_DIM],
+            ) -> Result<[f32; D_EMB]> {
+                self.inner.eval_techline_ctx(tech_slots, gen_scal)
+            }
+            fn eval_gen_core_batch(
+                &self,
+                groups: &[GenCoreGroupIn],
+                grp: &[i32],
+                cand_delta: &[[f32; CAND_DELTA_DIM]],
+            ) -> Result<GenCoreOut> {
+                self.inner.eval_gen_core_batch(groups, grp, cand_delta)
+            }
+            fn eval_board_ebm_batch(
+                &self,
+                props: &[BoardPropIn],
+                evals: &[BoardEbmEvalIn],
+            ) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)> {
+                self.inner.eval_board_ebm_batch(props, evals)
+            }
+        }
+
+        // 1. Direct bit-exact check: repeated calls to `eval_stage1_board_exact_leaf` on a
+        //    BoardExact state produce bit-identical `f64` values, so memoizing on `Stage1Node`
+        //    is 100% bit-exact when `!cfg.ply3_ebm`.
+        let mut rng = ChaCha8Rng::seed_from_u64(0x5151_1234);
+        let ms0 = init_generaling_match_state(1, 1, 20, 6, 3, 0.0, 0.0, true, &mut rng).unwrap();
+        let board_eval = DummyBoardEval;
+        let gen_eval = CountingGenEval {
+            inner: DummyGenEval { enable_ebm: false },
+            eval_val_calls: AtomicUsize::new(0),
+            pool_calls: AtomicUsize::new(0),
+        };
+        let cfg = TwoStageConfig {
+            n1_stage1: 64,
+            n1_stage2: 16,
+            menu_visits: 16,
+            menu_max_sinks: 8,
+            inflight: 4,
+            ply3_ebm: false,
+            self_play: true,
+            gen_min_sib_visits: 4,
+            seed: 0x5151_5678,
+            ..TwoStageConfig::default()
+        };
+        let roster_board = ms0.boards[0].as_ref().unwrap().clone();
+        let m_eff_max = ms0
+            .m_eff_rem
+            .saturating_add(max_possible_completion_refunds(&ms0));
+        let menu = build_ply1_money_menu(
+            &ms0,
+            0,
+            m_eff_max,
+            &board_eval,
+            &cfg.t1_params,
+            cfg.seed,
+            cfg.menu_visits,
+            cfg.menu_max_sinks,
+            None,
+        )
+        .unwrap();
+        let mut st_exact = ms0.clone();
+        if let Some(ref mut tl) = st_exact.techline {
+            tl.credits_left = 0;
+        }
+        st_exact
+            .apply_generaling_move(GeneralingMove::EndGeneraling)
+            .unwrap();
+        let ctx_pair = [[[0.0f32; GEN_CTX_DIM]; B_MAX]; 2];
+        let zb = [[0.0f32; D_EMB]; B_MAX];
+        let (v_uncached_1, abs1) = eval_stage1_board_exact_leaf(
+            &st_exact,
+            &[menu.clone()],
+            &ctx_pair,
+            &zb,
+            &roster_board,
+            &gen_eval,
+            &cfg,
+        )
+        .unwrap();
+        let (v_uncached_2, abs2) = eval_stage1_board_exact_leaf(
+            &st_exact,
+            &[menu],
+            &ctx_pair,
+            &zb,
+            &roster_board,
+            &gen_eval,
+            &cfg,
+        )
+        .unwrap();
+        assert!(abs1.is_none() && abs2.is_none());
+        assert_eq!(v_uncached_1.to_bits(), v_uncached_2.to_bits());
+
+        // 2. End-to-end Stage-1 run with `n1_stage1 = 64` and `!ply3_ebm`:
+        //    Each `BoardExact` leaf is evaluated ONCE (not 64x!), and `eval_val_calls` stays
+        //    far below `n1_stage1` (<= number of distinct BoardExact leaves created).
+        gen_eval.eval_val_calls.store(0, Relaxed);
+        let mut ms_run = ms0;
+        let out = Tier1::run_two_stage(&mut ms_run, &board_eval, &gen_eval, &cfg).unwrap();
+        let calls = gen_eval.eval_val_calls.load(Relaxed);
+        let total_stage1_visits: u32 = out.mlg1_samples.iter().map(|s| s.visits).sum();
+        assert!(
+            total_stage1_visits >= 64,
+            "expected >= 64 Stage-1 visits, got {total_stage1_visits}"
+        );
+        assert!(
+            calls < (total_stage1_visits as usize) / 2,
+            "S1 memoization must avoid re-evaluating BoardExact leaves on revisits \
+             (eval_val_calls={calls}, total_stage1_visits={total_stage1_visits})"
+        );
+        for s1 in &out.mlg1_samples {
+            assert!(s1.search_q.is_finite() && s1.visits >= 1);
+        }
+    }
+
+    #[test]
+    fn generaling_s3_forced_k1_early_stop_and_pool_h128_reuse() {
+        struct PoolCountingEval {
+            inner: DummyGenEval,
+            pool_calls: AtomicUsize,
+            gen_core_calls: AtomicUsize,
+        }
+        impl GeneralingEval for PoolCountingEval {
+            fn t1_split_global(&self) -> bool {
+                self.inner.t1_split_global()
+            }
+            fn has_gen_core(&self) -> bool {
+                self.inner.has_gen_core()
+            }
+            fn has_board_ebm(&self) -> bool {
+                false
+            }
+            fn set_active_ctx(&self, ctx: Option<[f32; GEN_CTX_DIM]>) {
+                self.inner.set_active_ctx(ctx);
+            }
+            fn set_active_ctx_pair(&self, pair: Option<[[f32; GEN_CTX_DIM]; 2]>) {
+                self.inner.set_active_ctx_pair(pair);
+            }
+            fn eval_pool_h128_batch(&self, states: &[&StepState]) -> Result<Vec<[f32; POOL_H128_DIM]>> {
+                self.pool_calls.fetch_add(1, Relaxed);
+                self.inner.eval_pool_h128_batch(states)
+            }
+            fn eval_values_with_ctx(
+                &self,
+                states: &[&StepState],
+                ctx_128: &[[f32; GEN_CTX_DIM]],
+            ) -> Result<Vec<f32>> {
+                self.inner.eval_values_with_ctx(states, ctx_128)
+            }
+            fn eval_techline_ctx(
+                &self,
+                tech_slots: &[[f32; TECH_SLOT_DIM]; MAX_TECHLINE],
+                gen_scal: &[f32; GEN_SCAL_DIM],
+            ) -> Result<[f32; D_EMB]> {
+                self.inner.eval_techline_ctx(tech_slots, gen_scal)
+            }
+            fn eval_gen_core_batch(
+                &self,
+                groups: &[GenCoreGroupIn],
+                grp: &[i32],
+                cand_delta: &[[f32; CAND_DELTA_DIM]],
+            ) -> Result<GenCoreOut> {
+                self.gen_core_calls.fetch_add(1, Relaxed);
+                self.inner.eval_gen_core_batch(groups, grp, cand_delta)
+            }
+            fn eval_board_ebm_batch(
+                &self,
+                props: &[BoardPropIn],
+                evals: &[BoardEbmEvalIn],
+            ) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)> {
+                self.inner.eval_board_ebm_batch(props, evals)
+            }
+        }
+
+        // Case A: Substep 0 is forced `EndGeneraling` on B=1 (0 credits, 0 money) -> skips
+        // `build_ply1_money_menu` + Stage-1 MCTS cleanly and produces valid finite stage1_gen_v.
+        let mut rng = ChaCha8Rng::seed_from_u64(0x5353_0001);
+        let mut ms = init_generaling_match_state(1, 1, 20, 6, 3, 0.0, 0.0, true, &mut rng).unwrap();
+        ms.money[0] = 0;
+        ms.m_eff_rem = 0;
+        if let Some(ref mut tl) = ms.techline {
+            tl.credits_left = 0;
+        }
+        assert_eq!(
+            ms.legal_generaling_moves(),
+            vec![GeneralingMove::EndGeneraling]
+        );
+        let board_eval = DummyBoardEval;
+        let gen_eval = PoolCountingEval {
+            inner: DummyGenEval { enable_ebm: false },
+            pool_calls: AtomicUsize::new(0),
+            gen_core_calls: AtomicUsize::new(0),
+        };
+        let cfg = TwoStageConfig {
+            n1_stage1: 64,
+            n1_stage2: 16,
+            menu_visits: 16,
+            menu_max_sinks: 8,
+            inflight: 4,
+            ply3_ebm: false,
+            self_play: true,
+            seed: 0x5353_0002,
+            ..TwoStageConfig::default()
+        };
+        let out = Tier1::run_two_stage(&mut ms, &board_eval, &gen_eval, &cfg).unwrap();
+        assert_eq!(out.generaling_moves, vec![GeneralingMove::EndGeneraling]);
+        assert!(out.stage1_gen_v.is_finite());
+        assert_eq!(
+            out.stage1_gen_v.to_bits(),
+            out.stage2_board_v.to_bits(),
+            "forced EndGeneraling substep 0 skips Stage-1 and mirrors stage2_board_v"
+        );
+        // Only Stage-2 calls GenCore once (2 groups for side 0/1) — zero Stage-1 GenCore calls!
+        assert_eq!(gen_eval.gen_core_calls.load(Relaxed), 1);
+        // Synthesized Stage-2 MLG1 record preserves the substep-0 forced-EndGeneraling target
+        // with `visits >= 16` so neither Rust nor Python drops it!
+        assert_eq!(
+            out.mlg1_samples.len(),
+            1,
+            "substep-0 forced EndGeneraling fast-path must synthesize 1 MLG1 sample"
+        );
+        let fp_s1 = &out.mlg1_samples[0];
+        assert_eq!(fp_s1.visits, cfg.n1_stage1.max(16));
+        assert!(fp_s1.visits >= 16);
+        assert_eq!(fp_s1.search_q.to_bits(), out.stage2_board_v.to_bits());
+        assert_eq!(fp_s1.t1_world_v.to_bits(), out.stage2_board_v.to_bits());
+
+        // Case B: Non-forced turn with a trailing forced `k == 1` `EndGeneraling` substep (money=3
+        // so `BuyExtraCredit` is illegal after spending the 1 free credit) -> trailing `k == 1`
+        // `BoardExact` early-stops at `n == 2` (child has 1 visit) while stamping
+        // `visits == total_visits >= 16` on `Mlg1Sample` so neither Rust nor Python drops it, and
+        // `pool_h128` is reused across Stage-1 sub-steps & into Stage-2 whenever `(avail,
+        // hand_sizes)` is unchanged.
+        let mut ms2 =
+            init_generaling_match_state(1, 1, 20, 6, 3, 0.0, 0.0, true, &mut rng).unwrap();
+        ms2.money[0] = 3;
+        ms2.m_eff_rem = 3;
+        let gen_eval2 = PoolCountingEval {
+            inner: DummyGenEval { enable_ebm: false },
+            pool_calls: AtomicUsize::new(0),
+            gen_core_calls: AtomicUsize::new(0),
+        };
+        let out2 = Tier1::run_two_stage(&mut ms2, &board_eval, &gen_eval2, &cfg).unwrap();
+        assert!(!out2.mlg1_samples.is_empty());
+        for s1 in &out2.mlg1_samples {
+            assert!(s1.search_q.is_finite() && !s1.search_q.is_nan());
+            assert!(
+                s1.visits >= 16,
+                "every emitted MLG1 sample (including forced k==1) must have visits >= 16, got {}",
+                s1.visits
+            );
+        }
+        // Any forced k==1 `EndGeneraling` (`BoardExact`) root recorded in `mlg1_samples`
+        // early-stopped at 1 child visit while stamping `visits == total_visits` (>= 16) on
+        // `Mlg1Sample`! Non-`BoardExact` k==1 substeps (e.g. forced March/Tech) keep full visits.
+        let mut kids_by_root: HashMap<usize, Vec<u32>> = HashMap::new();
+        for s2 in &out2.mlg2_samples {
+            kids_by_root
+                .entry(s2.local_root_idx)
+                .or_default()
+                .push(s2.visits);
+        }
+        let mut saw_k1_end_gen = false;
+        for (idx, s1) in out2.mlg1_samples.iter().enumerate() {
+            let kid_vs = kids_by_root.get(&idx).map_or(&[][..], Vec::as_slice);
+            if kid_vs.len() == 1 && out2.generaling_moves.get(idx) == Some(&GeneralingMove::EndGeneraling) {
+                saw_k1_end_gen = true;
+                assert_eq!(
+                    kid_vs[0], 1,
+                    "forced k==1 BoardExact substep (!ply3_ebm) must early-stop after 1 child visit"
+                );
+                assert_eq!(
+                    s1.visits,
+                    cfg.n1_stage1.max(16),
+                    "forced k==1 MLG1 sample must stamp full total_visits >= 16, got {}",
+                    s1.visits
+                );
+            }
+        }
+        assert!(
+            saw_k1_end_gen,
+            "expected a trailing forced k==1 EndGeneraling substep in Case B"
+        );
+        // Without an `avail` or hand-size change, Stage-1 sub-steps + Stage-2 reuse the initial
+        // pool_h128 (plus at most 1 extra call per `avail` change + 1 in MLBD harvest).
+        assert!(
+            gen_eval2.pool_calls.load(Relaxed) <= out2.generaling_moves.len() + 2,
+            "pool_h128 calls should stay bounded by avail changes + MLBD harvest"
+        );
+
+        // Case C: With `ply3_ebm = true`, trailing `k == 1` `EndGeneraling` keeps full visits
+        // (does NOT early-stop).
+        let mut ms3 =
+            init_generaling_match_state(1, 1, 20, 6, 3, 0.0, 0.0, true, &mut rng).unwrap();
+        ms3.money[0] = 3;
+        ms3.m_eff_rem = 3;
+        let gen_eval3 = PoolCountingEval {
+            inner: DummyGenEval { enable_ebm: true },
+            pool_calls: AtomicUsize::new(0),
+            gen_core_calls: AtomicUsize::new(0),
+        };
+        let cfg_ebm = TwoStageConfig {
+            ply3_ebm: true,
+            n1_stage1: 24,
+            ..cfg.clone()
+        };
+        let out3 = Tier1::run_two_stage(&mut ms3, &board_eval, &gen_eval3, &cfg_ebm).unwrap();
+        let mut kids_by_root3: HashMap<usize, Vec<u32>> = HashMap::new();
+        for s2 in &out3.mlg2_samples {
+            kids_by_root3
+                .entry(s2.local_root_idx)
+                .or_default()
+                .push(s2.visits);
+        }
+        let mut saw_k1_end_gen_ebm = false;
+        for (idx, s1) in out3.mlg1_samples.iter().enumerate() {
+            let kid_vs = kids_by_root3.get(&idx).map_or(&[][..], Vec::as_slice);
+            if kid_vs.len() == 1 && out3.generaling_moves.get(idx) == Some(&GeneralingMove::EndGeneraling) {
+                saw_k1_end_gen_ebm = true;
+                assert!(
+                    kid_vs[0] >= 16,
+                    "ply3_ebm=true must keep full visits on k==1 roots, got child visits={}",
+                    kid_vs[0]
+                );
+                assert!(s1.visits >= 16);
+            }
+        }
+        assert!(
+            saw_k1_end_gen_ebm,
+            "expected a trailing forced k==1 EndGeneraling substep in Case C"
+        );
+    }
+
+    #[test]
+    fn generaling_pool_h128_cache_invalidates_on_hand_size_spell_reveal_and_non_split_global() {
+        struct HandTrackingPoolEval {
+            inner: DummyGenEval,
+            split_global: bool,
+            pool_calls: AtomicUsize,
+        }
+        impl GeneralingEval for HandTrackingPoolEval {
+            fn t1_split_global(&self) -> bool {
+                self.split_global
+            }
+            fn has_gen_core(&self) -> bool {
+                self.inner.has_gen_core()
+            }
+            fn has_board_ebm(&self) -> bool {
+                false
+            }
+            fn set_active_ctx(&self, ctx: Option<[f32; GEN_CTX_DIM]>) {
+                self.inner.set_active_ctx(ctx);
+            }
+            fn set_active_ctx_pair(&self, pair: Option<[[f32; GEN_CTX_DIM]; 2]>) {
+                self.inner.set_active_ctx_pair(pair);
+            }
+            fn eval_pool_h128_batch(&self, states: &[&StepState]) -> Result<Vec<[f32; POOL_H128_DIM]>> {
+                self.pool_calls.fetch_add(1, Relaxed);
+                let mut out = self.inner.eval_pool_h128_batch(states)?;
+                for (st, pool) in states.iter().zip(out.iter_mut()) {
+                    // Encode live mover hand size into pool[10] (mirroring rscal[45] -> stem).
+                    let my_h = st
+                        .base
+                        .state
+                        .observable_spell_view()
+                        .map_or(0.0f32, |obs| f32::from(obs.my_hand_size()));
+                    pool[10] = my_h;
+                }
+                Ok(out)
+            }
+            fn eval_values_with_ctx(
+                &self,
+                states: &[&StepState],
+                ctx_128: &[[f32; GEN_CTX_DIM]],
+            ) -> Result<Vec<f32>> {
+                self.inner.eval_values_with_ctx(states, ctx_128)
+            }
+            fn eval_techline_ctx(
+                &self,
+                tech_slots: &[[f32; TECH_SLOT_DIM]; MAX_TECHLINE],
+                gen_scal: &[f32; GEN_SCAL_DIM],
+            ) -> Result<[f32; D_EMB]> {
+                self.inner.eval_techline_ctx(tech_slots, gen_scal)
+            }
+            fn eval_gen_core_batch(
+                &self,
+                groups: &[GenCoreGroupIn],
+                grp: &[i32],
+                cand_delta: &[[f32; CAND_DELTA_DIM]],
+            ) -> Result<GenCoreOut> {
+                self.inner.eval_gen_core_batch(groups, grp, cand_delta)
+            }
+            fn eval_board_ebm_batch(
+                &self,
+                props: &[BoardPropIn],
+                evals: &[BoardEbmEvalIn],
+            ) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)> {
+                self.inner.eval_board_ebm_batch(props, evals)
+            }
+        }
+
+        // Setup a B=1 state whose ONLY legal generaling move is `ActivateMetamagic` (triggers
+        // `SpellRevealChance`, adding +1 card to board 0's hand while `avail_this_turn` stays
+        // unchanged), followed by forced `EndGeneraling`.
+        let mut rng = ChaCha8Rng::seed_from_u64(0xB100_0001);
+        let mut ms = init_generaling_match_state(1, 1, 20, 6, 3, 0.0, 0.0, true, &mut rng).unwrap();
+        ms.money[0] = 0;
+        ms.m_eff_rem = 0;
+        if let Some(ref mut tl) = ms.techline {
+            tl.march_frontier[0] = tl.len;
+            for i in 0..(tl.len as usize) {
+                tl.credits[0][i] = 2;
+            }
+            tl.special_owned[0] |= SpecialTech::Metamagic.bit();
+            tl.credits_left = 1;
+        }
+        assert_eq!(
+            ms.legal_generaling_moves(),
+            vec![GeneralingMove::ActivateMetamagic]
+        );
+        let key_before = match_pool_h128_cache_key(&ms, 1);
+        let hand_before = key_before.1[0][0];
+
+        // Verify `match_pool_h128_cache_key` directly invalidates on hand-size change alone.
+        let mut ms_probe = ms.clone();
+        ms_probe
+            .apply_generaling_move(GeneralingMove::ActivateMetamagic)
+            .unwrap();
+        assert_eq!(ms_probe.phase, TurnPhase::SpellRevealChance);
+        let _ = ms_probe.resolve_spell_reveal_random().unwrap();
+        let key_after = match_pool_h128_cache_key(&ms_probe, 1);
+        assert_eq!(
+            key_before.0, key_after.0,
+            "Metamagic does not change avail_this_turn"
+        );
+        assert_eq!(
+            key_after.1[0][0],
+            hand_before + 1,
+            "Metamagic SpellRevealChance adds +1 card to mover hand"
+        );
+        assert_ne!(
+            key_before, key_after,
+            "pool_h128 cache key must change when board hand size changes"
+        );
+
+        let board_eval = DummyBoardEval;
+        let gen_eval = HandTrackingPoolEval {
+            inner: DummyGenEval { enable_ebm: false },
+            split_global: true,
+            pool_calls: AtomicUsize::new(0),
+        };
+        let cfg = TwoStageConfig {
+            n1_stage1: 24,
+            n1_stage2: 16,
+            menu_visits: 16,
+            menu_max_sinks: 8,
+            inflight: 4,
+            ply3_ebm: false,
+            self_play: true,
+            seed: 0xB100_0002,
+            ..TwoStageConfig::default()
+        };
+        let out = Tier1::run_two_stage(&mut ms, &board_eval, &gen_eval, &cfg).unwrap();
+        assert_eq!(
+            out.generaling_moves,
+            vec![
+                GeneralingMove::ActivateMetamagic,
+                GeneralingMove::EndGeneraling
+            ]
+        );
+        // Both substeps emit MLG1 samples (post-Metamagic EndGeneraling did NOT hit substep-0
+        // fast-path!), and substep 1 sees the refreshed post-reveal `pool_h128[0][10] == hand_before + 1`!
+        assert_eq!(out.mlg1_samples.len(), 2);
+        assert_eq!(
+            out.mlg1_samples[0].pool_h128[0][10],
+            f32::from(hand_before),
+            "substep 0 MLG1 must reflect pre-Metamagic hand size"
+        );
+        assert_eq!(
+            out.mlg1_samples[1].pool_h128[0][10],
+            f32::from(hand_before + 1),
+            "post-SpellRevealChance substep 1 MLG1 must recompute pool_h128 with new hand size"
+        );
+        assert!(out.mlg1_samples[0].visits >= 16 && out.mlg1_samples[1].visits >= 16);
+        assert!(
+            gen_eval.pool_calls.load(Relaxed) >= 2,
+            "SpellRevealChance must invalidate cached_pools_by_side and force recomputation"
+        );
+        for bd in &out.mlbd_samples {
+            assert_eq!(
+                bd.pool_h128[10],
+                f32::from(hand_before + 1),
+                "Stage-2 MLBD must use refreshed post-Metamagic pool_h128"
+            );
+        }
+
+        // Also verify `!t1_split_global()` NEVER caches `pool_h128` across substeps or Stage 2.
+        let mut ms_ns =
+            init_generaling_match_state(1, 1, 20, 6, 3, 0.0, 0.0, true, &mut rng).unwrap();
+        let gen_eval_ns = HandTrackingPoolEval {
+            inner: DummyGenEval { enable_ebm: false },
+            split_global: false,
+            pool_calls: AtomicUsize::new(0),
+        };
+        let out_ns = Tier1::run_two_stage(&mut ms_ns, &board_eval, &gen_eval_ns, &cfg).unwrap();
+        // Every Stage-1 substep + Stage 2 must recompute `eval_pool_h128_batch` fresh.
+        let expected_min_calls = out_ns.mlg1_samples.len() + 1;
+        assert!(
+            gen_eval_ns.pool_calls.load(Relaxed) >= expected_min_calls,
+            "!t1_split_global() must never cache pool_h128: calls={} < expected_min={}",
+            gen_eval_ns.pool_calls.load(Relaxed),
+            expected_min_calls
         );
     }
 }

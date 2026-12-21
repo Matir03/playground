@@ -2920,7 +2920,8 @@ fn should_stop_t1_bucket_align(cur_n1: usize, next_n1: usize, buckets: &[usize])
 
 /// Bucket-aligned tier-2 popping (`LATTICE_T2_BUCKET_ALIGN`, default `1`): stop popping
 /// when already `>= 85%` of a hot T2 CUDA-graph bucket (`b192`/`b224`/`b256`/`b384`) and the
-/// next job would overflow into a larger bucket.
+/// next job would overflow into a larger bucket, OR whenever adding `next` would overflow past
+/// the largest available T2 bucket (preventing multi-replay monster overflow batches).
 fn t2_bucket_align_on() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| env_var("LATTICE_T2_BUCKET_ALIGN").map_or(true, |v| v != "0"))
@@ -2937,12 +2938,22 @@ fn should_stop_t2_bucket_align(
     if buckets.is_empty() {
         return false;
     }
+    // Never overflow past the largest T2 bucket once we already hold at least one job:
+    // if no bucket fits `(cur + next)`, stop popping immediately instead of returning `false`
+    // and draining the entire queue into 512..2047-row / 65k..524k-kid overflow batches.
+    if (cur_rows > 0 || cur_kids > 0)
+        && !buckets
+            .iter()
+            .any(|&(r, k)| cur_rows + next_rows <= r && cur_kids + next_kids <= k)
+    {
+        return true;
+    }
     let Some(&(br, bk)) = buckets
         .iter()
         .filter(|&&(r, k)| cur_rows <= r && cur_kids <= k)
         .min_by_key(|&&(r, k)| t2_bucket_cost(r, k))
     else {
-        return false;
+        return true;
     };
     let min_snap = if buckets.iter().any(|&(r, _)| r >= 192) {
         192
@@ -29235,6 +29246,57 @@ mod tests {
         assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 0, true, 0, 0));
         assert_eq!(popped.len(), 1);
         assert_eq!(popped[0].batch.n2(), 58);
+    }
+
+    #[test]
+    fn t2_bucket_align_stops_before_max_bucket_overflow() {
+        // Production split-global T2 buckets capped at (256, 16384).
+        let buckets = [
+            (32, 2048),
+            (64, 4096),
+            (128, 8192),
+            (192, 8192),
+            (256, 16384),
+        ];
+        // Even below 85% of max bucket (180 < 217.6), adding 100 rows exceeds max 256 -> MUST stop!
+        assert!(should_stop_t2_bucket_align(180, 9_000, 100, 4_000, &buckets));
+        // Kid overflow past max 16384 -> MUST stop!
+        assert!(should_stop_t2_bucket_align(100, 10_000, 80, 8_000, &buckets));
+        // Already past max bucket (single huge job) -> MUST stop before draining queue!
+        assert!(should_stop_t2_bucket_align(300, 18_000, 16, 512, &buckets));
+        // Still fits inside max bucket (240 <= 256, 14000 <= 16384) -> allowed!
+        assert!(!should_stop_t2_bucket_align(160, 9_000, 80, 5_000, &buckets));
+        // First job alone (cur == (0, 0)) is never blocked (no starvation).
+        assert!(!should_stop_t2_bucket_align(0, 0, 300, 20_000, &buckets));
+
+        // End-to-end queue test: 6 jobs of (90 rows, 5000 kids) must NOT drain into a 540-row
+        // monster batch; each pop stops at 2 jobs (180 rows, 10000 kids <= (256, 16384)).
+        let q = Arc::new(Queue::default());
+        q.sessions.store(2, Relaxed);
+        let _ = q.t2_buckets.set(buckets.to_vec());
+        let mk_t2 = |rows: usize, kids: usize| {
+            let mut b = Batch::default();
+            b.kids_len.resize(rows, (kids / rows) as u32);
+            b.kids_flat.resize(kids, 0);
+            b
+        };
+        let _s: Vec<_> = (0..6)
+            .map(|_| enqueue_on(&q, mk_t2(90, 5000), Outs::default()))
+            .collect();
+        let mut popped = Vec::new();
+        for wave in 0..3 {
+            assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 256, 0, true, 0, 0));
+            let rows: usize = popped.iter().map(|j| j.batch.n2()).sum();
+            let kids: usize = popped.iter().map(|j| j.batch.total_kids()).sum();
+            assert_eq!(
+                popped.len(),
+                2,
+                "wave {wave}: expected 2 jobs (180 rows), got {} ({rows} rows, {kids} kids)",
+                popped.len()
+            );
+            assert!(rows <= 256 && kids <= 16384);
+            finish_batch_on_queue(&q, 0);
+        }
     }
 
     #[test]

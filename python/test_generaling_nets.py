@@ -2186,6 +2186,150 @@ class TestGeneralingNets(unittest.TestCase):
             self.assertEqual(m2["opt_schedule"], "warm_cosine")
             self.assertEqual(m2["bn_stats_crc"], bn_crc_seed)
 
+    def test_14_mixed_full_and_gen_only_aux_data(self):
+        """Mixed `[full_dir, gen_only_dir]` training: `gen_only_dir` has ONLY `gen_t1/gen_t2/board_ebm`
+        + `GEN_ONLY_DATA` (zero `t1/t2/t1e`) and MUST load cleanly with `.gctx` sidecars on `full_dir`,
+        never dilute board targets, scale `GenCore`/`BoardEbm` batch sizes for larger `genaux` volume,
+        and handle `fixed_holdout` energy min_visits fallback cleanly."""
+        import glob as _glob
+        import json
+        import struct
+        import subprocess
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        fh_dir = os.path.join(repo_root, "data/models/minions/board10_spells/fixed_holdout")
+        if not os.path.isdir(fh_dir):
+            self.skipTest("board10_spells/fixed_holdout not present")
+
+        def _make_gen_chunks(target_dir, n_g1, gid_offset, seed):
+            rng = np.random.default_rng(seed)
+            gids = np.arange(gid_offset, gid_offset + n_g1, dtype=np.uint64)
+            r1 = np.zeros(n_g1, dtype=GN.MLG1_DTYPE)
+            r1["game_id"] = gids
+            r1["num_boards"] = 1
+            r1["visits"] = 32
+            r1["search_q"] = rng.uniform(0.2, 0.8, size=n_g1).astype(np.float32)
+            r1["outcome"] = rng.choice([-1.0, 0.0, 1.0], size=n_g1).astype(np.float32)
+            r1["t1_world_v"] = rng.uniform(0.2, 0.8, size=n_g1).astype(np.float32)
+            r1["tech_slots"] = rng.uniform(-1.0, 1.0, size=(n_g1, GN.MAX_TECHLINE, GN.TECH_SLOT_DIM)).astype(np.float32)
+            r1["gen_scal"] = rng.uniform(-1.0, 1.0, size=(n_g1, GN.GEN_SCAL_DIM)).astype(np.float32)
+            r1["board_mask"][:, 0] = 1.0
+            r1["pool_h128"] = rng.uniform(0.0, 1.0, size=(n_g1, GN.B_MAX, 256)).astype(np.float32)
+            r1["hand_b"] = rng.integers(0, 3, size=(n_g1, GN.B_MAX, L.SPELL_CHANNELS, L.NUM_SPELLS), dtype=np.uint8)
+            GN.write_gen_chunk(os.path.join(target_dir, "gen_t1", "chunk_000000.bin"), GN.MLG1_MAGIC, r1)
+
+            # 2 MLG2 siblings per MLG1 root
+            r2 = np.zeros(n_g1 * 2, dtype=GN.MLG2_DTYPE)
+            r2["game_id"] = np.repeat(gids, 2)
+            r2["root_id"] = np.repeat(np.arange(n_g1, dtype=np.uint32), 2)
+            r2["visits"] = rng.integers(4, 24, size=n_g1 * 2).astype(np.uint32)
+            r2["multi_ply_q"] = rng.uniform(0.2, 0.8, size=n_g1 * 2).astype(np.float32)
+            r2["cand_delta"] = rng.uniform(-1.0, 1.0, size=(n_g1 * 2, GN.CAND_DELTA_DIM)).astype(np.float32)
+            GN.write_gen_chunk(os.path.join(target_dir, "gen_t2", "chunk_000000.bin"), GN.MLG2_MAGIC, r2)
+
+            # 3 MLBD rows per MLG1 root
+            n_bd = n_g1 * 3
+            rbd = np.zeros(n_bd, dtype=GN.MLBD_DTYPE)
+            rbd["game_id"] = np.repeat(gids, 3)
+            rbd["regime_c"] = rng.integers(0, GN.NUM_REGIMES, size=n_bd, dtype=np.uint8)
+            rbd["is_pos"] = (np.arange(n_bd) % 2).astype(np.uint8)
+            rbd["visits"] = rng.integers(1, 16, size=n_bd).astype(np.uint32)
+            rbd["m_b_adj"] = rng.integers(0, 12, size=n_bd, dtype=np.uint16)
+            rbd["inc_me"] = rng.integers(0, 8, size=n_bd, dtype=np.uint16)
+            rbd["reb_opp"] = rng.integers(0, 6, size=n_bd, dtype=np.uint16)
+            rbd["m_eff_rem"] = rng.integers(4, 20, size=n_bd, dtype=np.uint16)
+            rbd["q_sink"] = rng.uniform(0.2, 0.8, size=n_bd).astype(np.float32)
+            rbd["pool_h128"] = rng.uniform(0.0, 1.0, size=(n_bd, 256)).astype(np.float32)
+            rbd["hand_b"] = rng.integers(0, 3, size=(n_bd, L.SPELL_CHANNELS, L.NUM_SPELLS), dtype=np.uint8)
+            rbd["tech_ctx"] = rng.uniform(-1.0, 1.0, size=(n_bd, GN.D_EMB)).astype(np.float32)
+            rbd["next_pool_h128"] = rng.uniform(0.0, 1.0, size=(n_bd, 256)).astype(np.float32)
+            rbd["next_hand_b"] = rng.integers(0, 3, size=(n_bd, L.SPELL_CHANNELS, L.NUM_SPELLS), dtype=np.uint8)
+            GN.write_gen_chunk(os.path.join(target_dir, "board_ebm", "chunk_000000.bin"), GN.MLBD_MAGIC, rbd)
+
+        def _attach_gctx(dir_path, sub, bin_path):
+            with open(bin_path, "rb") as f:
+                mg, _ver, cnt, rec_b = struct.unpack("<4sIII", f.read(16))
+            if sub == "t1e":
+                mm = np.memmap(bin_path, dtype=np.uint8, mode="r", offset=16, shape=(cnt, rec_b))
+                n_gc = int((mm[:, 0] == 0).sum())
+            else:
+                n_gc = int(cnt)
+            gc = np.zeros(n_gc, dtype=GN.MLGC_DTYPE)
+            GN.write_gen_chunk(bin_path[:-4] + ".gctx", GN.MLGC_MAGIC, gc)
+
+        with tempfile.TemporaryDirectory(prefix="mixed_gen_only_aux_") as td:
+            full_dir = os.path.join(td, "g1")
+            aux_dir = os.path.join(td, "g1_genaux")
+            os.makedirs(full_dir, exist_ok=True)
+            os.makedirs(aux_dir, exist_ok=True)
+
+            for sub in ("t1", "t2", "t1e"):
+                os.makedirs(os.path.join(full_dir, sub), exist_ok=True)
+                bins = sorted(_glob.glob(os.path.join(fh_dir, sub, "chunk_*.bin")))
+                self.assertTrue(len(bins) > 0, f"missing {sub} chunk in {fh_dir}")
+                stem = os.path.basename(bins[0])[:-4]
+                for src_p in sorted(_glob.glob(os.path.join(fh_dir, sub, stem + ".*"))):
+                    os.symlink(src_p, os.path.join(full_dir, sub, os.path.basename(src_p)))
+                _attach_gctx(full_dir, sub, os.path.join(full_dir, sub, stem + ".bin"))
+
+            _make_gen_chunks(full_dir, n_g1=40, gid_offset=1000, seed=1401)
+            # gen_only_dir has 10x more generaling records and ZERO t1/t2/t1e subdirs!
+            _make_gen_chunks(aux_dir, n_g1=400, gid_offset=50000, seed=1402)
+            with open(os.path.join(aux_dir, "GEN_ONLY_DATA"), "wb") as f:
+                f.write(b"")
+
+            # Verify read_gctx_for_chunks and select_energy_dirs handle mixed [full_dir, aux_dir] cleanly
+            self.assertIsNotNone(GN.read_gctx_for_chunks([full_dir, aux_dir], "t1"))
+            self.assertIsNotNone(GN.read_gctx_for_chunks([full_dir, aux_dir], "t2"))
+            e_sel, _ = L.select_energy_dirs([full_dir, aux_dir], max_gens=1)
+            self.assertEqual(e_sel, [full_dir], "gen_only_dir must never displace full_dir from energy_max_gens")
+
+            t0, net1, trunk, t2, _ = _build_tiny_spell_models(seed=1414)
+            bundle = GN.GeneralingBundle(ch_t2=int(t2.ch), trunk_ch=int(net1.ch), spell_enc_init=t2.spell_enc)
+            seed_dir = os.path.join(td, "seed")
+            out_dir = os.path.join(td, "out")
+            GN.export_split_global_checkpoint(t0, trunk, t2, bundle, seed_dir, pos_value=False, fp16_io=True)
+            bn_crc_seed = L._bn_stats_crc(net1, t2, t0, bundle)
+
+            env = dict(os.environ)
+            env["CUDA_VISIBLE_DEVICES"] = ""
+            env["MINIONS_N"] = "10"
+            cmd = [
+                sys.executable,
+                os.path.join(repo_root, "python/minions_lattice_learner.py"),
+                "--data", full_dir, aux_dir,
+                "--fixed-holdout-dir", full_dir,
+                "--arb-roster", "--spells-enabled", "--t1-split-global", "--generaling",
+                "--t0", os.path.join(seed_dir, "t0.pt"),
+                "--t1", os.path.join(seed_dir, "net.pt"), "--t1-arch", "pos:128x2",
+                "--init", os.path.join(seed_dir, "t2.pt"), "--arch", "48x2",
+                "--gen-init", os.path.join(seed_dir, "gen.pt"),
+                "--out", out_dir,
+                # Small board batch (base g_bs_base=16) + 1320 MLBD / 440 MLG1 rows forces genaux scaling
+                "--epochs", "0.04", "--batch", "32", "--t1-batch", "16", "--energy-batch", "4",
+                "--energy-min-group-visits", "150",
+                "--skip-holdout-before", "--min-prior-share", "0.0", "--seed", "14",
+            ]
+            cp = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            self.assertEqual(cp.returncode, 0, f"mixed full+genaux CLI failed:\nSTDOUT:\n{cp.stdout}\nSTDERR:\n{cp.stderr}")
+            self.assertIn("MLGC v1 .gctx sidecars loaded:", cp.stdout)
+            self.assertIn("gen_batches (scaled to", cp.stdout)
+            with open(os.path.join(out_dir, "meta.json")) as f:
+                meta = json.load(f)
+            self.assertTrue(meta["gctx_enabled"])
+            self.assertEqual(meta["generaling_files"]["mlg1_files"], 2)
+            self.assertEqual(meta["generaling_files"]["mlg2_files"], 2)
+            self.assertEqual(meta["generaling_files"]["mlbd_files"], 2)
+            # Scaled batches must exceed tiny base (16 / 4 / 16) to visit genaux volume!
+            plan = meta["gen_batch_plan"]
+            self.assertGreater(plan["mlg1"], 16, f"expected scaled mlg1 batch > 16, got {plan}")
+            self.assertGreater(plan["mlg2_groups"], 4, f"expected scaled mlg2_groups > 4, got {plan}")
+            self.assertGreater(plan["mlbd"], 16, f"expected scaled mlbd batch > 16, got {plan}")
+            self.assertEqual(meta["bn_stats_crc"], bn_crc_seed)
+            self.assertIn("gen_t1_mse", meta["holdout"])
+            self.assertIn("gen_t2_energy", meta["holdout"])
+            self.assertIn("ebm_cdf", meta["holdout"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

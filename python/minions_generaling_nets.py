@@ -4556,6 +4556,13 @@ def run_split_global_rl_train(
             if f_t1_gctx is not None:
                 f_t1_gctx = f_t1_gctx.subset(m1)
         es_f, _, f_keep_e_g = L.ArbESet.from_dirs([fdir], f_bank, dev, min_visits=args.energy_min_group_visits, n_scalars=ns)
+        if len(f_keep_e_g) > 0 and es_f.n == 0 and args.energy_min_group_visits > 0:
+            print(
+                f"[fixed_holdout] energy_min_group_visits={args.energy_min_group_visits} kept 0/{len(f_keep_e_g)} groups; "
+                f"evaluating fixed_holdout energy with min_visits=0",
+                flush=True,
+            )
+            es_f, _, f_keep_e_g = L.ArbESet.from_dirs([fdir], f_bank, dev, min_visits=0, n_scalars=ns)
         f_e_gctx_raw = read_gctx_for_chunks([fdir], "t1e", expected_n=len(f_keep_e_g)) if len(f_keep_e_g) else None
         f_e_gctx = f_e_gctx_raw.subset(f_keep_e_g) if f_e_gctx_raw is not None else None
         f_bank.to_device(dev)
@@ -4806,6 +4813,43 @@ def run_split_global_rl_train(
                         wavg_state[k_].mul_(d_).add_(p_.detach().float(), alpha=1.0 - d_)
 
     # --- 5. Main Joint Split-Global + Generaling RL Training Loop ---
+    # Scale GenCore & BoardEbm batch sizes (and substeps if needed) proportionally to
+    # `args.epochs * len(stream) / steps` so adding 2-3x `g*_genaux` generaling-only auxiliary
+    # data visits the full target epoch share without starving or slowing down board steps.
+    g_bs_base = min(max(int(args.batch) // 2, 16), 256)
+    g2_bs_base = max(g_bs_base // 4, 4)
+    gen_batch_plan = {
+        "mlg1": 0, "mlg1_sub": 0,
+        "mlg2_groups": 0, "mlg2_sub": 0,
+        "mlbd": 0, "mlbd_sub": 0,
+    }
+    if train_generaling and has_gen_data and steps > 0:
+        def _plan_gen_stream(n_items, base_bs, max_bs, max_sub=4):
+            if n_items <= 0:
+                return 0, 0
+            want = max(base_bs, int(math.ceil(max(float(args.epochs), 1e-6) * n_items / max(steps, 1))))
+            if want <= max_bs:
+                return min(want, n_items), 1
+            sub = min(max_sub, max(1, int(math.ceil(want / max_bs))))
+            per_sub = min(max_bs, n_items, max(1, int(math.ceil(want / sub))))
+            return per_sub, sub
+
+        g1_bs, g1_sub = _plan_gen_stream(len(tr_g1_idx), g_bs_base, 2048, max_sub=4)
+        g2_bs, g2_sub = _plan_gen_stream(len(g2_groups_tr), g2_bs_base, 1024, max_sub=4)
+        bd_bs, bd_sub = _plan_gen_stream(len(tr_bd_idx), g_bs_base, 4096, max_sub=4)
+        gen_batch_plan = {
+            "mlg1": int(g1_bs), "mlg1_sub": int(g1_sub),
+            "mlg2_groups": int(g2_bs), "mlg2_sub": int(g2_sub),
+            "mlbd": int(bd_bs), "mlbd_sub": int(bd_sub),
+        }
+        print(
+            f"gen_batches (scaled to {steps} steps x epochs={args.epochs}): "
+            f"mlg1={g1_bs}x{g1_sub} (tr={len(tr_g1_idx)}), "
+            f"mlg2_grp={g2_bs}x{g2_sub} (tr={len(g2_groups_tr)}), "
+            f"mlbd={bd_bs}x{bd_sub} (tr={len(tr_bd_idx)})",
+            flush=True,
+        )
+
     t_train = time.time()
     for step in range(steps):
         if args.freeze_bn:
@@ -4909,94 +4953,109 @@ def run_split_global_rl_train(
         # D. Joint Generaling Engine 1 + Engine 2 losses (`MLG1` / `MLG2` / `MLBD`)
         l_gen = None
         if train_generaling and has_gen_data:
-            g_bs = min(max(int(args.batch) // 2, 16), 256)
-            if len(tr_g1_idx) > 0:
-                sel = rng_np.choice(tr_g1_idx, size=min(g_bs, len(tr_g1_idx)), replace=len(tr_g1_idx) < g_bs)
-                sub = r_g1[sel]
-                ts = torch.from_numpy(np.ascontiguousarray(sub["tech_slots"])).to(dev)
-                gs = torch.from_numpy(np.ascontiguousarray(sub["gen_scal"])).to(dev)
-                bm = torch.from_numpy(np.ascontiguousarray(sub["board_mask"])).to(dev)
-                ph = torch.from_numpy(np.ascontiguousarray(sub["pool_h128"])).to(dev)
-                hb = torch.from_numpy(np.ascontiguousarray(sub["hand_b"])).to(dev)
-                sq = torch.from_numpy(np.ascontiguousarray(sub["search_q"])).to(dev)
-                oc = torch.from_numpy(np.ascontiguousarray(sub["outcome"])).to(dev)
-                tw = torch.from_numpy(np.ascontiguousarray(sub["t1_world_v"])).to(dev)
-                tctx = gen_bundle.techline_enc(ts, gs)
-                zb = gen_bundle.board_sum(ph.reshape(-1, 256), hb.reshape(-1, L.SPELL_CHANNELS, L.NUM_SPELLS)).reshape(-1, B_MAX, D_EMB)
-                zu = gen_bundle.board_agg(zb, bm)
-                _, v_g1 = gen_bundle.gen_t1(tctx, zu, gs)
-                l_g1 = (v_g1 - sq).pow(2).mean()
-                if bool((tw >= 0.0).any()):
-                    m_tw = tw >= 0.0
-                    l_g1 = l_g1 + 0.5 * (v_g1[m_tw] - tw[m_tw]).pow(2).mean()
-                if bool((oc >= 0.0).any()):
-                    m_oc = oc >= 0.0
-                    l_g1 = l_g1 + 0.25 * (v_g1[m_oc] - oc[m_oc]).pow(2).mean()
-                act_zb = zb[bm > 0.5]
-                l_vic = vicreg_loss(act_zb) if len(act_zb) >= 4 else (v_g1.sum() * 0.0)
-                l_gen = (l_g1 + 0.1 * l_vic) if l_gen is None else (l_gen + l_g1 + 0.1 * l_vic)
+            g1_bs = gen_batch_plan["mlg1"]
+            g1_sub = gen_batch_plan["mlg1_sub"]
+            if len(tr_g1_idx) > 0 and g1_bs > 0 and g1_sub > 0:
+                l_g1_tot = None
+                for _ in range(g1_sub):
+                    sel = rng_np.choice(tr_g1_idx, size=min(g1_bs, len(tr_g1_idx)), replace=len(tr_g1_idx) < g1_bs)
+                    sub = r_g1[sel]
+                    ts = torch.from_numpy(np.ascontiguousarray(sub["tech_slots"])).to(dev)
+                    gs = torch.from_numpy(np.ascontiguousarray(sub["gen_scal"])).to(dev)
+                    bm = torch.from_numpy(np.ascontiguousarray(sub["board_mask"])).to(dev)
+                    ph = torch.from_numpy(np.ascontiguousarray(sub["pool_h128"])).to(dev)
+                    hb = torch.from_numpy(np.ascontiguousarray(sub["hand_b"])).to(dev)
+                    sq = torch.from_numpy(np.ascontiguousarray(sub["search_q"])).to(dev)
+                    oc = torch.from_numpy(np.ascontiguousarray(sub["outcome"])).to(dev)
+                    tw = torch.from_numpy(np.ascontiguousarray(sub["t1_world_v"])).to(dev)
+                    tctx = gen_bundle.techline_enc(ts, gs)
+                    zb = gen_bundle.board_sum(ph.reshape(-1, 256), hb.reshape(-1, L.SPELL_CHANNELS, L.NUM_SPELLS)).reshape(-1, B_MAX, D_EMB)
+                    zu = gen_bundle.board_agg(zb, bm)
+                    _, v_g1 = gen_bundle.gen_t1(tctx, zu, gs)
+                    l_g1 = (v_g1 - sq).pow(2).mean()
+                    if bool((tw >= 0.0).any()):
+                        m_tw = tw >= 0.0
+                        l_g1 = l_g1 + 0.5 * (v_g1[m_tw] - tw[m_tw]).pow(2).mean()
+                    if bool((oc >= 0.0).any()):
+                        m_oc = oc >= 0.0
+                        l_g1 = l_g1 + 0.25 * (v_g1[m_oc] - oc[m_oc]).pow(2).mean()
+                    act_zb = zb[bm > 0.5]
+                    l_vic = vicreg_loss(act_zb) if len(act_zb) >= 4 else (v_g1.sum() * 0.0)
+                    l_part = (l_g1 + 0.1 * l_vic) / float(g1_sub)
+                    l_g1_tot = l_part if l_g1_tot is None else (l_g1_tot + l_part)
+                l_gen = l_g1_tot if l_gen is None else (l_gen + l_g1_tot)
 
-            if len(g2_groups_tr) > 0:
-                ng_b = min(max(g_bs // 4, 4), len(g2_groups_tr))
-                g_sel = rng_np.choice(len(g2_groups_tr), size=ng_b, replace=False)
-                root_ids = [g2_groups_tr[int(i)][0] for i in g_sel]
-                sub_r = r_g1[root_ids]
-                ts_r = torch.from_numpy(np.ascontiguousarray(sub_r["tech_slots"])).to(dev)
-                gs_r = torch.from_numpy(np.ascontiguousarray(sub_r["gen_scal"])).to(dev)
-                bm_r = torch.from_numpy(np.ascontiguousarray(sub_r["board_mask"])).to(dev)
-                ph_r = torch.from_numpy(np.ascontiguousarray(sub_r["pool_h128"])).to(dev)
-                hb_r = torch.from_numpy(np.ascontiguousarray(sub_r["hand_b"])).to(dev)
-                tctx_r = gen_bundle.techline_enc(ts_r, gs_r)
-                zb_r = gen_bundle.board_sum(ph_r.reshape(-1, 256), hb_r.reshape(-1, L.SPELL_CHANNELS, L.NUM_SPELLS)).reshape(-1, B_MAX, D_EMB)
-                zu_r = gen_bundle.board_agg(zb_r, bm_r)
-                gh_r, _ = gen_bundle.gen_t1(tctx_r, zu_r, gs_r)
-                cd_l, grp_l, q_l, v_l = [], [], [], []
-                for loc_g, gi in enumerate(g_sel):
-                    c_idx = g2_groups_tr[int(gi)][1]
-                    sub_c = r_g2[c_idx]
-                    cd_l.append(sub_c["cand_delta"])
-                    grp_l.append(np.full(len(c_idx), loc_g, dtype=np.int64))
-                    q_l.append(sub_c["multi_ply_q"])
-                    v_l.append(sub_c["visits"])
-                cd_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(cd_l, axis=0))).to(dev)
-                grp_t = torch.from_numpy(np.concatenate(grp_l, axis=0)).to(dev)
-                q_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(q_l, axis=0))).to(dev)
-                v_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(v_l, axis=0))).to(dev)
-                eg, vg2 = gen_bundle.gen_t2(gh_r, grp_t, cd_t)
-                l_g2 = gen_energy_loss(eg, grp_t, q_t, v_t, var_l2=gen_e_var_l2, wf_min_visits=gen_wf_min_v) + (vg2 - q_t).pow(2).mean()
-                l_gen = l_g2 if l_gen is None else (l_gen + l_g2)
+            g2_bs = gen_batch_plan["mlg2_groups"]
+            g2_sub = gen_batch_plan["mlg2_sub"]
+            if len(g2_groups_tr) > 0 and g2_bs > 0 and g2_sub > 0:
+                l_g2_tot = None
+                ng_b = min(g2_bs, len(g2_groups_tr))
+                for _ in range(g2_sub):
+                    g_sel = rng_np.choice(len(g2_groups_tr), size=ng_b, replace=False)
+                    root_ids = [g2_groups_tr[int(i)][0] for i in g_sel]
+                    sub_r = r_g1[root_ids]
+                    ts_r = torch.from_numpy(np.ascontiguousarray(sub_r["tech_slots"])).to(dev)
+                    gs_r = torch.from_numpy(np.ascontiguousarray(sub_r["gen_scal"])).to(dev)
+                    bm_r = torch.from_numpy(np.ascontiguousarray(sub_r["board_mask"])).to(dev)
+                    ph_r = torch.from_numpy(np.ascontiguousarray(sub_r["pool_h128"])).to(dev)
+                    hb_r = torch.from_numpy(np.ascontiguousarray(sub_r["hand_b"])).to(dev)
+                    tctx_r = gen_bundle.techline_enc(ts_r, gs_r)
+                    zb_r = gen_bundle.board_sum(ph_r.reshape(-1, 256), hb_r.reshape(-1, L.SPELL_CHANNELS, L.NUM_SPELLS)).reshape(-1, B_MAX, D_EMB)
+                    zu_r = gen_bundle.board_agg(zb_r, bm_r)
+                    gh_r, _ = gen_bundle.gen_t1(tctx_r, zu_r, gs_r)
+                    cd_l, grp_l, q_l, v_l = [], [], [], []
+                    for loc_g, gi in enumerate(g_sel):
+                        c_idx = g2_groups_tr[int(gi)][1]
+                        sub_c = r_g2[c_idx]
+                        cd_l.append(sub_c["cand_delta"])
+                        grp_l.append(np.full(len(c_idx), loc_g, dtype=np.int64))
+                        q_l.append(sub_c["multi_ply_q"])
+                        v_l.append(sub_c["visits"])
+                    cd_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(cd_l, axis=0))).to(dev)
+                    grp_t = torch.from_numpy(np.concatenate(grp_l, axis=0)).to(dev)
+                    q_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(q_l, axis=0))).to(dev)
+                    v_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(v_l, axis=0))).to(dev)
+                    eg, vg2 = gen_bundle.gen_t2(gh_r, grp_t, cd_t)
+                    l_g2 = (gen_energy_loss(eg, grp_t, q_t, v_t, var_l2=gen_e_var_l2, wf_min_visits=gen_wf_min_v) + (vg2 - q_t).pow(2).mean()) / float(g2_sub)
+                    l_g2_tot = l_g2 if l_g2_tot is None else (l_g2_tot + l_g2)
+                l_gen = l_g2_tot if l_gen is None else (l_gen + l_g2_tot)
 
-            if len(tr_bd_idx) > 0:
-                sel_b = rng_np.choice(tr_bd_idx, size=min(g_bs, len(tr_bd_idx)), replace=len(tr_bd_idx) < g_bs)
-                sub_b = r_bd[sel_b]
-                ph_b = torch.from_numpy(np.ascontiguousarray(sub_b["pool_h128"])).to(dev)
-                hb_b = torch.from_numpy(np.ascontiguousarray(sub_b["hand_b"])).to(dev)
-                tc_b = torch.from_numpy(np.ascontiguousarray(sub_b["tech_ctx"])).to(dev)
-                nph_b = torch.from_numpy(np.ascontiguousarray(sub_b["next_pool_h128"])).to(dev)
-                nhb_b = torch.from_numpy(np.ascontiguousarray(sub_b["next_hand_b"])).to(dev)
-                reg_c = torch.from_numpy(sub_b["regime_c"].astype(np.int64)).to(dev)
-                is_pos = torch.from_numpy(sub_b["is_pos"].astype(np.float32)).to(dev)
-                vis_b = torch.from_numpy(sub_b["visits"].astype(np.float32)).to(dev)
-                m_adj = torch.from_numpy(sub_b["m_b_adj"].astype(np.int64)).to(dev)
-                inc_b = torch.from_numpy(sub_b["inc_me"].astype(np.int64)).to(dev)
-                reb_b = torch.from_numpy(sub_b["reb_opp"].astype(np.int64)).to(dev)
-                m_rem = torch.from_numpy(sub_b["m_eff_rem"].astype(np.float32)).to(dev).unsqueeze(-1)
-                zb_e = gen_bundle.board_sum(ph_b, hb_b)
-                with torch.no_grad():
-                    zb_next_tgt = gen_bundle.board_sum(nph_b, nhb_b)
-                e_vec = torch.stack([m_adj.float() * 0.1, inc_b.float() * 0.1, reb_b.float() * 0.1], dim=-1)
-                c_oh = F.one_hot(reg_c.clamp(0, NUM_REGIMES - 1), num_classes=NUM_REGIMES).float()
-                lf, z_next_p = gen_bundle.board_ebm(zb_e.detach(), tc_b, e_vec, c_oh)
-                l_cdf = pareto_cdf_loss(lf, is_pos, vis_b)
-                l_zn = z_next_loss(z_next_p, zb_next_tgt, mask=is_pos) if bool((is_pos > 0.5).any()) else (lf.sum() * 0.0)
-                pos_m = is_pos > 0.5
-                if bool(pos_m.any()):
-                    lc, lm, li, lr_ = gen_bundle.board_prop(zb_e.detach()[pos_m], tc_b[pos_m], m_rem[pos_m])
-                    l_prop = proposal_fkl_loss(lc, lm, li, lr_, reg_c[pos_m], m_adj[pos_m], inc_b[pos_m], reb_b[pos_m], weights=vis_b[pos_m])
-                else:
-                    l_prop = lf.sum() * 0.0
-                l_ebm = l_cdf + l_zn + l_prop
-                l_gen = l_ebm if l_gen is None else (l_gen + l_ebm)
+            bd_bs = gen_batch_plan["mlbd"]
+            bd_sub = gen_batch_plan["mlbd_sub"]
+            if len(tr_bd_idx) > 0 and bd_bs > 0 and bd_sub > 0:
+                l_ebm_tot = None
+                for _ in range(bd_sub):
+                    sel_b = rng_np.choice(tr_bd_idx, size=min(bd_bs, len(tr_bd_idx)), replace=len(tr_bd_idx) < bd_bs)
+                    sub_b = r_bd[sel_b]
+                    ph_b = torch.from_numpy(np.ascontiguousarray(sub_b["pool_h128"])).to(dev)
+                    hb_b = torch.from_numpy(np.ascontiguousarray(sub_b["hand_b"])).to(dev)
+                    tc_b = torch.from_numpy(np.ascontiguousarray(sub_b["tech_ctx"])).to(dev)
+                    nph_b = torch.from_numpy(np.ascontiguousarray(sub_b["next_pool_h128"])).to(dev)
+                    nhb_b = torch.from_numpy(np.ascontiguousarray(sub_b["next_hand_b"])).to(dev)
+                    reg_c = torch.from_numpy(sub_b["regime_c"].astype(np.int64)).to(dev)
+                    is_pos = torch.from_numpy(sub_b["is_pos"].astype(np.float32)).to(dev)
+                    vis_b = torch.from_numpy(sub_b["visits"].astype(np.float32)).to(dev)
+                    m_adj = torch.from_numpy(sub_b["m_b_adj"].astype(np.int64)).to(dev)
+                    inc_b = torch.from_numpy(sub_b["inc_me"].astype(np.int64)).to(dev)
+                    reb_b = torch.from_numpy(sub_b["reb_opp"].astype(np.int64)).to(dev)
+                    m_rem = torch.from_numpy(sub_b["m_eff_rem"].astype(np.float32)).to(dev).unsqueeze(-1)
+                    zb_e = gen_bundle.board_sum(ph_b, hb_b)
+                    with torch.no_grad():
+                        zb_next_tgt = gen_bundle.board_sum(nph_b, nhb_b)
+                    e_vec = torch.stack([m_adj.float() * 0.1, inc_b.float() * 0.1, reb_b.float() * 0.1], dim=-1)
+                    c_oh = F.one_hot(reg_c.clamp(0, NUM_REGIMES - 1), num_classes=NUM_REGIMES).float()
+                    lf, z_next_p = gen_bundle.board_ebm(zb_e.detach(), tc_b, e_vec, c_oh)
+                    l_cdf = pareto_cdf_loss(lf, is_pos, vis_b)
+                    l_zn = z_next_loss(z_next_p, zb_next_tgt, mask=is_pos) if bool((is_pos > 0.5).any()) else (lf.sum() * 0.0)
+                    pos_m = is_pos > 0.5
+                    if bool(pos_m.any()):
+                        lc, lm, li, lr_ = gen_bundle.board_prop(zb_e.detach()[pos_m], tc_b[pos_m], m_rem[pos_m])
+                        l_prop = proposal_fkl_loss(lc, lm, li, lr_, reg_c[pos_m], m_adj[pos_m], inc_b[pos_m], reb_b[pos_m], weights=vis_b[pos_m])
+                    else:
+                        l_prop = lf.sum() * 0.0
+                    l_ebm = (l_cdf + l_zn + l_prop) / float(bd_sub)
+                    l_ebm_tot = l_ebm if l_ebm_tot is None else (l_ebm_tot + l_ebm)
+                l_gen = l_ebm_tot if l_gen is None else (l_gen + l_ebm_tot)
 
             if l_gen is not None:
                 lg_val = float(l_gen.detach().item())
@@ -5178,6 +5237,7 @@ def run_split_global_rl_train(
         "records": int(ds.n) if ds is not None else 0,
         "t1_records": int(len(r1)),
         "generaling_files": gen_files_info,
+        "gen_batch_plan": gen_batch_plan,
         "holdout_before": base,
         "holdout": final,
         "fixed_holdout_before": fixed_base,

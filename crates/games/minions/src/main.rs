@@ -2487,6 +2487,15 @@ struct LatticeGenArgs {
     /// collection (`rooted_q`, mirroring `Stage::CardSettlement` exclusion; default `false`).
     #[arg(long, default_value_t = false)]
     rooted_exclude_ed: bool,
+    /// Generaling-only fast auxiliary harvest (`--generaling --gen-only-data`): skip `t1/`, `t2/`,
+    /// `t1e/` and the entire Rooted T2 phase, emit only `gen_t1/` (`MLG1`), `gen_t2/` (`MLG2`),
+    /// `board_ebm/` (`MLBD`) + `GEN_ONLY_DATA` marker, and stop on `MLG1 >= target_t1`.
+    #[arg(long, default_value_t = false)]
+    gen_only_data: bool,
+    /// Optional override for Stage-1 Ply-1 Money Menu screening visits (`TwoStageConfig::menu_visits`;
+    /// default scales cleanly with `n1` via `(n1 / 2).clamp(16, 64)`).
+    #[arg(long)]
+    menu_visits: Option<u32>,
     #[command(flatten)]
     gen_cli: GeneralingCliArgs,
 }
@@ -3392,6 +3401,8 @@ fn resolve_lattice_gen_config(lg: &LatticeGenArgs) -> Result<(GenConfig, usize)>
         rooted_exclude_ed: lg.rooted_exclude_ed,
         end_dur_mutant: spells_on && lg.end_dur_mutant,
         generaling: lg.gen_cli.generaling,
+        gen_only_data: lg.gen_only_data,
+        menu_visits: lg.menu_visits,
         num_boards: lg.gen_cli.num_boards,
         ev_mode,
         split_global: lg.gen_cli.split_global,
@@ -6884,7 +6895,7 @@ mod tests {
         };
         assert_eq!(lg_def.turn_cap, None);
         let (cfg_def, _) = resolve_lattice_gen_config(&lg_def).unwrap();
-        assert_eq!(cfg_def.turn_cap, 80);
+        assert_eq!(cfg_def.turn_cap, 120);
 
         for cap in [0u16, 40, 50] {
             let cap_s = cap.to_string();
@@ -7560,7 +7571,10 @@ mod tests {
         assert!(cg_s);
         assert_eq!(cfg.workers, 20);
         assert_eq!(cfg.games, 5);
-        assert_eq!(cfg.turn_cap, 80);
+        assert_eq!(cfg.n1, 400);
+        assert_eq!(cfg.turn_cap, 120);
+        assert!(!cfg.gen_only_data);
+        assert_eq!(cfg.menu_visits, None);
         assert_eq!(cfg.mp_probs, vec![(1, 0.75), (2, 0.20), (3, 0.05)]);
         assert!(cfg.adv_necro_sel);
         assert_eq!(cfg.open_even_bid_frac, 1.0);
@@ -7727,6 +7741,9 @@ mod tests {
             "0.0",
             "--t1-ed-to-t2",
             "false",
+            "--gen-only-data",
+            "--menu-visits",
+            "32",
         ]);
         let Cmd::LatticeGen(lg_ov) = cli_ov.cmd else {
             panic!("expected LatticeGen");
@@ -7739,6 +7756,8 @@ mod tests {
         assert_eq!(cache_ov, 0);
         assert_eq!(cfg_ov.rooted_frac, 0.0);
         assert!(!cfg_ov.t1_ed_to_t2);
+        assert!(cfg_ov.gen_only_data);
+        assert_eq!(cfg_ov.menu_visits, Some(32));
         // Unspecified fields remain s*-era defaults.
         assert!(cfg_ov.t1.core_thompson);
         assert_eq!(cfg_ov.t1.backup_p, 16.0);

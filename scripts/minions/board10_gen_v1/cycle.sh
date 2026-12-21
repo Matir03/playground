@@ -6,16 +6,19 @@
 # Production invariants:
 # - `choom -n 0` OOM guard, isolated `TMPDIR`, `flock`
 # - ALL canonical `s*`-era search, rooted-T2, rules (`mp_probs`, `adv_necro_sel`, `even_bid`,
-#   `turn_cap=80*p2w`, `decided_n1=3*N1/10`), static TRT 12-engine buckets, and self-play GPU
+#   `turn_cap=120*p2w`, `decided_n1=3*N1/10`), static TRT 12-engine buckets, and self-play GPU
 #   micro-batching defaults are baked directly into the Rust binary (`minions-engine.gen`), and
 #   canonical training defaults live in Python (`--preset s-era`).
+# - Zero-drain Generaling cross-gen carryover (`CARRYOVER=1`, atomic `--carryover-in/--carryover-out`)
+# - Optional fast lower-N1 Generaling-Only Auxiliary harvest (`GEN_AUX=1`, `--gen-only-data`)
+#   with its own dedicated carryover file (`$GEN_AUX_CARRYOVER_FILE`) emitting ONLY
+#   `gen_t1/gen_t2/board_ebm` + `GEN_ONLY_DATA` (zero board target dilution)
 # - Permanent `game_id: u64`-disjoint `fixed_holdout`
 # - Every `CHECK_EVERY=4` gens (`g4, g8, g12, ...`):
 #     1. Combined promotion gate (`g$cand` vs champion `g$cur_champ`, `CHECK_PAIRS=20` pairs)
 #     2. Isolated Generaling-Only diagnostic gate (same champion T1/T2 board net; `g$cand` vs
 #        `g$cur_champ` `gen_core.onnx` + `board_ebm.onnx`, `GEN_ONLY_PAIRS=20` pairs)
 #     3. Every `GREEDY_GATE_EVERY=8` gens: vs `--greedy-techline-b` (`GREEDY_PAIRS=20` pairs)
-# - Easy 1-line ramp to full `board10_spells` scale: `N1=400 TARGET_T1=6000 bash cycle.sh`
 # - Clean graceful stop between generations: `touch $D/STOP`
 #
 # NEVER touches live `scripts/minions/board10_spells` or `data/models/minions/board10_spells`!
@@ -63,19 +66,33 @@ export EV_MODE=${EV_MODE:-comonotone}
 export PLY3_EBM=${PLY3_EBM:-0}
 export MP_PROBS="${MP_PROBS:-1:0.75,2:0.20,3:0.05}"
 export ADV_NECRO_SEL=${ADV_NECRO_SEL:-1}
-export TURN_CAP=${TURN_CAP:-80}
+export TURN_CAP=${TURN_CAP:-120}
 export RANDOM_MAP_FRAC=${RANDOM_MAP_FRAC:-1.0}
 export WATER_FRAC=${WATER_FRAC:-1.0}
 
-# Self-play concurrency & ramp knobs (1-line ramp: `N1=400 TARGET_T1=6000`)
-export WORKERS=${WORKERS:-20}
-export GAMES_PER_WORKER=${GAMES_PER_WORKER:-5}
+# Self-play concurrency (safe measured-canary default: 32x6 = 192 games capacity, <=16-18 GiB RSS),
+# N1=400 ramp, carryover & fast Generaling-Only Aux harvest
+export WORKERS=${WORKERS:-32}
+export GAMES_PER_WORKER=${GAMES_PER_WORKER:-6}
 export LATTICE_SESSIONS=${LATTICE_SESSIONS:-2}
-export N1=${N1:-200}
+export N1=${N1:-400}
+export T1_EARLY_N1=${T1_EARLY_N1:-0}
 export INFLIGHT=${INFLIGHT:-16}
-export TARGET_T1=${TARGET_T1:-2400}
+export TARGET_T1=${TARGET_T1:-6000}
 export GEN_SECS=${GEN_SECS:-0}
 export T1_MIN_VISITS=${T1_MIN_VISITS:-16}
+export CARRYOVER=${CARRYOVER:-1}
+export CARRYOVER_FILE=${CARRYOVER_FILE:-$D/carryover_gen_v1_b${NUM_BOARDS}_w${SPELLS_WAVE}.bin}
+
+# Optional fast lower-N1 Generaling-Only Auxiliary harvest (emits ONLY MLG1/MLG2/MLBD + GEN_ONLY_DATA)
+# Uses its own dedicated carryover file (completely separate from $CARRYOVER_FILE) so aux games
+# finish across generations with real full-game win/loss outcomes across early/mid/late game.
+export GEN_AUX=${GEN_AUX:-1}
+export GEN_AUX_N1=${GEN_AUX_N1:-80}
+export GEN_AUX_MENU_VISITS=${GEN_AUX_MENU_VISITS:-32}
+export GEN_AUX_TARGET_MLG1=${GEN_AUX_TARGET_MLG1:-12000}
+export GEN_AUX_SECS=${GEN_AUX_SECS:-180}
+export GEN_AUX_CARRYOVER_FILE=${GEN_AUX_CARRYOVER_FILE:-$D/carryover_genaux.bin}
 
 # Training hyperparameters (`--preset s-era` supplies canonical board10_spells recipe)
 export LEARN_PRESET=${LEARN_PRESET:-s-era}
@@ -142,6 +159,14 @@ if [ ! -x "$BIN" ]; then
 fi
 if ! "$BIN" lattice-gen --help 2>&1 | grep -q -- "--legacy-defaults"; then
   echo "ERROR: $BIN lacks s*-era defaults (--legacy-defaults missing); rebuild minions-engine.gen" >&2
+  exit 1
+fi
+if [ "$CARRYOVER" = 1 ] && ! "$BIN" lattice-gen --help 2>&1 | grep -q -- "--carryover-in"; then
+  echo "ERROR: $BIN lacks --carryover-in support required for CARRYOVER=1; rebuild minions-engine.gen" >&2
+  exit 1
+fi
+if [ "$GEN_AUX" = 1 ] && ! "$BIN" lattice-gen --help 2>&1 | grep -q -- "--gen-only-data"; then
+  echo "ERROR: $BIN lacks --gen-only-data support required for GEN_AUX=1; rebuild minions-engine.gen" >&2
   exit 1
 fi
 
@@ -220,6 +245,10 @@ ADV_NECRO_FLAG="--adv-necro-sel true"
 if [ "$ADV_NECRO_SEL" = 0 ]; then
   ADV_NECRO_FLAG="--adv-necro-sel false"
 fi
+T1_EARLY_ARGS=()
+if [ "${T1_EARLY_N1:-0}" != 0 ]; then
+  T1_EARLY_ARGS=(--t1-early-n1 "$T1_EARLY_N1")
+fi
 
 prune_trt_caches() {
   local cur=$1 keep=${KEEP_TRT_CACHES:-4}
@@ -235,14 +264,16 @@ prune_trt_caches() {
 }
 
 train_gen() {
-  local g=$1 data="" w try prev="$D/nets/g$(base)"
+  local g=$1 data="" have=0 w try prev="$D/nets/g$(base)"
   for w in $(seq $((g - WINDOW + 1)) "$g"); do
     [ "$w" -lt 1 ] && continue
     [ -f "$D/data/g$w/DONE" ] || continue
     data="$data $D/data/g$w"
+    have=$((have + 1))
+    if [ -f "$D/data/g${w}_genaux/DONE" ] && [ -f "$D/data/g${w}_genaux/GEN_ONLY_DATA" ]; then
+      data="$data $D/data/g${w}_genaux"
+    fi
   done
-  local have
-  have=$(echo "$data" | wc -w)
   if [ "$have" -lt "$MIN_WINDOW" ]; then
     echo "=== g$g: $have of $MIN_WINDOW generations available; copying g$(base)"
     rm -rf "$D/nets/g$g"
@@ -308,7 +339,7 @@ train_gen() {
   rm -rf "$D/nets/g$g"
   mv "$D/nets/g$g.tmp" "$D/nets/g$g"
   [ "$CHAIN" = 1 ] && echo "$g" > "$D/chain"
-  (grep -E '^(learner preset:|split-global RL config:|\[opt-init\]|swa |t2:|holdout|fixed_holdout|gen_|grad_norm:)' "$D/nets/g$g.train.log" || true) | sed 's/^/  /'
+  (grep -E '^(learner preset:|split-global RL config:|\[opt-init\]|\[fixed_holdout\]|gen_batches|swa |t2:|holdout|fixed_holdout|gen_|grad_norm:)' "$D/nets/g$g.train.log" || true) | sed 's/^/  /'
   return 0
 }
 
@@ -378,9 +409,9 @@ gate_gen() {
   fi
 }
 
-echo "=== board10_gen_v1 cycle start: start=g$gen champ=g$(champ) boards=$NUM_BOARDS wave=$SPELLS_WAVE det_k=$SPELLS_SP_DET_K ev_mode=$EV_MODE ply3_ebm=$PLY3_EBM workers=${WORKERS}x${GAMES_PER_WORKER} sessions=$LATTICE_SESSIONS N1=$N1 TARGET_T1=$TARGET_T1 turn_cap=$TURN_CAP mp_probs=$MP_PROBS adv_necro=$ADV_NECRO_SEL check_every=$CHECK_EVERY oom_adj=$OOM_ADJ ($(date '+%m-%d %T'))"
+echo "=== board10_gen_v1 cycle start: start=g$gen champ=g$(champ) boards=$NUM_BOARDS wave=$SPELLS_WAVE det_k=$SPELLS_SP_DET_K ev_mode=$EV_MODE ply3_ebm=$PLY3_EBM workers=${WORKERS}x${GAMES_PER_WORKER} sessions=$LATTICE_SESSIONS N1=$N1 TARGET_T1=$TARGET_T1 turn_cap=$TURN_CAP carryover=$CARRYOVER gen_aux=$GEN_AUX(n1=$GEN_AUX_N1,mv=$GEN_AUX_MENU_VISITS,target=$GEN_AUX_TARGET_MLG1,secs=$GEN_AUX_SECS) mp_probs=$MP_PROBS adv_necro=$ADV_NECRO_SEL check_every=$CHECK_EVERY oom_adj=$OOM_ADJ ($(date '+%m-%d %T'))"
 echo "===   s*-era defaults baked in Rust (search/TRT/batching/even-bid/decided_n1) & Python (preset=$LEARN_PRESET, epochs=$EPOCHS, lr=$LR, t1_batch=$T1_BATCH, t2_batch=$T2_BATCH, energy_min_group_visits=$ENERGY_MIN_GROUP_VISITS)"
-echo "===   overrides: SEARCH_FLAGS='${SEARCH_FLAGS}' VP='${VP}' LEARN_FLAGS='${LEARN_FLAGS}'"
+echo "===   overrides: SEARCH_FLAGS='${SEARCH_FLAGS}' VP='${VP}' LEARN_FLAGS='${LEARN_FLAGS}' T1_EARLY_N1=$T1_EARLY_N1"
 
 # Generate permanent game_id-disjoint fixed_holdout once BEFORE the g1+ training loop
 # (strictly disjoint seed & directory; NEVER copied from $D/data/g1..gN!).
@@ -423,7 +454,20 @@ while [ ! -f "$D/STOP" ]; do
   if ! is_gen_net "$D/nets/g$sp"; then
     exit 1
   fi
-  echo "=== g$gen: generate with g$sp (champion g$(champ), boards=$NUM_BOARDS, ${WORKERS}x${GAMES_PER_WORKER}, N1=$N1, TARGET_T1=$TARGET_T1) ($(date +%T))"
+  CO_FILE="$CARRYOVER_FILE"
+  CO_NEXT="$D/data/g$gen/carryover.next"
+  CARRYOVER_ARGS=()
+  if [ "$CARRYOVER" = 1 ]; then
+    # Crash recovery: finalize prior gen carryover if previous gen finished before moving it
+    if [ "$gen" -gt 1 ] \
+       && [ -f "$D/data/g$((gen - 1))/DONE" ] \
+       && [ -f "$D/data/g$((gen - 1))/carryover.next" ]; then
+      mv -f "$D/data/g$((gen - 1))/carryover.next" "$CO_FILE"
+    fi
+    CARRYOVER_ARGS=(--carryover-in "$CO_FILE" --carryover-out "$CO_NEXT")
+  fi
+
+  echo "=== g$gen: generate with g$sp (champion g$(champ), boards=$NUM_BOARDS, ${WORKERS}x${GAMES_PER_WORKER}, N1=$N1, TARGET_T1=$TARGET_T1, carryover=$CARRYOVER) ($(date +%T))"
   for try in 1 2; do
     rm -rf "$D/data/g$gen"
     # shellcheck disable=SC2086
@@ -440,11 +484,16 @@ while [ ! -f "$D/STOP" ]; do
       --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
       --random-map-frac "$RANDOM_MAP_FRAC" --water-frac "$WATER_FRAC" \
       --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
+      "${T1_EARLY_ARGS[@]}" "${CARRYOVER_ARGS[@]}" \
       $SEARCH_FLAGS \
       --seed $((30000 + gen)) \
       > "$D/data/g$gen.log" 2>&1
     st=$?
-    if [ "$st" = 0 ] && [ -f "$D/data/g$gen/gen_t1/chunk_000000.bin" ]; then
+    if [ "$st" = 0 ] \
+       && [ -f "$D/data/g$gen/gen_t1/chunk_000000.bin" ] \
+       && [ -d "$D/data/g$gen/t1" ] \
+       && [ -d "$D/data/g$gen/t2" ] \
+       && [ -d "$D/data/g$gen/t1e" ]; then
       break
     fi
     echo "  generation failed (status $st, try $try)"
@@ -454,7 +503,74 @@ while [ ! -f "$D/STOP" ]; do
   done
 
   touch "$D/data/g$gen/SPLIT_GLOBAL" "$D/data/g$gen/GENERALING" "$D/data/g$gen/DONE"
+  if [ "$CARRYOVER" = 1 ] && [ -f "$CO_NEXT" ]; then
+    mv -f "$CO_NEXT" "$CO_FILE"
+  fi
   tail -5 "$D/data/g$gen.log" | sed 's/^/  /'
+
+  # Optional fast lower-N1 Generaling-Only Auxiliary harvest (emits ONLY gen_t1/gen_t2/board_ebm + GEN_ONLY_DATA)
+  # Uses its own dedicated carryover file ($GEN_AUX_CARRYOVER_FILE) with crash-recovery handoff.
+  if [ "$GEN_AUX" = 1 ]; then
+    AUX_CO_FILE="$GEN_AUX_CARRYOVER_FILE"
+    AUX_CO_NEXT="$D/data/g${gen}_genaux/carryover.next"
+    AUX_CARRYOVER_ARGS=()
+    if [ "$CARRYOVER" = 1 ]; then
+      if [ "$gen" -gt 1 ] \
+         && [ -f "$D/data/g$((gen - 1))_genaux/DONE" ] \
+         && [ -f "$D/data/g$((gen - 1))_genaux/carryover.next" ]; then
+        mv -f "$D/data/g$((gen - 1))_genaux/carryover.next" "$AUX_CO_FILE"
+      fi
+      AUX_CARRYOVER_ARGS=(--carryover-in "$AUX_CO_FILE" --carryover-out "$AUX_CO_NEXT")
+    fi
+
+    echo "=== g${gen}_genaux: fast Generaling-Only aux harvest with g$sp (N1=$GEN_AUX_N1, menu_visits=$GEN_AUX_MENU_VISITS, target_mlg1=$GEN_AUX_TARGET_MLG1, secs=$GEN_AUX_SECS, carryover=$CARRYOVER) ($(date +%T))"
+    aux_ok=0
+    for try in 1 2; do
+      rm -rf "$D/data/g${gen}_genaux"
+      # shellcheck disable=SC2086
+      run_oom "$BIN" lattice-gen \
+        --out "$D/data/g${gen}_genaux" \
+        --onnx "$D/nets/g$sp" \
+        --workers "$WORKERS" --games "$GAMES_PER_WORKER" \
+        --lattice-sessions "$LATTICE_SESSIONS" \
+        --n1 "$GEN_AUX_N1" --menu-visits "$GEN_AUX_MENU_VISITS" --inflight "$INFLIGHT" \
+        --target-t1 "$GEN_AUX_TARGET_MLG1" --secs "$GEN_AUX_SECS" \
+        --t1-min-visits "$T1_MIN_VISITS" \
+        --lview --arb-roster \
+        --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_SP_DET_K" \
+        --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
+        --random-map-frac "$RANDOM_MAP_FRAC" --water-frac "$WATER_FRAC" \
+        --generaling --gen-only-data --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
+        "${AUX_CARRYOVER_ARGS[@]}" \
+        $SEARCH_FLAGS \
+        --seed $((130000 + gen)) \
+        > "$D/data/g${gen}_genaux.log" 2>&1
+      st=$?
+      if [ "$st" = 0 ] \
+         && [ -f "$D/data/g${gen}_genaux/gen_t1/chunk_000000.bin" ] \
+         && [ -f "$D/data/g${gen}_genaux/GEN_ONLY_DATA" ] \
+         && [ ! -d "$D/data/g${gen}_genaux/t1" ] \
+         && [ ! -d "$D/data/g${gen}_genaux/t2" ] \
+         && [ ! -d "$D/data/g${gen}_genaux/t1e" ]; then
+        aux_ok=1
+        break
+      fi
+      echo "  genaux harvest failed (status $st, try $try)"
+      tail -10 "$D/data/g${gen}_genaux.log"
+      [ "$try" = 2 ] && break
+      sleep 15
+    done
+    if [ "$aux_ok" = 1 ]; then
+      touch "$D/data/g${gen}_genaux/SPLIT_GLOBAL" "$D/data/g${gen}_genaux/GENERALING" "$D/data/g${gen}_genaux/DONE"
+      if [ "$CARRYOVER" = 1 ] && [ -f "$AUX_CO_NEXT" ]; then
+        mv -f "$AUX_CO_NEXT" "$AUX_CO_FILE"
+      fi
+      tail -5 "$D/data/g${gen}_genaux.log" | sed 's/^/  /'
+    else
+      echo "  warning: skipping g${gen}_genaux after 2 failed attempts (removing partial dir)"
+      rm -rf "$D/data/g${gen}_genaux"
+    fi
+  fi
 
   train_gen "$gen" || exit 1
 
@@ -462,10 +578,15 @@ while [ ! -f "$D/STOP" ]; do
     gate_gen "$gen" || echo "  warning: gate_gen g$gen exited non-zero"
   fi
 
-  # Prune old data dirs beyond KEEP_DATA and stale TRT caches
+  # Prune old data dirs (main g* and g*_genaux) beyond KEEP_DATA and stale TRT caches
   for old in $(ls "$D/data" 2>/dev/null | sed -n 's/^g\([0-9]*\)$/\1/p' | sort -n); do
     if [ "$old" -le $((gen - KEEP_DATA)) ]; then
-      rm -rf "$D/data/g$old"
+      rm -rf "$D/data/g$old" "$D/data/g${old}_genaux"
+    fi
+  done
+  for old in $(ls "$D/data" 2>/dev/null | sed -n 's/^g\([0-9]*\)_genaux$/\1/p' | sort -n); do
+    if [ "$old" -le $((gen - KEEP_DATA)) ]; then
+      rm -rf "$D/data/g${old}_genaux"
     fi
   done
   prune_trt_caches "$gen"
