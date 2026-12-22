@@ -20,6 +20,7 @@ Run:
   CUDA_VISIBLE_DEVICES="" python/.venv/bin/python python/test_generaling_nets.py
 """
 
+import copy
 import inspect
 import itertools
 import math
@@ -1727,15 +1728,30 @@ class TestGeneralingNets(unittest.TestCase):
                 train_generaling=True, _sl=SL,
             )
             self.assertTrue(meta["gctx_enabled"])
-            self.assertTrue(meta["freeze_trunk"])
+            self.assertFalse(meta["freeze_trunk"])
+            self.assertAlmostEqual(meta["trunk_lr_scale"], 1.0)
             self.assertFalse(meta["freeze_t2_board"])
             self.assertEqual(meta["bn_stats_crc"], crc0)
-            # PosNetArb (t0 + net1) MUST have exact 0.0 drift!
-            self.assertEqual(float((t0.in_proj.weight.detach() - t0_w0).abs().max()), 0.0)
-            self.assertEqual(float((net1.blocks[0].c1.weight.detach() - n1_w0).abs().max()), 0.0)
-            # T2NetArb + GenCore MUST train!
+            # Full joint RL trains PosNetArb (t0 + net1), T2NetArb, and GenCore together!
+            self.assertGreater(float((t0.in_proj.weight.detach() - t0_w0).abs().max()), 0.0)
+            self.assertGreater(float((net1.blocks[0].c1.weight.detach() - n1_w0).abs().max()), 0.0)
             self.assertGreater(float((t2.kid.weight.detach() - t2_w0).abs().max()), 0.0)
             self.assertGreater(float((bundle.techline_enc.in_proj.weight.detach() - gen_w0).abs().max()), 0.0)
+            # Explicit freeze_trunk=True must still hold PosNetArb (t0 + net1) at exact 0.0 drift!
+            t0_f0 = t0.in_proj.weight.detach().clone()
+            n1_f0 = net1.blocks[0].c1.weight.detach().clone()
+            args_f = copy.copy(args)
+            args_f.freeze_trunk = True
+            args_f.out = os.path.join(td, "out_joint_gctx_frozen")
+            meta_f = GN.run_split_global_rl_train(
+                t0, trunk, t2, bundle, [d_joint], args_f.out, torch.device("cpu"), args_f, L._fp32, sc,
+                train_generaling=True, _sl=SL,
+            )
+            self.assertTrue(meta_f["freeze_trunk"])
+            self.assertAlmostEqual(meta_f["trunk_lr_scale"], 0.0)
+            self.assertEqual(meta_f["bn_stats_crc"], crc0)
+            self.assertEqual(float((t0.in_proj.weight.detach() - t0_f0).abs().max()), 0.0)
+            self.assertEqual(float((net1.blocks[0].c1.weight.detach() - n1_f0).abs().max()), 0.0)
             # post_film.fc1[:, 72:136] (techline_ctx, inside 64:136) MUST become non-zero!
             w_tctx = float(bundle.post_film.fc1.weight[:, GN.GLOBAL_SCAL_DIM + GN.D_EMB :].abs().max())
             w_other = float(bundle.post_film.fc1.weight[:, GN.GLOBAL_SCAL_DIM : GN.GLOBAL_SCAL_DIM + GN.D_EMB].abs().max())
@@ -2327,7 +2343,8 @@ class TestGeneralingNets(unittest.TestCase):
             self.assertGreater(plan["mlg2_groups"], 4, f"expected scaled mlg2_groups > 4, got {plan}")
             self.assertGreater(plan["mlbd"], 16, f"expected scaled mlbd batch > 16, got {plan}")
             self.assertEqual(meta["bn_stats_crc"], bn_crc_seed)
-            self.assertAlmostEqual(meta["trunk_lr_scale"], 0.0)
+            self.assertAlmostEqual(meta["trunk_lr_scale"], 1.0)
+            self.assertFalse(meta["freeze_trunk"])
             self.assertAlmostEqual(meta["gen_e_var_l2"], 5e-3)
             self.assertIn("gen_t1_mse", meta["holdout"])
             self.assertIn("gen_t2_energy", meta["holdout"])

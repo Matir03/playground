@@ -370,18 +370,19 @@ gate_gen() {
     echo "  held champion g$cur_champ (g$cand score=${score:-n/a} < $PROMOTE_SCORE)"
   fi
 
-  # Isolated Generaling-Only diagnostic gate: unconfounded shared g0 board net (fc1[:, 8:] == 0), comparing
-  # candidate gen_core (+ board_ebm when present) against champion gen_core (+ board_ebm).
+  # Isolated Generaling-Only diagnostic gate: unconfounded shared champion board net (both sides use
+  # identical PosNetArb/T2 so pool_h128 stays aligned as the trunk trains), comparing candidate
+  # gen_core (+ board_ebm when present) against champion gen_core (+ board_ebm).
   if [ "$GEN_ONLY_PAIRS" -gt 0 ]; then
     local golog="$D/nets/g$cand.gen_only_gate.log"
     local ebm_args=()
     if [ -f "$D/nets/g$cand/board_ebm.onnx" ] && [ -f "$D/nets/g$cur_champ/board_ebm.onnx" ]; then
       ebm_args=(--ebm-net "$D/nets/g$cand/board_ebm.onnx" --ebm-net-b "$D/nets/g$cur_champ/board_ebm.onnx")
     fi
-    echo "=== g$cand: isolated Generaling-Only gate vs g$cur_champ (unconfounded shared board net g0, $GEN_ONLY_PAIRS pairs) ($(date +%T))"
+    echo "=== g$cand: isolated Generaling-Only gate vs g$cur_champ (shared board net g$cur_champ, $GEN_ONLY_PAIRS pairs) ($(date +%T))"
     # shellcheck disable=SC2086
     run_oom "$BIN" lattice-match \
-      --a "${VP}$D/nets/g0" --b "${VP}$D/nets/g0" \
+      --a "${VP}$D/nets/g$cur_champ" --b "${VP}$D/nets/g$cur_champ" \
       --gen-net "$D/nets/g$cand/gen_core.onnx" --gen-net-b "$D/nets/g$cur_champ/gen_core.onnx" \
       "${ebm_args[@]}" \
       --pairs "$GEN_ONLY_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$INFLIGHT" \

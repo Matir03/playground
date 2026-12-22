@@ -4086,7 +4086,8 @@ def run_split_global_rl_train(
         f"t2=(prn={bool(args.t2_per_record_norm)}, sw={list(t2_stage_weights) if t2_stage_weights is not None else None}) "
         f"opt=(lr={args.lr}, batch={args.batch}/{args.t1_batch}, swa={args.swa_start}, "
         f"nd1d={bool(args.adam_no_decay_1d)}, warm={args.opt_warm_schedule}, vloss={L.VALUE_LOSS}, "
-        f"freeze_bn={bool(args.freeze_bn)}, hash_ho={bool(args.hash_holdout)}, ho_emax={args.holdout_energy_max})",
+        f"freeze_bn={bool(args.freeze_bn)}, freeze_trunk={bool(args.freeze_trunk)}, "
+        f"trunk_lr_scale={getattr(args, 'trunk_lr_scale', None)}, hash_ho={bool(args.hash_holdout)}, ho_emax={args.holdout_energy_max})",
         flush=True,
     )
     net1 = trunk.net
@@ -4488,7 +4489,9 @@ def run_split_global_rl_train(
 
                 if include_gen and (train_generaling or len(ho_g1_idx_h) > 0 or len(g2_groups_ho_h) > 0 or len(ho_bd_idx_h) > 0):
                     if len(ho_g1_idx_h) > 0:
-                        sub = r_g1_h[ho_g1_idx_h[:512]]
+                        n_g1_h = len(ho_g1_idx_h)
+                        sel_g1_h = ho_g1_idx_h[np.linspace(0, n_g1_h - 1, min(1024, n_g1_h)).round().astype(np.int64)]
+                        sub = r_g1_h[sel_g1_h]
                         ts = torch.from_numpy(np.ascontiguousarray(sub["tech_slots"])).to(dev)
                         gs = torch.from_numpy(np.ascontiguousarray(sub["gen_scal"])).to(dev)
                         bm = torch.from_numpy(np.ascontiguousarray(sub["board_mask"])).to(dev)
@@ -4501,7 +4504,9 @@ def run_split_global_rl_train(
                         _, v_g1 = gen_bundle.gen_t1(tctx, zu, gs)
                         ex["gen_t1_mse"] = float((v_g1 - sq).pow(2).mean().item())
                     if len(g2_groups_ho_h) > 0:
-                        sel_ho = g2_groups_ho_h[:64]
+                        n_g2_h = len(g2_groups_ho_h)
+                        sel_g2_i = np.linspace(0, n_g2_h - 1, min(256, n_g2_h)).round().astype(np.int64)
+                        sel_ho = [g2_groups_ho_h[int(i)] for i in sel_g2_i]
                         root_ids = [x[0] for x in sel_ho]
                         sub_r = r_g1_h[root_ids]
                         ts_r = torch.from_numpy(np.ascontiguousarray(sub_r["tech_slots"])).to(dev)
@@ -4529,7 +4534,9 @@ def run_split_global_rl_train(
                         ex["gen_t2_v_mse"] = float((vg2 - q_t).pow(2).mean().item())
                         ex["gen_e_sd"] = gen_energy_sd(eg, grp_t, q_t)
                     if len(ho_bd_idx_h) > 0:
-                        sub_b = r_bd_h[ho_bd_idx_h[:512]]
+                        n_bd_h = len(ho_bd_idx_h)
+                        sel_bd_h = ho_bd_idx_h[np.linspace(0, n_bd_h - 1, min(1024, n_bd_h)).round().astype(np.int64)]
+                        sub_b = r_bd_h[sel_bd_h]
                         ph_b = torch.from_numpy(np.ascontiguousarray(sub_b["pool_h128"])).to(dev)
                         hb_b = torch.from_numpy(np.ascontiguousarray(sub_b["hand_b"])).to(dev)
                         tc_b = torch.from_numpy(np.ascontiguousarray(sub_b["tech_ctx"])).to(dev)
@@ -4660,8 +4667,9 @@ def run_split_global_rl_train(
     }
     raw_tls = getattr(args, "trunk_lr_scale", None)
     # Guard (#160.2 / #161):
-    # (a) Under `--generaling`, PosNetArb (`t0_net` + `trunk`) defaults to FROZEN unless overridden
-    #     by an explicit `--trunk-lr-scale > 0` (preserving `pool_h128` stability for BoardSummarizer/EBM).
+    # (a) Under full joint `--generaling` RL (complete `t1` + `t2` + `t1e` present), PosNetArb
+    #     (`t0_net` + `trunk`) trains jointly at `trunk_lr_scale = 1.0` (matching s*-era board
+    #     training with `--freeze-bn`), unless `--freeze-trunk` or `--trunk-lr-scale` is passed.
     # (b) Whenever `t1/` is present WITHOUT BOTH `t2/` AND `t1e/` (partial board data), or when NO
     #     board chunks exist at all (pure `MLG1`/`MLG2`/`MLBD` RL), freeze `t0_net`, `trunk`, AND `t2`
     #     and skip partial board losses so `t2.blocks`/`phead`/`ehead` can NEVER drift!
@@ -4678,7 +4686,7 @@ def run_split_global_rl_train(
             flush=True,
         )
     if raw_tls is None:
-        trunk_lr_scale = 0.0 if (train_generaling or args.freeze_trunk or freeze_t2_board) else 1.0
+        trunk_lr_scale = 0.0 if (args.freeze_trunk or freeze_t2_board) else 1.0
     else:
         trunk_lr_scale = 0.0 if (args.freeze_trunk or freeze_t2_board) else float(raw_tls)
     eff_freeze_trunk = bool(args.freeze_trunk or freeze_t2_board or trunk_lr_scale <= 0.0)
