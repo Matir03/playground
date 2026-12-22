@@ -7258,17 +7258,132 @@ def load_energy(dirs, n_scalars=N_SCALARS):
 
 MAX_TURNS = 30
 DEPTH_LAMBDA = 0.5
+GENERALING_BASE_TURN_CAP = 120
 
 
-def outcome_value_discounted(recs, max_turns=MAX_TURNS, depth_lambda=DEPTH_LAMBDA):
-    """Exact Rust `steps.rs:493-498` (`StepState::terminal_value`) depth-discounted outcome target.
-    Returns `(z_d, known)` for `REC_DTYPE` records where `outcome` encodes `stepsp::outcome_code`:
+def infer_t1_turn_cap(recs, gctx=None, base_turn_cap=None, max_turns=MAX_TURNS):
+    """Infer per-record `turn_cap` (`int32[N]`) for `MSTA` or `REC_DTYPE` tier-1 records so
+    `outcome_value_discounted` matches Rust `StepState::terminal_value` (`steps.rs:6897-6913`)
+    across legacy `turn_cap=30`, `board10_spells` `virtual_turn` (`0..=30`), `fixed_holdout`
+    (`turn_cap=50`), and Generaling (`turn_cap = 120 * points_to_win`, plus `clamp_reset_turn_cap`).
+
+    Resolution order per record:
+      1. Explicit positive `"turn_cap"` field on `recs` (if present).
+      2. Exact tail `turn + round(turns_left_frac * max_turns)` when `0 < turns_left_frac < 1`
+         and `turns_left >= delta` (exact in the final 29 turns, including clamped resets).
+      3. For clamped `turns_left_frac >= 1` (`turns_left >= 30`):
+         - With real `MLGC` `.gctx` (`gen_scal[:, 7] = points_to_win / 5.0`):
+           `eff_base_cap * p2w`, where `eff_base_cap` is inferred from `base_turn_cap`, else
+           `p2w == 1` (or all) tail records, else `GENERALING_BASE_TURN_CAP` (`120`).
+         - Without real `.gctx`: if the batch contains raw-turn records with `turn_cap > max_turns`
+           (tail `turn + tl > 30`, or `tl_frac >= 1` with `turn > 0` or `end_t > 30`), uses the
+           inferred raw cap (or `GENERALING_BASE_TURN_CAP`), floored at `turn + max_turns`.
+         - Otherwise defaults to `max_turns` (`30`, 100% backward-compatible with legacy/virtual_turn).
+    """
+    n = len(recs)
+    mt = int(max_turns)
+    if n == 0:
+        return np.zeros(0, dtype=np.int32)
+
+    names = recs.dtype.names or ()
+    turn = recs["turn"].astype(np.int32)
+    delta = (recs["outcome"] >> 2).astype(np.int32)
+    end_t = turn + delta
+
+    explicit_cap = None
+    if "turn_cap" in names:
+        explicit_cap = recs["turn_cap"].astype(np.int32)
+
+    tl_frac = None
+    if "rscal" in names and recs["rscal"].ndim == 2 and recs["rscal"].shape[1] >= 5:
+        tl_frac = recs["rscal"][:, 4].astype(np.float32)
+    elif "scalars" in names and recs["scalars"].ndim == 2 and recs["scalars"].shape[1] >= 13:
+        tl_frac = recs["scalars"][:, 12].astype(np.float32)
+
+    valid_tail = np.zeros(n, dtype=bool)
+    tail_cap = np.full(n, mt, dtype=np.int32)
+    at_clamped_tl = np.zeros(n, dtype=bool)
+    if tl_frac is not None:
+        in_tail = np.isfinite(tl_frac) & (tl_frac > np.float32(0.0)) & (tl_frac < np.float32(1.0 - 1e-4))
+        tl = np.rint(np.clip(np.nan_to_num(tl_frac, nan=0.0), 0.0, 1.0) * float(mt)).astype(np.int32)
+        valid_tail = in_tail & (tl >= delta)
+        tail_cap = turn + tl
+        at_clamped_tl = np.isfinite(tl_frac) & (tl_frac >= np.float32(1.0 - 1e-4))
+
+    has_gctx_p2w = False
+    p2w = np.ones(n, dtype=np.int32)
+    if gctx is not None and len(gctx) == n:
+        gs7 = gctx.gen_scal[:, 7].detach().cpu().float().numpy()
+        if bool(np.any(gs7 > 0.05)):
+            has_gctx_p2w = True
+            p2w = np.maximum(np.rint(gs7 * 5.0).astype(np.int32), 1)
+
+    cap = np.full(n, mt, dtype=np.int32)
+    if has_gctx_p2w:
+        if base_turn_cap is not None and int(base_turn_cap) > 0:
+            eff_base_cap = int(base_turn_cap)
+        elif bool(np.any(valid_tail)):
+            vt1 = valid_tail & (p2w == 1)
+            if bool(np.any(vt1)):
+                eff_base_cap = max(int(np.max(tail_cap[vt1])), mt)
+            else:
+                ratios = tail_cap[valid_tail].astype(np.float64) / p2w[valid_tail].astype(np.float64)
+                eff_base_cap = max(int(np.rint(np.max(ratios))), mt)
+        else:
+            eff_base_cap = int(GENERALING_BASE_TURN_CAP)
+        cap = (eff_base_cap * p2w).astype(np.int32)
+        cap = np.where(valid_tail, tail_cap, cap)
+        cap = np.where(at_clamped_tl, np.maximum(cap, turn + mt), cap)
+    else:
+        has_long_tail = bool(np.any(valid_tail & (tail_cap > mt)))
+        is_raw_long = at_clamped_tl & ((turn > 0) | (end_t > mt))
+        cap = np.where(valid_tail, tail_cap, cap)
+        if has_long_tail or bool(np.any(is_raw_long)):
+            if base_turn_cap is not None and int(base_turn_cap) > 0:
+                eff_base_cap = int(base_turn_cap)
+            elif has_long_tail:
+                eff_base_cap = int(np.max(tail_cap[valid_tail]))
+            else:
+                eff_base_cap = int(GENERALING_BASE_TURN_CAP)
+            cap = np.where(at_clamped_tl, np.maximum(eff_base_cap, turn + mt), cap)
+
+    if explicit_cap is not None:
+        cap = np.where(explicit_cap > 0, explicit_cap, cap)
+    return cap.astype(np.int32)
+
+
+def outcome_value_discounted(recs, max_turns=MAX_TURNS, depth_lambda=DEPTH_LAMBDA, turn_cap=None):
+    """Exact Rust `steps.rs:6897-6913` (`StepState::terminal_value`) depth-discounted outcome target.
+    Returns `(z_d, known)` for `MSTA` / `REC_DTYPE` records where `outcome` encodes `stepsp::outcome_code`:
     bits 0-1 = result for record's mover (1 loss, 2 draw, 3 win, 0 unknown),
-    bits 2-15 = turns from `rec["turn"]` to `end_turn`."""
+    bits 2-15 = turns from `rec["turn"]` to `end_turn`.
+
+    Discounts ONLY in the final `max_turns` (30) turns before `turn_cap`:
+      rem = max(turn_cap - end_turn, 0)
+      eff_end = max(max_turns - min(rem, max_turns), 0)
+      margin = 0.5 * (1 - depth_lambda * eff_end / max_turns)
+      z_d = 0.5 + margin * sign   (win=+1, loss=-1, draw=0)
+
+    When `turn_cap` is provided (scalar or per-record array), entries `<= 0` default to `max_turns` (30).
+    When `turn_cap` is `None`, per-record caps are inferred via `infer_t1_turn_cap(recs)` (100%
+    backward-compatible with legacy `turn_cap=30` and `virtual_turn` records).
+    """
+    n = len(recs)
+    if n == 0:
+        return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=bool)
+    mt = int(max_turns)
     code = recs["outcome"] & 3
     delta = (recs["outcome"] >> 2).astype(np.int32)
-    end_t = np.minimum(recs["turn"].astype(np.int32) + delta, int(max_turns)).astype(np.float32)
-    margin = np.float32(0.5) * (np.float32(1.0) - np.float32(depth_lambda) * end_t / np.float32(max_turns))
+    turn = recs["turn"].astype(np.int32)
+    end_t = turn + delta
+    if turn_cap is not None:
+        cap_arr = np.broadcast_to(np.asarray(turn_cap, dtype=np.int32), (n,))
+        cap = np.where(cap_arr > 0, cap_arr, np.int32(mt))
+    else:
+        cap = infer_t1_turn_cap(recs, gctx=None, max_turns=mt)
+    rem = np.maximum(cap - end_t, 0)
+    eff_end = np.maximum(mt - np.minimum(rem, mt), 0).astype(np.float32)
+    margin = np.float32(0.5) * (np.float32(1.0) - np.float32(depth_lambda) * eff_end / np.float32(mt))
     sign = np.where(code == 3, np.float32(1.0), np.where(code == 1, np.float32(-1.0), np.float32(0.0)))
     z_d = np.where(code != 0, np.float32(0.5) + margin * sign, np.float32(0.0)).astype(np.float32)
     return z_d, code != 0
@@ -10726,7 +10841,7 @@ def _run_arb_roster_main(
                 lr=float(args.lr),
                 wd=float(args.wd),
                 holdout_every=int(args.holdout_every),
-                energy_var_l2=float(args.energy_var_l2) if float(args.energy_var_l2) > 0.0 else 5e-3,
+                energy_var_l2=float(args.gen_e_var_l2),
                 wf_min_visits=int(args.energy_wf_min_visits) if int(args.energy_wf_min_visits) > 0 else 4,
                 t1_min_visits=int(args.t1_min_visits) if int(args.t1_min_visits) > 0 else 16,
                 seed=int(args.seed),
@@ -11937,6 +12052,7 @@ def build_arg_parser():
     ap.add_argument("--energy-v0-tau", type=float, default=0.05, help="temperature for --energy-v0-distill-weight target softmax(sv / tau) (default 0.05)")
     ap.add_argument("--energy-l2", type=float, default=0.0, help="L2 regularization weight W * e_ver.pow(2).mean() inside energy_loss (0 = off)")
     ap.add_argument("--energy-var-l2", type=float, default=None, help="pairwise_ver: shift-invariant within-group centered variance penalty W * ((e_ver - e_ver_mean)^2).mean() anchoring e_sd (s-era default: 5e-3; legacy: 0.0)")
+    ap.add_argument("--gen-e-var-l2", type=float, default=5e-3, help="GenT2 energy_g: shift-invariant within-group centered variance penalty W * mean((e_g2 - mean_g(e_g2))^2) across valid candidates anchoring gen_e_sd (default: 5e-3)")
     ap.add_argument("--energy-bn-recal", type=int, default=100, help="cumulative BatchNorm re-estimate batches for t2.ehead alone when --energy-only or fresh ehead under --freeze-bn (0 = off)")
     ap.add_argument("--energy-recal-kids", type=int, default=0, help="the same for the BatchNorm re-estimate (no gradients; 0 = one pass)")
     ap.add_argument("--energy-recal-batch", type=int, default=0,
@@ -12073,6 +12189,8 @@ def main():
         sys.exit(f"--energy-l2 must be >= 0, got {args.energy_l2}")
     if args.energy_var_l2 < 0.0 or not math.isfinite(args.energy_var_l2):
         sys.exit(f"--energy-var-l2 must be finite and >= 0, got {args.energy_var_l2}")
+    if args.gen_e_var_l2 < 0.0 or not math.isfinite(args.gen_e_var_l2):
+        sys.exit(f"--gen-e-var-l2 must be finite and >= 0, got {args.gen_e_var_l2}")
     if not (0.0 <= args.energy_within_fate_weight <= 1.0):
         sys.exit(f"--energy-within-fate-weight must be in [0, 1], got {args.energy_within_fate_weight}")
     if args.energy_within_fate_dq < 0.0:

@@ -50,7 +50,7 @@ use crate::lattice::{
 };
 use crate::lattice_ui::{board_hex, turn_label, turn_label_node};
 use crate::map::{generate_random_map, StandardMap, DEFAULT_GRAVEYARD_BB, STANDARD_MAPS};
-use crate::multiboard::B_MAX;
+use crate::multiboard::{MatchState, B_MAX};
 use crate::selfplay::random_opening_on_map;
 use crate::spells::MAX_SPELLS_WAVE;
 use crate::steps::{
@@ -4106,8 +4106,9 @@ pub struct GeneralingMatchConfig {
     pub mp_probs: Vec<(u8, f64)>,
     pub turn_cap: u16,
     pub spells_wave: u8,
-    pub handicap: u16,
+    pub handicap: i16,
     pub even_bid: bool,
+    pub even_bid_min: i16,
     pub even_bid_max: i16,
     pub adv_necro_sel: bool,
     pub random_maps: bool,
@@ -4141,36 +4142,46 @@ impl GeneralingMatchResult {
 /// Play `cfg.pairs` color-swapped paired games between `a` and `b` using [`Tier1::run_two_stage`]
 /// (supporting Phase 1.0 head-to-head vs `--greedy-techline`, Phase 1.1 `--ply3-ebm`, and
 /// Phase 2 multi-board `B = 1..=5`).
+///
+/// Schedules `2 * pairs` individual game tasks across `cfg.threads.min(2 * pairs)` threads
+/// (after initializing each pair's shared start state in parallel) so `GATE_THREADS=16`
+/// utilizes all 16 physical cores with zero end-of-gate pair stragglers.
 pub fn play_generaling_match(
     a: &GeneralingPlayer,
     b: &GeneralingPlayer,
     cfg: &GeneralingMatchConfig,
 ) -> Result<GeneralingMatchResult> {
     let pairs = cfg.pairs.max(1);
+    let total_games = pairs.saturating_mul(2);
     let nb = cfg.num_boards.clamp(1, B_MAX as u8);
-    let threads = cfg.threads.max(1).min(pairs);
-    let next_pair = AtomicUsize::new(0);
+    let rmap_frac = if cfg.random_maps || cfg.water_maps {
+        1.0
+    } else {
+        0.0
+    };
+    let water_frac = if cfg.water_maps { 1.0 } else { 0.0 };
+    let min_h = cfg.even_bid_min.clamp(-EVEN_BID_MAX, EVEN_BID_MAX);
+    let max_h = cfg.even_bid_max.clamp(min_h, EVEN_BID_MAX);
 
-    let per_thread: Result<Vec<GeneralingMatchResult>> = thread_scope(|scope| {
-        let mut handles = Vec::with_capacity(threads);
-        for _ in 0..threads {
-            let np_ref = &next_pair;
-            handles.push(scope.spawn(move || -> Result<GeneralingMatchResult> {
-                let mut acc = GeneralingMatchResult::default();
+    // Phase 1: Initialize each pair's shared color-swapped Turn-0 start state once in parallel.
+    let init_threads = cfg.threads.max(1).min(pairs);
+    let next_init = AtomicUsize::new(0);
+    let pair_starts_raw: Vec<Mutex<Option<(MatchState, u64, u32)>>> =
+        (0..pairs).map(|_| Mutex::new(None)).collect();
+    thread_scope(|scope| -> Result<()> {
+        let mut handles = Vec::with_capacity(init_threads);
+        for _ in 0..init_threads {
+            let ni_ref = &next_init;
+            let ps_ref = &pair_starts_raw;
+            handles.push(scope.spawn(move || -> Result<()> {
                 loop {
-                    let pair_idx = np_ref.fetch_add(1, Relaxed);
+                    let pair_idx = ni_ref.fetch_add(1, Relaxed);
                     if pair_idx >= pairs {
                         break;
                     }
                     let pair_seed =
                         cfg.seed ^ ((pair_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                     let mut start_rng = ChaCha8Rng::seed_from_u64(pair_seed);
-                    let rmap_frac = if cfg.random_maps || cfg.water_maps {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    let water_frac = if cfg.water_maps { 1.0 } else { 0.0 };
                     let p2w =
                         sample_p2w_from_probs(&cfg.mp_probs, cfg.points_to_win, &mut start_rng);
                     let eff_turn_cap = cfg.turn_cap.saturating_mul(u16::from(p2w));
@@ -4187,9 +4198,9 @@ pub fn play_generaling_match(
                         &mut start_rng,
                     )?;
                     if cfg.even_bid {
-                        let max_h = (cfg.even_bid_max.max(0) as u16).min(20);
                         let va = eval_generaling_bid_values(
                             &start_ms,
+                            min_h,
                             max_h,
                             a.board_eval.as_ref(),
                             a.gen_eval.as_ref(),
@@ -4197,6 +4208,7 @@ pub fn play_generaling_match(
                         )?;
                         let vb = eval_generaling_bid_values(
                             &start_ms,
+                            min_h,
                             max_h,
                             b.board_eval.as_ref(),
                             b.gen_eval.as_ref(),
@@ -4207,7 +4219,8 @@ pub fn play_generaling_match(
                             .zip(vb.iter())
                             .map(|(&x, &y)| 0.5 * (x + y))
                             .collect();
-                        let (fair_h, _) = pick_best_generaling_bid(&avg, even_bid_target(0));
+                        let (fair_h, _) =
+                            pick_best_generaling_bid(&avg, min_h, even_bid_target(0));
                         apply_generaling_bid_handicap(&mut start_ms, fair_h);
                     }
                     let max_plies = if eff_turn_cap == 0 {
@@ -4215,59 +4228,90 @@ pub fn play_generaling_match(
                     } else {
                         u32::from(eff_turn_cap).saturating_mul(2).saturating_add(8)
                     };
+                    *ps_ref[pair_idx].lock().unwrap() = Some((start_ms, pair_seed, max_plies));
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            h.join()
+                .map_err(|_| anyhow!("generaling match init thread panicked"))??;
+        }
+        Ok(())
+    })?;
+    let pair_starts: Vec<(MatchState, u64, u32)> = pair_starts_raw
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().expect("pair start initialized"))
+        .collect();
 
-                    for swap_idx in 0..2u8 {
-                        let mut ms = start_ms.clone();
-                        let (p0, p1) = if swap_idx == 0 { (a, b) } else { (b, a) };
-                        for ply in 0..max_plies {
-                            if ms.winner != 0 {
-                                break;
-                            }
-                            let mover = if ms.side == 0 { p0 } else { p1 };
-                            let ts_cfg = TwoStageConfig {
-                                t1_params: mover.params.clone(),
-                                n1_stage1: mover.n1_stage1,
-                                n1_stage2: mover.n1_stage2,
-                                menu_visits: effective_menu_visits(mover.n1_stage2, None),
-                                inflight: mover.inflight.max(1),
-                                ev_mode: mover.ev_mode,
-                                ply3_ebm: mover.ply3_ebm,
-                                greedy_techline: mover.greedy_techline,
-                                self_play: false,
-                                seed: pair_seed
-                                    ^ (u64::from(swap_idx).wrapping_shl(48))
-                                    ^ (u64::from(ply).wrapping_mul(0x517c_c1b7_2722_0a95)),
-                                ..TwoStageConfig::default()
-                            };
-                            let _ = Tier1::run_two_stage(
-                                &mut ms,
-                                mover.board_eval.as_ref(),
-                                mover.gen_eval.as_ref(),
-                                &ts_cfg,
-                            )?;
-                            acc.total_turns += 1;
+    // Phase 2: Schedule `2 * pairs` individual game tasks across `cfg.threads.min(2 * pairs)`.
+    let threads = cfg.threads.max(1).min(total_games);
+    let next_game = AtomicUsize::new(0);
+    let per_thread: Result<Vec<GeneralingMatchResult>> = thread_scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let ng_ref = &next_game;
+            let ps_ref = &pair_starts;
+            handles.push(scope.spawn(move || -> Result<GeneralingMatchResult> {
+                let mut acc = GeneralingMatchResult::default();
+                loop {
+                    let task_idx = ng_ref.fetch_add(1, Relaxed);
+                    if task_idx >= total_games {
+                        break;
+                    }
+                    let pair_idx = task_idx / 2;
+                    let swap_idx = (task_idx % 2) as u8;
+                    let (ref start_ms, pair_seed, max_plies) = ps_ref[pair_idx];
+                    let mut ms = start_ms.clone();
+                    let (p0, p1) = if swap_idx == 0 { (a, b) } else { (b, a) };
+                    for ply in 0..max_plies {
+                        if ms.winner != 0 {
+                            break;
                         }
-                        if ms.turn_cap > 0 && ms.turn >= ms.turn_cap {
-                            acc.cap_hits = acc.cap_hits.saturating_add(1);
-                        }
-                        let a_is_side0 = swap_idx == 0;
-                        match ms.winner {
-                            1 => {
-                                if a_is_side0 {
-                                    acc.a_wins += 1;
-                                } else {
-                                    acc.b_wins += 1;
-                                }
+                        let mover = if ms.side == 0 { p0 } else { p1 };
+                        let ts_cfg = TwoStageConfig {
+                            t1_params: mover.params.clone(),
+                            n1_stage1: mover.n1_stage1,
+                            n1_stage2: mover.n1_stage2,
+                            menu_visits: effective_menu_visits(mover.n1_stage2, None),
+                            inflight: mover.inflight.max(1),
+                            ev_mode: mover.ev_mode,
+                            ply3_ebm: mover.ply3_ebm,
+                            greedy_techline: mover.greedy_techline,
+                            self_play: false,
+                            seed: pair_seed
+                                ^ (u64::from(swap_idx).wrapping_shl(48))
+                                ^ (u64::from(ply).wrapping_mul(0x517c_c1b7_2722_0a95)),
+                            ..TwoStageConfig::default()
+                        };
+                        let _ = Tier1::run_two_stage(
+                            &mut ms,
+                            mover.board_eval.as_ref(),
+                            mover.gen_eval.as_ref(),
+                            &ts_cfg,
+                        )?;
+                        acc.total_turns += 1;
+                    }
+                    if ms.turn_cap > 0 && ms.turn >= ms.turn_cap {
+                        acc.cap_hits = acc.cap_hits.saturating_add(1);
+                    }
+                    let a_is_side0 = swap_idx == 0;
+                    match ms.winner {
+                        1 => {
+                            if a_is_side0 {
+                                acc.a_wins += 1;
+                            } else {
+                                acc.b_wins += 1;
                             }
-                            2 => {
-                                if a_is_side0 {
-                                    acc.b_wins += 1;
-                                } else {
-                                    acc.a_wins += 1;
-                                }
-                            }
-                            _ => acc.draws += 1,
                         }
+                        2 => {
+                            if a_is_side0 {
+                                acc.b_wins += 1;
+                            } else {
+                                acc.a_wins += 1;
+                            }
+                        }
+                        _ => acc.draws += 1,
                     }
                 }
                 Ok(acc)

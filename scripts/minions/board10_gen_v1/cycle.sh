@@ -70,11 +70,14 @@ export TURN_CAP=${TURN_CAP:-120}
 export RANDOM_MAP_FRAC=${RANDOM_MAP_FRAC:-1.0}
 export WATER_FRAC=${WATER_FRAC:-1.0}
 
-# Self-play concurrency (safe measured-canary default: 32x6 = 192 games capacity, <=16-18 GiB RSS),
+# Self-play concurrency (<= 16 physical cores: 16x12 = 192 games capacity, 3-game/worker
+# Stage-2 pipelining = 48 concurrent games on 1 session, 16x12 = 192 rooted T2 lattices),
 # N1=400 ramp, carryover & fast Generaling-Only Aux harvest
-export WORKERS=${WORKERS:-32}
-export GAMES_PER_WORKER=${GAMES_PER_WORKER:-6}
-export LATTICE_SESSIONS=${LATTICE_SESSIONS:-2}
+export WORKERS=${WORKERS:-16}
+export GAMES_PER_WORKER=${GAMES_PER_WORKER:-12}
+export GEN_CONCURRENT=${GEN_CONCURRENT:-3}
+export LATTICE_SESSIONS=${LATTICE_SESSIONS:-1}
+export ROOTED_TASKS=${ROOTED_TASKS:-12}
 export N1=${N1:-400}
 export T1_EARLY_N1=${T1_EARLY_N1:-0}
 export INFLIGHT=${INFLIGHT:-16}
@@ -117,7 +120,7 @@ export EVAL_N1=${EVAL_N1:-$N1}
 export PROMOTE_SCORE=${PROMOTE_SCORE:-0.53}
 export GREEDY_GATE_EVERY=${GREEDY_GATE_EVERY:-8}
 export GREEDY_PAIRS=${GREEDY_PAIRS:-20}
-export GATE_THREADS=${GATE_THREADS:-32}
+export GATE_THREADS=${GATE_THREADS:-16}
 export GATE_SESSIONS=${GATE_SESSIONS:-1}
 
 # Permanent game_id-disjoint fixed_holdout
@@ -409,7 +412,7 @@ gate_gen() {
   fi
 }
 
-echo "=== board10_gen_v1 cycle start: start=g$gen champ=g$(champ) boards=$NUM_BOARDS wave=$SPELLS_WAVE det_k=$SPELLS_SP_DET_K ev_mode=$EV_MODE ply3_ebm=$PLY3_EBM workers=${WORKERS}x${GAMES_PER_WORKER} sessions=$LATTICE_SESSIONS N1=$N1 TARGET_T1=$TARGET_T1 turn_cap=$TURN_CAP carryover=$CARRYOVER gen_aux=$GEN_AUX(n1=$GEN_AUX_N1,mv=$GEN_AUX_MENU_VISITS,target=$GEN_AUX_TARGET_MLG1,secs=$GEN_AUX_SECS) mp_probs=$MP_PROBS adv_necro=$ADV_NECRO_SEL check_every=$CHECK_EVERY oom_adj=$OOM_ADJ ($(date '+%m-%d %T'))"
+echo "=== board10_gen_v1 cycle start: start=g$gen champ=g$(champ) boards=$NUM_BOARDS wave=$SPELLS_WAVE det_k=$SPELLS_SP_DET_K ev_mode=$EV_MODE ply3_ebm=$PLY3_EBM workers=${WORKERS}x${GAMES_PER_WORKER} concurrent=$GEN_CONCURRENT rooted_tasks=$ROOTED_TASKS sessions=$LATTICE_SESSIONS N1=$N1 TARGET_T1=$TARGET_T1 turn_cap=$TURN_CAP carryover=$CARRYOVER gen_aux=$GEN_AUX(n1=$GEN_AUX_N1,mv=$GEN_AUX_MENU_VISITS,target=$GEN_AUX_TARGET_MLG1,secs=$GEN_AUX_SECS) mp_probs=$MP_PROBS adv_necro=$ADV_NECRO_SEL check_every=$CHECK_EVERY oom_adj=$OOM_ADJ ($(date '+%m-%d %T'))"
 echo "===   s*-era defaults baked in Rust (search/TRT/batching/even-bid/decided_n1) & Python (preset=$LEARN_PRESET, epochs=$EPOCHS, lr=$LR, t1_batch=$T1_BATCH, t2_batch=$T2_BATCH, energy_min_group_visits=$ENERGY_MIN_GROUP_VISITS)"
 echo "===   overrides: SEARCH_FLAGS='${SEARCH_FLAGS}' VP='${VP}' LEARN_FLAGS='${LEARN_FLAGS}' T1_EARLY_N1=$T1_EARLY_N1"
 
@@ -423,6 +426,7 @@ if [ ! -f "$FIXED_HOLDOUT_DIR/GAME_ID_DISJOINT_LOCKED" ]; then
     --out "$FIXED_HOLDOUT_DIR.tmp" \
     --onnx "$D/nets/g0" \
     --workers "$HOLDOUT_WORKERS" --games "$HOLDOUT_GAMES_PER_WORKER" \
+    --gen-concurrent "$GEN_CONCURRENT" --rooted-tasks "$ROOTED_TASKS" \
     --lattice-sessions "$LATTICE_SESSIONS" \
     --secs 0 \
     --n1 "$N1" --inflight "$INFLIGHT" \
@@ -467,7 +471,7 @@ while [ ! -f "$D/STOP" ]; do
     CARRYOVER_ARGS=(--carryover-in "$CO_FILE" --carryover-out "$CO_NEXT")
   fi
 
-  echo "=== g$gen: generate with g$sp (champion g$(champ), boards=$NUM_BOARDS, ${WORKERS}x${GAMES_PER_WORKER}, N1=$N1, TARGET_T1=$TARGET_T1, carryover=$CARRYOVER) ($(date +%T))"
+  echo "=== g$gen: generate with g$sp (champion g$(champ), boards=$NUM_BOARDS, ${WORKERS}x${GAMES_PER_WORKER}, concurrent=$GEN_CONCURRENT, rooted_tasks=$ROOTED_TASKS, N1=$N1, TARGET_T1=$TARGET_T1, carryover=$CARRYOVER) ($(date +%T))"
   for try in 1 2; do
     rm -rf "$D/data/g$gen"
     # shellcheck disable=SC2086
@@ -475,6 +479,7 @@ while [ ! -f "$D/STOP" ]; do
       --out "$D/data/g$gen" \
       --onnx "$D/nets/g$sp" \
       --workers "$WORKERS" --games "$GAMES_PER_WORKER" \
+      --gen-concurrent "$GEN_CONCURRENT" --rooted-tasks "$ROOTED_TASKS" \
       --lattice-sessions "$LATTICE_SESSIONS" \
       --n1 "$N1" --inflight "$INFLIGHT" \
       --target-t1 "$TARGET_T1" --secs "$GEN_SECS" \
@@ -532,6 +537,7 @@ while [ ! -f "$D/STOP" ]; do
         --out "$D/data/g${gen}_genaux" \
         --onnx "$D/nets/g$sp" \
         --workers "$WORKERS" --games "$GAMES_PER_WORKER" \
+        --gen-concurrent "$GEN_CONCURRENT" \
         --lattice-sessions "$LATTICE_SESSIONS" \
         --n1 "$GEN_AUX_N1" --menu-visits "$GEN_AUX_MENU_VISITS" --inflight "$INFLIGHT" \
         --target-t1 "$GEN_AUX_TARGET_MLG1" --secs "$GEN_AUX_SECS" \

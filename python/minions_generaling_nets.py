@@ -768,11 +768,13 @@ def gen_energy_loss(
     dq_margin=0.0,
     return_parts=False,
 ):
-    """Shift-invariant pairwise ranking loss + within-group variance L2 (`--energy-var-l2 5e-3`).
+    """Shift-invariant pairwise ranking loss + within-group variance L2 (`--gen-e-var-l2`, default `5e-3`).
 
     Strictly shift-invariant: adding any per-group constant `c[g]` to `energy_g[grp == g]` leaves
     BOTH the pairwise ranking term and the within-group variance term identically unchanged.
-    Filters verified candidates by `visits >= wf_min_visits`.
+    Pairwise ranking filters verified candidates by `visits >= wf_min_visits`, while `var_l2`
+    penalizes centered variance `mean((e_g2 - mean_g(e_g2))^2)` across ALL valid candidates in each
+    group (preventing low-visit options like `BuyExtraCredit` from drifting unbounded).
     """
     e = energy_g.float()
     q = target_q.float()
@@ -782,7 +784,14 @@ def gen_energy_loss(
     rank_terms = []
     var_terms = []
     for g in unique_groups:
-        sel = (g_ids == g) & (vis >= float(wf_min_visits)) & torch.isfinite(q)
+        sel_valid = (g_ids == g) & torch.isfinite(q) & torch.isfinite(e)
+        if int(sel_valid.sum()) < 2:
+            continue
+        if float(var_l2) > 0.0:
+            eg_all = e[sel_valid]
+            eg_var = (eg_all - eg_all.mean()).pow(2).mean()
+            var_terms.append(eg_var)
+        sel = sel_valid & (vis >= float(wf_min_visits))
         if int(sel.sum()) < 2:
             continue
         eg = e[sel]
@@ -794,9 +803,6 @@ def gen_energy_loss(
             w = torch.where(valid, dq, torch.zeros_like(dq))
             rank_g = (w * F.softplus(-de)).sum() / w.sum().clamp_min(1e-6)
             rank_terms.append(rank_g)
-        if float(var_l2) > 0.0:
-            eg_var = (eg - eg.mean()).pow(2).mean()
-            var_terms.append(eg_var)
 
     zero = e.sum() * 0.0
     rank_loss = torch.stack(rank_terms).mean() if rank_terms else zero
@@ -805,6 +811,28 @@ def gen_energy_loss(
     if return_parts:
         return tot, rank_loss, var_loss
     return tot
+
+
+@torch.no_grad()
+def gen_energy_sd(energy_g, grp, target_q=None):
+    """Mean within-group standard deviation of `GenT2` `energy_g` across valid candidates
+    (exact same per-group std convention as `e_sd` in `_accum_sharpness_chunk`)."""
+    e = energy_g.detach().float()
+    g_ids = grp.detach().long()
+    valid_mask = torch.isfinite(e)
+    if target_q is not None:
+        valid_mask = valid_mask & torch.isfinite(target_q.detach().float())
+    unique_groups = torch.unique(g_ids)
+    if len(unique_groups) == 0:
+        return 0.0
+    sd_sum = 0.0
+    n_grp = 0
+    for g in unique_groups:
+        sel = (g_ids == g) & valid_mask
+        if int(sel.sum()) >= 2:
+            sd_sum += float(e[sel].std().item())
+            n_grp += 1
+    return float(sd_sum / n_grp) if n_grp > 0 else 0.0
 
 
 class GenCoreExport(nn.Module):
@@ -2484,6 +2512,7 @@ def run_generaling_train(
             tot_loss = l2_tot if tot_loss is None else (tot_loss + l2_tot)
             last_losses["gen_t2_energy"] = float(l_e.detach())
             last_losses["gen_t2_v"] = float(l_v2.detach())
+            last_losses["gen_e_sd"] = gen_energy_sd(eg, grp_t, q_t)
 
         # 3. Engine 2: CurriedBoardEbm + BoardProposalNet
         if len(tr_bd_idx) > 0:
@@ -2589,7 +2618,9 @@ def evaluate_split_global_vs_teacher(
         idx_t1 = np.sort(rng.choice(n_tot, size=n_use, replace=False)) if n_use < n_tot else np.arange(n_tot)
         t1_set = L.ArbT1Set(recs_t1[idx_t1], rids_t1[idx_t1], bank, dev)
         targets = torch.from_numpy(recs_t1["target"][idx_t1].astype(np.float32)).to(dev)
-        z_out, out_known = L.outcome_value_discounted(recs_t1[idx_t1])
+        t1_gctx_eval = read_gctx_for_chunks([holdout_dir], "t1", expected_n=len(recs_t1))
+        t1_caps_eval = L.infer_t1_turn_cap(recs_t1, gctx=t1_gctx_eval)
+        z_out, out_known = L.outcome_value_discounted(recs_t1[idx_t1], turn_cap=t1_caps_eval[idx_t1])
         z_out_t = torch.from_numpy(z_out).to(dev)
         out_known_t = torch.from_numpy(out_known).to(dev)
         has_search = torch.from_numpy(recs_t1["visits"][idx_t1] > 0).to(dev)
@@ -2946,7 +2977,9 @@ def run_split_global_distill(
     t1_set = L.ArbT1Set(recs_t1, rids_t1, bank, dev)
     t1_targets = torch.from_numpy(recs_t1["target"].astype(np.float32)).to(dev)
     t1_has_search = torch.from_numpy(recs_t1["visits"] > 0).to(dev)
-    z_out_np, has_out_np = L.outcome_value_discounted(recs_t1)
+    t1_gctx_p0 = read_gctx_for_chunks(data_dirs, "t1", expected_n=len(recs_t1)) if len(recs_t1) else None
+    t1_caps_p0 = L.infer_t1_turn_cap(recs_t1, gctx=t1_gctx_p0)
+    z_out_np, has_out_np = L.outcome_value_discounted(recs_t1, turn_cap=t1_caps_p0)
     t1_out = torch.from_numpy(z_out_np).to(dev)
     t1_has_out = torch.from_numpy(has_out_np).to(dev)
     t2_set = L.ArbT2Set(recs_t2, kids_t2, rids_t2, bank, dev, lv_slots=ls)
@@ -4036,12 +4069,16 @@ def run_split_global_rl_train(
     if et_updates:
         L.ENERGY_TARGET.update(et_updates)
     L.ENERGY_TARGET["rng"] = np.random.default_rng(int(args.seed) + 1337)
+    raw_gevl2_cfg = getattr(args, "gen_e_var_l2", None)
+    gen_e_var_l2 = float(raw_gevl2_cfg) if raw_gevl2_cfg is not None else (float(args.energy_var_l2) if float(args.energy_var_l2) > 0.0 else 5e-3)
+    if gen_e_var_l2 < 0.0 or not math.isfinite(gen_e_var_l2):
+        raise ValueError(f"--gen-e-var-l2 must be finite and >= 0, got {gen_e_var_l2}")
     print(
         f"split-global RL config: preset={getattr(args, 'preset', 's-era')} "
         f"energy=({L.ENERGY_TARGET['kind']}, w={args.energy_weight}, tau={L.ENERGY_TARGET['tau']}, "
         f"min_gv={args.energy_min_group_visits}, batch={args.energy_batch}, chunk={args.energy_chunk_kids}, "
         f"strat_top={L.ENERGY_TARGET.get('strat_top', 0)}, pair_rel={L.ENERGY_TARGET.get('pair_rel', False)}, "
-        f"var_l2={L.ENERGY_TARGET.get('var_l2', 0.0)}, wf=({L.ENERGY_TARGET.get('within_fate_weight', 0.0)},"
+        f"var_l2={L.ENERGY_TARGET.get('var_l2', 0.0)}, gen_e_var_l2={gen_e_var_l2}, wf=({L.ENERGY_TARGET.get('within_fate_weight', 0.0)},"
         f"dq={L.ENERGY_TARGET.get('within_fate_dq', 0.006)},mv={L.ENERGY_TARGET.get('within_fate_min_visits', 0)}), "
         f"detach={bool(args.energy_detach)}, max_gens={args.energy_max_gens}) "
         f"t1=(ow={args.outcome_weight}, disc={bool(args.outcome_discount)}, vn0={args.t1_visit_n0}, "
@@ -4164,7 +4201,8 @@ def run_split_global_rl_train(
     stage1 = xs1.stage if xs1 is not None else None
     if _sl is None:
         import minions_steps_learner as _sl
-    out1_np, has_out1_np = L.outcome_value_discounted(r1) if args.outcome_discount else _sl.outcome_value(r1)
+    t1_caps = L.infer_t1_turn_cap(r1, gctx=t1_gctx) if len(r1) else np.zeros(0, dtype=np.int32)
+    out1_np, has_out1_np = L.outcome_value_discounted(r1, turn_cap=t1_caps) if args.outcome_discount else _sl.outcome_value(r1)
     has_out1 = torch.from_numpy(has_out1_np).to(dev)
     out1 = torch.from_numpy(out1_np).to(dev)
     vis1 = torch.from_numpy(r1["visits"].astype(np.float32)).to(dev) if len(r1) else torch.empty(0, device=dev)
@@ -4253,7 +4291,6 @@ def run_split_global_rl_train(
         )
 
     has_gen_data = bool(len(tr_g1_idx) or len(g2_groups_tr) or len(tr_bd_idx))
-    gen_e_var_l2 = float(args.energy_var_l2) if float(args.energy_var_l2) > 0.0 else 5e-3
     gen_wf_min_v = int(args.energy_wf_min_visits) if int(args.energy_wf_min_visits) > 0 else 4
     rng_np = np.random.default_rng(int(args.seed) + 1337)
 
@@ -4490,6 +4527,7 @@ def run_split_global_rl_train(
                         eg, vg2 = gen_bundle.gen_t2(gh_r, grp_t, cd_t)
                         ex["gen_t2_energy"] = float(gen_energy_loss(eg, grp_t, q_t, v_t, var_l2=gen_e_var_l2, wf_min_visits=gen_wf_min_v).item())
                         ex["gen_t2_v_mse"] = float((vg2 - q_t).pow(2).mean().item())
+                        ex["gen_e_sd"] = gen_energy_sd(eg, grp_t, q_t)
                     if len(ho_bd_idx_h) > 0:
                         sub_b = r_bd_h[ho_bd_idx_h[:512]]
                         ph_b = torch.from_numpy(np.ascontiguousarray(sub_b["pool_h128"])).to(dev)
@@ -4571,7 +4609,8 @@ def run_split_global_rl_train(
         xs1_f = L.ArbT1Set(f_r1, f_t1_rids, f_bank, dev) if len(f_r1) else None
         ys1_f = torch.from_numpy(f_r1["target"].astype(np.float32)).to(dev) if len(f_r1) else torch.empty(0, device=dev)
         stage1_f = xs1_f.stage if xs1_f is not None else None
-        out1_f_np, has_out1_f_np = L.outcome_value_discounted(f_r1) if args.outcome_discount else _sl.outcome_value(f_r1)
+        f_t1_caps = L.infer_t1_turn_cap(f_r1, gctx=f_t1_gctx) if len(f_r1) else np.zeros(0, dtype=np.int32)
+        out1_f_np, has_out1_f_np = L.outcome_value_discounted(f_r1, turn_cap=f_t1_caps) if args.outcome_discount else _sl.outcome_value(f_r1)
         has_out1_f = torch.from_numpy(has_out1_f_np).to(dev)
         out1_f = torch.from_numpy(out1_f_np).to(dev)
         vis1_f = torch.from_numpy(f_r1["visits"].astype(np.float32)).to(dev) if len(f_r1) else torch.empty(0, device=dev)
@@ -5188,6 +5227,7 @@ def run_split_global_rl_train(
         "energy_strat_top": int(L.ENERGY_TARGET.get("strat_top", 0)),
         "energy_pair_rel": bool(L.ENERGY_TARGET.get("pair_rel", False)),
         "energy_var_l2": float(L.ENERGY_TARGET.get("var_l2", 0.0)),
+        "gen_e_var_l2": float(gen_e_var_l2),
         "energy_within_fate_weight": float(L.ENERGY_TARGET.get("within_fate_weight", 0.0)),
         "energy_within_fate_dq": float(L.ENERGY_TARGET.get("within_fate_dq", 0.006)),
         "energy_wf_min_visits": int(L.ENERGY_TARGET.get("within_fate_min_visits", 0)),

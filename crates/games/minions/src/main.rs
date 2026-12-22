@@ -147,9 +147,13 @@ struct LatticeGenPhase5Args {
     /// cash jitter on top of the even bid for money-slope calibration.
     #[arg(long)]
     open_even_bid_jitter_frac: Option<f64>,
-    /// Pre-screen max `|bid - baseline|` for even-bid openings (`0` = off; default `6`).
-    #[arg(long, alias = "even-bid-screen-max", default_value_t = 6)]
-    open_even_bid_max: i16,
+    /// Minimum signed Turn-0 handicap bid `h` for `--generaling` even-bid openings (default `-8`).
+    #[arg(long, allow_hyphen_values = true)]
+    open_even_bid_min: Option<i16>,
+    /// Pre-screen max `|bid - baseline|` for even-bid openings (`0` = off; default `6` legacy,
+    /// `16` for `--generaling`).
+    #[arg(long, alias = "even-bid-screen-max", allow_hyphen_values = true)]
+    open_even_bid_max: Option<i16>,
     /// Pre-screen max `|v_x - target|` for even-bid openings (`0.0` = off; default `0.08`).
     #[arg(long, alias = "even-bid-screen-tol", default_value_t = 0.08)]
     open_even_bid_tol: f32,
@@ -2308,7 +2312,7 @@ struct LatticeGenArgs {
     /// Tier-2 phase: search this many nodes per tier-1 record (`s*`-era default `3.0`, 0: the whole queue).
     #[arg(long)]
     rooted_per_t1: Option<f64>,
-    /// Searches per worker at a time in the rooted tier-2 phase (`s*`-era default `8`).
+    /// Searches per worker at a time in the rooted tier-2 phase (`s*`-era default `12`).
     #[arg(long)]
     rooted_tasks: Option<usize>,
     /// Variant tier-2 records (`GenConfig::rooted_keep`; 0 = off): with --rooted-n 1024 and 512, t2/ holds today's
@@ -2496,6 +2500,10 @@ struct LatticeGenArgs {
     /// default scales cleanly with `n1` via `(n1 / 2).clamp(16, 64)`).
     #[arg(long)]
     menu_visits: Option<u32>,
+    /// Concurrent active games pipelined per OS worker thread in `--generaling` self-play
+    /// (`1..=4`, default `3`).
+    #[arg(long)]
+    gen_concurrent: Option<usize>,
     #[command(flatten)]
     gen_cli: GeneralingCliArgs,
 }
@@ -3326,7 +3334,18 @@ fn resolve_lattice_gen_config(lg: &LatticeGenArgs) -> Result<(GenConfig, usize)>
             .phase5
             .open_even_bid_jitter_frac
             .unwrap_or(base.open_even_bid_jitter_frac),
-        even_bid_screen_max: lg.phase5.open_even_bid_max,
+        even_bid_screen_max: lg
+            .phase5
+            .open_even_bid_max
+            .unwrap_or(base.even_bid_screen_max),
+        open_even_bid_min: lg
+            .phase5
+            .open_even_bid_min
+            .unwrap_or(base.open_even_bid_min),
+        open_even_bid_max: lg
+            .phase5
+            .open_even_bid_max
+            .unwrap_or(base.open_even_bid_max),
         even_bid_screen_tol: lg.phase5.open_even_bid_tol,
         even_bid_screen_tries: lg.phase5.open_even_bid_tries,
         ramp_secs: lg.ramp_secs.unwrap_or(base.ramp_secs),
@@ -3368,7 +3387,11 @@ fn resolve_lattice_gen_config(lg: &LatticeGenArgs) -> Result<(GenConfig, usize)>
             .phase5
             .rooted_stage_balance
             .unwrap_or(base.rooted_stage_balance),
-        rooted_tasks: lg.rooted_tasks.unwrap_or(base.rooted_tasks),
+        rooted_tasks: lg.rooted_tasks.unwrap_or(if lg.gen_cli.generaling {
+            12
+        } else {
+            base.rooted_tasks
+        }),
         rooted_keep: lg.rooted_keep,
         rank_visits: lg.rank_visits,
         rank_orders: lg.rank_orders,
@@ -3408,6 +3431,10 @@ fn resolve_lattice_gen_config(lg: &LatticeGenArgs) -> Result<(GenConfig, usize)>
         split_global: lg.gen_cli.split_global,
         greedy_techline: lg.gen_cli.greedy_techline,
         ply3_ebm: lg.gen_cli.ply3_ebm,
+        gen_concurrent_games: lg
+            .gen_concurrent
+            .unwrap_or(base.gen_concurrent_games)
+            .clamp(1, 4),
         open_workers: if lg.open_workers > 0 {
             lg.open_workers
         } else {
@@ -4462,11 +4489,12 @@ async fn main() -> anyhow::Result<()> {
                 };
                 let eff_adv_necro = adv_necro_sel.unwrap_or(gen_base.adv_necro_sel);
                 let eff_even_bid = even_bid.unwrap_or(!legacy_defaults && handicap.is_none());
-                let eff_handicap = handicap.unwrap_or(3).max(0) as u16;
+                let eff_handicap = handicap.unwrap_or(3);
+                let eff_bid_min = gen_base.open_even_bid_min;
                 let eff_bid_max = if eval_bid_max > 0 {
                     eval_bid_max
                 } else {
-                    gen_base.even_bid_screen_max
+                    gen_base.open_even_bid_max
                 };
                 let load_gen_player = |spec: &str,
                                        seat_n1: u32,
@@ -4569,6 +4597,7 @@ async fn main() -> anyhow::Result<()> {
                     spells_wave,
                     handicap: eff_handicap,
                     even_bid: eff_even_bid,
+                    even_bid_min: eff_bid_min,
                     even_bid_max: eff_bid_max,
                     adv_necro_sel: eff_adv_necro,
                     random_maps,
@@ -7030,7 +7059,8 @@ mod tests {
         };
         assert_eq!(lg_def.roster_mix, DEFAULT_ROSTER_MIX);
         assert_eq!(lg_def.phase5.open_even_bid_zero_frac, None);
-        assert_eq!(lg_def.phase5.open_even_bid_max, 6);
+        assert_eq!(lg_def.phase5.open_even_bid_min, None);
+        assert_eq!(lg_def.phase5.open_even_bid_max, None);
         assert!((lg_def.phase5.open_even_bid_tol - 0.08).abs() < 1e-6);
         assert_eq!(lg_def.phase5.open_even_bid_tries, 8);
         assert!((lg_def.phase5.rooted_search_max_secs - 20.0).abs() < 1e-9);
@@ -7047,6 +7077,8 @@ mod tests {
             "1.0",
             "--open-even-bid-zero-frac",
             "0.20",
+            "--open-even-bid-min",
+            "-4",
             "--even-bid-screen-max",
             "5",
             "--even-bid-screen-tol",
@@ -7055,16 +7087,20 @@ mod tests {
             "10",
             "--rooted-search-max-secs",
             "15",
+            "--gen-concurrent",
+            "3",
         ]);
         let Cmd::LatticeGen(lg_on) = cli_on.cmd else {
             panic!("expected LatticeGen");
         };
         assert!((lg_on.phase5.open_even_bid_frac.unwrap() - 1.0).abs() < 1e-9);
         assert!((lg_on.phase5.open_even_bid_zero_frac.unwrap() - 0.20).abs() < 1e-9);
-        assert_eq!(lg_on.phase5.open_even_bid_max, 5);
+        assert_eq!(lg_on.phase5.open_even_bid_min, Some(-4));
+        assert_eq!(lg_on.phase5.open_even_bid_max, Some(5));
         assert!((lg_on.phase5.open_even_bid_tol - 0.06).abs() < 1e-6);
         assert_eq!(lg_on.phase5.open_even_bid_tries, 10);
         assert!((lg_on.phase5.rooted_search_max_secs - 15.0).abs() < 1e-9);
+        assert_eq!(lg_on.gen_concurrent, Some(3));
 
         // 3. Defaults & explicit eval-screen + techline_var flags on steps-match.
         let cli_sm_def = parse_cli(&[
@@ -7762,5 +7798,55 @@ mod tests {
         assert!(cfg_ov.t1.core_thompson);
         assert_eq!(cfg_ov.t1.backup_p, 16.0);
         assert_eq!(cfg_ov.t1.c_ch1, 2.0);
+
+        // Generaling CLI defaults: open_even_bid_min=-8, open_even_bid_max=16,
+        // rooted_tasks=12, gen_concurrent_games=3 (and explicit override works).
+        let cli_gen = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/out",
+            "--onnx",
+            "dummy",
+            "--spells-wave",
+            "6",
+            "--generaling",
+        ]);
+        let Cmd::LatticeGen(lg_gen) = cli_gen.cmd else {
+            panic!("expected LatticeGen");
+        };
+        let (cfg_gen, _) = resolve_lattice_gen_config(&lg_gen).unwrap();
+        assert_eq!(cfg_gen.open_even_bid_min, -8);
+        assert_eq!(cfg_gen.open_even_bid_max, 16);
+        assert_eq!(cfg_gen.rooted_tasks, 12);
+        assert_eq!(cfg_gen.gen_concurrent_games, 3);
+
+        let cli_gen_ov = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/out",
+            "--onnx",
+            "dummy",
+            "--spells-wave",
+            "6",
+            "--generaling",
+            "--open-even-bid-min",
+            "-4",
+            "--open-even-bid-max",
+            "12",
+            "--gen-concurrent",
+            "2",
+            "--rooted-tasks",
+            "10",
+        ]);
+        let Cmd::LatticeGen(lg_gen_ov) = cli_gen_ov.cmd else {
+            panic!("expected LatticeGen");
+        };
+        let (cfg_gen_ov, _) = resolve_lattice_gen_config(&lg_gen_ov).unwrap();
+        assert_eq!(cfg_gen_ov.open_even_bid_min, -4);
+        assert_eq!(cfg_gen_ov.open_even_bid_max, 12);
+        assert_eq!(cfg_gen_ov.gen_concurrent_games, 2);
+        assert_eq!(cfg_gen_ov.rooted_tasks, 10);
     }
 }

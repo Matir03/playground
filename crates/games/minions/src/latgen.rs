@@ -120,10 +120,11 @@ use crate::t2route;
 use crate::tally::flush as flush_tally;
 use crate::techline::{TechlineConfig, TechlineState};
 use crate::tier1::{
-    edge_v, effective_menu_visits, eval_generaling_bid_values, is_decided_turn_t1, ChanceKind,
-    DummyGenEval, GenCtxGuard, GeneralingEval, MlbdSample, Mlg1Sample, Mlg2Sample, Need1,
-    SpecialTurn, T1Params, Tier1, TwoStageConfig, Visit, MLGC_MAGIC, MLGC_REC_BYTES, MLGC_VERSION,
-    XWORLD_SHARED_STATS,
+    edge_v, effective_menu_visits, eval_generaling_bid_values, generaling_start_money,
+    is_decided_turn_t1, ChanceKind, DummyGenEval, GenCtxGuard, GeneralingEval, MlbdSample,
+    Mlg1Sample, Mlg2Sample, Need1, SpecialTurn, Stage2PendingBatch, Stage2SearchState,
+    Stage2TurnPrep, T1Params, Tier1, TwoStageConfig, TwoStageTurnOut, Visit, MLGC_MAGIC,
+    MLGC_REC_BYTES, MLGC_VERSION, XWORLD_SHARED_STATS,
 };
 use crate::turn::{realize as realize_turn, TurnSpec, NO_MOVE};
 use crate::units::{
@@ -1013,6 +1014,12 @@ pub struct GenConfig {
     pub open_even_bid_jitter_frac: f64,
     /// Reject even-bid openings with `|bid - baseline| > even_bid_screen_max` (`0` = off).
     pub even_bid_screen_max: i16,
+    /// Minimum signed Turn-0 handicap bid `h` evaluated for `--generaling` even-bid starts
+    /// (`[-h, 0]` for `h < 0`, default `-8`).
+    pub open_even_bid_min: i16,
+    /// Maximum signed Turn-0 handicap bid `h` evaluated for `--generaling` even-bid starts
+    /// (`[0, h]` for `h >= 0`, default `16`).
+    pub open_even_bid_max: i16,
     /// Reject even-bid openings with `|v_x - target| > even_bid_screen_tol` (`0.0` = off).
     pub even_bid_screen_tol: f32,
     /// Maximum even-bid screening retries before picking the closest candidate (min `1`).
@@ -1148,6 +1155,10 @@ pub struct GenConfig {
     pub greedy_techline: bool,
     /// Enable Phase 1.1 Ply 3+ continuous curried EBM (`--ply3-ebm`).
     pub ply3_ebm: bool,
+    /// Number of concurrent active games pipelined per worker thread in `--generaling` self-play
+    /// (`1..=4`, default `3`: alternates 2 ping-pong Stage-2 groups so `WORKERS <= 16` achieves
+    /// `48` concurrent games on 1 session with exact `INFLIGHT` search semantics).
+    pub gen_concurrent_games: usize,
 }
 
 impl Default for GenConfig {
@@ -1282,6 +1293,8 @@ impl Default for GenConfig {
             open_even_bid_zero_frac: 0.0,
             open_even_bid_jitter_frac: 0.0,
             even_bid_screen_max: 6,
+            open_even_bid_min: -8,
+            open_even_bid_max: 16,
             even_bid_screen_tol: 0.08,
             even_bid_screen_tries: 8,
             step_search: false,
@@ -1329,6 +1342,7 @@ impl Default for GenConfig {
             split_global: false,
             greedy_techline: false,
             ply3_ebm: false,
+            gen_concurrent_games: 3,
         }
     }
 }
@@ -1364,6 +1378,8 @@ impl GenConfig {
             open_even_bid_zero_frac: 0.20,
             open_even_bid_jitter_frac: 0.25,
             even_bid_screen_max: 6,
+            open_even_bid_min: -8,
+            open_even_bid_max: 16,
             even_bid_screen_tol: 0.08,
             even_bid_screen_tries: 8,
             ramp_secs: 2.0,
@@ -1375,7 +1391,7 @@ impl GenConfig {
             rooted_frac: 1.0,
             rooted_per_t1: 3.0,
             rooted_secs: 0.0,
-            rooted_tasks: 8,
+            rooted_tasks: 12,
             rooted_search_max_secs: 20.0,
             rooted_stage_balance: true,
             rooted_prior_floor: 0.02,
@@ -1404,6 +1420,7 @@ impl GenConfig {
             t1_cs_eb_n0: 8.0,
             t1_ed_to_t2: true,
             rooted_exclude_ed: false,
+            gen_concurrent_games: 3,
             ..Self::default()
         }
     }
@@ -11504,35 +11521,48 @@ pub fn sample_p2w_from_probs(mp_probs: &[(u8, f64)], default_p2w: u8, rng: &mut 
         .map_or(default_p2w.max(1), |&(ptw, _)| ptw)
 }
 
-/// Pick the handicap `h in 0..vals.len()` whose value `vals[h]` is closest to `target`
-/// (breaking ties toward standard handicap `3`).
-pub fn pick_best_generaling_bid(vals: &[f32], target: f32) -> (u16, f32) {
-    let mut best_h = 0usize;
+/// Pick the signed handicap `h = min_h + idx` whose value `vals[idx]` is closest to `target`
+/// (breaking ties neutrally toward `0`, preferring `h >= 0` on equal `|h|`).
+pub fn pick_best_generaling_bid(vals: &[f32], min_h: i16, target: f32) -> (i16, f32) {
+    let mut best_h = if vals.is_empty() {
+        0i16
+    } else {
+        let max_h = min_h.saturating_add((vals.len() - 1).min(i16::MAX as usize) as i16);
+        0i16.clamp(min_h, max_h)
+    };
     let mut best_v = 0.5f32;
     let mut best_err = f32::INFINITY;
-    for (h, &v) in vals.iter().enumerate() {
+    for (idx, &v) in vals.iter().enumerate() {
         if !v.is_finite() {
             continue;
         }
+        let h = min_h.saturating_add(idx.min(i16::MAX as usize) as i16);
         let err = (v - target).abs();
-        let better = err + 1e-6 < best_err
-            || ((err - best_err).abs() <= 1e-6
-                && ((h as i32 - 3).abs() < (best_h as i32 - 3).abs()));
+        let h_abs = i32::from(h).abs();
+        let best_abs = i32::from(best_h).abs();
+        let tie_better = h_abs < best_abs || (h_abs == best_abs && h > best_h);
+        let better =
+            err + 1e-6 < best_err || ((err - best_err).abs() <= 1e-6 && tie_better);
         if better {
             best_h = h;
             best_v = v;
             best_err = err;
         }
     }
-    (best_h as u16, best_v)
+    (best_h, best_v)
 }
 
-/// Apply starting handicap `handicap` (`money = [4*B, 4*B + handicap]`) to a fresh Turn-0
-/// Generaling [`MatchState`] and refresh doom baselines and per-board public views.
-pub fn apply_generaling_bid_handicap(ms: &mut MatchState, handicap: u16) {
-    let nb = ms.num_boards.clamp(1, B_MAX as u8);
-    let base_m = 4u16.saturating_mul(u16::from(nb));
-    ms.money = [base_m, base_m.saturating_add(handicap)];
+/// Apply signed starting handicap `handicap` (`money = [0, h]` for `h >= 0`, `[-h, 0]` for
+/// `h < 0`) to a fresh Turn-0 Generaling [`MatchState`] and refresh doom baselines and
+/// per-board public views.
+pub fn apply_generaling_bid_handicap(ms: &mut MatchState, handicap: i16) {
+    let start_money = generaling_start_money(handicap);
+    ms.money = start_money;
+    for b in 0..(ms.num_boards as usize).min(B_MAX) {
+        if let Some(ref mut board) = ms.boards[b] {
+            board.money = start_money;
+        }
+    }
     ms.refresh_turn_doom_baseline();
     ms.sync_boards_public_view();
 }
@@ -11546,7 +11576,7 @@ pub fn init_generaling_match_state(
     points_to_win: u8,
     turn_cap: u16,
     spells_wave: u8,
-    handicap: u16,
+    handicap: i16,
     random_map_frac: f64,
     water_frac: f64,
     adv_necro_sel: bool,
@@ -11577,10 +11607,7 @@ pub fn init_generaling_match_state(
         }
         boards.push(b);
     }
-    let start_money = [
-        4u16.saturating_mul(u16::from(nb)),
-        4u16.saturating_mul(u16::from(nb)).saturating_add(handicap),
-    ];
+    let start_money = generaling_start_money(handicap);
     let spell_pool = if spells_wave >= 1 {
         Some(TeamSpellPool::new(spell_mask, [rng.gen(), rng.gen()]))
     } else {
@@ -11599,7 +11626,7 @@ pub fn init_generaling_match_state(
 }
 
 /// Sample a fresh Generaling match start (`p2w`, `turn_cap = cfg.turn_cap * p2w`,
-/// `adv_necro_sel`, and starting handicap decided by batched `open-even-bid` when enabled).
+/// `adv_necro_sel`, and signed starting handicap decided by batched `open-even-bid` when enabled).
 #[allow(clippy::too_many_arguments)]
 fn sample_generaling_game_start(
     cfg: &GenConfig,
@@ -11608,12 +11635,12 @@ fn sample_generaling_game_start(
     gen_eval: &dyn GeneralingEval,
     seed: u64,
     rng: &mut ChaCha8Rng,
-) -> Result<(MatchState, u8, u16)> {
+) -> Result<(MatchState, u8, i16)> {
     let p2w = sample_p2w_from_probs(&cfg.mp_probs, cfg.points_to_win, rng);
     let eff_turn_cap = cfg.turn_cap.saturating_mul(u16::from(p2w));
     let use_bid = cfg.open_even_bid_frac > 0.0 && rng.gen::<f64>() < cfg.open_even_bid_frac;
     if !use_bid {
-        let h = cfg.handicap.unwrap_or(3).max(0) as u16;
+        let h = cfg.handicap.unwrap_or(3).clamp(-EVEN_BID_MAX, EVEN_BID_MAX);
         let ms = init_generaling_match_state(
             nb,
             p2w,
@@ -11628,15 +11655,16 @@ fn sample_generaling_game_start(
         return Ok((ms, p2w, h));
     }
 
-    let max_h = (cfg.even_bid_screen_max.max(0) as u16).min(20);
+    let min_h = cfg.open_even_bid_min.clamp(-EVEN_BID_MAX, EVEN_BID_MAX);
+    let max_h = cfg.open_even_bid_max.clamp(min_h, EVEN_BID_MAX);
     let tries = cfg.even_bid_screen_tries.max(1);
     let target = even_bid_target(0);
     let tol = cfg.even_bid_screen_tol;
-    // Honor `open_even_bid_zero_frac` cleanly: Turn-0 exact starts still evaluate the fair bid `h`
-    // in `0..=max_h` (with zero opening-turn cash inflation).
+    // Honor `open_even_bid_zero_frac` cleanly: Turn-0 exact starts evaluate the signed fair bid
+    // `h in min_h..=max_h` (`[0, h]` for `h >= 0`, `[-h, 0]` for `h < 0`).
     let _is_zero_open =
         cfg.open_even_bid_zero_frac > 0.0 && rng.gen::<f64>() < cfg.open_even_bid_zero_frac;
-    let mut best_cand: Option<(MatchState, u16, f32)> = None;
+    let mut best_cand: Option<(MatchState, i16, f32)> = None;
     for attempt in 0..tries {
         let ms = init_generaling_match_state(
             nb,
@@ -11651,12 +11679,13 @@ fn sample_generaling_game_start(
         )?;
         let vals = eval_generaling_bid_values(
             &ms,
+            min_h,
             max_h,
             board_eval,
             gen_eval,
             seed ^ (u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
         )?;
-        let (h, v) = pick_best_generaling_bid(&vals, target);
+        let (h, v) = pick_best_generaling_bid(&vals, min_h, target);
         let err = (v - target).abs();
         let better = best_cand
             .as_ref()
@@ -11673,7 +11702,7 @@ fn sample_generaling_game_start(
         if rng.gen::<bool>() {
             chosen_h = chosen_h.saturating_add(1).min(max_h);
         } else {
-            chosen_h = chosen_h.saturating_sub(1);
+            chosen_h = chosen_h.saturating_sub(1).max(min_h);
         }
     }
     apply_generaling_bid_handicap(&mut best_ms, chosen_h);
@@ -11799,10 +11828,10 @@ struct GenWorkerOut {
     cap_hits: u64,
     decided_stops: u64,
     p2w_counts: [u64; 3], // [p2w==1, p2w==2, p2w>=3]
-    bid_sum: u64,
+    bid_sum: i64,
     bid_cnt: u64,
-    bid_min: u16,
-    bid_max: u16,
+    bid_min: i16,
+    bid_max: i16,
     rooted_done: u64,
     rooted_unreached: u64,
     rooted_timed_out: u64,
@@ -11847,8 +11876,8 @@ impl GenWorkerOut {
             p2w_counts: [0; 3],
             bid_sum: 0,
             bid_cnt: 0,
-            bid_min: u16::MAX,
-            bid_max: 0,
+            bid_min: i16::MAX,
+            bid_max: i16::MIN,
             rooted_done: 0,
             rooted_unreached: 0,
             rooted_timed_out: 0,
@@ -12322,10 +12351,9 @@ fn run_generaling_rooted_phase(
         return Ok(0.0);
     }
 
-    // Cap Rooted T2 threads to `available_parallelism - 2` (20 on 22-core hosts, matching
-    // `board10_spells`) so high self-play `WORKERS` (e.g. 64) never oversubscribes CPU or RSS
-    // during Rooted T2 (`20 * 8 = 160` concurrent lattices).
-    let max_rooted_w = thread::available_parallelism().map_or(20, |n| n.get().saturating_sub(2).max(1));
+    // Cap Rooted T2 threads strictly to <= 16 physical cores (`cfg.workers.clamp(1, 16)`, never 20)
+    // so Rooted T2 never oversubscribes physical cores or RSS (`16 * 10 = 160` lattices).
+    let max_rooted_w = cfg.workers.clamp(1, 16);
     let rooted_workers = worker_outs.len().min(max_rooted_w).max(1);
     let slots_per_worker = cfg.rooted_tasks.max(1);
     let pipe_groups = cfg.pipeline.max(1).min(slots_per_worker);
@@ -12991,7 +13019,7 @@ pub struct GenCarryoverGame {
     pub match_state: MatchStateSer,
     pub game_id: u64,
     pub p2w: u8,
-    pub bid: u16,
+    pub bid: i16,
     pub board_start_turn: u16,
     pub prev_scores: [u8; 2],
     pub ply_offset: u32,
@@ -13164,6 +13192,953 @@ pub fn load_gen_carryover(
     Ok(hdr.games)
 }
 
+/// One live Generaling game driven by a worker thread (supports both sequential `K=1` and
+/// ping-pong pipelined `K=2..=4` concurrent Stage-2 searches per OS worker thread).
+struct ActiveGenGame {
+    ms: MatchState,
+    game_id: u64,
+    p2w: u8,
+    chosen_bid: i16,
+    board_start_turn: u16,
+    prev_scores: [u8; 2],
+    ply_offset: u32,
+    ply: u32,
+    age: u16,
+    was_carried: bool,
+    max_plies: u32,
+    pending_mlg1_meta: Vec<PendingGenMlg1Meta>,
+    pending_mlg1_raw: Vec<u8>,
+    pending_mlg2_meta: Vec<PendingGenMlg2Meta>,
+    pending_mlg2_raw: Vec<u8>,
+    pending_t1_meta: Vec<PendingGenT1Meta>,
+    pending_t1_msta_raw: Vec<u8>,
+    pending_t1_gctx_raw: Vec<u8>,
+    pending_t1_roster_raw: Vec<u8>,
+    stage2: Option<Box<Stage2SearchState>>,
+}
+
+/// One ping-pong pipeline group inside a Generaling worker thread.
+struct GenPipeGroup {
+    slots: Vec<ActiveGenGame>,
+    inflight: Option<Vec<(usize, Stage2PendingBatch)>>,
+}
+
+impl GenPipeGroup {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            inflight: None,
+        }
+    }
+}
+
+/// Open the next Generaling game for a worker: pops from `shared_carryover_q` first, then
+/// starts fresh games up to `games_per_worker` with globally unique `game_id`s.
+#[allow(clippy::too_many_arguments)]
+fn open_next_gen_game(
+    cfg: &GenConfig,
+    nb: u8,
+    wid: usize,
+    games_per_worker: usize,
+    fresh_started: &mut usize,
+    co_q_ref: &Mutex<VecDeque<GenCarryoverGame>>,
+    reserved_ref: &HashSet<u64>,
+    eval_w: &dyn LatticeEval,
+    gen_eval_w: &dyn GeneralingEval,
+    w_rng: &mut ChaCha8Rng,
+) -> Result<Option<ActiveGenGame>> {
+    let carried_opt = co_q_ref.lock().unwrap().pop_front();
+    let was_carried = carried_opt.is_some();
+    let (
+        ms,
+        game_id,
+        p2w,
+        chosen_bid,
+        board_start_turn,
+        prev_scores,
+        ply_offset,
+        age,
+        pending_mlg1_meta,
+        pending_mlg1_raw,
+        pending_mlg2_meta,
+        pending_mlg2_raw,
+        pending_t1_meta,
+        pending_t1_msta_raw,
+        pending_t1_gctx_raw,
+        pending_t1_roster_raw,
+    ) = if let Some(cg) = carried_opt {
+        let ms_resumed = cg.match_state.to_match_state()?;
+        (
+            ms_resumed,
+            cg.game_id,
+            cg.p2w,
+            cg.bid,
+            cg.board_start_turn,
+            cg.prev_scores,
+            cg.ply_offset,
+            cg.age,
+            cg.mlg1_meta,
+            cg.mlg1_raw,
+            cg.mlg2_meta,
+            cg.mlg2_raw,
+            cg.t1_meta,
+            cg.t1_msta_raw,
+            cg.t1_gctx_raw,
+            cg.t1_roster_raw,
+        )
+    } else if *fresh_started < games_per_worker {
+        let g_i = *fresh_started;
+        *fresh_started += 1;
+        let mut gid_seed = cfg
+            .seed
+            .wrapping_shl(20)
+            .wrapping_add(((wid as u64) << 12) ^ (g_i as u64 + 1));
+        let mut game_id = splitmix64_next(&mut gid_seed);
+        while reserved_ref.contains(&game_id) {
+            game_id = splitmix64_next(&mut gid_seed);
+        }
+        let (ms_fresh, p2w_f, bid_f) =
+            sample_generaling_game_start(cfg, nb, eval_w, gen_eval_w, game_id, w_rng)?;
+        let bst = ms_fresh.turn;
+        let ps = ms_fresh.scores;
+        (
+            ms_fresh,
+            game_id,
+            p2w_f,
+            bid_f,
+            bst,
+            ps,
+            0u32,
+            0u16,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    } else {
+        return Ok(None);
+    };
+
+    let eff_turn_cap = ms.turn_cap;
+    let max_plies = if eff_turn_cap == 0 {
+        200u32
+    } else {
+        u32::from(eff_turn_cap).saturating_mul(2).saturating_add(8)
+    };
+    Ok(Some(ActiveGenGame {
+        ms,
+        game_id,
+        p2w,
+        chosen_bid,
+        board_start_turn,
+        prev_scores,
+        ply_offset,
+        ply: ply_offset,
+        age,
+        was_carried,
+        max_plies,
+        pending_mlg1_meta,
+        pending_mlg1_raw,
+        pending_mlg2_meta,
+        pending_mlg2_raw,
+        pending_t1_meta,
+        pending_t1_msta_raw,
+        pending_t1_gctx_raw,
+        pending_t1_roster_raw,
+        stage2: None,
+    }))
+}
+
+/// Build the per-turn [`TwoStageConfig`] for one Generaling self-play ply.
+#[allow(clippy::too_many_arguments)]
+fn build_generaling_turn_cfg(
+    cfg: &GenConfig,
+    n1_stage1: u32,
+    n1_stage2: u32,
+    ms: &MatchState,
+    board_start_turn: u16,
+    game_id: u64,
+    ply: u32,
+) -> TwoStageConfig {
+    let n1_stage2_turn = if cfg.t1_early_n1 > 0
+        && u32::from(ms.turn.saturating_sub(board_start_turn)) < cfg.t1_early_turns
+    {
+        cfg.t1_early_n1.max(16)
+    } else {
+        n1_stage2
+    };
+    let menu_visits = effective_menu_visits(n1_stage2_turn, cfg.menu_visits);
+    let mut t1_params = cfg.t1.clone();
+    // Keep synchronous per-game feedback rounds (exact `INFLIGHT` search semantics).
+    t1_params.async_eval = false;
+    t1_params.fv2_root_energy = true;
+    t1_params.spells_det_k = if cfg.spells_wave >= 1 && t1_params.c_ch1 == 0.0 {
+        cfg.spells_det_k.max(1)
+    } else {
+        1
+    };
+    if cfg.keep_tree_protect_top > 0 {
+        t1_params.keep_tree_protect_top = cfg.keep_tree_protect_top;
+    }
+    if cfg.end_dur_mutant && cfg.spells_wave >= 1 {
+        t1_params.end_dur_mutant = true;
+    }
+    TwoStageConfig {
+        t1_params,
+        n1_stage1,
+        n1_stage2: n1_stage2_turn,
+        menu_visits,
+        inflight: cfg.inflight1.max(1),
+        ev_mode: cfg.ev_mode,
+        ply3_ebm: cfg.ply3_ebm,
+        greedy_techline: cfg.greedy_techline,
+        self_play: true,
+        mask_explore_dq: cfg.mask_explore_dq,
+        decided_n1: cfg.decided_n1,
+        decided_margin: cfg.decided_margin,
+        decided_spread: cfg.decided_spread,
+        decided_min_turn: cfg.decided_min_turn,
+        decided_min_child_visits: cfg.decided_min_child_visits,
+        board_start_turn,
+        seed: game_id ^ (u64::from(ply).wrapping_mul(0x517c_c1b7_2722_0a95)),
+        ..TwoStageConfig::default()
+    }
+}
+
+/// Harvest one completed turn's `MLG1`, `MLG2`, `MLBD`, and Stage-2 board `t1`/`t2`/`t1e`/Rooted
+/// records into `slot`, `out`, and `local_rooted`.
+#[allow(clippy::too_many_arguments)]
+fn record_generaling_turn_out(
+    cfg: &GenConfig,
+    gen_only_data: bool,
+    min_t1_visits: u32,
+    slot: &mut ActiveGenGame,
+    turn_out: TwoStageTurnOut,
+    out: &mut GenWorkerOut,
+    t1e_roster_map: &mut HashMap<[u8; MLRS_REC_BYTES], u32>,
+    local_rooted: &mut Vec<GenRootedGroup>,
+    w_rng: &mut ChaCha8Rng,
+    stop_ref: &AtomicBool,
+    tot_board_t1_ref: &AtomicU64,
+    tot_mlg1_ref: &AtomicU64,
+) -> Result<()> {
+    out.stage1_ns = out.stage1_ns.saturating_add(turn_out.stage1_ns);
+    out.stage2_ns = out.stage2_ns.saturating_add(turn_out.stage2_ns);
+
+    let game_id = slot.game_id;
+    let base_g1_idx = slot.pending_mlg1_meta.len();
+    for s1 in &turn_out.mlg1_samples {
+        if s1.visits >= min_t1_visits && gen_only_data {
+            let cur_m1 = tot_mlg1_ref.fetch_add(1, Relaxed) + 1;
+            if cfg.target_t1 > 0 && cur_m1 >= cfg.target_t1 {
+                stop_ref.store(true, Relaxed);
+            }
+        }
+        slot.pending_mlg1_meta.push(PendingGenMlg1Meta {
+            mover_side: s1.mover_side,
+            explore_masked: s1.explore_masked,
+            visits: s1.visits,
+        });
+        encode_mlg1_record(game_id, s1, -1.0f32, &mut slot.pending_mlg1_raw);
+    }
+    for mut s2 in turn_out.mlg2_samples {
+        s2.local_root_idx += base_g1_idx;
+        slot.pending_mlg2_meta.push(PendingGenMlg2Meta {
+            local_root_idx: s2.local_root_idx as u32,
+        });
+        encode_mlg2_record(game_id, 0, &s2, &mut slot.pending_mlg2_raw);
+    }
+    for bd in &turn_out.mlbd_samples {
+        encode_mlbd_record(game_id, bd, &mut out.mlbd_buf);
+        out.mlbd_cnt = out.mlbd_cnt.saturating_add(1);
+    }
+
+    // Harvest full Stage-2 `t1/` + `t2/` + `t1e/` + 1:1 `MLGC` v1 `.gctx` sidecars
+    // ONLY when NOT `--gen-only-data` (so fast lower-N1 auxiliary games NEVER
+    // dilute full-N1 board targets!).
+    if !gen_only_data {
+        let gctx_by_side = turn_out.stage2_gctx_by_side;
+        let s2_ctx_by_side = turn_out.stage2_ctx_by_side;
+        let chosen_sinks = turn_out.board_chosen_sinks;
+        let decided_flags = turn_out.board_decided_stopped;
+
+        let mut all_trees: Vec<(
+            Tier1,
+            u32,
+            [[u8; MLGC_REC_BYTES]; 2],
+            [[f32; GEN_CTX_DIM]; 2],
+            bool,
+            bool,
+        )> = Vec::with_capacity(
+            turn_out.pick_necro_trees.len() + turn_out.board_t1_trees.len(),
+        );
+        for pn in turn_out.pick_necro_trees {
+            all_trees.push((
+                pn.tree,
+                pn.chosen_sink,
+                pn.gctx_by_side,
+                pn.ctx_pair,
+                false,
+                true,
+            ));
+        }
+        for (b_idx, t1_tree) in turn_out.board_t1_trees.into_iter().enumerate() {
+            let sink = chosen_sinks.get(b_idx).copied().unwrap_or(NONE);
+            let dec = decided_flags.get(b_idx).copied().unwrap_or(false);
+            let b_ctx = b_idx.min(B_MAX - 1);
+            all_trees.push((
+                t1_tree,
+                sink,
+                gctx_by_side,
+                [s2_ctx_by_side[0][b_ctx], s2_ctx_by_side[1][b_ctx]],
+                dec,
+                false,
+            ));
+        }
+
+        for (
+            mut t1_tree,
+            chosen_sink_b,
+            tree_gctx_by_side,
+            tree_ctx_pair,
+            was_decided,
+            is_pick_necro,
+        ) in all_trees
+        {
+            if was_decided {
+                out.decided_stops = out.decided_stops.saturating_add(1);
+            }
+            let root_st = t1_tree.nodes[0].state().clone();
+            let root_flipped_idx = usize::from(root_st.flipped);
+            let root_gctx = tree_gctx_by_side[root_flipped_idx];
+            let (root_entry, root_side) = canonical_roster_entry(&root_st);
+            let root_turn_in = arb_turn_inputs(&root_st.base);
+
+            // (a) Stage-2 `t1/` (`MSTA v2`, enforcing `root_n >= min_t1_visits`)
+            let root_n = t1_tree.nodes[0].done_n();
+            if root_n >= min_t1_visits {
+                let rn = &t1_tree.nodes[0];
+                let root_q = if rn.chance_kind == ChanceKind::RootWorld {
+                    let mut sw = 0u32;
+                    let mut sq = 0.0f64;
+                    for &cid in &rn.children {
+                        if let Some(wq) = world_ply2_q_for_parent(&t1_tree, cid) {
+                            let wt = t1_tree.nodes[cid as usize]
+                                .done_n()
+                                .saturating_sub(1);
+                            sw += wt;
+                            sq += f64::from(wt) * wq;
+                        }
+                    }
+                    if sw > 0 {
+                        (sq / f64::from(sw)) as f32
+                    } else {
+                        t1_tree.root_value() as f32
+                    }
+                } else {
+                    t1_tree.root_value() as f32
+                };
+                let prior_v = rn.log.first().map_or(root_q, |e| e.1);
+                encode_msta_record_v2(
+                    0,
+                    root_side,
+                    stage_code(root_st.stage),
+                    root_n,
+                    root_st.base.state.turn,
+                    0,
+                    root_q,
+                    prior_v,
+                    &root_turn_in,
+                    &mut slot.pending_t1_msta_raw,
+                );
+                slot.pending_t1_gctx_raw.extend_from_slice(&root_gctx);
+                slot.pending_t1_roster_raw.extend_from_slice(&root_entry);
+                slot.pending_t1_meta.push(PendingGenT1Meta {
+                    side: root_side,
+                    turn: root_st.base.state.turn,
+                });
+                let count_for_quota =
+                    !is_pick_necro && !(cfg.decided_skip_quota && was_decided);
+                if count_for_quota {
+                    let cur_t1 = tot_board_t1_ref.fetch_add(1, Relaxed) + 1;
+                    if cfg.target_t1 > 0 && cur_t1 >= cfg.target_t1 {
+                        stop_ref.store(true, Relaxed);
+                    }
+                }
+            }
+
+            // (b1) Stage-2 multi-ply joint-stage `t2/` harvest (`CardSettlement` + `EndDurations`),
+            // matching `board10_spells` (`latgen.rs:9078-9115`) 1:1
+            if t1_tree.nodes[0].lattice.is_some()
+                && root_st.base.spells_enabled
+                && root_st.stage != Stage::PickNecro
+                && (cfg.t1_card_settle_t2 || cfg.t1_ed_to_t2)
+            {
+                let need_ply2 =
+                    (cfg.t1_card_settle_t2 && cfg.t1_cs_ply2_eb) || cfg.t1_ed_to_t2;
+                let ply2_turns = need_ply2
+                    .then(|| extract_t1_root_turns(&t1_tree, true, T1_CS_MIN_KID_VISITS));
+                let cs_turns = (cfg.t1_card_settle_t2 && !cfg.t1_cs_ply2_eb)
+                    .then(|| extract_t1_root_turns(&t1_tree, false, T1_CS_MIN_KID_VISITS));
+                let lat = t1_tree.lattice_mut(0);
+                if cfg.t1_card_settle_t2 {
+                    let cs_recs = if cfg.t1_cs_ply2_eb {
+                        lat.t1_joint_stage_records(
+                            Stage::CardSettlement,
+                            ply2_turns.as_deref().unwrap_or(&[]),
+                            cfg.rooted.tau,
+                            true,
+                            T1_CS_MIN_KID_VISITS,
+                            T1_CS_MIN_TOTAL_VISITS,
+                            cfg.t1_cs_eb_n0,
+                        )
+                    } else {
+                        lat.t1_card_settlement_records(
+                            cs_turns.as_deref().unwrap_or(&[]),
+                            cfg.rooted.tau,
+                            false,
+                        )
+                    };
+                    for rec in &cs_recs {
+                        push_gen_t2_rec(
+                            rec,
+                            root_entry,
+                            root_side,
+                            &root_turn_in,
+                            &root_gctx,
+                            out,
+                        );
+                    }
+                }
+                if cfg.t1_ed_to_t2 {
+                    let ed_recs = lat.t1_joint_stage_records(
+                        Stage::EndDurations,
+                        ply2_turns.as_deref().unwrap_or(&[]),
+                        cfg.rooted.tau,
+                        true,
+                        T1_CS_MIN_KID_VISITS,
+                        T1_CS_MIN_TOTAL_VISITS,
+                        cfg.t1_cs_eb_n0,
+                    );
+                    for rec in &ed_recs {
+                        push_gen_t2_rec(
+                            rec,
+                            root_entry,
+                            root_side,
+                            &root_turn_in,
+                            &root_gctx,
+                            out,
+                        );
+                    }
+                }
+            }
+
+            // (b2) Queue Stage-2 Rooted T2 candidates along the played turn's path
+            // (+ top-4 root children's `CombatSpells`), honoring `decided_rooted_prob`
+            let allow_rooted_here = if was_decided {
+                if cfg.decided_rooted_prob >= 0.0 {
+                    w_rng.gen::<f32>() < cfg.decided_rooted_prob
+                } else {
+                    !cfg.decided_skip_rooted
+                }
+            } else {
+                true
+            };
+            if allow_rooted_here
+                && cfg.rooted_frac > 0.0
+                && t1_tree.nodes[0].lattice.is_some()
+            {
+                let target = if chosen_sink_b != NONE {
+                    chosen_sink_b
+                } else {
+                    t1_tree
+                        .best_child()
+                        .map(|c| t1_tree.nodes[c as usize].sink)
+                        .filter(|&s| s != NONE)
+                        .unwrap_or(NONE)
+                };
+                if target != NONE {
+                    let mut top4: Vec<(u32, u32, u32)> = t1_tree.nodes[0]
+                        .children
+                        .iter()
+                        .filter_map(|&c| {
+                            let cn = &t1_tree.nodes[c as usize];
+                            let csink = cn.sink;
+                            if csink == NONE || csink == target {
+                                return None;
+                            }
+                            let done_n = cn.n.saturating_sub(cn.inflight);
+                            Some((done_n, cn.n, csink))
+                        })
+                        .collect();
+                    top4.sort_unstable_by(|a, b| {
+                        b.0.cmp(&a.0)
+                            .then_with(|| b.1.cmp(&a.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                    });
+                    top4.truncate(4);
+                    let lat = t1_tree.lattice_mut(0);
+                    if (target as usize) < lat.nodes.len() {
+                        let mut nodes = lat.path_to_filtered(
+                            target,
+                            cfg.rooted.skip_forced,
+                            w_rng,
+                        )?;
+                        nodes.retain(|&n| {
+                            let stg = lat.nodes[n as usize].stage;
+                            stg != Stage::CardSettlement
+                                && (!cfg.rooted_exclude_ed
+                                    || stg != Stage::EndDurations)
+                        });
+                        let f = cfg.rooted_frac;
+                        if lat.start.stage != Stage::PickNecro && f < 1.0 {
+                            nodes.retain(|_| w_rng.gen::<f64>() < f);
+                        }
+                        let mut keys = Vec::with_capacity(nodes.len());
+                        let mut stages = Vec::with_capacity(nodes.len());
+                        let mut seen_nodes: HashSet<u32> =
+                            HashSet::with_capacity(nodes.len());
+                        let mut seen_keys: HashSet<(
+                            Key,
+                            Option<CsNodeKey>,
+                            Option<PcbNodeKey>,
+                            Option<SpellNodeKey>,
+                        )> = HashSet::with_capacity(nodes.len());
+                        if !nodes.is_empty() {
+                            lat.ensure_state(target);
+                            let w = Some(Arc::new(
+                                *lat.nodes[target as usize].state().done(),
+                            ));
+                            for n in nodes {
+                                let nd = &lat.nodes[n as usize];
+                                let cs_k = lat.node_cs_key(n);
+                                let pcb_k = lat.node_pcb_key(n);
+                                let sp_k = lat.node_spell_key(n);
+                                seen_nodes.insert(n);
+                                if seen_keys.insert((
+                                    nd.key,
+                                    cs_k.clone(),
+                                    pcb_k.clone(),
+                                    sp_k.clone(),
+                                )) {
+                                    keys.push((nd.key, cs_k, pcb_k, sp_k, w.clone()));
+                                    stages.push(nd.stage);
+                                }
+                            }
+                        }
+                        if lat.start.base.spells_enabled
+                            && lat.start.stage != Stage::PickNecro
+                        {
+                            for (_, _, c_sink) in top4 {
+                                if (c_sink as usize) >= lat.nodes.len() {
+                                    continue;
+                                }
+                                let extra =
+                                    lat.path_to_filtered(c_sink, true, w_rng)?;
+                                let spell_nodes: Vec<u32> = extra
+                                    .into_iter()
+                                    .filter(|&n| {
+                                        !seen_nodes.contains(&n)
+                                            && lat.nodes[n as usize].stage
+                                                == Stage::CombatSpells
+                                            && (f >= 1.0 || w_rng.gen::<f64>() < f)
+                                    })
+                                    .collect();
+                                if spell_nodes.is_empty() {
+                                    continue;
+                                }
+                                lat.ensure_state(c_sink);
+                                let wit_c = Some(Arc::new(
+                                    *lat.nodes[c_sink as usize].state().done(),
+                                ));
+                                for n in spell_nodes {
+                                    let nd = &lat.nodes[n as usize];
+                                    let cs_k = lat.node_cs_key(n);
+                                    let pcb_k = lat.node_pcb_key(n);
+                                    let sp_k = lat.node_spell_key(n);
+                                    seen_nodes.insert(n);
+                                    if seen_keys.insert((
+                                        nd.key,
+                                        cs_k.clone(),
+                                        pcb_k.clone(),
+                                        sp_k.clone(),
+                                    )) {
+                                        keys.push((
+                                            nd.key,
+                                            cs_k,
+                                            pcb_k,
+                                            sp_k,
+                                            wit_c.clone(),
+                                        ));
+                                        stages.push(nd.stage);
+                                    }
+                                }
+                            }
+                        }
+                        if !keys.is_empty() {
+                            local_rooted.push(GenRootedGroup {
+                                start: lat.start.clone(),
+                                trunk: lat.trunk.clone(),
+                                keys,
+                                stages,
+                                root_entry,
+                                root_side,
+                                root_gctx,
+                                ctx_pair: tree_ctx_pair,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // (b3) Optional `t2_backfill` (when `--t2-backfill > 0`, or fallback when Rooted T2 is off)
+            let run_backfill = cfg.t2_backfill > 0 || cfg.rooted_frac <= 0.0;
+            if run_backfill
+                && t1_tree.nodes[0].children.len() >= 2
+                && t1_tree.nodes[0].lattice.is_some()
+            {
+                let turns: Vec<(u32, Key, f32, f32)> = {
+                    let lat = t1_tree.lattice(0);
+                    t1_tree.nodes[0]
+                        .children
+                        .iter()
+                        .filter_map(|&c| {
+                            let ch = &t1_tree.nodes[c as usize];
+                            if ch.sink == NONE {
+                                return None;
+                            }
+                            Some((
+                                ch.sink,
+                                lat.nodes[ch.sink as usize].key,
+                                ch.q_for_parent() as f32,
+                                ch.ne() as f32,
+                            ))
+                        })
+                        .collect()
+                };
+                let mut cand: Vec<(f32, u32)> = Vec::new();
+                {
+                    let lat = t1_tree.lattice(0);
+                    for (j, nd) in lat.nodes.iter().enumerate() {
+                        if nd.kind != Kind::Inner || !nd.expanded || nd.kids.len() < 2 {
+                            continue;
+                        }
+                        let is_spell = nd.stage.is_joint_stage();
+                        let n: f32 = turns
+                            .iter()
+                            .filter(|t| {
+                                if is_spell {
+                                    lat.joint_node_is_ancestor(j as u32, t.0)
+                                } else {
+                                    t.1.includes(&nd.key)
+                                        && (nd.stage != Stage::Spawns
+                                            || lat.nodes[t.0 as usize].cs_id == nd.cs_id)
+                                }
+                            })
+                            .map(|t| t.3)
+                            .sum();
+                        if n > 0.0 {
+                            cand.push((n, j as u32));
+                        }
+                    }
+                }
+                cand.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let max_t2 = cfg.t2_backfill.max(1) as usize;
+                for &(n_sum, j) in cand.iter().take(max_t2) {
+                    t1_tree.lattice_mut(0).ensure_state(j);
+                    let lat = t1_tree.lattice(0);
+                    let nd = &lat.nodes[j as usize];
+                    let is_spell = nd.stage.is_joint_stage();
+                    let below: Vec<&(u32, Key, f32, f32)> = turns
+                        .iter()
+                        .filter(|t| {
+                            if is_spell {
+                                lat.joint_node_is_ancestor(j, t.0)
+                            } else {
+                                t.1.includes(&nd.key)
+                                    && (nd.stage != Stage::Spawns
+                                        || lat.nodes[t.0 as usize].cs_id == nd.cs_id)
+                            }
+                        })
+                        .collect();
+                    let q_node = below
+                        .iter()
+                        .map(|t| t.2)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    if !q_node.is_finite() {
+                        continue;
+                    }
+                    let kids_out: Vec<(u8, u8, f32, f32, f32)> = nd
+                        .kids
+                        .iter()
+                        .filter(|kd| !kd.dead)
+                        .map(|kd| {
+                            let (mut kn, mut kq, mut ks) =
+                                (0f32, f32::NEG_INFINITY, 0f32);
+                            for t in &below {
+                                let matched = if is_spell {
+                                    lat.joint_kid_matches_node(
+                                        j, kd.choice, kd.cell, t.0,
+                                    )
+                                } else {
+                                    (t.1.mask >> kd.var) & 1 == 1
+                                        && t.1.get(kd.var as usize) == kd.choice
+                                };
+                                if matched {
+                                    kn += t.3;
+                                    kq = kq.max(t.2);
+                                    ks += 1.0;
+                                }
+                            }
+                            (
+                                kd.cell,
+                                kd.choice,
+                                kn,
+                                if ks > 0.0 { kq } else { -1.0 },
+                                ks,
+                            )
+                        })
+                        .collect();
+                    if kids_out.iter().filter(|x| x.4 > 0.0).count() == 0 {
+                        continue;
+                    }
+                    let rec = T2Record {
+                        node: nd.state().clone(),
+                        kids: kids_out,
+                        n: n_sum,
+                        q: q_node,
+                        ns: below.len() as f32,
+                    };
+                    push_gen_t2_rec(
+                        &rec,
+                        root_entry,
+                        root_side,
+                        &root_turn_in,
+                        &root_gctx,
+                        out,
+                    );
+                }
+            }
+
+            // (c) Stage-2 `t1e/` (`MLAE v2`, 1 `MLGC` record per group!), matching legacy `energy_group` 1:1
+            if !was_decided && t1_tree.nodes[0].lattice.is_some() {
+                let nd = &t1_tree.nodes[0];
+                if nd.n >= 1
+                    && nd.children.len() >= 2
+                    && nd.terminal.is_none()
+                    && !nd.state.is_terminal()
+                    && nd.state.stage != Stage::PickNecro
+                {
+                    let (real_kids_cnt, real_kids_ne) = nd.children.iter().fold(
+                        (0usize, 0.0f64),
+                        |(cnt, ne), &c| {
+                            let ch = &t1_tree.nodes[c as usize];
+                            if ch.sink != NONE {
+                                (cnt + 1, ne + ch.ne())
+                            } else {
+                                (cnt, ne)
+                            }
+                        },
+                    );
+                    let root_ne = if real_kids_cnt < nd.children.len() {
+                        real_kids_ne
+                    } else {
+                        nd.ne()
+                    };
+                    let min_v_ok = cfg.energy_min_visits == 0
+                        || real_kids_ne >= f64::from(cfg.energy_min_visits);
+                    if real_kids_cnt >= 2 && root_ne > 0.0 && min_v_ok {
+                        let pri = t1_tree.priors(0);
+                        let lat = t1_tree.lattice(0);
+                        let ridx_t1e = match t1e_roster_map.get(&root_entry) {
+                            Some(&id) => id,
+                            None => {
+                                let id = out.t1e_rosters.len() as u32;
+                                out.t1e_rosters.push(root_entry);
+                                t1e_roster_map.insert(root_entry, id);
+                                id
+                            }
+                        };
+                        encode_mlae_record_v2(
+                            0,
+                            root_side,
+                            ridx_t1e as u16,
+                            [root_ne as f32, nd.q() as f32, f32::NAN, 1.0],
+                            &root_turn_in.rscal,
+                            &root_turn_in.rboard,
+                            &root_turn_in.rterr,
+                            &root_turn_in.rreinf,
+                            &root_turn_in.rspell,
+                            &root_turn_in.rdur,
+                            &mut out.t1e_buf,
+                        );
+                        out.t1e_rec_cnt = out.t1e_rec_cnt.saturating_add(1);
+                        for (k, &c) in nd.children.iter().enumerate() {
+                            let ch = &t1_tree.nodes[c as usize];
+                            if ch.sink == NONE {
+                                continue;
+                            }
+                            let node_in = arb_decl_inputs(&nd.state, ch.state.done());
+                            let sv = lat.nodes[ch.sink as usize].value.unwrap_or(f32::NAN);
+                            let p_k = pri.get(k).copied().unwrap_or(0.0) as f32;
+                            encode_mlae_record_v2(
+                                1,
+                                root_side,
+                                ridx_t1e as u16,
+                                [ch.ne() as f32, ch.q_for_parent() as f32, sv, p_k],
+                                &node_in.nscal,
+                                &node_in.nfinal,
+                                &node_in.nflags,
+                                &node_in.nreinf,
+                                &node_in.nspell,
+                                &node_in.ndur,
+                                &mut out.t1e_buf,
+                            );
+                            out.t1e_rec_cnt = out.t1e_rec_cnt.saturating_add(1);
+                        }
+                        out.t1e_gctx_buf.extend_from_slice(&root_gctx);
+                        out.t1e_groups = out.t1e_groups.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    out.stage1_v_sum += f64::from(turn_out.stage1_gen_v);
+    out.stage2_v_sum += f64::from(turn_out.stage2_board_v);
+    out.turns += 1;
+    Ok(())
+}
+
+/// Pause one unfinished Generaling game cleanly into `out.carryover_saved` (skipping unplayed
+/// fresh games at ply 0 and preserving `age` on 0-ply resumed games).
+fn pause_generaling_game_for_carryover(slot: ActiveGenGame, out: &mut GenWorkerOut) {
+    if !slot.was_carried && slot.ply == 0 {
+        return;
+    }
+    let next_age = if slot.ply > slot.ply_offset {
+        slot.age.saturating_add(1)
+    } else {
+        slot.age
+    };
+    out.carryover_saved.push(GenCarryoverGame {
+        match_state: MatchStateSer::from_match_state(&slot.ms),
+        game_id: slot.game_id,
+        p2w: slot.p2w,
+        bid: slot.chosen_bid,
+        board_start_turn: slot.board_start_turn,
+        prev_scores: slot.prev_scores,
+        ply_offset: slot.ply,
+        age: next_age,
+        mlg1_meta: slot.pending_mlg1_meta,
+        mlg2_meta: slot.pending_mlg2_meta,
+        t1_meta: slot.pending_t1_meta,
+        mlg1_raw: slot.pending_mlg1_raw,
+        mlg2_raw: slot.pending_mlg2_raw,
+        t1_msta_raw: slot.pending_t1_msta_raw,
+        t1_gctx_raw: slot.pending_t1_gctx_raw,
+        t1_roster_raw: slot.pending_t1_roster_raw,
+    });
+}
+
+/// Finalize one completed Generaling game, stamping exact game outcomes onto all pending
+/// `MLG1`, `MLG2`, and Stage-2 `t1` + `.gctx` records.
+fn finalize_generaling_game(
+    gen_only_data: bool,
+    min_t1_visits: u32,
+    slot: ActiveGenGame,
+    out: &mut GenWorkerOut,
+    t1_roster_map: &mut HashMap<[u8; MLRS_REC_BYTES], u32>,
+    tot_games_ref: &AtomicU64,
+) {
+    let p2w_bucket = match slot.p2w {
+        1 => 0,
+        2 => 1,
+        _ => 2,
+    };
+    out.p2w_counts[p2w_bucket] += 1;
+    out.bid_sum += i64::from(slot.chosen_bid);
+    out.bid_cnt += 1;
+    out.bid_min = out.bid_min.min(slot.chosen_bid);
+    out.bid_max = out.bid_max.max(slot.chosen_bid);
+
+    let end_turn = slot.ms.turn;
+    let winner = slot.ms.winner;
+    if slot.ms.turn_cap > 0 && slot.ms.turn >= slot.ms.turn_cap {
+        out.cap_hits = out.cap_hits.saturating_add(1);
+    }
+    // Emit MLG1 (enforcing visits >= min_t1_visits) + linked MLG2 siblings
+    let mut emitted_map: Vec<Option<u32>> = vec![None; slot.pending_mlg1_meta.len()];
+    for (i, meta1) in slot.pending_mlg1_meta.iter().enumerate() {
+        if meta1.visits < min_t1_visits {
+            continue;
+        }
+        let oc = if meta1.explore_masked || winner == 0 {
+            -1.0f32
+        } else if (winner == 1 && meta1.mover_side == 0)
+            || (winner == 2 && meta1.mover_side == 1)
+        {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        let global_idx = out.mlg1_cnt;
+        let rec_off = i * MLG1_REC_BYTES;
+        let dst_off = out.mlg1_buf.len();
+        out.mlg1_buf
+            .extend_from_slice(&slot.pending_mlg1_raw[rec_off..rec_off + MLG1_REC_BYTES]);
+        out.mlg1_buf[dst_off + 24..dst_off + 28].copy_from_slice(&oc.to_le_bytes());
+        out.mlg1_cnt = out.mlg1_cnt.saturating_add(1);
+        emitted_map[i] = Some(global_idx);
+    }
+    for (j, meta2) in slot.pending_mlg2_meta.iter().enumerate() {
+        if let Some(Some(rid)) = emitted_map.get(meta2.local_root_idx as usize) {
+            let rec_off = j * MLG2_REC_BYTES;
+            let dst_off = out.mlg2_buf.len();
+            out.mlg2_buf
+                .extend_from_slice(&slot.pending_mlg2_raw[rec_off..rec_off + MLG2_REC_BYTES]);
+            out.mlg2_buf[dst_off + 8..dst_off + 12].copy_from_slice(&rid.to_le_bytes());
+            out.mlg2_cnt = out.mlg2_cnt.saturating_add(1);
+        }
+    }
+
+    // Finalize pending Stage-2 `t1/` records with exact game outcomes + 1:1 `.gctx`
+    if !gen_only_data {
+        for (k, meta_t1) in slot.pending_t1_meta.iter().enumerate() {
+            let r_off = k * MLRS_REC_BYTES;
+            let mut entry = [0u8; MLRS_REC_BYTES];
+            entry.copy_from_slice(&slot.pending_t1_roster_raw[r_off..r_off + MLRS_REC_BYTES]);
+            let rid = match t1_roster_map.get(&entry) {
+                Some(&id) => id,
+                None => {
+                    let id = out.t1_rosters.len() as u32;
+                    out.t1_rosters.push(entry);
+                    t1_roster_map.insert(entry, id);
+                    id
+                }
+            };
+            let oc = outcome_code(meta_t1.side, winner, meta_t1.turn, end_turn);
+            let m_off = k * MSTA_REC_BYTES_V2;
+            let dst_off = out.t1_buf.len();
+            out.t1_buf
+                .extend_from_slice(&slot.pending_t1_msta_raw[m_off..m_off + MSTA_REC_BYTES_V2]);
+            out.t1_buf[dst_off..dst_off + 2].copy_from_slice(&(rid as u16).to_le_bytes());
+            out.t1_buf[dst_off + 8..dst_off + 10].copy_from_slice(&oc.to_le_bytes());
+            let g_off = k * MLGC_REC_BYTES;
+            out.t1_gctx_buf
+                .extend_from_slice(&slot.pending_t1_gctx_raw[g_off..g_off + MLGC_REC_BYTES]);
+            out.t1_cnt = out.t1_cnt.saturating_add(1);
+        }
+    }
+
+    out.games += 1;
+    tot_games_ref.fetch_add(1, Relaxed);
+}
+
 /// Self-play driver for `--generaling` (`B = 1..=5`), writing `MLG1` (`gen_t1/`), `MLG2`
 /// (`gen_t2/`), and `MLBD` (`board_ebm/`) chunks tagged with unique `game_id: u64`, stripping
 /// 1-ply creation samples, enforcing `T1_MIN_VISITS >= 16` on emitted `MLG1` records, AND
@@ -13171,6 +14146,11 @@ pub fn load_gen_carryover(
 /// (`MLAE v2`) board chunks with 1:1 `MLGC` v1 `.gctx` sidecars (`rec_bytes = 1400`) via a
 /// dedicated post-self-play parallel Rooted T2 phase (or skipping all board chunks & Rooted T2
 /// cleanly when `cfg.gen_only_data` is set).
+///
+/// When `cfg.gen_concurrent_games >= 2` (default `3`, clamped `1..=4`), each OS worker thread
+/// drives `K = gen_concurrent_games` live games split across 2 alternating ping-pong groups
+/// so Stage-2 CPU work on Group A overlaps Stage-2 GPU batches on Group B (`WORKERS <= 16`
+/// achieving `32+` concurrent GPU batches with exact per-game `INFLIGHT` and `GenCtxGuard`).
 fn generate_generaling(
     cfg: &GenConfig,
     eval: Arc<dyn LatticeEval>,
@@ -13208,6 +14188,8 @@ fn generate_generaling(
         Mutex::new(VecDeque::from(loaded_carryover));
 
     let workers = cfg.workers.max(1);
+    let k_conc = cfg.gen_concurrent_games.clamp(1, 4);
+    let pipe_groups = if k_conc >= 2 { 2 } else { 1 };
     let games_per_worker = if carryover_in_cnt > 0 && cfg.games == 0 {
         0
     } else {
@@ -13247,936 +14229,252 @@ fn generate_generaling(
                 let mut t1e_roster_map: HashMap<[u8; MLRS_REC_BYTES], u32> = HashMap::new();
                 let mut local_rooted: Vec<GenRootedGroup> = Vec::new();
                 let mut fresh_started = 0usize;
+                let mut exhausted = false;
+                let mut groups: Vec<GenPipeGroup> =
+                    (0..pipe_groups).map(|_| GenPipeGroup::new()).collect();
+                let mut g = 0usize;
 
-                loop {
-                    if stop_ref.load(Relaxed) {
-                        break;
-                    }
-                    if cfg.secs > 0.0 && start_time.elapsed().as_secs_f64() >= cfg.secs {
-                        stop_ref.store(true, Relaxed);
-                        break;
-                    }
-                    if cfg.target_t1 > 0 {
-                        let cur_cnt = if gen_only_data {
-                            tot_mlg1_ref.load(Relaxed)
-                        } else {
-                            tot_board_t1_ref.load(Relaxed)
-                        };
-                        if cur_cnt >= cfg.target_t1 {
-                            stop_ref.store(true, Relaxed);
-                            break;
-                        }
-                    }
-
-                    let carried_opt = co_q_ref.lock().unwrap().pop_front();
-                    let was_carried = carried_opt.is_some();
-                    let (
-                        mut ms,
-                        game_id,
-                        p2w,
-                        chosen_bid,
-                        mut board_start_turn,
-                        mut prev_scores,
-                        ply_offset,
-                        age,
-                        mut pending_mlg1_meta,
-                        mut pending_mlg1_raw,
-                        mut pending_mlg2_meta,
-                        mut pending_mlg2_raw,
-                        mut pending_t1_meta,
-                        mut pending_t1_msta_raw,
-                        mut pending_t1_gctx_raw,
-                        mut pending_t1_roster_raw,
-                    ) = if let Some(cg) = carried_opt {
-                        let ms_resumed = cg.match_state.to_match_state()?;
-                        (
-                            ms_resumed,
-                            cg.game_id,
-                            cg.p2w,
-                            cg.bid,
-                            cg.board_start_turn,
-                            cg.prev_scores,
-                            cg.ply_offset,
-                            cg.age,
-                            cg.mlg1_meta,
-                            cg.mlg1_raw,
-                            cg.mlg2_meta,
-                            cg.mlg2_raw,
-                            cg.t1_meta,
-                            cg.t1_msta_raw,
-                            cg.t1_gctx_raw,
-                            cg.t1_roster_raw,
-                        )
-                    } else if fresh_started < games_per_worker {
-                        let g_i = fresh_started;
-                        fresh_started += 1;
-                        let mut gid_seed = cfg
-                            .seed
-                            .wrapping_shl(20)
-                            .wrapping_add(((wid as u64) << 12) ^ (g_i as u64 + 1));
-                        let mut game_id = splitmix64_next(&mut gid_seed);
-                        while reserved_ref.contains(&game_id) {
-                            game_id = splitmix64_next(&mut gid_seed);
-                        }
-                        let (ms_fresh, p2w_f, bid_f) = sample_generaling_game_start(
-                            cfg,
-                            nb,
-                            eval_w.as_ref(),
-                            gen_eval_w.as_ref(),
-                            game_id,
-                            &mut w_rng,
-                        )?;
-                        let bst = ms_fresh.turn;
-                        let ps = ms_fresh.scores;
-                        (
-                            ms_fresh,
-                            game_id,
-                            p2w_f,
-                            bid_f,
-                            bst,
-                            ps,
-                            0u32,
-                            0u16,
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                        )
-                    } else {
-                        break;
-                    };
-
-                    let eff_turn_cap = ms.turn_cap;
-                    let max_plies = if eff_turn_cap == 0 {
-                        200u32
-                    } else {
-                        u32::from(eff_turn_cap).saturating_mul(2).saturating_add(8)
-                    };
-                    let mut ply = ply_offset;
-                    let mut paused_for_carryover = false;
-
-                    while ply < max_plies {
-                        if ms.winner != 0 {
-                            break;
-                        }
+                let run_res: Result<()> = (|| -> Result<()> {
+                    loop {
                         if cfg.secs > 0.0 && start_time.elapsed().as_secs_f64() >= cfg.secs {
                             stop_ref.store(true, Relaxed);
                         }
-                        if stop_ref.load(Relaxed) {
-                            if cfg.carryover_out.is_some() {
-                                paused_for_carryover = true;
-                                break;
-                            } else if gen_only_data
-                                || (cfg.secs > 0.0
-                                    && start_time.elapsed().as_secs_f64() >= cfg.secs)
-                            {
-                                break;
+                        if cfg.target_t1 > 0 {
+                            let cur_cnt = if gen_only_data {
+                                tot_mlg1_ref.load(Relaxed)
+                            } else {
+                                tot_board_t1_ref.load(Relaxed)
+                            };
+                            if cur_cnt >= cfg.target_t1 {
+                                stop_ref.store(true, Relaxed);
                             }
                         }
-                        if ms.scores != prev_scores {
-                            board_start_turn = ms.turn;
-                            prev_scores = ms.scores;
-                        }
-                        let n1_stage2_turn = if cfg.t1_early_n1 > 0
-                            && u32::from(ms.turn.saturating_sub(board_start_turn))
-                                < cfg.t1_early_turns
-                        {
-                            cfg.t1_early_n1.max(16)
-                        } else {
-                            n1_stage2
-                        };
-                        let menu_visits = effective_menu_visits(n1_stage2_turn, cfg.menu_visits);
-                        let mut t1_params = cfg.t1.clone();
-                        // Keep synchronous batched eval (tier1.rs:486-490: async_eval is slower
-                        // and alters search behavior).
-                        t1_params.async_eval = false;
-                        t1_params.fv2_root_energy = true;
-                        t1_params.spells_det_k =
-                            if cfg.spells_wave >= 1 && t1_params.c_ch1 == 0.0 {
-                                cfg.spells_det_k.max(1)
-                            } else {
-                                1
-                            };
-                        if cfg.keep_tree_protect_top > 0 {
-                            t1_params.keep_tree_protect_top = cfg.keep_tree_protect_top;
-                        }
-                        if cfg.end_dur_mutant && cfg.spells_wave >= 1 {
-                            t1_params.end_dur_mutant = true;
-                        }
-                        let ts_cfg = TwoStageConfig {
-                            t1_params,
-                            n1_stage1,
-                            n1_stage2: n1_stage2_turn,
-                            menu_visits,
-                            inflight: cfg.inflight1.max(1),
-                            ev_mode: cfg.ev_mode,
-                            ply3_ebm: cfg.ply3_ebm,
-                            greedy_techline: cfg.greedy_techline,
-                            self_play: true,
-                            mask_explore_dq: cfg.mask_explore_dq,
-                            decided_n1: cfg.decided_n1,
-                            decided_margin: cfg.decided_margin,
-                            decided_spread: cfg.decided_spread,
-                            decided_min_turn: cfg.decided_min_turn,
-                            decided_min_child_visits: cfg.decided_min_child_visits,
-                            board_start_turn,
-                            seed: game_id ^ (u64::from(ply).wrapping_mul(0x517c_c1b7_2722_0a95)),
-                            ..TwoStageConfig::default()
-                        };
-                        let turn_out = Tier1::run_two_stage(
-                            &mut ms,
-                            eval_w.as_ref(),
-                            gen_eval_w.as_ref(),
-                            &ts_cfg,
-                        )?;
-                        out.stage1_ns = out.stage1_ns.saturating_add(turn_out.stage1_ns);
-                        out.stage2_ns = out.stage2_ns.saturating_add(turn_out.stage2_ns);
 
-                        let base_g1_idx = pending_mlg1_meta.len();
-                        for s1 in &turn_out.mlg1_samples {
-                            if s1.visits >= min_t1_visits && gen_only_data {
-                                let cur_m1 = tot_mlg1_ref.fetch_add(1, Relaxed) + 1;
-                                if cfg.target_t1 > 0 && cur_m1 >= cfg.target_t1 {
+                        let grp = &mut groups[g];
+
+                        // 1. Feed this group's in-flight Stage-2 GPU submits (while the other
+                        //    ping-pong group stays in flight on GPU!).
+                        if let Some(submits) = grp.inflight.take() {
+                            for (si, pend) in submits {
+                                if let Some(s2) = grp.slots[si].stage2.as_mut() {
+                                    s2.feed_batch(pend)?;
+                                }
+                            }
+                        }
+
+                        // 2. Fill empty slots in this group while work remains and not stopped.
+                        let grp_cap = (k_conc + pipe_groups - 1 - g) / pipe_groups;
+                        while !stop_ref.load(Relaxed)
+                            && !exhausted
+                            && grp.slots.len() < grp_cap
+                        {
+                            match open_next_gen_game(
+                                cfg,
+                                nb,
+                                wid,
+                                games_per_worker,
+                                &mut fresh_started,
+                                co_q_ref,
+                                reserved_ref,
+                                eval_w.as_ref(),
+                                gen_eval_w.as_ref(),
+                                &mut w_rng,
+                            )? {
+                                Some(ng) => grp.slots.push(ng),
+                                None => {
+                                    exhausted = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        // 3. Advance each active slot in this group until it either submits its
+                        //    next Stage-2 GPU batch or retires (completed / paused to carryover).
+                        let mut submits: Vec<(usize, Stage2PendingBatch)> =
+                            Vec::with_capacity(grp.slots.len());
+                        let mut si = 0usize;
+                        while si < grp.slots.len() {
+                            let mut submitted = false;
+                            let mut removed = false;
+                            loop {
+                                if grp.slots[si].stage2.is_some() {
+                                    let next_pend = grp.slots[si]
+                                        .stage2
+                                        .as_mut()
+                                        .expect("stage2 present")
+                                        .submit_next_batch(
+                                            eval_w.as_ref(),
+                                            gen_eval_w.as_ref(),
+                                        )?;
+                                    if let Some(pend) = next_pend {
+                                        submits.push((si, pend));
+                                        submitted = true;
+                                        break;
+                                    }
+                                    let s2 = grp.slots[si]
+                                        .stage2
+                                        .take()
+                                        .expect("stage2 present");
+                                    let turn_out =
+                                        s2.finish(&mut grp.slots[si].ms, gen_eval_w.as_ref())?;
+                                    record_generaling_turn_out(
+                                        cfg,
+                                        gen_only_data,
+                                        min_t1_visits,
+                                        &mut grp.slots[si],
+                                        turn_out,
+                                        &mut out,
+                                        &mut t1e_roster_map,
+                                        &mut local_rooted,
+                                        &mut w_rng,
+                                        stop_ref,
+                                        tot_board_t1_ref,
+                                        tot_mlg1_ref,
+                                    )?;
+                                    grp.slots[si].ply += 1;
+                                    continue;
+                                }
+
+                                // Clean ply boundary (`stage2.is_none()`): check end-of-game.
+                                if grp.slots[si].ms.winner != 0
+                                    || grp.slots[si].ply >= grp.slots[si].max_plies
+                                {
+                                    let done_slot = grp.slots.swap_remove(si);
+                                    finalize_generaling_game(
+                                        gen_only_data,
+                                        min_t1_visits,
+                                        done_slot,
+                                        &mut out,
+                                        &mut t1_roster_map,
+                                        tot_games_ref,
+                                    );
+                                    if !stop_ref.load(Relaxed)
+                                        && !exhausted
+                                        && grp.slots.len() < grp_cap
+                                    {
+                                        match open_next_gen_game(
+                                            cfg,
+                                            nb,
+                                            wid,
+                                            games_per_worker,
+                                            &mut fresh_started,
+                                            co_q_ref,
+                                            reserved_ref,
+                                            eval_w.as_ref(),
+                                            gen_eval_w.as_ref(),
+                                            &mut w_rng,
+                                        )? {
+                                            Some(ng) => grp.slots.push(ng),
+                                            None => exhausted = true,
+                                        }
+                                    }
+                                    removed = true;
+                                    break;
+                                }
+
+                                if cfg.secs > 0.0
+                                    && start_time.elapsed().as_secs_f64() >= cfg.secs
+                                {
                                     stop_ref.store(true, Relaxed);
                                 }
-                            }
-                            pending_mlg1_meta.push(PendingGenMlg1Meta {
-                                mover_side: s1.mover_side,
-                                explore_masked: s1.explore_masked,
-                                visits: s1.visits,
-                            });
-                            encode_mlg1_record(game_id, s1, -1.0f32, &mut pending_mlg1_raw);
-                        }
-                        for mut s2 in turn_out.mlg2_samples {
-                            s2.local_root_idx += base_g1_idx;
-                            pending_mlg2_meta.push(PendingGenMlg2Meta {
-                                local_root_idx: s2.local_root_idx as u32,
-                            });
-                            encode_mlg2_record(game_id, 0, &s2, &mut pending_mlg2_raw);
-                        }
-                        for bd in &turn_out.mlbd_samples {
-                            encode_mlbd_record(game_id, bd, &mut out.mlbd_buf);
-                            out.mlbd_cnt = out.mlbd_cnt.saturating_add(1);
-                        }
-
-                        // Harvest full Stage-2 `t1/` + `t2/` + `t1e/` + 1:1 `MLGC` v1 `.gctx` sidecars
-                        // ONLY when NOT `--gen-only-data` (so fast lower-N1 auxiliary games NEVER
-                        // dilute full-N1 board targets!).
-                        if !gen_only_data {
-                            let gctx_by_side = turn_out.stage2_gctx_by_side;
-                            let s2_ctx_by_side = turn_out.stage2_ctx_by_side;
-                            let chosen_sinks = turn_out.board_chosen_sinks;
-                            let decided_flags = turn_out.board_decided_stopped;
-
-                            let mut all_trees: Vec<(
-                                Tier1,
-                                u32,
-                                [[u8; MLGC_REC_BYTES]; 2],
-                                [[f32; GEN_CTX_DIM]; 2],
-                                bool,
-                                bool,
-                            )> = Vec::with_capacity(
-                                turn_out.pick_necro_trees.len() + turn_out.board_t1_trees.len(),
-                            );
-                            for pn in turn_out.pick_necro_trees {
-                                all_trees.push((
-                                    pn.tree,
-                                    pn.chosen_sink,
-                                    pn.gctx_by_side,
-                                    pn.ctx_pair,
-                                    false,
-                                    true,
-                                ));
-                            }
-                            for (b_idx, t1_tree) in turn_out.board_t1_trees.into_iter().enumerate()
-                            {
-                                let sink = chosen_sinks.get(b_idx).copied().unwrap_or(NONE);
-                                let dec = decided_flags.get(b_idx).copied().unwrap_or(false);
-                                let b_ctx = b_idx.min(B_MAX - 1);
-                                all_trees.push((
-                                    t1_tree,
-                                    sink,
-                                    gctx_by_side,
-                                    [s2_ctx_by_side[0][b_ctx], s2_ctx_by_side[1][b_ctx]],
-                                    dec,
-                                    false,
-                                ));
-                            }
-
-                            for (
-                                mut t1_tree,
-                                chosen_sink_b,
-                                tree_gctx_by_side,
-                                tree_ctx_pair,
-                                was_decided,
-                                is_pick_necro,
-                            ) in all_trees
-                            {
-                                if was_decided {
-                                    out.decided_stops = out.decided_stops.saturating_add(1);
-                                }
-                                let root_st = t1_tree.nodes[0].state().clone();
-                                let root_flipped_idx = usize::from(root_st.flipped);
-                                let root_gctx = tree_gctx_by_side[root_flipped_idx];
-                                let (root_entry, root_side) = canonical_roster_entry(&root_st);
-                                let root_turn_in = arb_turn_inputs(&root_st.base);
-
-                                // (a) Stage-2 `t1/` (`MSTA v2`, enforcing `root_n >= min_t1_visits`)
-                                let root_n = t1_tree.nodes[0].done_n();
-                                if root_n >= min_t1_visits {
-                                    let rn = &t1_tree.nodes[0];
-                                    let root_q = if rn.chance_kind == ChanceKind::RootWorld {
-                                        let mut sw = 0u32;
-                                        let mut sq = 0.0f64;
-                                        for &cid in &rn.children {
-                                            if let Some(wq) = world_ply2_q_for_parent(&t1_tree, cid)
-                                            {
-                                                let wt = t1_tree.nodes[cid as usize]
-                                                    .done_n()
-                                                    .saturating_sub(1);
-                                                sw += wt;
-                                                sq += f64::from(wt) * wq;
-                                            }
-                                        }
-                                        if sw > 0 {
-                                            (sq / f64::from(sw)) as f32
-                                        } else {
-                                            t1_tree.root_value() as f32
-                                        }
-                                    } else {
-                                        t1_tree.root_value() as f32
-                                    };
-                                    let prior_v = rn.log.first().map_or(root_q, |e| e.1);
-                                    encode_msta_record_v2(
-                                        0,
-                                        root_side,
-                                        stage_code(root_st.stage),
-                                        root_n,
-                                        root_st.base.state.turn,
-                                        0,
-                                        root_q,
-                                        prior_v,
-                                        &root_turn_in,
-                                        &mut pending_t1_msta_raw,
-                                    );
-                                    pending_t1_gctx_raw.extend_from_slice(&root_gctx);
-                                    pending_t1_roster_raw.extend_from_slice(&root_entry);
-                                    pending_t1_meta.push(PendingGenT1Meta {
-                                        side: root_side,
-                                        turn: root_st.base.state.turn,
-                                    });
-                                    let count_for_quota =
-                                        !is_pick_necro && !(cfg.decided_skip_quota && was_decided);
-                                    if count_for_quota {
-                                        let cur_t1 = tot_board_t1_ref.fetch_add(1, Relaxed) + 1;
-                                        if cfg.target_t1 > 0 && cur_t1 >= cfg.target_t1 {
-                                            stop_ref.store(true, Relaxed);
-                                        }
-                                    }
-                                }
-
-                                // (b1) Stage-2 multi-ply joint-stage `t2/` harvest (`CardSettlement` + `EndDurations`),
-                                // matching `board10_spells` (`latgen.rs:9078-9115`) 1:1
-                                if t1_tree.nodes[0].lattice.is_some()
-                                    && root_st.base.spells_enabled
-                                    && root_st.stage != Stage::PickNecro
-                                    && (cfg.t1_card_settle_t2 || cfg.t1_ed_to_t2)
-                                {
-                                    let need_ply2 = (cfg.t1_card_settle_t2 && cfg.t1_cs_ply2_eb)
-                                        || cfg.t1_ed_to_t2;
-                                    let ply2_turns = need_ply2.then(|| {
-                                        extract_t1_root_turns(&t1_tree, true, T1_CS_MIN_KID_VISITS)
-                                    });
-                                    let cs_turns = (cfg.t1_card_settle_t2 && !cfg.t1_cs_ply2_eb)
-                                        .then(|| {
-                                            extract_t1_root_turns(
-                                                &t1_tree,
-                                                false,
-                                                T1_CS_MIN_KID_VISITS,
-                                            )
-                                        });
-                                    let lat = t1_tree.lattice_mut(0);
-                                    if cfg.t1_card_settle_t2 {
-                                        let cs_recs = if cfg.t1_cs_ply2_eb {
-                                            lat.t1_joint_stage_records(
-                                                Stage::CardSettlement,
-                                                ply2_turns.as_deref().unwrap_or(&[]),
-                                                cfg.rooted.tau,
-                                                true,
-                                                T1_CS_MIN_KID_VISITS,
-                                                T1_CS_MIN_TOTAL_VISITS,
-                                                cfg.t1_cs_eb_n0,
-                                            )
-                                        } else {
-                                            lat.t1_card_settlement_records(
-                                                cs_turns.as_deref().unwrap_or(&[]),
-                                                cfg.rooted.tau,
-                                                false,
-                                            )
-                                        };
-                                        for rec in &cs_recs {
-                                            push_gen_t2_rec(
-                                                rec,
-                                                root_entry,
-                                                root_side,
-                                                &root_turn_in,
-                                                &root_gctx,
-                                                &mut out,
-                                            );
-                                        }
-                                    }
-                                    if cfg.t1_ed_to_t2 {
-                                        let ed_recs = lat.t1_joint_stage_records(
-                                            Stage::EndDurations,
-                                            ply2_turns.as_deref().unwrap_or(&[]),
-                                            cfg.rooted.tau,
-                                            true,
-                                            T1_CS_MIN_KID_VISITS,
-                                            T1_CS_MIN_TOTAL_VISITS,
-                                            cfg.t1_cs_eb_n0,
-                                        );
-                                        for rec in &ed_recs {
-                                            push_gen_t2_rec(
-                                                rec,
-                                                root_entry,
-                                                root_side,
-                                                &root_turn_in,
-                                                &root_gctx,
-                                                &mut out,
-                                            );
-                                        }
-                                    }
-                                }
-
-                                // (b2) Queue Stage-2 Rooted T2 candidates along the played turn's path
-                                // (+ top-4 root children's `CombatSpells`), honoring `decided_rooted_prob`
-                                let allow_rooted_here = if was_decided {
-                                    if cfg.decided_rooted_prob >= 0.0 {
-                                        w_rng.gen::<f32>() < cfg.decided_rooted_prob
-                                    } else {
-                                        !cfg.decided_skip_rooted
-                                    }
-                                } else {
-                                    true
-                                };
-                                if allow_rooted_here
-                                    && cfg.rooted_frac > 0.0
-                                    && t1_tree.nodes[0].lattice.is_some()
-                                {
-                                    let target = if chosen_sink_b != NONE {
-                                        chosen_sink_b
-                                    } else {
-                                        t1_tree
-                                            .best_child()
-                                            .map(|c| t1_tree.nodes[c as usize].sink)
-                                            .filter(|&s| s != NONE)
-                                            .unwrap_or(NONE)
-                                    };
-                                    if target != NONE {
-                                        let mut top4: Vec<(u32, u32, u32)> = t1_tree.nodes[0]
-                                            .children
-                                            .iter()
-                                            .filter_map(|&c| {
-                                                let cn = &t1_tree.nodes[c as usize];
-                                                let csink = cn.sink;
-                                                if csink == NONE || csink == target {
-                                                    return None;
-                                                }
-                                                let done_n = cn.n.saturating_sub(cn.inflight);
-                                                Some((done_n, cn.n, csink))
-                                            })
-                                            .collect();
-                                        top4.sort_unstable_by(|a, b| {
-                                            b.0.cmp(&a.0)
-                                                .then_with(|| b.1.cmp(&a.1))
-                                                .then_with(|| a.2.cmp(&b.2))
-                                        });
-                                        top4.truncate(4);
-                                        let lat = t1_tree.lattice_mut(0);
-                                        if (target as usize) < lat.nodes.len() {
-                                            let mut nodes = lat.path_to_filtered(
-                                                target,
-                                                cfg.rooted.skip_forced,
-                                                &mut w_rng,
-                                            )?;
-                                            nodes.retain(|&n| {
-                                                let stg = lat.nodes[n as usize].stage;
-                                                stg != Stage::CardSettlement
-                                                    && (!cfg.rooted_exclude_ed
-                                                        || stg != Stage::EndDurations)
-                                            });
-                                            let f = cfg.rooted_frac;
-                                            if lat.start.stage != Stage::PickNecro && f < 1.0 {
-                                                nodes.retain(|_| w_rng.gen::<f64>() < f);
-                                            }
-                                            let mut keys = Vec::with_capacity(nodes.len());
-                                            let mut stages = Vec::with_capacity(nodes.len());
-                                            let mut seen_nodes: HashSet<u32> =
-                                                HashSet::with_capacity(nodes.len());
-                                            let mut seen_keys: HashSet<(
-                                                Key,
-                                                Option<CsNodeKey>,
-                                                Option<PcbNodeKey>,
-                                                Option<SpellNodeKey>,
-                                            )> = HashSet::with_capacity(nodes.len());
-                                            if !nodes.is_empty() {
-                                                lat.ensure_state(target);
-                                                let w = Some(Arc::new(
-                                                    *lat.nodes[target as usize].state().done(),
-                                                ));
-                                                for n in nodes {
-                                                    let nd = &lat.nodes[n as usize];
-                                                    let cs_k = lat.node_cs_key(n);
-                                                    let pcb_k = lat.node_pcb_key(n);
-                                                    let sp_k = lat.node_spell_key(n);
-                                                    seen_nodes.insert(n);
-                                                    if seen_keys.insert((
-                                                        nd.key,
-                                                        cs_k.clone(),
-                                                        pcb_k.clone(),
-                                                        sp_k.clone(),
-                                                    )) {
-                                                        keys.push((
-                                                            nd.key,
-                                                            cs_k,
-                                                            pcb_k,
-                                                            sp_k,
-                                                            w.clone(),
-                                                        ));
-                                                        stages.push(nd.stage);
-                                                    }
-                                                }
-                                            }
-                                            if lat.start.base.spells_enabled
-                                                && lat.start.stage != Stage::PickNecro
-                                            {
-                                                for (_, _, c_sink) in top4 {
-                                                    if (c_sink as usize) >= lat.nodes.len() {
-                                                        continue;
-                                                    }
-                                                    let extra = lat.path_to_filtered(
-                                                        c_sink,
-                                                        true,
-                                                        &mut w_rng,
-                                                    )?;
-                                                    let spell_nodes: Vec<u32> = extra
-                                                        .into_iter()
-                                                        .filter(|&n| {
-                                                            !seen_nodes.contains(&n)
-                                                                && lat.nodes[n as usize].stage
-                                                                    == Stage::CombatSpells
-                                                                && (f >= 1.0
-                                                                    || w_rng.gen::<f64>() < f)
-                                                        })
-                                                        .collect();
-                                                    if spell_nodes.is_empty() {
-                                                        continue;
-                                                    }
-                                                    lat.ensure_state(c_sink);
-                                                    let wit_c = Some(Arc::new(
-                                                        *lat.nodes[c_sink as usize].state().done(),
-                                                    ));
-                                                    for n in spell_nodes {
-                                                        let nd = &lat.nodes[n as usize];
-                                                        let cs_k = lat.node_cs_key(n);
-                                                        let pcb_k = lat.node_pcb_key(n);
-                                                        let sp_k = lat.node_spell_key(n);
-                                                        seen_nodes.insert(n);
-                                                        if seen_keys.insert((
-                                                            nd.key,
-                                                            cs_k.clone(),
-                                                            pcb_k.clone(),
-                                                            sp_k.clone(),
-                                                        )) {
-                                                            keys.push((
-                                                                nd.key,
-                                                                cs_k,
-                                                                pcb_k,
-                                                                sp_k,
-                                                                wit_c.clone(),
-                                                            ));
-                                                            stages.push(nd.stage);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            if !keys.is_empty() {
-                                                local_rooted.push(GenRootedGroup {
-                                                    start: lat.start.clone(),
-                                                    trunk: lat.trunk.clone(),
-                                                    keys,
-                                                    stages,
-                                                    root_entry,
-                                                    root_side,
-                                                    root_gctx,
-                                                    ctx_pair: tree_ctx_pair,
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // (b3) Optional `t2_backfill` (when `--t2-backfill > 0`, or fallback when Rooted T2 is off)
-                                let run_backfill = cfg.t2_backfill > 0 || cfg.rooted_frac <= 0.0;
-                                if run_backfill
-                                    && t1_tree.nodes[0].children.len() >= 2
-                                    && t1_tree.nodes[0].lattice.is_some()
-                                {
-                                    let turns: Vec<(u32, Key, f32, f32)> = {
-                                        let lat = t1_tree.lattice(0);
-                                        t1_tree.nodes[0]
-                                            .children
-                                            .iter()
-                                            .filter_map(|&c| {
-                                                let ch = &t1_tree.nodes[c as usize];
-                                                if ch.sink == NONE {
-                                                    return None;
-                                                }
-                                                Some((
-                                                    ch.sink,
-                                                    lat.nodes[ch.sink as usize].key,
-                                                    ch.q_for_parent() as f32,
-                                                    ch.ne() as f32,
-                                                ))
-                                            })
-                                            .collect()
-                                    };
-                                    let mut cand: Vec<(f32, u32)> = Vec::new();
+                                if stop_ref.load(Relaxed) {
+                                    if cfg.carryover_out.is_some() {
+                                        let paused = grp.slots.swap_remove(si);
+                                        pause_generaling_game_for_carryover(paused, &mut out);
+                                        removed = true;
+                                        break;
+                                    } else if gen_only_data
+                                        || (cfg.secs > 0.0
+                                            && start_time.elapsed().as_secs_f64() >= cfg.secs)
                                     {
-                                        let lat = t1_tree.lattice(0);
-                                        for (j, nd) in lat.nodes.iter().enumerate() {
-                                            if nd.kind != Kind::Inner
-                                                || !nd.expanded
-                                                || nd.kids.len() < 2
-                                            {
-                                                continue;
-                                            }
-                                            let is_spell = nd.stage.is_joint_stage();
-                                            let n: f32 = turns
-                                                .iter()
-                                                .filter(|t| {
-                                                    if is_spell {
-                                                        lat.joint_node_is_ancestor(j as u32, t.0)
-                                                    } else {
-                                                        t.1.includes(&nd.key)
-                                                            && (nd.stage != Stage::Spawns
-                                                                || lat.nodes[t.0 as usize].cs_id
-                                                                    == nd.cs_id)
-                                                    }
-                                                })
-                                                .map(|t| t.3)
-                                                .sum();
-                                            if n > 0.0 {
-                                                cand.push((n, j as u32));
-                                            }
-                                        }
-                                    }
-                                    cand.sort_by(|a, b| b.0.total_cmp(&a.0));
-                                    let max_t2 = cfg.t2_backfill.max(1) as usize;
-                                    for &(n_sum, j) in cand.iter().take(max_t2) {
-                                        t1_tree.lattice_mut(0).ensure_state(j);
-                                        let lat = t1_tree.lattice(0);
-                                        let nd = &lat.nodes[j as usize];
-                                        let is_spell = nd.stage.is_joint_stage();
-                                        let below: Vec<&(u32, Key, f32, f32)> = turns
-                                            .iter()
-                                            .filter(|t| {
-                                                if is_spell {
-                                                    lat.joint_node_is_ancestor(j, t.0)
-                                                } else {
-                                                    t.1.includes(&nd.key)
-                                                        && (nd.stage != Stage::Spawns
-                                                            || lat.nodes[t.0 as usize].cs_id
-                                                                == nd.cs_id)
-                                                }
-                                            })
-                                            .collect();
-                                        let q_node = below
-                                            .iter()
-                                            .map(|t| t.2)
-                                            .fold(f32::NEG_INFINITY, f32::max);
-                                        if !q_node.is_finite() {
-                                            continue;
-                                        }
-                                        let kids_out: Vec<(u8, u8, f32, f32, f32)> = nd
-                                            .kids
-                                            .iter()
-                                            .filter(|kd| !kd.dead)
-                                            .map(|kd| {
-                                                let (mut kn, mut kq, mut ks) =
-                                                    (0f32, f32::NEG_INFINITY, 0f32);
-                                                for t in &below {
-                                                    let matched = if is_spell {
-                                                        lat.joint_kid_matches_node(
-                                                            j, kd.choice, kd.cell, t.0,
-                                                        )
-                                                    } else {
-                                                        (t.1.mask >> kd.var) & 1 == 1
-                                                            && t.1.get(kd.var as usize) == kd.choice
-                                                    };
-                                                    if matched {
-                                                        kn += t.3;
-                                                        kq = kq.max(t.2);
-                                                        ks += 1.0;
-                                                    }
-                                                }
-                                                (
-                                                    kd.cell,
-                                                    kd.choice,
-                                                    kn,
-                                                    if ks > 0.0 { kq } else { -1.0 },
-                                                    ks,
-                                                )
-                                            })
-                                            .collect();
-                                        if kids_out.iter().filter(|x| x.4 > 0.0).count() == 0 {
-                                            continue;
-                                        }
-                                        let rec = T2Record {
-                                            node: nd.state().clone(),
-                                            kids: kids_out,
-                                            n: n_sum,
-                                            q: q_node,
-                                            ns: below.len() as f32,
-                                        };
-                                        push_gen_t2_rec(
-                                            &rec,
-                                            root_entry,
-                                            root_side,
-                                            &root_turn_in,
-                                            &root_gctx,
+                                        let done_slot = grp.slots.swap_remove(si);
+                                        finalize_generaling_game(
+                                            gen_only_data,
+                                            min_t1_visits,
+                                            done_slot,
                                             &mut out,
+                                            &mut t1_roster_map,
+                                            tot_games_ref,
                                         );
+                                        removed = true;
+                                        break;
                                     }
                                 }
 
-                                // (c) Stage-2 `t1e/` (`MLAE v2`, 1 `MLGC` record per group!), matching legacy `energy_group` 1:1
-                                if !was_decided && t1_tree.nodes[0].lattice.is_some() {
-                                    let nd = &t1_tree.nodes[0];
-                                    if nd.n >= 1
-                                        && nd.children.len() >= 2
-                                        && nd.terminal.is_none()
-                                        && !nd.state.is_terminal()
-                                        && nd.state.stage != Stage::PickNecro
-                                    {
-                                        let (real_kids_cnt, real_kids_ne) = nd.children.iter().fold(
-                                            (0usize, 0.0f64),
-                                            |(cnt, ne), &c| {
-                                                let ch = &t1_tree.nodes[c as usize];
-                                                if ch.sink != NONE {
-                                                    (cnt + 1, ne + ch.ne())
-                                                } else {
-                                                    (cnt, ne)
-                                                }
-                                            },
-                                        );
-                                        let root_ne = if real_kids_cnt < nd.children.len() {
-                                            real_kids_ne
-                                        } else {
-                                            nd.ne()
-                                        };
-                                        let min_v_ok = cfg.energy_min_visits == 0
-                                            || real_kids_ne >= f64::from(cfg.energy_min_visits);
-                                        if real_kids_cnt >= 2 && root_ne > 0.0 && min_v_ok {
-                                            let pri = t1_tree.priors(0);
-                                            let lat = t1_tree.lattice(0);
-                                            let ridx_t1e = match t1e_roster_map.get(&root_entry) {
-                                                Some(&id) => id,
-                                                None => {
-                                                    let id = out.t1e_rosters.len() as u32;
-                                                    out.t1e_rosters.push(root_entry);
-                                                    t1e_roster_map.insert(root_entry, id);
-                                                    id
-                                                }
-                                            };
-                                            encode_mlae_record_v2(
-                                                0,
-                                                root_side,
-                                                ridx_t1e as u16,
-                                                [root_ne as f32, nd.q() as f32, f32::NAN, 1.0],
-                                                &root_turn_in.rscal,
-                                                &root_turn_in.rboard,
-                                                &root_turn_in.rterr,
-                                                &root_turn_in.rreinf,
-                                                &root_turn_in.rspell,
-                                                &root_turn_in.rdur,
-                                                &mut out.t1e_buf,
-                                            );
-                                            out.t1e_rec_cnt = out.t1e_rec_cnt.saturating_add(1);
-                                            for (k, &c) in nd.children.iter().enumerate() {
-                                                let ch = &t1_tree.nodes[c as usize];
-                                                if ch.sink == NONE {
-                                                    continue;
-                                                }
-                                                let node_in =
-                                                    arb_decl_inputs(&nd.state, ch.state.done());
-                                                let sv = lat.nodes[ch.sink as usize]
-                                                    .value
-                                                    .unwrap_or(f32::NAN);
-                                                let p_k = pri.get(k).copied().unwrap_or(0.0) as f32;
-                                                encode_mlae_record_v2(
-                                                    1,
-                                                    root_side,
-                                                    ridx_t1e as u16,
-                                                    [
-                                                        ch.ne() as f32,
-                                                        ch.q_for_parent() as f32,
-                                                        sv,
-                                                        p_k,
-                                                    ],
-                                                    &node_in.nscal,
-                                                    &node_in.nfinal,
-                                                    &node_in.nflags,
-                                                    &node_in.nreinf,
-                                                    &node_in.nspell,
-                                                    &node_in.ndur,
-                                                    &mut out.t1e_buf,
-                                                );
-                                                out.t1e_rec_cnt = out.t1e_rec_cnt.saturating_add(1);
-                                            }
-                                            out.t1e_gctx_buf.extend_from_slice(&root_gctx);
-                                            out.t1e_groups = out.t1e_groups.saturating_add(1);
-                                        }
+                                // Prepare next ply (Stage 0 + Stage 1 + Stage-2 setup).
+                                if grp.slots[si].ms.scores != grp.slots[si].prev_scores {
+                                    grp.slots[si].board_start_turn = grp.slots[si].ms.turn;
+                                    grp.slots[si].prev_scores = grp.slots[si].ms.scores;
+                                }
+                                let ts_cfg = build_generaling_turn_cfg(
+                                    cfg,
+                                    n1_stage1,
+                                    n1_stage2,
+                                    &grp.slots[si].ms,
+                                    grp.slots[si].board_start_turn,
+                                    grp.slots[si].game_id,
+                                    grp.slots[si].ply,
+                                );
+                                match Tier1::prepare_two_stage_turn(
+                                    &mut grp.slots[si].ms,
+                                    eval_w.as_ref(),
+                                    gen_eval_w.as_ref(),
+                                    &ts_cfg,
+                                )? {
+                                    Stage2TurnPrep::Done(turn_out) => {
+                                        record_generaling_turn_out(
+                                            cfg,
+                                            gen_only_data,
+                                            min_t1_visits,
+                                            &mut grp.slots[si],
+                                            turn_out,
+                                            &mut out,
+                                            &mut t1e_roster_map,
+                                            &mut local_rooted,
+                                            &mut w_rng,
+                                            stop_ref,
+                                            tot_board_t1_ref,
+                                            tot_mlg1_ref,
+                                        )?;
+                                        grp.slots[si].ply += 1;
+                                    }
+                                    Stage2TurnPrep::Stage2(s2) => {
+                                        grp.slots[si].stage2 = Some(s2);
                                     }
                                 }
                             }
+                            if submitted || !removed {
+                                si += 1;
+                            }
                         }
-
-                        out.stage1_v_sum += f64::from(turn_out.stage1_gen_v);
-                        out.stage2_v_sum += f64::from(turn_out.stage2_board_v);
-                        out.turns += 1;
-                        ply += 1;
-                    }
-
-                    if paused_for_carryover && ms.winner == 0 {
-                        // Do not save an unplayed fresh game that stopped at ply 0.
-                        if !was_carried && ply == 0 {
-                            continue;
-                        }
-                        // Track `age` as telemetry only (no hard age eviction; `max_plies` bounds
-                        // game length). Preserve `age` if 0 plies were played this gen (e.g.
-                        // popped right as `stop_flag` fired).
-                        let next_age = if ply > ply_offset {
-                            age.saturating_add(1)
+                        grp.inflight = if submits.is_empty() {
+                            None
                         } else {
-                            age
+                            Some(submits)
                         };
-                        out.carryover_saved.push(GenCarryoverGame {
-                            match_state: MatchStateSer::from_match_state(&ms),
-                            game_id,
-                            p2w,
-                            bid: chosen_bid,
-                            board_start_turn,
-                            prev_scores,
-                            ply_offset: ply,
-                            age: next_age,
-                            mlg1_meta: pending_mlg1_meta,
-                            mlg2_meta: pending_mlg2_meta,
-                            t1_meta: pending_t1_meta,
-                            mlg1_raw: pending_mlg1_raw,
-                            mlg2_raw: pending_mlg2_raw,
-                            t1_msta_raw: pending_t1_msta_raw,
-                            t1_gctx_raw: pending_t1_gctx_raw,
-                            t1_roster_raw: pending_t1_roster_raw,
-                        });
-                        continue;
-                    }
 
-                    let p2w_bucket = match p2w {
-                        1 => 0,
-                        2 => 1,
-                        _ => 2,
-                    };
-                    out.p2w_counts[p2w_bucket] += 1;
-                    out.bid_sum += u64::from(chosen_bid);
-                    out.bid_cnt += 1;
-                    out.bid_min = out.bid_min.min(chosen_bid);
-                    out.bid_max = out.bid_max.max(chosen_bid);
-
-                    let end_turn = ms.turn;
-                    let winner = ms.winner;
-                    if ms.turn_cap > 0 && ms.turn >= ms.turn_cap {
-                        out.cap_hits = out.cap_hits.saturating_add(1);
-                    }
-                    // Emit MLG1 (enforcing visits >= min_t1_visits) + linked MLG2 siblings
-                    let mut emitted_map: Vec<Option<u32>> = vec![None; pending_mlg1_meta.len()];
-                    for (i, meta1) in pending_mlg1_meta.iter().enumerate() {
-                        if meta1.visits < min_t1_visits {
-                            continue;
+                        let all_empty = groups
+                            .iter()
+                            .all(|x| x.slots.is_empty() && x.inflight.is_none());
+                        if all_empty && (stop_ref.load(Relaxed) || exhausted) {
+                            break;
                         }
-                        let oc = if meta1.explore_masked || winner == 0 {
-                            -1.0f32
-                        } else if (winner == 1 && meta1.mover_side == 0)
-                            || (winner == 2 && meta1.mover_side == 1)
-                        {
-                            1.0f32
-                        } else {
-                            0.0f32
-                        };
-                        let global_idx = out.mlg1_cnt;
-                        let rec_off = i * MLG1_REC_BYTES;
-                        let dst_off = out.mlg1_buf.len();
-                        out.mlg1_buf
-                            .extend_from_slice(&pending_mlg1_raw[rec_off..rec_off + MLG1_REC_BYTES]);
-                        out.mlg1_buf[dst_off + 24..dst_off + 28].copy_from_slice(&oc.to_le_bytes());
-                        out.mlg1_cnt = out.mlg1_cnt.saturating_add(1);
-                        emitted_map[i] = Some(global_idx);
+                        g = (g + 1) % pipe_groups;
                     }
-                    for (j, meta2) in pending_mlg2_meta.iter().enumerate() {
-                        if let Some(Some(rid)) = emitted_map.get(meta2.local_root_idx as usize) {
-                            let rec_off = j * MLG2_REC_BYTES;
-                            let dst_off = out.mlg2_buf.len();
-                            out.mlg2_buf.extend_from_slice(
-                                &pending_mlg2_raw[rec_off..rec_off + MLG2_REC_BYTES],
-                            );
-                            out.mlg2_buf[dst_off + 8..dst_off + 12]
-                                .copy_from_slice(&rid.to_le_bytes());
-                            out.mlg2_cnt = out.mlg2_cnt.saturating_add(1);
+                    Ok(())
+                })();
+
+                // Always drain any remaining in-flight GPU handles before returning.
+                for grp in &mut groups {
+                    if let Some(submits) = grp.inflight.take() {
+                        for (si, pend) in submits {
+                            if let Some(s2) = grp.slots[si].stage2.as_mut() {
+                                let _ = s2.feed_batch(pend);
+                            }
                         }
                     }
-
-                    // Finalize pending Stage-2 `t1/` records with exact game outcomes + 1:1 `.gctx`
-                    if !gen_only_data {
-                        for (k, meta_t1) in pending_t1_meta.iter().enumerate() {
-                            let r_off = k * MLRS_REC_BYTES;
-                            let mut entry = [0u8; MLRS_REC_BYTES];
-                            entry.copy_from_slice(
-                                &pending_t1_roster_raw[r_off..r_off + MLRS_REC_BYTES],
-                            );
-                            let rid = match t1_roster_map.get(&entry) {
-                                Some(&id) => id,
-                                None => {
-                                    let id = out.t1_rosters.len() as u32;
-                                    out.t1_rosters.push(entry);
-                                    t1_roster_map.insert(entry, id);
-                                    id
-                                }
-                            };
-                            let oc = outcome_code(meta_t1.side, winner, meta_t1.turn, end_turn);
-                            let m_off = k * MSTA_REC_BYTES_V2;
-                            let dst_off = out.t1_buf.len();
-                            out.t1_buf.extend_from_slice(
-                                &pending_t1_msta_raw[m_off..m_off + MSTA_REC_BYTES_V2],
-                            );
-                            out.t1_buf[dst_off..dst_off + 2]
-                                .copy_from_slice(&(rid as u16).to_le_bytes());
-                            out.t1_buf[dst_off + 8..dst_off + 10]
-                                .copy_from_slice(&oc.to_le_bytes());
-                            let g_off = k * MLGC_REC_BYTES;
-                            out.t1_gctx_buf.extend_from_slice(
-                                &pending_t1_gctx_raw[g_off..g_off + MLGC_REC_BYTES],
-                            );
-                            out.t1_cnt = out.t1_cnt.saturating_add(1);
-                        }
-                    }
-
-                    out.games += 1;
-                    tot_games_ref.fetch_add(1, Relaxed);
                 }
+                run_res?;
 
                 if !gen_only_data && !local_rooted.is_empty() {
                     rq_ref.lock().unwrap().extend(local_rooted);
@@ -14250,10 +14548,10 @@ fn generate_generaling(
     let mut total_cap_hits = 0u64;
     let mut total_decided_stops = 0u64;
     let mut p2w_counts = [0u64; 3];
-    let mut bid_sum = 0u64;
+    let mut bid_sum = 0i64;
     let mut bid_cnt = 0u64;
-    let mut bid_min = u16::MAX;
-    let mut bid_max = 0u16;
+    let mut bid_min = i16::MAX;
+    let mut bid_max = i16::MIN;
     let mut total_rooted_done = 0u64;
     let mut total_rooted_timed_out = 0u64;
     let mut total_rooted_errors = 0u64;
@@ -14481,7 +14779,7 @@ fn generate_generaling(
     eprintln!(
         "  {el:.1}s (selfplay_s={selfplay_s:.1}, rooted_s={rooted_s:.1} [{total_rooted_done} @ {rooted_rate:.1} rooted/s, to={total_rooted_timed_out}, err={total_rooted_errors}], \
          stage1={stage1_pct:.1}%, stage2={stage2_pct:.1}%): \
-         generaling gen_only_data={gen_only_data}, games {done_games}, turns {total_turns}, boards {nb}, \
+         generaling gen_only_data={gen_only_data}, concurrent={k_conc}, games {done_games}, turns {total_turns}, boards {nb}, \
          carryover_in={carryover_in_cnt}, carryover_saved={carryover_saved_cnt}{max_age_str}, \
          cap_hits = {total_cap_hits}/{done_games} ({cap_pct:.1}%), \
          p2w=[1:{},2:{},3+:{}], bid={bid_str}, decided_stops={total_decided_stops}, \
@@ -16584,6 +16882,8 @@ mod tests {
             open_even_bid_zero_frac: 0.0,
             open_even_bid_jitter_frac: 0.0,
             even_bid_screen_max: 0,
+            open_even_bid_min: -8,
+            open_even_bid_max: 16,
             even_bid_screen_tol: 0.0,
             even_bid_screen_tries: 8,
             step_search: false,
@@ -16631,6 +16931,7 @@ mod tests {
             split_global: false,
             greedy_techline: false,
             ply3_ebm: false,
+            gen_concurrent_games: 3,
         }
     }
 
@@ -28105,7 +28406,8 @@ mod generaling_chunk_tests {
         assert_eq!(cfg.rooted_frac, 1.0);
         assert_eq!(cfg.rooted_per_t1, 3.0);
         assert_eq!(cfg.rooted_secs, 0.0);
-        assert_eq!(cfg.rooted_tasks, 8);
+        assert_eq!(cfg.rooted_tasks, 12);
+        assert_eq!(cfg.gen_concurrent_games, 3);
         assert_eq!(cfg.rooted_search_max_secs, 20.0);
         assert!(cfg.rooted_stage_balance);
         assert_eq!(cfg.rooted_prior_floor, 0.02);
@@ -28178,14 +28480,15 @@ mod generaling_perf_rules_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        canonical_roster_entry, gen_rooted_slot_timed_out, generate_with_gen_eval,
-        handle_gen_rooted_timeout, init_generaling_match_state, load_gen_carryover,
-        make_generaling_rooted_lattice, pick_best_generaling_bid, run_generaling_rooted_phase,
-        sample_generaling_game_start, sample_p2w_from_probs, save_gen_carryover,
-        ActiveGenRootedSlot, GenConfig, GenRootedGroup, GenWorkerOut, GEN_BIN_VERSION,
-        MLBD_MAGIC, MLBD_REC_BYTES, MLG1_MAGIC, MLG1_REC_BYTES, MLG2_MAGIC, MLG2_REC_BYTES,
-        MSTA_MAGIC, MSTA_REC_BYTES_V2,
+        apply_generaling_bid_handicap, canonical_roster_entry, gen_rooted_slot_timed_out,
+        generate_with_gen_eval, handle_gen_rooted_timeout, init_generaling_match_state,
+        load_gen_carryover, make_generaling_rooted_lattice, pick_best_generaling_bid,
+        run_generaling_rooted_phase, sample_generaling_game_start, sample_p2w_from_probs,
+        save_gen_carryover, ActiveGenRootedSlot, GenConfig, GenRootedGroup, GenWorkerOut,
+        GEN_BIN_VERSION, MLBD_MAGIC, MLBD_REC_BYTES, MLG1_MAGIC, MLG1_REC_BYTES, MLG2_MAGIC,
+        MLG2_REC_BYTES, MSTA_MAGIC, MSTA_REC_BYTES_V2,
     };
+    use crate::game::MAX_TURNS;
     use crate::lattice::{
         CarriedPcbNogoods, ExpandOut, ExpandReq, LatticeEval, Pending, Rooted, RootedParams,
         ValueOut, NONE,
@@ -28195,12 +28498,13 @@ mod generaling_perf_rules_tests {
         GEN_CTX_DIM,
     };
     use crate::lview::arb_turn_inputs;
+    use crate::multiboard::B_MAX;
     use crate::steps::StepState;
     use crate::techline::MAX_TECHLINE;
     use crate::tier1::{
-        effective_menu_visits, eval_generaling_bid_values, DummyBoardEval, DummyGenEval,
-        GeneralingEval, T1Params, Tier1, CAND_DELTA_DIM, GEN_SCAL_DIM, MLGC_MAGIC, MLGC_REC_BYTES,
-        MLGC_VERSION, POOL_H128_DIM, TECH_SLOT_DIM,
+        effective_menu_visits, eval_generaling_bid_values, generaling_start_money, DummyBoardEval,
+        DummyGenEval, GeneralingEval, T1Params, Tier1, CAND_DELTA_DIM, GEN_SCAL_DIM, MLGC_MAGIC,
+        MLGC_REC_BYTES, MLGC_VERSION, POOL_H128_DIM, TECH_SLOT_DIM,
     };
 
     struct BidCurveGenEval {
@@ -28262,7 +28566,9 @@ mod generaling_perf_rules_tests {
         }
     }
 
-    struct MoneySlopeBoardEval;
+    struct MoneySlopeBoardEval {
+        bias: f32,
+    }
     impl LatticeEval for MoneySlopeBoardEval {
         fn both(
             &self,
@@ -28275,8 +28581,8 @@ mod generaling_perf_rules_tests {
                 .map(|s| {
                     let m0 = f32::from(s.base.state.money[0]);
                     let m1 = f32::from(s.base.state.money[1]);
-                    // P0 starts at $4, P1 at $4+h; v = 0.70 - 0.05 * (m1 - m0) hits 0.50 at h=4.
-                    let v = (0.70 - 0.05 * (m1 - m0)).clamp(0.05, 0.95);
+                    // Signed handicap h = m1 - m0 under [0, h] / [-h, 0].
+                    let v = (self.bias - 0.05 * (m1 - m0)).clamp(0.05, 0.95);
                     ValueOut { v, trunk: None }
                 })
                 .collect();
@@ -28296,8 +28602,39 @@ mod generaling_perf_rules_tests {
         }
         assert!(counts[1] > counts[2] && counts[2] > counts[3] && counts[3] > 0);
 
-        // Turn cap scales as `cfg.turn_cap * p2w` (`120 / 240 / 360`).
+        // Turn-0 starting money MUST be `[0, h]` for `h >= 0` and `[-h, 0]` for `h < 0`
+        // (NEVER `[4*B, 4*B + h]`)!
+        assert_eq!(generaling_start_money(0), [0, 0]);
+        assert_eq!(generaling_start_money(7), [0, 7]);
+        assert_eq!(generaling_start_money(-5), [5, 0]);
+
+        let ms_pos =
+            init_generaling_match_state(1, 1, 80, 6, 5, 0.0, 0.0, true, &mut rng).unwrap();
+        assert_eq!(ms_pos.money, [0, 5]);
+        assert_eq!(ms_pos.boards[0].as_ref().unwrap().money, [0, 5]);
+        let ms_neg =
+            init_generaling_match_state(2, 1, 80, 6, -4, 0.0, 0.0, true, &mut rng).unwrap();
+        assert_eq!(ms_neg.money, [4, 0]);
+        assert_eq!(ms_neg.boards[0].as_ref().unwrap().money, [4, 0]);
+        assert_eq!(ms_neg.boards[1].as_ref().unwrap().money, [4, 0]);
+
+        let mut ms_apply = ms_pos.clone();
+        apply_generaling_bid_handicap(&mut ms_apply, 12);
+        assert_eq!(ms_apply.money, [0, 12]);
+        assert_eq!(ms_apply.boards[0].as_ref().unwrap().money, [0, 12]);
+        apply_generaling_bid_handicap(&mut ms_apply, -6);
+        assert_eq!(ms_apply.money, [6, 0]);
+        assert_eq!(ms_apply.boards[0].as_ref().unwrap().money, [6, 0]);
+
+        // Neutral tie-breaking closest to `0` (not hardcoded `3`).
+        let (tie_h, _) = pick_best_generaling_bid(&[0.50; 25], -8, 0.50);
+        assert_eq!(tie_h, 0, "equal-error tie-break must pick 0");
+
+        // Turn cap scales as `cfg.turn_cap * p2w` (`120 / 240 / 360`) and baked bid range is `-8..=16`.
         let mut cfg_p2 = GenConfig::s_era_default();
+        assert_eq!(cfg_p2.open_even_bid_min, -8);
+        assert_eq!(cfg_p2.open_even_bid_max, 16);
+        assert_eq!(cfg_p2.gen_concurrent_games, 3);
         cfg_p2.mp_probs = vec![(2, 1.0)];
         cfg_p2.open_even_bid_frac = 0.0;
         let (ms_p2, p2w_2, h_fixed) = sample_generaling_game_start(
@@ -28312,39 +28649,74 @@ mod generaling_perf_rules_tests {
         assert_eq!(p2w_2, 2);
         assert_eq!(ms_p2.turn_cap, 240);
         assert_eq!(h_fixed, 3);
+        assert_eq!(ms_p2.money, [0, 3]);
         assert!(ms_p2.boards[0].as_ref().unwrap().adv_necro_sel);
 
-        // Asymmetric GenCore curves select distinct handicaps strictly inside `0..=open_even_bid_max`.
+        // Asymmetric GenCore curves select signed negative & wide positive handicaps inside `-8..=16`.
         let ms_base =
             init_generaling_match_state(1, 1, 80, 6, 0, 0.0, 0.0, true, &mut rng).unwrap();
-        let ev_low = BidCurveGenEval {
-            curve: vec![0.58, 0.50, 0.43, 0.37, 0.31, 0.25, 0.20],
+        let min_h = -8i16;
+        let max_h = 16i16;
+        let curve_neg: Vec<f32> = (min_h..=max_h)
+            .map(|h| (0.50 - 0.03 * f32::from(h + 3)).clamp(0.05, 0.95))
+            .collect();
+        let curve_hi: Vec<f32> = (min_h..=max_h)
+            .map(|h| (0.50 - 0.03 * f32::from(h - 12)).clamp(0.05, 0.95))
+            .collect();
+        let ev_neg = BidCurveGenEval {
+            curve: curve_neg,
             inner: DummyGenEval::default(),
         };
-        let ev_high = BidCurveGenEval {
-            curve: vec![0.78, 0.72, 0.66, 0.60, 0.55, 0.50, 0.44],
+        let ev_hi = BidCurveGenEval {
+            curve: curve_hi,
             inner: DummyGenEval::default(),
         };
-        let v_low = eval_generaling_bid_values(&ms_base, 6, &DummyBoardEval, &ev_low, 11).unwrap();
-        let v_high =
-            eval_generaling_bid_values(&ms_base, 6, &DummyBoardEval, &ev_high, 12).unwrap();
-        let (h_low, _) = pick_best_generaling_bid(&v_low, 0.50);
-        let (h_high, _) = pick_best_generaling_bid(&v_high, 0.50);
-        assert_eq!(h_low, 1);
-        assert_eq!(h_high, 5);
-        assert!(h_low <= 6 && h_high <= 6);
+        let v_neg =
+            eval_generaling_bid_values(&ms_base, min_h, max_h, &DummyBoardEval, &ev_neg, 11)
+                .unwrap();
+        let v_hi =
+            eval_generaling_bid_values(&ms_base, min_h, max_h, &DummyBoardEval, &ev_hi, 12)
+                .unwrap();
+        assert_eq!(v_neg.len(), 25);
+        assert_eq!(v_hi.len(), 25);
+        let (h_neg, _) = pick_best_generaling_bid(&v_neg, min_h, 0.50);
+        let (h_hi, _) = pick_best_generaling_bid(&v_hi, min_h, 0.50);
+        assert_eq!(h_neg, -3);
+        assert_eq!(h_hi, 12);
 
-        // Untrained GenCore (flat 0.50 curve, range < 0.005) falls back cleanly to T1World!
+        // Untrained GenCore (flat 0.50 curve, range < 0.005) falls back cleanly to T1World for both
+        // positive (`h = +4`) and negative (`h = -2`) handicaps!
         let ev_flat = BidCurveGenEval {
-            curve: vec![0.50; 7],
+            curve: vec![0.50; 25],
             inner: DummyGenEval::default(),
         };
-        let v_fb =
-            eval_generaling_bid_values(&ms_base, 6, &MoneySlopeBoardEval, &ev_flat, 13).unwrap();
-        let (h_fb, _) = pick_best_generaling_bid(&v_fb, 0.50);
+        let v_fb_pos = eval_generaling_bid_values(
+            &ms_base,
+            min_h,
+            max_h,
+            &MoneySlopeBoardEval { bias: 0.70 },
+            &ev_flat,
+            13,
+        )
+        .unwrap();
+        let (h_fb_pos, _) = pick_best_generaling_bid(&v_fb_pos, min_h, 0.50);
         assert_eq!(
-            h_fb, 4,
-            "flat GenCore must fall back to T1World slope and pick h=4"
+            h_fb_pos, 4,
+            "flat GenCore must fall back to T1World slope and pick h=+4"
+        );
+        let v_fb_neg = eval_generaling_bid_values(
+            &ms_base,
+            min_h,
+            max_h,
+            &MoneySlopeBoardEval { bias: 0.40 },
+            &ev_flat,
+            14,
+        )
+        .unwrap();
+        let (h_fb_neg, _) = pick_best_generaling_bid(&v_fb_neg, min_h, 0.50);
+        assert_eq!(
+            h_fb_neg, -2,
+            "flat GenCore must fall back to T1World slope and pick negative h=-2"
         );
     }
 
@@ -28840,6 +29212,7 @@ mod generaling_perf_rules_tests {
         let mut cfg_aged = cfg1.clone();
         cfg_aged.out = base.join("g_aged");
         cfg_aged.games = 0;
+        cfg_aged.gen_concurrent_games = 1;
         cfg_aged.target_t1 = 1;
         cfg_aged.carryover_in = Some(co_aged);
         cfg_aged.carryover_out = Some(co_aged_out.clone());
@@ -29111,5 +29484,319 @@ mod generaling_perf_rules_tests {
         handle_gen_rooted_timeout(&mut slot, &cfg, &mut out_to);
         assert_eq!(out_to.rooted_timed_out, 1);
         assert!(slot.r.abandoned);
+    }
+
+    #[test]
+    fn generaling_concurrent_pipelining_ctx_isolation_and_carryover_conservation() {
+        // Spy verifying ZERO `GenCtxGuard` aliasing across concurrent Stage-2 games (`K = 2, 3`):
+        // `eval_gen_core_batch` stamps each group's unique `(turn, me_money, opp_money)` signature
+        // from `global_scal` into `other_boards[0][0]` & `techline_ctx[0]`; `submit_with_trunks`
+        // verifies that the active thread-local `SPY_CTX_PAIR` is ALWAYS `Some` and matches the
+        // submitted root's exact `(turn, money)` tag!
+        struct Stage2PipeCtxSpy {
+            inner: DummyGenEval,
+            mismatches: Mutex<Vec<String>>,
+            checked: Mutex<usize>,
+        }
+        impl GeneralingEval for Stage2PipeCtxSpy {
+            fn t1_split_global(&self) -> bool {
+                true
+            }
+            fn has_gen_core(&self) -> bool {
+                true
+            }
+            fn has_board_ebm(&self) -> bool {
+                false
+            }
+            fn set_active_ctx(&self, _ctx: Option<[f32; GEN_CTX_DIM]>) {}
+            fn set_active_ctx_pair(&self, pair: Option<[[f32; GEN_CTX_DIM]; 2]>) {
+                SPY_CTX_PAIR.with(|c| c.set(pair));
+            }
+            fn eval_pool_h128_batch(
+                &self,
+                states: &[&StepState],
+            ) -> Result<Vec<[f32; POOL_H128_DIM]>> {
+                self.inner.eval_pool_h128_batch(states)
+            }
+            fn eval_values_with_ctx(
+                &self,
+                states: &[&StepState],
+                ctx_128: &[[f32; GEN_CTX_DIM]],
+            ) -> Result<Vec<f32>> {
+                self.inner.eval_values_with_ctx(states, ctx_128)
+            }
+            fn eval_techline_ctx(
+                &self,
+                tech_slots: &[[f32; TECH_SLOT_DIM]; MAX_TECHLINE],
+                gen_scal: &[f32; GEN_SCAL_DIM],
+            ) -> Result<[f32; 64]> {
+                self.inner.eval_techline_ctx(tech_slots, gen_scal)
+            }
+            fn eval_gen_core_batch(
+                &self,
+                groups: &[GenCoreGroupIn],
+                grp: &[i32],
+                cand_delta: &[[f32; CAND_DELTA_DIM]],
+            ) -> Result<GenCoreOut> {
+                let mut out = self.inner.eval_gen_core_batch(groups, grp, cand_delta)?;
+                // `compute_side_pair_gen_core` passes `[abs_side=0, abs_side=1]` (`groups.len() == 2`),
+                // with `global_scal[2] = turns_left.min(MAX_TURNS) / MAX_TURNS`.
+                if groups.len() == 2 {
+                    for b in 0..B_MAX {
+                        out.other_boards[0][b][0] = 1.0;
+                        out.other_boards[1][b][0] = -1.0;
+                    }
+                    out.techline_ctx[0][0] = groups[0].global_scal[2];
+                    out.techline_ctx[1][0] = groups[1].global_scal[2];
+                }
+                Ok(out)
+            }
+            fn eval_board_ebm_batch(
+                &self,
+                props: &[BoardPropIn],
+                evals: &[BoardEbmEvalIn],
+            ) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)> {
+                self.inner.eval_board_ebm_batch(props, evals)
+            }
+        }
+
+        struct Stage2PipeBoardSpy {
+            spy: Arc<Stage2PipeCtxSpy>,
+        }
+        impl LatticeEval for Stage2PipeBoardSpy {
+            fn both(
+                &self,
+                reqs: &[ExpandReq<'_>],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                DummyBoardEval.both(reqs, states)
+            }
+            fn submit_with_trunks(
+                &self,
+                reqs: &[ExpandReq<'_>],
+                states: &[&StepState],
+                _state_trunks: &[bool],
+            ) -> Result<Pending> {
+                if !reqs.is_empty() || !states.is_empty() {
+                    let active = SPY_CTX_PAIR.with(|c| c.get());
+                    match active {
+                        None => {
+                            self.spy
+                                .mismatches
+                                .lock()
+                                .unwrap()
+                                .push("None ctx_pair during Stage-2 submit".to_string());
+                        }
+                        Some([c0, c1]) => {
+                            if (c0[0] - 1.0).abs() > 1e-5 || (c1[0] + 1.0).abs() > 1e-5 {
+                                self.spy.mismatches.lock().unwrap().push(format!(
+                                    "side-tag corruption: c0[0]={} c1[0]={}",
+                                    c0[0], c1[0]
+                                ));
+                            }
+                            if let Some(r0) = reqs.first() {
+                                let st = &r0.root.base.state;
+                                let turns_left = if st.turn_cap == 0 {
+                                    MAX_TURNS
+                                } else {
+                                    st.turn_cap.saturating_sub(st.turn)
+                                };
+                                let exp_turn_tag =
+                                    f32::from(turns_left.min(MAX_TURNS)) / f32::from(MAX_TURNS);
+                                let side_idx = usize::from(r0.root.flipped);
+                                let got_turn_tag = [c0[64], c1[64]][side_idx];
+                                if (got_turn_tag - exp_turn_tag).abs() > 1e-4 {
+                                    self.spy.mismatches.lock().unwrap().push(format!(
+                                        "ctx_128 turn aliasing: got={got_turn_tag} exp={exp_turn_tag} (turn={} cap={})",
+                                        st.turn, st.turn_cap
+                                    ));
+                                }
+                            }
+                            *self.spy.checked.lock().unwrap() += 1;
+                        }
+                    }
+                }
+                Ok(Pending::ready(DummyBoardEval.both(reqs, states)))
+            }
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = temp_dir().join(format!("gen_pipe_conc_{stamp}"));
+
+        // 1. Test BOTH `gen_concurrent_games = 2` and `3`: zero ctx_128 aliasing + clean Stage-2 records!
+        for k_conc in [2usize, 3usize] {
+            let dir = base.join(format!("run_k{k_conc}"));
+            let spy = Arc::new(Stage2PipeCtxSpy {
+                inner: DummyGenEval::default(),
+                mismatches: Mutex::new(Vec::new()),
+                checked: Mutex::new(0),
+            });
+            let board_spy: Arc<dyn LatticeEval> = Arc::new(Stage2PipeBoardSpy { spy: spy.clone() });
+            let gen_spy: Arc<dyn GeneralingEval> = spy.clone();
+
+            let mut cfg = GenConfig::s_era_default();
+            cfg.out = dir.clone();
+            cfg.generaling = true;
+            cfg.split_global = true;
+            cfg.num_boards = 1;
+            cfg.workers = 1;
+            cfg.games = k_conc + 1;
+            cfg.gen_concurrent_games = k_conc;
+            cfg.n1 = 16;
+            cfg.menu_visits = Some(10);
+            cfg.t1_min_visits = 16;
+            cfg.turn_cap = 2;
+            cfg.mp_probs = vec![(1, 1.0)];
+            cfg.adv_necro_sel = true;
+            cfg.open_even_bid_frac = 0.0;
+            cfg.ramp_secs = 0.0;
+            cfg.target_t1 = 0;
+            cfg.secs = 0.0;
+            cfg.seed = 0x5150_0000 + (k_conc as u64);
+            cfg.rooted_per_t1 = 1.0;
+            cfg.rooted_tasks = 2;
+            cfg.rooted.min_per_kid = 2;
+            cfg.rooted.min_fates = 2;
+            cfg.rooted.min_moves = 2;
+            cfg.rooted.min_spawns = 2;
+            cfg.rooted.inflight = 4;
+            cfg.rooted.budget = 256;
+
+            generate_with_gen_eval(&cfg, board_spy, Some(gen_spy)).unwrap();
+
+            let mismatches = spy.mismatches.lock().unwrap();
+            assert!(
+                mismatches.is_empty(),
+                "k={k_conc}: zero GenCtxGuard aliasing permitted across concurrent Stage-2 games: {:?}",
+                &mismatches[..mismatches.len().min(5)]
+            );
+            assert!(
+                *spy.checked.lock().unwrap() > 0,
+                "k={k_conc}: spy must verify Stage-2 submit_with_trunks calls"
+            );
+
+            // Verify bit-clean Stage-2 `t1/` + `.gctx` + `MLG1` + `MLG2` alignment and unique game_ids.
+            let t1_bytes = fs_read(dir.join("t1/chunk_0_00000.bin")).expect("t1 bin");
+            let t1_cnt = u32::from_le_bytes(t1_bytes[8..12].try_into().unwrap()) as usize;
+            assert!(t1_cnt >= k_conc, "k={k_conc}: expected >= {k_conc} t1 records");
+            let t1_gctx = fs_read(dir.join("t1/chunk_0_00000.gctx")).expect("t1 gctx");
+            assert_eq!(t1_gctx.len(), 16 + t1_cnt * MLGC_REC_BYTES);
+
+            let mlg1_bytes = fs_read(dir.join("gen_t1/chunk_000000.bin")).expect("MLG1");
+            let mlg1_cnt = u32::from_le_bytes(mlg1_bytes[8..12].try_into().unwrap()) as usize;
+            let mut gids = HashSet::new();
+            for i in 0..mlg1_cnt {
+                let rec = &mlg1_bytes[16 + i * MLG1_REC_BYTES..16 + (i + 1) * MLG1_REC_BYTES];
+                gids.insert(u64::from_le_bytes(rec[0..8].try_into().unwrap()));
+            }
+            assert_eq!(
+                gids.len(),
+                k_conc + 1,
+                "k={k_conc}: all {} completed games must emit unique game_ids",
+                k_conc + 1
+            );
+        }
+
+        // 2. Lossless carryover conservation under `gen_concurrent_games = 2`:
+        //    Gen 1 starts 4 games on 1 worker with `gen_concurrent_games = 2, target_t1 = 2, turn_cap = 4`
+        //    -> pauses BOTH active games cleanly into carryover; Gen 2 loads those 2 + 1 extra aged
+        //    carried game (`age = 9`) with `target_t1 = 1` -> active games increment age, unpopped
+        //    3rd game preserves `age = 9`; Gen 3 finishes all 3 games with 0 leftover carryover!
+        let co1 = base.join("co_pipe1.bin");
+        let co2 = base.join("co_pipe2.bin");
+        let co3 = base.join("co_pipe3.bin");
+        let eval: Arc<dyn LatticeEval> = Arc::new(DummyBoardEval);
+        let gen_eval: Arc<dyn GeneralingEval> = Arc::new(DummyGenEval::default());
+
+        let mut cfg1 = GenConfig::s_era_default();
+        cfg1.out = base.join("co_g1");
+        cfg1.generaling = true;
+        cfg1.split_global = true;
+        cfg1.num_boards = 1;
+        cfg1.workers = 1;
+        cfg1.games = 4;
+        cfg1.gen_concurrent_games = 2;
+        cfg1.n1 = 16;
+        cfg1.menu_visits = Some(10);
+        cfg1.t1_min_visits = 16;
+        cfg1.turn_cap = 4;
+        cfg1.mp_probs = vec![(1, 1.0)];
+        cfg1.adv_necro_sel = true;
+        cfg1.open_even_bid_frac = 0.0;
+        cfg1.ramp_secs = 0.0;
+        cfg1.target_t1 = 2;
+        cfg1.secs = 0.0;
+        cfg1.seed = 0xC050_0001;
+        cfg1.carryover_out = Some(co1.clone());
+        cfg1.rooted_per_t1 = 0.0;
+        cfg1.rooted_frac = 0.0;
+
+        generate_with_gen_eval(&cfg1, eval.clone(), Some(gen_eval.clone())).unwrap();
+        let mut saved1 = load_gen_carryover(&co1, 1, 6).expect("co1 must load");
+        assert_eq!(
+            saved1.len(),
+            2,
+            "gen_concurrent_games=2 must pause both active games cleanly into carryover"
+        );
+        assert_ne!(
+            saved1[0].game_id, saved1[1].game_id,
+            "paused concurrent games must have unique game_ids"
+        );
+        for g in &saved1 {
+            assert_eq!(g.age, 1);
+            assert!(g.ply_offset >= 1);
+            assert_eq!(g.t1_meta.len(), g.ply_offset as usize);
+        }
+
+        // Append a 3rd carried game with age=9; run Gen 2 with target_t1=1 and K=2.
+        let extra_gid = saved1[0].game_id ^ 0xDEAD_BEEF_1234_5678;
+        let mut extra = saved1[0].clone();
+        extra.game_id = extra_gid;
+        extra.age = 9;
+        saved1.push(extra);
+        save_gen_carryover(&co1, 1, 6, &saved1).unwrap();
+
+        let mut cfg2 = cfg1.clone();
+        cfg2.out = base.join("co_g2");
+        cfg2.games = 0;
+        cfg2.target_t1 = 1;
+        cfg2.carryover_in = Some(co1.clone());
+        cfg2.carryover_out = Some(co2.clone());
+        generate_with_gen_eval(&cfg2, eval.clone(), Some(gen_eval.clone())).unwrap();
+        let saved2 = load_gen_carryover(&co2, 1, 6).expect("co2 must load");
+        assert_eq!(saved2.len(), 3, "all 3 carried games must be conserved");
+        let preserved = saved2
+            .iter()
+            .find(|g| g.game_id == extra_gid)
+            .expect("3rd unpopped game must survive");
+        assert_eq!(
+            preserved.age, 9,
+            "unpopped 3rd game with 0 plies played must preserve original age=9"
+        );
+
+        // Gen 3: finish all 3 carried games under `gen_concurrent_games = 3`.
+        let mut cfg3 = cfg1.clone();
+        cfg3.out = base.join("co_g3");
+        cfg3.games = 0;
+        cfg3.gen_concurrent_games = 3;
+        cfg3.target_t1 = 0;
+        cfg3.carryover_in = Some(co2);
+        cfg3.carryover_out = Some(co3.clone());
+        generate_with_gen_eval(&cfg3, eval, Some(gen_eval)).unwrap();
+        let saved3 = load_gen_carryover(&co3, 1, 6).expect("co3 must load");
+        assert!(saved3.is_empty(), "all 3 resumed games must finish cleanly");
+        let g3_mlg1 = fs_read(base.join("co_g3/gen_t1/chunk_000000.bin")).expect("g3 MLG1");
+        let g3_cnt = u32::from_le_bytes(g3_mlg1[8..12].try_into().unwrap()) as usize;
+        let mut g3_gids = HashSet::new();
+        for i in 0..g3_cnt {
+            let rec = &g3_mlg1[16 + i * MLG1_REC_BYTES..16 + (i + 1) * MLG1_REC_BYTES];
+            g3_gids.insert(u64::from_le_bytes(rec[0..8].try_into().unwrap()));
+        }
+        assert_eq!(g3_gids.len(), 3, "all 3 carried games must emit finalized MLG1");
+
+        let _ = remove_dir_all(&base);
     }
 }

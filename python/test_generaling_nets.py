@@ -22,6 +22,7 @@ Run:
 
 import inspect
 import itertools
+import math
 import os
 import sys
 import tempfile
@@ -2326,9 +2327,232 @@ class TestGeneralingNets(unittest.TestCase):
             self.assertGreater(plan["mlg2_groups"], 4, f"expected scaled mlg2_groups > 4, got {plan}")
             self.assertGreater(plan["mlbd"], 16, f"expected scaled mlbd batch > 16, got {plan}")
             self.assertEqual(meta["bn_stats_crc"], bn_crc_seed)
+            self.assertAlmostEqual(meta["trunk_lr_scale"], 0.0)
+            self.assertAlmostEqual(meta["gen_e_var_l2"], 5e-3)
             self.assertIn("gen_t1_mse", meta["holdout"])
             self.assertIn("gen_t2_energy", meta["holdout"])
+            self.assertIn("gen_e_sd", meta["holdout"])
+            self.assertTrue(math.isfinite(meta["holdout"]["gen_e_sd"]) and meta["holdout"]["gen_e_sd"] >= 0.0)
+            self.assertIn("gen_e_sd", meta["fixed_holdout"])
+            self.assertTrue(math.isfinite(meta["fixed_holdout"]["gen_e_sd"]) and meta["fixed_holdout"]["gen_e_sd"] >= 0.0)
             self.assertIn("ebm_cdf", meta["holdout"])
+
+    def test_15_outcome_value_discounted_turn_cap_parity(self):
+        """P0 parity: `L.outcome_value_discounted` + `L.infer_t1_turn_cap` must match Rust
+        `StepState::terminal_value` (`crates/games/minions/src/steps.rs:6897-6913`) EXACTLY across
+        `turn_cap = 30, 50, 120, 240, 360` (plus legacy `turn_cap = 0 -> 30`), wins/losses/draws/unknown,
+        early turns (`rem >= 30 -> 1.0 / 0.0 / 0.5`), and final-30-turn endgame (`rem < 30`)."""
+
+        def rust_terminal_value(end_turn, turn_cap, code2):
+            if code2 == 0:
+                return 0.0
+            cap = 30 if turn_cap <= 0 else int(turn_cap)
+            rem = max(cap - int(end_turn), 0)
+            elapsed_frac = float(max(30 - min(rem, 30), 0)) / 30.0
+            margin = 0.5 * (1.0 - 0.5 * elapsed_frac)
+            sign = 1.0 if code2 == 3 else (-1.0 if code2 == 1 else 0.0)
+            return float(np.float32(0.5 + margin * sign))
+
+        def make_oc(code2, turn, end_turn):
+            if code2 == 0:
+                return 0
+            return int(code2) | (max(int(end_turn) - int(turn), 0) << 2)
+
+        # 1. Exhaustive sweep across turn_cap in {0, 30, 50, 120, 240, 360} and all outcome codes
+        cases = []
+        for cap in (0, 30, 50, 120, 240, 360):
+            eff_cap = 30 if cap == 0 else cap
+            probe_ends = sorted({
+                0, 1, 10, 15, 29, 30, 50,
+                max(0, eff_cap - 70),
+                max(0, eff_cap - 31),
+                max(0, eff_cap - 30),
+                max(0, eff_cap - 29),
+                max(0, eff_cap - 15),
+                max(0, eff_cap - 1),
+                eff_cap,
+                eff_cap + 5,
+            })
+            for end_t in probe_ends:
+                turn = min(end_t, max(0, end_t - 7))
+                for code2 in (0, 1, 2, 3):
+                    cases.append((cap, turn, end_t, code2))
+
+        r_all = np.zeros(len(cases), dtype=L.MSTA_DTYPE_S50)
+        caps_arr = np.empty(len(cases), dtype=np.int32)
+        exp_z = np.empty(len(cases), dtype=np.float32)
+        exp_k = np.empty(len(cases), dtype=bool)
+        for i, (cap, turn, end_t, code2) in enumerate(cases):
+            r_all[i]["turn"] = turn
+            r_all[i]["outcome"] = make_oc(code2, turn, end_t)
+            caps_arr[i] = cap
+            exp_z[i] = rust_terminal_value(end_t, cap, code2)
+            exp_k[i] = (code2 != 0)
+
+        z_got, k_got = L.outcome_value_discounted(r_all, turn_cap=caps_arr)
+        self.assertTrue(np.array_equal(k_got, exp_k))
+        self.assertLess(float(np.max(np.abs(z_got - exp_z))), 1e-6)
+
+        # Spot-check canonical Generaling bug case: turn_cap=120, win/loss at turn 50 (rem=70) -> 1.00 / 0.00!
+        r_spot = np.zeros(4, dtype=L.MSTA_DTYPE_S50)
+        r_spot["turn"] = [10, 10, 10, 10]
+        r_spot["outcome"] = [make_oc(3, 10, 50), make_oc(1, 10, 50), make_oc(2, 10, 50), make_oc(3, 10, 105)]
+        z_spot, k_spot = L.outcome_value_discounted(r_spot, turn_cap=120)
+        self.assertTrue(bool(k_spot.all()))
+        self.assertAlmostEqual(float(z_spot[0]), 1.0, places=6)
+        self.assertAlmostEqual(float(z_spot[1]), 0.0, places=6)
+        self.assertAlmostEqual(float(z_spot[2]), 0.5, places=6)
+        self.assertAlmostEqual(float(z_spot[3]), 0.875, places=6)  # rem=15 -> 0.5 + 0.375
+
+        # 2. Automatic `infer_t1_turn_cap` with `GctxSidecar` (`p2w in {1, 2, 3}` -> 120, 240, 360 + clamped reset)
+        gen_rows = [
+            # (p2w, actual_cap, turn, end_t, code2)
+            (1, 120, 10, 50, 3),    # early p2w=1 win -> rem=70 -> 1.00
+            (1, 120, 10, 50, 1),    # early p2w=1 loss -> rem=70 -> 0.00
+            (1, 120, 95, 110, 3),   # tail p2w=1 win -> tl=25, rem=10 -> 0.5 + 0.5*(1 - 0.5*20/30)
+            (1, 120, 110, 120, 1),  # tail p2w=1 adjudication loss -> tl=10, rem=0 -> 0.25
+            (2, 240, 20, 180, 3),   # early p2w=2 win -> rem=60 -> 1.00
+            (2, 240, 215, 225, 3),  # tail p2w=2 win -> tl=25, rem=15 -> 0.875
+            (2, 160, 140, 155, 3),  # clamp_reset_turn_cap shrunk p2w=2 tail -> tl=20, cap=160, rem=5
+            (3, 360, 40, 300, 3),   # early p2w=3 win -> rem=60 -> 1.00
+            (3, 360, 340, 360, 3),  # tail p2w=3 adjudication win -> tl=20, rem=0 -> 0.75
+        ]
+        r_gen = np.zeros(len(gen_rows), dtype=L.MSTA_DTYPE_S50)
+        gc_gen = np.zeros(len(gen_rows), dtype=GN.MLGC_DTYPE)
+        for i, (p2w, actual_cap, turn, end_t, code2) in enumerate(gen_rows):
+            r_gen[i]["turn"] = turn
+            r_gen[i]["outcome"] = make_oc(code2, turn, end_t)
+            r_gen[i]["rscal"][4] = min(max(actual_cap - turn, 0), 30) / 30.0
+            gc_gen[i]["gen_scal"][7] = float(p2w) / 5.0
+            gc_gen[i]["gen_scal"][9] = r_gen[i]["rscal"][4]
+        gctx_gen = GN.GctxSidecar(gc_gen)
+        caps_inf = L.infer_t1_turn_cap(r_gen, gctx=gctx_gen)
+        self.assertEqual(caps_inf.tolist(), [row[1] for row in gen_rows])
+        z_gen, _ = L.outcome_value_discounted(r_gen, turn_cap=caps_inf)
+        for i, (_, actual_cap, _, end_t, code2) in enumerate(gen_rows):
+            self.assertAlmostEqual(float(z_gen[i]), rust_terminal_value(end_t, actual_cap, code2), places=6)
+
+        # 3. Stale `fixed_holdout` (`p2w=1, turn_cap=50`): `infer_t1_turn_cap` auto-detects cap=50 from tail records!
+        fh_rows = [
+            (0, 18, 3),   # early win: rem=32 >= 30 -> 1.00
+            (10, 35, 3),  # early record, late win: rem=15 -> 0.875
+            (25, 40, 1),  # tail record (tl=25): rem=10 -> 0.5 - 0.5*(1 - 0.5*20/30)
+            (40, 50, 3),  # tail record (tl=10): adjudication -> 0.75
+        ]
+        r_fh = np.zeros(len(fh_rows), dtype=L.MSTA_DTYPE_S50)
+        gc_fh = np.zeros(len(fh_rows), dtype=GN.MLGC_DTYPE)
+        for i, (turn, end_t, code2) in enumerate(fh_rows):
+            r_fh[i]["turn"] = turn
+            r_fh[i]["outcome"] = make_oc(code2, turn, end_t)
+            r_fh[i]["rscal"][4] = min(max(50 - turn, 0), 30) / 30.0
+            gc_fh[i]["gen_scal"][7] = 1.0 / 5.0
+        caps_fh = L.infer_t1_turn_cap(r_fh, gctx=GN.GctxSidecar(gc_fh))
+        self.assertEqual(caps_fh.tolist(), [50, 50, 50, 50])
+        z_fh, _ = L.outcome_value_discounted(r_fh, turn_cap=caps_fh)
+        for i, (_, end_t, code2) in enumerate(fh_rows):
+            self.assertAlmostEqual(float(z_fh[i]), rust_terminal_value(end_t, 50, code2), places=6)
+
+        # 4. 100% backward compatibility with legacy REC_DTYPE (turn_cap=30), board10_spells virtual_turn, & zero-rscal
+        r_leg = np.zeros(3, dtype=SL.REC_DTYPE)
+        r_leg["turn"] = [0, 10, 20]
+        r_leg["outcome"] = [make_oc(3, 0, 15), make_oc(1, 10, 25), make_oc(3, 20, 30)]
+        r_leg["scalars"][:, 12] = [30.0 / 30.0, 20.0 / 30.0, 10.0 / 30.0]
+        z_leg, _ = L.outcome_value_discounted(r_leg)
+        for i, (end_t, code2) in enumerate(((15, 3), (25, 1), (30, 3))):
+            self.assertAlmostEqual(float(z_leg[i]), rust_terminal_value(end_t, 30, code2), places=6)
+
+        # Zero-rscal synthetic MSTA defaults cleanly to turn_cap=30
+        r_syn = np.zeros(2, dtype=L.MSTA_DTYPE_S50)
+        r_syn["turn"] = [0, 5]
+        r_syn["outcome"] = [make_oc(3, 0, 15), make_oc(1, 5, 30)]
+        z_syn, _ = L.outcome_value_discounted(r_syn)
+        self.assertAlmostEqual(float(z_syn[0]), rust_terminal_value(15, 30, 3), places=6)
+        self.assertAlmostEqual(float(z_syn[1]), rust_terminal_value(30, 30, 1), places=6)
+
+        # Explicit "turn_cap" field on custom dtype (0 falls back to 30)
+        custom_dt = np.dtype([("turn", "<u2"), ("outcome", "<u2"), ("turn_cap", "<u2")])
+        r_cust = np.zeros(2, dtype=custom_dt)
+        r_cust["turn"] = [10, 10]
+        r_cust["outcome"] = [make_oc(3, 10, 50), make_oc(3, 10, 15)]
+        r_cust["turn_cap"] = [120, 0]
+        z_cust, _ = L.outcome_value_discounted(r_cust)
+        self.assertAlmostEqual(float(z_cust[0]), 1.0, places=6)
+        self.assertAlmostEqual(float(z_cust[1]), 0.875, places=6)
+
+    def test_16_gen_e_var_l2_and_gen_e_sd_holdout(self):
+        """P1: Verify `--gen-e-var-l2` (default 0.005) penalizes large `e_g2` variance cleanly
+        (including low-visit candidates like BuyExtraCredit) without NaN/Inf, is strictly
+        shift-invariant per group, actively shrinks `gen_e_sd`, and logs `gen_e_sd` in holdout."""
+        import subprocess
+
+        # 1. CLI arg default & override + negative/NaN validation
+        a_def = L.parse_learner_args(["--arb-roster", "--spells-enabled", "--generaling", "--out", "/tmp/unused_gevl2"])
+        self.assertAlmostEqual(a_def.gen_e_var_l2, 5e-3)
+        a_ovr = L.parse_learner_args([
+            "--arb-roster", "--spells-enabled", "--generaling", "--gen-e-var-l2", "0.02", "--out", "/tmp/unused_gevl2_2"
+        ])
+        self.assertAlmostEqual(a_ovr.gen_e_var_l2, 0.02)
+        a_zero = L.parse_learner_args([
+            "--arb-roster", "--spells-enabled", "--generaling", "--gen-e-var-l2", "0.0", "--out", "/tmp/unused_gevl2_0"
+        ])
+        self.assertAlmostEqual(a_zero.gen_e_var_l2, 0.0)
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env = dict(os.environ)
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        for bad in ("-0.01", "nan", "inf"):
+            cp = subprocess.run(
+                [sys.executable, os.path.join(repo_root, "python/minions_lattice_learner.py"),
+                 "--out", "/tmp/unused_bad_gevl2", "--gen-e-var-l2", bad],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(cp.returncode, 0, f"expected CLI error for --gen-e-var-l2 {bad}")
+
+        # 2. Variance penalty: large spread vs small spread, shift invariance, low-visit BuyExtraCredit coverage, no NaN/Inf
+        grp = torch.tensor([0, 0, 0, 0, 1, 1, 1], dtype=torch.int64)
+        q_t = torch.tensor([0.70, 0.55, 0.45, 0.30, 0.65, 0.50, 0.40], dtype=torch.float32)
+        # Note group 1 has ONLY 1 candidate with visits >= 4 (low-visit candidates visits=1,2 still get var_l2!)
+        vis = torch.tensor([20.0, 12.0, 8.0, 1.0, 24.0, 2.0, 1.0], dtype=torch.float32)
+
+        e_small = torch.tensor([0.6, 0.2, -0.2, -0.6, 0.4, -0.1, -0.3], dtype=torch.float32, requires_grad=True)
+        e_large = torch.tensor([50.0, 10.0, -10.0, -50.0, 40.0, -10.0, -30.0], dtype=torch.float32, requires_grad=True)
+
+        l_s, r_s, v_s = GN.gen_energy_loss(e_small, grp, q_t, vis, var_l2=5e-3, wf_min_visits=4, return_parts=True)
+        l_l, r_l, v_l = GN.gen_energy_loss(e_large, grp, q_t, vis, var_l2=5e-3, wf_min_visits=4, return_parts=True)
+        self.assertTrue(torch.isfinite(l_s) and torch.isfinite(l_l))
+        self.assertGreater(float(v_l.detach()), 100.0 * float(v_s.detach()))
+        self.assertGreater(float(l_l.detach()), float(l_s.detach()))
+
+        # Shift invariance on both rank and var parts
+        shifts = torch.tensor([123.4, -77.8], dtype=torch.float32)[grp]
+        l_sh, r_sh, v_sh = GN.gen_energy_loss(e_large + shifts, grp, q_t, vis, var_l2=5e-3, wf_min_visits=4, return_parts=True)
+        self.assertLess(abs(float((l_l - l_sh).detach())), 1e-4)
+        self.assertLess(abs(float((r_l - r_sh).detach())), 1e-5)
+        self.assertLess(abs(float((v_l - v_sh).detach())), 1e-3)
+
+        # Backprop finite & non-zero grad on low-visit candidates (idx 3, 5, 6)!
+        l_l.backward()
+        self.assertTrue(torch.isfinite(e_large.grad).all())
+        for low_vis_idx in (3, 5, 6):
+            self.assertGreater(abs(float(e_large.grad[low_vis_idx])), 0.0, f"low-visit idx {low_vis_idx} must get var_l2 grad")
+
+        # 3. `gen_energy_sd` exact formula & shrinkage under optimizer steps with var_l2=5e-3
+        sd_expected = 0.5 * (float(e_large[:4].detach().std()) + float(e_large[4:].detach().std()))
+        sd_got = GN.gen_energy_sd(e_large, grp, q_t)
+        self.assertAlmostEqual(sd_got, sd_expected, places=5)
+
+        e_opt = torch.tensor([6.0, 2.0, -2.0, -6.0, 5.0, 0.0, -5.0], dtype=torch.float32, requires_grad=True)
+        sd_before = GN.gen_energy_sd(e_opt, grp, q_t)
+        opt = torch.optim.SGD([e_opt], lr=1.0)
+        for _ in range(25):
+            opt.zero_grad()
+            loss = GN.gen_energy_loss(e_opt, grp, q_t, vis, var_l2=5e-3, wf_min_visits=4)
+            self.assertTrue(torch.isfinite(loss))
+            loss.backward()
+            self.assertTrue(torch.isfinite(e_opt.grad).all())
+            opt.step()
+        sd_after = GN.gen_energy_sd(e_opt, grp, q_t)
+        self.assertLess(sd_after, sd_before, f"expected gen_e_sd to shrink under var_l2=5e-3: {sd_before} -> {sd_after}")
 
 
 if __name__ == "__main__":
