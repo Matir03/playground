@@ -1649,7 +1649,8 @@ struct LatticeGenArgs {
     batcher: usize,
     #[arg(long)]
     workers: Option<usize>,
-    /// Games per worker (`s*`-era default `5`, legacy `32`).
+    /// Games per worker (`s*`-era default `5`, legacy `32`; `0` = unlimited in `--generaling`
+    /// when `--target-t1 > 0` or `--secs > 0`, which is the default when omitted).
     #[arg(long)]
     games: Option<usize>,
     #[arg(long, default_value_t = 400)]
@@ -3040,7 +3041,13 @@ fn resolve_lattice_gen_config(lg: &LatticeGenArgs) -> Result<(GenConfig, usize)>
     let cfg = GenConfig {
         out: PathBuf::from(&lg.out),
         workers: lg.workers.unwrap_or(base.workers),
-        games: lg.games.unwrap_or(base.games),
+        games: lg.games.unwrap_or_else(|| {
+            if lg.gen_cli.generaling && (lg.target_t1 > 0 || lg.secs > 0.0) {
+                0
+            } else {
+                base.games
+            }
+        }),
         n1: lg.n1,
         inflight1: inflight,
         t1: T1Params {
@@ -7820,6 +7827,44 @@ mod tests {
         assert_eq!(cfg_gen.open_even_bid_max, 16);
         assert_eq!(cfg_gen.rooted_tasks, 12);
         assert_eq!(cfg_gen.gen_concurrent_games, 3);
+        // Default --secs is 60.0 > 0, so omitted --games resolves to 0 (unlimited) in --generaling.
+        assert_eq!(cfg_gen.games, 0);
+
+        let cli_gen_t1 = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/out",
+            "--onnx",
+            "dummy",
+            "--generaling",
+            "--target-t1",
+            "6000",
+            "--secs",
+            "0",
+        ]);
+        let Cmd::LatticeGen(lg_gen_t1) = cli_gen_t1.cmd else {
+            panic!("expected LatticeGen");
+        };
+        let (cfg_gen_t1, _) = resolve_lattice_gen_config(&lg_gen_t1).unwrap();
+        assert_eq!(cfg_gen_t1.games, 0);
+
+        let cli_gen_no_stop = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/out",
+            "--onnx",
+            "dummy",
+            "--generaling",
+            "--secs",
+            "0",
+        ]);
+        let Cmd::LatticeGen(lg_gen_no_stop) = cli_gen_no_stop.cmd else {
+            panic!("expected LatticeGen");
+        };
+        let (cfg_gen_no_stop, _) = resolve_lattice_gen_config(&lg_gen_no_stop).unwrap();
+        assert_eq!(cfg_gen_no_stop.games, 5);
 
         let cli_gen_ov = parse_cli(&[
             "minions-engine",
@@ -7831,6 +7876,8 @@ mod tests {
             "--spells-wave",
             "6",
             "--generaling",
+            "--games",
+            "4",
             "--open-even-bid-min",
             "-4",
             "--open-even-bid-max",
@@ -7844,6 +7891,7 @@ mod tests {
             panic!("expected LatticeGen");
         };
         let (cfg_gen_ov, _) = resolve_lattice_gen_config(&lg_gen_ov).unwrap();
+        assert_eq!(cfg_gen_ov.games, 4);
         assert_eq!(cfg_gen_ov.open_even_bid_min, -4);
         assert_eq!(cfg_gen_ov.open_even_bid_max, 12);
         assert_eq!(cfg_gen_ov.gen_concurrent_games, 2);

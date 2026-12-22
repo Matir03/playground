@@ -13233,14 +13233,17 @@ impl GenPipeGroup {
 }
 
 /// Open the next Generaling game for a worker: pops from `shared_carryover_q` first, then
-/// starts fresh games up to `games_per_worker` with globally unique `game_id`s.
+/// starts fresh games up to `fresh_games_cap` (`None` = unlimited) with globally unique
+/// `game_id`s derived from `(seed_base, next_fresh_seq)` that never collide with `reserved_ref`
+/// or any other worker.
 #[allow(clippy::too_many_arguments)]
 fn open_next_gen_game(
     cfg: &GenConfig,
     nb: u8,
-    wid: usize,
-    games_per_worker: usize,
+    fresh_games_cap: Option<usize>,
     fresh_started: &mut usize,
+    seed_base: u64,
+    next_fresh_seq: &AtomicU64,
     co_q_ref: &Mutex<VecDeque<GenCarryoverGame>>,
     reserved_ref: &HashSet<u64>,
     eval_w: &dyn LatticeEval,
@@ -13286,17 +13289,16 @@ fn open_next_gen_game(
             cg.t1_gctx_raw,
             cg.t1_roster_raw,
         )
-    } else if *fresh_started < games_per_worker {
-        let g_i = *fresh_started;
+    } else if fresh_games_cap.map_or(true, |cap| *fresh_started < cap) {
         *fresh_started += 1;
-        let mut gid_seed = cfg
-            .seed
-            .wrapping_shl(20)
-            .wrapping_add(((wid as u64) << 12) ^ (g_i as u64 + 1));
-        let mut game_id = splitmix64_next(&mut gid_seed);
-        while reserved_ref.contains(&game_id) {
-            game_id = splitmix64_next(&mut gid_seed);
-        }
+        let game_id = loop {
+            let seq = next_fresh_seq.fetch_add(1, Relaxed);
+            let mut gid_state = seed_base.wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let cand = splitmix64_next(&mut gid_state);
+            if !reserved_ref.contains(&cand) {
+                break cand;
+            }
+        };
         let (ms_fresh, p2w_f, bid_f) =
             sample_generaling_game_start(cfg, nb, eval_w, gen_eval_w, game_id, w_rng)?;
         let bst = ms_fresh.turn;
@@ -14162,10 +14164,6 @@ fn generate_generaling(
         gen_eval_opt.unwrap_or_else(|| Arc::new(DummyGenEval::default()));
     let start_time = Instant::now();
 
-    create_dir_all(cfg.out.join("gen_t1"))?;
-    create_dir_all(cfg.out.join("gen_t2"))?;
-    create_dir_all(cfg.out.join("board_ebm"))?;
-
     let loaded_carryover: Vec<GenCarryoverGame> = match &cfg.carryover_in {
         Some(p) => match load_gen_carryover(p, nb, cfg.spells_wave) {
             Ok(v) => v,
@@ -14180,6 +14178,20 @@ fn generate_generaling(
         None => Vec::new(),
     };
     let carryover_in_cnt = loaded_carryover.len();
+    let fresh_games_cap: Option<usize> = if cfg.games > 0 {
+        Some(cfg.games)
+    } else if cfg.target_t1 > 0 || cfg.secs > 0.0 {
+        None
+    } else if carryover_in_cnt > 0 {
+        Some(0)
+    } else {
+        bail!("generaling requires --games > 0, --target-t1 > 0, or --secs > 0");
+    };
+
+    create_dir_all(cfg.out.join("gen_t1"))?;
+    create_dir_all(cfg.out.join("gen_t2"))?;
+    create_dir_all(cfg.out.join("board_ebm"))?;
+
     let mut reserved_gids: HashSet<u64> = HashSet::with_capacity(carryover_in_cnt);
     for cg in &loaded_carryover {
         reserved_gids.insert(cg.game_id);
@@ -14190,11 +14202,9 @@ fn generate_generaling(
     let workers = cfg.workers.max(1);
     let k_conc = cfg.gen_concurrent_games.clamp(1, 4);
     let pipe_groups = if k_conc >= 2 { 2 } else { 1 };
-    let games_per_worker = if carryover_in_cnt > 0 && cfg.games == 0 {
-        0
-    } else {
-        cfg.games.max(1)
-    };
+    let mut seed_init = cfg.seed;
+    let seed_base = splitmix64_next(&mut seed_init);
+    let next_fresh_seq = AtomicU64::new(0);
     let min_t1_visits = cfg.t1_min_visits.max(16);
     let n1_stage1 = cfg.n1.clamp(min_t1_visits, 128);
     let n1_stage2 = cfg.n1.max(16);
@@ -14216,6 +14226,7 @@ fn generate_generaling(
             let rq_ref = &shared_rooted_q;
             let co_q_ref = &shared_carryover_q;
             let reserved_ref = &reserved_gids;
+            let next_fresh_seq_ref = &next_fresh_seq;
             handles.push(scope.spawn(move || -> Result<GenWorkerOut> {
                 if cfg.ramp_secs > 0.0 && workers > 1 && wid > 0 {
                     let delay = cfg.ramp_secs * (wid as f64) / (workers as f64);
@@ -14271,9 +14282,10 @@ fn generate_generaling(
                             match open_next_gen_game(
                                 cfg,
                                 nb,
-                                wid,
-                                games_per_worker,
+                                fresh_games_cap,
                                 &mut fresh_started,
+                                seed_base,
+                                next_fresh_seq_ref,
                                 co_q_ref,
                                 reserved_ref,
                                 eval_w.as_ref(),
@@ -14355,9 +14367,10 @@ fn generate_generaling(
                                         match open_next_gen_game(
                                             cfg,
                                             nb,
-                                            wid,
-                                            games_per_worker,
+                                            fresh_games_cap,
                                             &mut fresh_started,
+                                            seed_base,
+                                            next_fresh_seq_ref,
                                             co_q_ref,
                                             reserved_ref,
                                             eval_w.as_ref(),
@@ -28499,6 +28512,7 @@ mod generaling_perf_rules_tests {
     };
     use crate::lview::arb_turn_inputs;
     use crate::multiboard::B_MAX;
+    use crate::spells::splitmix64_next;
     use crate::steps::StepState;
     use crate::techline::MAX_TECHLINE;
     use crate::tier1::{
@@ -29796,6 +29810,147 @@ mod generaling_perf_rules_tests {
             g3_gids.insert(u64::from_le_bytes(rec[0..8].try_into().unwrap()));
         }
         assert_eq!(g3_gids.len(), 3, "all 3 carried games must emit finalized MLG1");
+
+        let _ = remove_dir_all(&base);
+    }
+
+    #[test]
+    fn generaling_unlimited_games_and_zero_stop_error() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = temp_dir().join(format!("gen_unlimited_{stamp}"));
+        let eval: Arc<dyn LatticeEval> = Arc::new(DummyBoardEval);
+        let gen_eval: Arc<dyn GeneralingEval> = Arc::new(DummyGenEval::default());
+
+        // 1. games == 0, target_t1 == 0, secs == 0.0 (and no carryover) -> clean error.
+        let mut cfg_err = GenConfig::s_era_default();
+        cfg_err.out = base.join("err_zero_stop");
+        cfg_err.generaling = true;
+        cfg_err.split_global = true;
+        cfg_err.num_boards = 1;
+        cfg_err.workers = 1;
+        cfg_err.games = 0;
+        cfg_err.target_t1 = 0;
+        cfg_err.secs = 0.0;
+        cfg_err.carryover_in = None;
+        cfg_err.carryover_out = None;
+        let err = generate_with_gen_eval(&cfg_err, eval.clone(), Some(gen_eval.clone()))
+            .expect_err("games=0, target_t1=0, secs=0 must fail cleanly");
+        assert!(
+            err.to_string()
+                .contains("generaling requires --games > 0, --target-t1 > 0, or --secs > 0"),
+            "unexpected error message: {err}"
+        );
+        assert!(
+            !cfg_err.out.join("gen_t1").exists(),
+            "error path should bail before creating output directories"
+        );
+
+        // 2. Seed a carryover game whose game_id deliberately collides with seq=0 of the
+        //    unlimited run's seed, then run with games=0 + target_t1=8 across 2 workers:
+        //    must play >1 game per worker, skip the colliding seq=0 game_id cleanly, emit
+        //    globally unique game_ids across finalized + paused games, and stop cleanly.
+        let co_seed = base.join("co_seed.bin");
+        let co_in = base.join("co_in.bin");
+        let co_out = base.join("co_out.bin");
+        let mut cfg_seed = GenConfig::s_era_default();
+        cfg_seed.out = base.join("seed_gen");
+        cfg_seed.generaling = true;
+        cfg_seed.split_global = true;
+        cfg_seed.num_boards = 1;
+        cfg_seed.workers = 1;
+        cfg_seed.games = 1;
+        cfg_seed.gen_concurrent_games = 1;
+        cfg_seed.n1 = 16;
+        cfg_seed.menu_visits = Some(10);
+        cfg_seed.t1_min_visits = 16;
+        cfg_seed.turn_cap = 2;
+        cfg_seed.mp_probs = vec![(1, 1.0)];
+        cfg_seed.adv_necro_sel = true;
+        cfg_seed.open_even_bid_frac = 0.0;
+        cfg_seed.ramp_secs = 0.0;
+        cfg_seed.target_t1 = 1;
+        cfg_seed.secs = 0.0;
+        cfg_seed.seed = 0xABBA_0000;
+        cfg_seed.carryover_out = Some(co_seed.clone());
+        cfg_seed.rooted_per_t1 = 0.0;
+        cfg_seed.rooted_frac = 0.0;
+        generate_with_gen_eval(&cfg_seed, eval.clone(), Some(gen_eval.clone())).unwrap();
+
+        let unlimited_seed = 0xABBA_0001u64;
+        let mut s0 = unlimited_seed;
+        let mut cand0_state = splitmix64_next(&mut s0);
+        let colliding_gid = splitmix64_next(&mut cand0_state);
+
+        let mut carried = load_gen_carryover(&co_seed, 1, 6).expect("co_seed must load");
+        assert_eq!(carried.len(), 1);
+        carried[0].game_id = colliding_gid;
+        save_gen_carryover(&co_in, 1, 6, &carried).unwrap();
+
+        let run_dir = base.join("unlimited_run");
+        let mut cfg_unlim = cfg_seed.clone();
+        cfg_unlim.out = run_dir.clone();
+        cfg_unlim.workers = 2;
+        cfg_unlim.games = 0;
+        cfg_unlim.gen_concurrent_games = 1;
+        cfg_unlim.turn_cap = 1;
+        cfg_unlim.target_t1 = 8;
+        cfg_unlim.secs = 0.0;
+        cfg_unlim.seed = unlimited_seed;
+        cfg_unlim.carryover_in = Some(co_in);
+        cfg_unlim.carryover_out = Some(co_out.clone());
+        generate_with_gen_eval(&cfg_unlim, eval, Some(gen_eval)).unwrap();
+
+        let mlg1_bytes = fs_read(run_dir.join("gen_t1/chunk_000000.bin")).expect("MLG1");
+        let mlg1_cnt = u32::from_le_bytes(mlg1_bytes[8..12].try_into().unwrap()) as usize;
+        assert!(mlg1_cnt > 0, "unlimited run must emit finalized MLG1 records");
+        let mut finalized_gids = HashSet::new();
+        let mut mlg1_gid_by_idx = Vec::with_capacity(mlg1_cnt);
+        for i in 0..mlg1_cnt {
+            let rec = &mlg1_bytes[16 + i * MLG1_REC_BYTES..16 + (i + 1) * MLG1_REC_BYTES];
+            let gid = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+            finalized_gids.insert(gid);
+            mlg1_gid_by_idx.push(gid);
+        }
+
+        let mlg2_bytes = fs_read(run_dir.join("gen_t2/chunk_000000.bin")).expect("MLG2");
+        let mlg2_cnt = u32::from_le_bytes(mlg2_bytes[8..12].try_into().unwrap()) as usize;
+        for i in 0..mlg2_cnt {
+            let rec = &mlg2_bytes[16 + i * MLG2_REC_BYTES..16 + (i + 1) * MLG2_REC_BYTES];
+            let gid = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+            let rid = u32::from_le_bytes(rec[8..12].try_into().unwrap()) as usize;
+            assert_eq!(gid, mlg1_gid_by_idx[rid], "MLG2 game_id must match MLG1 root");
+        }
+
+        let paused_out = load_gen_carryover(&co_out, 1, 6).expect("co_out must load");
+        let mut paused_gids = HashSet::new();
+        for g in &paused_out {
+            assert!(
+                paused_gids.insert(g.game_id),
+                "paused carryover game_ids must be unique"
+            );
+            assert!(
+                !finalized_gids.contains(&g.game_id),
+                "paused carryover game_id {} must not collide with finalized games",
+                g.game_id
+            );
+        }
+
+        let mut all_gids = finalized_gids.clone();
+        all_gids.extend(&paused_gids);
+        assert!(
+            all_gids.contains(&colliding_gid),
+            "carried game with colliding_gid must be conserved without collision"
+        );
+        // 1 carried game + >1 fresh game per worker across 2 workers -> strictly > 3 total games.
+        assert!(
+            all_gids.len() > cfg_unlim.workers + 1,
+            "games=0 + target_t1=8 must play >1 game per worker (got {} unique games across {} workers)",
+            all_gids.len(),
+            cfg_unlim.workers
+        );
 
         let _ = remove_dir_all(&base);
     }
