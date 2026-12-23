@@ -18,7 +18,6 @@
 #     1. Combined promotion gate (`g$cand` vs champion `g$cur_champ`, `CHECK_PAIRS=20` pairs)
 #     2. Isolated Generaling-Only diagnostic gate (same champion T1/T2 board net; `g$cand` vs
 #        `g$cur_champ` `gen_core.onnx` + `board_ebm.onnx`, `GEN_ONLY_PAIRS=20` pairs)
-#     3. Every `GREEDY_GATE_EVERY=8` gens: vs `--greedy-techline-b` (`GREEDY_PAIRS=20` pairs)
 # - Clean graceful stop between generations: `touch $D/STOP`
 #
 # NEVER touches live `scripts/minions/board10_spells` or `data/models/minions/board10_spells`!
@@ -117,8 +116,6 @@ export CHECK_PAIRS=${CHECK_PAIRS:-20}
 export GEN_ONLY_PAIRS=${GEN_ONLY_PAIRS:-20}
 export EVAL_N1=${EVAL_N1:-$N1}
 export PROMOTE_SCORE=${PROMOTE_SCORE:-0.53}
-export GREEDY_GATE_EVERY=${GREEDY_GATE_EVERY:-8}
-export GREEDY_PAIRS=${GREEDY_PAIRS:-20}
 export GATE_THREADS=${GATE_THREADS:-16}
 export GATE_SESSIONS=${GATE_SESSIONS:-1}
 
@@ -395,21 +392,6 @@ gate_gen() {
     sed 's/^/  /' "$golog"
   fi
 
-  if [ "$GREEDY_GATE_EVERY" -gt 0 ] && [ $((cand % GREEDY_GATE_EVERY)) = 0 ]; then
-    local glog="$D/nets/g$cand.greedy_gate.log"
-    echo "=== g$cand: head-to-head vs Greedy-Techline Baseline ($GREEDY_PAIRS pairs) ($(date +%T))"
-    # shellcheck disable=SC2086
-    run_oom "$BIN" lattice-match \
-      --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/g$cand" --greedy-techline-b \
-      --pairs "$GREEDY_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$INFLIGHT" \
-      --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
-      --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
-      --random-maps --water-maps \
-      --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
-      --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
-      --seed $((50000 + cand)) > "$glog" 2>&1 || true
-    sed 's/^/  /' "$glog"
-  fi
 }
 
 echo "=== board10_gen_v1 cycle start: start=g$gen champ=g$(champ) boards=$NUM_BOARDS wave=$SPELLS_WAVE det_k=$SPELLS_SP_DET_K ev_mode=$EV_MODE ply3_ebm=$PLY3_EBM workers=$WORKERS concurrent=$GEN_CONCURRENT rooted_tasks=$ROOTED_TASKS sessions=$LATTICE_SESSIONS N1=$N1 TARGET_T1=$TARGET_T1 turn_cap=$TURN_CAP carryover=$CARRYOVER gen_aux=$GEN_AUX(n1=$GEN_AUX_N1,mv=$GEN_AUX_MENU_VISITS,target=$GEN_AUX_TARGET_MLG1,secs=$GEN_AUX_SECS) mp_probs=$MP_PROBS adv_necro=$ADV_NECRO_SEL check_every=$CHECK_EVERY oom_adj=$OOM_ADJ ($(date '+%m-%d %T'))"
