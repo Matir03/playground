@@ -1739,6 +1739,26 @@ pub fn sat_secs() -> f32 {
     })
 }
 
+/// Hard wall-clock budget (seconds) for an entire `enumerate_combat_pareto` call
+/// (`SAT_PARETO_SECS`, default 1.0; 0 = no Pareto-wide cap). Prevents rare dense late-game
+/// spell-combat formulas from spending minutes across repeated shrinking/canonicalization solves.
+pub fn sat_pareto_secs() -> f32 {
+    #[cfg(test)]
+    {
+        let ov = TEST_SAT_PARETO_SECS_OVERRIDE.with(Cell::get);
+        if ov >= 0.0 {
+            return ov;
+        }
+    }
+    static V: OnceLock<f32> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("SAT_PARETO_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.0)
+    })
+}
+
 /// (2026-11-11) Calls that hit `SatResult::Unknown`, process-wide.
 pub static SAT_UNKNOWN: AtomicU64 = AtomicU64::new(0);
 /// Per-cause breakdown of `SAT_UNKNOWN`:
@@ -1811,6 +1831,7 @@ thread_local! {
     static TL_CANON_SAT_CALLS: Cell<u64> = const { Cell::new(0) };
     static TEST_DISABLE_CANON_OPTS: Cell<bool> = const { Cell::new(false) };
     static TEST_SAT_CONFLICTS_OVERRIDE: Cell<i32> = const { Cell::new(-1) };
+    static TEST_SAT_PARETO_SECS_OVERRIDE: Cell<f32> = const { Cell::new(-1.0) };
 }
 #[cfg(test)]
 pub(crate) fn tl_sat_unknown() -> u64 {
@@ -8040,6 +8061,7 @@ impl TurnSat {
             true,
             true,
             None,
+            None,
             SatCaller::Complete,
         )
     }
@@ -8061,6 +8083,7 @@ impl TurnSat {
             true,
             extra.is_empty(),
             None,
+            None,
             SatCaller::Complete,
         )
     }
@@ -8072,7 +8095,36 @@ impl TurnSat {
         extra: &[i32],
         caller: SatCaller,
     ) -> SatResult {
-        self.complete_with_extra_inner(Some(query_base), fixes, extra, true, false, None, caller)
+        self.complete_with_extra_inner(
+            Some(query_base),
+            fixes,
+            extra,
+            true,
+            false,
+            None,
+            None,
+            caller,
+        )
+    }
+
+    fn complete_for_base_with_extra_deadline(
+        &mut self,
+        query_base: &MinionsState,
+        fixes: &[Fix],
+        extra: &[i32],
+        caller: SatCaller,
+        deadline: Option<Instant>,
+    ) -> SatResult {
+        self.complete_with_extra_inner(
+            Some(query_base),
+            fixes,
+            extra,
+            true,
+            false,
+            None,
+            deadline,
+            caller,
+        )
     }
 
     /// Single-shot solve of `fixes` plus extra assumption literals `extra` without internal
@@ -8084,7 +8136,16 @@ impl TurnSat {
     /// loop under their own activation literal.
     #[cfg(test)]
     fn complete_with_extra_single(&mut self, fixes: &[Fix], extra: &[i32]) -> SatResult {
-        self.complete_with_extra_inner(None, fixes, extra, false, false, None, SatCaller::Complete)
+        self.complete_with_extra_inner(
+            None,
+            fixes,
+            extra,
+            false,
+            false,
+            None,
+            None,
+            SatCaller::Complete,
+        )
     }
 
     #[cfg(test)]
@@ -8101,6 +8162,7 @@ impl TurnSat {
             false,
             false,
             None,
+            None,
             SatCaller::Complete,
         )
     }
@@ -8112,7 +8174,36 @@ impl TurnSat {
         extra: &[i32],
         caller: SatCaller,
     ) -> SatResult {
-        self.complete_with_extra_inner(Some(query_base), fixes, extra, false, false, None, caller)
+        self.complete_with_extra_inner(
+            Some(query_base),
+            fixes,
+            extra,
+            false,
+            false,
+            None,
+            None,
+            caller,
+        )
+    }
+
+    fn complete_for_base_with_extra_single_tagged_deadline(
+        &mut self,
+        query_base: &MinionsState,
+        fixes: &[Fix],
+        extra: &[i32],
+        caller: SatCaller,
+        deadline: Option<Instant>,
+    ) -> SatResult {
+        self.complete_with_extra_inner(
+            Some(query_base),
+            fixes,
+            extra,
+            false,
+            false,
+            None,
+            deadline,
+            caller,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8124,6 +8215,7 @@ impl TurnSat {
         verify_retry: bool,
         allow_fresh_fallback: bool,
         cap_override: Option<i32>,
+        deadline: Option<Instant>,
         caller: SatCaller,
     ) -> SatResult {
         debug_assert!(
@@ -8195,6 +8287,28 @@ impl TurnSat {
         #[cfg(test)]
         TL_SAT_CALLS.with(|c| c.set(c.get() + 1));
         let result = loop {
+            let mut deadline_saved_timeout: Option<f32> = None;
+            if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(Instant::now()).as_secs_f32();
+                if rem <= 0.001 {
+                    if let Some(orig) = saved_timeout.take() {
+                        if let Some(cb) = self.s.get_callbacks() {
+                            cb.timeout = orig;
+                        }
+                    }
+                    record_sat_unknown(SAT_UNK_CAUSE_TIMED_OUT, caller);
+                    if let Some(ts) = t0 {
+                        self.dump_slow(fixes, ts.elapsed().as_secs_f64(), "unknown");
+                    }
+                    break SatResult::Unknown;
+                }
+                if let Some(cb) = self.s.get_callbacks() {
+                    if rem < cb.timeout {
+                        deadline_saved_timeout = Some(cb.timeout);
+                        cb.timeout = rem;
+                    }
+                }
+            }
             let cap = if cap_continued {
                 base_cap.saturating_mul(SAT_FALLBACK_CONFLICT_MULT)
             } else {
@@ -8217,6 +8331,11 @@ impl TurnSat {
                 SAT_FALLBACK_NS.fetch_add(ns, Ordering::Relaxed);
                 #[cfg(test)]
                 TL_SAT_FALLBACK_NS.with(|c| c.set(c.get() + ns));
+            }
+            if let Some(orig) = deadline_saved_timeout.take() {
+                if let Some(cb) = self.s.get_callbacks() {
+                    cb.timeout = orig;
+                }
             }
             if let Some(orig) = saved_timeout.take() {
                 if let Some(cb) = self.s.get_callbacks() {
@@ -8313,12 +8432,18 @@ impl TurnSat {
                         Some(cb) => (cb.timed_out, cb.started.elapsed().as_secs_f32(), cb.timeout),
                         None => (false, 0.0, 0.0),
                     };
+                    let dl_rem = deadline
+                        .map(|dl| dl.saturating_duration_since(Instant::now()).as_secs_f32());
                     let rem_secs = if orig_timeout > 0.0 {
-                        (orig_timeout - elapsed).max(0.0)
+                        let r = (orig_timeout - elapsed).max(0.0);
+                        match dl_rem {
+                            Some(dr) => r.min(dr),
+                            None => r,
+                        }
                     } else {
-                        0.0
+                        dl_rem.unwrap_or(0.0)
                     };
-                    let has_time = orig_timeout <= 0.0 || rem_secs > 0.05;
+                    let has_time = (orig_timeout <= 0.0 && dl_rem.is_none()) || rem_secs > 0.05;
                     if !timed_out
                         && !cap_continued
                         && cap_override.is_none()
@@ -8338,7 +8463,7 @@ impl TurnSat {
                         #[cfg(test)]
                         TL_SAT_FALLBACK_SOLVES.with(|c| c.set(c.get() + 1));
                         let fb_cap = base_cap.saturating_mul(SAT_FALLBACK_CONFLICT_MULT);
-                        let fb_secs = if orig_timeout > 0.0 {
+                        let fb_secs = if orig_timeout > 0.0 || dl_rem.is_some() {
                             rem_secs.min(SAT_FALLBACK_MAX_SECS)
                         } else {
                             0.0
@@ -8352,7 +8477,7 @@ impl TurnSat {
                                 false,
                                 None,
                             );
-                            if orig_timeout > 0.0 {
+                            if fb_secs > 0.0 {
                                 fb.s.set_callbacks(Some(ThrottledTimeout::new(fb_secs)));
                             }
                             let fb_res = fb.complete_with_extra_inner(
@@ -8362,6 +8487,7 @@ impl TurnSat {
                                 verify_retry,
                                 false,
                                 Some(fb_cap),
+                                deadline,
                                 caller,
                             );
                             let fb_ns = fb_t0.elapsed().as_nanos() as u64;
@@ -10733,6 +10859,7 @@ impl TurnSat {
 /// 4. Active spell-cast literals `se.all_spell_cast_lits` (when `canon_spells == true`):
 ///    pool-by-pool algebraic skips (`req == 0`, `alg_false` via `TARGET_STAY`/locked friends,
 ///    `rem_need == 0`, `rem_need >= rem_avail`) falling back to exact lexicographic order.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn canonicalize_pareto_model(
     sat: &mut TurnSat,
@@ -10742,6 +10869,40 @@ fn canonicalize_pareto_model(
     fixed_assumps: &[i32],
     canon_spells: bool,
     act_for_exact_block: Option<i32>,
+    spec: &mut TurnSpec,
+    plan: &mut CombatSpellPlan,
+    plan_end: &mut MinionsState,
+    exact_block_out: &mut Option<Vec<i32>>,
+) -> bool {
+    let mut unused_unknown = false;
+    canonicalize_pareto_model_with_deadline(
+        sat,
+        base,
+        fixes,
+        world_assumps,
+        fixed_assumps,
+        canon_spells,
+        act_for_exact_block,
+        None,
+        &mut unused_unknown,
+        spec,
+        plan,
+        plan_end,
+        exact_block_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn canonicalize_pareto_model_with_deadline(
+    sat: &mut TurnSat,
+    base: &MinionsState,
+    fixes: &[Fix],
+    world_assumps: &[i32],
+    fixed_assumps: &[i32],
+    canon_spells: bool,
+    act_for_exact_block: Option<i32>,
+    deadline: Option<Instant>,
+    hit_unknown: &mut bool,
     spec: &mut TurnSpec,
     plan: &mut CombatSpellPlan,
     plan_end: &mut MinionsState,
@@ -10759,6 +10920,8 @@ fn canonicalize_pareto_model(
         exact_counts,
         None,
         act_for_exact_block,
+        deadline,
+        hit_unknown,
         spec,
         plan,
         plan_end,
@@ -10777,12 +10940,18 @@ fn canonicalize_pareto_model_ex(
     exact_counts: Option<(&([usize; 8], usize, usize, usize, usize), usize)>,
     initial_snap: Option<&CanonModelSnap>,
     act_for_exact_block: Option<i32>,
+    deadline: Option<Instant>,
+    hit_unknown: &mut bool,
     spec: &mut TurnSpec,
     plan: &mut CombatSpellPlan,
     plan_end: &mut MinionsState,
     exact_block_out: &mut Option<Vec<i32>>,
 ) -> bool {
     const CANON_VERIFY_RETRIES: usize = 8;
+    if *hit_unknown || deadline.is_some_and(|dl| Instant::now() >= dl) {
+        *hit_unknown = true;
+        return false;
+    }
     let nf = sat.friends.len();
     let ne = sat.enemies.len();
     // Allocate `retry_act` lazily in reserved slot `canon_assumps[0]` so normal calls
@@ -10807,14 +10976,19 @@ fn canonicalize_pareto_model_ex(
             let mut found: Option<(TurnSpec, CombatSpellPlan, MinionsState)> = None;
             let mut true_unsat = false;
             for attempt in 0..CANON_VERIFY_RETRIES {
+                if *hit_unknown || deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    *hit_unknown = true;
+                    break;
+                }
                 let start_idx = usize::from(retry_act == 0);
                 #[cfg(test)]
                 TL_CANON_SAT_CALLS.with(|c| c.set(c.get() + 1));
-                match sat.complete_for_base_with_extra_single_tagged(
+                match sat.complete_for_base_with_extra_single_tagged_deadline(
                     base,
                     fixes,
                     &canon_assumps[start_idx..],
                     SatCaller::Canon,
+                    deadline,
                 ) {
                     SatResult::Witness(s2, o2) => {
                         let ok_plan = if verify_witness(base, &s2, &o2) {
@@ -10863,6 +11037,7 @@ fn canonicalize_pareto_model_ex(
                         break;
                     }
                     SatResult::Unknown => {
+                        *hit_unknown = true;
                         break;
                     }
                 }
@@ -11161,6 +11336,9 @@ fn canonicalize_pareto_model_ex(
                     canon_assumps.push(-l);
                 }
                 (true, false)
+            } else if *hit_unknown || deadline.is_some_and(|dl| Instant::now() >= dl) {
+                *hit_unknown = true;
+                (false, false)
             } else {
                 let prev_len = canon_assumps.len();
                 for &l in lits_slice {
@@ -11224,10 +11402,14 @@ fn canonicalize_pareto_model_ex(
 
     // Tier 2: force non-lethal unit/B3 attacks & pops on fixed `TARGET_STAY` enemies FALSE.
     let mut stay_all_locked_false = true;
-    if !stay_lits.is_empty() {
+    if !*hit_unknown && !stay_lits.is_empty() {
         let all_stay_false = stay_vals.iter().all(|&v| !v);
         if !try_lock_false_ex!(&stay_lits, all_stay_false).0 {
             for idx in 0..stay_lits.len() {
+                if *hit_unknown {
+                    stay_all_locked_false = false;
+                    break;
+                }
                 let l = stay_lits[idx];
                 if !try_lock_false_ex!(&[l], !stay_vals[idx]).0 {
                     stay_all_locked_false = false;
@@ -11531,8 +11713,11 @@ fn canonicalize_pareto_model_ex(
         }
     }
 
-    if !tier3_done {
+    if !tier3_done && !*hit_unknown {
         for fi in 0..nf {
+            if *hit_unknown {
+                break;
+            }
             let (start, end) = friend_ranges[fi];
             if start == end {
                 continue;
@@ -11571,6 +11756,9 @@ fn canonicalize_pareto_model_ex(
     // Tier 3b: minimize multi-attacker (`Flurry` / multi-star) thermometer consumption so
     // remaining split-attack budget in `pstate[cell]` is uniquely maximized warm == cold.
     for &(fi, ei, start, end) in &multi_att_groups {
+        if *hit_unknown {
+            break;
+        }
         if friend_locked_false[fi] {
             // `-vars[0]` is already locked in `canon_assumps`, forcing all thermometer levels FALSE.
             continue;
@@ -11614,6 +11802,9 @@ fn canonicalize_pareto_model_ex(
 
         let mut max_kept_levels = n_levels;
         for offset in 0..n_levels {
+            if *hit_unknown {
+                break;
+            }
             // `multi_att_lits[start + offset]` is thermometer level `lvl = n_levels - 1 - offset` (0-based).
             let lvl = n_levels - 1 - offset;
             let idx = start + offset;
@@ -11655,11 +11846,14 @@ fn canonicalize_pareto_model_ex(
             .spell_enc
             .as_deref()
             .is_some_and(|se| se.all_spell_cast_meta.len() == spell_lits.len());
-    if use_pool_skip {
+    if use_pool_skip && !*hit_unknown {
         let (counts, _) = exact_counts.expect("checked above");
         let pool_ranges = sat.spell_enc.as_deref().unwrap().pool_lit_ranges;
         let meta = sat.spell_enc.as_deref().unwrap().all_spell_cast_meta.clone();
         for p in 0..11usize {
+            if *hit_unknown {
+                break;
+            }
             let (start, end) = pool_ranges[p];
             if start == end {
                 continue;
@@ -11713,6 +11907,9 @@ fn canonicalize_pareto_model_ex(
             let mut rem_need = req;
             let mut pool_exact = true;
             for idx in start..end {
+                if *hit_unknown {
+                    break;
+                }
                 let l = spell_lits[idx];
                 if l == 0 || is_alg_false_lit(idx) {
                     continue;
@@ -11747,8 +11944,11 @@ fn canonicalize_pareto_model_ex(
                 }
             }
         }
-    } else {
+    } else if !*hit_unknown {
         for idx in 0..spell_lits.len() {
+            if *hit_unknown {
+                break;
+            }
             let l = spell_lits[idx];
             if l == 0 {
                 continue;
@@ -11760,10 +11960,13 @@ fn canonicalize_pareto_model_ex(
     // Tier 4b: deterministically prefer unpeeled/non-deferred normal strikes (`peel_pre`,
     // `peel_l1`, `defer_clears` FALSE) via a 1-shot batch check (0 SAT calls when already FALSE),
     // preventing warm-vs-cold peel phase drift from diverging Step-3 `Repeat` headroom.
-    if !peel_defer_lits.is_empty() {
+    if !*hit_unknown && !peel_defer_lits.is_empty() {
         let all_pd_false = peel_defer_vals.iter().all(|&v| !v);
         if !try_lock_false_ex!(&peel_defer_lits, all_pd_false).0 {
             for idx in 0..peel_defer_lits.len() {
+                if *hit_unknown {
+                    break;
+                }
                 let l = peel_defer_lits[idx];
                 let _ = try_lock_false_ex!(&[l], !peel_defer_vals[idx]);
             }
@@ -11804,6 +12007,14 @@ fn enumerate_combat_pareto_inner(
     if find_enemy_necro_kill_fix(base, fixes).is_some() {
         return (Vec::new(), false);
     }
+
+    let pareto_secs = sat_pareto_secs();
+    let pareto_deadline: Option<Instant> = if pareto_secs > 0.0 {
+        Some(Instant::now() + Duration::from_secs_f32(pareto_secs))
+    } else {
+        None
+    };
+    let deadline_expired = || pareto_deadline.is_some_and(|dl| Instant::now() >= dl);
 
     // 0. Fast ~2 us pure-unit 0-spell exit when `fixes` is a complete combat declaration.
     if !base.has_any_enemy_w5_trigger() {
@@ -11911,7 +12122,8 @@ fn enumerate_combat_pareto_inner(
                 return (Vec::new(), false);
             };
             let mut unused_eb = None;
-            let _ = canonicalize_pareto_model(
+            let mut unused_unknown = false;
+            let _ = canonicalize_pareto_model_with_deadline(
                 sat,
                 base,
                 fixes,
@@ -11919,6 +12131,8 @@ fn enumerate_combat_pareto_inner(
                 &[],
                 false,
                 None,
+                pareto_deadline,
+                &mut unused_unknown,
                 &mut spec,
                 &mut plan,
                 &mut plan_end,
@@ -12185,9 +12399,13 @@ fn enumerate_combat_pareto_inner(
     let run_pareto_on_sat = |sat: &mut TurnSat,
                              out_entries: &mut Vec<ParetoEntry>,
                              out_zero: &mut Option<CombatSpellPlan>|
-     -> (bool, bool) {
+     -> (bool, bool, bool) {
         let (ta_buf, ta_len) = sat.build_terrain_assumps(base);
         let world_assumps = &ta_buf[..ta_len];
+        let mut hit_unknown = deadline_expired();
+        if hit_unknown {
+            return (false, false, true);
+        }
 
         // 1a. Fast 0-spell dominance check via `-any_spell` on the SAME solver!
         // Skip whenever pure-Rust `try_solve_direct_stripped_hand` already proved 0-spell UNSAT.
@@ -12196,38 +12414,53 @@ fn enumerate_combat_pareto_inner(
             let mut zero_assumps = [0i32; NUM_TERRAINS + 1];
             zero_assumps[..ta_len].copy_from_slice(world_assumps);
             zero_assumps[ta_len] = -any_spell_lit;
-            let zero_wit = match sat.complete_for_base_with_extra_single_tagged(
+            let zero_wit = match sat.complete_for_base_with_extra_single_tagged_deadline(
                 base,
                 fixes,
                 &zero_assumps[..ta_len + 1],
                 SatCaller::ParetoZero,
+                pareto_deadline,
             ) {
                 SatResult::Witness(spec, order) if verify_witness(base, &spec, &order) => {
                     Some((spec, order))
                 }
                 SatResult::Witness(..) => {
                     sat.model_valid = false;
-                    match sat.complete_for_base_with_extra(
+                    match sat.complete_for_base_with_extra_deadline(
                         base,
                         fixes,
                         &zero_assumps[..ta_len + 1],
                         SatCaller::ParetoZero,
+                        pareto_deadline,
                     ) {
                         SatResult::Witness(spec, order) => {
                             sat.model_valid = false;
                             Some((spec, order))
                         }
+                        SatResult::Unknown => {
+                            if deadline_expired() {
+                                return (false, false, true);
+                            }
+                            None
+                        }
                         _ => None,
                     }
                 }
-                SatResult::Refuted(_) | SatResult::Unknown => None,
+                SatResult::Unknown => {
+                    if deadline_expired() {
+                        return (false, false, true);
+                    }
+                    None
+                }
+                SatResult::Refuted(_) => None,
             };
             if let Some((mut spec, order)) = zero_wit {
                 if let Some((mut plan, mut plan_end)) =
                     build_combat_spell_plan_with_state(base, order)
                 {
                     let mut unused_eb = None;
-                    let canon_added = canonicalize_pareto_model(
+                    let mut zero_canon_unknown = false;
+                    let canon_added = canonicalize_pareto_model_with_deadline(
                         sat,
                         base,
                         fixes,
@@ -12235,13 +12468,15 @@ fn enumerate_combat_pareto_inner(
                         &[-any_spell_lit],
                         false,
                         None,
+                        pareto_deadline,
+                        &mut zero_canon_unknown,
                         &mut spec,
                         &mut plan,
                         &mut plan_end,
                         &mut unused_eb,
                     );
                     *out_zero = Some(plan);
-                    return (canon_added, true);
+                    return (canon_added, true, zero_canon_unknown);
                 }
             }
         }
@@ -12257,14 +12492,19 @@ fn enumerate_combat_pareto_inner(
         let mut frontier_complete = false;
 
         while out_entries.len() < max_pareto {
+            if hit_unknown || deadline_expired() {
+                hit_unknown = true;
+                break;
+            }
             // Use the single-shot non-mutating solve path so CaDiCaL stays in `SATISFIED` state
             // for `sat.val(...)` reads below, and handle verify-retries directly under `act`
             // (avoiding nested `retry_act` deactivation SIGABRT and preserving the 16-retry budget).
-            let (mut spec, order) = match sat.complete_for_base_with_extra_single_tagged(
+            let (mut spec, order) = match sat.complete_for_base_with_extra_single_tagged_deadline(
                 base,
                 fixes,
                 main_assumps,
                 SatCaller::ParetoLoop,
+                pareto_deadline,
             ) {
                     SatResult::Witness(spec, order) => (spec, order),
                     SatResult::Refuted(_) => {
@@ -12273,7 +12513,10 @@ fn enumerate_combat_pareto_inner(
                         frontier_complete = verify_retries == 0;
                         break;
                     }
-                    SatResult::Unknown => break,
+                    SatResult::Unknown => {
+                        hit_unknown = true;
+                        break;
+                    }
                 };
             let exact_model_block = |sat: &mut TurnSat, plan_offer_alive: Option<u32>| -> Vec<i32> {
                 let mut b = vec![-act];
@@ -12418,9 +12661,17 @@ fn enumerate_combat_pareto_inner(
             let total_cards_of = |c: &([usize; 8], usize, usize, usize, usize)| -> usize {
                 c.0.iter().sum::<usize>() + c.1 + c.2 + c.3 + c.4
             };
-            if sat.spell_enc.is_some() && total_cards_of(&counts) > 1 {
+            if !hit_unknown && !deadline_expired() && sat.spell_enc.is_some() && total_cards_of(&counts) > 1 {
                 for pool in 0..12usize {
+                    if hit_unknown || deadline_expired() {
+                        hit_unknown = true;
+                        break;
+                    }
                     loop {
+                        if hit_unknown || deadline_expired() {
+                            hit_unknown = true;
+                            break;
+                        }
                         let cur_c = match pool {
                             0..=7 => counts.0[pool],
                             8 => counts.1,
@@ -12437,15 +12688,21 @@ fn enumerate_combat_pareto_inner(
                         let assumps =
                             build_ub_assumps(sat, &counts, Some(pool), Some(sat_total_m + 1));
                         model_matches_plan = false;
-                        let SatResult::Witness(s2, o2) = sat
-                            .complete_for_base_with_extra_single_tagged(
+                        let (s2, o2) = match sat
+                            .complete_for_base_with_extra_single_tagged_deadline(
                                 base,
                                 fixes,
                                 &assumps,
                                 SatCaller::ParetoLoop,
+                                pareto_deadline,
                             )
-                        else {
-                            break;
+                        {
+                            SatResult::Witness(s2, o2) => (s2, o2),
+                            SatResult::Refuted(_) => break,
+                            SatResult::Unknown => {
+                                hit_unknown = true;
+                                break;
+                            }
                         };
                         if !verify_witness(base, &s2, &o2) {
                             break;
@@ -12477,22 +12734,32 @@ fn enumerate_combat_pareto_inner(
                     }
                 }
             }
-            if sat.spell_enc.is_some() && plan.combat_ward_mana > 0 {
+            if !hit_unknown && !deadline_expired() && sat.spell_enc.is_some() && plan.combat_ward_mana > 0 {
                 while sat_total_m > 0 {
+                    if hit_unknown || deadline_expired() {
+                        hit_unknown = true;
+                        break;
+                    }
                     if model_matches_plan && sat.model_valid && accepted_snap.is_none() {
                         accepted_snap = Some(sat.snapshot_canon_model());
                     }
                     let assumps = build_ub_assumps(sat, &counts, None, Some(sat_total_m));
                     model_matches_plan = false;
-                    let SatResult::Witness(s2, o2) = sat
-                        .complete_for_base_with_extra_single_tagged(
+                    let (s2, o2) = match sat
+                        .complete_for_base_with_extra_single_tagged_deadline(
                             base,
                             fixes,
                             &assumps,
                             SatCaller::ParetoLoop,
+                            pareto_deadline,
                         )
-                    else {
-                        break;
+                    {
+                        SatResult::Witness(s2, o2) => (s2, o2),
+                        SatResult::Refuted(_) => break,
+                        SatResult::Unknown => {
+                            hit_unknown = true;
+                            break;
+                        }
                     };
                     if !verify_witness(base, &s2, &o2) {
                         break;
@@ -12546,7 +12813,7 @@ fn enumerate_combat_pareto_inner(
             if !model_matches_plan {
                 sat.model_valid = false;
             }
-            {
+            if !hit_unknown && !deadline_expired() {
                 let mut exact_assumps: Vec<i32> = Vec::with_capacity(28);
                 if plan.needs_bounce_headroom {
                     exact_assumps.push(act);
@@ -12617,6 +12884,8 @@ fn enumerate_combat_pareto_inner(
                     Some((&counts, sat_total_m)),
                     accepted_snap.as_ref(),
                     Some(act),
+                    pareto_deadline,
+                    &mut hit_unknown,
                     &mut spec,
                     &mut plan,
                     &mut plan_end,
@@ -12695,6 +12964,11 @@ fn enumerate_combat_pareto_inner(
                 use_mw: used_mw,
             });
 
+            if hit_unknown || deadline_expired() {
+                hit_unknown = true;
+                frontier_complete = false;
+                break;
+            }
             if block.len() <= 1 {
                 frontier_complete = verify_retries == 0;
                 break;
@@ -12705,7 +12979,7 @@ fn enumerate_combat_pareto_inner(
 
         // Permanently deactivate this call's blocking clauses on the solver.
         sat.clause(&[-act]);
-        (added_block, frontier_complete)
+        (added_block, frontier_complete, hit_unknown)
     };
 
     let mut frontier_complete = false;
@@ -12715,10 +12989,12 @@ fn enumerate_combat_pareto_inner(
     } else {
         with_spell_sat_entry(base, |sat, pareto_uses| {
             let was_fresh_unparam = sat.calls == 0 && !sat.is_parameterized();
-            let (added_block, complete) =
+            let (added_block, complete, hit_unk) =
                 run_pareto_on_sat(sat, &mut entries, &mut zero_spell_plan);
             frontier_complete = complete;
             if zero_spell_plan.is_none()
+                && !hit_unk
+                && !deadline_expired()
                 && entries.len() >= max_pareto
                 && !was_fresh_unparam
             {
@@ -12737,7 +13013,7 @@ fn enumerate_combat_pareto_inner(
         // Rare cap-hit canonicalization: when a warm or terrain-parameterized solver hits
         // `MAX_COMBAT_PARETO`, re-enumerate on a fresh unparameterized `TurnSat::new_with_spells`
         // so warm T1, cold Rooted-T2, and shared solvers always return the exact same canonical subset.
-        if need_fresh_canonical {
+        if need_fresh_canonical && !deadline_expired() {
             #[cfg(test)]
             TEST_PARETO_CAP_CANON_HITS.with(|c| c.set(c.get() + 1));
             let mut fresh_sat = TurnSat::new_with_spells(base);
@@ -26300,12 +26576,13 @@ mod w37_t1_sat_tests {
     use super::{
         board_terrains, build_combat_spell_plan_with_state, canonicalize_pareto_model,
         clear_pareto_memo, clear_sat_lru_caches, combat_board_hash, combat_board_no_terrain_hash,
-        enumerate_combat_pareto, pure_sat_complete, record_sat_unknown, sat_cache_stats,
-        spell_sat_complete, tl_sat_long_ring, tl_sat_unknown, tl_sat_unknown_split, verify,
-        DualHasher, Fix, SatCaller, SatResult, ThrottledTimeout, TurnSat, PURE_SAT_CACHE,
-        SAT_UNK_CAUSE_BLOCK_EMPTY, SAT_UNK_CAUSE_CAP_EXHAUSTED, SAT_UNK_CAUSE_TIMED_OUT,
-        SAT_UNK_CAUSE_UNSAT_AFTER_VERIFY, SAT_UNK_CAUSE_VERIFY_MAX, SPELL_SAT_CACHE,
-        TERRAIN_PURE_SAT_CACHE, TERRAIN_SPELL_SAT_CACHE, TEST_FORCE_VERIFY_FAILS,
+        enumerate_combat_pareto, enumerate_combat_pareto_with_completeness, pure_sat_complete,
+        record_sat_unknown, sat_cache_stats, sat_pareto_secs, spell_sat_complete, tl_sat_long_ring,
+        tl_sat_unknown, tl_sat_unknown_split, verify, DualHasher, Fix, SatCaller, SatResult,
+        ThrottledTimeout, TurnSat, PURE_SAT_CACHE, SAT_UNK_CAUSE_BLOCK_EMPTY,
+        SAT_UNK_CAUSE_CAP_EXHAUSTED, SAT_UNK_CAUSE_TIMED_OUT, SAT_UNK_CAUSE_UNSAT_AFTER_VERIFY,
+        SAT_UNK_CAUSE_VERIFY_MAX, SPELL_SAT_CACHE, TERRAIN_PURE_SAT_CACHE, TERRAIN_SPELL_SAT_CACHE,
+        TEST_FORCE_VERIFY_FAILS, TEST_SAT_PARETO_SECS_OVERRIDE,
     };
     #[cfg(feature = "board10")]
     use crate::bitboard::{bit, cells, has};
@@ -28583,6 +28860,88 @@ mod w37_t1_sat_tests {
                 sp_after.0 - sp_before.0
             );
         }
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+    }
+
+    #[test]
+    fn pareto_deadline_bounds_enumeration_and_restores_solver_timeout() {
+        // Default `sat_pareto_secs()` is baked at 1.0s (prevents multi-minute Pareto blowups).
+        assert!((sat_pareto_secs() - 1.0).abs() < 1e-6);
+
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.phase = PHASE_ATTACK;
+        s.side = 0;
+        s.turn = 4;
+        s.spells_enabled = true;
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 77);
+        sp.mana = 4;
+        sp.cold_mut().hands[0][SpellId::Fester.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::Dismember.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Repeat.index()] = 1;
+        s.spells = Some(Box::new(sp));
+        let fnec = idx(0, 0) as u8;
+        let enec = idx(4, 4) as u8;
+        let f1 = idx(1, 1) as u8;
+        let e1 = idx(1, 2) as u8;
+        s.cells[fnec as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[enec as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[f1 as usize] = encode_cell(0, Unit::WARG);
+        s.cells[e1 as usize] = encode_cell(1, Unit::SKELETON);
+        let fixes = [
+            Fix::Move { cell: fnec, k: 0 },
+            Fix::Move { cell: f1, k: 0 },
+            Fix::Fate {
+                cell: enec,
+                t: TARGET_STAY,
+            },
+            Fix::Fate {
+                cell: e1,
+                t: TARGET_KILL,
+            },
+        ];
+
+        // 1. With a tiny expired deadline (1e-6s) after `TurnSat::new_with_spells` build time,
+        //    `enumerate_combat_pareto_with_completeness` must bail out with `frontier_complete == false`.
+        TEST_SAT_PARETO_SECS_OVERRIDE.with(|c| c.set(1e-6));
+        let (plans_to, complete_to) = enumerate_combat_pareto_with_completeness(&s, &fixes);
+        TEST_SAT_PARETO_SECS_OVERRIDE.with(|c| c.set(-1.0));
+        assert!(
+            !complete_to,
+            "expired pareto deadline must report frontier_complete=false (plans={})",
+            plans_to.len()
+        );
+
+        // 2. A cached solver whose `ThrottledTimeout.timeout` was temporarily tightened by a
+        //    Pareto deadline must restore its original timeout cleanly afterward.
+        let mut sat = TurnSat::new_with_spells(&s);
+        sat.s.set_callbacks(Some(ThrottledTimeout::new(7.5)));
+        let dl = Instant::now() + Duration::from_millis(50);
+        let _ = sat.complete_for_base_with_extra_single_tagged_deadline(
+            &s,
+            &fixes,
+            &[],
+            SatCaller::ParetoLoop,
+            Some(dl),
+        );
+        let restored = sat.s.get_callbacks().expect("callbacks present").timeout;
+        assert!(
+            (restored - 7.5).abs() < 1e-6,
+            "deadline solve must restore original ThrottledTimeout.timeout (got {restored})"
+        );
+
+        // 3. With default `sat_pareto_secs()` (1.0s), normal enumeration succeeds completely.
+        clear_sat_lru_caches();
+        clear_pareto_memo();
+        let (plans_ok, complete_ok) = enumerate_combat_pareto_with_completeness(&s, &fixes);
+        assert!(!plans_ok.is_empty());
+        assert!(complete_ok);
+
         clear_sat_lru_caches();
         clear_pareto_memo();
     }
