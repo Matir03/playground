@@ -5094,6 +5094,20 @@ def run_split_global_rl_train(
             flush=True,
         )
 
+    # Cap per-step Tier-2 energy batch so larger replay windows don't over-train the shorter
+    # `energy_max_gens` slice past ~1.5 epochs/gen (e.g. WINDOW=24 x max_gens=4 was 4.7 ep/gen!).
+    eff_energy_batch = int(args.energy_batch)
+    if (not args.energy_only) and es is not None and len(tre_cpu) > 0 and steps > 0:
+        max_e_epochs = max(float(args.epochs) * 3.0, 1.5)
+        e_cap = max(32, int(round(max_e_epochs * len(tre_cpu) / max(steps, 1))))
+        eff_energy_batch = min(int(args.energy_batch), len(tre_cpu), e_cap)
+        eff_e_ep = (steps * eff_energy_batch) / max(len(tre_cpu), 1)
+        print(
+            f"energy_batch: {eff_energy_batch} (base={args.energy_batch}, tr_groups={len(tre_cpu)}, "
+            f"max_gens={args.energy_max_gens}, ~{eff_e_ep:.2f} ep/gen)",
+            flush=True,
+        )
+
     t_train = time.time()
     for step in range(steps):
         if args.freeze_bn:
@@ -5186,7 +5200,7 @@ def run_split_global_rl_train(
 
         # C. Board T1E Energy loss (Split-Global, shift-invariant pairwise_ver + --energy-var-l2)
         if (not freeze_t2_board) and es is not None and len(tre_cpu) > 0 and args.energy_weight > 0:
-            eg_b = tre_cpu[torch.randint(len(tre_cpu), (min(args.energy_batch, len(tre_cpu)),))]
+            eg_b = tre_cpu[torch.randint(len(tre_cpu), (min(eff_energy_batch, len(tre_cpu)),))]
             le, _ = _split_global_energy_loss_arb(
                 t0_net, trunk, adapter, gen_bundle.post_film, es, eg_b,
                 grad_trunk=not (eff_freeze_trunk or args.t2_detach),

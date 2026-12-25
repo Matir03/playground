@@ -98,6 +98,7 @@ export GEN_AUX_CARRYOVER_FILE=${GEN_AUX_CARRYOVER_FILE:-$D/carryover_genaux.bin}
 # Training hyperparameters (`--preset s-era` supplies canonical board10_spells recipe)
 export LEARN_PRESET=${LEARN_PRESET:-s-era}
 export ENERGY_MIN_GROUP_VISITS=${ENERGY_MIN_GROUP_VISITS:-$((N1 * 3 / 4))}
+export ENERGY_MAX_GENS=${ENERGY_MAX_GENS:-8}
 export LR=${LR:-5e-5}
 export OPT_WARM_SCHEDULE=${OPT_WARM_SCHEDULE:-constant}
 export TRUNK_LR_SCALE=${TRUNK_LR_SCALE:-0.3}
@@ -114,9 +115,9 @@ export T1_BATCH=${T1_BATCH:-512}
 export T2_BATCH=${T2_BATCH:-512}
 export T1_ARCH=${T1_ARCH:-pos:128x10}
 export T2_ARCH=${T2_ARCH:-48x6}
-export WINDOW=${WINDOW:-24}
+export WINDOW=${WINDOW:-16}
 export MIN_WINDOW=${MIN_WINDOW:-1}
-export KEEP_DATA=${KEEP_DATA:-28}
+export KEEP_DATA=${KEEP_DATA:-20}
 export KEEP_TRT_CACHES=${KEEP_TRT_CACHES:-4}
 export CHAIN=${CHAIN:-1}
 
@@ -337,6 +338,7 @@ train_gen() {
       --trunk-lr-scale "$TRUNK_LR_SCALE" \
       --mlbd-weight "$MLBD_WEIGHT" \
       --t1-batch "$T1_BATCH" --batch "$T2_BATCH" \
+      --energy-max-gens "$ENERGY_MAX_GENS" \
       --energy-min-group-visits "$ENERGY_MIN_GROUP_VISITS" \
       $LEARN_FLAGS \
       > "$D/nets/g$g.train.log" 2>&1; then
@@ -357,7 +359,7 @@ train_gen() {
   rm -rf "$D/nets/g$g"
   mv "$D/nets/g$g.tmp" "$D/nets/g$g"
   [ "$CHAIN" = 1 ] && echo "$g" > "$D/chain"
-  (grep -E '^(learner preset:|split-global RL config:|\[opt-init\]|\[fixed_holdout\]|gen_batches|swa |t2:|holdout|fixed_holdout|gen_|grad_norm:)' "$D/nets/g$g.train.log" || true) | sed 's/^/  /'
+  (grep -E '^(learner preset:|split-global RL config:|\[opt-init\]|\[fixed_holdout\]|gen_batches|energy_batch:|swa |t2:|holdout|fixed_holdout|gen_|grad_norm:)' "$D/nets/g$g.train.log" || true) | sed 's/^/  /'
   return 0
 }
 
