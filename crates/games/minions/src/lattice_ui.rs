@@ -48,11 +48,10 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::env::var;
 use std::fs::{read_to_string, File};
-#[cfg(test)]
-use std::io::Read;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::str::from_utf8;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::spawn as thread_spawn;
@@ -65,7 +64,7 @@ use rand_chacha::ChaCha8Rng;
 use serde_json::{from_str as json_from_str, json, to_vec, Map as JsonMap, Value};
 use zstd::stream::decode_all as zstd_decode_all;
 
-use crate::bitboard::{bit, cells};
+use crate::bitboard::{bit, cells, Bb};
 use crate::cgt::EvMode;
 #[cfg(test)]
 use crate::game::{encode_cell, ADJ_WINDOW};
@@ -73,7 +72,7 @@ use crate::game::{
     Minions, MinionsMove, MinionsState, ATTACKED, BID_MAX, BID_MIN, EXHAUSTED, MAX_TURNS, MOVED,
     PHASE_ATTACK, PHASE_SPAWN,
 };
-use crate::latgen::load_pool;
+use crate::latgen::{apply_generaling_bid_handicap, load_pool, pick_best_generaling_bid};
 #[cfg(test)]
 use crate::lattice::{ExpandOut, ExpandReq, Pending, ValueOut};
 use crate::lattice::{is_turn_sink_parts, necro_kill, Key, Kind, LNode, Lattice, LatticeEval, NONE};
@@ -81,9 +80,14 @@ use crate::lattice_ort::OrtLatticeEval;
 use crate::lview::{D_UNIT_SPELLS_FULL, NET_SLOTS_ARB_K104, N_GLOBAL_SCALARS_S50};
 #[cfg(test)]
 use crate::map::idx;
-use crate::map::{cell_name, cell_x, cell_y, rot, N, NO_CELL, NUM_CELLS};
-use crate::multiboard::B_MAX;
+use crate::map::{
+    cell_name, cell_x, cell_y, generate_random_map, rot, DEFAULT_GRAVEYARD_BB, N, NO_CELL,
+    NUM_CELLS, STANDARD_MAPS,
+};
+use crate::multiboard::{MatchState, TeamSpellPool, TurnPhase, B_MAX};
 use crate::pickbench::salt as pick_salt;
+#[cfg(test)]
+use crate::spells::DUR_DOOM_SHIFT;
 use crate::spells::{
     multiset_total, spell_mask_for_wave, try_spell_mask_for_wave, SpellCat, SpellId,
     SpellTargetKind, UnitDur, DUR_ATK_MOD, DUR_FROZEN_SYM, DUR_LUMBERING, DUR_PERSISTENT,
@@ -98,20 +102,27 @@ use crate::steps::{
     SPELL_PHASE_S2_DEBT, SPELL_PHASE_S3_OFFER,
 };
 use crate::stepsp::LatticePlay;
+use crate::techline::{GeneralingMove, SpecialTech, TechSlot, TechlineConfig, TechlineState};
 #[cfg(test)]
 use crate::tier1::{
     ORIGIN_BURST, ORIGIN_MUTANT, ORIGIN_RESIGN, ORIGIN_RESET_LETHAL, ORIGIN_REUSE,
 };
-use crate::tier1::{edge_v, origin_str, ChanceKind, SpecialTurn, T1Node, T1Params, Tier1};
+use crate::tier1::{
+    edge_v, effective_menu_visits, eval_generaling_bid_values, origin_str, ChanceKind,
+    DummyGenEval, GeneralingEval, SpecialTurn, Stage1StepSummary, T1Node, T1Params, Tier1,
+    TwoStageConfig,
+};
 use crate::tree_save::{board_of, hex, unhex};
 use crate::turn::TurnSpec;
 use crate::units::{
     sample_roster_for_wave, Attack, NecroSpec, RosterKind, TerrainKind, Unit, UnitStats,
-    ADV_NECRO_FULL_NAMES, BUYABLE, NECRO_CATALOG_WAVE3,
+    ADV_NECRO_FULL_NAMES, BUYABLE, NECRO_CATALOG_WAVE3, N_ADV_NECROS_FULL,
 };
 
 /// The seat's player, set by `serve --lattice-net`.
 static SEAT: Mutex<Option<Arc<LatticePlay>>> = Mutex::new(None);
+/// Optional Generaling evaluator (`GenCore` + `BoardEbm`), set by `serve --lattice-net`.
+static GEN_EVAL: Mutex<Option<Arc<dyn GeneralingEval>>> = Mutex::new(None);
 /// Metadata for the loaded lattice net, set by `serve --lattice-net`.
 static NET_META: Mutex<Option<NetMeta>> = Mutex::new(None);
 /// Default Spell Era wave (`0..=6`) used by `/config` and `/new`.
@@ -204,6 +215,8 @@ pub struct GeneralingUiConfig {
     pub ply3_ebm: bool,
     pub gen_net: Option<String>,
     pub ebm_net: Option<String>,
+    pub n1_stage1: u32,
+    pub menu_visits: u32,
 }
 
 impl Default for GeneralingUiConfig {
@@ -217,6 +230,8 @@ impl Default for GeneralingUiConfig {
             ply3_ebm: false,
             gen_net: None,
             ebm_net: None,
+            n1_stage1: 64,
+            menu_visits: 64,
         }
     }
 }
@@ -417,6 +432,10 @@ pub struct Search {
     pub det_value: Option<f64>,
     /// Top aggregated PIMC turn candidates across all `det_k` worlds when `det_k > 1`.
     pub det_candidates: Option<Vec<Value>>,
+    /// Stage-1 Generaling substep summaries for `/gen_plan` and `/gen_analyze` searches.
+    pub stage1_steps: Option<Vec<Value>>,
+    /// Stage-1 Generaling root value for `/gen_plan` and `/gen_analyze` searches.
+    pub stage1_gen_v: Option<f32>,
     /// Cached `refuted_dead_count` per tier-1 node so `?k=K` slider drags
     /// never rescan `l.nodes × taken_sinks` under the search mutex.
     refuted_dead: Mutex<HashMap<u32, u64>>,
@@ -429,6 +448,25 @@ pub fn configure(play: LatticePlay) {
 pub fn configure_with_meta(play: LatticePlay, meta: Option<NetMeta>) {
     *SEAT.lock().unwrap() = Some(Arc::new(play));
     *NET_META.lock().unwrap() = meta;
+}
+
+pub fn configure_with_gen_eval(
+    play: LatticePlay,
+    meta: Option<NetMeta>,
+    gen_eval: Option<Arc<dyn GeneralingEval>>,
+) {
+    *SEAT.lock().unwrap() = Some(Arc::new(play));
+    *NET_META.lock().unwrap() = meta;
+    *GEN_EVAL.lock().unwrap() = gen_eval;
+}
+
+fn gen_eval_or_dummy(ply3_ebm: bool) -> Arc<dyn GeneralingEval> {
+    if let Some(ge) = GEN_EVAL.lock().unwrap().clone() {
+        return ge;
+    }
+    Arc::new(DummyGenEval {
+        enable_ebm: ply3_ebm,
+    })
 }
 
 pub fn is_configured() -> bool {
@@ -507,6 +545,8 @@ fn run_search_with_eval(
         det_chosen: None,
         det_value: None,
         det_candidates: None,
+        stage1_steps: None,
+        stage1_gen_v: None,
         refuted_dead: Mutex::new(HashMap::new()),
     };
 
@@ -826,6 +866,8 @@ fn deep_search(i: usize) -> Result<Arc<Mutex<Search>>> {
         det_chosen: None,
         det_value: None,
         det_candidates: None,
+        stage1_steps: None,
+        stage1_gen_v: None,
         refuted_dead: Mutex::new(HashMap::new()),
     };
     let mut t = Tier1::new(start, play.params.clone());
@@ -1185,6 +1227,8 @@ fn summary(s: &Search) -> Value {
         "stats": s.t.as_ref().map(tier1_stats_json),
         "deep": s.deep.as_ref().map(|(i, v)| json!({"i": i, "check": v})),
         "det_candidates": s.det_candidates,
+        "stage1_steps": s.stage1_steps,
+        "stage1_gen_v": s.stage1_gen_v,
         "lattice_nodes": s.t.as_ref().map_or(0, |t| t
             .nodes
             .iter()
@@ -1733,10 +1777,10 @@ fn spell_state_json(state: &MinionsState, reveal: bool) -> Option<Value> {
         "reveal": reveal,
         "opp_spell_hand": reveal.then(|| hand_entries(&c.hands[opp])),
         "hands": reveal.then(|| vec![c.hands[0].to_vec(), c.hands[1].to_vec()]),
-        "deck_total": multiset_total(&c.deck_counts),
-        "spell_deck_counts": reveal.then(|| c.deck_counts.to_vec()),
-        "spell_discard_counts": c.pub_spent.to_vec(),
-        "discard_total": multiset_total(&c.pub_spent),
+        "deck_total": multiset_total(c.deck_counts_for(state.side)),
+        "spell_deck_counts": reveal.then(|| c.deck_counts_for(state.side).to_vec()),
+        "spell_discard_counts": c.pub_spent_for(state.side).to_vec(),
+        "discard_total": multiset_total(c.pub_spent_for(state.side)),
         "my_passed_counts": c.passed[me].to_vec(),
         "pub_passed_cnt": c.pub_passed_cnt,
         "spell_offer": spell_offer,
@@ -1993,14 +2037,617 @@ fn parse_roster_kind(s: &str) -> Result<RosterKind> {
     match s.trim().to_ascii_lowercase().as_str() {
         "classic" => Ok(RosterKind::Classic),
         "asym4" => Ok(RosterKind::Asym4),
-        "catalog" => Ok(RosterKind::Catalog),
+        "catalog" | "ordinary" => Ok(RosterKind::Catalog),
         "random" => Ok(RosterKind::Random),
         "techline" | "techline_var" => Ok(RosterKind::TechlineVar),
         _ => bail!("unknown roster kind {s:?}"),
     }
 }
 
+fn resolve_map_param(
+    q: &HashMap<String, String>,
+    rng: &mut ChaCha8Rng,
+    default_random: bool,
+    default_water: bool,
+) -> Result<(Bb, Bb)> {
+    let water_opt = q
+        .get("water_maps")
+        .or_else(|| q.get("water"))
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let with_water = water_opt.unwrap_or(default_water);
+    if let Some(m) = q.get("map").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let lower = m.to_ascii_lowercase();
+        if lower == "random" {
+            return Ok(generate_random_map(rng, with_water));
+        }
+        if lower == "random_water" {
+            return Ok(generate_random_map(rng, true));
+        }
+        if lower == "random_no_water" {
+            return Ok(generate_random_map(rng, false));
+        }
+        if lower == "default" {
+            return Ok((DEFAULT_GRAVEYARD_BB, 0));
+        }
+        if let Some(std_map) = STANDARD_MAPS.iter().find(|sm| {
+            sm.id.eq_ignore_ascii_case(&lower) || sm.name.eq_ignore_ascii_case(&lower)
+        }) {
+            return Ok((std_map.graveyards, std_map.water));
+        }
+        bail!("unknown map {m:?}");
+    }
+    let random_maps = parse_bool_param(q, "random_maps", default_random);
+    if random_maps {
+        Ok(generate_random_map(rng, with_water))
+    } else {
+        Ok((DEFAULT_GRAVEYARD_BB, 0))
+    }
+}
+
+fn generaling_move_key(mv: GeneralingMove) -> String {
+    match mv {
+        GeneralingMove::March => "march".to_string(),
+        GeneralingMove::Tech(idx) => format!("tech:{idx}"),
+        GeneralingMove::BuyExtraCredit => "buy_extra_credit".to_string(),
+        GeneralingMove::ActivateMetamagic => "activate_metamagic".to_string(),
+        GeneralingMove::ActivateThaumaturgy => "activate_thaumaturgy".to_string(),
+        GeneralingMove::EndGeneraling => "end_generaling".to_string(),
+    }
+}
+
+fn parse_generaling_move_key(raw: &str) -> Result<GeneralingMove> {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "march" => Ok(GeneralingMove::March),
+        "buy_extra_credit" => Ok(GeneralingMove::BuyExtraCredit),
+        "activate_metamagic" => Ok(GeneralingMove::ActivateMetamagic),
+        "activate_thaumaturgy" => Ok(GeneralingMove::ActivateThaumaturgy),
+        "end_generaling" => Ok(GeneralingMove::EndGeneraling),
+        _ => {
+            if let Some(rest) = s.strip_prefix("tech:") {
+                let idx = rest
+                    .trim()
+                    .parse::<u8>()
+                    .map_err(|e| anyhow!("invalid tech index {rest:?}: {e}"))?;
+                Ok(GeneralingMove::Tech(idx))
+            } else {
+                bail!("unknown generaling move {raw:?}")
+            }
+        }
+    }
+}
+
+fn match_phase_str(phase: TurnPhase) -> &'static str {
+    match phase {
+        TurnPhase::Generaling => "generaling",
+        TurnPhase::SpellRevealChance => "spell_reveal",
+        TurnPhase::BoardPlay => "board_play",
+        TurnPhase::BetweenColorChance => "between_color",
+    }
+}
+
+fn board_view_for_match(ms: &MatchState) -> Result<MinionsState> {
+    if ms.phase == TurnPhase::BoardPlay && ms.winner == 0 {
+        let alloc = ms.m_eff_rem.saturating_sub(ms.r_doom_board[0]);
+        ms.prepare_board_for_play(0, alloc)
+    } else {
+        let mut b0 = ms.boards[0]
+            .clone()
+            .ok_or_else(|| anyhow!("missing board 0 in match state"))?;
+        b0.money = ms.money;
+        if ms.winner != 0 {
+            b0.winner = ms.winner;
+        } else if matches!(ms.phase, TurnPhase::Generaling | TurnPhase::SpellRevealChance) {
+            b0.money[ms.side as usize] = ms.m_eff_rem.saturating_sub(ms.r_doom_board[0]);
+        }
+        Ok(b0)
+    }
+}
+
+fn legal_moves_for_board(real: &MinionsState) -> Vec<Value> {
+    if Minions::outcome(real).is_terminal() {
+        return Vec::new();
+    }
+    let mut raw_moves = Minions::legal_moves(real);
+    if Minions::is_legal(real, &MinionsMove::Resign)
+        && !raw_moves.contains(&MinionsMove::Resign)
+    {
+        raw_moves.push(MinionsMove::Resign);
+    }
+    for at in cells(real.side_bb(real.side)) {
+        let exile = MinionsMove::Exile { at };
+        if real.can_exile_piece(at)
+            && Minions::is_legal(real, &exile)
+            && !raw_moves.contains(&exile)
+        {
+            raw_moves.push(exile);
+        }
+    }
+    raw_moves.iter().map(|mv| move_json(real, mv)).collect()
+}
+
+pub(crate) fn match_state_json(ms: &MatchState, _reveal: bool) -> Value {
+    let nb = usize::from(ms.num_boards).min(B_MAX);
+    let r_doom_board: Vec<u16> = ms.r_doom_board[..nb].to_vec();
+    let alloc_budget = ms.m_eff_rem.saturating_sub(ms.r_doom_board[0]);
+    let b0_opt = ms.boards[0].as_ref();
+    let necro_pick_pending = b0_opt.map_or([false, false], |b| b.necro_pick_pending);
+    let necro_pending_me = ms.winner == 0 && necro_pick_pending[ms.side as usize];
+
+    let pick_necro_moves: Vec<Value> = if necro_pending_me {
+        if let Some(b0) = b0_opt {
+            (0..(N_ADV_NECROS_FULL as u8))
+                .filter(|&slot| Minions::is_legal(b0, &MinionsMove::PickNecro(slot)))
+                .map(|slot| {
+                    let name = ADV_NECRO_FULL_NAMES
+                        .get(slot as usize)
+                        .copied()
+                        .unwrap_or("?");
+                    json!({
+                        "key": format!("pick_necro:{slot}"),
+                        "slot": slot,
+                        "name": name,
+                        "label": format!("Pick Necro: {name}"),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let cfg = ms.techline_cfg.unwrap_or(TechlineConfig::LOCKED);
+    let techline_val = if let Some(tl) = ms.techline {
+        let len = tl.len as usize;
+        let paired = (len / 2) * 2;
+        let mut slots = Vec::with_capacity(len);
+        for i in 0..len {
+            let pile = if i < paired && i % 2 == 0 {
+                "top"
+            } else {
+                "bottom"
+            };
+            let slot = tl.order[i];
+            let can_tech = ms.winner == 0
+                && ms.phase == TurnPhase::Generaling
+                && !necro_pending_me
+                && tl.credits_left > 0
+                && tl.is_tech_target(ms.side, i);
+            let is_march_next = [
+                tl.march_frontier[0] as usize == i,
+                tl.march_frontier[1] as usize == i,
+            ];
+            let credits = [tl.credits[0][i], tl.credits[1][i]];
+            match slot {
+                TechSlot::Unit(u) => {
+                    let ubit = slot.unit_bit();
+                    let avail = [
+                        (tl.avail_this_turn[0] & ubit) != 0,
+                        (tl.avail_this_turn[1] & ubit) != 0,
+                    ];
+                    let teched = [(tl.teched[0] & ubit) != 0, (tl.teched[1] & ubit) != 0];
+                    let pending_unlock = [teched[0] && !avail[0], teched[1] && !avail[1]];
+                    let (name, ch, cost) = if let Some(b0) = b0_opt {
+                        let st = b0.buyable_stats(Unit(u));
+                        (
+                            st.name.to_string(),
+                            st.ch.to_ascii_uppercase().to_string(),
+                            st.cost,
+                        )
+                    } else {
+                        (format!("unit_{u}"), "?".to_string(), 0)
+                    };
+                    slots.push(json!({
+                        "idx": i,
+                        "pile": pile,
+                        "kind": "unit",
+                        "unit_id": u,
+                        "special": Value::Null,
+                        "name": name,
+                        "ch": ch,
+                        "cost": cost,
+                        "credits": credits,
+                        "avail": avail,
+                        "teched": teched,
+                        "pending_unlock": pending_unlock,
+                        "can_tech": can_tech,
+                        "is_march_next": is_march_next,
+                    }));
+                }
+                TechSlot::Special(sp) => {
+                    let owned = [tl.has_special(0, sp), tl.has_special(1, sp)];
+                    let ch = match sp {
+                        SpecialTech::Copycat => "C",
+                        SpecialTech::Metamagic => "M",
+                        SpecialTech::Thaumaturgy => "T",
+                    };
+                    slots.push(json!({
+                        "idx": i,
+                        "pile": pile,
+                        "kind": "special",
+                        "unit_id": Value::Null,
+                        "special": sp.id(),
+                        "name": sp.id(),
+                        "ch": ch,
+                        "cost": 0,
+                        "credits": credits,
+                        "avail": owned,
+                        "teched": owned,
+                        "pending_unlock": [false, false],
+                        "can_tech": can_tech,
+                        "is_march_next": is_march_next,
+                    }));
+                }
+            }
+        }
+
+        let legal_moves: Vec<Value> = if necro_pending_me {
+            Vec::new()
+        } else {
+            ms.legal_generaling_moves()
+                .into_iter()
+                .map(|mv| {
+                    let label = ms.format_generaling_move_label(mv);
+                    match mv {
+                        GeneralingMove::March => json!({
+                            "key": "march",
+                            "kind": "march",
+                            "label": label,
+                        }),
+                        GeneralingMove::Tech(idx) => {
+                            let refund = if tl.must_complete_count > 0 {
+                                0
+                            } else {
+                                cfg.completion_refund(ms.num_boards)
+                            };
+                            json!({
+                                "key": format!("tech:{idx}"),
+                                "kind": "tech",
+                                "idx": idx,
+                                "label": label,
+                                "refund": refund,
+                            })
+                        }
+                        GeneralingMove::BuyExtraCredit => {
+                            let (_, discounted) = tl.buy_extra_credit_eligibility(
+                                cfg,
+                                ms.side,
+                                ms.num_boards,
+                                ms.m_eff_rem,
+                                ms.can_draw_extra_credit_spell(),
+                            );
+                            let cost = if discounted {
+                                cfg.discounted_credit_cost(ms.num_boards)
+                            } else {
+                                cfg.extra_credit_cost(ms.num_boards)
+                            };
+                            let draws_spell =
+                                cfg.extra_credit_draws_spell && ms.spell_pool.is_some();
+                            json!({
+                                "key": "buy_extra_credit",
+                                "kind": "buy_extra_credit",
+                                "cost": cost,
+                                "discounted": discounted,
+                                "draws_spell": draws_spell,
+                                "label": label,
+                            })
+                        }
+                        GeneralingMove::ActivateMetamagic => json!({
+                            "key": "activate_metamagic",
+                            "kind": "activate_metamagic",
+                            "label": label,
+                        }),
+                        GeneralingMove::ActivateThaumaturgy => json!({
+                            "key": "activate_thaumaturgy",
+                            "kind": "activate_thaumaturgy",
+                            "label": label,
+                        }),
+                        GeneralingMove::EndGeneraling => json!({
+                            "key": "end_generaling",
+                            "kind": "end_generaling",
+                            "label": label,
+                        }),
+                    }
+                })
+                .collect()
+        };
+
+        json!({
+            "len": tl.len,
+            "march_frontier": tl.march_frontier,
+            "avail_this_turn": tl.avail_this_turn,
+            "teched": tl.teched,
+            "special_owned": tl.special_owned,
+            "special_used_this_turn": tl.special_used_this_turn,
+            "thaumaturgy_active": tl.thaumaturgy_active,
+            "free_credit_left": tl.free_credit_left,
+            "extra_credits_bought": tl.extra_credits_bought,
+            "completions_this_turn": tl.completions_this_turn,
+            "credits_left": tl.credits_left,
+            "must_complete_count": tl.must_complete_count,
+            "extra_credit_cost": cfg.extra_credit_cost(ms.num_boards),
+            "discounted_credit_cost": cfg.discounted_credit_cost(ms.num_boards),
+            "completion_refund": cfg.completion_refund(ms.num_boards),
+            "slots": slots,
+            "legal_moves": legal_moves,
+        })
+    } else {
+        Value::Null
+    };
+
+    let spell_pool_val = if let Some(ref pool) = ms.spell_pool {
+        let offer_row: Vec<Value> = pool
+            .offer_row
+            .as_slice()
+            .iter()
+            .enumerate()
+            .map(|(idx, &sid)| {
+                let meta = sid.meta();
+                let (display_name, _, _, _) = spell_ui_spec(sid);
+                json!({
+                    "idx": idx,
+                    "id": sid as u8,
+                    "name": meta.name,
+                    "display_name": display_name,
+                    "cost": meta.cost,
+                })
+            })
+            .collect();
+        json!({
+            "active_mask": format!("0x{:x}", pool.active_mask),
+            "deck_remaining": [pool.total_in_deck(0), pool.total_in_deck(1)],
+            "pub_spent_count": [
+                multiset_total(&pool.pub_spent[0]),
+                multiset_total(&pool.pub_spent[1]),
+            ],
+            "pub_passed_count": pool.pub_passed_cnt,
+            "offer_row": offer_row,
+        })
+    } else {
+        json!({
+            "active_mask": "0x0",
+            "deck_remaining": [0, 0],
+            "pub_spent_count": [0, 0],
+            "pub_passed_count": [0, 0],
+            "offer_row": [],
+        })
+    };
+
+    json!({
+        "num_boards": ms.num_boards,
+        "side": ms.side,
+        "turn": ms.turn,
+        "turn_cap": ms.turn_cap,
+        "phase": match_phase_str(ms.phase),
+        "winner": ms.winner,
+        "terminal": ms.winner != 0,
+        "money": ms.money,
+        "scores": ms.scores,
+        "points_to_win": ms.points_to_win,
+        "r_doom_board": r_doom_board,
+        "r_doom_total": ms.r_doom_total,
+        "m_eff_rem": ms.m_eff_rem,
+        "alloc_budget": alloc_budget,
+        "thaumaturgy_penalty": ms.current_thaumaturgy_penalty_per_board(),
+        "necro_pick_pending": necro_pick_pending,
+        "pick_necro_moves": pick_necro_moves,
+        "techline": techline_val,
+        "spell_pool": spell_pool_val,
+    })
+}
+
+fn stage1_steps_to_json(steps: &[Stage1StepSummary]) -> Vec<Value> {
+    steps
+        .iter()
+        .map(|st| {
+            let cands: Vec<Value> = st
+                .candidates
+                .iter()
+                .map(|c| {
+                    let key = generaling_move_key(c.mv);
+                    json!({
+                        "mv": key,
+                        "key": key,
+                        "label": c.label,
+                        "n": c.n,
+                        "q": c.q,
+                        "prior": c.prior,
+                        "chosen": c.chosen,
+                    })
+                })
+                .collect();
+            json!({
+                "candidates": cands,
+                "chosen": generaling_move_key(st.chosen),
+                "chosen_label": st.chosen_label,
+                "root_q": st.root_q,
+                "root_v_g1": st.root_v_g1,
+                "root_n": st.root_n,
+                "revealed_cards": st.revealed_cards,
+            })
+        })
+        .collect()
+}
+
 fn new_game_from_query(q: &HashMap<String, String>) -> Result<Value> {
+    let quick = parse_bool_param(q, "quick", false);
+    let generaling = parse_bool_param(q, "generaling", quick);
+    let seed = match q.get("seed") {
+        Some(v) if !v.trim().is_empty() => v.trim().parse::<u64>().map_err(|e| anyhow!("seed: {e}"))?,
+        _ => ChaCha8Rng::from_entropy().gen::<u64>(),
+    };
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let points_to_win = match q.get("points_to_win") {
+        Some(v) => {
+            let p = v.parse::<u8>().map_err(|e| anyhow!("points_to_win: {e}"))?;
+            ensure!((1..=5).contains(&p), "points_to_win must be in 1..=5");
+            p
+        }
+        None => 1,
+    };
+    let reveal = parse_bool_param(q, "reveal", false);
+
+    if generaling {
+        let wave = match q.get("spells_wave") {
+            Some(v) => {
+                let w = v.parse::<u8>().map_err(|e| anyhow!("spells_wave: {e}"))?;
+                ensure!(
+                    try_spell_mask_for_wave(w).is_some(),
+                    "spells_wave must be in 0..={MAX_SPELLS_WAVE}, got {w}"
+                );
+                w
+            }
+            None => MAX_SPELLS_WAVE,
+        };
+        let turn_cap = match q.get("turn_cap") {
+            Some(v) => v.parse::<u16>().map_err(|e| anyhow!("turn_cap: {e}"))?,
+            None => 120u16.saturating_mul(u16::from(points_to_win)),
+        };
+        let num_boards = match q.get("num_boards") {
+            Some(v) => {
+                let nb = v.parse::<u8>().map_err(|e| anyhow!("num_boards: {e}"))?;
+                ensure!(
+                    (1..=(B_MAX as u8)).contains(&nb),
+                    "num_boards must be in 1..={B_MAX}, got {nb}"
+                );
+                nb
+            }
+            None => 1,
+        };
+        let adv_necro_sel = parse_bool_param(q, "adv_necro_sel", true);
+        let (roster, techline) = TechlineState::new_ordinary_shuffled(wave, &mut rng);
+        let spell_mask = if wave >= 1 {
+            spell_mask_for_wave(wave)
+        } else {
+            0
+        };
+        let mut boards = Vec::with_capacity(usize::from(num_boards));
+        for _ in 0..num_boards {
+            let (gy, water) = resolve_map_param(q, &mut rng, true, true)?;
+            let mut b = MinionsState::with_map(gy, water)
+                .with_roster(roster, techline.avail_this_turn)
+                .with_points_to_win(points_to_win)
+                .with_adv_necro_sel(adv_necro_sel)
+                .with_turn_cap(turn_cap);
+            if wave >= 1 {
+                b = b.with_spells_empty_hands(spell_mask, true, rng.gen());
+            }
+            boards.push(b);
+        }
+        let spell_pool = if wave >= 1 {
+            Some(TeamSpellPool::new(spell_mask, [rng.gen(), rng.gen()]))
+        } else {
+            None
+        };
+        let mut ms = MatchState::new(
+            boards,
+            Some(TechlineConfig::LOCKED),
+            Some(techline),
+            [0, 3],
+            points_to_win,
+            turn_cap,
+            0,
+            spell_pool,
+        )?;
+
+        let explicit_bid = match q.get("bid") {
+            Some(v) if !v.trim().is_empty() => {
+                let b = v.trim().parse::<i16>().map_err(|e| anyhow!("bid: {e}"))?;
+                ensure!(
+                    (GEN_BID_MIN..=GEN_BID_MAX).contains(&b),
+                    "bid ({b}) must be within [{GEN_BID_MIN}, {GEN_BID_MAX}]"
+                );
+                Some(b)
+            }
+            _ => None,
+        };
+        let want_even_bid = if explicit_bid.is_some() {
+            false
+        } else {
+            parse_bool_param(q, "even_bid", quick || is_configured())
+        };
+
+        let bid_info = if let Some(b) = explicit_bid {
+            apply_generaling_bid_handicap(&mut ms, b);
+            Value::Null
+        } else if want_even_bid && is_configured() {
+            let t0 = Instant::now();
+            let play = seat()?;
+            let gcfg = generaling_ui_config();
+            let ge = gen_eval_or_dummy(gcfg.ply3_ebm);
+            let bid_min: i16 = GEN_BID_DEFAULT_MIN;
+            let bid_max: i16 = GEN_BID_DEFAULT_MAX;
+            let bids: Vec<i16> = (bid_min..=bid_max).collect();
+            let vals = eval_generaling_bid_values(
+                &ms,
+                bid_min,
+                bid_max,
+                play.eval.as_ref(),
+                ge.as_ref(),
+                seed,
+            )?;
+            let (raw_bid, curve_even, clamped) =
+                compute_bid_from_curve(&bids, &vals, DEFAULT_BID_TARGET)?;
+            let (best_h, best_v) = pick_best_generaling_bid(&vals, bid_min, DEFAULT_BID_TARGET);
+            let chosen_even = if clamped.is_some() {
+                best_h
+            } else {
+                curve_even
+            };
+            let yellow_wp_at_even = vals
+                .get((chosen_even - bid_min) as usize)
+                .copied()
+                .unwrap_or(best_v);
+            apply_generaling_bid_handicap(&mut ms, chosen_even);
+            let b0_bid = board_view_for_match(&ms)?;
+            let curve: Vec<Value> = bids
+                .iter()
+                .zip(vals.iter())
+                .map(|(&b, &wp)| json!({ "bid": b, "yellow_wp": wp }))
+                .collect();
+            json!({
+                "board_n": N,
+                "bid_min": bid_min,
+                "bid_max": bid_max,
+                "target": DEFAULT_BID_TARGET,
+                "raw_bid": raw_bid,
+                "even_bid": chosen_even,
+                "clamped": clamped,
+                "yellow_wp_at_even": yellow_wp_at_even,
+                "approx_horizon": ms.turn_cap == 0 || ms.turn_cap > MAX_TURNS,
+                "ms": t0.elapsed().as_millis() as u64,
+                "curve": curve,
+                "state": board_hex(&b0_bid),
+                "money": ms.money,
+                "auction": Value::Null,
+            })
+        } else {
+            apply_generaling_bid_handicap(&mut ms, 3);
+            Value::Null
+        };
+
+        let b0 = board_view_for_match(&ms)?;
+        let board_legal_moves = if ms.phase == TurnPhase::BoardPlay && ms.winner == 0 {
+            legal_moves_for_board(&b0)
+        } else {
+            Vec::new()
+        };
+        return Ok(json!({
+            "board_n": N,
+            "seed": seed,
+            "generaling": true,
+            "spells_wave": wave,
+            "match_state": ms.encode_match_token()?,
+            "match_json": match_state_json(&ms, reveal),
+            "state": board_hex(&b0),
+            "state_json": state_json(&b0, reveal),
+            "bid_info": bid_info,
+            "board_legal_moves": board_legal_moves,
+        }));
+    }
+
     let wave = match q.get("spells_wave") {
         Some(v) => {
             let w = v.parse::<u8>().map_err(|e| anyhow!("spells_wave: {e}"))?;
@@ -2012,29 +2659,16 @@ fn new_game_from_query(q: &HashMap<String, String>) -> Result<Value> {
         }
         None => spells_wave(),
     };
-    let seed = match q.get("seed") {
-        Some(v) => v.parse::<u64>().map_err(|e| anyhow!("seed: {e}"))?,
-        None => ChaCha8Rng::from_entropy().gen::<u64>(),
-    };
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let bid = match q.get("bid") {
-        Some(v) => {
-            let b = v.parse::<i16>().map_err(|e| anyhow!("bid: {e}"))?;
+        Some(v) if !v.trim().is_empty() => {
+            let b = v.trim().parse::<i16>().map_err(|e| anyhow!("bid: {e}"))?;
             ensure!(
                 (BID_MIN..=BID_MAX).contains(&b),
                 "bid ({b}) must be within [{BID_MIN}, {BID_MAX}]"
             );
             b
         }
-        None => 3,
-    };
-    let points_to_win = match q.get("points_to_win") {
-        Some(v) => {
-            let p = v.parse::<u8>().map_err(|e| anyhow!("points_to_win: {e}"))?;
-            ensure!((1..=5).contains(&p), "points_to_win must be in 1..=5");
-            p
-        }
-        None => 1,
+        _ => 3,
     };
     let turn_cap = match q.get("turn_cap") {
         Some(v) => v.parse::<u16>().map_err(|e| anyhow!("turn_cap: {e}"))?,
@@ -2054,10 +2688,19 @@ fn new_game_from_query(q: &HashMap<String, String>) -> Result<Value> {
     };
     let adv_necro_sel = parse_bool_param(q, "adv_necro_sel", false);
     let offer_mode = parse_bool_param(q, "offer_mode", true);
-    let reveal = parse_bool_param(q, "reveal", false);
 
     let (roster, avail) = sample_roster_for_wave(&mut rng, roster_kind, wave);
-    let mut state = MinionsState::default()
+    let base = if q.contains_key("map")
+        || q.contains_key("random_maps")
+        || q.contains_key("water_maps")
+        || q.contains_key("water")
+    {
+        let (gy, water) = resolve_map_param(q, &mut rng, false, false)?;
+        MinionsState::with_map(gy, water)
+    } else {
+        MinionsState::default()
+    };
+    let mut state = base
         .with_roster(roster, avail)
         .with_necros([necro0, necro1])
         .with_points_to_win(points_to_win)
@@ -2965,6 +3608,10 @@ const DEFAULT_BID_TARGET: f32 = 0.5;
 const BID_TARGET_MIN: f32 = 0.05;
 const BID_TARGET_MAX: f32 = 0.95;
 const BID_TIE_EPS: f64 = 1e-6;
+const GEN_BID_MIN: i16 = -16;
+const GEN_BID_MAX: i16 = 16;
+const GEN_BID_DEFAULT_MIN: i16 = -8;
+const GEN_BID_DEFAULT_MAX: i16 = 16;
 
 #[cfg(test)]
 fn config_json(b: Budget, p: &T1Params, defaults: &T1Params, can_bid: bool) -> Value {
@@ -2983,6 +3630,15 @@ fn config_json_with_stats(
         EvMode::ChainComonotone => "comonotone",
         EvMode::FeasBoltzmann => "boltzmann",
     };
+    let meta = net_meta();
+    let has_gen_core = meta.as_ref().is_some_and(|m| m.has_gen_core)
+        || GEN_EVAL
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|g| g.has_gen_core());
+    let can_generaling = has_gen_core || gcfg.greedy_techline || gcfg.generaling;
+    let default_generaling = gcfg.generaling || has_gen_core;
     json!({
         "board_n": N,
         "n1": b.n1,
@@ -2996,6 +3652,10 @@ fn config_json_with_stats(
         "max_spells_wave": MAX_SPELLS_WAVE,
         "spells_det_k": spells_det_k(),
         "generaling": gcfg.generaling,
+        "can_generaling": can_generaling,
+        "default_generaling": default_generaling,
+        "n1_stage1": gcfg.n1_stage1,
+        "menu_visits": gcfg.menu_visits,
         "num_boards": gcfg.num_boards,
         "ev_mode": ev_mode_str,
         "split_global": gcfg.split_global,
@@ -3003,7 +3663,7 @@ fn config_json_with_stats(
         "ply3_ebm": gcfg.ply3_ebm,
         "gen_net": gcfg.gen_net,
         "ebm_net": gcfg.ebm_net,
-        "net": net_meta().map(|m| m.to_json()),
+        "net": meta.map(|m| m.to_json()),
         "params": params_json(p),
         "defaults": params_json(defaults),
         "stats": stats,
@@ -3277,6 +3937,631 @@ fn eval_bid(eval: &dyn LatticeEval, params: &HashMap<String, String>) -> Result<
     }))
 }
 
+fn handle_gen_state(q: &HashMap<String, String>) -> Result<Value> {
+    let tok = q
+        .get("match_state")
+        .ok_or_else(|| anyhow!("missing match_state"))?;
+    let ms = MatchState::decode_match_token(tok)?;
+    let reveal = parse_bool_param(q, "reveal", false);
+    let b0 = board_view_for_match(&ms)?;
+    let legal_moves = if ms.phase == TurnPhase::BoardPlay && ms.winner == 0 {
+        legal_moves_for_board(&b0)
+    } else {
+        Vec::new()
+    };
+    Ok(json!({
+        "board_n": N,
+        "match_state": ms.encode_match_token()?,
+        "match_json": match_state_json(&ms, reveal),
+        "state": board_hex(&b0),
+        "state_json": state_json(&b0, reveal),
+        "legal_moves": legal_moves,
+    }))
+}
+
+fn handle_gen_move(q: &HashMap<String, String>) -> Result<Value> {
+    let tok = q
+        .get("match_state")
+        .ok_or_else(|| anyhow!("missing match_state"))?;
+    let mv_raw = q
+        .get("move")
+        .or_else(|| q.get("mv"))
+        .ok_or_else(|| anyhow!("missing move"))?;
+    let reveal = parse_bool_param(q, "reveal", false);
+    let mut ms = MatchState::decode_match_token(tok)?;
+    ensure!(ms.winner == 0, "match is already terminal");
+
+    let mv_norm = mv_raw.trim().to_ascii_lowercase();
+    let step_result = if let Some(rest) = mv_norm.strip_prefix("pick_necro:") {
+        let slot = rest
+            .trim()
+            .parse::<u8>()
+            .map_err(|e| anyhow!("invalid pick_necro slot {rest:?}: {e}"))?;
+        let b0 = ms.boards[0]
+            .as_mut()
+            .ok_or_else(|| anyhow!("missing board 0"))?;
+        ensure!(
+            b0.necro_pick_pending[ms.side as usize],
+            "no necro pick pending for side {}",
+            ms.side
+        );
+        let pmv = MinionsMove::PickNecro(slot);
+        ensure!(Minions::is_legal(b0, &pmv), "illegal pick_necro slot {slot}");
+        b0.apply_in_place(&pmv);
+        ms.sync_boards_public_view();
+        let name = ADV_NECRO_FULL_NAMES
+            .get(slot as usize)
+            .copied()
+            .unwrap_or("?");
+        json!({
+            "move": format!("pick_necro:{slot}"),
+            "label": format!("Pick Necro: {name}"),
+            "cost_paid": 0,
+            "refund_gained": 0,
+            "used_precredit_discount": false,
+            "completed_slot": Value::Null,
+            "revealed_cards": [],
+            "ends_generaling": false,
+        })
+    } else {
+        let necro_pending_me = ms.boards[0]
+            .as_ref()
+            .is_some_and(|b| b.necro_pick_pending[ms.side as usize]);
+        ensure!(
+            !necro_pending_me,
+            "must resolve pick_necro before generaling moves"
+        );
+        let gmv = parse_generaling_move_key(&mv_norm)?;
+        let label = ms.format_generaling_move_label(gmv);
+        let step = ms.apply_generaling_move_detailed(gmv)?;
+        let revealed_cards: Vec<String> = if ms.phase == TurnPhase::SpellRevealChance {
+            ms.resolve_spell_reveal_random()?
+                .into_iter()
+                .map(|c| c.meta().name.to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let completed_slot: Option<u8> = match (gmv, step.completed_slot) {
+            (GeneralingMove::Tech(idx), Some(_)) => Some(idx),
+            _ => None,
+        };
+        json!({
+            "move": generaling_move_key(gmv),
+            "label": label,
+            "cost_paid": step.cost_paid,
+            "refund_gained": step.refund_gained,
+            "used_precredit_discount": step.used_precredit_discount,
+            "completed_slot": completed_slot,
+            "revealed_cards": revealed_cards,
+            "ends_generaling": step.ends_generaling,
+        })
+    };
+
+    let b0 = board_view_for_match(&ms)?;
+    let board_legal_moves = if ms.phase == TurnPhase::BoardPlay && ms.winner == 0 {
+        legal_moves_for_board(&b0)
+    } else {
+        Vec::new()
+    };
+    Ok(json!({
+        "board_n": N,
+        "match_state": ms.encode_match_token()?,
+        "match_json": match_state_json(&ms, reveal),
+        "state": board_hex(&b0),
+        "state_json": state_json(&b0, reveal),
+        "step_result": step_result,
+        "board_legal_moves": board_legal_moves,
+    }))
+}
+
+fn handle_gen_board_apply(q: &HashMap<String, String>) -> Result<Value> {
+    let tok = q
+        .get("match_state")
+        .ok_or_else(|| anyhow!("missing match_state"))?;
+    let reveal = parse_bool_param(q, "reveal", false);
+    let mut ms = MatchState::decode_match_token(tok)?;
+    ensure!(ms.winner == 0, "match is already terminal");
+    ensure!(
+        ms.phase == TurnPhase::BoardPlay,
+        "gen_board_apply requires board_play phase (got {})",
+        match_phase_str(ms.phase)
+    );
+    ensure!(
+        ms.num_boards == 1,
+        "gen_board_apply currently supports single-board matches (num_boards={})",
+        ms.num_boards
+    );
+
+    let mut all_mvs: Vec<MinionsMove> = Vec::new();
+    let mut all_mvs_hex: Vec<String> = Vec::new();
+    if let Some(prev) = q.get("board_mvs") {
+        for piece in prev.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let mv = Minions::decode_move(&unhex(piece)?)?;
+            all_mvs.push(mv);
+            all_mvs_hex.push(hex(&Minions::encode_move(&mv)));
+        }
+    }
+    if let Some(mvs_raw) = q.get("mvs") {
+        for piece in mvs_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let mv = Minions::decode_move(&unhex(piece)?)?;
+            all_mvs.push(mv);
+            all_mvs_hex.push(hex(&Minions::encode_move(&mv)));
+        }
+    }
+    if let Some(mv_raw) = q.get("mv") {
+        let trimmed = mv_raw.trim();
+        if !trimmed.is_empty() {
+            let mv = Minions::decode_move(&unhex(trimmed)?)?;
+            all_mvs.push(mv);
+            all_mvs_hex.push(hex(&Minions::encode_move(&mv)));
+        }
+    }
+
+    let alloc = ms.m_eff_rem.saturating_sub(ms.r_doom_board[0]);
+    let mut cur = ms.prepare_board_for_play(0, alloc)?;
+    let mut last_label = String::new();
+    let mut turn_ended = false;
+    for (i, mv) in all_mvs.iter().enumerate() {
+        ensure!(
+            !turn_ended && cur.winner == 0 && !cur.post_reset_same_turn,
+            "trailing board move at index {i} after turn end"
+        );
+        ensure!(Minions::is_legal(&cur, mv), "illegal board move at index {i}");
+        let lbl = format_single_action_label(&cur, mv);
+        last_label = if lbl.is_empty() {
+            "end_phase".to_string()
+        } else {
+            lbl
+        };
+        let ends_now = matches!(mv, MinionsMove::Resign)
+            || (matches!(mv, MinionsMove::EndPhase)
+                && (cur.phase == PHASE_SPAWN || cur.spawn_locked));
+        cur = Minions::apply(&cur, mv);
+        if ends_now || cur.winner != 0 || cur.post_reset_same_turn {
+            turn_ended = true;
+        }
+    }
+
+    if !turn_ended {
+        let doom_req = ms.r_doom_board[0].saturating_sub(ms.m_eff_rem);
+        return Ok(json!({
+            "board_n": N,
+            "turn_ended": false,
+            "match_state": tok,
+            "board_mvs": all_mvs_hex,
+            "move_label": last_label,
+            "state": board_hex(&cur),
+            "state_json": state_json(&cur, reveal),
+            "legal_moves": legal_moves_for_board(&cur),
+            "alloc_budget": alloc,
+            "doom_rebate_required": doom_req,
+        }));
+    }
+
+    let doom_req = ms.r_doom_board[0].saturating_sub(ms.m_eff_rem);
+    let deltas = ms.execute_board_turn(&[alloc], &[&all_mvs]).map_err(|e| {
+        if doom_req > 0 {
+            anyhow!(
+                "cannot end turn: uncollected Impending Doom rebate required (${doom_req} needed to cover generalling spend): {e}"
+            )
+        } else {
+            e
+        }
+    })?;
+    let d = &deltas[0];
+    if ms.winner == 0 && ms.phase == TurnPhase::BetweenColorChance {
+        ms.begin_next_turn_random()?;
+    }
+    let next_b0 = board_view_for_match(&ms)?;
+    let board_legal_moves = if ms.phase == TurnPhase::BoardPlay && ms.winner == 0 {
+        legal_moves_for_board(&next_b0)
+    } else {
+        Vec::new()
+    };
+    Ok(json!({
+        "board_n": N,
+        "turn_ended": true,
+        "match_state": ms.encode_match_token()?,
+        "match_json": match_state_json(&ms, reveal),
+        "move_label": last_label,
+        "state": board_hex(&next_b0),
+        "state_json": state_json(&next_b0, reveal),
+        "board_legal_moves": board_legal_moves,
+        "delta": {
+            "buy_spend": d.buy_spend,
+            "doom_rebate_collected": d.doom_rebate_collected,
+            "max_doom_rebate": d.max_doom_rebate,
+            "adjusted_spend_me": d.adjusted_spend_me,
+            "eot_income_me": d.eot_income_me,
+            "rebate_opp": d.rebate_opp,
+            "d_points_me": d.d_points_me,
+            "d_points_opp": d.d_points_opp,
+            "offer_pick_slot": d.offer_pick_slot,
+        },
+    }))
+}
+
+fn handle_gen_plan_or_analyze(q: &HashMap<String, String>, update_last_seat: bool) -> Result<Value> {
+    let t0 = Instant::now();
+    let tok = q
+        .get("match_state")
+        .ok_or_else(|| anyhow!("missing match_state"))?;
+    let reveal = parse_bool_param(q, "reveal", false);
+    let mut ms = MatchState::decode_match_token(tok)?;
+    ensure!(ms.winner == 0, "match is already terminal");
+
+    let play = seat()?;
+    let mut b = budget()?;
+    if let Some(v) = q.get("n1").and_then(|v| v.parse::<u32>().ok()) {
+        b.n1 = v.clamp(1, 65_536);
+    }
+    if let Some(v) = q.get("secs").and_then(|v| v.parse::<f64>().ok()) {
+        if v.is_finite() {
+            b.secs = v.clamp(0.0, 60.0);
+        }
+    }
+    if let Some(v) = q.get("inflight").and_then(|v| v.parse::<usize>().ok()) {
+        b.inflight = v.clamp(1, 256);
+    }
+    let mut p = params()?;
+    set_params(&mut p, q);
+
+    let gcfg = generaling_ui_config();
+    let n1_stage1 = q
+        .get("n1_stage1")
+        .and_then(|v| v.parse::<u32>().ok())
+        .map_or(gcfg.n1_stage1, |v| v.clamp(1, 4096));
+    let menu_visits = q
+        .get("menu_visits")
+        .and_then(|v| v.parse::<u32>().ok())
+        .map_or_else(
+            || effective_menu_visits(b.n1, Some(gcfg.menu_visits)),
+            |v| v.clamp(8, 512),
+        );
+    let greedy_techline = parse_bool_param(q, "greedy_techline", gcfg.greedy_techline);
+    let ply3_ebm = parse_bool_param(q, "ply3_ebm", gcfg.ply3_ebm);
+    let ev_mode = match q.get("ev_mode").map(|s| s.to_ascii_lowercase()) {
+        Some(ref s) if s == "comonotone" => EvMode::ChainComonotone,
+        Some(ref s) if s == "boltzmann" => EvMode::FeasBoltzmann,
+        Some(ref s) => bail!("ev_mode must be comonotone or boltzmann, got {s}"),
+        None => gcfg.ev_mode,
+    };
+    let stage1_only = parse_bool_param(q, "stage1_only", false);
+    let seed = q
+        .get("seed")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            NEXT_ID.load(Relaxed) ^ (u64::from(ms.turn).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        });
+
+    let ge = gen_eval_or_dummy(ply3_ebm);
+    let pre_board = board_view_for_match(&ms)?;
+    let ts_cfg = TwoStageConfig {
+        t1_params: p.clone(),
+        n1_stage1,
+        n1_stage2: b.n1,
+        menu_visits,
+        inflight: b.inflight.max(1),
+        ev_mode,
+        ply3_ebm,
+        greedy_techline,
+        stage1_only,
+        self_play: false,
+        seed,
+        ..TwoStageConfig::default()
+    };
+
+    let mut out = Tier1::run_two_stage(&mut ms, play.eval.as_ref(), ge.as_ref(), &ts_cfg)?;
+    let total_ms = t0.elapsed().as_millis() as u64;
+    let stage1_ms = out.stage1_ns / 1_000_000;
+    let stage2_ms = out.stage2_ns / 1_000_000;
+
+    let pick_necro: Option<String> = out.pick_necro_trees.first().map(|pn| {
+        ADV_NECRO_FULL_NAMES
+            .get(pn.chosen_slot as usize)
+            .copied()
+            .unwrap_or("?")
+            .to_string()
+    });
+    let stage1_steps_json = stage1_steps_to_json(&out.stage1_steps);
+    let generaling_moves: Vec<String> = if out.stage1_steps.len() == out.generaling_moves.len() {
+        out.stage1_steps
+            .iter()
+            .map(|st| st.chosen_label.clone())
+            .collect()
+    } else {
+        out.generaling_moves
+            .iter()
+            .map(|&mv| generaling_move_key(mv))
+            .collect()
+    };
+
+    let stage2_tree = out.board_t1_trees.drain(..).next();
+    let stage2_start_board = stage2_tree
+        .as_ref()
+        .map(|t| t.nodes[0].state.real_base())
+        .unwrap_or(pre_board);
+    let raw_board_acts: Vec<MinionsMove> = out.board_actions.first().cloned().unwrap_or_default();
+    let board_label = if stage1_only && raw_board_acts.is_empty() {
+        String::new()
+    } else {
+        format_actions_label(&stage2_start_board, &raw_board_acts)
+    };
+    let board_actions_hex: Vec<String> = raw_board_acts
+        .iter()
+        .map(|mv| hex(&Minions::encode_move(mv)))
+        .collect();
+
+    let chosen_cid = stage2_tree.as_ref().and_then(Tier1::best_child);
+    let board_candidates: Vec<Value> = if let Some(ref t) = stage2_tree {
+        let root = &t.nodes[0];
+        let lat = root.lattice.as_ref();
+        let pri = t.priors(0);
+        let mut kids: Vec<(usize, u32)> = root.children.iter().copied().enumerate().collect();
+        kids.sort_by_key(|&(_, cid)| Reverse(t.nodes[cid as usize].n));
+        kids.into_iter()
+            .take(12)
+            .map(|(idx, cid)| {
+                let ch = &t.nodes[cid as usize];
+                let q_val = (ch.n > 0).then(|| ch.q_for_parent());
+                let sv = lat
+                    .and_then(|l| (ch.sink != NONE).then(|| l.nodes.get(ch.sink as usize)).flatten())
+                    .and_then(|nd| nd.value);
+                let post = post_position_node(&root.state, ch).map(|st| board_hex(&st));
+                json!({
+                    "t": cid,
+                    "label": turn_label_node(&root.state, ch),
+                    "n": ch.n,
+                    "q": q_val,
+                    "prior": pri.get(idx).copied(),
+                    "sv": sv,
+                    "terminal": ch.terminal.is_some() || ch.state.is_terminal(),
+                    "chosen": chosen_cid == Some(cid),
+                    "origin": origin_str(ch.origin),
+                    "same_side": ch.same_side,
+                    "board": post,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let search_id = NEXT_ID.fetch_add(1, Relaxed);
+    let kept_n1 = stage2_tree
+        .as_ref()
+        .map_or(n1_stage1, |t| t.visits_done);
+    let s = Search {
+        id: search_id,
+        n1: kept_n1,
+        ms: total_ms,
+        real: stage2_start_board,
+        t: stage2_tree,
+        params: p,
+        chosen: chosen_cid,
+        kill: None,
+        deep: None,
+        det_k: 1,
+        det_chosen: None,
+        det_value: Some(f64::from(out.stage2_board_v)),
+        det_candidates: None,
+        stage1_steps: Some(stage1_steps_json.clone()),
+        stage1_gen_v: Some(out.stage1_gen_v),
+        refuted_dead: Mutex::new(HashMap::new()),
+    };
+    {
+        let arc = Arc::new(Mutex::new(s));
+        let mut kept = KEPT.lock().unwrap();
+        kept.push_back(arc);
+        while kept.len() > KEEP {
+            kept.pop_front();
+        }
+    }
+    if update_last_seat {
+        LAST_SEAT.store(search_id, Relaxed);
+    }
+
+    let post_b0 = board_view_for_match(&ms)?;
+    let stage2_board_v: Option<f32> = if stage1_only {
+        None
+    } else {
+        Some(out.stage2_board_v)
+    };
+
+    Ok(json!({
+        "id": search_id,
+        "board_n": N,
+        "ms": total_ms,
+        "stage1_ms": stage1_ms,
+        "stage2_ms": stage2_ms,
+        "stage1_gen_v": out.stage1_gen_v,
+        "stage2_board_v": stage2_board_v,
+        "pick_necro": pick_necro,
+        "generaling_moves": generaling_moves,
+        "stage1_steps": stage1_steps_json,
+        "board_label": board_label,
+        "board_actions": board_actions_hex,
+        "board_candidates": board_candidates,
+        "post_match_state": ms.encode_match_token()?,
+        "post_match_json": match_state_json(&ms, reveal),
+        "post_board": board_hex(&post_b0),
+        "post_state_json": state_json(&post_b0, reveal),
+    }))
+}
+
+fn handle_gen_bid(q: &HashMap<String, String>) -> Result<Value> {
+    let t0 = Instant::now();
+    let tok = q
+        .get("match_state")
+        .ok_or_else(|| anyhow!("missing match_state"))?;
+    let reveal = parse_bool_param(q, "reveal", false);
+    let mut ms = MatchState::decode_match_token(tok)?;
+    ensure!(ms.winner == 0, "match is already terminal");
+    ensure!(
+        ms.turn == 0 && ms.scores == [0, 0] && ms.side == 0,
+        "gen_bid requires an untouched Turn-0 position"
+    );
+
+    let bid_min = match q.get("min") {
+        Some(s) => s
+            .parse::<i16>()
+            .map_err(|e| anyhow!("min: {e}"))?
+            .clamp(GEN_BID_MIN, GEN_BID_MAX),
+        None => GEN_BID_DEFAULT_MIN,
+    };
+    let bid_max = match q.get("max") {
+        Some(s) => s
+            .parse::<i16>()
+            .map_err(|e| anyhow!("max: {e}"))?
+            .clamp(GEN_BID_MIN, GEN_BID_MAX),
+        None => GEN_BID_DEFAULT_MAX,
+    };
+    ensure!(
+        bid_min <= bid_max,
+        "min ({bid_min}) must be <= max ({bid_max})"
+    );
+    let target = match q.get("target") {
+        Some(s) => {
+            let t = s.parse::<f32>().map_err(|e| anyhow!("target: {e}"))?;
+            ensure!(t.is_finite(), "target must be finite");
+            t.clamp(BID_TARGET_MIN, BID_TARGET_MAX)
+        }
+        None => DEFAULT_BID_TARGET,
+    };
+    let mode = match q.get("mode").map(String::as_str) {
+        Some(m) => m,
+        None if q.contains_key("human_bid") => "auction",
+        None => "even",
+    };
+    ensure!(
+        matches!(mode, "even" | "auction" | "eve_auction"),
+        "unknown bid mode {mode:?}"
+    );
+    let human_bid = if mode == "auction" {
+        let raw_hb = q
+            .get("human_bid")
+            .ok_or_else(|| anyhow!("missing human_bid for auction mode"))?;
+        let hb = raw_hb
+            .parse::<f64>()
+            .map_err(|e| anyhow!("human_bid: {e}"))?;
+        ensure!(hb.is_finite(), "human_bid must be finite");
+        ensure!(
+            hb >= f64::from(bid_min) && hb <= f64::from(bid_max),
+            "human_bid ({hb}) must be within [{bid_min}, {bid_max}]"
+        );
+        Some(hb)
+    } else {
+        None
+    };
+
+    let seed = match q.get("seed") {
+        Some(s) if !s.trim().is_empty() => s.trim().parse::<u64>().map_err(|e| anyhow!("seed: {e}"))?,
+        _ => ChaCha8Rng::from_entropy().gen::<u64>(),
+    };
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+
+    let play = seat()?;
+    let gcfg = generaling_ui_config();
+    let ge = gen_eval_or_dummy(gcfg.ply3_ebm);
+    let bids: Vec<i16> = (bid_min..=bid_max).collect();
+    let yellow_wps = eval_generaling_bid_values(
+        &ms,
+        bid_min,
+        bid_max,
+        play.eval.as_ref(),
+        ge.as_ref(),
+        seed,
+    )?;
+    ensure!(
+        yellow_wps.len() == bids.len(),
+        "evaluator returned {} values for {} bid states",
+        yellow_wps.len(),
+        bids.len()
+    );
+
+    let (raw_bid, even_bid, clamped) = compute_bid_from_curve(&bids, &yellow_wps, target)?;
+    let yellow_wp_at_even = yellow_wps[(even_bid - bid_min) as usize];
+
+    let (settled_bid, auction) = match mode {
+        "even" => (even_bid, Value::Null),
+        "auction" => {
+            let hb = human_bid.expect("validated human_bid");
+            let (settled, human_is_yellow, tie_broken, mean) =
+                settle_auction(hb, raw_bid, bid_min, bid_max, &mut rng);
+            let (human_side, engine_side) = if human_is_yellow {
+                ("yellow", "blue")
+            } else {
+                ("blue", "yellow")
+            };
+            (
+                settled,
+                json!({
+                    "mode": "auction",
+                    "human_bid": hb,
+                    "engine_bid": raw_bid,
+                    "mean": mean,
+                    "settled_bid": settled,
+                    "human_side": human_side,
+                    "engine_side": engine_side,
+                    "tie_broken": tie_broken,
+                }),
+            )
+        }
+        "eve_auction" => {
+            let (settled, a_is_yellow, tie_broken, mean) =
+                settle_auction(raw_bid, raw_bid, bid_min, bid_max, &mut rng);
+            let (yellow_engine, blue_engine) = if a_is_yellow {
+                ("a", "b")
+            } else {
+                ("b", "a")
+            };
+            (
+                settled,
+                json!({
+                    "mode": "eve_auction",
+                    "engine_a_bid": raw_bid,
+                    "engine_b_bid": raw_bid,
+                    "mean": mean,
+                    "settled_bid": settled,
+                    "yellow_engine": yellow_engine,
+                    "blue_engine": blue_engine,
+                    "tie_broken": tie_broken,
+                }),
+            )
+        }
+        _ => unreachable!("mode validated above"),
+    };
+
+    apply_generaling_bid_handicap(&mut ms, settled_bid);
+    let b0 = board_view_for_match(&ms)?;
+    let curve: Vec<Value> = bids
+        .iter()
+        .zip(yellow_wps.iter())
+        .map(|(&b, &wp)| json!({ "bid": b, "yellow_wp": wp }))
+        .collect();
+
+    Ok(json!({
+        "board_n": N,
+        "bid_min": bid_min,
+        "bid_max": bid_max,
+        "target": target,
+        "raw_bid": raw_bid,
+        "even_bid": even_bid,
+        "clamped": clamped,
+        "yellow_wp_at_even": yellow_wp_at_even,
+        "approx_horizon": ms.turn_cap == 0 || ms.turn_cap > MAX_TURNS,
+        "ms": t0.elapsed().as_millis() as u64,
+        "curve": curve,
+        "auction": auction,
+        "match_state": ms.encode_match_token()?,
+        "match_json": match_state_json(&ms, reveal),
+        "state": board_hex(&b0),
+        "state_json": state_json(&b0, reveal),
+        "money": ms.money,
+    }))
+}
+
 fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
     let num = |k: &str| -> Result<u64> {
         q.get(k)
@@ -3289,6 +4574,12 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
         "/live" => Ok(LIVE.lock().unwrap().clone().unwrap_or(Value::Null)),
         "/spells/catalog" | "/catalog" => Ok(spell_catalog_json()),
         "/new" => new_game_from_query(q),
+        "/gen_state" => handle_gen_state(q),
+        "/gen_move" => handle_gen_move(q),
+        "/gen_board_apply" => handle_gen_board_apply(q),
+        "/gen_plan" => handle_gen_plan_or_analyze(q, true),
+        "/gen_analyze" => handle_gen_plan_or_analyze(q, false),
+        "/gen_bid" => handle_gen_bid(q),
         "/state" => {
             let raw = q.get("state").ok_or_else(|| anyhow!("missing state"))?;
             let real = Minions::decode_state(&unhex(raw)?)?;
@@ -3493,6 +4784,8 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
                 || q.contains_key("split_global")
                 || q.contains_key("greedy_techline")
                 || q.contains_key("ply3_ebm")
+                || q.contains_key("n1_stage1")
+                || q.contains_key("menu_visits")
             {
                 let mut gcfg = generaling_ui_config();
                 if let Some(v) = q.get("generaling") {
@@ -3521,6 +4814,12 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
                 }
                 if let Some(v) = q.get("ply3_ebm") {
                     gcfg.ply3_ebm = v == "1" || v.eq_ignore_ascii_case("true");
+                }
+                if let Some(v) = q.get("n1_stage1").and_then(|v| v.parse::<u32>().ok()) {
+                    gcfg.n1_stage1 = v.clamp(1, 4096);
+                }
+                if let Some(v) = q.get("menu_visits").and_then(|v| v.parse::<u32>().ok()) {
+                    gcfg.menu_visits = v.clamp(8, 512);
                 }
                 set_generaling_ui_config(gcfg);
             }
@@ -3652,13 +4951,99 @@ fn parse_query(query: &str) -> HashMap<String, String> {
         .collect()
 }
 
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_chunked_body<R: BufRead>(r: &mut R) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = r.read_line(&mut size_line)?;
+        if n == 0 {
+            break;
+        }
+        let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|e| anyhow!("invalid chunk size {hex_part:?}: {e}"))?;
+        if chunk_len == 0 {
+            loop {
+                let mut trail = String::new();
+                match r.read_line(&mut trail) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if trail == "\r\n" || trail == "\n" => break,
+                    Ok(_) => {}
+                }
+            }
+            break;
+        }
+        ensure!(
+            out.len().saturating_add(chunk_len) <= MAX_HTTP_BODY_BYTES,
+            "HTTP request body exceeds limit"
+        );
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        r.read_exact(&mut out[start..])?;
+        let mut crlf = String::new();
+        let _ = r.read_line(&mut crlf);
+    }
+    Ok(out)
+}
+
+fn merge_json_body_into_query(body: &[u8], q: &mut HashMap<String, String>) -> Result<()> {
+    let text = from_utf8(body).map_err(|e| anyhow!("invalid UTF-8 body: {e}"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let val: Value = json_from_str(trimmed).map_err(|e| anyhow!("invalid JSON body: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| anyhow!("JSON body must be a JSON object"))?;
+    for (k, v) in obj {
+        match v {
+            Value::Null => {}
+            Value::String(s) => {
+                q.insert(k.clone(), s.clone());
+            }
+            Value::Bool(b) => {
+                q.insert(k.clone(), if *b { "1" } else { "0" }.to_string());
+            }
+            Value::Number(n) => {
+                q.insert(k.clone(), n.to_string());
+            }
+            Value::Array(arr) => {
+                let mut parts = Vec::with_capacity(arr.len());
+                for item in arr {
+                    match item {
+                        Value::String(s) => parts.push(s.clone()),
+                        Value::Number(n) => parts.push(n.to_string()),
+                        Value::Bool(b) => {
+                            parts.push(if *b { "1" } else { "0" }.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                q.insert(k.clone(), parts.join(","));
+            }
+            Value::Object(_) => {
+                q.insert(k.clone(), v.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn respond(mut s: TcpStream, status: &str, body: &[u8]) {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = s.write_all(head.as_bytes());
     let _ = s.write_all(body);
+}
+
+fn respond_cors_preflight(mut s: TcpStream) {
+    let head = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let _ = s.write_all(head.as_bytes());
 }
 
 fn serve_one(s: TcpStream) {
@@ -3671,18 +5056,94 @@ fn serve_one(s: TcpStream) {
     if r.read_line(&mut line).is_err() {
         return;
     }
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let target = parts.next().unwrap_or("/");
+
+    let mut content_length: Option<usize> = None;
+    let mut content_type = String::new();
+    let mut is_chunked = false;
     loop {
         let mut h = String::new();
         match r.read_line(&mut h) {
             Ok(0) | Err(_) => break,
             Ok(_) if h == "\r\n" || h == "\n" => break,
-            Ok(_) => {}
+            Ok(_) => {
+                if let Some((k, v)) = h.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim();
+                    if key == "content-length" {
+                        content_length = val.parse::<usize>().ok();
+                    } else if key == "content-type" {
+                        content_type = val.to_ascii_lowercase();
+                    } else if key == "transfer-encoding"
+                        && val.to_ascii_lowercase().contains("chunked")
+                    {
+                        is_chunked = true;
+                    }
+                }
+            }
         }
     }
-    let target = line.split_whitespace().nth(1).unwrap_or("/");
+
+    if method.eq_ignore_ascii_case("OPTIONS") {
+        respond_cors_preflight(s);
+        return;
+    }
+
     let target = target.strip_prefix("/latapi").unwrap_or(target);
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let q = parse_query(query);
+    let mut q = parse_query(query);
+
+    if method.eq_ignore_ascii_case("POST") {
+        let body_res: Result<Vec<u8>> = if is_chunked {
+            read_chunked_body(&mut r)
+        } else if let Some(len) = content_length {
+            if len > MAX_HTTP_BODY_BYTES {
+                Err(anyhow!("HTTP request body exceeds limit"))
+            } else {
+                let mut buf = vec![0u8; len];
+                r.read_exact(&mut buf)
+                    .map(|_| buf)
+                    .map_err(|e| anyhow!("failed reading POST body: {e}"))
+            }
+        } else {
+            Ok(Vec::new())
+        };
+        let body = match body_res {
+            Ok(b) => b,
+            Err(e) => {
+                respond(
+                    s,
+                    "400 Bad Request",
+                    &to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                );
+                return;
+            }
+        };
+        if !body.is_empty() {
+            let parse_res = if content_type.contains("application/x-www-form-urlencoded") {
+                from_utf8(&body)
+                    .map_err(|e| anyhow!("invalid UTF-8 body: {e}"))
+                    .map(|text| {
+                        for (k, v) in parse_query(text) {
+                            q.insert(k, v);
+                        }
+                    })
+            } else {
+                merge_json_body_into_query(&body, &mut q)
+            };
+            if let Err(e) = parse_res {
+                respond(
+                    s,
+                    "400 Bad Request",
+                    &to_vec(&json!({ "error": e.to_string() })).unwrap_or_default(),
+                );
+                return;
+            }
+        }
+    }
+
     match handle(path, &q) {
         Ok(v) => respond(s, "200 OK", &to_vec(&v).unwrap_or_default()),
         Err(e) => respond(
@@ -4306,6 +5767,8 @@ mod tests {
             det_chosen: None,
             det_value: None,
             det_candidates: None,
+            stage1_steps: None,
+            stage1_gen_v: None,
             refuted_dead: Mutex::new(HashMap::new()),
         };
 
@@ -4477,6 +5940,8 @@ mod tests {
             det_chosen: None,
             det_value: None,
             det_candidates: None,
+            stage1_steps: None,
+            stage1_gen_v: None,
             refuted_dead: Mutex::new(HashMap::new()),
         };
         let kill_planned = plan_json(&kill_search).unwrap();
@@ -4533,6 +5998,8 @@ mod tests {
             det_chosen: None,
             det_value: None,
             det_candidates: None,
+            stage1_steps: None,
+            stage1_gen_v: None,
             refuted_dead: Mutex::new(HashMap::new()),
         };
 
@@ -4616,28 +6083,48 @@ mod tests {
                 set_spells_det_k(det_k);
             }
         }
-        let (eval, meta): (Arc<dyn LatticeEval>, Option<NetMeta>) =
-            match var("MINIONS_CPU_SERVE_NET") {
-                Ok(dir) if !dir.trim().is_empty() => {
-                    let p = Path::new(dir.trim());
-                    let ort = OrtLatticeEval::load(p, "cpu", false, 1)
-                        .expect("load CPU OrtLatticeEval");
-                    let m = NetMeta::from_ort_eval(p, &ort);
-                    (Arc::new(ort), Some(m))
-                }
-                _ if var("MINIONS_TEST_BID_MOCK")
-                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                    .unwrap_or(false) =>
-                {
-                    (Arc::new(MoneyBidEval::default()), None)
-                }
-                _ => (Arc::new(DummyEval), None),
-            };
+        let (eval, meta, gen_eval): (
+            Arc<dyn LatticeEval>,
+            Option<NetMeta>,
+            Option<Arc<dyn GeneralingEval>>,
+        ) = match var("MINIONS_CPU_SERVE_NET") {
+            Ok(dir) if !dir.trim().is_empty() => {
+                let p = Path::new(dir.trim());
+                let ort = OrtLatticeEval::load(p, "cpu", false, 1)
+                    .expect("load CPU OrtLatticeEval");
+                let m = NetMeta::from_ort_eval(p, &ort);
+                let has_gc = m.has_gen_core;
+                let ort_arc = Arc::new(ort);
+                let ge: Option<Arc<dyn GeneralingEval>> = if has_gc {
+                    Some(ort_arc.clone())
+                } else {
+                    None
+                };
+                (ort_arc, Some(m), ge)
+            }
+            _ if var("MINIONS_TEST_BID_MOCK")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false) =>
+            {
+                (Arc::new(MoneyBidEval::default()), None, None)
+            }
+            _ => (Arc::new(DummyEval), None, None),
+        };
+        if var("MINIONS_CPU_SERVE_GENERALING")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            set_generaling_ui_config(GeneralingUiConfig {
+                generaling: true,
+                split_global: meta.as_ref().is_some_and(|m| m.t1_split_global),
+                ..GeneralingUiConfig::default()
+            });
+        }
         let mut params = T1Params::default();
         params.pw_c = 16.0;
         params.pw_alpha = 0.5;
         params.value_prior_tau = 100.0;
-        configure_with_meta(
+        configure_with_gen_eval(
             LatticePlay {
                 eval,
                 n1,
@@ -4647,6 +6134,7 @@ mod tests {
                 cheap: None,
             },
             meta,
+            gen_eval,
         );
         serve_http(&addr).expect("serve_http failed");
     }
@@ -4722,6 +6210,8 @@ mod tests {
             det_chosen: None,
             det_value: None,
             det_candidates: None,
+            stage1_steps: None,
+            stage1_gen_v: None,
             refuted_dead: Mutex::new(HashMap::new()),
         };
 
@@ -4762,6 +6252,498 @@ mod tests {
         assert_eq!(cur.scores, [1, 0]);
         assert!(!cur.post_reset_same_turn);
         assert!(!cur.spawn_locked);
+    }
+
+    static TEST_GEN_SEAT_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn generaling_new_quick_and_backwards_compat() {
+        let _guard = TEST_GEN_SEAT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // 1. Backwards-compatible non-generaling `/new` omits generaling fields.
+        let classic = handle(
+            "/new",
+            &HashMap::from([
+                ("generaling".to_string(), "0".to_string()),
+                ("spells_wave".to_string(), "0".to_string()),
+                ("seed".to_string(), "42".to_string()),
+            ]),
+        )
+        .expect("classic /new ok");
+        assert_eq!(classic["board_n"], json!(N));
+        assert!(classic.get("match_state").is_none());
+        assert!(classic.get("state").and_then(Value::as_str).is_some());
+
+        // 2. Generaling `/new?generaling=1&quick=1` builds 22-slot shuffled techline + random map+water + Wave 6.
+        let gen_resp = handle(
+            "/new",
+            &HashMap::from([
+                ("generaling".to_string(), "1".to_string()),
+                ("quick".to_string(), "1".to_string()),
+                ("even_bid".to_string(), "0".to_string()),
+                ("bid".to_string(), "-6".to_string()),
+                ("seed".to_string(), "20261224".to_string()),
+            ]),
+        )
+        .expect("generaling /new ok");
+        assert_eq!(gen_resp["generaling"], json!(true));
+        assert_eq!(gen_resp["spells_wave"], json!(6));
+        let tok = gen_resp["match_state"]
+            .as_str()
+            .expect("match_state token");
+        assert!(tok.starts_with("m1:"));
+        let mj = &gen_resp["match_json"];
+        assert_eq!(mj["phase"], json!("generaling"));
+        assert_eq!(mj["turn_cap"], json!(120));
+        assert_eq!(mj["money"], json!([6, 0]));
+        assert_eq!(mj["techline"]["len"], json!(22));
+        let slots = mj["techline"]["slots"].as_array().expect("slots array");
+        assert_eq!(slots.len(), 22);
+        assert_eq!(slots[0]["name"], json!("skeleton"));
+        assert_eq!(slots[0]["pile"], json!("top"));
+        assert_eq!(slots[1]["name"], json!("serpent"));
+        assert_eq!(slots[1]["pile"], json!("bottom"));
+        assert_eq!(
+            mj["spell_pool"]["offer_row"].as_array().unwrap().len(),
+            2,
+            "B=1 starts with B+1=2 offer cards"
+        );
+        // Quick mode enables random maps + water.
+        let ms_dec = MatchState::decode_match_token(tok).expect("decode match token");
+        let b0 = ms_dec.boards[0].as_ref().unwrap();
+        assert!(b0.adv_necro_sel);
+        assert_ne!(b0.water, 0, "quick=1 enables water maps");
+
+        // `/gen_state` decodes and mirrors `match_json` cleanly.
+        let st_resp = handle(
+            "/gen_state",
+            &HashMap::from([("match_state".to_string(), tok.to_string())]),
+        )
+        .expect("/gen_state ok");
+        assert_eq!(st_resp["match_json"]["techline"]["len"], json!(22));
+        assert_eq!(st_resp["legal_moves"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn generaling_human_turn_gen_move_and_gen_board_apply_with_doom_rebate_guard() {
+        let _guard = TEST_GEN_SEAT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Start with $6 for Yellow (`bid=-6`) so Yellow can March, BuyExtraCredit ($5, revealing a spell),
+        // Tech #0 (+$1 refund), and EndGeneraling into BoardPlay.
+        let new_resp = handle(
+            "/new",
+            &HashMap::from([
+                ("generaling".to_string(), "1".to_string()),
+                ("spells_wave".to_string(), "6".to_string()),
+                ("bid".to_string(), "-6".to_string()),
+                ("map".to_string(), "default".to_string()),
+                ("seed".to_string(), "1337".to_string()),
+            ]),
+        )
+        .expect("new generaling ok");
+        let tok0 = new_resp["match_state"].as_str().unwrap().to_string();
+
+        // 1. March #0 Skeleton
+        let r_march = handle(
+            "/gen_move",
+            &HashMap::from([
+                ("match_state".to_string(), tok0),
+                ("move".to_string(), "march".to_string()),
+            ]),
+        )
+        .expect("march ok");
+        assert_eq!(r_march["step_result"]["move"], json!("march"));
+        assert_eq!(r_march["match_json"]["techline"]["march_frontier"], json!([1, 0]));
+        assert_eq!(r_march["match_json"]["techline"]["credits_left"], json!(0));
+        let tok1 = r_march["match_state"].as_str().unwrap().to_string();
+
+        // 2. BuyExtraCredit ($5 -> auto-resolves SpellRevealChance and appends +1 offer card!)
+        let r_buy = handle(
+            "/gen_move",
+            &HashMap::from([
+                ("match_state".to_string(), tok1),
+                ("move".to_string(), "buy_extra_credit".to_string()),
+            ]),
+        )
+        .expect("buy_extra_credit ok");
+        assert_eq!(r_buy["step_result"]["cost_paid"], json!(5));
+        assert_eq!(r_buy["step_result"]["revealed_cards"].as_array().unwrap().len(), 1);
+        assert_eq!(r_buy["match_json"]["phase"], json!("generaling"));
+        assert_eq!(r_buy["match_json"]["spell_pool"]["offer_row"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            r_buy["state_json"]["money"][0],
+            json!(1),
+            "EconomyHud money reflects BuyExtraCredit -$5 live during Generaling"
+        );
+        let tok2 = r_buy["match_state"].as_str().unwrap().to_string();
+
+        // 3. Tech #0 (+$1 refund, completed_slot = 0)
+        let r_tech = handle(
+            "/gen_move",
+            &HashMap::from([
+                ("match_state".to_string(), tok2),
+                ("move".to_string(), "tech:0".to_string()),
+            ]),
+        )
+        .expect("tech:0 ok");
+        assert_eq!(r_tech["step_result"]["refund_gained"], json!(1));
+        assert_eq!(r_tech["step_result"]["completed_slot"], json!(0));
+        assert_eq!(r_tech["match_json"]["m_eff_rem"], json!(2));
+        assert_eq!(
+            r_tech["state_json"]["money"][0],
+            json!(2),
+            "EconomyHud money reflects Tech +$1 refund live during Generaling"
+        );
+        let tok3 = r_tech["match_state"].as_str().unwrap().to_string();
+
+        // 4. EndGeneraling -> enters BoardPlay with populated board_legal_moves
+        let r_end = handle(
+            "/gen_move",
+            &HashMap::from([
+                ("match_state".to_string(), tok3),
+                ("move".to_string(), "end_generaling".to_string()),
+            ]),
+        )
+        .expect("end_generaling ok");
+        assert_eq!(r_end["step_result"]["ends_generaling"], json!(true));
+        assert_eq!(r_end["match_json"]["phase"], json!("board_play"));
+        let blm = r_end["board_legal_moves"].as_array().unwrap();
+        assert!(!blm.is_empty());
+        let bp_tok = r_end["match_state"].as_str().unwrap().to_string();
+
+        // 5. Mid-turn `/gen_board_apply`: on Turn 0 (`spawn_locked == true`), pick offer slot 0 first!
+        let ep_hex = hex(&Minions::encode_move(&MinionsMove::EndPhase));
+        let pick_hex = hex(&Minions::encode_move(&MinionsMove::PickSpell { idx: 0 }));
+        let mid = handle(
+            "/gen_board_apply",
+            &HashMap::from([
+                ("match_state".to_string(), bp_tok.clone()),
+                ("mv".to_string(), pick_hex.clone()),
+            ]),
+        )
+        .expect("mid-turn PickSpell ok");
+        assert_eq!(mid["turn_ended"], json!(false));
+        assert_eq!(mid["board_mvs"].as_array().unwrap().len(), 1);
+        assert_eq!(mid["state_json"]["spells"]["offer_pending"], json!(false));
+
+        // 6. EndPhase on Turn 0 (`spawn_locked == true`) ends Yellow's turn -> Blue's Generaling!
+        let end_resp = handle(
+            "/gen_board_apply",
+            &HashMap::from([
+                ("match_state".to_string(), bp_tok),
+                ("board_mvs".to_string(), pick_hex.clone()),
+                ("mv".to_string(), ep_hex.clone()),
+            ]),
+        )
+        .expect("turn-ending EndPhase ok");
+        assert_eq!(end_resp["turn_ended"], json!(true));
+        assert_eq!(end_resp["match_json"]["side"], json!(1));
+        assert_eq!(end_resp["match_json"]["turn"], json!(1));
+        assert_eq!(end_resp["match_json"]["phase"], json!("generaling"));
+        assert_eq!(end_resp["delta"]["offer_pick_slot"], json!(0));
+        // Side-1 PerTeamDeck reports Side 1's own deck_total (not Side 0's!).
+        assert_eq!(
+            end_resp["state_json"]["spells"]["deck_total"],
+            end_resp["match_json"]["spell_pool"]["deck_remaining"][1]
+        );
+        assert_ne!(
+            end_resp["match_json"]["spell_pool"]["deck_remaining"][0],
+            end_resp["match_json"]["spell_pool"]["deck_remaining"][1]
+        );
+
+        // Turn-cap adjudication propagates `ms.winner` into `board_view_for_match` / `state` / `state_json`.
+        let mut ms_cap = MatchState::decode_match_token(
+            end_resp["match_state"].as_str().unwrap(),
+        )
+        .unwrap();
+        ms_cap.winner = 1;
+        ms_cap.boards[0].as_mut().unwrap().winner = 0;
+        let cap_tok = ms_cap.encode_match_token().unwrap();
+        let cap_st = handle(
+            "/gen_state",
+            &HashMap::from([("match_state".to_string(), cap_tok)]),
+        )
+        .expect("/gen_state on turn-cap terminal ok");
+        assert_eq!(cap_st["state_json"]["winner"], json!(1));
+        let cap_b0 = Minions::decode_state(&unhex(cap_st["state"].as_str().unwrap()).unwrap())
+            .expect("decode cap board");
+        assert_eq!(cap_b0.winner, 1);
+
+        // 7. Doom rebate budget guard: construct a BoardPlay MatchState where `r_doom_board[0] > m_eff_rem`
+        //    so ending turn without collecting the doomed unit's rebate returns HTTP 400 error!
+        let mut ms_doom = MatchState::decode_match_token(
+            r_end["match_state"].as_str().unwrap(),
+        )
+        .unwrap();
+        let z_cell = cells(ms_doom.boards[0].as_ref().unwrap().side_bb(0))
+            .find(|&c| ms_doom.boards[0].as_ref().unwrap().piece_at(c) == Some((0, Unit::ZOMBIE)))
+            .expect("yellow starting zombie");
+        {
+            let b0 = ms_doom.boards[0].as_mut().unwrap();
+            b0.cells[z_cell as usize] = encode_cell(0, Unit::SKELETON);
+            let sp = b0.spells.as_deref_mut().unwrap();
+            sp.unit_durs[z_cell as usize].flags |= 1u8 << DUR_DOOM_SHIFT;
+            sp.has_any_dur = true;
+        }
+        ms_doom.refresh_turn_doom_baseline();
+        assert!(ms_doom.r_doom_board[0] > 0);
+        // Simulate having spent down to `m_eff_rem = 0` during Generaling -> requires doom rebate!
+        ms_doom.m_eff_rem = 0;
+        let doom_tok = ms_doom.encode_match_token().unwrap();
+        let err = handle(
+            "/gen_board_apply",
+            &HashMap::from([
+                ("match_state".to_string(), doom_tok),
+                ("mvs".to_string(), format!("{pick_hex},{ep_hex}")),
+            ]),
+        )
+        .expect_err("ending turn without required doom rebate must fail");
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("doom") || msg.contains("m_eff_rem"),
+            "unexpected error message: {msg}"
+        );
+
+        // 8. PickNecro flow via `/gen_move`: when `necro_pick_pending[side]` is true,
+        //    techline moves are blocked until `pick_necro:<slot>` resolves Stage 0!
+        let mut ms_pn = MatchState::decode_match_token(
+            end_resp["match_state"].as_str().unwrap(),
+        )
+        .unwrap();
+        ms_pn.boards[0].as_mut().unwrap().necro_pick_pending[1] = true;
+        let pn_tok = ms_pn.encode_match_token().unwrap();
+        let pn_st = handle(
+            "/gen_state",
+            &HashMap::from([("match_state".to_string(), pn_tok.clone())]),
+        )
+        .unwrap();
+        assert!(!pn_st["match_json"]["pick_necro_moves"].as_array().unwrap().is_empty());
+        assert!(pn_st["match_json"]["techline"]["legal_moves"].as_array().unwrap().is_empty());
+        assert!(handle(
+            "/gen_move",
+            &HashMap::from([
+                ("match_state".to_string(), pn_tok.clone()),
+                ("move".to_string(), "march".to_string()),
+            ]),
+        )
+        .is_err());
+        let pn_ok = handle(
+            "/gen_move",
+            &HashMap::from([
+                ("match_state".to_string(), pn_tok),
+                ("move".to_string(), "pick_necro:0".to_string()),
+            ]),
+        )
+        .expect("pick_necro:0 ok");
+        assert_eq!(pn_ok["match_json"]["necro_pick_pending"][1], json!(false));
+        assert!(!pn_ok["match_json"]["techline"]["legal_moves"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn generaling_plan_analyze_kept_search_and_bid() {
+        let _guard = TEST_GEN_SEAT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        configure_with_gen_eval(
+            LatticePlay {
+                eval: Arc::new(MoneyBidEval::new(2.0, 0.04)),
+                n1: 8,
+                inflight: 2,
+                params: T1Params::s_era_default(),
+                secs: 0.0,
+                cheap: None,
+            },
+            None,
+            Some(Arc::new(DummyGenEval { enable_ebm: false })),
+        );
+        set_generaling_ui_config(GeneralingUiConfig {
+            generaling: true,
+            n1_stage1: 8,
+            menu_visits: 8,
+            ..GeneralingUiConfig::default()
+        });
+
+        // `/config` exposes new generaling metadata fields.
+        let cfg_v = handle("/config", &HashMap::new()).expect("/config ok");
+        assert_eq!(cfg_v["can_generaling"], json!(true));
+        assert_eq!(cfg_v["default_generaling"], json!(true));
+        assert_eq!(cfg_v["n1_stage1"], json!(8));
+        assert_eq!(cfg_v["menu_visits"], json!(8));
+
+        // Create a fresh Generaling match (no bid yet) and run `/gen_bid` in `even` & `auction` modes.
+        let new_v = handle(
+            "/new",
+            &HashMap::from([
+                ("generaling".to_string(), "1".to_string()),
+                ("even_bid".to_string(), "0".to_string()),
+                ("bid".to_string(), "0".to_string()),
+                ("map".to_string(), "default".to_string()),
+                ("seed".to_string(), "9001".to_string()),
+            ]),
+        )
+        .expect("new ok");
+        let base_tok = new_v["match_state"].as_str().unwrap().to_string();
+
+        let bid_even = handle(
+            "/gen_bid",
+            &HashMap::from([
+                ("match_state".to_string(), base_tok.clone()),
+                ("mode".to_string(), "even".to_string()),
+                ("min".to_string(), "-4".to_string()),
+                ("max".to_string(), "8".to_string()),
+                ("seed".to_string(), "7".to_string()),
+            ]),
+        )
+        .expect("/gen_bid even ok");
+        assert_eq!(bid_even["curve"].as_array().unwrap().len(), 13);
+        assert!(bid_even["match_state"].as_str().unwrap().starts_with("m1:"));
+        assert!(bid_even["auction"].is_null());
+
+        let bid_auc = handle(
+            "/gen_bid",
+            &HashMap::from([
+                ("match_state".to_string(), base_tok.clone()),
+                ("mode".to_string(), "auction".to_string()),
+                ("human_bid".to_string(), "5".to_string()),
+                ("min".to_string(), "-4".to_string()),
+                ("max".to_string(), "8".to_string()),
+                ("seed".to_string(), "7".to_string()),
+            ]),
+        )
+        .expect("/gen_bid auction ok");
+        assert_eq!(bid_auc["auction"]["mode"], json!("auction"));
+        assert_eq!(bid_auc["auction"]["human_side"], json!("yellow"));
+
+        // `/gen_analyze?stage1_only=1` runs Stage 1 only and records `stage1_steps` in `KEPT`.
+        let an_s1 = handle(
+            "/gen_analyze",
+            &HashMap::from([
+                ("match_state".to_string(), base_tok.clone()),
+                ("stage1_only".to_string(), "1".to_string()),
+                ("n1_stage1".to_string(), "8".to_string()),
+                ("menu_visits".to_string(), "8".to_string()),
+                ("seed".to_string(), "101".to_string()),
+            ]),
+        )
+        .expect("/gen_analyze stage1_only ok");
+        assert!(an_s1["stage2_board_v"].is_null());
+        assert!(!an_s1["stage1_steps"].as_array().unwrap().is_empty());
+        assert_eq!(an_s1["post_match_json"]["phase"], json!("board_play"));
+        let an_id = an_s1["id"].as_u64().unwrap();
+        let an_search = handle(
+            "/search",
+            &HashMap::from([("id".to_string(), an_id.to_string())]),
+        )
+        .expect("/search on stage1_only ok");
+        assert!(!an_search["stage1_steps"].as_array().unwrap().is_empty());
+        assert!(an_search["stage1_gen_v"].as_f64().is_some());
+
+        // `/gen_plan` executes full Stage 1 + Stage 2, updates `LAST_SEAT`, stores Stage-2 `Tier1`
+        // + `stage1_steps` in `KEPT`, and advances to side 1's turn!
+        let plan_v = handle(
+            "/gen_plan",
+            &HashMap::from([
+                ("match_state".to_string(), base_tok),
+                ("n1".to_string(), "6".to_string()),
+                ("n1_stage1".to_string(), "8".to_string()),
+                ("menu_visits".to_string(), "8".to_string()),
+                ("inflight".to_string(), "2".to_string()),
+                ("seed".to_string(), "202".to_string()),
+            ]),
+        )
+        .expect("/gen_plan ok");
+        let pid = plan_v["id"].as_u64().unwrap();
+        assert_eq!(LAST_SEAT.load(Relaxed), pid);
+        assert!(!plan_v["stage1_steps"].as_array().unwrap().is_empty());
+        assert!(!plan_v["board_actions"].as_array().unwrap().is_empty());
+        assert!(plan_v["stage2_board_v"].as_f64().is_some());
+        assert_eq!(plan_v["post_match_json"]["side"], json!(1));
+        assert_eq!(plan_v["post_match_json"]["turn"], json!(1));
+        assert_eq!(plan_v["post_match_json"]["phase"], json!("generaling"));
+
+        let srch = handle(
+            "/search",
+            &HashMap::from([("id".to_string(), pid.to_string())]),
+        )
+        .expect("/search on gen_plan ok");
+        assert_eq!(srch["root"], json!(0));
+        assert!(!srch["stage1_steps"].as_array().unwrap().is_empty());
+        assert!(srch["stage1_gen_v"].as_f64().is_some());
+        let t1_root = handle(
+            "/t1",
+            &HashMap::from([
+                ("id".to_string(), pid.to_string()),
+                ("t".to_string(), "0".to_string()),
+            ]),
+        )
+        .expect("/t1 on gen_plan Stage-2 tree ok");
+        assert!(t1_root["n"].as_u64().unwrap() >= 1);
+    }
+
+    #[test]
+    fn serve_one_supports_options_cors_post_json_chunked_and_get() {
+        let _guard = TEST_GEN_SEAT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let send_raw = |req: &str| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let jh = thread_spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                serve_one(stream);
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.write_all(req.as_bytes()).unwrap();
+            client.flush().unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            jh.join().unwrap();
+            resp
+        };
+
+        // 1. OPTIONS CORS preflight
+        let opt_resp = send_raw(
+            "OPTIONS /latapi/gen_move HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:5173\r\n\r\n",
+        );
+        assert!(opt_resp.starts_with("HTTP/1.1 204 No Content\r\n"), "{opt_resp}");
+        assert!(opt_resp.contains("Access-Control-Allow-Origin: *"));
+        assert!(opt_resp.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS"));
+        assert!(opt_resp.contains("Access-Control-Allow-Headers: Content-Type"));
+
+        // 2. POST application/json with Content-Length
+        let body = r#"{"generaling":true,"quick":true,"even_bid":false,"bid":-5,"seed":555}"#;
+        let post_req = format!(
+            "POST /latapi/new HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let post_resp = send_raw(&post_req);
+        assert!(post_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{post_resp}");
+        assert!(post_resp.contains("Access-Control-Allow-Origin: *"));
+        let (_, json_str) = post_resp.split_once("\r\n\r\n").unwrap();
+        let parsed: Value = json_from_str(json_str).unwrap();
+        assert_eq!(parsed["generaling"], json!(true));
+        let tok = parsed["match_state"].as_str().unwrap().to_string();
+
+        // 3. POST with Transfer-Encoding: chunked
+        let move_body = json!({ "match_state": tok, "move": "march" }).to_string();
+        let chunked_req = format!(
+            "POST /latapi/gen_move HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            move_body.len(),
+            move_body
+        );
+        let chunked_resp = send_raw(&chunked_req);
+        assert!(chunked_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{chunked_resp}");
+        let (_, chunked_json) = chunked_resp.split_once("\r\n\r\n").unwrap();
+        let moved: Value = json_from_str(chunked_json).unwrap();
+        assert_eq!(moved["step_result"]["move"], json!("march"));
+
+        // 4. GET backwards-compatibility
+        let get_resp = send_raw("GET /latapi/last HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(get_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{get_resp}");
+        assert!(get_resp.contains("Access-Control-Allow-Origin: *"));
     }
 }
 
@@ -4879,6 +6861,8 @@ mod exile_tests {
             det_chosen: None,
             det_value: None,
             det_candidates: None,
+            stage1_steps: None,
+            stage1_gen_v: None,
             refuted_dead: Mutex::new(HashMap::new()),
         };
         let plan = plan_json_with_eval(&search, None).expect("plan_json_with_eval");
@@ -4935,6 +6919,8 @@ mod exile_tests {
             det_chosen: None,
             det_value: None,
             det_candidates: None,
+            stage1_steps: None,
+            stage1_gen_v: None,
             refuted_dead: Mutex::new(HashMap::new()),
         };
         let plan2 = plan_json_with_eval(&search_kill, None).expect("necro-kill fallback plan");

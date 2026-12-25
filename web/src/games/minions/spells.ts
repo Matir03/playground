@@ -402,7 +402,7 @@ export interface SpellStateJson {
   discard_total: number;
   my_passed_counts: number[];
   pub_passed_cnt: [number, number];
-  spell_offer: [SpellOfferItemJson, SpellOfferItemJson] | null;
+  spell_offer: SpellOfferItemJson[] | null;
   offer_pending: boolean;
   offer_must_pick: boolean;
   terrains: TerrainJson[];
@@ -493,6 +493,9 @@ export interface NetCapabilities {
   full46_capable: boolean;
   dur21: boolean;
   flags8: boolean;
+  t1_split_global?: boolean;
+  has_gen_core?: boolean;
+  has_board_ebm?: boolean;
 }
 
 /** Merge authoritative backend spell catalog into the runtime lookup table. */

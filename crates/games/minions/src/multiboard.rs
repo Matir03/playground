@@ -5,18 +5,28 @@
 
 use std::sync::Arc;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, ensure, Result};
+use playground_core::Game;
 use serde::{Deserialize, Serialize};
+use serde_json::{from_slice as json_from_slice, to_vec as json_to_vec};
+use zstd::stream::{decode_all as zstd_decode_all, encode_all as zstd_encode_all};
 
-use crate::game::{net_worth, BoardStepDelta, MinionsMove, MinionsState};
+use crate::game::{net_worth, BoardStepDelta, Minions, MinionsMove, MinionsState};
 use crate::spells::{
     draw_weighted_from_counts, full_deck_counts, multiset_total, DeckMode, OfferPool,
     PerTeamSide1Deck, SpellId, MAX_OFFER, NUM_SPELLS,
 };
-use crate::techline::{GeneralingMove, TechlineConfig, TechlineState};
+use crate::techline::{
+    GeneralingMove, GeneralingStepResult, SpecialTech, TechSlot, TechlineConfig, TechlineState,
+};
+use crate::tree_save::{hex, unhex};
+use crate::units::Unit;
 
 /// Maximum number of simultaneous boards supported in a match.
 pub const B_MAX: usize = 5;
+
+/// Wire prefix for stateless zstd+hex serialized [`MatchState`] UI tokens.
+pub const MATCH_TOKEN_PREFIX: &str = "m1:";
 
 /// High-level phase within a turn of [`MatchState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -500,7 +510,8 @@ impl MatchState {
         )
     }
 
-    /// Apply one [`GeneralingMove`] during `TurnPhase::Generaling`.
+    /// Apply one [`GeneralingMove`] during `TurnPhase::Generaling` and return the detailed
+    /// [`GeneralingStepResult`] (costs, refunds, completion, spell reveal triggers).
     ///
     /// Transitions:
     /// - `BuyExtraCredit` (when spells active & `extra_credit_draws_spell`) ->
@@ -508,7 +519,10 @@ impl MatchState {
     /// - `ActivateMetamagic` (when spells active) ->
     ///   `TurnPhase::SpellRevealChance` (`PendingSpellReveal::MetamagicHands { next_board: 0 }`).
     /// - `EndGeneraling` -> `TurnPhase::BoardPlay`.
-    pub fn apply_generaling_move(&mut self, mv: GeneralingMove) -> Result<()> {
+    pub fn apply_generaling_move_detailed(
+        &mut self,
+        mv: GeneralingMove,
+    ) -> Result<GeneralingStepResult> {
         if self.winner != 0 {
             bail!("match already finished (winner = {})", self.winner);
         }
@@ -540,7 +554,12 @@ impl MatchState {
             self.phase = TurnPhase::BoardPlay;
             self.sync_boards_public_view();
         }
-        Ok(())
+        Ok(step)
+    }
+
+    /// Apply one [`GeneralingMove`] during `TurnPhase::Generaling`.
+    pub fn apply_generaling_move(&mut self, mv: GeneralingMove) -> Result<()> {
+        self.apply_generaling_move_detailed(mv).map(|_| ())
     }
 
     /// Deterministically resolve the next single card draw in [`TurnPhase::SpellRevealChance`]
@@ -1005,6 +1024,294 @@ impl MatchState {
             }
         }
         pool.check_conservation(side, &hands[..self.num_boards as usize], side == self.side)
+    }
+
+    /// Encode this `MatchState` into a stateless `"m1:<hex(zstd(json))>"` UI token.
+    pub fn encode_match_token(&self) -> Result<String> {
+        let ser = MatchStateSer::from_match_state(self);
+        let raw = json_to_vec(&ser)?;
+        let compressed = zstd_encode_all(raw.as_slice(), 3)?;
+        Ok(format!("{MATCH_TOKEN_PREFIX}{}", hex(&compressed)))
+    }
+
+    /// Decode a stateless `"m1:<hex(zstd(json))>"` UI token back into a lossless [`MatchState`].
+    pub fn decode_match_token(tok: &str) -> Result<Self> {
+        let trimmed = tok.trim();
+        let body = trimmed.strip_prefix(MATCH_TOKEN_PREFIX).ok_or_else(|| {
+            anyhow!("match_state token must start with '{MATCH_TOKEN_PREFIX}'")
+        })?;
+        let compressed = unhex(body)?;
+        let raw = zstd_decode_all(compressed.as_slice())?;
+        let ser: MatchStateSer = json_from_slice(&raw)?;
+        ser.into_match_state()
+    }
+
+    /// Human-readable title-cased name for one techline slot (`"Skeleton"`, `"Copycat"`, etc.).
+    pub fn tech_slot_display_name(&self, slot: TechSlot) -> String {
+        match slot {
+            TechSlot::Unit(u) => {
+                let raw = self
+                    .boards[0]
+                    .as_ref()
+                    .map(|b| b.buyable_stats(Unit(u)).name)
+                    .unwrap_or("unit");
+                title_case_word(raw)
+            }
+            TechSlot::Special(sp) => match sp {
+                SpecialTech::Copycat => "Copycat".to_string(),
+                SpecialTech::Metamagic => "Metamagic".to_string(),
+                SpecialTech::Thaumaturgy => "Thaumaturgy".to_string(),
+            },
+        }
+    }
+
+    /// Human-readable label for a [`GeneralingMove`] in this match state.
+    pub fn format_generaling_move_label(&self, mv: GeneralingMove) -> String {
+        let cfg = self.techline_cfg.unwrap_or(TechlineConfig::LOCKED);
+        match mv {
+            GeneralingMove::March => {
+                if let Some(tl) = self.techline {
+                    let idx = tl.march_frontier[self.side as usize] as usize;
+                    if idx < tl.len as usize {
+                        let name = self.tech_slot_display_name(tl.order[idx]);
+                        return format!("March #{idx} {name}");
+                    }
+                }
+                "March".to_string()
+            }
+            GeneralingMove::Tech(idx_u8) => {
+                let idx = idx_u8 as usize;
+                let (name, refund) = if let Some(tl) = self.techline {
+                    let n = if idx < tl.len as usize {
+                        self.tech_slot_display_name(tl.order[idx])
+                    } else {
+                        "Slot".to_string()
+                    };
+                    let r = if tl.must_complete_count > 0 {
+                        0
+                    } else {
+                        cfg.completion_refund(self.num_boards)
+                    };
+                    (n, r)
+                } else {
+                    ("Slot".to_string(), 0)
+                };
+                if refund > 0 {
+                    format!("Tech #{idx} {name} (+${refund})")
+                } else {
+                    format!("Tech #{idx} {name}")
+                }
+            }
+            GeneralingMove::BuyExtraCredit => {
+                let discounted = self.techline.is_some_and(|tl| {
+                    tl.buy_extra_credit_eligibility(
+                        cfg,
+                        self.side,
+                        self.num_boards,
+                        self.m_eff_rem,
+                        self.can_draw_extra_credit_spell(),
+                    )
+                    .1
+                });
+                let cost = if discounted {
+                    cfg.discounted_credit_cost(self.num_boards)
+                } else {
+                    cfg.extra_credit_cost(self.num_boards)
+                };
+                if cfg.extra_credit_draws_spell && self.spell_pool.is_some() {
+                    format!("Buy Extra Credit (${cost}, +1 offer)")
+                } else {
+                    format!("Buy Extra Credit (${cost})")
+                }
+            }
+            GeneralingMove::ActivateMetamagic => "Activate Metamagic (+1 spell)".to_string(),
+            GeneralingMove::ActivateThaumaturgy => {
+                let pen = cfg.thaumaturgy_penalty_for_board();
+                format!("Activate Thaumaturgy (-${pen} opp EOT)")
+            }
+            GeneralingMove::EndGeneraling => "End Generaling".to_string(),
+        }
+    }
+}
+
+fn title_case_word(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = first.to_uppercase().to_string();
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+/// Serializable representation of [`TeamSpellPool`] for cross-gen generaling carryover and
+/// stateless UI tokens.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TeamSpellPoolSer {
+    pub active_mask: u64,
+    pub deck_seed: [u64; 2],
+    pub deck_counts: [Vec<u8>; 2],
+    pub pub_spent: [Vec<u8>; 2],
+    pub passed: [Vec<u8>; 2],
+    pub pub_passed_cnt: [u8; 2],
+    pub offer_cards: Vec<u8>,
+}
+
+impl TeamSpellPoolSer {
+    pub fn from_pool(pool: &TeamSpellPool) -> Self {
+        let offer_cards = pool
+            .offer_row
+            .as_slice()
+            .iter()
+            .map(|&s| s as u8)
+            .collect();
+        Self {
+            active_mask: pool.active_mask,
+            deck_seed: pool.deck_seed,
+            deck_counts: [pool.deck_counts[0].to_vec(), pool.deck_counts[1].to_vec()],
+            pub_spent: [pool.pub_spent[0].to_vec(), pool.pub_spent[1].to_vec()],
+            passed: [pool.passed[0].to_vec(), pool.passed[1].to_vec()],
+            pub_passed_cnt: pool.pub_passed_cnt,
+            offer_cards,
+        }
+    }
+
+    pub fn to_pool(&self) -> Result<TeamSpellPool> {
+        let mut deck_counts = [[0u8; NUM_SPELLS]; 2];
+        let mut pub_spent = [[0u8; NUM_SPELLS]; 2];
+        let mut passed = [[0u8; NUM_SPELLS]; 2];
+        for s in 0..2 {
+            ensure!(
+                self.deck_counts[s].len() == NUM_SPELLS
+                    && self.pub_spent[s].len() == NUM_SPELLS
+                    && self.passed[s].len() == NUM_SPELLS,
+                "gen carryover: TeamSpellPool multiset length mismatch (expected {NUM_SPELLS})"
+            );
+            deck_counts[s].copy_from_slice(&self.deck_counts[s]);
+            pub_spent[s].copy_from_slice(&self.pub_spent[s]);
+            passed[s].copy_from_slice(&self.passed[s]);
+        }
+        ensure!(
+            self.offer_cards.len() <= MAX_OFFER,
+            "gen carryover: offer_row len {} > MAX_OFFER ({MAX_OFFER})",
+            self.offer_cards.len()
+        );
+        let mut cards = Vec::with_capacity(self.offer_cards.len());
+        for &raw in &self.offer_cards {
+            let sid = SpellId::from_u8(raw)
+                .ok_or_else(|| anyhow!("gen carryover: invalid SpellId byte {raw}"))?;
+            cards.push(sid);
+        }
+        Ok(TeamSpellPool {
+            active_mask: self.active_mask,
+            deck_seed: self.deck_seed,
+            deck_counts,
+            pub_spent,
+            passed,
+            pub_passed_cnt: self.pub_passed_cnt,
+            offer_row: OfferPool::from_slice(&cards),
+        })
+    }
+}
+
+/// Serializable representation of [`MatchState`] preserving every board (`Minions::encode_state`),
+/// techline, money pool, scores, doom baseline, and per-team spell pool losslessly.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MatchStateSer {
+    pub num_boards: u8,
+    pub boards: Vec<Vec<u8>>,
+    pub techline_cfg: Option<TechlineConfig>,
+    pub techline: Option<TechlineState>,
+    pub money: [u16; 2],
+    pub scores: [u8; 2],
+    pub points_to_win: u8,
+    pub turn: u16,
+    pub turn_cap: u16,
+    pub side: u8,
+    pub phase: TurnPhase,
+    pub pending_reveal: PendingSpellReveal,
+    pub winner: u8,
+    pub spell_pool: Option<TeamSpellPoolSer>,
+    pub r_doom_board: [u16; B_MAX],
+    pub r_doom_total: u16,
+    pub m_eff_rem: u16,
+}
+
+impl MatchStateSer {
+    pub fn from_match_state(ms: &MatchState) -> Self {
+        let nb = usize::from(ms.num_boards).min(B_MAX);
+        let mut boards = Vec::with_capacity(nb);
+        for b in &ms.boards[..nb] {
+            if let Some(ref st) = b {
+                boards.push(Minions::encode_state(st));
+            }
+        }
+        Self {
+            num_boards: ms.num_boards,
+            boards,
+            techline_cfg: ms.techline_cfg,
+            techline: ms.techline,
+            money: ms.money,
+            scores: ms.scores,
+            points_to_win: ms.points_to_win,
+            turn: ms.turn,
+            turn_cap: ms.turn_cap,
+            side: ms.side,
+            phase: ms.phase,
+            pending_reveal: ms.pending_reveal,
+            winner: ms.winner,
+            spell_pool: ms.spell_pool.as_ref().map(TeamSpellPoolSer::from_pool),
+            r_doom_board: ms.r_doom_board,
+            r_doom_total: ms.r_doom_total,
+            m_eff_rem: ms.m_eff_rem,
+        }
+    }
+
+    pub fn to_match_state(&self) -> Result<MatchState> {
+        let nb = usize::from(self.num_boards);
+        ensure!(
+            (1..=B_MAX).contains(&nb) && self.boards.len() == nb,
+            "gen carryover: invalid num_boards={} / boards.len()={}",
+            self.num_boards,
+            self.boards.len()
+        );
+        ensure!(
+            self.side <= 1 && self.winner <= 2 && self.points_to_win >= 1,
+            "gen carryover: invalid side/winner/p2w"
+        );
+        let mut boards: [Option<MinionsState>; B_MAX] = [None, None, None, None, None];
+        for (i, raw) in self.boards.iter().enumerate() {
+            boards[i] = Some(Minions::decode_state(raw)?);
+        }
+        let spell_pool = match &self.spell_pool {
+            Some(sp) => Some(sp.to_pool()?),
+            None => None,
+        };
+        Ok(MatchState {
+            num_boards: self.num_boards,
+            boards,
+            techline_cfg: self.techline_cfg,
+            techline: self.techline,
+            money: self.money,
+            scores: self.scores,
+            points_to_win: self.points_to_win,
+            turn: self.turn,
+            turn_cap: self.turn_cap,
+            side: self.side,
+            phase: self.phase,
+            pending_reveal: self.pending_reveal,
+            winner: self.winner,
+            spell_pool,
+            r_doom_board: self.r_doom_board,
+            r_doom_total: self.r_doom_total,
+            m_eff_rem: self.m_eff_rem,
+        })
+    }
+
+    pub fn into_match_state(self) -> Result<MatchState> {
+        self.to_match_state()
     }
 }
 
@@ -1562,5 +1869,68 @@ mod tests {
         assert!(prep.can_buy(1, Unit::SKELETON));
         // Original MatchState.boards[0] remains untouched.
         assert_eq!(ms.boards[0].as_ref().unwrap().avail[1], ZOMBIE_AVAIL_BIT);
+    }
+
+    #[test]
+    fn match_state_token_round_trip_preserves_full_state() {
+        let cfg = TechlineConfig::LOCKED;
+        let order = [
+            TechSlot::Unit(2),
+            TechSlot::Unit(3),
+            TechSlot::Special(SpecialTech::Copycat),
+            TechSlot::Special(SpecialTech::Metamagic),
+            TechSlot::Special(SpecialTech::Thaumaturgy),
+        ];
+        let tl = TechlineState::from_order(&order);
+        let b0 = make_spell_board(WAVE1_SPELL_MASK, 77);
+        let pool = TeamSpellPool::new(WAVE1_SPELL_MASK, [101, 202]);
+        let mut ms = MatchState::new(
+            vec![b0],
+            Some(cfg),
+            Some(tl),
+            [6, 9],
+            2,
+            240,
+            0,
+            Some(pool),
+        )
+        .unwrap();
+
+        let step_m = ms.apply_generaling_move_detailed(GeneralingMove::March).unwrap();
+        assert_eq!(step_m.cost_paid, 0);
+        let step_buy = ms
+            .apply_generaling_move_detailed(GeneralingMove::BuyExtraCredit)
+            .unwrap();
+        assert_eq!(step_buy.cost_paid, 5);
+        assert!(step_buy.triggers_extra_credit_spell_draw);
+        assert_eq!(ms.phase, TurnPhase::SpellRevealChance);
+        let drawn = ms.resolve_spell_reveal_random().unwrap();
+        assert_eq!(drawn.len(), 1);
+        assert_eq!(ms.phase, TurnPhase::Generaling);
+
+        let tok = ms.encode_match_token().unwrap();
+        assert!(tok.starts_with("m1:"));
+        let dec = MatchState::decode_match_token(&tok).unwrap();
+        assert_eq!(dec.num_boards, ms.num_boards);
+        assert_eq!(dec.money, ms.money);
+        assert_eq!(dec.scores, ms.scores);
+        assert_eq!(dec.points_to_win, ms.points_to_win);
+        assert_eq!(dec.turn, ms.turn);
+        assert_eq!(dec.turn_cap, ms.turn_cap);
+        assert_eq!(dec.side, ms.side);
+        assert_eq!(dec.phase, ms.phase);
+        assert_eq!(dec.pending_reveal, ms.pending_reveal);
+        assert_eq!(dec.winner, ms.winner);
+        assert_eq!(dec.techline, ms.techline);
+        assert_eq!(dec.techline_cfg, ms.techline_cfg);
+        assert_eq!(dec.spell_pool, ms.spell_pool);
+        assert_eq!(dec.r_doom_board, ms.r_doom_board);
+        assert_eq!(dec.r_doom_total, ms.r_doom_total);
+        assert_eq!(dec.m_eff_rem, ms.m_eff_rem);
+        assert_eq!(dec.boards[0].as_ref().unwrap().money, ms.boards[0].as_ref().unwrap().money);
+        assert_eq!(dec.boards[0].as_ref().unwrap().avail, ms.boards[0].as_ref().unwrap().avail);
+
+        assert!(MatchState::decode_match_token("bad_prefix:00").is_err());
+        assert!(MatchState::decode_match_token("m1:zzzz").is_err());
     }
 }

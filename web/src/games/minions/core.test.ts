@@ -78,6 +78,7 @@ import {
   terrainAllowsEffective,
   unitDefFor,
   SPELL_WIRE_VERSION_V2,
+  SPELL_WIRE_VERSION_V3,
   STATE_BYTES_10_V5,
   STATE_BYTES_10_V6,
   STATE_BYTES_10_V7,
@@ -132,6 +133,29 @@ import { diffPositions } from "./diff";
 import { marksOf, parseActions, parseTurnBreakdown, stripLabelSuffix, varCellOf } from "./turnLabels";
 import { BUYABLE, NECRO_CATALOG_WAVE3, SIDE_FILL, SIDE_NAME, UNITS, UNIT_BY_CH } from "./units";
 import { cellName, isBoundary, moveLabel, newHistory, push, pushAt } from "./history";
+import { classifyToken } from "./MoveList";
+import {
+  type MatchJson,
+  type TechSlotJson,
+  type TechlineJson,
+  applyColorAssignment,
+  countAvailSlots,
+  countTechedSlots,
+  defaultNewGameConfig,
+  formatGeneralingMoveToken,
+  formatGeneralingSummaryLabel,
+  isBoardPlayActive,
+  isGeneralingActive,
+  isGeneralingToken,
+  needsNecroPick,
+  normalizeBoardMvs,
+  randomizeSeatColors,
+  sanitizeNewGameConfig,
+  slotStatusForSide,
+  specialTechMeta,
+  stage1MoveLabel,
+  summarizeActiveSettings,
+} from "./generaling";
 import { BOARD_COLORS, computeCornerReinforcementsLayout } from "./TurnBoard";
 import { DEFAULT_N, N, CELLS, GRAVEYARDS_TO_WIN } from "./size";
 import {
@@ -4112,4 +4136,260 @@ test("Wave 43: turnLabels parses pick_spell <name> & <digit> and SpellPanel auto
   if (clickRes.kind === "execute") {
     assert.equal(clickRes.move.mv_hex, "0a1b20");
   }
+});
+
+test("Generaling helpers: Quick Game seat-color randomization & color assignment modes", () => {
+  const pair = ["human", "net"] as const;
+  assert.deepEqual(randomizeSeatColors(pair, () => 0.25), { seats: ["net", "human"], swapped: true });
+  assert.deepEqual(randomizeSeatColors(pair, () => 0.75), { seats: ["human", "net"], swapped: false });
+  assert.deepEqual(applyColorAssignment(pair, "keep", () => 0.1), { seats: ["human", "net"], swapped: false });
+  assert.deepEqual(applyColorAssignment(pair, "swap", () => 0.9), { seats: ["net", "human"], swapped: true });
+  assert.deepEqual(applyColorAssignment(["net", "solver"], "random", () => 0.49), {
+    seats: ["solver", "net"],
+    swapped: true,
+  });
+});
+
+test("Generaling helpers: 22-slot match_json contract, slot statuses, special techs & board_mvs normalization", () => {
+  const slots: TechSlotJson[] = Array.from({ length: 22 }, (_, idx) => {
+    const isSpecial = idx >= 19;
+    const special = idx === 19 ? "copycat" : idx === 20 ? "metamagic" : idx === 21 ? "thaumaturgy" : null;
+    return {
+      idx,
+      pile: idx % 2 === 0 ? "top" : "bottom",
+      kind: isSpecial ? "special" : "unit",
+      unit_id: isSpecial ? null : (idx % 5) + 1,
+      special,
+      name: special ?? `unit_${idx}`,
+      ch: special ? special[0].toUpperCase() : "S",
+      cost: isSpecial ? 0 : 3,
+      credits: [0, 0],
+      avail: [idx === 0 || idx === 1, idx === 0 || idx === 1],
+      teched: [idx === 0, idx === 1],
+      pending_unlock: [idx === 2, false],
+      can_tech: idx === 1,
+      is_march_next: [idx === 3, idx === 2],
+    };
+  });
+  const techline: TechlineJson = {
+    len: 22,
+    march_frontier: [3, 2],
+    avail_this_turn: [2, 2],
+    teched: [1, 2],
+    special_owned: [0, 0],
+    special_used_this_turn: 0,
+    thaumaturgy_active: [false, false],
+    free_credit_left: true,
+    extra_credits_bought: 0,
+    completions_this_turn: 0,
+    credits_left: 1,
+    must_complete_count: 0,
+    extra_credit_cost: 5,
+    discounted_credit_cost: 4,
+    completion_refund: 1,
+    slots,
+    legal_moves: [
+      { key: "march", kind: "march", label: "March #3 unit_3" },
+      { key: "tech:1", kind: "tech", idx: 1, label: "Tech #1 unit_1 (+$1)", refund: 1 },
+      { key: "buy_extra_credit", kind: "buy_extra_credit", cost: 5, discounted: false, draws_spell: true, label: "Buy Extra Credit ($5, +1 offer)" },
+      { key: "end_generaling", kind: "end_generaling", label: "End Generaling" },
+    ],
+  };
+  const match: MatchJson = {
+    num_boards: 1,
+    side: 0,
+    turn: 0,
+    turn_cap: 120,
+    phase: "generaling",
+    winner: 0,
+    terminal: false,
+    money: [0, 3],
+    scores: [0, 0],
+    points_to_win: 1,
+    r_doom_board: [0],
+    r_doom_total: 0,
+    m_eff_rem: 0,
+    alloc_budget: 0,
+    thaumaturgy_penalty: 0,
+    necro_pick_pending: [false, false],
+    techline,
+    spell_pool: {
+      active_mask: "0x3fffffffffff",
+      deck_remaining: [52, 54],
+      pub_spent_count: [0, 0],
+      pub_passed_count: [0, 0],
+      offer_row: [],
+    },
+  };
+
+  assert.equal(match.techline.slots.length, 22);
+  assert.equal(countTechedSlots(match.techline, 0), 1);
+  assert.equal(countTechedSlots(match.techline, 1), 1);
+  assert.equal(countAvailSlots(match.techline, 0), 2);
+  assert.equal(slotStatusForSide(slots[0], 0), "teched");
+  assert.equal(slotStatusForSide(slots[1], 0), "avail");
+  assert.equal(slotStatusForSide(slots[2], 0), "pending");
+  assert.equal(slotStatusForSide(slots[3], 0), "march_next");
+  assert.equal(slotStatusForSide(slots[10], 0), "locked");
+  assert.equal(isGeneralingActive(match), true);
+  assert.equal(isBoardPlayActive(match), false);
+  assert.equal(needsNecroPick(match), false);
+
+  const boardPhaseMatch: MatchJson = { ...match, phase: "board_play" };
+  assert.equal(isGeneralingActive(boardPhaseMatch), false);
+  assert.equal(isBoardPlayActive(boardPhaseMatch), true);
+
+  const necroPickMatch: MatchJson = { ...boardPhaseMatch, necro_pick_pending: [true, false] };
+  assert.equal(needsNecroPick(necroPickMatch), true);
+  assert.equal(isGeneralingActive(necroPickMatch), true);
+
+  assert.equal(specialTechMeta("copycat")?.short, "COPY");
+  assert.equal(specialTechMeta("metamagic")?.short, "META");
+  assert.equal(specialTechMeta("thaumaturgy")?.short, "THAU");
+  assert.deepEqual(normalizeBoardMvs("000102, 010203 ,"), ["000102", "010203"]);
+  assert.deepEqual(normalizeBoardMvs(["000102", "04"]), ["000102", "04"]);
+  assert.deepEqual(normalizeBoardMvs(null), []);
+  assert.equal(stage1MoveLabel({ Tech: 4 }), "Tech(4)");
+  assert.equal(stage1MoveLabel("march", "March #0 Skeleton"), "March #0 Skeleton");
+});
+
+test("Generaling MoveList token classification, turnLabels filtering, NewGameConfig & history metadata", () => {
+  assert.equal(formatGeneralingMoveToken("march"), "⚙March");
+  assert.equal(formatGeneralingMoveToken("tech:2"), "⚙Tech #2");
+  assert.equal(formatGeneralingMoveToken("buy_extra_credit", "Buy Extra Credit ($5)"), "⚙Buy Extra Credit ($5)");
+  assert.equal(isGeneralingToken("⚙March #0 Skeleton"), true);
+  assert.equal(isGeneralingToken("buy_extra_credit"), true);
+  assert.equal(isGeneralingToken("activate_thaumaturgy"), true);
+  assert.equal(isGeneralingToken("Zc2→d3"), false);
+
+  assert.equal(classifyToken("⚙March #0 Skeleton").bucket, "generaling");
+  assert.equal(classifyToken("⚙March #0 Skeleton").text, "March #0 Skeleton");
+  assert.equal(classifyToken("tech:4").bucket, "generaling");
+  assert.equal(classifyToken("activate_metamagic").bucket, "generaling");
+  assert.equal(classifyToken("✦shield@c2").bucket, "spells");
+  assert.equal(classifyToken("c2×d3").bucket, "combat");
+
+  const combined = formatGeneralingSummaryLabel(null, ["March #0 Skeleton", "Tech #1 Serpent", "end_generaling"], "Zc2→d3  +S");
+  assert.equal(combined, "⚙March #0 Skeleton  ⚙Tech #1 Serpent  Zc2→d3  +S");
+  const parsed = parseActions(combined, 10);
+  assert.deepEqual(parsed, [
+    { kind: "move", from: c10("c2"), to: c10("d3"), unit: "Z" },
+    { kind: "buy", unit: "S" },
+  ]);
+
+  const defCfg = defaultNewGameConfig({ canGeneraling: true, bidAvail: true });
+  assert.equal(defCfg.generaling, true);
+  assert.equal(defCfg.colorMode, "random");
+  assert.equal(defCfg.mapChoice, "random_water");
+  assert.equal(defCfg.spellsWave, 6);
+  assert.equal(defCfg.turnCap, 120);
+  assert.equal(defCfg.goldMode, "even");
+  const san = sanitizeNewGameConfig({ spellsWave: 999, colorMode: "swap", turnCap: 60 }, defCfg);
+  assert.equal(san.spellsWave, 6);
+  assert.equal(san.colorMode, "swap");
+  assert.equal(san.turnCap, 60);
+  assert.equal(
+    summarizeActiveSettings({ generaling: true, spellsWave: 6, pointsToWin: 2, turnCap: 120, goldLabel: "Even" }),
+    "Gen · W6 · 2pt · 120t · Even",
+  );
+
+  // History preserves HNodeMeta (`matchState`, `boardMvs`, `isGenStep`) and formats gen steps cleanly.
+  const b0 = initialBoard(10);
+  const st0 = { payload: encodeBoard(b0), outcome: 1, ply: 0, toMove: 1 } as never;
+  const h0 = newHistory(st0, { matchState: "m1:root", boardMvs: [], genLabels: [] });
+  assert.equal(h0.nodes.get(h0.root)?.matchState, "m1:root");
+  const h1 = push(h0, new TextEncoder().encode("gen:march"), st0, "move", "⚙March #0 Skeleton", {
+    matchState: "m1:after_march",
+    boardMvs: [],
+    genLabels: ["⚙March #0 Skeleton"],
+    isGenStep: true,
+  });
+  const n1 = h1.nodes.get(h1.current)!;
+  assert.equal(n1.matchState, "m1:after_march");
+  assert.equal(n1.isGenStep, true);
+  assert.equal(moveLabel(n1.move, n1, 10), "⚙March #0 Skeleton");
+});
+
+test("v8 SPELL_WIRE_VERSION_V3: PerTeamDeck, 1..4-card offers, perTeamSide1 round-trip & multi-card pick_spell", () => {
+  const base = initialBoard(10);
+  const makeV3Board = (offered: number[] | null, withSide1: boolean): DecodedBoard => {
+    const deck0 = new Uint8Array(NUM_SPELLS);
+    deck0[0] = 2;
+    deck0[27] = 3;
+    const spent0 = new Uint8Array(NUM_SPELLS);
+    spent0[11] = 1;
+    const deck1 = new Uint8Array(NUM_SPELLS);
+    deck1[44] = 2;
+    const spent1 = new Uint8Array(NUM_SPELLS);
+    spent1[0] = 1;
+    return {
+      ...base,
+      wireVersion: 8,
+      spellsEnabled: true,
+      spells: {
+        spellWireVersion: SPELL_WIRE_VERSION_V3,
+        offerMode: true,
+        deckMode: "per_team",
+        activeMask: WAVE6_SPELL_MASK,
+        spellsWave: 6,
+        deckSeed: 0x123456789abcdef0n,
+        mana: 2,
+        manaDebt: 0,
+        infMana: false,
+        manaDrains: [0, 1],
+        pubPassedCnt: [1, 2],
+        offered,
+        deckCounts: deck0,
+        hands: [new Uint8Array(NUM_SPELLS), new Uint8Array(NUM_SPELLS)],
+        pubSpent: spent0,
+        passed: [new Uint8Array(NUM_SPELLS), new Uint8Array(NUM_SPELLS)],
+        perTeamSide1: withSide1 ? { deckCounts: deck1, pubSpent: spent1 } : null,
+        unitDurs: new Map(),
+        dmgHi: new Map(),
+        terrains: [NO_CELL, NO_CELL, NO_CELL, NO_CELL],
+        terrainAt: new Array(100).fill(null),
+        terrainNecroJustPicked: [false, false],
+        blockades: new Map(),
+      },
+    };
+  };
+
+  // 1. 2-card offer + PerTeamDeck + perTeamSide1
+  const b2 = makeV3Board([27, 44], true);
+  const bytes2 = encodeBoard(b2);
+  const hex2 = bytesToHex(bytes2);
+  assert.equal(isValidStateHex(hex2), true);
+  const dec2 = decodeBoard(bytes2);
+  assert.equal(dec2.wireVersion, 8);
+  assert.equal(dec2.spells?.spellWireVersion, SPELL_WIRE_VERSION_V3);
+  assert.equal(dec2.spells?.deckMode, "per_team");
+  assert.deepEqual(dec2.spells?.offered, [27, 44]);
+  assert.equal(dec2.spells?.perTeamSide1?.deckCounts[44], 2);
+  assert.equal(dec2.spells?.perTeamSide1?.pubSpent[0], 1);
+  assert.equal(sameBoardIgnoringPly(hex2, bytesToHex(encodeBoard(dec2))), true);
+
+  // 2. 4-card offer (after BuyExtraCredit) + perTeamSide1
+  const b4 = makeV3Board([0, 27, 44, 11], true);
+  const bytes4 = encodeBoard(b4);
+  const hex4 = bytesToHex(bytes4);
+  assert.equal(isValidStateHex(hex4), true);
+  const dec4 = decodeBoard(bytes4);
+  assert.equal(dec4.spells?.spellWireVersion, SPELL_WIRE_VERSION_V3);
+  assert.deepEqual(dec4.spells?.offered, [0, 27, 44, 11]);
+  assert.equal(sameBoardIgnoringPly(hex2, hex4), false);
+
+  // parseTurnBreakdown resolves spell index 3 (`wild_card` = id 11) in a 4-card offer row!
+  const bd4 = parseTurnBreakdown("pick_spell wild_card", dec4, 10);
+  assert.deepEqual(bd4.spellPicks, [{ idx: 3, spell: "wild_card" }]);
+
+  // 3. 1-card offer ([27, 0xFE]) and null offer ([0xFF, 0xFF]) without perTeamSide1
+  const b1 = makeV3Board([27], false);
+  const dec1 = decodeBoard(encodeBoard(b1));
+  assert.deepEqual(dec1.spells?.offered, [27]);
+  assert.equal(dec1.spells?.perTeamSide1 ?? null, null);
+
+  const b0 = makeV3Board(null, false);
+  const dec0 = decodeBoard(encodeBoard(b0));
+  assert.equal(dec0.spells?.offered, null);
+  assert.equal(dec0.spells?.deckMode, "per_team");
 });

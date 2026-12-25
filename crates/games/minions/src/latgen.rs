@@ -99,14 +99,15 @@ use crate::lview::{
 use crate::map::{
     generate_random_map, pick_standard_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS, STANDARD_MAPS,
 };
-use crate::multiboard::{MatchState, PendingSpellReveal, TeamSpellPool, TurnPhase, B_MAX};
+pub use crate::multiboard::{MatchStateSer, TeamSpellPoolSer};
+use crate::multiboard::{MatchState, TeamSpellPool, B_MAX};
 use crate::sat::{
     clear_pareto_memo, clear_terrain_sat_caches, maybe_log_sat_cache_stats, sat_cache_stats,
     SAT_UNKNOWN,
 };
 use crate::spells::{
-    spell_mask_for_wave, splitmix64_next, OfferPool, SpellId, MAX_OFFER, MAX_SPELLS_WAVE,
-    NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS,
+    spell_mask_for_wave, splitmix64_next, MAX_SPELLS_WAVE, NUM_SPELLS, RDUR_CHANNELS,
+    RSPELL_CHANNELS,
 };
 use crate::steps::{
     exact_sat_fallback_count, finish_moves_fail_count, undec_reason_snapshot, Stage, StepState,
@@ -12837,170 +12838,6 @@ fn run_generaling_rooted_phase(
 /// Generaling cross-gen carryover binary magic (`MGCO` v1, zstd-compressed JSON header + raw blobs).
 pub const GEN_CARRYOVER_MAGIC: &[u8; 4] = b"MGCO";
 pub const GEN_CARRYOVER_VERSION: u32 = 1;
-
-/// Serializable representation of [`TeamSpellPool`] for cross-gen generaling carryover.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TeamSpellPoolSer {
-    pub active_mask: u64,
-    pub deck_seed: [u64; 2],
-    pub deck_counts: [Vec<u8>; 2],
-    pub pub_spent: [Vec<u8>; 2],
-    pub passed: [Vec<u8>; 2],
-    pub pub_passed_cnt: [u8; 2],
-    pub offer_cards: Vec<u8>,
-}
-
-impl TeamSpellPoolSer {
-    fn from_pool(pool: &TeamSpellPool) -> Self {
-        let offer_cards = pool
-            .offer_row
-            .as_slice()
-            .iter()
-            .map(|&s| s as u8)
-            .collect();
-        Self {
-            active_mask: pool.active_mask,
-            deck_seed: pool.deck_seed,
-            deck_counts: [pool.deck_counts[0].to_vec(), pool.deck_counts[1].to_vec()],
-            pub_spent: [pool.pub_spent[0].to_vec(), pool.pub_spent[1].to_vec()],
-            passed: [pool.passed[0].to_vec(), pool.passed[1].to_vec()],
-            pub_passed_cnt: pool.pub_passed_cnt,
-            offer_cards,
-        }
-    }
-
-    fn to_pool(&self) -> Result<TeamSpellPool> {
-        let mut deck_counts = [[0u8; NUM_SPELLS]; 2];
-        let mut pub_spent = [[0u8; NUM_SPELLS]; 2];
-        let mut passed = [[0u8; NUM_SPELLS]; 2];
-        for s in 0..2 {
-            ensure!(
-                self.deck_counts[s].len() == NUM_SPELLS
-                    && self.pub_spent[s].len() == NUM_SPELLS
-                    && self.passed[s].len() == NUM_SPELLS,
-                "gen carryover: TeamSpellPool multiset length mismatch (expected {NUM_SPELLS})"
-            );
-            deck_counts[s].copy_from_slice(&self.deck_counts[s]);
-            pub_spent[s].copy_from_slice(&self.pub_spent[s]);
-            passed[s].copy_from_slice(&self.passed[s]);
-        }
-        ensure!(
-            self.offer_cards.len() <= MAX_OFFER,
-            "gen carryover: offer_row len {} > MAX_OFFER ({MAX_OFFER})",
-            self.offer_cards.len()
-        );
-        let mut cards = Vec::with_capacity(self.offer_cards.len());
-        for &raw in &self.offer_cards {
-            let sid = SpellId::from_u8(raw)
-                .ok_or_else(|| anyhow!("gen carryover: invalid SpellId byte {raw}"))?;
-            cards.push(sid);
-        }
-        Ok(TeamSpellPool {
-            active_mask: self.active_mask,
-            deck_seed: self.deck_seed,
-            deck_counts,
-            pub_spent,
-            passed,
-            pub_passed_cnt: self.pub_passed_cnt,
-            offer_row: OfferPool::from_slice(&cards),
-        })
-    }
-}
-
-/// Serializable representation of [`MatchState`] preserving every board (`Minions::encode_state`),
-/// techline, money pool, scores, doom baseline, and per-team spell pool losslessly.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MatchStateSer {
-    pub num_boards: u8,
-    pub boards: Vec<Vec<u8>>,
-    pub techline_cfg: Option<TechlineConfig>,
-    pub techline: Option<TechlineState>,
-    pub money: [u16; 2],
-    pub scores: [u8; 2],
-    pub points_to_win: u8,
-    pub turn: u16,
-    pub turn_cap: u16,
-    pub side: u8,
-    pub phase: TurnPhase,
-    pub pending_reveal: PendingSpellReveal,
-    pub winner: u8,
-    pub spell_pool: Option<TeamSpellPoolSer>,
-    pub r_doom_board: [u16; B_MAX],
-    pub r_doom_total: u16,
-    pub m_eff_rem: u16,
-}
-
-impl MatchStateSer {
-    pub fn from_match_state(ms: &MatchState) -> Self {
-        let nb = usize::from(ms.num_boards).min(B_MAX);
-        let mut boards = Vec::with_capacity(nb);
-        for b in &ms.boards[..nb] {
-            if let Some(ref st) = b {
-                boards.push(Minions::encode_state(st));
-            }
-        }
-        Self {
-            num_boards: ms.num_boards,
-            boards,
-            techline_cfg: ms.techline_cfg,
-            techline: ms.techline,
-            money: ms.money,
-            scores: ms.scores,
-            points_to_win: ms.points_to_win,
-            turn: ms.turn,
-            turn_cap: ms.turn_cap,
-            side: ms.side,
-            phase: ms.phase,
-            pending_reveal: ms.pending_reveal,
-            winner: ms.winner,
-            spell_pool: ms.spell_pool.as_ref().map(TeamSpellPoolSer::from_pool),
-            r_doom_board: ms.r_doom_board,
-            r_doom_total: ms.r_doom_total,
-            m_eff_rem: ms.m_eff_rem,
-        }
-    }
-
-    pub fn to_match_state(&self) -> Result<MatchState> {
-        let nb = usize::from(self.num_boards);
-        ensure!(
-            (1..=B_MAX).contains(&nb) && self.boards.len() == nb,
-            "gen carryover: invalid num_boards={} / boards.len()={}",
-            self.num_boards,
-            self.boards.len()
-        );
-        ensure!(
-            self.side <= 1 && self.winner <= 2 && self.points_to_win >= 1,
-            "gen carryover: invalid side/winner/p2w"
-        );
-        let mut boards: [Option<MinionsState>; B_MAX] = [None, None, None, None, None];
-        for (i, raw) in self.boards.iter().enumerate() {
-            boards[i] = Some(Minions::decode_state(raw)?);
-        }
-        let spell_pool = match &self.spell_pool {
-            Some(sp) => Some(sp.to_pool()?),
-            None => None,
-        };
-        Ok(MatchState {
-            num_boards: self.num_boards,
-            boards,
-            techline_cfg: self.techline_cfg,
-            techline: self.techline,
-            money: self.money,
-            scores: self.scores,
-            points_to_win: self.points_to_win,
-            turn: self.turn,
-            turn_cap: self.turn_cap,
-            side: self.side,
-            phase: self.phase,
-            pending_reveal: self.pending_reveal,
-            winner: self.winner,
-            spell_pool,
-            r_doom_board: self.r_doom_board,
-            r_doom_total: self.r_doom_total,
-            m_eff_rem: self.m_eff_rem,
-        })
-    }
-}
 
 /// Lightweight outcome-patching metadata for one pending `MLG1` record in a carried-over game.
 #[derive(Clone, Debug, Serialize, Deserialize)]

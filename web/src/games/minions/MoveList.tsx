@@ -13,6 +13,7 @@
 
 import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { tryDecodeBoard } from "./boardModel";
+import { isGeneralingToken } from "./generaling";
 import { type HNode, type History, type TurnInfo, isBoundary, moveLabel, node, tipOf } from "./history";
 import { formatSpellName, spellMetaById } from "./spells";
 import { TurnBoard } from "./TurnBoard";
@@ -61,13 +62,13 @@ export interface MoveListProps {
 const MAIN_ACCENT = "var(--accent)";
 const VAR_ACCENT = "#a78bfa";
 
-type ActionBucketKey = "spells" | "combat" | "moves" | "shop" | "settle";
+export type ActionBucketKey = "generaling" | "spells" | "combat" | "moves" | "shop" | "settle";
 
-interface DisplayToken {
+export interface DisplayToken {
   raw: string;
   text: string;
   bucket: ActionBucketKey;
-  kind?: "cast" | "discard" | "terrain" | "pick" | "exile" | "other";
+  kind?: "cast" | "discard" | "terrain" | "pick" | "exile" | "generaling" | "other";
 }
 
 interface ActionGroup {
@@ -78,6 +79,7 @@ interface ActionGroup {
 }
 
 const GROUP_META: Record<ActionBucketKey, { glyph: string; label: string; color: string }> = {
+  generaling: { glyph: "⚙", label: "Generaling", color: "#fbbf24" },
   spells: { glyph: "✦", label: "Spells", color: "#c4b5fd" },
   moves: { glyph: "→", label: "Moves", color: "#93c5fd" },
   combat: { glyph: "⚔", label: "Combat", color: "#fca5a5" },
@@ -85,17 +87,22 @@ const GROUP_META: Record<ActionBucketKey, { glyph: string; label: string; color:
   settle: { glyph: "◆", label: "Settle & Picks", color: "#fde68a" },
 };
 
-const BUCKET_ORDER: readonly ActionBucketKey[] = ["spells", "moves", "combat", "shop", "settle"];
+const BUCKET_ORDER: readonly ActionBucketKey[] = ["generaling", "spells", "moves", "combat", "shop", "settle"];
 
 function prettySpellId(rawId: string): string {
   const slug = rawId.trim().toLowerCase();
   return formatSpellName(slug);
 }
 
-/** Resolve raw token text (including spell names & offered-spell picks from pre-move state)
+/** Resolve raw token text (including generaling, spell names & offered-spell picks from pre-move state)
  *  and classify it into its action-type bucket. */
-function classifyToken(raw: string, prevNode?: HNode | null): DisplayToken {
+export function classifyToken(raw: string, prevNode?: HNode | null): DisplayToken {
   const tok = raw.trim();
+  // Stage-1 Generaling actions (`⚙March #0 Skeleton`, `⚙Tech #2 Warg`, `march`, `tech:0`, `buy_extra_credit`, etc.)
+  if (isGeneralingToken(tok)) {
+    const clean = tok.startsWith("⚙") ? tok.slice(1).trim() : tok;
+    return { raw: tok, text: clean || tok, bucket: "generaling", kind: "generaling" };
+  }
   // Offered spell pick: `pick_spell 0`, `pick_spell 0 (shield)`, or `pick_spell shield` -> `+Shield`
   const pickSpell = /^pick_spell\s+(?:(\d+)(?:\s*\(([a-z_]+)\))?|([a-z_]+))$/i.exec(tok);
   if (pickSpell) {
@@ -204,6 +211,7 @@ function tokenStyleColor(tok: DisplayToken, here: boolean): string | undefined {
   if (here) {
     if (tok.kind === "discard") return "#fbcfe8";
     if (tok.kind === "terrain") return "#99f6e4";
+    if (tok.bucket === "generaling") return "#fef3c7";
     if (tok.bucket === "spells") return "#ede9fe";
     return "#fff";
   }
@@ -283,7 +291,7 @@ function blockTokens(hist: History, b: Block, done: boolean): { tokens: DisplayT
   const rawLabels: string[] = [];
   if (b.partial) tokens.push({ raw: "…", text: "…", bucket: "settle", kind: "other" });
   for (const n of b.nodes) {
-    if (n.kind === "move" && n.move?.[0] === 4) continue;
+    if (n.kind === "move" && !n.isGenStep && n.move?.[0] === 4) continue;
     const prevNode = n.parent !== null ? node(hist, n.parent) : null;
     const s = moveLabel(n.move, n);
     if (n.kind === "turn") {
@@ -292,6 +300,9 @@ function blockTokens(hist: History, b: Block, done: boolean): { tokens: DisplayT
         tokens.push(classifyToken(part, prevNode));
       }
     } else {
+      if (n.isGenStep && (s === "⚙End Gen" || s === "⚙End Generaling" || s.toLowerCase() === "end_generaling")) {
+        continue;
+      }
       rawLabels.push(s);
       tokens.push(classifyToken(s, prevNode));
     }

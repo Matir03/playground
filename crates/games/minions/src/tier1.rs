@@ -16835,6 +16835,9 @@ pub struct TwoStageConfig {
     pub top_l_rescore: usize,
     /// Use the concrete Greedy-Techline Baseline for Stage 1.
     pub greedy_techline: bool,
+    /// Stop after Stage 0 (`PickNecro`) + Stage 1 (Generaling) without running Stage 2 BoardPlay
+    /// (used by UI `/gen_analyze?stage1_only=1` during human Generaling).
+    pub stage1_only: bool,
     /// Self-play mode: enforces `>= 4` min visits per root generaling sibling + Boltzmann/epsilon
     /// played-move exploration with outcome masking.
     pub self_play: bool,
@@ -16883,6 +16886,7 @@ impl Default for TwoStageConfig {
             ebm_max_hops: 2,
             top_l_rescore: 4,
             greedy_techline: false,
+            stage1_only: false,
             self_play: false,
             gen_explore_temp: 0.05,
             gen_explore_eps: 0.05,
@@ -16961,16 +16965,44 @@ pub struct MlbdSample {
 /// `money` / `techline`).
 pub struct PickNecroTreeOut {
     pub board_idx: usize,
+    pub chosen_slot: u8,
     pub tree: Tier1,
     pub chosen_sink: u32,
     pub gctx_by_side: [[u8; MLGC_REC_BYTES]; 2],
     pub ctx_pair: [[f32; GEN_CTX_DIM]; 2],
 }
 
+/// Summary of one candidate move evaluated at a Stage-1 Generaling substep (for UI inspection).
+#[derive(Clone, Debug)]
+pub struct Stage1CandSummary {
+    pub mv: GeneralingMove,
+    pub label: String,
+    pub n: u32,
+    pub q: f32,
+    pub prior: f32,
+    pub chosen: bool,
+}
+
+/// Summary of one Stage-1 Generaling sub-commit step (for UI / LatticePanel display).
+#[derive(Clone, Debug)]
+pub struct Stage1StepSummary {
+    pub candidates: Vec<Stage1CandSummary>,
+    pub chosen: GeneralingMove,
+    pub chosen_label: String,
+    pub root_q: f32,
+    pub root_v_g1: f32,
+    pub root_n: u32,
+    pub revealed_cards: Vec<String>,
+}
+
 /// Complete output of one full turn played by [`Tier1::run_two_stage`].
 pub struct TwoStageTurnOut {
     pub generaling_moves: Vec<GeneralingMove>,
+    /// Per-substep Stage-1 Generaling search summaries (populated when `!cfg.self_play`).
+    pub stage1_steps: Vec<Stage1StepSummary>,
     pub deltas: Vec<BoardDelta>,
+    /// Realized Stage-2 `MinionsMove` action sequences for each board `0..num_boards`.
+    pub board_actions: Vec<Vec<MinionsMove>>,
     pub stage1_gen_v: f32,
     pub stage2_board_v: f32,
     pub explore_masked: bool,
@@ -19308,6 +19340,7 @@ pub(crate) struct Stage2SearchState {
     boards: Vec<Stage2BoardSearch>,
     cur_board: usize,
     generaling_moves: Vec<GeneralingMove>,
+    stage1_steps: Vec<Stage1StepSummary>,
     mlg1_samples: Vec<Mlg1Sample>,
     mlg2_samples: Vec<Mlg2Sample>,
     mlbd_samples: Vec<MlbdSample>,
@@ -19359,6 +19392,7 @@ impl Stage2SearchState {
     ) -> Result<TwoStageTurnOut> {
         let num_boards = self.num_boards;
         let mut deltas = Vec::with_capacity(num_boards);
+        let mut board_actions = Vec::with_capacity(num_boards);
         let mut board_t1_trees = Vec::with_capacity(num_boards);
         let mut board_chosen_sinks = Vec::with_capacity(num_boards);
         let mut board_decided_stopped = Vec::with_capacity(num_boards);
@@ -19410,7 +19444,7 @@ impl Stage2SearchState {
             );
 
             // Realize best legal child (strictly enforcing adjusted_spend_me <= m_eff_rem!)
-            let mut chosen_delta: Option<BoardDelta> = None;
+            let mut chosen_delta: Option<(Vec<MinionsMove>, BoardDelta)> = None;
             let mut chosen_sink = NONE;
             let mut candidates: Vec<u32> = Vec::new();
             if let Some(bc) = bs.t1.best_child() {
@@ -19441,7 +19475,7 @@ impl Stage2SearchState {
                     None
                 };
                 if let Some(spec) = spec_opt {
-                    if let Some((_, d)) = realize_sink_to_delta(
+                    if let Some((acts, d)) = realize_sink_to_delta(
                         &bs.board,
                         bs.alloc,
                         self.thaum_pen,
@@ -19449,26 +19483,28 @@ impl Stage2SearchState {
                         special.as_ref(),
                     ) {
                         if d.adjusted_spend_me <= state.m_eff_rem {
-                            chosen_delta = Some(d);
+                            chosen_delta = Some((acts, d));
                             chosen_sink = sink_id;
                             break;
                         }
                     }
                 }
             }
-            let delta0 = match chosen_delta {
-                Some(d) => d,
+            let (acts0, delta0) = match chosen_delta {
+                Some(pair) => pair,
                 None => {
                     let need_doom = state.m_eff_rem < r_doom0;
                     let fb_acts = fallback_pass_actions(&bs.board, bs.alloc, 0, need_doom);
-                    BoardDelta::from(bs.board.step_board_for_match(
+                    let d = BoardDelta::from(bs.board.step_board_for_match(
                         bs.alloc,
                         &fb_acts,
                         self.thaum_pen,
-                    )?)
+                    )?);
+                    (fb_acts, d)
                 }
             };
             deltas.push(delta0);
+            board_actions.push(acts0);
             board_chosen_sinks.push(chosen_sink);
             board_t1_trees.push(bs.t1);
         } else {
@@ -19476,7 +19512,8 @@ impl Stage2SearchState {
                 .spell_pool
                 .as_ref()
                 .map_or(0usize, |p| p.offer_row.len());
-            let mut per_board_opts: Vec<Vec<(BoardDelta, f32)>> = vec![Vec::new(); num_boards];
+            let mut per_board_opts: Vec<Vec<(Vec<MinionsMove>, BoardDelta, f32)>> =
+                vec![Vec::new(); num_boards];
             let mut sum_board_v = 0.0f32;
             for mut bs in self.boards.into_iter() {
                 let b = bs.board_idx;
@@ -19519,14 +19556,14 @@ impl Stage2SearchState {
                         None
                     };
                     if let Some(spec) = spec_opt {
-                        if let Some((_, d)) = realize_sink_to_delta(
+                        if let Some((acts, d)) = realize_sink_to_delta(
                             &bs.board,
                             bs.alloc,
                             self.thaum_pen,
                             &spec,
                             special.as_ref(),
                         ) {
-                            per_board_opts[b].push((d, q_p.clamp(0.01, 0.99)));
+                            per_board_opts[b].push((acts, d, q_p.clamp(0.01, 0.99)));
                         }
                     }
                     if per_board_opts[b].len() >= 6 {
@@ -19546,7 +19583,7 @@ impl Stage2SearchState {
                             bs.board
                                 .step_board_for_match(bs.alloc, &fb_acts, self.thaum_pen)
                         {
-                            per_board_opts[b].push((BoardDelta::from(sd), 0.45));
+                            per_board_opts[b].push((fb_acts, BoardDelta::from(sd), 0.45));
                         }
                     }
                 } else {
@@ -19560,7 +19597,7 @@ impl Stage2SearchState {
                         bs.board
                             .step_board_for_match(bs.alloc, &fb_acts, self.thaum_pen)
                     {
-                        per_board_opts[b].push((BoardDelta::from(sd), 0.45));
+                        per_board_opts[b].push((fb_acts, BoardDelta::from(sd), 0.45));
                     }
                 }
                 let best_sink = bs
@@ -19576,7 +19613,7 @@ impl Stage2SearchState {
             let mut match_scores = [[None; MAX_OFFER]; B_MAX];
             let mut no_pick = [None; B_MAX];
             for b in 0..num_boards {
-                for (d, q) in &per_board_opts[b] {
+                for (_, d, q) in &per_board_opts[b] {
                     match d.offer_pick_slot {
                         Some(slot) if (slot as usize) < offer_len => {
                             let cur = match_scores[b][slot as usize].unwrap_or(f64::NEG_INFINITY);
@@ -19605,7 +19642,7 @@ impl Stage2SearchState {
             let mut per_board_cands: Vec<Vec<EbmCandidate>> = vec![Vec::new(); num_boards];
             if matching.feasible {
                 for b in 0..num_boards {
-                    for (oi, (d, q)) in per_board_opts[b].iter().enumerate() {
+                    for (oi, (_, d, q)) in per_board_opts[b].iter().enumerate() {
                         if d.offer_pick_slot != matching.slot[b] {
                             continue;
                         }
@@ -19674,7 +19711,8 @@ impl Stage2SearchState {
             if let Some(ja) = chosen_joint {
                 for b in 0..num_boards {
                     let oi = filtered_idx[b][ja.cand_idx[b] as usize];
-                    deltas.push(per_board_opts[b][oi].0.clone());
+                    board_actions.push(per_board_opts[b][oi].0.clone());
+                    deltas.push(per_board_opts[b][oi].1.clone());
                 }
             } else {
                 // Guaranteed legal disjoint fallback across all B boards
@@ -19694,6 +19732,7 @@ impl Stage2SearchState {
                     if let Some(slot) = d.offer_pick_slot {
                         used_offer_mask |= 1u32 << (slot as u32);
                     }
+                    board_actions.push(fb_acts);
                     deltas.push(d);
                 }
             }
@@ -19708,7 +19747,9 @@ impl Stage2SearchState {
 
         Ok(TwoStageTurnOut {
             generaling_moves: self.generaling_moves,
+            stage1_steps: self.stage1_steps,
             deltas,
+            board_actions,
             stage1_gen_v: if self.stage1_ran {
                 self.stage1_gen_v
             } else {
@@ -19790,6 +19831,7 @@ impl Tier1 {
         let num_boards = (state.num_boards as usize).clamp(1, B_MAX);
 
         let mut generaling_moves = Vec::new();
+        let mut stage1_steps: Vec<Stage1StepSummary> = Vec::new();
         let mut mlg1_samples = Vec::new();
         let mut mlg2_samples = Vec::new();
         let mlbd_samples = Vec::new();
@@ -19904,6 +19946,7 @@ impl Tier1 {
                 }
                 pick_necro_trees.push(PickNecroTreeOut {
                     board_idx: b,
+                    chosen_slot: slot,
                     tree: t1_pn,
                     chosen_sink,
                     gctx_by_side: pn_gctx_by_side,
@@ -19941,10 +19984,37 @@ impl Tier1 {
                 let Some(mv) = select_greedy_techline_move(state) else {
                     break;
                 };
+                let chosen_label = if !cfg.self_play {
+                    state.format_generaling_move_label(mv)
+                } else {
+                    String::new()
+                };
                 generaling_moves.push(mv);
                 state.apply_generaling_move(mv)?;
+                let mut revealed_cards = Vec::new();
                 if state.phase == TurnPhase::SpellRevealChance {
-                    let _ = state.resolve_spell_reveal_random()?;
+                    let cards = state.resolve_spell_reveal_random()?;
+                    if !cfg.self_play {
+                        revealed_cards = cards.iter().map(|c| c.meta().name.to_string()).collect();
+                    }
+                }
+                if !cfg.self_play {
+                    stage1_steps.push(Stage1StepSummary {
+                        candidates: vec![Stage1CandSummary {
+                            mv,
+                            label: chosen_label.clone(),
+                            n: 1,
+                            q: 0.5,
+                            prior: 1.0,
+                            chosen: true,
+                        }],
+                        chosen: mv,
+                        chosen_label,
+                        root_q: 0.5,
+                        root_v_g1: 0.5,
+                        root_n: 1,
+                        revealed_cards,
+                    });
                 }
                 continue;
             }
@@ -19975,6 +20045,25 @@ impl Tier1 {
                     encode_tech_slots(&tl_pre, state.side, roster_pre),
                     encode_gen_scal(state, false, 0),
                 ));
+                if !cfg.self_play {
+                    let lbl = state.format_generaling_move_label(GeneralingMove::EndGeneraling);
+                    stage1_steps.push(Stage1StepSummary {
+                        candidates: vec![Stage1CandSummary {
+                            mv: GeneralingMove::EndGeneraling,
+                            label: lbl.clone(),
+                            n: 1,
+                            q: 0.5,
+                            prior: 1.0,
+                            chosen: true,
+                        }],
+                        chosen: GeneralingMove::EndGeneraling,
+                        chosen_label: lbl,
+                        root_q: 0.5,
+                        root_v_g1: 0.5,
+                        root_n: 1,
+                        revealed_cards: Vec::new(),
+                    });
+                }
                 generaling_moves.push(GeneralingMove::EndGeneraling);
                 state.apply_generaling_move(GeneralingMove::EndGeneraling)?;
                 break;
@@ -20662,14 +20751,58 @@ impl Tier1 {
             let chosen_mv = tree[chosen_cid]
                 .mv_from_parent
                 .unwrap_or(GeneralingMove::EndGeneraling);
+            let mut step_summary_opt = if !cfg.self_play {
+                let mut cands: Vec<Stage1CandSummary> = root_children
+                    .iter()
+                    .map(|&c| {
+                        let cn = &tree[c];
+                        let cmv = cn.mv_from_parent.unwrap_or(GeneralingMove::EndGeneraling);
+                        let q_val = if cn.n > 0 {
+                            cn.q() as f32
+                        } else {
+                            tree[0].v_g1
+                        };
+                        Stage1CandSummary {
+                            mv: cmv,
+                            label: state.format_generaling_move_label(cmv),
+                            n: cn.n,
+                            q: q_val,
+                            prior: cn.prior as f32,
+                            chosen: c == chosen_cid,
+                        }
+                    })
+                    .collect();
+                cands.sort_by(|a, b| {
+                    b.n.cmp(&a.n)
+                        .then_with(|| b.q.total_cmp(&a.q))
+                        .then_with(|| b.chosen.cmp(&a.chosen))
+                });
+                Some(Stage1StepSummary {
+                    candidates: cands,
+                    chosen: chosen_mv,
+                    chosen_label: state.format_generaling_move_label(chosen_mv),
+                    root_q: tree[0].multi_ply_q() as f32,
+                    root_v_g1: tree[0].v_g1,
+                    root_n: tree[0].n,
+                    revealed_cards: Vec::new(),
+                })
+            } else {
+                None
+            };
             generaling_moves.push(chosen_mv);
             state.apply_generaling_move(chosen_mv)?;
             if state.phase == TurnPhase::SpellRevealChance {
                 // Sample REAL own-deck reveal (zero opp-hand reweighting!) and invalidate Money
                 // Menu AND `cached_pools_by_side` (hand-size `rscal[44]`/`rscal[45]` changed).
-                let _ = state.resolve_spell_reveal_random()?;
+                let cards = state.resolve_spell_reveal_random()?;
+                if let Some(ref mut ss) = step_summary_opt {
+                    ss.revealed_cards = cards.iter().map(|c| c.meta().name.to_string()).collect();
+                }
                 cached_menus = None;
                 cached_pools_by_side = None;
+            }
+            if let Some(ss) = step_summary_opt {
+                stage1_steps.push(ss);
             }
         }
 
@@ -20678,10 +20811,12 @@ impl Tier1 {
         // =========================================================================
         // STAGE 2: Warm-Started Board Search (B = 1 single-board, B = 2..5 multi-board)
         // =========================================================================
-        if state.phase != TurnPhase::BoardPlay || state.winner != 0 {
+        if cfg.stage1_only || state.phase != TurnPhase::BoardPlay || state.winner != 0 {
             return Ok(Stage2TurnPrep::Done(TwoStageTurnOut {
                 generaling_moves,
+                stage1_steps,
                 deltas: Vec::new(),
+                board_actions: Vec::new(),
                 stage1_gen_v,
                 stage2_board_v: stage1_gen_v,
                 explore_masked,
@@ -20851,6 +20986,7 @@ impl Tier1 {
             boards,
             cur_board: 0,
             generaling_moves,
+            stage1_steps,
             mlg1_samples,
             mlg2_samples,
             mlbd_samples,

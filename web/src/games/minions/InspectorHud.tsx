@@ -1644,6 +1644,21 @@ const HOW_TO_USE_SECTIONS: ReadonlyArray<{
   items: ReadonlyArray<{ label: string; detail: string }>;
 }> = [
   {
+    title: "Starting games & Generaling",
+    items: [
+      {
+        label: "Quick Game & New Game…",
+        detail:
+          "Click Quick Game for an instant fully-randomized Generaling match (random water map, 22-slot shuffled techline, Wave-6 spells, even-bid, and 50/50 random Yellow/Blue colors between the two selected seats). Click New Game… to customize mode, players, map, spells wave, turn cap, points to win, opening bid, or seed.",
+      },
+      {
+        label: "Techline & Generaling phase",
+        detail:
+          "At the start of each turn in Generaling mode, use the 22-slot Techline bar above the board to March your frontier, Tech available units or special techs (Copycat, Metamagic, Thaumaturgy), Buy Extra Credit (+1 revealed spell offer), or click End Generaling → to enter Board Play. Hover any unit slot to inspect its stats.",
+      },
+    ],
+  },
+  {
     title: "Playing a turn",
     items: [
       {

@@ -28,6 +28,7 @@ import {
   pieceUnit,
   unitDefFor,
 } from "./boardModel";
+import { isGeneralingToken } from "./generaling";
 import { TERRAINS, formatSpellName, spellMetaById, spellMetaByName } from "./spells";
 import { FALLBACK_UNIT_CHARS, UNITS, UNIT_BY_CH, UNIT_BY_NAME } from "./units";
 
@@ -170,23 +171,42 @@ export function parseActions(labels?: string | string[], n: BoardSize = 7): Turn
     if (cells.length >= 2 && cells.every((c): c is number => c !== null)) out.push({ kind: "cycle", cells });
   };
   for (const raw of asList(labels)) {
-    const l = stripLabelSuffix(raw);
-    if (!l) continue;
+    const cleaned = stripLabelSuffix(raw);
+    if (!cleaned) continue;
+    // Double-space-separated segments allow Stage-1 Generaling tokens (`⚙March #0 Skeleton`)
+    // to sit alongside Stage-2 board tokens without confusing the board action parser.
+    const segments = cleaned.includes("  ") ? cleaned.split(/\s{2,}/) : [cleaned];
+    for (const seg of segments) {
+      const l = seg.trim();
+      if (!l || isGeneralingToken(l)) continue;
+      parseSingleLabel(l, cell, cycle, out);
+    }
+  }
+  return out;
+}
+
+function parseSingleLabel(
+  l: string,
+  cell: (s: string) => number | null,
+  cycle: (names: string[]) => void,
+  out: TurnAction[],
+): void {
+  {
     let x: RegExpExecArray | null;
     if ((x = RE_STEP_MOVE.exec(l))) {
       const [a, b] = [cell(x[2]), cell(x[3])];
       if (a !== null && b !== null) out.push({ kind: "move", from: a, to: b, unit: unitLetter(x[1]) });
-      continue;
+      return;
     }
     if ((x = RE_STEP_ATTACK.exec(l))) {
       const [a, b] = [cell(x[2]), cell(x[3])];
       if (a !== null && b !== null) out.push({ kind: "attack", from: a, to: b, ...(x[4] ? { dmg: Number(x[4]) } : null) });
-      continue;
+      return;
     }
     if ((x = RE_CAST3_DISPLAY.exec(l))) {
       const [a, b] = [cell(x[2]), cell(x[3])];
       if (a !== null && b !== null) out.push({ kind: "spell", spell: x[1], target: a, target2: b, terrain: terrainLabelFromArg(x[4]) });
-      continue;
+      return;
     }
     if ((x = RE_CAST2_DISPLAY.exec(l))) {
       const a = cell(x[2]);
@@ -198,20 +218,20 @@ export function parseActions(labels?: string | string[], n: BoardSize = 7): Turn
           if (b !== null) out.push({ kind: "spell", spell: x[1], target: a, target2: b });
         }
       }
-      continue;
+      return;
     }
     if ((x = RE_CAST_DISPLAY.exec(l))) {
       out.push({ kind: "spell", spell: x[1], target: x[2] ? cell(x[2]) : null });
-      continue;
+      return;
     }
     if ((x = RE_SPAWN_TERRAIN_DISPLAY.exec(l))) {
       const [u, d] = [cell(x[2]), cell(x[3])];
       if (u !== null && d !== null) out.push({ kind: "spawnTerrain", terrain: x[1], unit: u, dst: d });
-      continue;
+      return;
     }
     if ((x = RE_DISCARD_DISPLAY.exec(l))) {
       out.push({ kind: "discardSpell", spell: x[1] });
-      continue;
+      return;
     }
     if ((x = RE_PICK_SPELL_DISPLAY.exec(l))) {
       if (x[1] !== undefined) {
@@ -219,11 +239,11 @@ export function parseActions(labels?: string | string[], n: BoardSize = 7): Turn
       } else if (x[3] !== undefined) {
         out.push({ kind: "pickSpell", idx: -1, spell: x[3].toLowerCase() });
       }
-      continue;
+      return;
     }
     if ((x = RE_PICK_NECRO_DISPLAY.exec(l))) {
       out.push({ kind: "pickNecro", necro: x[1] });
-      continue;
+      return;
     }
     if ((x = RE_STEP_ONE.exec(l))) {
       const c = cell(x[3]);
@@ -232,31 +252,31 @@ export function parseActions(labels?: string | string[], n: BoardSize = 7): Turn
         if (x[1] === "hold") out.push({ kind: "hold", cell: c, unit });
         else out.push({ kind: "fate", fate: x[1] as "kill" | "unsummon" | "spare", cell: c, unit });
       }
-      continue;
+      return;
     }
     if ((x = RE_STEP_EXILE.exec(l))) {
       const c = cell(x[2]);
       if (c !== null) out.push({ kind: "exile", cell: c, unit: unitLetter(x[1]) });
-      continue;
+      return;
     }
     if ((x = RE_NO_SPAWN.exec(l))) {
       const c = cell(x[1]);
       if (c !== null) out.push({ kind: "noSpawn", cell: c });
-      continue;
+      return;
     }
     if ((x = RE_SPAWN_LONG.exec(l))) {
       const [c, u] = [cell(x[2]), unitLetter(x[1])];
       if (c !== null && u) out.push({ kind: "spawn", cell: c, unit: u });
-      continue;
+      return;
     }
     if ((x = RE_BUY_LONG.exec(l))) {
       const u = unitLetter(x[1]);
       if (u) out.push({ kind: "buy", unit: u });
-      continue;
+      return;
     }
     if ((x = RE_CYCLE_LONG.exec(l))) {
       cycle(x[1].trim().split(/\s+/));
-      continue;
+      return;
     }
     // Token form: pull out `(a0 b0 ...)` cycles in place without tearing `(n)` / `(terrain)`
     // suffixes off split-attack or CastSpell3 tokens, then split whitespace tokens.
@@ -270,6 +290,7 @@ export function parseActions(labels?: string | string[], n: BoardSize = 7): Turn
       const toks = part.split(/\s+/).filter(Boolean);
       for (let ti = 0; ti < toks.length; ti++) {
         const tok = toks[ti];
+        if (tok.startsWith("⚙")) continue;
         if (tok === "pass") {
           out.push({ kind: "pass" });
         } else if ((tok === "cast" || tok === "cast2" || tok === "cast3") && ti + 1 < toks.length) {
@@ -367,7 +388,6 @@ export function parseActions(labels?: string | string[], n: BoardSize = 7): Turn
       }
     }
   }
-  return out;
 }
 
 /** The actions of turn labels and commitment labels (see the module doc). */
@@ -847,8 +867,8 @@ export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBo
         if (idx < 0 && spell && board?.spells?.offered) {
           const meta = spellMetaByName(spell);
           if (meta) {
-            if (board.spells.offered[0] === meta.id) idx = 0;
-            else if (board.spells.offered[1] === meta.id) idx = 1;
+            const found = board.spells.offered.indexOf(meta.id);
+            if (found >= 0) idx = found;
           }
         } else if (idx >= 0 && !spell && board?.spells?.offered) {
           const oid = board.spells.offered[idx];

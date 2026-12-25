@@ -38,10 +38,10 @@ export type SpellCastSelection =
       target1: number | null;
       /** Second selected hex (for Terraform before choosing terrain kind). */
       target2: number | null;
-      /** When casting directly from the 1-of-2 offer, auto-prepend `PickSpell(autoPickIdx)` on execution. */
-      autoPickIdx?: 0 | 1;
-      /** Offered card slot (`0 | 1`) highlighted in the offer panel (distinct from `autoPickIdx` when `A == B`). */
-      autoPickSlot?: 0 | 1;
+      /** When casting directly from the spell offer row, auto-prepend `PickSpell(autoPickIdx)` on execution. */
+      autoPickIdx?: number;
+      /** Offered card slot (`0..7`) highlighted in the offer panel (distinct from `autoPickIdx` for duplicate cards). */
+      autoPickSlot?: number;
     }
   | {
       kind: "spawn_terrain";
@@ -50,8 +50,8 @@ export type SpellCastSelection =
       unitCell: number | null;
     };
 
-/** Post-pick legal moves previewed per offer index (`0 | 1`) for direct offered-card cast/discard. */
-export type OfferPreviewMoves = Partial<Record<0 | 1, readonly LegalMoveItem[]>>;
+/** Post-pick legal moves previewed per offer index (`0..7`) for direct offered-card cast/discard. */
+export type OfferPreviewMoves = Partial<Record<number, readonly LegalMoveItem[]>>;
 
 /** Select the authoritative legal move list for `selection` (current state vs post-pick preview). */
 export function legalMovesForSelection(
@@ -382,12 +382,13 @@ export function SpellPanel({
       deckTotal += decodedSp.deckCounts[id] ?? 0;
       discardTotal += decodedSp.pubSpent[id] ?? 0;
     }
-    const offer = decodedSp.offered
-      ? [
-          { id: decodedSp.offered[0], name: spellMetaById(decodedSp.offered[0])?.name ?? `spell_${decodedSp.offered[0]}` },
-          { id: decodedSp.offered[1], name: spellMetaById(decodedSp.offered[1])?.name ?? `spell_${decodedSp.offered[1]}` },
-        ]
-      : null;
+    const offer =
+      decodedSp.offered && decodedSp.offered.length > 0
+        ? decodedSp.offered.map((oid) => ({
+            id: oid,
+            name: spellMetaById(oid)?.name ?? `spell_${oid}`,
+          }))
+        : null;
     const terrains = decodedSp.terrains
       .map((cell, tid) =>
         cell !== 0xff
@@ -424,8 +425,12 @@ export function SpellPanel({
       discardTotal,
       discardCounts: Array.from(decodedSp.pubSpent),
       offer,
-      offerPending: !!offer,
-      offerMustPick: !!offer && offer[0].id !== offer[1].id && (board.phase === PHASE_SPAWN || board.spawnLocked),
+      offerPending: !!offer && offer.length > 0,
+      offerMustPick:
+        !!offer &&
+        offer.length >= 2 &&
+        offer.some((o) => o.id !== offer[0].id) &&
+        (board.phase === PHASE_SPAWN || board.spawnLocked),
       terrains,
       blockades,
     };
@@ -476,10 +481,13 @@ export function SpellPanel({
     else if (moves.length > 0) onExecuteMove(moves[0]);
   };
 
-  const offerPickMoveFor = (idx: 0 | 1, sameOffer = false): LegalMoveItem | undefined => {
+  const offerPickMoveFor = (slotIdx: number, canonIdx: number): LegalMoveItem | undefined => {
     if (necroPicks.length > 0) return undefined;
-    const effectiveIdx: 0 | 1 = sameOffer ? 0 : idx;
-    return offerPicks.find((m) => m.idx === effectiveIdx) ?? (sameOffer ? offerPicks[0] : undefined);
+    return (
+      offerPicks.find((m) => m.idx === slotIdx) ??
+      offerPicks.find((m) => m.idx === canonIdx) ??
+      (slotIdx === 0 || canonIdx === 0 ? offerPicks[0] : undefined)
+    );
   };
 
   const handleCardClick = (spellId: number, spellName: string) => {
@@ -502,8 +510,8 @@ export function SpellPanel({
   const handleOfferDirectCast = (
     spellId: number,
     spellName: string,
-    effectiveIdx: 0 | 1,
-    slotIdx: 0 | 1,
+    effectiveIdx: number,
+    slotIdx: number,
     pickMove: LegalMoveItem,
     castMoves: readonly LegalMoveItem[],
   ) => {
@@ -668,9 +676,10 @@ export function SpellPanel({
         </div>
       )}
 
-      {/* Playable-this-turn 1-of-2 Spell Offer Prompt */}
-      {view && view.offerPending && view.offer && (() => {
-        const sameOffer = view.offer[0].id === view.offer[1].id;
+      {/* Playable-this-turn 1-of-N Spell Offer Prompt */}
+      {view && view.offerPending && view.offer && view.offer.length > 0 && (() => {
+        const offerList = view.offer;
+        const allSame = offerList.every((o) => o.id === offerList[0].id);
         return (
           <div
             style={{
@@ -685,21 +694,21 @@ export function SpellPanel({
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.3rem" }}>
               <strong style={{ fontSize: "0.72rem", color: "#ddd6fe" }}>
-                {view.offerMustPick ? "Pick 1 of 2 Offered" : "Offered · Playable This Turn"}
+                {view.offerMustPick ? `Pick 1 of ${offerList.length} Offered` : `Offered (${offerList.length}) · Playable This Turn`}
               </strong>
               <span style={{ fontSize: "0.62rem", opacity: 0.72 }}>
-                {sameOffer ? "Identical pair" : "Pick, cast, or +1M"}
+                {allSame ? (offerList.length === 1 ? "Single offer" : "Identical cards") : "Pick, cast, or +1M"}
               </span>
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "0.26rem" }}>
-              {view.offer.map((item, idx) => {
-                const slotIdx = idx as 0 | 1;
-                const effectiveIdx: 0 | 1 = sameOffer ? 0 : slotIdx;
+              {offerList.map((item, slotIdx) => {
+                const canonIdx = offerList.findIndex((o) => o.id === item.id);
+                const effectiveIdx = canonIdx >= 0 ? canonIdx : slotIdx;
                 const meta = spellMetaById(item.id);
                 const catStyle = meta ? SPELL_CATEGORY_STYLE[meta.category] : null;
-                const pickMove = offerPickMoveFor(slotIdx, sameOffer);
+                const pickMove = offerPickMoveFor(slotIdx, effectiveIdx);
                 const canPick = canAct && !busy && necroPicks.length === 0 && !!pickMove;
-                const previewMoves = offerPreviewMoves?.[effectiveIdx];
+                const previewMoves = offerPreviewMoves?.[slotIdx] ?? offerPreviewMoves?.[effectiveIdx];
                 const castMoves = pickMove && previewMoves ? movesForSpell(previewMoves, item.id, item.name) : [];
                 const canDirectCast = canPick && castMoves.length > 0;
                 const previewDiscard =
@@ -727,7 +736,7 @@ export function SpellPanel({
                   : item.name;
                 return (
                   <div
-                    key={`${idx}-${item.id}`}
+                    key={`${slotIdx}-${item.id}`}
                     style={{
                       display: "flex",
                       flexDirection: "column",
@@ -883,7 +892,7 @@ export function SpellPanel({
                   onClick={() => {
                     const autoPick =
                       selection.kind === "spell" && selection.autoPickIdx != null
-                        ? offerPickMoveFor(selection.autoPickIdx, Boolean(view?.offer && view.offer[0].id === view.offer[1].id))
+                        ? offerPickMoveFor(selection.autoPickSlot ?? selection.autoPickIdx, selection.autoPickIdx)
                         : undefined;
                     onSelect(null);
                     if (autoPick) runMoveSeq([autoPick, mc.move]);

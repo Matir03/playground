@@ -35,6 +35,14 @@ import {
   unitDefFor,
 } from "./boardModel";
 import { diffPositions } from "./diff";
+import {
+  type GenPlanResponse,
+  type MatchJson,
+  type Stage1StepSummary,
+  isGeneralingActive,
+  postLatApi,
+  stage1MoveLabel,
+} from "./generaling";
 import { ErrorBoundary, TurnBreakdownCard } from "./InspectorHud";
 import type { NetCapabilities, SpellStateJson } from "./spells";
 import { TurnBoard } from "./TurnBoard";
@@ -79,6 +87,8 @@ interface Summary {
   spells_enabled?: boolean;
   spells_wave?: number;
   spells_det_k?: number;
+  stage1_steps?: Stage1StepSummary[] | null;
+  stage1_gen_v?: number | null;
   stats?: T1SearchStats | null;
   /** A saved deep search re-run (`/deep`): its position, and how its root compares with the saved tree. */
   deep?: {
@@ -220,8 +230,9 @@ interface LatNode {
   kids: LatKid[];
 }
 
-/** Human-readable display label & accent color for all classic + Full-46 T2 lattice stages. */
+/** Human-readable display label & accent color for all classic + Full-46 + Generaling T2/S1 stages. */
 const LATTICE_STAGE_META: Record<string, { label: string; color: string; bg: string; desc: string }> = {
+  generaling: { label: "Generaling", color: "#fbbf24", bg: "rgba(251,191,36,0.20)", desc: "Stage-1 Techline, march, credits & special-tech search" },
   pick_necro: { label: "Pick Necro", color: "#fde68a", bg: "rgba(250,204,21,0.18)", desc: "Choose unused advanced Necromancer on board reset" },
   fates: { label: "Fates", color: "#fca5a5", bg: "rgba(239,68,68,0.18)", desc: "Enemy combat fates (kill / unsummon / spare)" },
   moves: { label: "Moves", color: "#7dd3fc", bg: "rgba(56,189,248,0.18)", desc: "Combat & movement commitments" },
@@ -3029,6 +3040,14 @@ export interface LatticePanelProps {
   /** Current position on the board (`state` is canonical in `Board.tsx`; `board` is accepted as an alias). */
   state?: GameState | null;
   board?: GameState | null;
+  /** Stateless Generaling `MatchState` token (`m1:...`) when playing in Generaling mode. */
+  matchState?: string | null;
+  /** Canonical Generaling `MatchJson` for the current position. */
+  matchJson?: MatchJson | null;
+  /** Optional latest Stage-1 steps pushed directly from a Generaling AI turn (`/gen_plan`). */
+  externalStage1Steps?: Stage1StepSummary[] | null;
+  /** Optional search id pushed from `/gen_plan` so `LatticePanel` refreshes immediately. */
+  externalSearchId?: number | null;
   /** Analysis mode: search `state` automatically whenever it changes, instead of following the net's moves. */
   auto?: boolean;
   /** Optional deep-linked search ID from `?search=<id>` (falls back to `initialStateHex` if evicted). */
@@ -3063,6 +3082,10 @@ export const LatticePanel = memo(function LatticePanel(props: LatticePanelProps)
 function LatticePanelInner({
   state: stateProp,
   board: boardAlias,
+  matchState = null,
+  matchJson = null,
+  externalStage1Steps = null,
+  externalSearchId = null,
   auto = false,
   initialSearchId = null,
   initialStateHex = null,
@@ -3161,6 +3184,8 @@ function LatticePanelInner({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [summary, setSummary] = useState<Summary | null>(null);
+  const [localStage1Steps, setLocalStage1Steps] = useState<Stage1StepSummary[] | null>(null);
+  const [localStage1Meta, setLocalStage1Meta] = useState<{ genV: number | null; ms: number; stage1Only: boolean } | null>(null);
   const [t1Path, setT1Path] = useState<T1PathStep[]>([]);
   /** Immediate slider value (`null` = all visits). */
   const [sliderK, setSliderK] = useState<number | null>(null);
@@ -3205,6 +3230,8 @@ function LatticePanelInner({
       seenRef.current = { id: s.id, board: s.board, turn: s.turn };
       latOf.current = null;
       setSummary(s);
+      setLocalStage1Steps(s.stage1_steps ?? null);
+      setLocalStage1Meta(null);
       setT1Path(s.root == null ? [] : [{ t: 0, label: rootLabel }]);
       setLatPathState({ key: "", steps: EMPTY_LAT_STEPS });
       setLatState(null);
@@ -3421,6 +3448,24 @@ function LatticePanelInner({
   const hasVariantMismatch =
     serverBoardN !== null && liveBoardN !== null && serverBoardN !== liveBoardN;
 
+  // Sync immediately when a Generaling AI turn (`/gen_plan`) reports a new search id / Stage-1 steps.
+  useEffect(() => {
+    if (!follow || !externalSearchId || externalSearchId <= 0) return;
+    if (seenRef.current.id === externalSearchId) {
+      if (externalStage1Steps && externalStage1Steps.length > 0) {
+        setLocalStage1Steps(externalStage1Steps);
+      }
+      return;
+    }
+    const ac = new AbortController();
+    void openSearch(externalSearchId, ac.signal).then(() => {
+      if (!ac.signal.aborted && externalStage1Steps && externalStage1Steps.length > 0) {
+        setLocalStage1Steps((prev) => (prev && prev.length > 0 ? prev : externalStage1Steps));
+      }
+    });
+    return () => ac.abort();
+  }, [follow, externalSearchId, externalStage1Steps, openSearch]);
+
   const analyse = useCallback(async () => {
     if (!activeState || !liveHex) return;
     if (hasVariantMismatch) {
@@ -3435,8 +3480,46 @@ function LatticePanelInner({
     setBusy(true);
     setError(null);
     setFollow(false);
-    if (!auto) setAnalysedAt(liveHex);
+    const keyNow = matchState ?? liveHex;
+    if (!auto) setAnalysedAt(keyNow);
     try {
+      if (matchState) {
+        const stage1Only = isGeneralingActive(matchJson);
+        const res = await postLatApi<GenPlanResponse>(
+          "/gen_analyze",
+          {
+            match_state: matchState,
+            n1,
+            secs: mode === "time" ? secs : 0,
+            inflight,
+            stage1_only: stage1Only ? 1 : 0,
+            reveal: 0,
+          },
+          ac.signal,
+        );
+        if (ac.signal.aborted) return;
+        const steps = Array.isArray(res.stage1_steps) ? res.stage1_steps : [];
+        if (res.id > 0) {
+          const s = await api<Summary>(`/search?id=${res.id}`, ac.signal);
+          if (ac.signal.aborted) return;
+          applySummary(
+            {
+              ...s,
+              stage1_steps: s.stage1_steps && s.stage1_steps.length > 0 ? s.stage1_steps : steps,
+              stage1_gen_v: s.stage1_gen_v ?? res.stage1_gen_v,
+            },
+            `turn ${s.turn}`,
+          );
+          setLocalStage1Steps(steps.length > 0 ? steps : (s.stage1_steps ?? null));
+          setLocalStage1Meta({ genV: res.stage1_gen_v, ms: res.stage1_ms ?? res.ms, stage1Only });
+        } else {
+          setSummary(null);
+          setT1Path([]);
+          setLocalStage1Steps(steps);
+          setLocalStage1Meta({ genV: res.stage1_gen_v, ms: res.stage1_ms ?? res.ms, stage1Only });
+        }
+        return;
+      }
       const s = await api<Summary>(
         `/analyze?n1=${n1}&secs=${mode === "time" ? secs : 0}&inflight=${inflight}${paramQuery(params)}&state=${liveHex}`,
         ac.signal,
@@ -3454,6 +3537,8 @@ function LatticePanelInner({
   }, [
     activeState,
     liveHex,
+    matchState,
+    matchJson,
     hasVariantMismatch,
     serverBoardN,
     liveBoardN,
@@ -3474,22 +3559,23 @@ function LatticePanelInner({
   }, []);
 
   // Resume following once a move is played on the live board after a manual analysis.
+  const livePosKey = matchState ?? liveHex;
   useEffect(() => {
-    if (auto || follow || !liveHex || analysedAt == null) return;
-    if (liveHex !== analysedAt) {
+    if (auto || follow || !livePosKey || analysedAt == null) return;
+    if (livePosKey !== analysedAt) {
       setAnalysedAt(null);
       setFollow(true);
     }
-  }, [auto, follow, liveHex, analysedAt]);
+  }, [auto, follow, livePosKey, analysedAt]);
 
   // Auto-analysis mode: search each new position placed on the board once.
   const [autoDone, setAutoDone] = useState<string | null>(null);
   useEffect(() => {
-    if (!auto || !liveHex || busy || hasVariantMismatch) return;
-    if (liveHex === autoDone) return;
-    setAutoDone(liveHex);
+    if (!auto || !livePosKey || busy || hasVariantMismatch) return;
+    if (livePosKey === autoDone) return;
+    setAutoDone(livePosKey);
     void analyse();
-  }, [auto, liveHex, busy, hasVariantMismatch, autoDone, analyse]);
+  }, [auto, livePosKey, busy, hasVariantMismatch, autoDone, analyse]);
 
   // Current Tier-1 node ID from `t1Path`.
   const t1Id = t1Path.length ? t1Path[t1Path.length - 1].t : null;
@@ -4382,8 +4468,97 @@ function LatticePanelInner({
         </div>
       )}
 
+      {/* Stage-1 Generaling Search Steps (above Stage-2 Board Search) */}
+      {(() => {
+        const steps =
+          (summary?.stage1_steps && summary.stage1_steps.length > 0 ? summary.stage1_steps : null) ??
+          (localStage1Steps && localStage1Steps.length > 0 ? localStage1Steps : null) ??
+          (follow && externalStage1Steps && externalStage1Steps.length > 0 ? externalStage1Steps : null);
+        if (!steps || steps.length === 0) return null;
+        const genMeta = LATTICE_STAGE_META.generaling;
+        return (
+          <div className="stage1-panel">
+            <div className="stage1-header">
+              <div style={{ display: "flex", alignItems: "center", gap: "0.45rem", flexWrap: "wrap" }}>
+                <span
+                  className="badge"
+                  style={{ background: genMeta.bg, color: genMeta.color, border: "1px solid rgba(251,191,36,0.4)" }}
+                >
+                  ⚙ Stage-1 Generaling
+                </span>
+                <span style={{ fontSize: "0.76rem", color: "var(--text-muted)" }}>
+                  {steps.length} decision{steps.length === 1 ? "" : "s"}
+                </span>
+                {localStage1Meta?.stage1Only && (
+                  <span className="badge badge--muted">Stage-1 only</span>
+                )}
+              </div>
+              {(localStage1Meta?.genV != null || summary?.stage1_gen_v != null) && (
+                <span style={{ fontSize: "0.76rem", fontVariantNumeric: "tabular-nums", color: "var(--text-muted)" }}>
+                  V(G1){" "}
+                  <strong style={{ color: "#fbbf24" }}>
+                    {((localStage1Meta?.genV ?? summary?.stage1_gen_v ?? 0) * 100).toFixed(1)}%
+                  </strong>
+                  {localStage1Meta?.ms != null && ` · ${(localStage1Meta.ms / 1000).toFixed(2)}s`}
+                </span>
+              )}
+            </div>
+            <div className="stage1-steps">
+              {steps.map((step, sIdx) => {
+                const chosenText = stage1MoveLabel(step.chosen, step.chosen_label);
+                return (
+                  <div key={sIdx} className="stage1-step-card">
+                    <div className="stage1-step-head">
+                      <span>
+                        <strong>#{sIdx + 1}</strong>{" "}
+                        <span className="stage1-chosen-label">{chosenText}</span>
+                      </span>
+                      <span className="stage1-step-stats">
+                        N={step.root_n} · Q={(step.root_q * 100).toFixed(1)}% · V={(step.root_v_g1 * 100).toFixed(1)}%
+                      </span>
+                    </div>
+                    {step.revealed_cards && step.revealed_cards.length > 0 && (
+                      <div className="stage1-revealed">
+                        ✦ Revealed spell{step.revealed_cards.length > 1 ? "s" : ""}:{" "}
+                        <strong>{step.revealed_cards.join(", ")}</strong>
+                      </div>
+                    )}
+                    {step.candidates && step.candidates.length > 0 && (
+                      <table className="stage1-cand-table">
+                        <thead>
+                          <tr>
+                            <th>Move</th>
+                            <th className="num">N</th>
+                            <th className="num">Q</th>
+                            <th className="num">Prior</th>
+                            <th />
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {step.candidates.map((c, cIdx) => (
+                            <tr key={cIdx} className={c.chosen ? "stage1-cand-row--chosen" : undefined}>
+                              <td>{stage1MoveLabel(c.mv, c.label)}</td>
+                              <td className="num">{c.n}</td>
+                              <td className="num">{(c.q * 100).toFixed(1)}%</td>
+                              <td className="num">{(c.prior * 100).toFixed(1)}%</td>
+                              <td className="stage1-cand-mark">
+                                {c.chosen && <span className="badge badge--ok">chosen</span>}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Empty State */}
-      {!summary && !error && (
+      {!summary && !(localStage1Steps && localStage1Steps.length > 0) && !error && (
         <div className="empty-state">
           <strong>No lattice search loaded yet.</strong>
           <span>

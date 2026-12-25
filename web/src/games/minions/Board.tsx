@@ -73,7 +73,6 @@ import {
   type BoardSpec,
   type DecodedBoard,
   type GoldMode,
-  type GoldModeContext,
   type LatBidResponse,
   type OpeningGoldInfo,
   type StagedSpawnOp,
@@ -85,7 +84,6 @@ import {
   MOVE_EXILE_TAG,
   PHASE_ATTACK,
   PHASE_SPAWN,
-  STANDARD_MAPS_10,
   advanceCycleChain,
   applyStagedSpawns,
   attackTargets,
@@ -106,12 +104,10 @@ import {
   encodeExileMove,
   encodePickSpellMove,
   encodeResignMove,
-  findStandardMapPreset,
   formatBidLabel,
   formatOpeningGold,
   futureAttackTargets,
   getBoardSpec,
-  goldModeDisabledReason,
   graveyardsHeld,
   hasAttacked,
   hasMoved,
@@ -120,7 +116,6 @@ import {
   initialRandomMapBoard,
   initialStandardMapBoard,
   isExhausted,
-  isGoldModeEligible,
   isMatchStart,
   isValidStateHex,
   minimalMovementAttackOrigin,
@@ -141,6 +136,31 @@ import {
   withStartingBid,
 } from "./boardModel";
 import { diffPositions, type PositionDiff } from "./diff";
+import {
+  type GenBidResponse,
+  type GenBoardApplyResponse,
+  type GenMoveResponse,
+  type GenNewResponse,
+  type GenPlanResponse,
+  type LatConfigResponse,
+  type MatchJson,
+  type NewGameConfig,
+  type Stage1StepSummary,
+  applyColorAssignment,
+  defaultNewGameConfig,
+  formatGeneralingMoveToken,
+  formatGeneralingSummaryLabel,
+  isGeneralingActive,
+  loadNewGameConfig,
+  needsNecroPick,
+  normalizeBoardMvs,
+  postLatApi,
+  randomizeSeatColors,
+  saveNewGameConfig,
+  summarizeActiveSettings,
+} from "./generaling";
+import { NewGameModal } from "./NewGameModal";
+import { TechlinePanel } from "./TechlinePanel";
 import {
   type LegalMoveItem,
   type LegalMovesResponse,
@@ -316,9 +336,13 @@ interface AuctionSnapshot {
 interface PendingAuction {
   /** Turn-0 state hex (`money = [0, 0]`) of the previewed map awaiting human bid. */
   baseHex: string;
+  /** Optional Generaling `MatchState` token (`m1:...`) when auctioning a Generaling match. */
+  matchState?: string | null;
+  /** Optional Generaling `MatchJson` preview while awaiting the human bid. */
+  matchJson?: MatchJson | null;
   /** Snapshot of the game before entering sealed-bid mode, restored on Cancel. */
   snapshot: AuctionSnapshot | null;
-  /** True while `/latapi/bid` is in flight after Submit. */
+  /** True while `/latapi/bid` or `/latapi/gen_bid` is in flight after Submit. */
   submitting: boolean;
 }
 
@@ -520,7 +544,8 @@ function nearestLegalHex(
 
 type RedoItem =
   | { kind: "engine"; payload: Uint8Array }
-  | { kind: "staged"; op: StagedSpawnOp };
+  | { kind: "staged"; op: StagedSpawnOp }
+  | { kind: "gen"; moveKey: string };
 
 type ActiveDrag =
   | {
@@ -667,7 +692,13 @@ export function MinionsBoard({
     histRef.current = next;
     setHistState(next);
   }, []);
-  const state = hist ? (H.node(hist, hist.current)?.state ?? null) : null;
+  const curNode = hist ? H.node(hist, hist.current) : undefined;
+  const state = curNode?.state ?? null;
+  const curMatchState = curNode?.matchState ?? null;
+  const curMatchJson = curNode?.matchJson ?? null;
+  const curBoardMvs = curNode?.boardMvs ?? [];
+  const isGeneralingMatch = Boolean(curMatchState && curMatchJson);
+  const inGeneralingPhase = isGeneralingMatch && isGeneralingActive(curMatchJson);
 
   const [handle, setHandleState] = useState<GameHandle | null>(null);
   const handleRef = useRef<GameHandle | null>(null);
@@ -867,14 +898,26 @@ export function MinionsBoard({
   // default (toggle via the toolbar `Lattice` button), unless deep-linked via `?search=`.
   const [latticeAvail, setLatticeAvail] = useState(false);
   const [latticeHidden, setLatticeHidden] = useState(() => deepLinkSearchId === null);
+  const [genServerCfg, setGenServerCfg] = useState<{ canGeneraling: boolean; defaultGeneraling: boolean }>({
+    canGeneraling: false,
+    defaultGeneraling: false,
+  });
+  const [newGameModalOpen, setNewGameModalOpen] = useState(false);
+  const [newGameCfg, setNewGameCfg] = useState<NewGameConfig>(() => loadNewGameConfig(defaultNewGameConfig()));
+  const [doomRebateRequired, setDoomRebateRequired] = useState(0);
+  const [lastRevealToast, setLastRevealToast] = useState<{ cards: string[]; seq: number } | null>(null);
+  const [lastGenPlanMeta, setLastGenPlanMeta] = useState<{
+    searchId: number | null;
+    stage1Steps: Stage1StepSummary[] | null;
+  }>({ searchId: null, stage1Steps: null });
   // Full-46 Spells Era state (synced with /latapi/spells/catalog, /latapi/config, /latapi/legal, /latapi/new).
   const [spellsWave, setSpellsWave] = useState<number>(() => {
     try {
       const raw = window.localStorage.getItem("minions.spellsWave.v1");
       const n = raw != null ? Number(raw) : NaN;
-      return Number.isInteger(n) && n >= 0 && n <= MAX_SPELLS_WAVE ? n : 0;
+      return Number.isInteger(n) && n >= 0 && n <= MAX_SPELLS_WAVE ? n : MAX_SPELLS_WAVE;
     } catch {
-      return 0;
+      return MAX_SPELLS_WAVE;
     }
   });
   const [spellsDetK, setSpellsDetK] = useState<number>(() => {
@@ -907,49 +950,39 @@ export function MinionsBoard({
       .catch(() => {});
     fetch("/latapi/config", { cache: "no-store", signal: ac.signal })
       .then((r) => (r.ok ? r.json() : null))
-      .then(
-        (
-          cfg: {
-            can_bid?: unknown;
-            bid_min?: unknown;
-            bid_max?: unknown;
-            bid_target?: unknown;
-            spells_wave?: unknown;
-            spells_det_k?: unknown;
-          } | null,
-        ) => {
-          if (ac.signal.aborted || !cfg) return;
-          const canBid = cfg.can_bid === true;
-          const rawMin = typeof cfg.bid_min === "number" && Number.isFinite(cfg.bid_min) ? Math.trunc(cfg.bid_min) : BID_MIN;
-          const rawMax = typeof cfg.bid_max === "number" && Number.isFinite(cfg.bid_max) ? Math.trunc(cfg.bid_max) : BID_MAX;
-          const bidMin = rawMin <= rawMax ? rawMin : BID_MIN;
-          const bidMax = rawMin <= rawMax ? rawMax : BID_MAX;
-          const bidTarget = typeof cfg.bid_target === "number" && Number.isFinite(cfg.bid_target) ? cfg.bid_target : 0.5;
-          setBidConfig({ canBid, bidMin, bidMax, bidTarget });
-          if (typeof cfg.spells_wave === "number" && Number.isInteger(cfg.spells_wave) && cfg.spells_wave >= 0 && cfg.spells_wave <= MAX_SPELLS_WAVE) {
-            setSpellsWave(cfg.spells_wave);
-          }
-          if (typeof cfg.spells_det_k === "number" && Number.isInteger(cfg.spells_det_k) && cfg.spells_det_k >= 1 && cfg.spells_det_k <= 64) {
-            setSpellsDetK(cfg.spells_det_k);
-          }
-        },
-      )
+      .then((cfg: LatConfigResponse | null) => {
+        if (ac.signal.aborted || !cfg) return;
+        const canBid = cfg.can_bid === true;
+        const rawMin = typeof cfg.bid_min === "number" && Number.isFinite(cfg.bid_min) ? Math.trunc(cfg.bid_min) : BID_MIN;
+        const rawMax = typeof cfg.bid_max === "number" && Number.isFinite(cfg.bid_max) ? Math.trunc(cfg.bid_max) : BID_MAX;
+        const bidMin = rawMin <= rawMax ? rawMin : BID_MIN;
+        const bidMax = rawMin <= rawMax ? rawMax : BID_MAX;
+        const bidTarget = typeof cfg.bid_target === "number" && Number.isFinite(cfg.bid_target) ? cfg.bid_target : 0.5;
+        setBidConfig({ canBid, bidMin, bidMax, bidTarget });
+        const canGeneraling =
+          cfg.can_generaling === true ||
+          cfg.default_generaling === true ||
+          cfg.net?.has_gen_core === true ||
+          cfg.greedy_techline === true;
+        const defaultGeneraling = cfg.default_generaling === true || canGeneraling;
+        setGenServerCfg({ canGeneraling, defaultGeneraling });
+        if (typeof cfg.spells_wave === "number" && Number.isInteger(cfg.spells_wave) && cfg.spells_wave >= 0 && cfg.spells_wave <= MAX_SPELLS_WAVE) {
+          setSpellsWave(cfg.spells_wave);
+        }
+        if (typeof cfg.spells_det_k === "number" && Number.isInteger(cfg.spells_det_k) && cfg.spells_det_k >= 1 && cfg.spells_det_k <= 64) {
+          setSpellsDetK(cfg.spells_det_k);
+        }
+      })
       .catch(() => {
         if (!ac.signal.aborted) {
           setBidConfig({ canBid: false, bidMin: BID_MIN, bidMax: BID_MAX, bidTarget: 0.5 });
+          setGenServerCfg({ canGeneraling: false, defaultGeneraling: false });
         }
       });
     return () => ac.abort();
   }, []);
   const latticeOn = latticeAvail && !latticeHidden;
   const bidAvail = latticeAvail && bidConfig.canBid;
-  const humanCount = (firstSeat === "human" ? 1 : 0) + (secondSeat === "human" ? 1 : 0);
-  const netCount = (firstSeat === "net" ? 1 : 0) + (secondSeat === "net" ? 1 : 0);
-  const goldCtx = useMemo<GoldModeContext>(
-    () => ({ bidAvail, humanCount, netCount }),
-    [bidAvail, humanCount, netCount],
-  );
-  const activeGoldMode = effectiveGoldMode(goldMode, goldCtx);
   // Which of self-play's two searches to analyse with; both run under the
   // engine's search config (the panel in the analysis view).
   const [fast, setFast] = useState(false);
@@ -1254,6 +1287,9 @@ export function MinionsBoard({
     setRedoStack([]);
     setCompose(null);
     setNote(null);
+    setDoomRebateRequired(0);
+    setLastRevealToast(null);
+    setLastGenPlanMeta({ searchId: null, stage1Steps: null });
     dropAnalysis();
     const initialState = initialHex ? gameStateFromHex(initialHex) : null;
     try {
@@ -1354,18 +1390,78 @@ export function MinionsBoard({
     };
     fetch("/latapi/config", { cache: "no-store", signal: ac.signal })
       .then((r) => (r.ok ? r.json() : null))
-      .then(async (cfg: { spells_wave?: unknown; bid_min?: unknown; bid_max?: unknown } | null) => {
+      .then(async (cfg: LatConfigResponse | null) => {
         if (ac.signal.aborted) return;
+        if (!cfg) {
+          bootClassic();
+          return;
+        }
+        // Auto-start a fully randomized Generaling game only when the server advertises generaling capability
+        // (so non-generaling 7×7 or classic/spells servers preserve their default boot behavior).
+        const serverCanGeneraling = cfg.can_generaling === true || cfg.default_generaling === true;
+        if (serverCanGeneraling) {
+          try {
+            const genRes = await postLatApi<GenNewResponse>(
+              "/new",
+              {
+                generaling: 1,
+                quick: 1,
+                spells_wave: MAX_SPELLS_WAVE,
+                random_maps: 1,
+                water_maps: 1,
+                adv_necro_sel: 1,
+                even_bid: cfg.can_bid ? 1 : 0,
+                points_to_win: 1,
+                turn_cap: 120,
+                reveal: 0,
+              },
+              ac.signal,
+            );
+            if (ac.signal.aborted) return;
+            if (genRes?.match_state && genRes?.match_json && genRes?.state) {
+              const rootSt = gameStateFromHex(genRes.state);
+              if (rootSt) {
+                ++gameSeq.current;
+                setHandle(null);
+                handleAt.current = null;
+                setError(null);
+                setEvalState(null);
+                setDoomRebateRequired(0);
+                setLastRevealToast(null);
+                setLastGenPlanMeta({ searchId: null, stage1Steps: null });
+                const openInfo: OpeningGoldInfo | null = genRes.bid_info
+                  ? openingGoldFromBidResponse(genRes.bid_info)
+                  : fixedOpeningFromDecoded(safeDecode(rootSt));
+                setOpeningGold(openInfo);
+                commitHist(
+                  H.newHistory(rootSt, {
+                    matchState: genRes.match_state,
+                    matchJson: genRes.match_json,
+                    boardMvs: [],
+                    genLabels: [],
+                  }),
+                );
+                if (Array.isArray(genRes.board_legal_moves)) setSpellLegalMoves(genRes.board_legal_moves);
+                if (genRes.state_json?.spells) setSpellStateJson(genRes.state_json.spells);
+                invalidateView();
+                return;
+              }
+            }
+          } catch {
+            if (ac.signal.aborted) return;
+          }
+        }
+
         const wave =
-          cfg && typeof cfg.spells_wave === "number" && Number.isInteger(cfg.spells_wave) && cfg.spells_wave > 0 && cfg.spells_wave <= MAX_SPELLS_WAVE
+          typeof cfg.spells_wave === "number" && Number.isInteger(cfg.spells_wave) && cfg.spells_wave > 0 && cfg.spells_wave <= MAX_SPELLS_WAVE
             ? cfg.spells_wave
             : 0;
         if (wave <= 0) {
           bootClassic();
           return;
         }
-        const rawMin = typeof cfg?.bid_min === "number" && Number.isFinite(cfg.bid_min) ? Math.trunc(cfg.bid_min) : BID_MIN;
-        const rawMax = typeof cfg?.bid_max === "number" && Number.isFinite(cfg.bid_max) ? Math.trunc(cfg.bid_max) : BID_MAX;
+        const rawMin = typeof cfg.bid_min === "number" && Number.isFinite(cfg.bid_min) ? Math.trunc(cfg.bid_min) : BID_MIN;
+        const rawMax = typeof cfg.bid_max === "number" && Number.isFinite(cfg.bid_max) ? Math.trunc(cfg.bid_max) : BID_MAX;
         const bidMin = rawMin <= rawMax ? rawMin : BID_MIN;
         const bidMax = rawMin <= rawMax ? rawMax : BID_MAX;
         const bid = Math.round(clampBid(fixedBidRef.current, bidMin, bidMax));
@@ -1393,7 +1489,7 @@ export function MinionsBoard({
         bootClassic();
       });
     return () => ac.abort();
-  }, [newGame, deepLinkStateHex]);
+  }, [newGame, deepLinkStateHex, commitHist, invalidateView, setHandle, setOpeningGold]);
 
   /** Move the board to a recorded position.
    *
@@ -1454,7 +1550,11 @@ export function MinionsBoard({
   /** Analysis, and committing a turn from it, start only from a whole turn. A
    *  tip partway through a turn is where the game is, but no search or net is
    *  ever asked about a half-played turn. */
-  const canAnalyse = !!hist && !pendingAuction && !biddingBusy && H.isBoundary(hist, hist.current, turnInfo);
+  const canAnalyse =
+    !!hist &&
+    !pendingAuction &&
+    !biddingBusy &&
+    (isGeneralingMatch ? curBoardMvs.length === 0 : H.isBoundary(hist, hist.current, turnInfo));
 
   /** Bring the server to `id` in a single O(1) `newGame({ initialState })` RPC.
    *
@@ -1559,6 +1659,67 @@ export function MinionsBoard({
     return true;
   }, []);
 
+  const applyGenMove = useCallback(
+    async (moveKey: string) => {
+      const h0 = histRef.current;
+      if (!h0 || busyRef.current) return;
+      const node0 = H.node(h0, h0.current);
+      if (!node0?.matchState || !node0.matchJson) return;
+      const parentId = h0.current;
+      const gen = navGen.current;
+      const gseq = gameSeq.current;
+      setError(null);
+      setBusy(true);
+      setRedoStack([]);
+      try {
+        const res = await postLatApi<GenMoveResponse>("/gen_move", {
+          match_state: node0.matchState,
+          move: moveKey,
+          reveal: spellReveal ? 1 : 0,
+        });
+        if (unmounted.current || gseq !== gameSeq.current) return;
+        const nextSt = gameStateFromHex(res.state);
+        if (!nextSt) throw new Error("Generaling server returned an invalid board state");
+        const hCur = histRef.current;
+        if (!hCur || !hCur.nodes.has(parentId)) return;
+        const stepLabel = formatGeneralingMoveToken(res.step_result?.move || moveKey, res.step_result?.label);
+        const prevGenLabels = node0.genLabels ?? [];
+        const moveBytes = new TextEncoder().encode(`gen:${moveKey}`);
+        const after = H.pushAt(hCur, parentId, moveBytes, nextSt, "move", stepLabel, {
+          matchState: res.match_state,
+          matchJson: res.match_json,
+          boardMvs: [],
+          genLabels: [...prevGenLabels, stepLabel],
+          isGenStep: true,
+        });
+        const followed = gen === navGen.current;
+        commitHist(followed ? after : { ...after, current: hCur.current });
+        if (followed) {
+          invalidateView();
+          dropAnalysis();
+          clearSelection();
+          setSpawnUnit(null);
+          setDoomRebateRequired(0);
+          if (res.step_result?.revealed_cards && res.step_result.revealed_cards.length > 0) {
+            setLastRevealToast({ cards: res.step_result.revealed_cards, seq: Date.now() });
+          }
+          if (Array.isArray(res.board_legal_moves)) {
+            setSpellLegalMoves(res.board_legal_moves);
+          }
+          if (res.state_json?.spells !== undefined) {
+            setSpellStateJson(res.state_json.spells);
+          }
+        }
+        setUndoKinds((prev) => [...prev, "engine"]);
+      } catch (e) {
+        if (!unmounted.current && gseq === gameSeq.current) setError(errText(e));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [clearSelection, commitHist, dropAnalysis, invalidateView, setBusy, setUndoKinds, spellReveal],
+  );
+
   const sendMoveSeq = useCallback(
     async (payloads: Uint8Array[], opts?: { keepRedo?: boolean; recordUndo?: boolean }) => {
       if (payloads.length === 0) return;
@@ -1599,6 +1760,89 @@ export function MinionsBoard({
       let parentId = h0.current;
       let gen = navGen.current;
       const gseq = gameSeq.current;
+      const startNode = H.node(h0, parentId);
+
+      // Generaling mode BoardPlay: route moves through stateless POST /latapi/gen_board_apply.
+      if (startNode?.matchState && startNode.matchJson) {
+        setError(null);
+        setBusy(true);
+        let appliedCount = 0;
+        let curMS = startNode.matchState;
+        let curMJ = startNode.matchJson;
+        let curBMs = startNode.boardMvs ?? [];
+        const curGenLabels = startNode.genLabels ?? [];
+        try {
+          for (const payload of payloads) {
+            const res = await postLatApi<GenBoardApplyResponse>("/gen_board_apply", {
+              match_state: curMS,
+              board_mvs: curBMs.join(","),
+              mv: bytesToHex(payload),
+              reveal: spellReveal ? 1 : 0,
+            });
+            if (unmounted.current || gseq !== gameSeq.current) return;
+            const nextSt = gameStateFromHex(res.state);
+            if (!nextSt) throw new Error("Generaling board apply returned an invalid state");
+            const hCur = histRef.current;
+            if (!hCur || !hCur.nodes.has(parentId)) return;
+            if (res.turn_ended) {
+              const after = H.pushAt(hCur, parentId, payload, nextSt, "move", undefined, {
+                matchState: res.match_state,
+                matchJson: res.match_json,
+                boardMvs: [],
+                genLabels: [],
+              });
+              const followed = gen === navGen.current;
+              commitHist(followed ? after : { ...after, current: hCur.current });
+              appliedCount++;
+              parentId = after.current;
+              if (followed) {
+                invalidateView();
+                dropAnalysis();
+                gen = navGen.current;
+                clearSelection();
+                setSpawnUnit(null);
+                setDoomRebateRequired(0);
+                setLastRevealToast(null);
+                if (Array.isArray(res.board_legal_moves)) setSpellLegalMoves(res.board_legal_moves);
+                if (res.state_json?.spells !== undefined) setSpellStateJson(res.state_json.spells);
+              }
+              break;
+            } else {
+              const nextBMs = normalizeBoardMvs(res.board_mvs);
+              const after = H.pushAt(hCur, parentId, payload, nextSt, "move", undefined, {
+                matchState: res.match_state,
+                matchJson: curMJ,
+                boardMvs: nextBMs,
+                genLabels: curGenLabels,
+              });
+              const followed = gen === navGen.current;
+              commitHist(followed ? after : { ...after, current: hCur.current });
+              appliedCount++;
+              parentId = after.current;
+              curMS = res.match_state;
+              curBMs = nextBMs;
+              if (followed) {
+                invalidateView();
+                dropAnalysis();
+                gen = navGen.current;
+                clearSelection();
+                setDoomRebateRequired(res.doom_rebate_required ?? 0);
+                if (Array.isArray(res.legal_moves)) setSpellLegalMoves(res.legal_moves);
+                if (res.state_json?.spells !== undefined) setSpellStateJson(res.state_json.spells);
+              }
+            }
+          }
+        } catch (e) {
+          if (!unmounted.current && gseq === gameSeq.current) setError(errText(e));
+        } finally {
+          if (appliedCount > 0 && opts?.recordUndo !== false) {
+            setUndoKinds((prev) => [...prev, ...Array<"engine">(appliedCount).fill("engine")]);
+          }
+          setBusy(false);
+        }
+        return;
+      }
+
       setError(null);
       setBusy(true);
       let appliedCount = 0;
@@ -1631,7 +1875,7 @@ export function MinionsBoard({
         setBusy(false);
       }
     },
-    [clearSelection, client, ensureAt, record, setBusy, staleGame],
+    [clearSelection, client, commitHist, dropAnalysis, ensureAt, invalidateView, record, setBusy, setUndoKinds, spellReveal, staleGame],
   );
 
   const sendMove = useCallback(
@@ -1652,8 +1896,15 @@ export function MinionsBoard({
     if (!hist || !state) return;
     if (analysisOn || paused || busy || pendingAuction || pendingAuctionRef.current || biddingBusy) return;
     if (hist.current !== H.tipOf(hist, hist.current)) return;
-    if (state.outcome !== Outcome.IN_PROGRESS) return;
-    const mover = seatOf(state);
+    const nodeNow = H.node(hist, hist.current);
+    const isGen = Boolean(nodeNow?.matchState && nodeNow?.matchJson);
+    if (isGen) {
+      if (nodeNow!.matchJson!.terminal || state.outcome !== Outcome.IN_PROGRESS) return;
+    } else if (state.outcome !== Outcome.IN_PROGRESS) {
+      return;
+    }
+    const moverSide = isGen ? (nodeNow!.matchJson!.side === 1 ? 1 : 0) : state.toMove === Player.FIRST ? 0 : 1;
+    const mover = seatsRef.current[moverSide];
     if (mover === "human") return;
 
     const parentId = hist.current;
@@ -1674,7 +1925,106 @@ export function MinionsBoard({
       );
     };
     const fromPly = state.ply;
-    const { turn, side } = turnInfo(state);
+    const { turn, side } = isGen ? { turn: nodeNow!.matchJson!.turn, side: moverSide } : turnInfo(state);
+
+    // ── Generaling AI turn via POST /latapi/gen_plan ────────────────────────
+    if (isGen && nodeNow?.matchState) {
+      const matchTok = nodeNow.matchState;
+      void (async () => {
+        setThinking(true);
+        setError(null);
+        engineAbort.current?.abort();
+        const ac = new AbortController();
+        engineAbort.current = ac;
+        try {
+          await new Promise((r) => setTimeout(r, 60));
+          if (ac.signal.aborted || moved()) return;
+          const body: Record<string, unknown> = {
+            match_state: matchTok,
+            reveal: spellReveal ? 1 : 0,
+          };
+          if (mover === "solver") {
+            body.greedy_techline = 1;
+          }
+          if (tcRef.current.on && mover === "net") {
+            const t = sanitizeTC(tcRef.current.tc[side]);
+            const c = clock.current;
+            if (turn < 2) {
+              body.n1 = clampSetting(tcRef.current.warmup, TC_LIMITS.warmup, 800);
+              body.secs = 0;
+            } else if (t.mode === "visits") {
+              body.n1 = t.visits;
+              body.secs = 0;
+            } else {
+              const used = c.used + (c.since !== null ? Date.now() - c.since : 0);
+              body.secs = Number(Math.max(0.2, t.secs - used / 1000).toFixed(2));
+            }
+            body.inflight = t.inflight;
+          }
+          const res = await postLatApi<GenPlanResponse>("/gen_plan", body, ac.signal);
+          if (ac.signal.aborted || unmounted.current || gseq !== gameSeq.current) return;
+          if (moved()) {
+            if (engineTurnRef.current === tag) engineTurnRef.current = null;
+            return;
+          }
+          const postSt = gameStateFromHex(res.post_board);
+          if (!postSt) throw new Error("Generaling AI returned an invalid post_board state");
+          const rawV = res.stage2_board_v ?? res.stage1_gen_v;
+          if (typeof rawV === "number" && Number.isFinite(rawV)) {
+            const value = Math.max(0, Math.min(1, rawV));
+            const evalSide: 0 | 1 = side === 1 ? 1 : 0;
+            setEvalState((st) => {
+              const nextCur = { turn, side: evalSide, value };
+              if (!st) return { cur: nextCur, prev: null };
+              if (st.cur.turn !== turn || st.cur.side !== evalSide) return { cur: nextCur, prev: st.cur };
+              return { cur: nextCur, prev: st.prev };
+            });
+          }
+          const label = formatGeneralingSummaryLabel(res.pick_necro, res.generaling_moves, res.board_label);
+          const hCur = histRef.current;
+          if (!hCur || !hCur.nodes.has(parentId)) return;
+          const after = H.pushAt(
+            hCur,
+            parentId,
+            new TextEncoder().encode(`gen_turn:${res.id}:${turn}:${side}`),
+            postSt,
+            "turn",
+            label,
+            {
+              matchState: res.post_match_state,
+              matchJson: res.post_match_json,
+              boardMvs: [],
+              genLabels: [],
+            },
+          );
+          const followed = gen === navGen.current;
+          commitHist(followed ? after : { ...after, current: hCur.current });
+          if (followed) {
+            invalidateView();
+            dropAnalysis();
+            setDoomRebateRequired(0);
+            setLastRevealToast(null);
+            if (res.post_state_json?.spells !== undefined) {
+              setSpellStateJson(res.post_state_json.spells);
+            }
+          }
+          setLastGenPlanMeta({
+            searchId: res.id > 0 ? res.id : null,
+            stage1Steps: Array.isArray(res.stage1_steps) ? res.stage1_steps : null,
+          });
+        } catch (e) {
+          if (!ac.signal.aborted && !unmounted.current && gseq === gameSeq.current) {
+            setError(`Generaling AI error: ${errText(e)}`);
+          }
+        } finally {
+          if (engineAbort.current === ac) {
+            engineAbort.current = null;
+            if (!unmounted.current) setThinking(false);
+          }
+        }
+      })();
+      return;
+    }
 
     void (async () => {
       setThinking(true);
@@ -1845,8 +2195,9 @@ export function MinionsBoard({
       return;
     }
     const h0 = histRef.current;
-    const st = h0 ? H.node(h0, h0.current)?.state : undefined;
-    if (!h0 || !st || st.outcome !== Outcome.IN_PROGRESS) return;
+    const node0 = h0 ? H.node(h0, h0.current) : undefined;
+    const st = node0?.state;
+    if (!h0 || !node0 || !st || st.outcome !== Outcome.IN_PROGRESS) return;
     if (h0.current !== H.tipOf(h0, h0.current) || seatOf(st) !== "human") return;
     if (!tcRef.current.on || expiredKey === null || String(turnInfo(st).turn) !== expiredKey) return;
     if (clock.current.key !== expiredKey) return;
@@ -1858,6 +2209,115 @@ export function MinionsBoard({
     clearSelection();
     setSpawnUnit(null);
     try {
+      // Generaling mode timeout: end Generaling (if active) then end BoardPlay via `/gen_board_apply`.
+      if (node0.matchState && node0.matchJson) {
+        let msTok = node0.matchState;
+        let mj = node0.matchJson;
+        let bMvs = node0.boardMvs ?? [];
+        let genLabelsAcc = node0.genLabels ?? [];
+        let curSt = st;
+        // Resolve Stage-0 PickNecro first if pending (otherwise `/gen_move` rejects `end_generaling`).
+        if (needsNecroPick(mj)) {
+          const necroKey = mj.pick_necro_moves?.[0]?.key ?? "pick_necro:0";
+          const pickRes = await postLatApi<GenMoveResponse>("/gen_move", {
+            match_state: msTok,
+            move: necroKey,
+            reveal: spellReveal ? 1 : 0,
+          });
+          if (unmounted.current || gseq !== gameSeq.current) return;
+          msTok = pickRes.match_state;
+          mj = pickRes.match_json;
+          const pickSt = gameStateFromHex(pickRes.state);
+          if (pickSt) {
+            curSt = pickSt;
+            const pickLabel = formatGeneralingMoveToken(pickRes.step_result?.move || necroKey, pickRes.step_result?.label);
+            genLabelsAcc = [...genLabelsAcc, pickLabel];
+            const hCur = histRef.current;
+            if (hCur && hCur.nodes.has(parentId)) {
+              const after = H.pushAt(hCur, parentId, new TextEncoder().encode(`gen:${necroKey}`), pickSt, "move", pickLabel, {
+                matchState: msTok,
+                matchJson: mj,
+                boardMvs: [],
+                genLabels: genLabelsAcc,
+                isGenStep: true,
+              });
+              commitHist(after);
+              parentId = after.current;
+              invalidateView();
+              gen = navGen.current;
+            }
+          }
+        }
+        if (!needsNecroPick(mj) && mj.phase === "generaling") {
+          const endGen = await postLatApi<GenMoveResponse>("/gen_move", {
+            match_state: msTok,
+            move: "end_generaling",
+            reveal: spellReveal ? 1 : 0,
+          });
+          if (unmounted.current || gseq !== gameSeq.current) return;
+          msTok = endGen.match_state;
+          mj = endGen.match_json;
+          const nextSt = gameStateFromHex(endGen.state);
+          if (nextSt) {
+            curSt = nextSt;
+            genLabelsAcc = [...genLabelsAcc, "⚙End Gen"];
+            const hCur = histRef.current;
+            if (hCur && hCur.nodes.has(parentId)) {
+              const after = H.pushAt(hCur, parentId, new TextEncoder().encode("gen:end_generaling"), nextSt, "move", "⚙End Gen", {
+                matchState: msTok,
+                matchJson: mj,
+                boardMvs: [],
+                genLabels: genLabelsAcc,
+                isGenStep: true,
+              });
+              commitHist(after);
+              parentId = after.current;
+              invalidateView();
+              gen = navGen.current;
+            }
+          }
+        }
+        const dec = safeDecode(curSt);
+        const needOfferPick = Boolean(
+          dec?.spellsEnabled &&
+            dec.spells?.offered &&
+            dec.spells.offered.length >= 2 &&
+            dec.spells.offered.some((id) => id !== dec.spells!.offered![0]),
+        );
+        const seq: Uint8Array[] = [];
+        if (dec && dec.phase === PHASE_ATTACK && !dec.spawnLocked) seq.push(new Uint8Array([4]));
+        if (needOfferPick) seq.push(new Uint8Array([12, 0]));
+        seq.push(new Uint8Array([4]));
+        setStagedSpawns([]);
+        setUndoKinds([]);
+        setRedoStack([]);
+        const res = await postLatApi<GenBoardApplyResponse>("/gen_board_apply", {
+          match_state: msTok,
+          board_mvs: bMvs.join(","),
+          mvs: seq.map(bytesToHex).join(","),
+          reveal: spellReveal ? 1 : 0,
+        });
+        if (unmounted.current || gseq !== gameSeq.current) return;
+        const postSt = gameStateFromHex(res.state);
+        const hCur = histRef.current;
+        if (postSt && hCur && hCur.nodes.has(parentId)) {
+          const after = H.pushAt(
+            hCur,
+            parentId,
+            seq[seq.length - 1],
+            postSt,
+            "move",
+            undefined,
+            res.turn_ended
+              ? { matchState: res.match_state, matchJson: res.match_json, boardMvs: [], genLabels: [] }
+              : { matchState: res.match_state, matchJson: mj, boardMvs: normalizeBoardMvs(res.board_mvs), genLabels: [] },
+          );
+          commitHist(after);
+          invalidateView();
+          dropAnalysis();
+        }
+        return;
+      }
       const h = await ensureAt(parentId);
       if (!h || staleGame(gseq, null)) return;
       let cur = st;
@@ -1878,7 +2338,8 @@ export function MinionsBoard({
         const needOfferPick = Boolean(
           dec?.spellsEnabled &&
             dec.spells?.offered &&
-            dec.spells.offered[0] !== dec.spells.offered[1],
+            dec.spells.offered.length >= 2 &&
+            dec.spells.offered.some((id) => id !== dec.spells!.offered![0]),
         );
         if (dec && dec.phase === PHASE_ATTACK) {
           if (!dec.spawnLocked) {
@@ -1927,20 +2388,28 @@ export function MinionsBoard({
   const shownState = compose?.state ?? walk?.at.state ?? state;
   const baseD = useMemo(() => safeDecode(shownState), [shownState]);
 
-  const inProgress = state?.outcome === Outcome.IN_PROGRESS;
-  const humanTurn = !!state && inProgress && !pendingAuction && !biddingBusy && seatOf(state) === "human" && !busy && !thinking;
+  const inProgress = curMatchJson
+    ? !curMatchJson.terminal && state?.outcome === Outcome.IN_PROGRESS
+    : state?.outcome === Outcome.IN_PROGRESS;
+  const activeSeatNow = curMatchJson
+    ? seatsRef.current[curMatchJson.side === 1 ? 1 : 0]
+    : state
+      ? seatOf(state)
+      : "human";
+  const humanTurn = !!state && inProgress && !pendingAuction && !biddingBusy && activeSeatNow === "human" && !busy && !thinking;
   /** Whether the position on the board is still being played. */
   const boardLive = compose ? compose.state.outcome === Outcome.IN_PROGRESS : inProgress;
   /** Implicit-phase commit-space staging is active while the human (or compose)
    *  is in attack phase: buys stage on any turn (including turn 0 when Yellow
    *  has gold from a negative bid), spawns stage on turn >= 1, and all staged
-   *  ops commit atomically on `End turn`. */
+   *  ops commit atomically on `End turn`. Guarded off during Stage-1 Generaling. */
   const implicitPhase =
     !!baseD &&
     boardLive &&
     baseD.winner === 0 &&
     baseD.phase === PHASE_ATTACK &&
-    (compose ? true : !walk && !pendingAuction && !biddingBusy && !!state && seatOf(state) === "human");
+    !inGeneralingPhase &&
+    (compose ? true : !walk && !pendingAuction && !biddingBusy && !!state && activeSeatNow === "human");
 
   const [confirmResign, setConfirmResign] = useState(false);
 
@@ -2222,14 +2691,14 @@ export function MinionsBoard({
   /** Board clicks play: into the composed turn while composing, and into the
    *  game on a human's turn -- but not while a variation is on the board, which
    *  is not the position the game is in. */
-  const canAct = (compose ? boardLive && !busy : humanTurn && !walk) && !!d && !!baseD;
+  const canAct = (compose ? boardLive && !busy : humanTurn && !walk && !inGeneralingPhase) && !!d && !!baseD;
+  const canActGeneraling = humanTurn && !walk && inGeneralingPhase && !!curMatchState && !!curMatchJson;
   const act = (payload: Uint8Array) => void (compose ? composeMove(payload) : sendMove(payload));
   const opToBytes = (op: StagedSpawnOp): Uint8Array =>
     op.kind === "buy" ? new Uint8Array([2, op.unit]) : new Uint8Array([3, op.unit, op.cell]);
 
   /** Take back the last action of the turn being played -- never past the
    *  turn's start, so only before "end turn" hands it over. */
-  const curNode = hist ? H.node(hist, hist.current) : undefined;
   const engineCanUndo =
     !!hist &&
     !!curNode &&
@@ -2240,7 +2709,7 @@ export function MinionsBoard({
     !compose &&
     !H.isBoundary(hist, hist.current, turnInfo) &&
     state != null &&
-    seatOf(state) === "human";
+    activeSeatNow === "human";
   const hasStagedUndo = implicitPhase && !busy && !compose && stagedPreview.applied.length > 0;
   const canUndo = engineCanUndo || hasStagedUndo;
   const undo = useCallback(() => {
@@ -2249,6 +2718,11 @@ export function MinionsBoard({
     const node = h ? H.node(h, h.current) : undefined;
     const st = node?.state ?? null;
     const liveAtTip = !!h && h.current === H.tipOf(h, h.current);
+    const nodeSeat = node?.matchJson
+      ? seatsRef.current[node.matchJson.side === 1 ? 1 : 0]
+      : st
+        ? seatOf(st)
+        : "human";
     const liveEngineCanUndo =
       !!h &&
       !!node &&
@@ -2257,15 +2731,17 @@ export function MinionsBoard({
       liveAtTip &&
       !H.isBoundary(h, h.current, turnInfo) &&
       st != null &&
-      seatOf(st) === "human";
+      nodeSeat === "human";
     const liveBaseD = safeDecode(st);
+    const liveInGen = Boolean(node?.matchJson && isGeneralingActive(node.matchJson));
     const liveImplicit =
       !!liveBaseD &&
       st?.outcome === Outcome.IN_PROGRESS &&
       liveBaseD.winner === 0 &&
       liveBaseD.phase === PHASE_ATTACK &&
+      !liveInGen &&
       !walk &&
-      seatOf(st) === "human";
+      nodeSeat === "human";
     const ops = stagedSpawnsRef.current;
     const liveHasStagedUndo = liveImplicit && ops.length > 0 && applyStagedSpawns(liveBaseD, ops).applied.length > 0;
     if (!liveEngineCanUndo && !liveHasStagedUndo) return;
@@ -2280,11 +2756,18 @@ export function MinionsBoard({
       return;
     }
     if (!h || !liveEngineCanUndo || !node || node.parent === null) return;
-    if (node.move) setRedoStack((prev) => [...prev, { kind: "engine", payload: node.move! }]);
+    if (node.isGenStep && node.move) {
+      const decoded = new TextDecoder().decode(node.move);
+      const moveKey = decoded.startsWith("gen:") ? decoded.slice(4) : decoded;
+      if (moveKey) setRedoStack((prev) => [...prev, { kind: "gen", moveKey }]);
+    } else if (node.move) {
+      setRedoStack((prev) => [...prev, { kind: "engine", payload: node.move! }]);
+    }
     const after = H.drop(h, node.id);
     if (handleAt.current !== null && !after.nodes.has(handleAt.current)) handleAt.current = null;
     commitHist(after);
     invalidateView();
+    setDoomRebateRequired(0);
     setUndoKinds((prev) => (prev.length > 0 ? prev.slice(0, -1) : prev));
     clearSelection();
     setSpawnUnit(null);
@@ -2295,7 +2778,7 @@ export function MinionsBoard({
     redoStack.length > 0 &&
     (compose
       ? boardLive
-      : !!hist && atTip && !walk && !!state && state.outcome === Outcome.IN_PROGRESS && seatOf(state) === "human");
+      : !!hist && atTip && !walk && !!state && inProgress && activeSeatNow === "human");
   const redo = useCallback(() => {
     if (!canRedo) return;
     const item = redoStack[redoStack.length - 1];
@@ -2308,8 +2791,12 @@ export function MinionsBoard({
       clearSelection();
       return;
     }
+    if (item.kind === "gen") {
+      void applyGenMove(item.moveKey);
+      return;
+    }
     void sendMoveSeq([item.payload], { keepRedo: true });
-  }, [canRedo, clearSelection, redoStack, implicitPhase, sendMoveSeq]);
+  }, [canRedo, clearSelection, redoStack, implicitPhase, applyGenMove, sendMoveSeq]);
 
   /** Reset only the current turn back to its start (never touches previous turns). */
   const turnStartId = hist ? H.turnStart(hist, hist.current, turnInfo) : null;
@@ -2495,14 +2982,16 @@ export function MinionsBoard({
     baseD?.spellsEnabled &&
       (spellStateJson?.offer_must_pick ??
         (!!baseD.spells?.offered &&
-          baseD.spells.offered[0] !== baseD.spells.offered[1] &&
+          baseD.spells.offered.length >= 2 &&
+          baseD.spells.offered.some((id) => id !== baseD.spells!.offered![0]) &&
           (baseD.phase === PHASE_SPAWN || baseD.spawnLocked))),
   );
 
-  // Fetch authoritative spell legal actions & spell state JSON whenever a spell/necro-pick board is shown.
+  // Fetch authoritative spell legal actions & spell state JSON whenever a spell/necro-pick board is shown
+  // (skipped during Stage-1 Generaling while board actions are locked).
   const [offerPreviewMoves, setOfferPreviewMoves] = useState<OfferPreviewMoves>({});
   const shownHex = useMemo(() => (shownState ? bytesToHex(shownState.payload) : null), [shownState]);
-  const needsSpellApi = Boolean(baseD && (baseD.spellsEnabled || baseD.necroPickPending?.some(Boolean)));
+  const needsSpellApi = Boolean(!inGeneralingPhase && baseD && (baseD.spellsEnabled || baseD.necroPickPending?.some(Boolean)));
   useEffect(() => {
     setOfferPreviewMoves({});
     if (!needsSpellApi || !shownHex || !latticeAvail) {
@@ -2526,7 +3015,7 @@ export function MinionsBoard({
         const picks: LegalMoveItem[] = [];
         const seenIdx = new Set<number>();
         for (const m of moves) {
-          if (m.type === "pick_spell" && (m.idx === 0 || m.idx === 1) && !seenIdx.has(m.idx)) {
+          if (m.type === "pick_spell" && typeof m.idx === "number" && Number.isInteger(m.idx) && m.idx >= 0 && !seenIdx.has(m.idx)) {
             seenIdx.add(m.idx);
             picks.push(m);
           }
@@ -2549,7 +3038,7 @@ export function MinionsBoard({
               if (!legR.ok) return null;
               const legJson = (await legR.json()) as LegalMovesResponse | null;
               if (!legJson || !Array.isArray(legJson.moves)) return null;
-              return [pk.idx as 0 | 1, legJson.moves] as const;
+              return [pk.idx as number, legJson.moves] as const;
             } catch {
               return null;
             }
@@ -2805,7 +3294,6 @@ export function MinionsBoard({
     }
     if (baseD.phase !== PHASE_ATTACK) {
       setStagedSpawns([]);
-      setUndoKinds([]);
       setRedoStack([]);
       setSpawnUnit(null);
       clearSelection();
@@ -2817,12 +3305,80 @@ export function MinionsBoard({
     let parentId = h0.current;
     let gen = navGen.current;
     const gseq = gameSeq.current;
+    const startNode = H.node(h0, parentId);
     const seq: Uint8Array[] =
       !baseD.spawnLocked
         ? baseD.spellsEnabled
           ? [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes)]
           : [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
         : [...stagedPreview.applied.map(opToBytes), new Uint8Array([4])];
+
+    // Generaling mode BoardPlay: commit atomically via POST /latapi/gen_board_apply.
+    // On HTTP 400 (e.g. uncollected doom rebate), preserve staged spawns and show the error toast.
+    if (startNode?.matchState && startNode.matchJson) {
+      setError(null);
+      setBusy(true);
+      try {
+        const res = await postLatApi<GenBoardApplyResponse>("/gen_board_apply", {
+          match_state: startNode.matchState,
+          board_mvs: (startNode.boardMvs ?? []).join(","),
+          mvs: seq.map(bytesToHex).join(","),
+          reveal: spellReveal ? 1 : 0,
+        });
+        if (unmounted.current || gseq !== gameSeq.current) return;
+        const nextSt = gameStateFromHex(res.state);
+        if (!nextSt) throw new Error("Generaling board apply returned an invalid state");
+        const hCur = histRef.current;
+        if (!hCur || !hCur.nodes.has(parentId)) return;
+        setStagedSpawns([]);
+        setRedoStack([]);
+        setSpawnUnit(null);
+        clearSelection();
+        if (res.turn_ended) {
+          setUndoKinds([]);
+          const after = H.pushAt(hCur, parentId, seq[seq.length - 1], nextSt, "move", undefined, {
+            matchState: res.match_state,
+            matchJson: res.match_json,
+            boardMvs: [],
+            genLabels: [],
+          });
+          const followed = gen === navGen.current;
+          commitHist(followed ? after : { ...after, current: hCur.current });
+          if (followed) {
+            invalidateView();
+            dropAnalysis();
+            setDoomRebateRequired(0);
+            setLastRevealToast(null);
+            if (Array.isArray(res.board_legal_moves)) setSpellLegalMoves(res.board_legal_moves);
+            if (res.state_json?.spells !== undefined) setSpellStateJson(res.state_json.spells);
+          }
+        } else {
+          setUndoKinds((prev) => [...prev, "engine"]);
+          const nextBMs = normalizeBoardMvs(res.board_mvs);
+          const after = H.pushAt(hCur, parentId, seq[seq.length - 1], nextSt, "move", undefined, {
+            matchState: res.match_state,
+            matchJson: startNode.matchJson,
+            boardMvs: nextBMs,
+            genLabels: startNode.genLabels ?? [],
+          });
+          const followed = gen === navGen.current;
+          commitHist(followed ? after : { ...after, current: hCur.current });
+          if (followed) {
+            invalidateView();
+            dropAnalysis();
+            setDoomRebateRequired(res.doom_rebate_required ?? 0);
+            if (Array.isArray(res.legal_moves)) setSpellLegalMoves(res.legal_moves);
+            if (res.state_json?.spells !== undefined) setSpellStateJson(res.state_json.spells);
+          }
+        }
+      } catch (e) {
+        if (!unmounted.current && gseq === gameSeq.current) setError(errText(e));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
     setStagedSpawns([]);
     setUndoKinds([]);
     setRedoStack([]);
@@ -2875,6 +3431,7 @@ export function MinionsBoard({
     let parentId = h0.current;
     let gen = navGen.current;
     const gseq = gameSeq.current;
+    const startNode = H.node(h0, parentId);
     const staged = baseD.phase === PHASE_ATTACK ? stagedPreview.applied.map(opToBytes) : [];
     const seq: Uint8Array[] =
       staged.length > 0 && baseD.phase === PHASE_ATTACK
@@ -2882,6 +3439,59 @@ export function MinionsBoard({
           ? [new Uint8Array([4]), ...staged, encodeResignMove()]
           : [...staged, encodeResignMove()]
         : [encodeResignMove()];
+
+    if (startNode?.matchState && startNode.matchJson) {
+      setError(null);
+      setBusy(true);
+      try {
+        const res = await postLatApi<GenBoardApplyResponse>("/gen_board_apply", {
+          match_state: startNode.matchState,
+          board_mvs: (startNode.boardMvs ?? []).join(","),
+          mvs: seq.map(bytesToHex).join(","),
+          reveal: spellReveal ? 1 : 0,
+        });
+        if (unmounted.current || gseq !== gameSeq.current) return;
+        const nextSt = gameStateFromHex(res.state);
+        if (!nextSt) throw new Error("Generaling resign returned an invalid state");
+        const hCur = histRef.current;
+        if (!hCur || !hCur.nodes.has(parentId)) return;
+        setStagedSpawns([]);
+        setUndoKinds([]);
+        setRedoStack([]);
+        setSpawnUnit(null);
+        clearSelection();
+        const after = H.pushAt(
+          hCur,
+          parentId,
+          encodeResignMove(),
+          nextSt,
+          "move",
+          undefined,
+          res.turn_ended
+            ? { matchState: res.match_state, matchJson: res.match_json, boardMvs: [], genLabels: [] }
+            : {
+                matchState: res.match_state,
+                matchJson: startNode.matchJson,
+                boardMvs: normalizeBoardMvs(res.board_mvs),
+                genLabels: startNode.genLabels ?? [],
+              },
+        );
+        const followed = gen === navGen.current;
+        commitHist(followed ? after : { ...after, current: hCur.current });
+        if (followed) {
+          invalidateView();
+          dropAnalysis();
+          setDoomRebateRequired(0);
+          setLastRevealToast(null);
+        }
+      } catch (e) {
+        if (!unmounted.current && gseq === gameSeq.current) setError(errText(e));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
     setStagedSpawns([]);
     setUndoKinds([]);
     setRedoStack([]);
@@ -3329,6 +3939,9 @@ export function MinionsBoard({
     }
 
     if (!h0) return false;
+    const nodeNow = H.node(h0, h0.current);
+    const inGenNow = Boolean(nodeNow?.matchJson && isGeneralingActive(nodeNow.matchJson));
+    if (inGenNow) return false;
     const startId = H.turnStart(h0, h0.current, turnInfo);
     if (startId === h0.current) return false;
     const path = H.path(h0, h0.current);
@@ -3336,7 +3949,8 @@ export function MinionsBoard({
     if (startIdx < 0 || startIdx >= path.length - 1) return false;
     const turnEntries = path
       .slice(startIdx + 1)
-      .filter((n): n is H.HNode & { move: Uint8Array } => n.move !== null);
+      .filter((n): n is H.HNode & { move: Uint8Array } => n.move !== null && !n.isGenStep);
+    if (turnEntries.length === 0) return false;
     const turnMoves = turnEntries.map((n) => n.move);
     const target = resolveUndoTarget(turnMoves);
     if (target === null) return false;
@@ -3345,13 +3959,15 @@ export function MinionsBoard({
 
     // Keep the unchanged prefix of this turn intact in `hist`; drop from the
     // removed action onward and replay only the suffix locally in <0.1ms (or
-    // via engine RPC when spells / tag>=8 moves are active so v8 state stays exact).
-    const prefixEndId = res.removedIndex === 0 ? startId : turnEntries[res.removedIndex - 1].id;
+    // via engine RPC / `/gen_board_apply` when spells, generaling, or tag>=8 moves are active).
+    const firstBoardParentId = turnEntries[0].parent ?? startId;
+    const prefixEndId = res.removedIndex === 0 ? firstBoardParentId : turnEntries[res.removedIndex - 1].id;
     const dropId = turnEntries[res.removedIndex].id;
     const prefixBoard = safeDecode(H.node(h0, prefixEndId)?.state);
     if (!prefixBoard) return false;
     const suffixMoves = turnEntries.slice(res.removedIndex + 1).map((n) => n.move);
-    const hasSpellOrExt = !!liveBaseD.spellsEnabled || turnMoves.some((m) => (m[0] ?? 0) >= 8);
+    const isGenMatchNow = Boolean(nodeNow?.matchState);
+    const hasSpellOrExt = isGenMatchNow || !!liveBaseD.spellsEnabled || turnMoves.some((m) => (m[0] ?? 0) >= 8);
 
     let curHist = H.drop(h0, dropId);
     let parentId = prefixEndId;
@@ -3483,7 +4099,7 @@ export function MinionsBoard({
         if (startIdx >= 0 && startIdx < path.length - 1) {
           turnMoves = path
             .slice(startIdx + 1)
-            .filter((n): n is H.HNode & { move: Uint8Array } => n.move !== null)
+            .filter((n): n is H.HNode & { move: Uint8Array } => n.move !== null && !n.isGenStep)
             .map((n) => n.move);
         }
       }
@@ -3517,7 +4133,16 @@ export function MinionsBoard({
       const startIdx = fromNode ? path.findIndex((n) => n.id === fromNode.id) + 1 : 1;
       const steps = path.slice(startIdx);
       const parts = [
-        ...steps.filter((n) => n.kind === "turn" || notEnd(n.move)).map((n) => H.moveLabel(n.move, n, d.n)),
+        ...steps
+          .filter((n) => {
+            if (n.kind === "turn") return true;
+            if (n.isGenStep) {
+              const lbl = (n.label ?? "").trim().toLowerCase();
+              return lbl !== "⚙end gen" && lbl !== "⚙end generaling" && lbl !== "end_generaling";
+            }
+            return notEnd(n.move);
+          })
+          .map((n) => H.moveLabel(n.move, n, d.n)),
         ...stagedLabels,
       ];
       return parts.length
@@ -3821,6 +4446,52 @@ export function MinionsBoard({
     setPendingAuction((prev) => (prev ? { ...prev, submitting: true } : prev));
     setError(null);
     try {
+      // Generaling auction settlement via POST /latapi/gen_bid.
+      if (pa.matchState) {
+        const data = await postLatApi<GenBidResponse>(
+          "/gen_bid",
+          {
+            match_state: pa.matchState,
+            mode: "auction",
+            human_bid: parsed,
+          },
+          ac.signal,
+        );
+        if (unmounted.current || ac.signal.aborted || seq !== gameSeq.current) return;
+        if (!isValidStateHex(data.state) || !data.match_state || !data.match_json || !data.auction || data.auction.mode !== "auction") {
+          throw new Error("Bid server returned an invalid Generaling auction result");
+        }
+        if (bidAbortRef.current === ac) bidAbortRef.current = null;
+        const humanSide: 0 | 1 = data.auction.human_side === "yellow" ? 0 : 1;
+        const nextFirst: Seat = humanSide === 0 ? "human" : "net";
+        const nextSecond: Seat = humanSide === 0 ? "net" : "human";
+        const info = openingGoldFromBidResponse(data);
+        const rootSt = gameStateFromHex(data.state);
+        if (!rootSt) throw new Error("Bid server returned an unreadable board state");
+        setPendingAuction(null);
+        seatsRef.current = [nextFirst, nextSecond];
+        setFirstSeat(nextFirst);
+        setSecondSeat(nextSecond);
+        if (tcRef.current.on) resetClock();
+        setHandle(null);
+        handleAt.current = null;
+        setOpeningGold(info);
+        setDoomRebateRequired(0);
+        setLastRevealToast(null);
+        setLastGenPlanMeta({ searchId: null, stage1Steps: null });
+        commitHist(
+          H.newHistory(rootSt, {
+            matchState: data.match_state,
+            matchJson: data.match_json,
+            boardMvs: [],
+            genLabels: [],
+          }),
+        );
+        invalidateView();
+        dropAnalysis();
+        return;
+      }
+
       const resp = await fetch(
         `/latapi/bid?state=${encodeURIComponent(pa.baseHex)}&mode=auction&human_bid=${encodeURIComponent(String(parsed))}`,
         { cache: "no-store", signal: ac.signal },
@@ -3854,10 +4525,15 @@ export function MinionsBoard({
     abortBid,
     bidConfig.bidMax,
     bidConfig.bidMin,
+    commitHist,
+    dropAnalysis,
     humanBidInput,
+    invalidateView,
     newGame,
     persistHumanBid,
     resetClock,
+    setHandle,
+    setOpeningGold,
     setPendingAuction,
   ]);
 
@@ -3876,6 +4552,20 @@ export function MinionsBoard({
       if (!(nextHumanCount === 1 && nextNetCount === 1)) {
         abortBid();
         setPendingAuction(null);
+        if (pa.matchState && pa.matchJson) {
+          void startGeneralingGame({
+            quick: false,
+            mapChoice: newGameCfg.mapChoice,
+            spellsWave: newGameCfg.spellsWave,
+            pointsToWin: newGameCfg.pointsToWin,
+            turnCap: newGameCfg.turnCap,
+            advNecroSel: newGameCfg.advNecroSel,
+            goldMode: "fixed",
+            fixedBid: fixedBidRef.current,
+            seatsNow: [nextFirst, nextSecond],
+          });
+          return;
+        }
         const previewD = tryDecodeBoard(pa.baseHex);
         if (previewD) {
           const bid = Math.round(clampBid(fixedBidRef.current, bidConfig.bidMin, bidConfig.bidMax));
@@ -3887,246 +4577,377 @@ export function MinionsBoard({
       }
     }
   };
-  const onChangeSpellsWave = (wave: number) => {
-    const clamped = Math.max(0, Math.min(MAX_SPELLS_WAVE, Math.trunc(wave)));
-    setSpellsWave(clamped);
-    try {
-      window.localStorage.setItem("minions.spellsWave.v1", String(clamped));
-    } catch {}
-    if (latticeAvail) {
-      void fetch(`/latapi/config?spells_wave=${clamped}`).catch(() => {});
-    }
-    if (
-      !busy &&
-      !thinking &&
-      !biddingBusy &&
-      hist &&
-      hist.nodes.size === 1 &&
-      d &&
-      isMatchStart(d) &&
-      d.ply === 0 &&
-      !compose &&
-      !walk &&
-      !deepLinkStateHex
-    ) {
-      if (clamped > 0 && latticeAvail) {
-        void startSpellGame({ wave: clamped, map: "random" });
-      } else if (clamped === 0 && d.spellsEnabled) {
-        const n = d?.n ?? DEFAULT_N;
-        startMapWithGold(
-          initialRandomMapBoard(getBoardSpec(n), {
-            withWater: true,
-            turnCap: selectedTurnCap,
-            pointsToWin: selectedPointsToWin,
+
+  const startGeneralingGame = useCallback(
+    async (opts: {
+      quick?: boolean;
+      mapChoice: string;
+      spellsWave: number;
+      pointsToWin: number;
+      turnCap: number;
+      advNecroSel: boolean;
+      goldMode: GoldMode;
+      fixedBid: number;
+      seed?: string;
+      seatsNow: [Seat, Seat];
+    }) => {
+      abortBid();
+      stopEngine();
+      setPendingAuction(null);
+      const seq = ++gameSeq.current;
+      const ac = new AbortController();
+      bidAbortRef.current = ac;
+      const hCount = (opts.seatsNow[0] === "human" ? 1 : 0) + (opts.seatsNow[1] === "human" ? 1 : 0);
+      const nCount = (opts.seatsNow[0] === "net" ? 1 : 0) + (opts.seatsNow[1] === "net" ? 1 : 0);
+      const wantAuction = opts.goldMode === "auction" && bidAvail && ((hCount === 1 && nCount === 1) || nCount === 2);
+      const wantEven = !wantAuction && opts.goldMode === "even" && bidAvail;
+
+      setBiddingBusy(wantEven || (wantAuction && nCount === 2));
+      setBusy(true);
+      setError(null);
+      setEvalState(null);
+      clearSelection();
+      setSpawnUnit(null);
+      setStagedSpawns([]);
+      setUndoKinds([]);
+      setRedoStack([]);
+      setCompose(null);
+      setNote(null);
+      setDoomRebateRequired(0);
+      setLastRevealToast(null);
+      setLastGenPlanMeta({ searchId: null, stage1Steps: null });
+      dropAnalysis();
+
+      const body: Record<string, unknown> = {
+        generaling: 1,
+        quick: opts.quick ? 1 : 0,
+        spells_wave: opts.spellsWave,
+        points_to_win: opts.pointsToWin,
+        turn_cap: opts.turnCap,
+        adv_necro_sel: opts.advNecroSel ? 1 : 0,
+        even_bid: wantEven ? 1 : 0,
+        reveal: spellReveal ? 1 : 0,
+      };
+      if (opts.mapChoice === "random_water") {
+        body.map = "random";
+        body.random_maps = 1;
+        body.water_maps = 1;
+      } else if (opts.mapChoice === "random_no_water") {
+        body.map = "random";
+        body.random_maps = 1;
+        body.water_maps = 0;
+      } else {
+        body.map = opts.mapChoice;
+        body.random_maps = 0;
+        body.water_maps = 0;
+      }
+      if (!wantEven && !wantAuction) {
+        body.bid = Math.round(clampBid(opts.fixedBid, bidConfig.bidMin, bidConfig.bidMax));
+      } else if (wantAuction) {
+        body.bid = 0;
+      }
+      if (opts.seed && opts.seed.trim() !== "") {
+        const parsedSeed = Number(opts.seed.trim());
+        if (Number.isFinite(parsedSeed) && parsedSeed >= 0) body.seed = Math.trunc(parsedSeed);
+      }
+
+      try {
+        const data = await postLatApi<GenNewResponse>("/new", body, ac.signal);
+        if (unmounted.current || ac.signal.aborted || seq !== gameSeq.current) return;
+        if (!data.match_state || !data.match_json || !data.state) {
+          throw new Error("Server did not return a Generaling match_state");
+        }
+        const rootSt = gameStateFromHex(data.state);
+        if (!rootSt) throw new Error("Server returned an unreadable board state");
+
+        if (wantAuction && hCount === 1 && nCount === 1) {
+          if (bidAbortRef.current === ac) bidAbortRef.current = null;
+          const snapshot: AuctionSnapshot = {
+            hist: histRef.current,
+            handle: handleRef.current,
+            handleAt: handleAt.current,
+            firstSeat: opts.seatsNow[0],
+            secondSeat: opts.seatsNow[1],
+            openingGold: openingGoldRef.current,
+          };
+          setHandle(null);
+          handleAt.current = null;
+          setOpeningGold(null);
+          setHumanBidInput(String(clampBid(humanBid, bidConfig.bidMin, bidConfig.bidMax)));
+          setPendingAuction({
+            baseHex: data.state,
+            matchState: data.match_state,
+            matchJson: data.match_json,
+            snapshot,
+            submitting: false,
+          });
+          commitHist(
+            H.newHistory(rootSt, {
+              matchState: data.match_state,
+              matchJson: data.match_json,
+              boardMvs: [],
+              genLabels: [],
+            }),
+          );
+          invalidateView();
+          return;
+        }
+
+        if (wantAuction && nCount === 2) {
+          const bidData = await postLatApi<GenBidResponse>(
+            "/gen_bid",
+            { match_state: data.match_state, mode: "eve_auction" },
+            ac.signal,
+          );
+          if (unmounted.current || ac.signal.aborted || seq !== gameSeq.current) return;
+          const bidSt = gameStateFromHex(bidData.state);
+          if (!bidSt || !bidData.match_state || !bidData.match_json) {
+            throw new Error("Invalid EvE Generaling auction result");
+          }
+          if (bidAbortRef.current === ac) bidAbortRef.current = null;
+          if (tcRef.current.on) resetClock();
+          setHandle(null);
+          handleAt.current = null;
+          setOpeningGold(openingGoldFromBidResponse(bidData));
+          commitHist(
+            H.newHistory(bidSt, {
+              matchState: bidData.match_state,
+              matchJson: bidData.match_json,
+              boardMvs: [],
+              genLabels: [],
+            }),
+          );
+          invalidateView();
+          return;
+        }
+
+        if (bidAbortRef.current === ac) bidAbortRef.current = null;
+        if (tcRef.current.on) resetClock();
+        setHandle(null);
+        handleAt.current = null;
+        const openInfo: OpeningGoldInfo | null = data.bid_info
+          ? openingGoldFromBidResponse(data.bid_info)
+          : { mode: "fixed", bid: Math.round(clampBid(opts.fixedBid, bidConfig.bidMin, bidConfig.bidMax)) };
+        setOpeningGold(openInfo);
+        commitHist(
+          H.newHistory(rootSt, {
+            matchState: data.match_state,
+            matchJson: data.match_json,
+            boardMvs: [],
+            genLabels: [],
           }),
         );
+        if (Array.isArray(data.board_legal_moves)) setSpellLegalMoves(data.board_legal_moves);
+        if (data.state_json?.spells !== undefined) setSpellStateJson(data.state_json.spells);
+        invalidateView();
+      } catch (e) {
+        if (bidAbortRef.current === ac) bidAbortRef.current = null;
+        if (!unmounted.current && !ac.signal.aborted && seq === gameSeq.current) {
+          setError(`Failed to start Generaling game: ${errText(e)}`);
+        }
+      } finally {
+        if (!unmounted.current && seq === gameSeq.current) {
+          setBiddingBusy(false);
+          setBusy(false);
+        }
       }
-    }
-  };
-  const onChangeSpellsDetK = (k: number) => {
-    const clamped = Math.max(1, Math.min(64, Math.trunc(k)));
-    setSpellsDetK(clamped);
-    try {
-      window.localStorage.setItem("minions.spellsDetK.v1", String(clamped));
-    } catch {}
-    if (latticeAvail) {
-      void fetch(`/latapi/config?spells_det_k=${clamped}`).catch(() => {});
-    }
-  };
-  const startSpellGame = async (opts?: { roster?: string; wave?: number; map?: string }) => {
-    const bid = Math.round(clampBid(fixedBidRef.current, bidConfig.bidMin, bidConfig.bidMax));
+    },
+    [
+      abortBid,
+      bidAvail,
+      bidConfig.bidMax,
+      bidConfig.bidMin,
+      clearSelection,
+      commitHist,
+      dropAnalysis,
+      humanBid,
+      invalidateView,
+      resetClock,
+      setBusy,
+      setCompose,
+      setHandle,
+      setOpeningGold,
+      setPendingAuction,
+      setStagedSpawns,
+      setUndoKinds,
+      spellReveal,
+      stopEngine,
+    ],
+  );
+
+  const startSpellGame = async (opts?: {
+    roster?: string;
+    wave?: number;
+    map?: string;
+    pointsToWin?: number;
+    turnCap?: number;
+    advNecroSel?: boolean;
+    bid?: number;
+    seed?: string;
+  }) => {
+    const bid = Math.round(clampBid(opts?.bid ?? fixedBidRef.current, bidConfig.bidMin, bidConfig.bidMax));
     const wave = opts?.wave ?? spellsWave;
-    const mapId = opts?.map ?? "random";
+    const mapChoice = opts?.map ?? "random_water";
+    const ptw = opts?.pointsToWin ?? selectedPointsToWin;
+    const cap = opts?.turnCap ?? selectedTurnCap;
+    const advNecro = opts?.advNecroSel ?? ptw > 1;
     const q = new URLSearchParams({
+      generaling: "0",
       spells_wave: String(wave),
       bid: String(bid),
-      points_to_win: String(selectedPointsToWin),
-      turn_cap: String(selectedTurnCap),
-      adv_necro_sel: selectedPointsToWin > 1 ? "1" : "0",
+      points_to_win: String(ptw),
+      turn_cap: String(cap),
+      adv_necro_sel: advNecro ? "1" : "0",
       reveal: spellReveal ? "1" : "0",
     });
     if (opts?.roster) q.set("roster", opts.roster);
+    if (opts?.seed && opts.seed.trim() !== "") q.set("seed", opts.seed.trim());
     try {
       const r = await fetch(`/latapi/new?${q.toString()}`, { cache: "no-store" });
       const data = (await r.json()) as NewGameApiResponse & { error?: string };
       if (!r.ok || !data.state) throw new Error(data.error ?? `HTTP ${r.status}`);
       if (tcOn) resetClock();
       const decoded = tryDecodeBoard(data.state);
-      const hex = decoded ? bytesToHex(encodeBoard(overlayMapOnDecodedBoard(decoded, mapId))) : data.state;
+      let hex = data.state;
+      if (decoded) {
+        const mapped =
+          mapChoice === "random_no_water"
+            ? (() => {
+                const m = initialRandomMapBoard(decoded.spec, { withWater: false, turnCap: decoded.turnCap, pointsToWin: decoded.pointsToWin });
+                return {
+                  ...decoded,
+                  graveyardMask: m.graveyardMask,
+                  waterMask: m.waterMask,
+                  isGraveyard: m.isGraveyard,
+                  graveyardCells: m.graveyardCells,
+                  isWater: m.isWater,
+                  waterCells: m.waterCells,
+                };
+              })()
+            : overlayMapOnDecodedBoard(decoded, mapChoice === "random_water" ? "random" : mapChoice);
+        hex = bytesToHex(encodeBoard(mapped));
+      }
       void newGame(hex, { openingGold: { mode: "fixed", bid } });
     } catch (e) {
       setError(`Failed to start spell game: ${errText(e)}`);
     }
   };
-  const restart = () => {
-    if (spellsWave > 0 && latticeAvail) {
-      void startSpellGame({ map: "random" });
-      return;
-    }
-    const n = d?.n ?? DEFAULT_N;
-    startMapWithGold(
-      initialRandomMapBoard(getBoardSpec(n), {
-        withWater: true,
-        turnCap: selectedTurnCap,
-        pointsToWin: selectedPointsToWin,
-      }),
-    );
-  };
-  const restartStandardMap = (mapId: string) => {
-    if (spellsWave > 0 && latticeAvail) {
-      void startSpellGame({ map: mapId });
-      return;
-    }
-    if (mapId === "random") {
+
+  /** 1-click Quick Game: randomizes EVERYTHING (Generaling 22-slot techline, random water map,
+   *  Wave-6 spells, adv necro selection, even-bid) AND 50/50 randomly assigns Yellow vs Blue
+   *  between the two currently selected players! */
+  const startQuickGame = useCallback(
+    (overrideSeats?: [Seat, Seat]) => {
+      stopEngine();
+      const { seats: nextSeats } = randomizeSeatColors(overrideSeats ?? seatsRef.current);
+      seatsRef.current = nextSeats;
+      setFirstSeat(nextSeats[0]);
+      setSecondSeat(nextSeats[1]);
+      if (latticeAvail) {
+        void startGeneralingGame({
+          quick: true,
+          mapChoice: "random_water",
+          spellsWave: MAX_SPELLS_WAVE,
+          pointsToWin: 1,
+          turnCap: 120,
+          advNecroSel: true,
+          goldMode: bidAvail ? "even" : "fixed",
+          fixedBid: DEFAULT_BID,
+          seatsNow: nextSeats,
+        });
+        return;
+      }
+      const n = d?.n ?? DEFAULT_N;
       startMapWithGold(
-        initialRandomMapBoard(getBoardSpec(10), {
+        initialRandomMapBoard(getBoardSpec(n), {
           withWater: true,
           turnCap: selectedTurnCap,
           pointsToWin: selectedPointsToWin,
         }),
       );
-      return;
-    }
-    if (mapId === "default") {
-      startMapWithGold(initialBoard(getBoardSpec(10), { turnCap: selectedTurnCap, pointsToWin: selectedPointsToWin }));
-      return;
-    }
-    startMapWithGold(
-      initialStandardMapBoard(getBoardSpec(10), mapId, {
-        turnCap: selectedTurnCap,
-        pointsToWin: selectedPointsToWin,
-      }),
-    );
-  };
-  const onChangePointsToWin = (ptw: number) => {
-    const prevPtw = selectedPointsToWinRef.current;
-    persistSelectedPointsToWin(ptw);
-    // When switching from 1-pt to multi-point, default turnCap to 0 (No cap),
-    // while still allowing manual override via TurnCapPicker.
-    const nextCap = prevPtw === 1 && ptw > 1 ? 0 : selectedTurnCapRef.current;
-    if (nextCap !== selectedTurnCapRef.current) {
-      persistSelectedTurnCap(nextCap);
-    }
-    const pa = pendingAuctionRef.current;
-    if (pa) {
-      const previewD = tryDecodeBoard(pa.baseHex);
-      if (previewD && (previewD.pointsToWin !== ptw || previewD.turnCap !== nextCap)) {
-        const updated = { ...previewD, pointsToWin: ptw, turnCap: nextCap };
-        const updatedHex = bytesToHex(encodeBoard(updated));
-        setPendingAuction((prev) => (prev ? { ...prev, baseHex: updatedHex } : prev));
-        commitHist(H.newHistory(gameStateFromDecoded(updated)));
-        invalidateView();
+    },
+    [bidAvail, d?.n, latticeAvail, selectedPointsToWin, selectedTurnCap, startGeneralingGame, startMapWithGold, stopEngine],
+  );
+
+  /** Start a customized game from `NewGameModal`. */
+  const startCustomGame = useCallback(
+    (cfg: NewGameConfig, modalSeats: [Seat, Seat]) => {
+      stopEngine();
+      setNewGameCfg(cfg);
+      saveNewGameConfig(cfg);
+      persistSelectedPointsToWin(cfg.pointsToWin);
+      persistSelectedTurnCap(cfg.turnCap);
+      persistGoldMode(cfg.goldMode);
+      persistFixedBid(cfg.fixedBid);
+      setSpellsWave(cfg.spellsWave);
+      setSpellsDetK(cfg.spellsDetK);
+      try {
+        window.localStorage.setItem("minions.spellsWave.v1", String(cfg.spellsWave));
+        window.localStorage.setItem("minions.spellsDetK.v1", String(cfg.spellsDetK));
+      } catch {}
+      if (latticeAvail) {
+        void fetch(`/latapi/config?spells_wave=${cfg.spellsWave}&spells_det_k=${cfg.spellsDetK}`).catch(() => {});
       }
-      return;
-    }
-    if (
-      !busy &&
-      !thinking &&
-      !biddingBusy &&
-      hist &&
-      hist.nodes.size === 1 &&
-      d &&
-      isMatchStart(d) &&
-      d.ply === 0 &&
-      (d.pointsToWin !== ptw || d.turnCap !== nextCap) &&
-      !compose &&
-      !walk &&
-      !deepLinkStateHex
-    ) {
-      if (tcOn) resetClock();
-      void newGame(bytesToHex(encodeBoard({ ...d, pointsToWin: ptw, turnCap: nextCap })), {
-        openingGold: openingGoldRef.current,
-      });
-    }
-  };
-  const onChangeTurnCap = (cap: number) => {
-    persistSelectedTurnCap(cap);
-    // While a sealed-bid auction is open, update both the previewed board and
-    // pendingAuction.baseHex to the new turnCap without dismissing the card.
-    const pa = pendingAuctionRef.current;
-    if (pa) {
-      const previewD = tryDecodeBoard(pa.baseHex);
-      if (previewD && previewD.turnCap !== cap) {
-        const updated = { ...previewD, turnCap: cap };
-        const updatedHex = bytesToHex(encodeBoard(updated));
-        setPendingAuction((prev) => (prev ? { ...prev, baseHex: updatedHex } : prev));
-        commitHist(H.newHistory(gameStateFromDecoded(updated)));
-        invalidateView();
-      }
-      return;
-    }
-    // If sitting on a fresh untouched Turn 0 opening (no moves played yet), apply
-    // the new turn cap immediately while preserving the current map layout.
-    if (
-      !busy &&
-      !thinking &&
-      !biddingBusy &&
-      hist &&
-      hist.nodes.size === 1 &&
-      d &&
-      isMatchStart(d) &&
-      d.ply === 0 &&
-      d.turnCap !== cap &&
-      !compose &&
-      !walk &&
-      !deepLinkStateHex
-    ) {
-      if (tcOn) resetClock();
-      void newGame(bytesToHex(encodeBoard({ ...d, turnCap: cap })), {
-        openingGold: openingGoldRef.current,
-      });
-    }
-  };
-  const onChangeGoldMode = (nextMode: GoldMode) => {
-    persistGoldMode(nextMode);
-    const pa = pendingAuctionRef.current;
-    if (pa && nextMode !== "auction") {
-      abortBid();
-      setPendingAuction(null);
-      const previewD = tryDecodeBoard(pa.baseHex);
-      if (previewD) {
-        if (nextMode === "even" && isGoldModeEligible("even", goldCtx)) {
-          void startBidEndpointGame(previewD, "even");
-        } else {
-          const bid = Math.round(clampBid(fixedBidRef.current, bidConfig.bidMin, bidConfig.bidMax));
-          if (tcOn) resetClock();
-          void newGame(bytesToHex(encodeBoard(withStartingBid(previewD, bid))), {
-            openingGold: { mode: "fixed", bid },
-          });
-        }
-      }
-    }
-  };
-  const onChangeFixedBid = (rawBid: number) => {
-    const bid = Math.round(clampBid(rawBid, bidConfig.bidMin, bidConfig.bidMax));
-    persistFixedBid(bid);
-    // On an untouched Turn 0 opening in Fixed mode, apply immediately while
-    // preserving the current map layout and turn cap.
-    if (
-      activeGoldMode === "fixed" &&
-      !busy &&
-      !thinking &&
-      !biddingBusy &&
-      !pendingAuctionRef.current &&
-      hist &&
-      hist.nodes.size === 1 &&
-      d &&
-      isMatchStart(d) &&
-      d.ply === 0 &&
-      !compose &&
-      !walk &&
-      !deepLinkStateHex
-    ) {
-      const nextBoard = withStartingBid(d, bid);
-      if (nextBoard.money[0] !== d.money[0] || nextBoard.money[1] !== d.money[1]) {
-        if (tcOn) resetClock();
-        void newGame(bytesToHex(encodeBoard(nextBoard)), {
-          openingGold: { mode: "fixed", bid },
+
+      const { seats: nextSeats } = applyColorAssignment(modalSeats, cfg.colorMode);
+      seatsRef.current = nextSeats;
+      setFirstSeat(nextSeats[0]);
+      setSecondSeat(nextSeats[1]);
+
+      if (cfg.generaling && latticeAvail) {
+        void startGeneralingGame({
+          quick: false,
+          mapChoice: cfg.mapChoice,
+          spellsWave: cfg.spellsWave,
+          pointsToWin: cfg.pointsToWin,
+          turnCap: cfg.turnCap,
+          advNecroSel: cfg.advNecroSel,
+          goldMode: cfg.goldMode,
+          fixedBid: cfg.fixedBid,
+          seed: cfg.seed,
+          seatsNow: nextSeats,
         });
+        return;
       }
-    }
-  };
-  const activeStandardMap = d && d.n === 10 ? findStandardMapPreset(d.graveyardMask, d.waterMask) : null;
+
+      if (cfg.spellsWave > 0 && latticeAvail) {
+        void startSpellGame({
+          roster: cfg.classicRoster,
+          wave: cfg.spellsWave,
+          map: cfg.mapChoice,
+          pointsToWin: cfg.pointsToWin,
+          turnCap: cfg.turnCap,
+          advNecroSel: cfg.advNecroSel,
+          bid: cfg.fixedBid,
+          seed: cfg.seed,
+        });
+        return;
+      }
+
+      const spec = getBoardSpec(cfg.mapChoice === "random_water" || cfg.mapChoice === "random_no_water" ? (d?.n ?? DEFAULT_N) : 10);
+      const baseBoard =
+        cfg.mapChoice === "random_water"
+          ? initialRandomMapBoard(spec, { withWater: true, turnCap: cfg.turnCap, pointsToWin: cfg.pointsToWin })
+          : cfg.mapChoice === "random_no_water"
+            ? initialRandomMapBoard(spec, { withWater: false, turnCap: cfg.turnCap, pointsToWin: cfg.pointsToWin })
+            : cfg.mapChoice === "default"
+              ? initialBoard(spec, { turnCap: cfg.turnCap, pointsToWin: cfg.pointsToWin })
+              : initialStandardMapBoard(getBoardSpec(10), cfg.mapChoice, { turnCap: cfg.turnCap, pointsToWin: cfg.pointsToWin });
+      startMapWithGold(baseBoard);
+    },
+    [
+      d?.n,
+      latticeAvail,
+      persistFixedBid,
+      persistGoldMode,
+      persistSelectedPointsToWin,
+      persistSelectedTurnCap,
+      startGeneralingGame,
+      startMapWithGold,
+      stopEngine,
+    ],
+  );
+
   const formattedOpeningGold = useMemo(
     () => (openingGold && !pendingAuction ? formatOpeningGold(openingGold) : null),
     [openingGold, pendingAuction],
@@ -4137,15 +4958,42 @@ export function MinionsBoard({
   );
   const controlsLocked = busy || biddingBusy || !!pendingAuction?.submitting;
 
+  const activeSettingsSummary = useMemo(
+    () =>
+      summarizeActiveSettings({
+        generaling: isGeneralingMatch,
+        spellsWave: d?.spellsEnabled ? (d.spells?.spellsWave ?? spellsWave) : 0,
+        pointsToWin: curMatchJson?.points_to_win ?? d?.pointsToWin ?? selectedPointsToWin,
+        turnCap: curMatchJson?.turn_cap ?? d?.turnCap ?? selectedTurnCap,
+        goldLabel: openingGold
+          ? openingGold.mode === "even"
+            ? "Even"
+            : openingGold.mode === "auction" || openingGold.mode === "eve_auction"
+              ? "Bid"
+              : formatBidLabel(openingGold.bid)
+          : null,
+      }),
+    [isGeneralingMatch, d, spellsWave, curMatchJson, selectedPointsToWin, selectedTurnCap, openingGold],
+  );
+  const modalConfig = useMemo<NewGameConfig>(
+    () => ({
+      ...newGameCfg,
+      spellsDetK,
+    }),
+    [newGameCfg, spellsDetK],
+  );
+
   const me = d?.side ?? 0;
   const endLabel =
     d == null
       ? "End"
-      : mustPickOffer
-        ? "Pick spell offer"
-        : baseD?.spellsEnabled && baseD.phase === PHASE_ATTACK && !baseD.spawnLocked
-          ? "Spawn & Spells →"
-          : "End turn";
+      : inGeneralingPhase
+        ? "Finish Generaling ↑"
+        : mustPickOffer
+          ? "Pick spell offer"
+          : baseD?.spellsEnabled && baseD.phase === PHASE_ATTACK && !baseD.spawnLocked
+            ? "Spawn & Spells →"
+            : "End turn";
   const hasRightCol = latticeOn || analysisOn;
   const inspectStore = useMemo(() => new InspectStore(), []);
   useEffect(() => {
@@ -4161,7 +5009,7 @@ export function MinionsBoard({
 
   return (
     <section>
-      {/* ── unified single-row compact top bar ───────────────────────────── */}
+      {/* ── slim unified single-row top bar ─────────────────────────────── */}
       <div className="minions-toolbar">
         <div className="minions-toolbar-group">
           {topBar && (
@@ -4180,6 +5028,14 @@ export function MinionsBoard({
               {state == null ? "Loading…" : d == null ? "Unreadable" : outcomeLabel(state.outcome, d)}
             </span>
           )}
+          <button
+            type="button"
+            className="settings-chip"
+            onClick={() => setNewGameModalOpen(true)}
+            title="Current match rules — click to customize in New Game setup"
+          >
+            {activeSettingsSummary}
+          </button>
           {thinking && <span className="badge badge--accent">thinking…</span>}
           {biddingBusy && <span className="badge badge--accent">pricing…</span>}
           {pendingAuction && <span className="badge badge--warn">bid…</span>}
@@ -4202,91 +5058,24 @@ export function MinionsBoard({
         <div className="minions-toolbar-group">
           <SeatPicker side={0} label={SIDE_LABEL[0]} seat={firstSeat} onChange={(v) => changeSeat(0, v)} />
           <SeatPicker side={1} label={SIDE_LABEL[1]} seat={secondSeat} onChange={(v) => changeSeat(1, v)} />
-          <PointsToWinPicker
-            pointsToWin={selectedPointsToWin}
-            activePointsToWin={d?.pointsToWin ?? null}
-            disabled={controlsLocked}
-            onChange={onChangePointsToWin}
-          />
-          <TurnCapPicker
-            turnCap={selectedTurnCap}
-            activeTurnCap={d?.turnCap ?? null}
-            disabled={controlsLocked}
-            onChange={onChangeTurnCap}
-          />
-          <GoldPicker
-            selectedMode={goldMode}
-            effectiveMode={activeGoldMode}
-            fixedBid={fixedBid}
-            bidMin={bidConfig.bidMin}
-            bidMax={bidConfig.bidMax}
-            ctx={goldCtx}
-            disabled={controlsLocked}
-            onChangeMode={onChangeGoldMode}
-            onChangeFixedBid={onChangeFixedBid}
-          />
-          {latticeAvail && (
-            <label
-              className="btn btn--sm"
-              style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "0.1rem 0.35rem" }}
-              title="Spell Era wave for new games (0 = Off, 6 = Full-46 spells)"
-            >
-              <span style={{ opacity: 0.72, fontSize: "0.7rem" }}>✦</span>
-              <select
-                aria-label="Spells wave"
-                value={spellsWave}
-                disabled={controlsLocked}
-                onChange={(e) => onChangeSpellsWave(Number(e.target.value))}
-                style={{ font: "inherit", background: "transparent", color: "inherit", border: "none", padding: 0 }}
-              >
-                <option value={0}>No Spells</option>
-                <option value={1}>Wave 1 (12)</option>
-                <option value={2}>Wave 2 (19)</option>
-                <option value={3}>Wave 3 (26)</option>
-                <option value={4}>Wave 4 (35)</option>
-                <option value={5}>Wave 5 (41)</option>
-                <option value={6}>Wave 6 (Full-46)</option>
-              </select>
-            </label>
-          )}
-          {latticeAvail && (spellsWave > 0 || d?.spellsEnabled) && (
-            <label
-              className="btn btn--sm"
-              style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "0.1rem 0.35rem" }}
-              title="PIMC determinization worlds K for spell-era search (1..64)"
-            >
-              <span style={{ opacity: 0.72, fontSize: "0.7rem" }}>detK</span>
-              <select
-                aria-label="Spells determinization K"
-                value={spellsDetK}
-                disabled={controlsLocked}
-                onChange={(e) => onChangeSpellsDetK(Number(e.target.value))}
-                style={{ font: "inherit", background: "transparent", color: "inherit", border: "none", padding: 0 }}
-              >
-                {[1, 2, 4, 8, 16, 32, 64].map((k) => (
-                  <option key={k} value={k}>
-                    {k}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
           <button
             type="button"
             className="btn btn--sm btn--primary"
-            onClick={restart}
+            onClick={() => startQuickGame()}
             disabled={controlsLocked}
-            title="Start a new game on a freshly randomized symmetric map with water"
+            title="1-click instant game: randomizes map+water, 22-slot Generaling techline, Wave-6 spells, even-bid, and 50/50 Yellow/Blue colors between the two selected players"
           >
-            New
+            ⚡ Quick Game
           </button>
-          {d?.n === 10 && (
-            <StandardMapPicker
-              activeName={activeStandardMap?.name ?? null}
-              disabled={controlsLocked}
-              onSelect={restartStandardMap}
-            />
-          )}
+          <button
+            type="button"
+            className="btn btn--sm"
+            onClick={() => setNewGameModalOpen(true)}
+            disabled={controlsLocked}
+            title="Open customizable New Game setup menu"
+          >
+            New Game…
+          </button>
           {/* Pause is not analysis: the seats and the record stay as they are,
               and an in-flight search is cut off rather than allowed to land the
               move it was already committed to. */}
@@ -4379,20 +5168,22 @@ export function MinionsBoard({
           <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
             <button
               type="button"
-              className="btn btn--sm"
-              onClick={restart}
+              className="btn btn--sm btn--primary"
+              onClick={() => startQuickGame()}
               disabled={controlsLocked}
-              title="Start a new game on a freshly randomized symmetric map with water"
+              title="Start an instant fully randomized Generaling match with 50/50 color swap"
             >
-              New game
+              ⚡ Quick Game
             </button>
-            {d.n === 10 && (
-              <StandardMapPicker
-                activeName={activeStandardMap?.name ?? null}
-                disabled={controlsLocked}
-                onSelect={restartStandardMap}
-              />
-            )}
+            <button
+              type="button"
+              className="btn btn--sm"
+              onClick={() => setNewGameModalOpen(true)}
+              disabled={controlsLocked}
+              title="Open customizable New Game setup menu"
+            >
+              New Game…
+            </button>
           </div>
         </div>
       )}
@@ -4415,6 +5206,20 @@ export function MinionsBoard({
             ✕
           </button>
         </div>
+      )}
+
+      {isGeneralingMatch && d && curMatchJson && (
+        <TechlinePanel
+          matchJson={curMatchJson}
+          board={d}
+          canAct={canActGeneraling}
+          busy={busy}
+          doomRebateRequired={doomRebateRequired}
+          lastRevealToast={lastRevealToast}
+          onDismissRevealToast={() => setLastRevealToast(null)}
+          onGenMove={(moveKey) => void applyGenMove(moveKey)}
+          onHoverUnit={(unitId, side) => inspectStore.setShopUnit(unitId, side)}
+        />
       )}
 
       {d && (
@@ -4854,13 +5659,15 @@ export function MinionsBoard({
                 onDoubleClick={() => resetPaneWidth("turn")}
               />
               <div className="minions-col-right">
-              {latticeOn ? (
+              {latticeOn || (analysisOn && isGeneralingMatch && latticeAvail) ? (
                 /* Keyed: analysis and play are separate panels (switching remounts, so
                    play follows the net's moves again). */
                 analysisOn ? (
                   <LatticePanel
                     key="analysis"
                     state={canAnalyse && !compose ? shownState : null}
+                    matchState={canAnalyse && !compose ? curMatchState : null}
+                    matchJson={canAnalyse && !compose ? curMatchJson : null}
                     auto
                     showStats={showStats}
                     flipped={flipped}
@@ -4869,6 +5676,10 @@ export function MinionsBoard({
                   <LatticePanel
                     key="play"
                     state={state}
+                    matchState={curMatchState}
+                    matchJson={curMatchJson}
+                    externalSearchId={lastGenPlanMeta.searchId}
+                    externalStage1Steps={lastGenPlanMeta.stage1Steps}
                     initialSearchId={deepLinkSearchId}
                     initialStateHex={deepLinkStateHex}
                     showStats={showStats}
@@ -5249,6 +6060,21 @@ export function MinionsBoard({
         </div>
       )}
       <ShopDragGhost dragStore={dragStore} board={d} />
+      <NewGameModal
+        open={newGameModalOpen}
+        onClose={() => setNewGameModalOpen(false)}
+        config={modalConfig}
+        yellowSeat={firstSeat}
+        blueSeat={secondSeat}
+        latticeAvail={latticeAvail}
+        canGeneraling={genServerCfg.canGeneraling || genServerCfg.defaultGeneraling}
+        bidAvail={bidAvail}
+        bidMin={bidConfig.bidMin}
+        bidMax={bidConfig.bidMax}
+        busy={controlsLocked}
+        onStartGame={startCustomGame}
+        onQuickGame={startQuickGame}
+      />
     </section>
   );
 }
@@ -5940,190 +6766,6 @@ const LiveUnitInspector = memo(function LiveUnitInspector({
   );
 });
 
-function PointsToWinPicker({
-  pointsToWin,
-  activePointsToWin,
-  disabled,
-  onChange,
-}: {
-  pointsToWin: number;
-  activePointsToWin: number | null;
-  disabled: boolean;
-  onChange: (ptw: number) => void;
-}) {
-  const mismatch = activePointsToWin !== null && activePointsToWin !== pointsToWin;
-  return (
-    <label
-      className="turn-cap-picker points-to-win-picker"
-      title={
-        mismatch
-          ? `Board points to win for new games (current game: first to ${activePointsToWin})`
-          : "Board points required to win the match (switching from 1 to multi-point defaults turn cap to No cap)"
-      }
-    >
-      <span>Pts</span>
-      <select
-        value={pointsToWin}
-        disabled={disabled}
-        aria-label="Points to win"
-        onChange={(e) => {
-          const v = Number(e.target.value);
-          e.currentTarget.blur();
-          if (Number.isInteger(v) && VALID_POINTS_TO_WIN.has(v)) onChange(v);
-        }}
-      >
-        {POINTS_TO_WIN_OPTIONS.map((opt) => (
-          <option key={opt.value} value={opt.value}>
-            {opt.label}
-          </option>
-        ))}
-      </select>
-    </label>
-  );
-}
-
-function TurnCapPicker({
-  turnCap,
-  activeTurnCap,
-  disabled,
-  onChange,
-}: {
-  turnCap: number;
-  activeTurnCap: number | null;
-  disabled: boolean;
-  onChange: (cap: number) => void;
-}) {
-  const activeDesc =
-    activeTurnCap == null ? null : activeTurnCap === 0 ? "No cap (∞)" : `${activeTurnCap} turns`;
-  const mismatch = activeTurnCap !== null && activeTurnCap !== turnCap;
-  return (
-    <label
-      className="turn-cap-picker"
-      title={
-        mismatch && activeDesc
-          ? `Turn cap for new games (current game: ${activeDesc})`
-          : "Turn cap for new games (No cap = play until necromancer kill or graveyard win)"
-      }
-    >
-      <span>Cap</span>
-      <select
-        value={turnCap}
-        disabled={disabled}
-        aria-label="Turn cap"
-        onChange={(e) => {
-          const v = Number(e.target.value);
-          e.currentTarget.blur();
-          if (Number.isInteger(v) && VALID_TURN_CAPS.has(v)) onChange(v);
-        }}
-      >
-        {TURN_CAP_OPTIONS.map((opt) => (
-          <option key={opt.value} value={opt.value}>
-            {opt.label}
-          </option>
-        ))}
-      </select>
-    </label>
-  );
-}
-
-function GoldPicker({
-  selectedMode,
-  effectiveMode,
-  fixedBid,
-  bidMin,
-  bidMax,
-  ctx,
-  disabled,
-  onChangeMode,
-  onChangeFixedBid,
-}: {
-  selectedMode: GoldMode;
-  effectiveMode: GoldMode;
-  fixedBid: number;
-  bidMin: number;
-  bidMax: number;
-  ctx: GoldModeContext;
-  disabled: boolean;
-  onChangeMode: (mode: GoldMode) => void;
-  onChangeFixedBid: (bid: number) => void;
-}) {
-  const evenReason = goldModeDisabledReason("even", ctx);
-  const auctionReason = goldModeDisabledReason("auction", ctx);
-  const bidOptions = useMemo(() => {
-    const out: number[] = [];
-    for (let b = bidMin; b <= bidMax; b++) out.push(b);
-    return out;
-  }, [bidMin, bidMax]);
-  const clampedFixed = Math.round(clampBid(fixedBid, bidMin, bidMax));
-  const fallbackNote =
-    selectedMode !== effectiveMode
-      ? ` (saved ${selectedMode === "even" ? "Even (auto)" : "Bid (auction)"} unavailable for current seats/engine; using Fixed)`
-      : "";
-  const disabledNotes = [
-    evenReason ? `Even (auto): ${evenReason}` : null,
-    auctionReason ? `Bid (auction): ${auctionReason}` : null,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-  const pickerTitle = `Starting gold mode${fallbackNote}${disabledNotes ? ` — ${disabledNotes}` : ""}`;
-
-  return (
-    <span className="gold-picker" title={pickerTitle}>
-      <label className="gold-picker-label">
-        <span>$</span>
-        <select
-          value={effectiveMode}
-          disabled={disabled}
-          aria-label="Starting gold mode"
-          onChange={(e) => {
-            const m = e.target.value as GoldMode;
-            e.currentTarget.blur();
-            if (VALID_GOLD_MODES.has(m) && isGoldModeEligible(m, ctx)) onChangeMode(m);
-          }}
-        >
-          <option value="fixed" title="Choose fixed starting gold (-5 to +10)">
-            Fixed
-          </option>
-          <option
-            value="even"
-            disabled={evenReason !== null}
-            title={evenReason ?? "Engine computes the fairest starting gold for this map"}
-          >
-            Even
-          </option>
-          <option
-            value="auction"
-            disabled={auctionReason !== null}
-            title={auctionReason ?? "Sealed-bid auction for Yellow vs Blue starting gold"}
-          >
-            Bid
-          </option>
-        </select>
-      </label>
-      {effectiveMode === "fixed" && (
-        <select
-          className="gold-picker-bid"
-          value={clampedFixed}
-          disabled={disabled}
-          aria-label="Fixed starting gold"
-          title="Starting gold handicap (positive = Blue gold, negative = Yellow gold)"
-          onChange={(e) => {
-            const v = Number(e.target.value);
-            e.currentTarget.blur();
-            if (Number.isInteger(v)) onChangeFixedBid(v);
-          }}
-        >
-          {bidOptions.map((b) => (
-            <option key={b} value={b}>
-              {formatBidLabel(b)}
-            </option>
-          ))}
-        </select>
-      )}
-    </span>
-  );
-}
-
 function SealedBidCard({
   bidInput,
   bidMin,
@@ -6182,46 +6824,6 @@ function SealedBidCard({
         </button>
       </div>
     </form>
-  );
-}
-
-function StandardMapPicker({
-  activeName,
-  disabled,
-  onSelect,
-}: {
-  activeName: string | null;
-  disabled: boolean;
-  onSelect: (mapId: string) => void;
-}) {
-  return (
-    <select
-      className="map-picker-select"
-      value=""
-      disabled={disabled}
-      aria-label="Standard map"
-      title={
-        activeName
-          ? `Current map: ${activeName} — choose a standard 10×10 map to start a new game`
-          : "Start a new game on a standard 10×10 map"
-      }
-      onChange={(e) => {
-        const id = e.target.value;
-        e.currentTarget.blur();
-        if (id) onSelect(id);
-      }}
-    >
-      <option value="" disabled hidden>
-        {activeName ?? "Maps"}
-      </option>
-      <option value="random">Random (Water)</option>
-      <option value="default">Default (All land)</option>
-      {STANDARD_MAPS_10.map((m) => (
-        <option key={m.id} value={m.id}>
-          {m.name}
-        </option>
-      ))}
-    </select>
   );
 }
 

@@ -40,7 +40,7 @@ use minions_engine::lattice::{
 };
 use minions_engine::lattice_ort::{runner_report, OrtLatticeEval};
 use minions_engine::lattice_ui::{
-    configure_with_meta, serve_http as serve_lattice_http, set_generaling_ui_config,
+    configure_with_gen_eval, serve_http as serve_lattice_http, set_generaling_ui_config,
     set_spells_det_k, set_spells_wave, GeneralingUiConfig, NetMeta,
 };
 use minions_engine::map::{idx, N as MAP_N, NO_CELL, NUM_CELLS};
@@ -2792,11 +2792,33 @@ fn lattice_play_with_meta_mode(
     inflight: usize,
     legacy_defaults: bool,
 ) -> Result<(String, Option<LatticePlay>, Option<NetMeta>, Vec<String>)> {
+    let (name, play, meta, _gen_eval, keys) =
+        lattice_play_with_gen_eval(spec, n1, inflight, legacy_defaults, "trt", true, None, None)?;
+    Ok((name, play, meta, keys))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lattice_play_with_gen_eval(
+    spec: &str,
+    n1: u32,
+    inflight: usize,
+    legacy_defaults: bool,
+    ep: &str,
+    fp16: bool,
+    gen_net: Option<&Path>,
+    ebm_net: Option<&Path>,
+) -> Result<(
+    String,
+    Option<LatticePlay>,
+    Option<NetMeta>,
+    Option<Arc<dyn GeneralingEval>>,
+    Vec<String>,
+)> {
     // `bridge:<steps net>`: the lattice search on a steps value net (tier-1
     // values, tier-2 child values on partial turns, uniform priors).
     if let Some(net) = spec.strip_prefix("bridge:") {
         let eval: Arc<dyn LatticeEval> = Arc::new(StepsBridge {
-            eval: load_step_eval_runners(net, "trt", 1)?,
+            eval: load_step_eval_runners(net, ep, 1)?,
         });
         let play = LatticePlay {
             eval,
@@ -2806,7 +2828,7 @@ fn lattice_play_with_meta_mode(
             secs: 0.0,
             cheap: None,
         };
-        return Ok((net.to_string(), Some(play), None, Vec::new()));
+        return Ok((net.to_string(), Some(play), None, None, Vec::new()));
     }
     let parsed = parse_lattice_spec_params(spec, legacy_defaults)?;
     let spec = parsed.spec;
@@ -2887,23 +2909,36 @@ fn lattice_play_with_meta_mode(
     if !dir.join("tier1.onnx").is_file()
         && !(dir.join("tier1_board.onnx").is_file() && dir.join("tier1_world_head.onnx").is_file())
     {
-        return Ok((spec.to_string(), None, None, t1x_keys));
+        return Ok((spec.to_string(), None, None, None, t1x_keys));
     }
     // LATTICE_SESSIONS: runner sessions for matches and tools (lattice-gen has --lattice-sessions).
     let sessions = env_var("LATTICE_SESSIONS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
-    let mut ev = OrtLatticeEval::load(dir, "trt", true, sessions)?;
+    let use_fp16 = fp16 && !ep.eq_ignore_ascii_case("cpu");
+    let mut ev = OrtLatticeEval::load(dir, ep, use_fp16, sessions)?;
     ev.set_t2_prior(t2temp, t2vtau);
+    if let Some(gp) = gen_net {
+        ev.load_gen_core_override(gp)?;
+    }
+    if let Some(ep_path) = ebm_net {
+        ev.load_board_ebm_override(ep_path)?;
+    }
     let meta = NetMeta::from_ort_eval(dir, &ev);
+    let ort_arc = Arc::new(ev);
+    let gen_eval: Option<Arc<dyn GeneralingEval>> = if meta.has_gen_core {
+        Some(ort_arc.clone())
+    } else {
+        None
+    };
     let eval: Arc<dyn LatticeEval> = match t2nnue {
         Some((tau, nnue)) => Arc::new(NnueSplit {
-            gpu: Arc::new(ev),
+            gpu: ort_arc,
             nnue,
             tau,
         }),
-        None => Arc::new(ev),
+        None => ort_arc,
     };
     let eval: Arc<dyn LatticeEval> = match t2r {
         Some(route) => Arc::new(RoutedEval { gpu: eval, route }),
@@ -2931,6 +2966,7 @@ fn lattice_play_with_meta_mode(
         dir.join("value_sparse.onnx").to_string_lossy().into_owned(),
         Some(play),
         Some(meta),
+        gen_eval,
         t1x_keys,
     ))
 }
@@ -3507,6 +3543,8 @@ async fn main() -> anyhow::Result<()> {
             let ev_mode = parse_ev_mode(&gen_cli.ev_mode)?;
             set_spells_wave(spells_wave);
             set_spells_det_k(spells_det_k);
+            let gen_net_path = gen_cli.gen_net.clone();
+            let ebm_net_path = gen_cli.ebm_net.clone();
             set_generaling_ui_config(GeneralingUiConfig {
                 generaling: gen_cli.generaling,
                 num_boards: gen_cli.num_boards,
@@ -3514,18 +3552,31 @@ async fn main() -> anyhow::Result<()> {
                 split_global: gen_cli.split_global,
                 greedy_techline: gen_cli.greedy_techline,
                 ply3_ebm: gen_cli.ply3_ebm,
-                gen_net: gen_cli.gen_net.map(|p| p.to_string_lossy().into_owned()),
-                ebm_net: gen_cli.ebm_net.map(|p| p.to_string_lossy().into_owned()),
+                gen_net: gen_net_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                ebm_net: ebm_net_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                ..GeneralingUiConfig::default()
             });
             if let Some(spec) = lattice_net {
-                // CUDA graphs on unless set (2026-11-05: a single game is 3.3x faster with them; matches had them via
+                // CUDA graphs on unless set or running CPU EP (2026-11-05: a single game is 3.3x faster with them; matches had them via
                 // chunked_match.py, the UI did not)
-                if env_var_os("LATTICE_CUDA_GRAPH").is_none() {
+                if !ep.eq_ignore_ascii_case("cpu") && env_var_os("LATTICE_CUDA_GRAPH").is_none() {
                     env_set_var("LATTICE_CUDA_GRAPH", "1");
                 }
                 LAZY_WITNESS.store(true, Relaxed);
-                let (name, play, meta, t1x_keys) =
-                    lattice_play_with_meta_mode(&spec, lattice_n1, lattice_inflight, legacy_defaults)?;
+                let (name, play, meta, gen_eval, t1x_keys) = lattice_play_with_gen_eval(
+                    &spec,
+                    lattice_n1,
+                    lattice_inflight,
+                    legacy_defaults,
+                    &ep,
+                    fp16,
+                    gen_net_path.as_deref(),
+                    ebm_net_path.as_deref(),
+                )?;
                 let mut play = play.ok_or_else(|| anyhow!("{spec}: not a lattice player"))?;
                 apply_match_spell_cli_overrides(
                     &mut play.params,
@@ -3542,11 +3593,30 @@ async fn main() -> anyhow::Result<()> {
                     spell_tail_bypass_cap,
                     amut,
                 );
+                let gen_eval: Option<Arc<dyn GeneralingEval>> = match gen_eval {
+                    Some(ge) => Some(ge),
+                    None if gen_cli.generaling || gen_cli.greedy_techline => {
+                        Some(Arc::new(DummyGenEval {
+                            enable_ebm: gen_cli.ply3_ebm,
+                        }))
+                    }
+                    None => None,
+                };
                 eprintln!(
-                    "net seat: lattice player {name}, n1 {lattice_n1}, spells_wave {spells_wave}, spells_det_k {spells_det_k}, c_ch1 {}, c_ch {}, chm {}, chik {}, chik2 {}, smut {}, emut {}, stbc {}, amut {}",
-                    play.params.c_ch1, play.params.c_ch, play.params.chance_merge, play.params.pw_init_k, play.params.pw_init_k_deep, play.params.spell_settle_mutant, play.params.end_dur_mutant, play.params.spell_tail_bypass_cap, play.params.amut
+                    "net seat: lattice player {name}, ep {ep}, n1 {lattice_n1}, spells_wave {spells_wave}, spells_det_k {spells_det_k}, generaling {}, has_gen_core {}, c_ch1 {}, c_ch {}, chm {}, chik {}, chik2 {}, smut {}, emut {}, stbc {}, amut {}",
+                    gen_cli.generaling,
+                    meta.as_ref().is_some_and(|m| m.has_gen_core),
+                    play.params.c_ch1,
+                    play.params.c_ch,
+                    play.params.chance_merge,
+                    play.params.pw_init_k,
+                    play.params.pw_init_k_deep,
+                    play.params.spell_settle_mutant,
+                    play.params.end_dur_mutant,
+                    play.params.spell_tail_bypass_cap,
+                    play.params.amut
                 );
-                configure_with_meta(play, meta);
+                configure_with_gen_eval(play, meta, gen_eval);
                 let addr = lattice_http.clone();
                 thread_spawn(move || {
                     if let Err(e) = serve_lattice_http(&addr) {

@@ -38,10 +38,24 @@ import {
   getBoardSpec,
   tryDecodeBoard,
 } from "./boardModel";
+import { type MatchJson } from "./generaling";
 import { NO_CELL, TERRAINS, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON, spellMetaById } from "./spells";
 import { ADV_NECRO_FULL_NAMES, FALLBACK_UNIT_CHARS, UNITS } from "./units";
 
-export interface HNode {
+export interface HNodeMeta {
+  /** Stateless Generaling `MatchState` token (`m1:...`), when playing in Generaling mode. */
+  matchState?: string | null;
+  /** Canonical Generaling `MatchJson` snapshot at this node. */
+  matchJson?: MatchJson | null;
+  /** Hex `MinionsMove`s applied so far during the current `BoardPlay` turn. */
+  boardMvs?: string[];
+  /** Accumulated Stage-1 generaling labels for this turn (for live/in-progress display). */
+  genLabels?: string[];
+  /** True when this node is a Stage-1 Generaling substep (rendered via `label`). */
+  isGenStep?: boolean;
+}
+
+export interface HNode extends HNodeMeta {
   id: number;
   parent: number | null;
   /** The move that produced this node. Null only at the root. */
@@ -51,7 +65,7 @@ export interface HNode {
    *  through ApplyTurn. The two encodings are unrelated, so a replay that
    *  guessed would fail on any line containing a committed turn. */
   kind: "move" | "turn";
-  /** Display text for a `turn` node, whose payload is opaque here. */
+  /** Display text for a `turn` node or Stage-1 generaling step, whose payload is opaque here. */
   label?: string;
   /** The position *after* `move` — exactly what the server returned. */
   state: GameState;
@@ -71,8 +85,8 @@ export interface History {
   nextId: number;
 }
 
-export function newHistory(state: GameState): History {
-  const root: HNode = { id: 0, parent: null, move: null, kind: "move", state, children: [] };
+export function newHistory(state: GameState, meta?: HNodeMeta): History {
+  const root: HNode = { id: 0, parent: null, move: null, kind: "move", state, children: [], ...meta };
   return { nodes: new Map([[0, root]]), root: 0, current: 0, nextId: 1 };
 }
 
@@ -95,8 +109,9 @@ export function push(
   state: GameState,
   kind: "move" | "turn" = "move",
   label?: string,
+  meta?: HNodeMeta,
 ): History {
-  return pushAt(h, h.current, move, state, kind, label);
+  return pushAt(h, h.current, move, state, kind, label, meta);
 }
 
 /** Record `move` played from node `parentId` (not necessarily current), and
@@ -114,25 +129,26 @@ export function pushAt(
   state: GameState,
   kind: "move" | "turn" = "move",
   label?: string,
+  meta?: HNodeMeta,
 ): History {
   const parent = h.nodes.get(parentId);
   if (!parent) return h;
 
   for (const cid of parent.children) {
     const c = h.nodes.get(cid);
-    if (c && c.kind === kind && sameMove(c.move, move)) {
+    if (c && c.kind === kind && sameMove(c.move, move) && Boolean(c.isGenStep) === Boolean(meta?.isGenStep)) {
       // Refresh the stored state: identical moves must reach identical
       // positions, but the server is the authority and a mismatch here would
       // be a bug worth showing rather than hiding behind the cached copy.
       const nodes = new Map(h.nodes);
-      nodes.set(cid, { ...c, state, label: label ?? c.label });
+      nodes.set(cid, { ...c, ...meta, state, label: label ?? c.label });
       return { ...h, nodes, current: cid };
     }
   }
 
   const id = h.nextId;
   const nodes = new Map(h.nodes);
-  nodes.set(id, { id, parent: parent.id, move, kind, label, state, children: [] });
+  nodes.set(id, { id, parent: parent.id, move, kind, label, state, children: [], ...meta });
   nodes.set(parent.id, { ...parent, children: [...parent.children, id] });
   return { ...h, nodes, current: id, nextId: id + 1 };
 }
@@ -334,6 +350,7 @@ function terrainShortName(id: number): string {
  *  `nNode`'s position (from its payload length), else 7. */
 export function moveLabel(m: Uint8Array | null, nNode?: HNode, boardN?: BoardSize): string {
   if (nNode?.kind === "turn") return nNode.label && nNode.label.length ? nNode.label : "⟨turn⟩";
+  if (nNode?.isGenStep && nNode.label && nNode.label.length) return nNode.label;
   if (!m || m.length === 0) return "start";
   const n: BoardSize = boardN ?? (nNode ? detectBoardSize(nNode.state.payload.length) : null) ?? 7;
   const cell = (i: number) => cellName(i, n);

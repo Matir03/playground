@@ -38,11 +38,11 @@ const GAMES = [
     start: "hex-engine serve --addr 127.0.0.1:7104",
   },
   {
-    id: "minions", label: "Minions (simplified)", engineUrl: "/mi", playable: true,
+    id: "minions", label: "Minions", engineUrl: "/mi", playable: true,
     blurb:
-      "Matir03/minions on a 7×7 or 10×10 hex board — the size is read off the engine's state at runtime — with zombies, skeletons, serpents, wargs and ghosts always buyable and no generaling. " +
-      "Kill the enemy necromancer, hold 4 of 6 graveyards (8 of 10 on 10×10) at the end of your opponent's turn, or lead on net worth at the 30-turn cap. " +
-      "Each turn is an attack phase then a spawn phase. Seats: human, greedy heuristic, net-guided search, or the lattice step search, " +
+      "Matir03/minions on a 7×7 or 10×10 hex board — with full 22-slot Generaling techline (march, tech credits, Copycat/Metamagic/Thaumaturgy), Full-46 Spells Era, advanced Necromancers, random water maps, and classic mode. " +
+      "Kill the enemy necromancer, hold 4 of 6 graveyards (8 of 10 on 10×10) at the end of your opponent's turn, or lead on net worth at the turn cap. " +
+      "Seats: human, greedy heuristic, or two-stage lattice search (Stage-1 Generaling + Stage-2 Board Search), " +
       "with live analysis; recorded matches, saved self-play trees and the training-data explorer are on the menu below.",
     start: "minions-engine serve --addr 127.0.0.1:7105",
   },

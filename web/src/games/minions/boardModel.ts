@@ -106,6 +106,7 @@ const FLAG_V7_VALID_MASK = FLAG_NECRO_PENDING_0 | FLAG_NECRO_PENDING_1 | FLAG_AD
 const FLAG_V8_VALID_MASK = FLAG_V7_VALID_MASK | FLAG_SPELLS_ENABLED;
 export const SPELL_WIRE_VERSION_V1 = 1;
 export const SPELL_WIRE_VERSION_V2 = 2;
+export const SPELL_WIRE_VERSION_V3 = 3;
 /** Default board points required to win a match (single-board mode). */
 export const DEFAULT_POINTS_TO_WIN = 1;
 /** Starting reinforcements per side on Turn 0 and after any board reset (`+1 Zombie`). */
@@ -162,8 +163,8 @@ export function encodeDiscardSpellMove(spellId: number): Uint8Array {
 }
 
 /** Encode a `PickSpell` move (`[12, idx]`, 2 bytes). */
-export function encodePickSpellMove(idx: 0 | 1): Uint8Array {
-  return new Uint8Array([MOVE_PICK_SPELL_TAG, idx]);
+export function encodePickSpellMove(idx: number): Uint8Array {
+  return new Uint8Array([MOVE_PICK_SPELL_TAG, idx & 0xff]);
 }
 
 /** Encode a `CastSpell2` move (`[13, spellId, target, target2]`, 4 bytes). */
@@ -338,8 +339,10 @@ function matchesV8Trailer(p: Uint8Array, n: BoardSize): boolean {
   if (p.length < v7Len + V8_TRAILER_MIN_BYTES) return false;
   if ((p[v7Len - 1] & FLAG_SPELLS_ENABLED) === 0) return false;
   const ver = p[v7Len];
-  if (ver !== SPELL_WIRE_VERSION_V1 && ver !== SPELL_WIRE_VERSION_V2) return false;
-  let cur = v7Len + 1 + 1 + 8 + 8 + 1 + 1 + 2 + 2 + 2 + 6 * NUM_SPELLS;
+  if (ver !== SPELL_WIRE_VERSION_V1 && ver !== SPELL_WIRE_VERSION_V2 && ver !== SPELL_WIRE_VERSION_V3) return false;
+  const offerOff = v7Len + 1 + 1 + 8 + 8 + 1 + 1 + 2 + 2;
+  const baseHasOffer = !(p[offerOff] === 0xff && p[offerOff + 1] === 0xff);
+  let cur = offerOff + 2 + 6 * NUM_SPELLS;
   if (cur >= p.length) return false;
   const nDurs = p[cur++];
   cur += nDurs * 9;
@@ -352,7 +355,23 @@ function matchesV8Trailer(p: Uint8Array, n: BoardSize): boolean {
   if (cur + NUM_TERRAINS + 2 > p.length) return false;
   cur += NUM_TERRAINS + 1;
   const nBlk = p[cur++];
-  return cur + nBlk * 2 === p.length;
+  cur += nBlk * 2;
+  if (ver === SPELL_WIRE_VERSION_V2) {
+    return cur === p.length;
+  }
+  // SPELL_WIRE_VERSION_V3: deck_mode (1B), extra_offer_len (1B), extra_offers (extraLen B), optional has_s1 (1B [+ 2*NUM_SPELLS B]).
+  if (cur + 2 > p.length) return false;
+  const dmB = p[cur++];
+  if (dmB > 1) return false;
+  const extraLen = p[cur++];
+  if (cur + extraLen > p.length) return false;
+  if (extraLen > 0 && !baseHasOffer) return false;
+  cur += extraLen;
+  if (cur === p.length) return true;
+  const hasS1 = p[cur++];
+  if (hasS1 === 0) return cur === p.length;
+  if (hasS1 === 1) return cur + 2 * NUM_SPELLS === p.length;
+  return false;
 }
 
 /** Exact board size detection from full state bytes (handles overlapping v8 lengths unambiguously). */
@@ -590,9 +609,15 @@ export function getBoardSpec(n: BoardSize): BoardSpec {
 
 // ── decoding ────────────────────────────────────────────────────────────────
 
+export interface PerTeamSide1Deck {
+  deckCounts: Uint8Array;
+  pubSpent: Uint8Array;
+}
+
 export interface DecodedSpellState {
-  spellWireVersion: 1 | 2;
+  spellWireVersion: 1 | 2 | 3;
   offerMode: boolean;
+  deckMode?: "shared" | "per_team";
   activeMask: bigint;
   spellsWave: number;
   deckSeed: bigint;
@@ -602,11 +627,12 @@ export interface DecodedSpellState {
   infMana: boolean;
   manaDrains: [number, number];
   pubPassedCnt: [number, number];
-  offered: [number, number] | null;
+  offered: number[] | null;
   deckCounts: Uint8Array;
   hands: [Uint8Array, Uint8Array];
   pubSpent: Uint8Array;
   passed: [Uint8Array, Uint8Array];
+  perTeamSide1?: PerTeamSide1Deck | null;
   unitDurs: Map<number, UnitDur>;
   dmgHi: Map<number, number>;
   /** Cell index (or `NO_CELL = 0xff`) for each of the 4 persistent terrains `[Firestorm, Earthquake, Flood, Whirlwind]`. */
@@ -867,7 +893,11 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
         if (isV8) {
           let sc = v7Len;
           const spellVer = p[sc++];
-          if (spellVer !== SPELL_WIRE_VERSION_V1 && spellVer !== SPELL_WIRE_VERSION_V2) {
+          if (
+            spellVer !== SPELL_WIRE_VERSION_V1 &&
+            spellVer !== SPELL_WIRE_VERSION_V2 &&
+            spellVer !== SPELL_WIRE_VERSION_V3
+          ) {
             throw new Error(`minions state: unsupported v8 spell_ver ${spellVer}`);
           }
           const offerModeB = p[sc++];
@@ -891,7 +921,7 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
           sc += 2;
           const oa = p[sc++];
           const ob = p[sc++];
-          const offered: [number, number] | null = oa === 0xff && ob === 0xff ? null : [oa, ob];
+          const offered: number[] | null = oa === 0xff && ob === 0xff ? null : ob === 0xfe ? [oa] : [oa, ob];
           const deckCounts = p.slice(sc, sc + NUM_SPELLS);
           sc += NUM_SPELLS;
           const hand0 = p.slice(sc, sc + NUM_SPELLS);
@@ -925,7 +955,9 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
           const terrainAt = new Array<TerrainId | null>(spec.cells).fill(null);
           let terrainNecroJustPicked: [boolean, boolean] = [false, false];
           const blockades = new Map<number, 0 | 1>();
-          if (spellVer === SPELL_WIRE_VERSION_V2) {
+          let deckMode: "shared" | "per_team" = "shared";
+          let perTeamSide1: PerTeamSide1Deck | null = null;
+          if (spellVer === SPELL_WIRE_VERSION_V2 || spellVer === SPELL_WIRE_VERSION_V3) {
             for (let ti = 0; ti < NUM_TERRAINS; ti++) {
               const tc = p[sc++];
               terrains[ti] = tc;
@@ -945,13 +977,54 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
               }
               blockades.set(cell, owner as 0 | 1);
             }
+            if (spellVer === SPELL_WIRE_VERSION_V3) {
+              if (sc + 2 > p.length) {
+                throw new Error(`minions state: truncated v8 v3 trailer`);
+              }
+              const dmB = p[sc++];
+              if (dmB === 0) deckMode = "shared";
+              else if (dmB === 1) deckMode = "per_team";
+              else throw new Error(`minions state: invalid v8 v3 deck_mode ${dmB}`);
+              const extraLen = p[sc++];
+              if (sc + extraLen > p.length) {
+                throw new Error(`minions state: v8 v3 trailer truncated (len=${p.length}, need=${sc + extraLen})`);
+              }
+              if (extraLen > 0) {
+                if (!offered) {
+                  throw new Error(`minions state: v8 v3 extra offer cards without base pair`);
+                }
+                for (let j = 0; j < extraLen; j++) {
+                  const cid = p[sc++];
+                  if (cid >= NUM_SPELLS) {
+                    throw new Error(`minions state: invalid v8 v3 offered card ${cid}`);
+                  }
+                  offered.push(cid);
+                }
+              }
+              if (sc < p.length) {
+                const hasS1 = p[sc++];
+                if (hasS1 === 1) {
+                  if (p.length !== sc + 2 * NUM_SPELLS) {
+                    throw new Error(`minions state: truncated v8 v3 per_team_side1`);
+                  }
+                  const s1Deck = p.slice(sc, sc + NUM_SPELLS);
+                  sc += NUM_SPELLS;
+                  const s1Spent = p.slice(sc, sc + NUM_SPELLS);
+                  sc += NUM_SPELLS;
+                  perTeamSide1 = { deckCounts: s1Deck, pubSpent: s1Spent };
+                } else if (hasS1 !== 0) {
+                  throw new Error(`minions state: invalid v8 v3 has_s1 flag ${hasS1}`);
+                }
+              }
+            }
           }
           if (sc !== p.length) {
             throw new Error(`minions state: v8 trailer length mismatch (parsed ${sc}, got ${p.length})`);
           }
           spells = {
-            spellWireVersion: spellVer as 1 | 2,
+            spellWireVersion: spellVer as 1 | 2 | 3,
             offerMode,
+            deckMode,
             activeMask,
             spellsWave: waveFromActiveMask(activeMask),
             deckSeed,
@@ -965,6 +1038,7 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
             hands: [hand0, hand1],
             pubSpent,
             passed: [passed0, passed1],
+            perTeamSide1,
             unitDurs,
             dmgHi,
             terrains,
@@ -1086,14 +1160,30 @@ export function sameBoardIgnoringPly(aHex: string, bHex: string): boolean {
     const bs = b.spells;
     if (
       as.activeMask !== bs.activeMask ||
+      (as.deckMode ?? "shared") !== (bs.deckMode ?? "shared") ||
       as.mana !== bs.mana ||
       as.infMana !== bs.infMana ||
       as.manaDrains[0] !== bs.manaDrains[0] ||
       as.manaDrains[1] !== bs.manaDrains[1] ||
-      (as.offered?.[0] ?? -1) !== (bs.offered?.[0] ?? -1) ||
-      (as.offered?.[1] ?? -1) !== (bs.offered?.[1] ?? -1)
+      (as.offered?.length ?? -1) !== (bs.offered?.length ?? -1)
     ) {
       return false;
+    }
+    if (as.offered && bs.offered) {
+      for (let i = 0; i < as.offered.length; i++) {
+        if (as.offered[i] !== bs.offered[i]) return false;
+      }
+    }
+    if (!!as.perTeamSide1 !== !!bs.perTeamSide1) return false;
+    if (as.perTeamSide1 && bs.perTeamSide1) {
+      for (let i = 0; i < NUM_SPELLS; i++) {
+        if (
+          as.perTeamSide1.deckCounts[i] !== bs.perTeamSide1.deckCounts[i] ||
+          as.perTeamSide1.pubSpent[i] !== bs.perTeamSide1.pubSpent[i]
+        ) {
+          return false;
+        }
+      }
     }
     for (let i = 0; i < NUM_TERRAINS; i++) {
       if (as.terrains[i] !== bs.terrains[i]) return false;
@@ -1144,7 +1234,13 @@ export function encodeBoard(d: DecodedBoard): Uint8Array {
       sp.blockades.size > 0 ||
       sp.terrainNecroJustPicked[0] ||
       sp.terrainNecroJustPicked[1];
-    const needsV2 = hasTerrainOrBlk || sp.spellWireVersion === SPELL_WIRE_VERSION_V2;
+    const deckMode = sp.deckMode ?? "shared";
+    const needsV3 =
+      deckMode === "per_team" ||
+      (sp.offered != null && sp.offered.length !== 2) ||
+      sp.perTeamSide1 != null ||
+      sp.spellWireVersion === SPELL_WIRE_VERSION_V3;
+    const needsV2 = needsV3 || hasTerrainOrBlk || sp.spellWireVersion === SPELL_WIRE_VERSION_V2;
     const blks: [0 | 1, number][] = [];
     if (needsV2) {
       for (let owner = 0; owner <= 1; owner++) {
@@ -1156,15 +1252,23 @@ export function encodeBoard(d: DecodedBoard): Uint8Array {
         for (const cell of owned) blks.push([owner as 0 | 1, cell]);
       }
     }
+    const extraOfferLen = needsV3 && sp.offered && sp.offered.length > 2 ? sp.offered.length - 2 : 0;
+    const hasS1 = needsV3 && sp.perTeamSide1 != null;
+    const v3Extra = needsV3 ? 1 + 1 + extraOfferLen + (hasS1 ? 1 + 2 * NUM_SPELLS : 1) : 0;
     const tLen =
       V8_TRAILER_MIN_BYTES +
       activeDurs.length * 9 +
       activeDmg.length * 3 +
-      (needsV2 ? NUM_TERRAINS + 2 + blks.length * 2 : 0);
+      (needsV2 ? NUM_TERRAINS + 2 + blks.length * 2 : 0) +
+      v3Extra;
     trailerBytes = new Uint8Array(tLen);
     const tdv = new DataView(trailerBytes.buffer);
     let tc = 0;
-    trailerBytes[tc++] = needsV2 ? SPELL_WIRE_VERSION_V2 : SPELL_WIRE_VERSION_V1;
+    trailerBytes[tc++] = needsV3
+      ? SPELL_WIRE_VERSION_V3
+      : needsV2
+        ? SPELL_WIRE_VERSION_V2
+        : SPELL_WIRE_VERSION_V1;
     trailerBytes[tc++] = sp.offerMode ? 1 : 0;
     tdv.setUint32(tc, Number(sp.activeMask & 0xffffffffn), true);
     tdv.setUint32(tc + 4, Number((sp.activeMask >> 32n) & 0xffffffffn), true);
@@ -1178,9 +1282,12 @@ export function encodeBoard(d: DecodedBoard): Uint8Array {
     trailerBytes[tc++] = sp.manaDrains[1] & 0xff;
     trailerBytes[tc++] = sp.pubPassedCnt[0] & 0xff;
     trailerBytes[tc++] = sp.pubPassedCnt[1] & 0xff;
-    if (sp.offered) {
+    if (sp.offered && sp.offered.length >= 2) {
       trailerBytes[tc++] = sp.offered[0] & 0xff;
       trailerBytes[tc++] = sp.offered[1] & 0xff;
+    } else if (sp.offered && sp.offered.length === 1) {
+      trailerBytes[tc++] = sp.offered[0] & 0xff;
+      trailerBytes[tc++] = 0xfe;
     } else {
       trailerBytes[tc++] = 0xff;
       trailerBytes[tc++] = 0xff;
@@ -1216,6 +1323,24 @@ export function encodeBoard(d: DecodedBoard): Uint8Array {
       for (const [owner, cell] of blks) {
         trailerBytes[tc++] = owner;
         trailerBytes[tc++] = cell;
+      }
+    }
+    if (needsV3) {
+      trailerBytes[tc++] = deckMode === "per_team" ? 1 : 0;
+      trailerBytes[tc++] = extraOfferLen & 0xff;
+      if (sp.offered && sp.offered.length > 2) {
+        for (let i = 2; i < sp.offered.length; i++) {
+          trailerBytes[tc++] = sp.offered[i] & 0xff;
+        }
+      }
+      if (hasS1 && sp.perTeamSide1) {
+        trailerBytes[tc++] = 1;
+        trailerBytes.set(sp.perTeamSide1.deckCounts.subarray(0, NUM_SPELLS), tc);
+        tc += NUM_SPELLS;
+        trailerBytes.set(sp.perTeamSide1.pubSpent.subarray(0, NUM_SPELLS), tc);
+        tc += NUM_SPELLS;
+      } else {
+        trailerBytes[tc++] = 0;
       }
     }
   }
