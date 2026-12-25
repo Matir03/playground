@@ -2,18 +2,26 @@
  *
  *  Rendered inside `.minions-workspace` (between the Game Components column and
  *  the Record / Inspector columns) during Generaling matches:
- *  - Section A (Header & Actions): Phase pill, Credits, Budget, Doom rebate /
- *    Thaumaturgy / Must-complete indicators, PickNecro picker, and Generaling
- *    actions (March, End Generaling, Metamagic, Thaumaturgy).
+ *  - Section A (Header & Actions): Phase pill, live Gold / Debt indicator,
+ *    Credits, PickNecro picker, and Generaling actions (March, Metamagic,
+ *    Thaumaturgy). Human Generaling and Board actions are freely interleavable;
+ *    debt reconciliation happens at End Turn while guaranteeing debt is always
+ *    payable.
  *  - Section B (2-Column Flat-Top Hexagon-Tiled Zigzag + Folded Shop):
- *    Starter unit(s) (Zombie, always buyable) nestled directly into the top of
- *    the honeycomb above all dynamic `techline.slots` (22 slots; never hardcoded).
- *    Uses unit SVG icons directly on flat-top hex tiles:
- *    - During Generaling: click any legal `can_tech` hex to Tech (or click an
- *      owned Metamagic/Thaumaturgy hex to activate it).
- *    - During BoardPlay: click any owned/buyable unit hex to Buy (or drag onto
- *      a spawn hex on the board; right-click to unbuy a staged purchase).
- *    - Hovering any unit hex populates `LiveUnitInspector`.
+ *    Starter unit(s) (Zombie, always owned by both sides) nestled seamlessly
+ *    into the top of the honeycomb above all dynamic `techline.slots` (22 slots).
+ *    - 4-state ownership visuals (supports Copycat dual ownership!):
+ *      * Neither owns: dark slate hex
+ *      * Yellow only: Yellow hex
+ *      * Blue only: Blue hex
+ *      * Both own (Zombie, Copycat-duplicated unit, shared special): Split
+ *        left-Yellow / right-Blue hex!
+ *    - Clear TECH vs BUY vs NEXT vs USE action distinction:
+ *      * Not owned & `can_tech`: glowing emerald ring + `+TECH` badge -> click to Tech
+ *      * Owned & unlocked (`avail[me]`): solid/split hex + `$cost` badge -> click to Buy
+ *        (or drag onto spawn hex; right-click to unbuy staged purchase)
+ *      * Newly teched this turn (`pending_unlock[me]`): dashed gold ring + `NEXT` badge
+ *      * Owned activatable special (`Metamagic`/`Thaumaturgy`): amber ring + `USE` badge
  *  - Section C (Separate Add Spells Area): Dedicated card for buying extra tech
  *    credits that reveal/add spell cards into the shared offer row, plus deck
  *    counts, revealed-spell toast, and active offer chips.
@@ -40,7 +48,7 @@ import {
   specialTechMeta,
 } from "./generaling";
 import { HexStatsOverlay, UnitGlyph, roundedHexPath } from "./unitArt";
-import { NUM_UNITS_EXT, SIDE_FILL, SIDE_NAME } from "./units";
+import { NUM_UNITS_EXT, SIDE_FILL, SIDE_NAME, type UnitDef } from "./units";
 
 const SIDE_INK = ["#4a3506", "#ffffff"] as const;
 
@@ -49,7 +57,7 @@ export interface TechlinePanelProps {
   board: DecodedBoard;
   /** Whether the active human can perform Generaling / PickNecro moves right now. */
   canAct: boolean;
-  /** Whether BoardPlay shop buys/drags/unbuys are enabled right now. */
+  /** Whether BoardPlay shop buys/drags/unbuys are enabled right now (interleavable!). */
   canActBoard: boolean;
   boardLive: boolean;
   busy: boolean;
@@ -59,6 +67,16 @@ export interface TechlinePanelProps {
   activeBuyableUnits: readonly number[];
   stagedBuyCounts: ReadonlyMap<number, number>;
   stagedCount?: number;
+  /** Total gold spent on client-side staged buys not yet sent to backend. */
+  stagedBuySpend?: number;
+  /** Live signed cash (after generalling, committed buys, doom rebates, and staged buys). */
+  liveCashNow: number;
+  /** Live temporary debt (`max(0, -liveCashNow)`). */
+  liveDebtNow: number;
+  /** Remaining spendable budget (`max(0, liveCashNow + payableCapacity)`). */
+  liveSpendable: number;
+  /** Maximum payable debt capacity (remaining doom rebate + free tech completion refunds). */
+  payableCapacity: number;
   /** Required doom rebate for current mid-turn BoardPlay state (from `/gen_board_apply`). */
   doomRebateRequired?: number;
   /** Toast shown when `buy_extra_credit` reveals spell card(s) into the offer row. */
@@ -73,7 +91,7 @@ export interface TechlinePanelProps {
 
 const PHASE_BADGE: Record<string, { label: string; cls: string }> = {
   pick_necro: { label: "Pick Necro", cls: "techline-phase--warn" },
-  generaling: { label: "Generaling", cls: "techline-phase--gen" },
+  generaling: { label: "Tech & Play", cls: "techline-phase--gen" },
   spell_reveal: { label: "Spell Reveal", cls: "techline-phase--gen" },
   board_play: { label: "Board Play", cls: "techline-phase--board" },
   between_color: { label: "Transition", cls: "techline-phase--muted" },
@@ -83,11 +101,11 @@ const PHASE_BADGE: Record<string, { label: string; cls: string }> = {
 function slotStatusLabel(status: ReturnType<typeof slotStatusForSide>): string {
   switch (status) {
     case "teched":
-      return "Teched (owned)";
+      return "Owned (teched)";
     case "avail":
       return "Available to tech";
     case "pending":
-      return "Unlocks next turn";
+      return "Teched (unlocks next turn)";
     case "march_next":
       return "Next march frontier";
     default:
@@ -111,6 +129,11 @@ export const TechlinePanel = memo(function TechlinePanel({
   activeBuyableUnits,
   stagedBuyCounts,
   stagedCount = 0,
+  stagedBuySpend = 0,
+  liveCashNow,
+  liveDebtNow,
+  liveSpendable,
+  payableCapacity,
   doomRebateRequired = 0,
   lastRevealToast = null,
   onDismissRevealToast,
@@ -124,7 +147,7 @@ export const TechlinePanel = memo(function TechlinePanel({
   const activeSide: 0 | 1 = matchJson.side === 1 ? 1 : 0;
   const pickNecro = needsNecroPick(matchJson);
   const inGeneraling = isGeneralingActive(matchJson);
-  const inBoardPlay = !matchJson.terminal && !pickNecro && matchJson.phase === "board_play";
+  const canBoardNow = !matchJson.terminal && !pickNecro && (matchJson.phase === "generaling" || matchJson.phase === "board_play");
   const phaseKey = matchJson.terminal ? "terminal" : pickNecro ? "pick_necro" : matchJson.phase;
   const phaseInfo = PHASE_BADGE[phaseKey] ?? PHASE_BADGE.board_play;
 
@@ -141,7 +164,6 @@ export const TechlinePanel = memo(function TechlinePanel({
       if (s.kind === "unit" && s.unit_id != null) slotUnitIds.add(s.unit_id);
     }
     const extras: number[] = [];
-    // Always include Zombie (u=1) at the top of the honeycomb if not on the techline.
     if (!slotUnitIds.has(1)) extras.push(1);
     for (const u of activeBuyableUnits) {
       if (!slotUnitIds.has(u) && !extras.includes(u)) extras.push(u);
@@ -166,8 +188,12 @@ export const TechlinePanel = memo(function TechlinePanel({
     }
     return map;
   }, [tl.legal_moves]);
+  // Omit `end_generaling` (auto-finalized at End Turn!) and `buy_extra_credit` (in dedicated Add Spells box).
   const primaryGenMoves = useMemo<GeneralingLegalMove[]>(
-    () => tl.legal_moves.filter((m) => m.kind !== "tech" && m.kind !== "buy_extra_credit"),
+    () =>
+      tl.legal_moves.filter(
+        (m) => m.kind !== "tech" && m.kind !== "buy_extra_credit" && m.kind !== "end_generaling",
+      ),
     [tl.legal_moves],
   );
   const techableCount = useMemo(
@@ -177,17 +203,21 @@ export const TechlinePanel = memo(function TechlinePanel({
 
   const canInteractGen = canAct && !busy && !matchJson.terminal && matchJson.phase === "generaling" && !pickNecro;
   const canInteractPickNecro = canAct && !busy && !matchJson.terminal && pickNecro;
-  const canShopNow = boardLive && inBoardPlay && canActBoard && !busy;
+  const canShopNow = boardLive && canBoardNow && canActBoard && !busy;
+
+  // Client-side guard: ensure staged buys haven't eaten the budget needed for `buy_extra_credit`!
+  const extraCostDisplay = extraCreditMove?.cost ?? tl.extra_credit_cost;
+  const extraCreditStagedPayable =
+    extraCreditMove !== null &&
+    liveCashNow - extraCostDisplay + payableCapacity + (extraCreditMove.discounted ? 0 : 1) >= 0 &&
+    (stagedBuySpend === 0 || liveSpendable >= extraCostDisplay);
 
   const activeSpecials: string[] = [];
   if (tl.thaumaturgy_active[0]) activeSpecials.push("Y Thau −$2");
   if (tl.thaumaturgy_active[1]) activeSpecials.push("B Thau −$2");
   if ((tl.special_used_this_turn & 1) !== 0) activeSpecials.push("Metamagic");
 
-  const effectiveDoomReq = Math.max(
-    doomRebateRequired,
-    Math.max(0, (matchJson.r_doom_board[0] ?? 0) - matchJson.m_eff_rem),
-  );
+  const effectiveDoomReq = Math.max(doomRebateRequired, liveDebtNow);
 
   const tileR = layout.r - 1.2;
   const s = tileR / 18.4;
@@ -256,34 +286,79 @@ export const TechlinePanel = memo(function TechlinePanel({
     return null;
   };
 
+  /** Renders a split-color (left Yellow / right Blue) flat-top hex for units or
+   *  specials owned by BOTH sides (Zombie, Copycat-duplicated units, shared specials). */
+  const renderSplitHexInterior = (
+    clipBaseId: string,
+    drawContent: (ink: string, cutout: string) => JSX.Element,
+    strokeColor: string,
+    strokeWidth: number,
+    overlay?: JSX.Element | null,
+  ) => {
+    const leftClip = `${clipBaseId}-L`;
+    const rightClip = `${clipBaseId}-R`;
+    const fullClip = `${clipBaseId}-F`;
+    return (
+      <>
+        <defs>
+          <clipPath id={fullClip}>
+            <path d={hexPath} />
+          </clipPath>
+          <clipPath id={leftClip}>
+            <rect x={-tileR - 4} y={-tileR - 4} width={tileR + 4} height={(tileR + 4) * 2} />
+          </clipPath>
+          <clipPath id={rightClip}>
+            <rect x={0} y={-tileR - 4} width={tileR + 4} height={(tileR + 4) * 2} />
+          </clipPath>
+        </defs>
+        <g clipPath={`url(#${fullClip})`}>
+          {/* Left half: Yellow */}
+          <g clipPath={`url(#${leftClip})`}>
+            <path d={hexPath} fill={SIDE_FILL[0]} />
+            <g style={{ pointerEvents: "none" }}>{drawContent(SIDE_INK[0], SIDE_FILL[0])}</g>
+          </g>
+          {/* Right half: Blue */}
+          <g clipPath={`url(#${rightClip})`}>
+            <path d={hexPath} fill={SIDE_FILL[1]} />
+            <g style={{ pointerEvents: "none" }}>{drawContent(SIDE_INK[1], SIDE_FILL[1])}</g>
+          </g>
+          {/* Subtle seam & optional stat overlay */}
+          <line x1={0} y1={-tileR} x2={0} y2={tileR} stroke="rgba(15,20,28,0.28)" strokeWidth={0.9} style={{ pointerEvents: "none" }} />
+          {overlay && <g style={{ pointerEvents: "none" }}>{overlay}</g>}
+        </g>
+        <path d={hexPath} fill="none" stroke={strokeColor} strokeWidth={strokeWidth} strokeLinejoin="round" />
+      </>
+    );
+  };
+
+  const renderUnitGlyphNode = (u: number, def: UnitDef, ink: string, cutout: string, glyphScale: number, glyphY: number) => (
+    <UnitGlyph unit={u} def={def} color={ink} cutout={cutout} scale={glyphScale} y={glyphY} />
+  );
+
   const renderStarterHex = (unit: number, cx: number, cy: number) => {
     const def = unitDefFor(board, activeSide, unit);
     const held = board.reinforcements[activeSide][slotOf(unit)] ?? 0;
     const stagedBuys = stagedBuyCounts.get(unit) ?? 0;
-    const affordable = board.money[activeSide] >= def.cost;
+    const affordable = liveSpendable >= def.cost;
     const isBuyable = buyableSet.has(unit);
     const buyClickable = canShopNow && isBuyable && affordable;
     const canRightClickUnbuy = canShopNow && implicitPhase && stagedBuys > 0;
     const interactive = buyClickable || canRightClickUnbuy;
 
-    const tileFill = SIDE_FILL[activeSide];
-    const glyphInk = SIDE_INK[activeSide];
     const glyphScale = (showStats ? 0.82 : 1.0) * s;
     const glyphY = (showStats ? 0.0 : -0.6) * s;
-    const clipId = `${clipPrefix}-starter-${unit}`;
-    const dimmed = inBoardPlay && isBuyable && !affordable;
+    const clipBaseId = `${clipPrefix}-starter-${unit}`;
+    const dimmed = canBoardNow && isBuyable && !affordable;
 
     const titleLines = [
-      `${def.name} (Starter unit · $${def.cost})`,
-      inBoardPlay
-        ? buyClickable
-          ? board.spawnLocked
-            ? `Click to buy into reinforcements for $${def.cost} (spawning locked on opener)`
-            : `Click to buy for $${def.cost} (or drag onto a spawn hex)`
-          : !affordable
-            ? `Need $${def.cost} to buy (have $${board.money[activeSide]})`
-            : "Wait for Board Play to buy"
-        : "Always owned by both sides · buyable during Board Play",
+      `${def.name} — Starter unit (owned by both sides · $${def.cost})`,
+      buyClickable
+        ? board.spawnLocked
+          ? `BUY ${def.name} into reinforcements for $${def.cost} (spawning locked on opener)`
+          : `BUY ${def.name} for $${def.cost} (click or drag onto a spawn hex)`
+        : !affordable
+          ? `Need $${def.cost} to buy (spendable $${liveSpendable})`
+          : "Starter unit",
       held > 0 ? `${held} held in reinforcements` : null,
       canRightClickUnbuy ? `Right-click to unbuy (${stagedBuys} staged)` : null,
     ].filter((line): line is string => Boolean(line));
@@ -327,40 +402,31 @@ export const TechlinePanel = memo(function TechlinePanel({
         onKeyDown={onKeyDown}
       >
         <title>{titleLines.join("\n")}</title>
-        <defs>
-          <clipPath id={clipId}>
-            <path d={hexPath} />
-          </clipPath>
-        </defs>
 
         {stagedBuys > 0 && (
           <path d={outerRingPath} fill="none" stroke="#34d399" strokeWidth={2.2} strokeLinejoin="round" />
         )}
 
         <g className="techline-hex-body">
-          <path
-            d={hexPath}
-            fill={tileFill}
-            stroke={buyClickable ? "#e2e8f0" : "rgba(15,20,28,0.6)"}
-            strokeWidth={buyClickable ? 1.5 : 1.1}
-            strokeLinejoin="round"
-          />
-          <g clipPath={`url(#${clipId})`} style={{ pointerEvents: "none" }}>
-            <UnitGlyph unit={unit} def={def} color={glyphInk} cutout={tileFill} scale={glyphScale} y={glyphY} />
-            {showStats && <HexStatsOverlay def={def} tileR={tileR} />}
-          </g>
+          {renderSplitHexInterior(
+            clipBaseId,
+            (ink, cut) => renderUnitGlyphNode(unit, def, ink, cut, glyphScale, glyphY),
+            buyClickable ? "#e2e8f0" : "rgba(15,20,28,0.65)",
+            buyClickable ? 1.55 : 1.1,
+            showStats ? <HexStatsOverlay def={def} tileR={tileR} /> : null,
+          )}
         </g>
 
-        {/* Top-center $cost pill (hidden when showStats draws the full top band) */}
+        {/* Top-center $cost pill */}
         {!showStats && def.cost > 0 && (
           <g transform={`translate(0,${(-tileR * 0.72).toFixed(1)})`} style={{ pointerEvents: "none" }}>
-            <rect x={-11} y={-5.8} width={22} height={11.6} rx={4} fill="rgba(15,23,42,0.88)" stroke="rgba(255,255,255,0.16)" strokeWidth={0.7} />
+            <rect x={-11} y={-5.8} width={22} height={11.6} rx={4} fill="rgba(15,23,42,0.9)" stroke={buyClickable ? "rgba(134,239,172,0.65)" : "rgba(255,255,255,0.16)"} strokeWidth={0.8} />
             <text
               textAnchor="middle"
               dy="0.35em"
               fontSize={8.1}
               fontWeight={800}
-              fill={inBoardPlay && affordable ? "#86efac" : "#fde68a"}
+              fill={buyClickable ? "#86efac" : "#fde68a"}
               style={{ fontFamily: "var(--font-mono)" }}
             >
               ${def.cost}
@@ -371,16 +437,16 @@ export const TechlinePanel = memo(function TechlinePanel({
         {/* Base tag at bottom */}
         {!showStats && (
           <g transform={`translate(0,${(tileR * 0.72).toFixed(1)})`} style={{ pointerEvents: "none" }}>
-            <rect x={-14} y={-5} width={28} height={10} rx={3} fill="rgba(15,23,42,0.8)" />
+            <rect x={-14} y={-5} width={28} height={10} rx={3} fill="rgba(15,23,42,0.85)" />
             <text textAnchor="middle" dy="0.35em" fontSize={6.5} fontWeight={700} fill="#cbd5e1" letterSpacing="0.04em">
               BASE
             </text>
           </g>
         )}
 
-        {/* Staged +N pill */}
+        {/* Staged +N pill (bottom-left so top ownership corners stay clear) */}
         {stagedBuys > 0 && (
-          <g transform={`translate(${(tileR * 0.62).toFixed(1)},${(-tileR * 0.56).toFixed(1)})`} style={{ pointerEvents: "none" }}>
+          <g transform={`translate(${(-tileR * 0.62).toFixed(1)},${(tileR * 0.56).toFixed(1)})`} style={{ pointerEvents: "none" }}>
             <rect x={-9.5} y={-6} width={19} height={12} rx={6} fill="#10b981" stroke="#064e3b" strokeWidth={0.9} />
             <text textAnchor="middle" dy="0.35em" fontSize={7.8} fontWeight={800} fill="#042f2e" style={{ fontFamily: "var(--font-mono)" }}>
               +{stagedBuys}
@@ -388,7 +454,7 @@ export const TechlinePanel = memo(function TechlinePanel({
           </g>
         )}
 
-        {/* Held ×N pill */}
+        {/* Held ×N pill (bottom-right) */}
         {held > 0 && (
           <g transform={`translate(${(tileR * 0.62).toFixed(1)},${(tileR * 0.56).toFixed(1)})`} style={{ pointerEvents: "none" }}>
             <rect x={-9.5} y={-6} width={19} height={12} rx={6} fill="#0f172a" stroke="#94a3b8" strokeWidth={0.9} />
@@ -414,70 +480,78 @@ export const TechlinePanel = memo(function TechlinePanel({
     const specMeta = slot.kind === "special" ? specialTechMeta(slot.special) : null;
     const specActivateMove = slot.kind === "special" && slot.special ? activateSpecialMoveByKind.get(slot.special) ?? null : null;
 
-    // Generaling click action: tech this slot OR activate an owned special tech.
+    // Ownership across BOTH sides (handles Copycat dual ownership cleanly!).
+    const yOwns = slot.teched[0];
+    const bOwns = slot.teched[1];
+    const bothOwn = yOwns && bOwns;
+    const activeOwnsUnlocked = isUnit ? buyableSet.has(u) : slot.teched[activeSide];
+    const activePendingUnlock = isUnit && slot.pending_unlock[activeSide];
+
+    // Unambiguous click rule:
+    // - If NOT owned by active side and `can_tech`: clicking TECHS this slot!
+    // - Else if owned special and activatable: clicking ACTIVATES it!
+    // - Else if owned & unlocked unit (`buyableSet.has(u)`): clicking BUYS (or drags to spawn)!
     const canTechNow = canInteractGen && slot.can_tech;
     const canActivateSpecialNow = canInteractGen && !canTechNow && specActivateMove !== null;
 
-    // BoardPlay folded-shop action: click/drag to buy, right-click to unbuy.
-    const isBuyableNow = isUnit && buyableSet.has(u);
     const held = isUnit ? (board.reinforcements[activeSide][slotOf(u)] ?? 0) : 0;
     const stagedBuys = isUnit ? (stagedBuyCounts.get(u) ?? 0) : 0;
     const unitCost = def ? def.cost : slot.cost;
-    const affordable = isUnit && board.money[activeSide] >= unitCost;
-    const buyClickable = canShopNow && isBuyableNow && affordable;
+    const affordable = isUnit && liveSpendable >= unitCost;
+    const buyClickable = canShopNow && !canTechNow && isUnit && activeOwnsUnlocked && affordable;
     const canRightClickUnbuy = canShopNow && isUnit && implicitPhase && stagedBuys > 0;
 
     const interactive = canTechNow || canActivateSpecialNow || buyClickable || canRightClickUnbuy;
 
-    // Determine hex fill & glyph ink based on ownership/phase.
-    const activeOwns = activeStatus === "teched" || (inBoardPlay && isBuyableNow);
+    // Single-owner / unowned fill & ink (dual-owned uses `renderSplitHexInterior`!).
     let tileFill: string;
     let glyphInk: string;
-    if (isUnit) {
-      if (activeOwns) {
-        tileFill = SIDE_FILL[activeSide];
-        glyphInk = SIDE_INK[activeSide];
-      } else if (canTechNow) {
-        tileFill = activeSide === 0 ? "#4a3e1a" : "#1c3354";
-        glyphInk = activeSide === 0 ? "#fef08a" : "#dbeafe";
-      } else {
-        tileFill = "#28303d";
-        glyphInk = "#cbd5e1";
-      }
-    } else {
-      tileFill = activeOwns
-        ? slot.special === "thaumaturgy"
-          ? "#452910"
-          : slot.special === "metamagic"
-            ? "#341d52"
-            : "#16354d"
-        : "#252938";
+    if (yOwns && !bOwns) {
+      tileFill = SIDE_FILL[0];
+      glyphInk = SIDE_INK[0];
+    } else if (bOwns && !yOwns) {
+      tileFill = SIDE_FILL[1];
+      glyphInk = SIDE_INK[1];
+    } else if (!isUnit) {
+      tileFill = "#252938";
       glyphInk = specMeta?.accent ?? "#c084fc";
+    } else if (canTechNow) {
+      tileFill = "#1f3430";
+      glyphInk = "#d1fae5";
+    } else {
+      tileFill = "#28303d";
+      glyphInk = "#cbd5e1";
     }
 
     const dimmed =
-      (inBoardPlay && isUnit && isBuyableNow && !affordable) ||
-      (inBoardPlay && !isBuyableNow && !activeOwns) ||
-      (inGeneraling && !canTechNow && !canActivateSpecialNow && activeStatus === "locked");
+      !canTechNow &&
+      !canActivateSpecialNow &&
+      ((isUnit && activeOwnsUnlocked && canBoardNow && !affordable) ||
+        (!yOwns && !bOwns && !activePendingUnlock && activeStatus === "locked"));
 
     const clipId = `${clipPrefix}-slot-${slot.idx}`;
-    const glyphScale = (showStats && isUnit && activeOwns ? 0.82 : 0.98) * s;
-    const glyphY = (showStats && isUnit && activeOwns ? 0.0 : -0.6) * s;
+    const showUnitStats = showStats && isUnit && (yOwns || bOwns);
+    const glyphScale = (showUnitStats ? 0.82 : 0.98) * s;
+    const glyphY = (showUnitStats ? 0.0 : -0.6) * s;
 
     const tooltipLines = [
-      `#${slot.idx} ${slot.name}${unitCost > 0 ? ` · $${unitCost}` : ""}`,
+      `#${slot.idx} ${slot.name}${unitCost > 0 ? ` · $${unitCost}` : ""}${bothOwn ? " · Owned by BOTH (Copycat)" : ""}`,
       `Yellow: ${slotStatusLabel(yStatus)}${slot.credits[0] > 0 ? ` (${slot.credits[0]} cr)` : ""}`,
       `Blue: ${slotStatusLabel(bStatus)}${slot.credits[1] > 0 ? ` (${slot.credits[1]} cr)` : ""}`,
       specMeta ? specMeta.desc : null,
-      canTechNow ? `Click to Tech #${slot.idx} ${slot.name}` : null,
-      canActivateSpecialNow && specActivateMove ? `Click to ${specActivateMove.label}` : null,
+      canTechNow
+        ? `ACTION: Click to TECH #${slot.idx} ${slot.name}${slot.teched[1 - activeSide] ? " (via Copycat)" : ""}`
+        : null,
+      canActivateSpecialNow && specActivateMove ? `ACTION: Click to ${specActivateMove.label}` : null,
       buyClickable
         ? board.spawnLocked
-          ? `Click to buy for $${unitCost} (spawning locked on opener)`
-          : `Click to buy for $${unitCost} (or drag onto a spawn hex)`
-        : inBoardPlay && isBuyableNow && !affordable
-          ? `Need $${unitCost} to buy (have $${board.money[activeSide]})`
-          : null,
+          ? `ACTION: Click to BUY for $${unitCost} (spawning locked on opener)`
+          : `ACTION: Click to BUY for $${unitCost} (or drag onto a spawn hex)`
+        : activePendingUnlock
+          ? "Teched this turn — unlocks for buying next turn"
+          : isUnit && activeOwnsUnlocked && canBoardNow && !affordable
+            ? `Need $${unitCost} to buy (spendable $${liveSpendable})`
+            : null,
       held > 0 ? `${held} held in reinforcements` : null,
       canRightClickUnbuy ? `Right-click to unbuy (${stagedBuys} staged)` : null,
     ].filter((line): line is string => Boolean(line));
@@ -505,9 +579,38 @@ export const TechlinePanel = memo(function TechlinePanel({
         ? "#fbbf24"
         : stagedBuys > 0
           ? "#34d399"
-          : activeStatus === "pending"
+          : activePendingUnlock
             ? "#facc15"
             : null;
+
+    const hexStroke = canTechNow
+      ? "#6ee7b7"
+      : buyClickable
+        ? "#e2e8f0"
+        : slot.kind === "special" && specMeta
+          ? specMeta.accent
+          : "rgba(15,20,28,0.72)";
+    const hexStrokeW = canTechNow || buyClickable ? 1.65 : 1.15;
+
+    const drawSpecialContent = (ink: string) => (
+      <g>
+        <text x={0} y={-3.5} textAnchor="middle" dy="0.35em" fontSize={13.5} fill={ink}>
+          {specMeta?.glyph ?? "★"}
+        </text>
+        <text
+          x={0}
+          y={9.5}
+          textAnchor="middle"
+          dy="0.35em"
+          fontSize={7.4}
+          fontWeight={800}
+          fill={ink}
+          letterSpacing="0.04em"
+        >
+          {specMeta?.short ?? slot.ch}
+        </text>
+      </g>
+    );
 
     return (
       <g
@@ -523,7 +626,7 @@ export const TechlinePanel = memo(function TechlinePanel({
         ]
           .filter(Boolean)
           .join(" ")}
-        data-buy-unit={isBuyableNow ? u : undefined}
+        data-buy-unit={isUnit && activeOwnsUnlocked ? u : undefined}
         data-tech-slot={slot.idx}
         role={interactive ? "button" : undefined}
         tabIndex={interactive ? 0 : undefined}
@@ -546,11 +649,6 @@ export const TechlinePanel = memo(function TechlinePanel({
         onKeyDown={handleKeyDown}
       >
         <title>{tooltipLines.join("\n")}</title>
-        <defs>
-          <clipPath id={clipId}>
-            <path d={hexPath} />
-          </clipPath>
-        </defs>
 
         {/* Action / pending / staged outer ring */}
         {ringStroke && (
@@ -558,8 +656,8 @@ export const TechlinePanel = memo(function TechlinePanel({
             d={outerRingPath}
             fill="none"
             stroke={ringStroke}
-            strokeWidth={canTechNow || canActivateSpecialNow ? 2.5 : 1.9}
-            strokeDasharray={activeStatus === "pending" && !canTechNow ? "4 3" : undefined}
+            strokeWidth={canTechNow || canActivateSpecialNow ? 2.6 : 1.9}
+            strokeDasharray={activePendingUnlock && !canTechNow ? "4 3" : undefined}
             strokeLinejoin="round"
           />
         )}
@@ -585,58 +683,41 @@ export const TechlinePanel = memo(function TechlinePanel({
         )}
 
         <g className="techline-hex-body">
-          <path
-            d={hexPath}
-            fill={tileFill}
-            stroke={
-              canTechNow
-                ? "#6ee7b7"
-                : buyClickable
-                  ? "#e2e8f0"
-                  : slot.kind === "special" && specMeta
-                    ? specMeta.accent
-                    : "rgba(15,20,28,0.72)"
-            }
-            strokeWidth={canTechNow || buyClickable ? 1.6 : 1.15}
-            strokeLinejoin="round"
-          />
-          <g clipPath={`url(#${clipId})`} style={{ pointerEvents: "none" }}>
-            {isUnit && def ? (
-              <>
-                <UnitGlyph unit={u} def={def} color={glyphInk} cutout={tileFill} scale={glyphScale} y={glyphY} />
-                {showStats && activeOwns && <HexStatsOverlay def={def} tileR={tileR} />}
-              </>
-            ) : (
-              <g>
-                <text
-                  x={0}
-                  y={-3.5}
-                  textAnchor="middle"
-                  dy="0.35em"
-                  fontSize={13.5}
-                  fill={glyphInk}
-                >
-                  {specMeta?.glyph ?? "★"}
-                </text>
-                <text
-                  x={0}
-                  y={9.5}
-                  textAnchor="middle"
-                  dy="0.35em"
-                  fontSize={7.4}
-                  fontWeight={800}
-                  fill={glyphInk}
-                  letterSpacing="0.04em"
-                >
-                  {specMeta?.short ?? slot.ch}
-                </text>
+          {bothOwn ? (
+            renderSplitHexInterior(
+              clipId,
+              (ink, cut) =>
+                isUnit && def
+                  ? renderUnitGlyphNode(u, def, ink, cut, glyphScale, glyphY)
+                  : drawSpecialContent(ink),
+              hexStroke,
+              hexStrokeW,
+              showUnitStats && def ? <HexStatsOverlay def={def} tileR={tileR} /> : null,
+            )
+          ) : (
+            <>
+              <defs>
+                <clipPath id={clipId}>
+                  <path d={hexPath} />
+                </clipPath>
+              </defs>
+              <path d={hexPath} fill={tileFill} stroke={hexStroke} strokeWidth={hexStrokeW} strokeLinejoin="round" />
+              <g clipPath={`url(#${clipId})`} style={{ pointerEvents: "none" }}>
+                {isUnit && def ? (
+                  <>
+                    <UnitGlyph unit={u} def={def} color={glyphInk} cutout={tileFill} scale={glyphScale} y={glyphY} />
+                    {showUnitStats && <HexStatsOverlay def={def} tileR={tileR} />}
+                  </>
+                ) : (
+                  drawSpecialContent(glyphInk)
+                )}
               </g>
-            )}
-          </g>
+            </>
+          )}
         </g>
 
-        {/* Top-center $cost pill for units (unless showStats already shows top stat band) */}
-        {isUnit && unitCost > 0 && !(showStats && activeOwns) && (
+        {/* Top-center $cost pill for units (green border/text when BUYABLE now!) */}
+        {isUnit && unitCost > 0 && !showUnitStats && (
           <g transform={`translate(0,${(-tileR * 0.72).toFixed(1)})`} style={{ pointerEvents: "none" }}>
             <rect
               x={-10.5}
@@ -644,16 +725,16 @@ export const TechlinePanel = memo(function TechlinePanel({
               width={21}
               height={11}
               rx={3.8}
-              fill="rgba(15,23,42,0.88)"
-              stroke="rgba(255,255,255,0.14)"
-              strokeWidth={0.7}
+              fill="rgba(15,23,42,0.9)"
+              stroke={buyClickable ? "rgba(134,239,172,0.7)" : "rgba(255,255,255,0.14)"}
+              strokeWidth={buyClickable ? 0.9 : 0.7}
             />
             <text
               textAnchor="middle"
               dy="0.35em"
               fontSize={7.8}
               fontWeight={800}
-              fill={inBoardPlay && isBuyableNow && affordable ? "#86efac" : "#fde68a"}
+              fill={buyClickable ? "#86efac" : "#fde68a"}
               style={{ fontFamily: "var(--font-mono)" }}
             >
               ${unitCost}
@@ -661,10 +742,31 @@ export const TechlinePanel = memo(function TechlinePanel({
           </g>
         )}
 
-        {/* Subtle slot index at bottom-center when not obscured by showStats */}
-        {!(showStats && isUnit && activeOwns) && (
+        {/* Bottom-center explicit action / status pill: +TECH | USE | NEXT | #idx */}
+        {canTechNow ? (
+          <g transform={`translate(0,${(tileR * 0.72).toFixed(1)})`} style={{ pointerEvents: "none" }}>
+            <rect x={-16.5} y={-5.4} width={33} height={10.8} rx={4} fill="#10b981" stroke="#064e3b" strokeWidth={0.8} />
+            <text textAnchor="middle" dy="0.35em" fontSize={6.7} fontWeight={900} fill="#042f2e" letterSpacing="0.03em">
+              +TECH
+            </text>
+          </g>
+        ) : canActivateSpecialNow ? (
+          <g transform={`translate(0,${(tileR * 0.72).toFixed(1)})`} style={{ pointerEvents: "none" }}>
+            <rect x={-14} y={-5.4} width={28} height={10.8} rx={4} fill="#f59e0b" stroke="#78350f" strokeWidth={0.8} />
+            <text textAnchor="middle" dy="0.35em" fontSize={6.8} fontWeight={900} fill="#1c1917" letterSpacing="0.03em">
+              USE
+            </text>
+          </g>
+        ) : activePendingUnlock ? (
+          <g transform={`translate(0,${(tileR * 0.72).toFixed(1)})`} style={{ pointerEvents: "none" }}>
+            <rect x={-14.5} y={-5.2} width={29} height={10.4} rx={3.5} fill="rgba(250,204,21,0.9)" stroke="#422006" strokeWidth={0.7} />
+            <text textAnchor="middle" dy="0.35em" fontSize={6.5} fontWeight={800} fill="#422006" letterSpacing="0.03em">
+              NEXT
+            </text>
+          </g>
+        ) : !showUnitStats ? (
           <g transform={`translate(0,${(tileR * 0.73).toFixed(1)})`} style={{ pointerEvents: "none" }}>
-            <rect x={-9.5} y={-4.8} width={19} height={9.6} rx={3} fill="rgba(15,23,42,0.78)" />
+            <rect x={-9.5} y={-4.8} width={19} height={9.6} rx={3} fill="rgba(15,23,42,0.8)" />
             <text
               textAnchor="middle"
               dy="0.35em"
@@ -676,15 +778,15 @@ export const TechlinePanel = memo(function TechlinePanel({
               {slot.idx}
             </text>
           </g>
-        )}
+        ) : null}
 
-        {/* Yellow (left shoulder) & Blue (right shoulder) ownership / credit pips */}
+        {/* Yellow (top-left shoulder) & Blue (top-right shoulder) ownership / credit pips — NEVER covered! */}
         {renderStatusPip(-tileR * 0.62, -tileR * 0.56, 0, yStatus, slot.credits[0])}
-        {stagedBuys === 0 && renderStatusPip(tileR * 0.62, -tileR * 0.56, 1, bStatus, slot.credits[1])}
+        {renderStatusPip(tileR * 0.62, -tileR * 0.56, 1, bStatus, slot.credits[1])}
 
-        {/* Staged +N pill (top-right, replaces Blue pip only while staged in BoardPlay) */}
+        {/* Staged +N pill (bottom-left) */}
         {stagedBuys > 0 && (
-          <g transform={`translate(${(tileR * 0.62).toFixed(1)},${(-tileR * 0.56).toFixed(1)})`} style={{ pointerEvents: "none" }}>
+          <g transform={`translate(${(-tileR * 0.62).toFixed(1)},${(tileR * 0.56).toFixed(1)})`} style={{ pointerEvents: "none" }}>
             <rect x={-9.5} y={-6} width={19} height={12} rx={6} fill="#10b981" stroke="#064e3b" strokeWidth={0.9} />
             <text textAnchor="middle" dy="0.35em" fontSize={7.8} fontWeight={800} fill="#042f2e" style={{ fontFamily: "var(--font-mono)" }}>
               +{stagedBuys}
@@ -705,15 +807,13 @@ export const TechlinePanel = memo(function TechlinePanel({
     );
   };
 
-  const extraCostDisplay = extraCreditMove?.cost ?? tl.extra_credit_cost;
-
   return (
     <div
       className={`panel-card techline-panel${
         inGeneraling ? (activeSide === 0 ? " techline-panel--yellow" : " techline-panel--blue") : ""
       }`}
     >
-      {/* ── Section A: Header, Status & Generaling / Shop Controls ───────── */}
+      {/* ── Section A: Header, Live Cash/Debt & Generaling Controls ──────── */}
       <div className="techline-header">
         <div className="techline-header-row">
           <span className={`techline-phase-pill ${phaseInfo.cls}`}>
@@ -733,26 +833,35 @@ export const TechlinePanel = memo(function TechlinePanel({
         </div>
 
         <div className="techline-stats-row">
-          <span className="techline-stat" title="Tech credits remaining this Generaling phase">
+          <span className="techline-stat" title="Tech credits remaining this turn">
             Cr <strong>{tl.credits_left}</strong>
             {tl.free_credit_left && <span className="techline-free-tag">free</span>}
           </span>
-          <span
-            className="techline-stat"
-            title={`BoardPlay allocation budget: $${matchJson.alloc_budget} · Effective remaining gold: $${matchJson.m_eff_rem}`}
-          >
-            Gold <strong>${board.money[activeSide]}</strong>
-            {matchJson.m_eff_rem !== board.money[activeSide] && inGeneraling && (
-              <span className="techline-stat-sub"> (eff ${matchJson.m_eff_rem})</span>
-            )}
-          </span>
-          {(matchJson.r_doom_total > 0 || effectiveDoomReq > 0) && (
+          {liveDebtNow > 0 ? (
             <span
-              className={`techline-stat${effectiveDoomReq > 0 ? " techline-stat--warn" : ""}`}
-              title={`Doom rebate on board: $${matchJson.r_doom_total}${effectiveDoomReq > 0 ? ` · Must collect at least $${effectiveDoomReq} rebate before ending turn` : ""}`}
+              className="techline-stat techline-stat--warn"
+              title={`Temporary turn debt: -$${liveDebtNow}. Reconciled at End Turn (payable capacity: $${payableCapacity} from doom rebates & tech refunds).`}
+            >
+              Debt <strong>−${liveDebtNow}</strong>
+              <span className="techline-stat-sub"> (${payableCapacity} pay)</span>
+            </span>
+          ) : (
+            <span
+              className="techline-stat"
+              title={`Current cash: $${liveCashNow}${payableCapacity > 0 ? ` · Max spendable incl. doom/tech refund credit: $${liveSpendable}` : ""}`}
+            >
+              Gold <strong>${liveCashNow}</strong>
+              {payableCapacity > 0 && (
+                <span className="techline-stat-sub"> (max ${liveSpendable})</span>
+              )}
+            </span>
+          )}
+          {(matchJson.r_doom_total > 0 || effectiveDoomReq > 0) && liveDebtNow === 0 && (
+            <span
+              className="techline-stat"
+              title={`Doom rebate on board: $${matchJson.r_doom_total}`}
             >
               Doom <strong>${matchJson.r_doom_total}</strong>
-              {effectiveDoomReq > 0 ? ` (need $${effectiveDoomReq})` : ""}
             </span>
           )}
           {matchJson.thaumaturgy_penalty > 0 && (
@@ -766,7 +875,7 @@ export const TechlinePanel = memo(function TechlinePanel({
             </span>
           ))}
           {tl.must_complete_count > 0 && (
-            <span className="badge badge--warn" title="Complete a pre-credited tech before ending Generaling">
+            <span className="badge badge--warn" title="Complete a pre-credited tech before ending your turn">
               Must complete: {tl.must_complete_count}
             </span>
           )}
@@ -792,47 +901,47 @@ export const TechlinePanel = memo(function TechlinePanel({
           </div>
         )}
 
-        {/* Generaling Actions (March, End Generaling, Specials — Buy Extra Credit is in Spells section below) */}
-        {!pickNecro && matchJson.phase === "generaling" && (
+        {/* Interleaved Generaling Actions (March, Specials) + Clear Legend */}
+        {!pickNecro && canBoardNow && (
           <div className="techline-actions">
-            <div className="techline-action-buttons">
-              {primaryGenMoves.map((mv) => {
-                const isEnd = mv.kind === "end_generaling";
-                const isSpecial = mv.kind === "activate_metamagic" || mv.kind === "activate_thaumaturgy";
-                return (
-                  <button
-                    key={mv.key}
-                    type="button"
-                    className={`btn btn--sm${isEnd ? " btn--primary" : isSpecial ? " techline-btn--special" : ""}`}
-                    disabled={!canInteractGen}
-                    onClick={() => onGenMove(mv.key)}
-                  >
-                    {isEnd ? `${mv.label} →` : mv.label}
-                  </button>
-                );
-              })}
-            </div>
-            {canInteractGen && techableCount > 0 && (
-              <div className="techline-hint techline-hint--gen">
-                Click any glowing hex ({techableCount}) to Tech
+            {primaryGenMoves.length > 0 && (
+              <div className="techline-action-buttons">
+                {primaryGenMoves.map((mv) => {
+                  const isSpecial = mv.kind === "activate_metamagic" || mv.kind === "activate_thaumaturgy";
+                  return (
+                    <button
+                      key={mv.key}
+                      type="button"
+                      className={`btn btn--sm${isSpecial ? " techline-btn--special" : ""}`}
+                      disabled={!canInteractGen}
+                      onClick={() => onGenMove(mv.key)}
+                    >
+                      {mv.label}
+                    </button>
+                  );
+                })}
               </div>
             )}
-          </div>
-        )}
-
-        {/* BoardPlay Folded Shop Cue */}
-        {inBoardPlay && boardLive && (
-          <div className="techline-shop-bar">
-            <span className="techline-hint">Click owned hex to buy / drag to spawn</span>
-            {board.spawnLocked && stagedCount > 0 ? (
-              <span className="techline-shop-tag techline-shop-tag--ok">opener · {stagedCount} staged</span>
-            ) : board.spawnLocked ? (
-              <span className="techline-shop-tag">no spawn (opener)</span>
-            ) : stagedCount > 0 ? (
-              <span className="techline-shop-tag techline-shop-tag--ok" title="Right-click a unit hex to unbuy">
-                {stagedCount} staged
+            <div className="techline-shop-bar">
+              <span className="techline-hint">
+                {canInteractGen && techableCount > 0 ? (
+                  <>
+                    <strong className="techline-hint--gen">+TECH</strong> unowned · <strong>$</strong> owned = buy
+                  </>
+                ) : (
+                  "Click owned hex to buy / drag to spawn"
+                )}
               </span>
-            ) : null}
+              {board.spawnLocked && stagedCount > 0 ? (
+                <span className="techline-shop-tag techline-shop-tag--ok">opener · {stagedCount} staged</span>
+              ) : board.spawnLocked ? (
+                <span className="techline-shop-tag">no spawn</span>
+              ) : stagedCount > 0 ? (
+                <span className="techline-shop-tag techline-shop-tag--ok" title="Right-click a unit hex to unbuy">
+                  {stagedCount} staged
+                </span>
+              ) : null}
+            </div>
           </div>
         )}
       </div>
@@ -844,7 +953,6 @@ export const TechlinePanel = memo(function TechlinePanel({
           viewBox={`0 0 ${layout.width.toFixed(1)} ${layout.height.toFixed(1)}`}
           preserveAspectRatio="xMidYMin meet"
         >
-          {/* Subtle zigzag march order path behind the hexes */}
           {layout.slotCenters.length > 1 && (
             <polyline
               points={zigzagPoints}
@@ -857,10 +965,7 @@ export const TechlinePanel = memo(function TechlinePanel({
             />
           )}
 
-          {/* Starter buyable unit hex(es) (Zombie) nestled at the top of the honeycomb */}
           {layout.starterCenters.map((sc) => renderStarterHex(sc.unit, sc.cx, sc.cy))}
-
-          {/* 22-slot 2-column flat-top honeycomb zigzag */}
           {tl.slots.map((slot, i) => renderSlotHex(slot, i))}
         </svg>
       </div>
@@ -879,16 +984,16 @@ export const TechlinePanel = memo(function TechlinePanel({
         <button
           type="button"
           className="btn btn--sm techline-btn--credit techline-add-spell-btn"
-          disabled={!canInteractGen || !extraCreditMove}
+          disabled={!canInteractGen || !extraCreditStagedPayable}
           onClick={() => {
-            if (extraCreditMove) onGenMove(extraCreditMove.key);
+            if (extraCreditMove && extraCreditStagedPayable) onGenMove(extraCreditMove.key);
           }}
           title={
-            extraCreditMove
+            extraCreditMove && extraCreditStagedPayable
               ? `${extraCreditMove.label} — adds +1 tech credit and reveals 1 new spell card into the offer row`
               : inGeneraling
-                ? `Need $${extraCostDisplay} (or an available tech target) to add a spell & extra credit`
-                : "Available during the Generaling phase"
+                ? `Need $${extraCostDisplay} spendable budget (and an unpicked spell offer) to add a spell & extra credit`
+                : "Available before ending your turn"
           }
         >
           <span>

@@ -699,6 +699,12 @@ export function MinionsBoard({
   const curBoardMvs = curNode?.boardMvs ?? [];
   const isGeneralingMatch = Boolean(curMatchState && curMatchJson);
   const inGeneralingPhase = isGeneralingMatch && isGeneralingActive(curMatchJson);
+  const inPickNecroPhase = isGeneralingMatch && needsNecroPick(curMatchJson);
+  const boardBlockedByGen =
+    isGeneralingMatch &&
+    !!curMatchJson &&
+    !curMatchJson.terminal &&
+    (inPickNecroPhase || curMatchJson.phase === "between_color" || curMatchJson.phase === "spell_reveal");
 
   const [handle, setHandleState] = useState<GameHandle | null>(null);
   const handleRef = useRef<GameHandle | null>(null);
@@ -1672,9 +1678,11 @@ export function MinionsBoard({
       setBusy(true);
       setRedoStack([]);
       try {
+        const curBMs = node0.boardMvs ?? [];
         const res = await postLatApi<GenMoveResponse>("/gen_move", {
           match_state: node0.matchState,
           move: moveKey,
+          ...(curBMs.length > 0 ? { board_mvs: curBMs.join(",") } : {}),
           reveal: spellReveal ? 1 : 0,
         });
         if (unmounted.current || gseq !== gameSeq.current) return;
@@ -1685,10 +1693,11 @@ export function MinionsBoard({
         const stepLabel = formatGeneralingMoveToken(res.step_result?.move || moveKey, res.step_result?.label);
         const prevGenLabels = node0.genLabels ?? [];
         const moveBytes = new TextEncoder().encode(`gen:${moveKey}`);
+        const nextBMs = res.board_mvs !== undefined ? normalizeBoardMvs(res.board_mvs) : curBMs;
         const after = H.pushAt(hCur, parentId, moveBytes, nextSt, "move", stepLabel, {
           matchState: res.match_state,
           matchJson: res.match_json,
-          boardMvs: [],
+          boardMvs: nextBMs,
           genLabels: [...prevGenLabels, stepLabel],
           isGenStep: true,
         });
@@ -1699,7 +1708,7 @@ export function MinionsBoard({
           dropAnalysis();
           clearSelection();
           setSpawnUnit(null);
-          setDoomRebateRequired(0);
+          setDoomRebateRequired(res.match_json.debt_now ?? 0);
           if (res.step_result?.revealed_cards && res.step_result.revealed_cards.length > 0) {
             setLastRevealToast({ cards: res.step_result.revealed_cards, seq: Date.now() });
           }
@@ -1809,9 +1818,10 @@ export function MinionsBoard({
               break;
             } else {
               const nextBMs = normalizeBoardMvs(res.board_mvs);
+              const nextMJ = res.match_json ?? curMJ;
               const after = H.pushAt(hCur, parentId, payload, nextSt, "move", undefined, {
                 matchState: res.match_state,
-                matchJson: curMJ,
+                matchJson: nextMJ,
                 boardMvs: nextBMs,
                 genLabels: curGenLabels,
               });
@@ -1820,6 +1830,7 @@ export function MinionsBoard({
               appliedCount++;
               parentId = after.current;
               curMS = res.match_state;
+              curMJ = nextMJ;
               curBMs = nextBMs;
               if (followed) {
                 invalidateView();
@@ -2408,7 +2419,7 @@ export function MinionsBoard({
     boardLive &&
     baseD.winner === 0 &&
     baseD.phase === PHASE_ATTACK &&
-    !inGeneralingPhase &&
+    !boardBlockedByGen &&
     (compose ? true : !walk && !pendingAuction && !biddingBusy && !!state && activeSeatNow === "human");
 
   const [confirmResign, setConfirmResign] = useState(false);
@@ -2430,13 +2441,41 @@ export function MinionsBoard({
     dragCleanupRef.current?.();
   }, [clearSelection, stageKey]);
 
+  const genExtraCredit = useMemo(() => {
+    if (!isGeneralingMatch || !curMatchJson || !baseD) return 0;
+    const spend = curMatchJson.spendable_budget;
+    if (typeof spend === "number") return Math.max(0, spend - baseD.money[baseD.side]);
+    return Math.max(0, curMatchJson.payable_capacity ?? 0);
+  }, [isGeneralingMatch, curMatchJson, baseD]);
+
   const stagedPreview = useMemo(
     () =>
       baseD && implicitPhase
-        ? applyStagedSpawns(baseD, stagedSpawns)
+        ? applyStagedSpawns(baseD, stagedSpawns, genExtraCredit)
         : { board: baseD, applied: [] as StagedSpawnOp[], stagedCells: new Set<number>(), droppedCells: [] as number[] },
-    [baseD, implicitPhase, stagedSpawns],
+    [baseD, implicitPhase, stagedSpawns, genExtraCredit],
   );
+  const stagedBuySpend = useMemo(() => {
+    if (!baseD || !implicitPhase) return 0;
+    let total = 0;
+    for (const op of stagedPreview.applied) {
+      if (op.kind === "buy") total += unitDefFor(baseD, baseD.side, op.unit).cost;
+    }
+    return total;
+  }, [baseD, implicitPhase, stagedPreview.applied]);
+  const liveCashNow = useMemo(() => {
+    if (!baseD) return 0;
+    const baseCash =
+      isGeneralingMatch && typeof curMatchJson?.cash_now === "number"
+        ? curMatchJson.cash_now
+        : baseD.money[baseD.side];
+    return baseCash - stagedBuySpend;
+  }, [baseD, isGeneralingMatch, curMatchJson, stagedBuySpend]);
+  const liveDebtNow = Math.max(0, -liveCashNow);
+  const livePayableCapacity = isGeneralingMatch ? Math.max(0, curMatchJson?.payable_capacity ?? 0) : 0;
+  const liveSpendable = isGeneralingMatch
+    ? Math.max(0, liveCashNow + livePayableCapacity)
+    : (stagedPreview.board?.money[stagedPreview.board.side] ?? 0);
   // Prune any staged spawn that was invalidated by a subsequent attack-phase move.
   useEffect(() => {
     if (implicitPhase && stagedPreview.droppedCells.length > 0) {
@@ -2691,7 +2730,7 @@ export function MinionsBoard({
   /** Board clicks play: into the composed turn while composing, and into the
    *  game on a human's turn -- but not while a variation is on the board, which
    *  is not the position the game is in. */
-  const canAct = (compose ? boardLive && !busy : humanTurn && !walk && !inGeneralingPhase) && !!d && !!baseD;
+  const canAct = (compose ? boardLive && !busy : humanTurn && !walk && !boardBlockedByGen) && !!d && !!baseD;
   const canActGeneraling = humanTurn && !walk && inGeneralingPhase && !!curMatchState && !!curMatchJson;
   const act = (payload: Uint8Array) => void (compose ? composeMove(payload) : sendMove(payload));
   const opToBytes = (op: StagedSpawnOp): Uint8Array =>
@@ -3526,7 +3565,7 @@ export function MinionsBoard({
   const buy = (u: number) => {
     if (suppressClickRef.current) return;
     if (!canAct || !d || !baseD) return;
-    if (d.money[d.side] < unitDefFor(d, d.side, u).cost) return;
+    if (liveSpendable < unitDefFor(d, d.side, u).cost) return;
     if (implicitPhase) {
       setRedoStack([]);
       setStagedSpawns((prev) => [...prev, { kind: "buy", unit: u }]);
@@ -3727,7 +3766,7 @@ export function MinionsBoard({
 
   const beginShopDrag = useStableCallback((unit: number, needsBuy: boolean, e: ReactPointerEvent) => {
     if (e.button !== 0 || !canAct || !canPlaceSpawn || !d || !baseD) return;
-    if (needsBuy && d.money[d.side] < unitDefFor(d, d.side, unit).cost) return;
+    if (needsBuy && liveSpendable < unitDefFor(d, d.side, unit).cost) return;
     if (!needsBuy && (d.reinforcements[d.side][slotOf(unit)] ?? 0) <= 0) return;
     const legalSpawn = new Set(spawnCells(d, d.side, unit));
     const extraSpellSpawns = spellGrantSpawnCells.get(unit);
@@ -4984,16 +5023,30 @@ export function MinionsBoard({
   );
 
   const me = d?.side ?? 0;
+  const isEnteringSpawnPhase = !!baseD && baseD.spellsEnabled && baseD.phase === PHASE_ATTACK && !baseD.spawnLocked;
+  const liveEndTurnBlocker = useMemo(() => {
+    if (!isGeneralingMatch || !curMatchJson || isEnteringSpawnPhase) return null;
+    if (curMatchJson.end_turn_blocker) return curMatchJson.end_turn_blocker;
+    const remDoom = curMatchJson.remaining_doom_rebate ?? 0;
+    if (liveDebtNow > remDoom) {
+      return `Pay $${liveDebtNow} turn debt (complete tech or unstage buys) before ending turn`;
+    }
+    return null;
+  }, [isGeneralingMatch, curMatchJson, isEnteringSpawnPhase, liveDebtNow]);
   const endLabel =
     d == null
       ? "End"
-      : inGeneralingPhase
-        ? "Finish Generaling ↑"
+      : inPickNecroPhase
+        ? "Pick Necromancer"
         : mustPickOffer
           ? "Pick spell offer"
-          : baseD?.spellsEnabled && baseD.phase === PHASE_ATTACK && !baseD.spawnLocked
+          : isEnteringSpawnPhase
             ? "Spawn & Spells →"
-            : "End turn";
+            : liveEndTurnBlocker
+              ? liveDebtNow > (curMatchJson?.remaining_doom_rebate ?? 0)
+                ? `Pay $${liveDebtNow} debt`
+                : "Spend tech credit"
+              : "End turn";
   const hasRightCol = latticeOn || analysisOn;
   const inspectStore = useMemo(() => new InspectStore(), []);
   useEffect(() => {
@@ -5233,13 +5286,15 @@ export function MinionsBoard({
                     type="button"
                     className="btn btn--sm btn--primary"
                     onClick={() => void endPhase()}
-                    disabled={!canAct || mustPickOffer}
+                    disabled={!canAct || mustPickOffer || !!liveEndTurnBlocker}
                     title={
-                      mustPickOffer
-                        ? "Pick one of the two offered spells in the Spell Panel before ending the turn"
-                        : baseD?.spellsEnabled && baseD.phase === PHASE_ATTACK && !baseD.spawnLocked
-                          ? "Enter Spawn & Spells phase (commit staged buys/spawns, cast post-spawn spells)"
-                          : undefined
+                      liveEndTurnBlocker
+                        ? liveEndTurnBlocker
+                        : mustPickOffer
+                          ? "Pick one of the offered spells in the Spell Panel before ending the turn"
+                          : baseD?.spellsEnabled && baseD.phase === PHASE_ATTACK && !baseD.spawnLocked
+                            ? "Enter Spawn & Spells phase (commit staged buys/spawns, cast post-spawn spells)"
+                            : undefined
                     }
                   >
                     {endLabel}
@@ -5649,6 +5704,11 @@ export function MinionsBoard({
                 activeBuyableUnits={activeBuyableUnits}
                 stagedBuyCounts={stagedBuyCounts}
                 stagedCount={stagedPreview.applied.length}
+                stagedBuySpend={stagedBuySpend}
+                liveCashNow={liveCashNow}
+                liveDebtNow={liveDebtNow}
+                liveSpendable={liveSpendable}
+                payableCapacity={livePayableCapacity}
                 doomRebateRequired={doomRebateRequired}
                 lastRevealToast={lastRevealToast}
                 onDismissRevealToast={() => setLastRevealToast(null)}

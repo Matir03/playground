@@ -116,6 +116,14 @@ export interface MatchJson {
   r_doom_total: number;
   m_eff_rem: number;
   alloc_budget: number;
+  cash_now?: number;
+  debt_now?: number;
+  remaining_doom_rebate?: number;
+  gen_refund_avail?: number;
+  payable_capacity?: number;
+  spendable_budget?: number;
+  can_end_turn?: boolean;
+  end_turn_blocker?: string | null;
   thaumaturgy_penalty: number;
   necro_pick_pending: [boolean, boolean];
   pick_necro_moves?: PickNecroMoveJson[];
@@ -179,6 +187,7 @@ export interface GenMoveResponse {
   board_n: number;
   match_state: string;
   match_json: MatchJson;
+  board_mvs?: string[] | string;
   state: string;
   state_json?: StateJson;
   step_result: GenStepResult;
@@ -199,6 +208,7 @@ export interface GenBoardTurnDelta {
 export interface GenBoardApplyMidResponse {
   turn_ended: false;
   match_state: string;
+  match_json?: MatchJson;
   board_mvs: string[] | string;
   move_label: string;
   state: string;

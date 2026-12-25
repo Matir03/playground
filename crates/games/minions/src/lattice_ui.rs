@@ -2126,8 +2126,186 @@ fn match_phase_str(phase: TurnPhase) -> &'static str {
     }
 }
 
+/// Exact maximum additional `+$1 * num_boards` tech-completion refunds the active
+/// side can still earn this turn using ONLY existing `credits_left` (zero extra cash spent).
+fn max_free_gen_refund(ms: &MatchState) -> u16 {
+    if ms.winner != 0 || ms.phase != TurnPhase::Generaling {
+        return 0;
+    }
+    let Some(tl) = ms.techline else {
+        return 0;
+    };
+    let Some(cfg) = ms.techline_cfg else {
+        return 0;
+    };
+    let c = tl.credits_left;
+    if c == 0 {
+        return 0;
+    }
+    let side = ms.side;
+    let opp = (1 - side) as usize;
+    let has_copycat = tl.has_special(side, SpecialTech::Copycat);
+    let k_now = tl.completable_target_count(side);
+    let d1 = c.min(k_now);
+    let mut k_beyond: u8 = 0;
+    let frontier = (tl.march_frontier[side as usize] as usize).min(tl.len as usize);
+    for i in frontier..(tl.len as usize) {
+        let can_complete = match tl.order[i] {
+            TechSlot::Unit(u) => {
+                let ubit = 1u32 << u;
+                (tl.teched[side as usize] & ubit) == 0
+                    && (has_copycat || (tl.teched[opp] & ubit) == 0)
+            }
+            TechSlot::Special(sp) => !tl.has_special(side, sp),
+        };
+        if can_complete {
+            k_beyond = k_beyond.saturating_add(1);
+        }
+    }
+    let d2 = ((c - d1) / 2).min(k_beyond);
+    let refund_slots = d1.saturating_add(d2).saturating_sub(tl.must_complete_count);
+    u16::from(refund_slots).saturating_mul(cfg.completion_refund(ms.num_boards))
+}
+
+struct InterleavedBoardView {
+    board: MinionsState,
+    buy_spend: u16,
+    doom_collected: u16,
+    cash_now: i32,
+    debt_now: u16,
+    remaining_doom_rebate: u16,
+    gen_refund_avail: u16,
+    payable_capacity: u16,
+    spendable_budget: u16,
+    picked_offer: bool,
+    last_label: String,
+    turn_ended: bool,
+}
+
+fn replay_interleaved_board(
+    ms: &MatchState,
+    board_mvs: &[MinionsMove],
+) -> Result<InterleavedBoardView> {
+    let me = ms.side as usize;
+    let gen_refund_avail = max_free_gen_refund(ms);
+    let ui_ceiling = ms.m_eff_rem.saturating_add(gen_refund_avail);
+    let mut cur = ms.prepare_board_for_play(0, ui_ceiling)?;
+    let mut buy_spend: u16 = 0;
+    let mut doom_collected: u16 = 0;
+    let mut picked_offer = false;
+    let mut last_label = String::new();
+    let mut turn_ended = false;
+
+    for (i, mv) in board_mvs.iter().enumerate() {
+        ensure!(
+            !turn_ended && cur.winner == 0 && !cur.post_reset_same_turn,
+            "trailing board move at index {i} after turn end"
+        );
+        ensure!(Minions::is_legal(&cur, mv), "illegal board move at index {i}");
+        let lbl = format_single_action_label(&cur, mv);
+        last_label = if lbl.is_empty() {
+            "end_phase".to_string()
+        } else {
+            lbl
+        };
+        if matches!(mv, MinionsMove::PickSpell { .. }) {
+            picked_offer = true;
+        }
+        let ends_now = matches!(mv, MinionsMove::Resign)
+            || (matches!(mv, MinionsMove::EndPhase)
+                && (cur.phase == PHASE_SPAWN || cur.spawn_locked));
+        let money_before = cur.money[me];
+        cur = Minions::apply(&cur, mv);
+        let money_after = cur.money[me];
+        if !ends_now && cur.winner == 0 && !cur.post_reset_same_turn {
+            if money_after < money_before {
+                buy_spend = buy_spend.saturating_add(money_before - money_after);
+            } else if money_after > money_before {
+                doom_collected = doom_collected.saturating_add(money_after - money_before);
+            }
+        }
+        if ends_now || cur.winner != 0 || cur.post_reset_same_turn {
+            turn_ended = true;
+        }
+    }
+
+    let cash_after_gen = i32::from(ms.m_eff_rem) - i32::from(ms.r_doom_board[0]);
+    let cash_now = cash_after_gen - i32::from(buy_spend) + i32::from(doom_collected);
+    let debt_now = (-cash_now).max(0) as u16;
+    let remaining_doom_rebate = if turn_ended || cur.winner != 0 {
+        0
+    } else {
+        cur.max_collectable_doom_rebate(ms.side)
+    };
+    let payable_capacity = remaining_doom_rebate.saturating_add(gen_refund_avail);
+    if !turn_ended && cur.winner == 0 {
+        ensure!(
+            i32::from(debt_now) <= i32::from(payable_capacity),
+            "unpayable turn debt: need ${debt_now}, but max payable capacity is ${payable_capacity} (doom rebate ${remaining_doom_rebate} + tech refund ${gen_refund_avail})"
+        );
+    }
+    let spendable_budget = (cash_now + i32::from(payable_capacity)).max(0) as u16;
+    if !turn_ended && cur.winner == 0 {
+        cur.money[me] = cash_now.max(0) as u16;
+    }
+
+    Ok(InterleavedBoardView {
+        board: cur,
+        buy_spend,
+        doom_collected,
+        cash_now,
+        debt_now,
+        remaining_doom_rebate,
+        gen_refund_avail,
+        payable_capacity,
+        spendable_budget,
+        picked_offer,
+        last_label,
+        turn_ended,
+    })
+}
+
+fn can_apply_gen_move_with_view(
+    ms: &MatchState,
+    gmv: GeneralingMove,
+    view_opt: Option<&InterleavedBoardView>,
+) -> bool {
+    if let Some(v) = view_opt {
+        if v.picked_offer
+            && matches!(
+                gmv,
+                GeneralingMove::BuyExtraCredit | GeneralingMove::ActivateMetamagic
+            )
+        {
+            return false;
+        }
+    }
+    let mut probe = ms.clone();
+    if probe.apply_generaling_move_detailed(gmv).is_err() {
+        return false;
+    }
+    let Some(v) = view_opt else {
+        return true;
+    };
+    if probe.phase == TurnPhase::SpellRevealChance {
+        probe.phase = TurnPhase::Generaling;
+    }
+    let cash_after_gen_next = i32::from(probe.m_eff_rem) - i32::from(probe.r_doom_board[0]);
+    let cash_now_next =
+        cash_after_gen_next - i32::from(v.buy_spend) + i32::from(v.doom_collected);
+    let gen_refund_next = max_free_gen_refund(&probe);
+    let payable_next = i32::from(v.remaining_doom_rebate) + i32::from(gen_refund_next);
+    cash_now_next + payable_next >= 0
+}
+
 fn board_view_for_match(ms: &MatchState) -> Result<MinionsState> {
-    if ms.phase == TurnPhase::BoardPlay && ms.winner == 0 {
+    let necro_pending_me = ms.boards[0]
+        .as_ref()
+        .is_some_and(|b| b.necro_pick_pending[ms.side as usize]);
+    if ms.winner == 0
+        && !necro_pending_me
+        && matches!(ms.phase, TurnPhase::Generaling | TurnPhase::BoardPlay)
+    {
         let alloc = ms.m_eff_rem.saturating_sub(ms.r_doom_board[0]);
         ms.prepare_board_for_play(0, alloc)
     } else {
@@ -2144,35 +2322,104 @@ fn board_view_for_match(ms: &MatchState) -> Result<MinionsState> {
     }
 }
 
-fn legal_moves_for_board(real: &MinionsState) -> Vec<Value> {
-    if Minions::outcome(real).is_terminal() {
+fn legal_moves_for_interleaved(view: &InterleavedBoardView) -> Vec<Value> {
+    if Minions::outcome(&view.board).is_terminal() {
         return Vec::new();
     }
-    let mut raw_moves = Minions::legal_moves(real);
-    if Minions::is_legal(real, &MinionsMove::Resign)
+    let me = view.board.side as usize;
+    let mut probe_board = view.board.clone();
+    probe_board.money[me] = view.spendable_budget;
+    let mut raw_moves = Minions::legal_moves(&probe_board);
+    if Minions::is_legal(&probe_board, &MinionsMove::Resign)
         && !raw_moves.contains(&MinionsMove::Resign)
     {
         raw_moves.push(MinionsMove::Resign);
     }
-    for at in cells(real.side_bb(real.side)) {
+    for at in cells(probe_board.side_bb(probe_board.side)) {
         let exile = MinionsMove::Exile { at };
-        if real.can_exile_piece(at)
-            && Minions::is_legal(real, &exile)
+        if probe_board.can_exile_piece(at)
+            && Minions::is_legal(&probe_board, &exile)
             && !raw_moves.contains(&exile)
         {
             raw_moves.push(exile);
         }
     }
-    raw_moves.iter().map(|mv| move_json(real, mv)).collect()
+    raw_moves
+        .into_iter()
+        .filter(|mv| {
+            if view.debt_now == 0 && !matches!(mv, MinionsMove::Buy(_)) {
+                return true;
+            }
+            let ends_now = matches!(mv, MinionsMove::Resign)
+                || (matches!(mv, MinionsMove::EndPhase)
+                    && (probe_board.phase == PHASE_SPAWN || probe_board.spawn_locked));
+            if ends_now {
+                return true;
+            }
+            let before_m = probe_board.money[me];
+            let next_b = Minions::apply(&probe_board, mv);
+            if next_b.winner != 0 || next_b.post_reset_same_turn {
+                return true;
+            }
+            let after_m = next_b.money[me];
+            let next_cash = if after_m < before_m {
+                view.cash_now - i32::from(before_m - after_m)
+            } else {
+                view.cash_now + i32::from(after_m - before_m)
+            };
+            let next_doom = next_b.max_collectable_doom_rebate(probe_board.side);
+            let next_payable = i32::from(next_doom) + i32::from(view.gen_refund_avail);
+            next_cash + next_payable >= 0
+        })
+        .map(|mv| move_json(&probe_board, &mv))
+        .collect()
 }
 
-pub(crate) fn match_state_json(ms: &MatchState, _reveal: bool) -> Value {
+pub(crate) fn match_state_json(ms: &MatchState, reveal: bool) -> Value {
+    match_state_json_with_view(ms, None, reveal)
+}
+
+fn match_state_json_with_view(
+    ms: &MatchState,
+    view_opt: Option<&InterleavedBoardView>,
+    _reveal: bool,
+) -> Value {
     let nb = usize::from(ms.num_boards).min(B_MAX);
     let r_doom_board: Vec<u16> = ms.r_doom_board[..nb].to_vec();
     let alloc_budget = ms.m_eff_rem.saturating_sub(ms.r_doom_board[0]);
     let b0_opt = ms.boards[0].as_ref();
     let necro_pick_pending = b0_opt.map_or([false, false], |b| b.necro_pick_pending);
     let necro_pending_me = ms.winner == 0 && necro_pick_pending[ms.side as usize];
+
+    let (
+        cash_now,
+        debt_now,
+        remaining_doom_rebate,
+        gen_refund_avail,
+        payable_capacity,
+        spendable_budget,
+    ) = if let Some(v) = view_opt {
+        (
+            v.cash_now,
+            v.debt_now,
+            v.remaining_doom_rebate,
+            v.gen_refund_avail,
+            v.payable_capacity,
+            v.spendable_budget,
+        )
+    } else {
+        let cash = i32::from(ms.m_eff_rem) - i32::from(ms.r_doom_board[0]);
+        let debt = (-cash).max(0) as u16;
+        let rem_doom = if ms.winner == 0 {
+            ms.r_doom_board[0]
+        } else {
+            0
+        };
+        let gen_ref = max_free_gen_refund(ms);
+        let cap = rem_doom.saturating_add(gen_ref);
+        let spend = (cash + i32::from(cap)).max(0) as u16;
+        (cash, debt, rem_doom, gen_ref, cap, spend)
+    };
 
     let pick_necro_moves: Vec<Value> = if necro_pending_me {
         if let Some(b0) = b0_opt {
@@ -2214,7 +2461,8 @@ pub(crate) fn match_state_json(ms: &MatchState, _reveal: bool) -> Value {
                 && ms.phase == TurnPhase::Generaling
                 && !necro_pending_me
                 && tl.credits_left > 0
-                && tl.is_tech_target(ms.side, i);
+                && tl.is_tech_target(ms.side, i)
+                && can_apply_gen_move_with_view(ms, GeneralingMove::Tech(i as u8), view_opt);
             let is_march_next = [
                 tl.march_frontier[0] as usize == i,
                 tl.march_frontier[1] as usize == i,
@@ -2288,6 +2536,7 @@ pub(crate) fn match_state_json(ms: &MatchState, _reveal: bool) -> Value {
         } else {
             ms.legal_generaling_moves()
                 .into_iter()
+                .filter(|&mv| can_apply_gen_move_with_view(ms, mv, view_opt))
                 .map(|mv| {
                     let label = ms.format_generaling_move_label(mv);
                     match mv {
@@ -2415,6 +2664,37 @@ pub(crate) fn match_state_json(ms: &MatchState, _reveal: bool) -> Value {
         })
     };
 
+    let end_turn_blocker: Option<String> = if ms.winner != 0 {
+        None
+    } else if necro_pending_me {
+        Some("Pick your Necromancer first".to_string())
+    } else if ms.phase == TurnPhase::Generaling {
+        let mut probe = ms.clone();
+        if let Some(tl) = ms.techline {
+            if tl.must_complete_count > 0 {
+                Some(format!(
+                    "Complete {} pre-credited tech before ending turn",
+                    tl.must_complete_count
+                ))
+            } else if probe
+                .apply_generaling_move_detailed(GeneralingMove::EndGeneraling)
+                .is_err()
+            {
+                Some("Spend remaining tech credit (March or Tech) before ending turn".to_string())
+            } else if i32::from(debt_now) > i32::from(remaining_doom_rebate) {
+                Some(format!("Pay ${debt_now} turn debt before ending turn"))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if i32::from(debt_now) > i32::from(remaining_doom_rebate) {
+        Some(format!("Pay ${debt_now} turn debt before ending turn"))
+    } else {
+        None
+    };
+
     json!({
         "num_boards": ms.num_boards,
         "side": ms.side,
@@ -2430,6 +2710,14 @@ pub(crate) fn match_state_json(ms: &MatchState, _reveal: bool) -> Value {
         "r_doom_total": ms.r_doom_total,
         "m_eff_rem": ms.m_eff_rem,
         "alloc_budget": alloc_budget,
+        "cash_now": cash_now,
+        "debt_now": debt_now,
+        "remaining_doom_rebate": remaining_doom_rebate,
+        "gen_refund_avail": gen_refund_avail,
+        "payable_capacity": payable_capacity,
+        "spendable_budget": spendable_budget,
+        "can_end_turn": end_turn_blocker.is_none(),
+        "end_turn_blocker": end_turn_blocker,
         "thaumaturgy_penalty": ms.current_thaumaturgy_penalty_per_board(),
         "necro_pick_pending": necro_pick_pending,
         "pick_necro_moves": pick_necro_moves,
@@ -2628,11 +2916,21 @@ fn new_game_from_query(q: &HashMap<String, String>) -> Result<Value> {
             Value::Null
         };
 
-        let b0 = board_view_for_match(&ms)?;
-        let board_legal_moves = if ms.phase == TurnPhase::BoardPlay && ms.winner == 0 {
-            legal_moves_for_board(&b0)
+        let necro_pending_me = ms.boards[0]
+            .as_ref()
+            .is_some_and(|b| b.necro_pick_pending[ms.side as usize]);
+        let (b0, mj, board_legal_moves) = if ms.winner == 0
+            && !necro_pending_me
+            && matches!(ms.phase, TurnPhase::Generaling | TurnPhase::BoardPlay)
+        {
+            let view = replay_interleaved_board(&ms, &[])?;
+            let blm = legal_moves_for_interleaved(&view);
+            let mj = match_state_json_with_view(&ms, Some(&view), reveal);
+            (view.board, mj, blm)
         } else {
-            Vec::new()
+            let b0 = board_view_for_match(&ms)?;
+            let mj = match_state_json(&ms, reveal);
+            (b0, mj, Vec::new())
         };
         return Ok(json!({
             "board_n": N,
@@ -2640,7 +2938,7 @@ fn new_game_from_query(q: &HashMap<String, String>) -> Result<Value> {
             "generaling": true,
             "spells_wave": wave,
             "match_state": ms.encode_match_token()?,
-            "match_json": match_state_json(&ms, reveal),
+            "match_json": mj,
             "state": board_hex(&b0),
             "state_json": state_json(&b0, reveal),
             "bid_info": bid_info,
@@ -3937,22 +4235,47 @@ fn eval_bid(eval: &dyn LatticeEval, params: &HashMap<String, String>) -> Result<
     }))
 }
 
+fn parse_board_mvs_param(raw: Option<&String>) -> Result<(Vec<MinionsMove>, Vec<String>)> {
+    let mut mvs = Vec::new();
+    let mut mvs_hex = Vec::new();
+    if let Some(s) = raw {
+        for piece in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let mv = Minions::decode_move(&unhex(piece)?)?;
+            mvs.push(mv);
+            mvs_hex.push(hex(&Minions::encode_move(&mv)));
+        }
+    }
+    Ok((mvs, mvs_hex))
+}
+
 fn handle_gen_state(q: &HashMap<String, String>) -> Result<Value> {
     let tok = q
         .get("match_state")
         .ok_or_else(|| anyhow!("missing match_state"))?;
     let ms = MatchState::decode_match_token(tok)?;
     let reveal = parse_bool_param(q, "reveal", false);
-    let b0 = board_view_for_match(&ms)?;
-    let legal_moves = if ms.phase == TurnPhase::BoardPlay && ms.winner == 0 {
-        legal_moves_for_board(&b0)
+    let (board_mvs, board_mvs_hex) = parse_board_mvs_param(q.get("board_mvs"))?;
+    let necro_pending_me = ms.boards[0]
+        .as_ref()
+        .is_some_and(|b| b.necro_pick_pending[ms.side as usize]);
+    let (b0, mj, legal_moves) = if ms.winner == 0
+        && !necro_pending_me
+        && matches!(ms.phase, TurnPhase::Generaling | TurnPhase::BoardPlay)
+    {
+        let view = replay_interleaved_board(&ms, &board_mvs)?;
+        let lm = legal_moves_for_interleaved(&view);
+        let mj = match_state_json_with_view(&ms, Some(&view), reveal);
+        (view.board, mj, lm)
     } else {
-        Vec::new()
+        let b0 = board_view_for_match(&ms)?;
+        let mj = match_state_json(&ms, reveal);
+        (b0, mj, Vec::new())
     };
     Ok(json!({
         "board_n": N,
         "match_state": ms.encode_match_token()?,
-        "match_json": match_state_json(&ms, reveal),
+        "match_json": mj,
+        "board_mvs": board_mvs_hex,
         "state": board_hex(&b0),
         "state_json": state_json(&b0, reveal),
         "legal_moves": legal_moves,
@@ -3968,6 +4291,7 @@ fn handle_gen_move(q: &HashMap<String, String>) -> Result<Value> {
         .or_else(|| q.get("mv"))
         .ok_or_else(|| anyhow!("missing move"))?;
     let reveal = parse_bool_param(q, "reveal", false);
+    let (board_mvs, board_mvs_hex) = parse_board_mvs_param(q.get("board_mvs"))?;
     let mut ms = MatchState::decode_match_token(tok)?;
     ensure!(ms.winner == 0, "match is already terminal");
 
@@ -4012,6 +4336,17 @@ fn handle_gen_move(q: &HashMap<String, String>) -> Result<Value> {
             "must resolve pick_necro before generaling moves"
         );
         let gmv = parse_generaling_move_key(&mv_norm)?;
+        if !board_mvs.is_empty() {
+            let pre_view = replay_interleaved_board(&ms, &board_mvs)?;
+            ensure!(
+                !(pre_view.picked_offer
+                    && matches!(
+                        gmv,
+                        GeneralingMove::BuyExtraCredit | GeneralingMove::ActivateMetamagic
+                    )),
+                "cannot add spell offers after already picking a spell this turn"
+            );
+        }
         let label = ms.format_generaling_move_label(gmv);
         let step = ms.apply_generaling_move_detailed(gmv)?;
         let revealed_cards: Vec<String> = if ms.phase == TurnPhase::SpellRevealChance {
@@ -4038,16 +4373,27 @@ fn handle_gen_move(q: &HashMap<String, String>) -> Result<Value> {
         })
     };
 
-    let b0 = board_view_for_match(&ms)?;
-    let board_legal_moves = if ms.phase == TurnPhase::BoardPlay && ms.winner == 0 {
-        legal_moves_for_board(&b0)
+    let necro_pending_me = ms.boards[0]
+        .as_ref()
+        .is_some_and(|b| b.necro_pick_pending[ms.side as usize]);
+    let (b0, mj, board_legal_moves) = if ms.winner == 0
+        && !necro_pending_me
+        && matches!(ms.phase, TurnPhase::Generaling | TurnPhase::BoardPlay)
+    {
+        let view = replay_interleaved_board(&ms, &board_mvs)?;
+        let blm = legal_moves_for_interleaved(&view);
+        let mj = match_state_json_with_view(&ms, Some(&view), reveal);
+        (view.board, mj, blm)
     } else {
-        Vec::new()
+        let b0 = board_view_for_match(&ms)?;
+        let mj = match_state_json(&ms, reveal);
+        (b0, mj, Vec::new())
     };
     Ok(json!({
         "board_n": N,
         "match_state": ms.encode_match_token()?,
-        "match_json": match_state_json(&ms, reveal),
+        "match_json": mj,
+        "board_mvs": board_mvs_hex,
         "state": board_hex(&b0),
         "state_json": state_json(&b0, reveal),
         "step_result": step_result,
@@ -4063,9 +4409,16 @@ fn handle_gen_board_apply(q: &HashMap<String, String>) -> Result<Value> {
     let mut ms = MatchState::decode_match_token(tok)?;
     ensure!(ms.winner == 0, "match is already terminal");
     ensure!(
-        ms.phase == TurnPhase::BoardPlay,
-        "gen_board_apply requires board_play phase (got {})",
+        matches!(ms.phase, TurnPhase::Generaling | TurnPhase::BoardPlay),
+        "gen_board_apply requires generaling or board_play phase (got {})",
         match_phase_str(ms.phase)
+    );
+    let necro_pending_me = ms.boards[0]
+        .as_ref()
+        .is_some_and(|b| b.necro_pick_pending[ms.side as usize]);
+    ensure!(
+        !necro_pending_me,
+        "must resolve pick_necro before playing board moves"
     );
     ensure!(
         ms.num_boards == 1,
@@ -4073,22 +4426,10 @@ fn handle_gen_board_apply(q: &HashMap<String, String>) -> Result<Value> {
         ms.num_boards
     );
 
-    let mut all_mvs: Vec<MinionsMove> = Vec::new();
-    let mut all_mvs_hex: Vec<String> = Vec::new();
-    if let Some(prev) = q.get("board_mvs") {
-        for piece in prev.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let mv = Minions::decode_move(&unhex(piece)?)?;
-            all_mvs.push(mv);
-            all_mvs_hex.push(hex(&Minions::encode_move(&mv)));
-        }
-    }
-    if let Some(mvs_raw) = q.get("mvs") {
-        for piece in mvs_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let mv = Minions::decode_move(&unhex(piece)?)?;
-            all_mvs.push(mv);
-            all_mvs_hex.push(hex(&Minions::encode_move(&mv)));
-        }
-    }
+    let (mut all_mvs, mut all_mvs_hex) = parse_board_mvs_param(q.get("board_mvs"))?;
+    let (extra_mvs, extra_hex) = parse_board_mvs_param(q.get("mvs"))?;
+    all_mvs.extend(extra_mvs);
+    all_mvs_hex.extend(extra_hex);
     if let Some(mv_raw) = q.get("mv") {
         let trimmed = mv_raw.trim();
         if !trimmed.is_empty() {
@@ -4098,73 +4439,79 @@ fn handle_gen_board_apply(q: &HashMap<String, String>) -> Result<Value> {
         }
     }
 
-    let alloc = ms.m_eff_rem.saturating_sub(ms.r_doom_board[0]);
-    let mut cur = ms.prepare_board_for_play(0, alloc)?;
-    let mut last_label = String::new();
-    let mut turn_ended = false;
-    for (i, mv) in all_mvs.iter().enumerate() {
-        ensure!(
-            !turn_ended && cur.winner == 0 && !cur.post_reset_same_turn,
-            "trailing board move at index {i} after turn end"
-        );
-        ensure!(Minions::is_legal(&cur, mv), "illegal board move at index {i}");
-        let lbl = format_single_action_label(&cur, mv);
-        last_label = if lbl.is_empty() {
-            "end_phase".to_string()
-        } else {
-            lbl
-        };
-        let ends_now = matches!(mv, MinionsMove::Resign)
-            || (matches!(mv, MinionsMove::EndPhase)
-                && (cur.phase == PHASE_SPAWN || cur.spawn_locked));
-        cur = Minions::apply(&cur, mv);
-        if ends_now || cur.winner != 0 || cur.post_reset_same_turn {
-            turn_ended = true;
-        }
-    }
-
-    if !turn_ended {
-        let doom_req = ms.r_doom_board[0].saturating_sub(ms.m_eff_rem);
+    let view = replay_interleaved_board(&ms, &all_mvs)?;
+    if !view.turn_ended {
+        let alloc = ms.m_eff_rem.saturating_sub(ms.r_doom_board[0]);
+        let doom_req = view.debt_now;
+        let mj = match_state_json_with_view(&ms, Some(&view), reveal);
         return Ok(json!({
             "board_n": N,
             "turn_ended": false,
             "match_state": tok,
+            "match_json": mj,
             "board_mvs": all_mvs_hex,
-            "move_label": last_label,
-            "state": board_hex(&cur),
-            "state_json": state_json(&cur, reveal),
-            "legal_moves": legal_moves_for_board(&cur),
+            "move_label": view.last_label,
+            "state": board_hex(&view.board),
+            "state_json": state_json(&view.board, reveal),
+            "legal_moves": legal_moves_for_interleaved(&view),
             "alloc_budget": alloc,
             "doom_rebate_required": doom_req,
         }));
     }
 
-    let doom_req = ms.r_doom_board[0].saturating_sub(ms.m_eff_rem);
-    let deltas = ms.execute_board_turn(&[alloc], &[&all_mvs]).map_err(|e| {
-        if doom_req > 0 {
-            anyhow!(
-                "cannot end turn: uncollected Impending Doom rebate required (${doom_req} needed to cover generalling spend): {e}"
-            )
-        } else {
-            e
+    if ms.phase == TurnPhase::Generaling {
+        if let Some(tl) = ms.techline {
+            ensure!(
+                tl.must_complete_count == 0,
+                "cannot end turn: complete {} pre-credited tech before ending turn",
+                tl.must_complete_count
+            );
         }
-    })?;
+        ms.apply_generaling_move_detailed(GeneralingMove::EndGeneraling)
+            .map_err(|e| {
+                anyhow!("cannot end turn: spend remaining tech credit (March or Tech) first: {e}")
+            })?;
+    }
+
+    let doom_req = ms.r_doom_board[0].saturating_sub(ms.m_eff_rem);
+    let deltas = ms
+        .execute_board_turn(&[ms.m_eff_rem], &[&all_mvs])
+        .map_err(|e| {
+            if doom_req > 0 || view.debt_now > 0 {
+                let need = doom_req.max(view.debt_now);
+                anyhow!(
+                    "cannot end turn: unpaid turn debt (${need} needed from doom rebate or tech refund): {e}"
+                )
+            } else {
+                e
+            }
+        })?;
     let d = &deltas[0];
     if ms.winner == 0 && ms.phase == TurnPhase::BetweenColorChance {
         ms.begin_next_turn_random()?;
     }
-    let next_b0 = board_view_for_match(&ms)?;
-    let board_legal_moves = if ms.phase == TurnPhase::BoardPlay && ms.winner == 0 {
-        legal_moves_for_board(&next_b0)
+    let next_necro_pending = ms.boards[0]
+        .as_ref()
+        .is_some_and(|b| b.necro_pick_pending[ms.side as usize]);
+    let (next_b0, next_mj, board_legal_moves) = if ms.winner == 0
+        && !next_necro_pending
+        && matches!(ms.phase, TurnPhase::Generaling | TurnPhase::BoardPlay)
+    {
+        let next_view = replay_interleaved_board(&ms, &[])?;
+        let blm = legal_moves_for_interleaved(&next_view);
+        let mj = match_state_json_with_view(&ms, Some(&next_view), reveal);
+        (next_view.board, mj, blm)
     } else {
-        Vec::new()
+        let next_b0 = board_view_for_match(&ms)?;
+        let mj = match_state_json(&ms, reveal);
+        (next_b0, mj, Vec::new())
     };
     Ok(json!({
         "board_n": N,
         "turn_ended": true,
         "match_state": ms.encode_match_token()?,
-        "match_json": match_state_json(&ms, reveal),
-        "move_label": last_label,
+        "match_json": next_mj,
+        "move_label": view.last_label,
         "state": board_hex(&next_b0),
         "state_json": state_json(&next_b0, reveal),
         "board_legal_moves": board_legal_moves,
@@ -6315,14 +6662,14 @@ mod tests {
         assert!(b0.adv_necro_sel);
         assert_ne!(b0.water, 0, "quick=1 enables water maps");
 
-        // `/gen_state` decodes and mirrors `match_json` cleanly.
+        // `/gen_state` decodes and mirrors `match_json` cleanly (with interleaved board moves live).
         let st_resp = handle(
             "/gen_state",
             &HashMap::from([("match_state".to_string(), tok.to_string())]),
         )
         .expect("/gen_state ok");
         assert_eq!(st_resp["match_json"]["techline"]["len"], json!(22));
-        assert_eq!(st_resp["legal_moves"].as_array().unwrap().len(), 0);
+        assert!(!st_resp["legal_moves"].as_array().unwrap().is_empty());
     }
 
     #[test]
@@ -6539,6 +6886,185 @@ mod tests {
         .expect("pick_necro:0 ok");
         assert_eq!(pn_ok["match_json"]["necro_pick_pending"][1], json!(false));
         assert!(!pn_ok["match_json"]["techline"]["legal_moves"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn generaling_interleaved_actions_and_payable_debt_reconciliation() {
+        let _guard = TEST_GEN_SEAT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let r_new = handle(
+            "/new",
+            &HashMap::from([
+                ("generaling".to_string(), "1".to_string()),
+                ("spells_wave".to_string(), "6".to_string()),
+                ("bid".to_string(), "0".to_string()),
+                ("seed".to_string(), "707".to_string()),
+            ]),
+        )
+        .expect("/new interleaved ok");
+        let tok0 = r_new["match_state"].as_str().unwrap().to_string();
+
+        // Setup: give Yellow $1 cash, March slot 0 pre-credited (so slot 0 is completable for +$1 refund),
+        // and leave 1 free credit remaining. Spendable = $1 cash + $1 free tech refund = $2 (can buy Zombie!).
+        let mut ms = MatchState::decode_match_token(&tok0).unwrap();
+        ms.money[0] = 1;
+        ms.m_eff_rem = 1;
+        {
+            let tl = ms.techline.as_mut().unwrap();
+            tl.march_frontier[0] = 1;
+            tl.credits[0][0] = 1;
+            tl.credits_left = 1;
+            tl.free_credit_left = true;
+        }
+        let tok_setup = ms.encode_match_token().unwrap();
+
+        // 1. Interleave Board move FIRST (Buy Zombie for $2) while still in `Generaling` phase!
+        let buy_zombie_hex = hex(&Minions::encode_move(&MinionsMove::Buy(Unit::ZOMBIE)));
+        let mid_buy = handle(
+            "/gen_board_apply",
+            &HashMap::from([
+                ("match_state".to_string(), tok_setup),
+                ("mv".to_string(), buy_zombie_hex.clone()),
+            ]),
+        )
+        .expect("buying $2 Zombie with $1 cash + $1 free tech refund must be allowed mid-turn");
+        assert_eq!(mid_buy["turn_ended"], json!(false));
+        assert_eq!(mid_buy["match_json"]["phase"], json!("generaling"));
+        assert_eq!(mid_buy["match_json"]["cash_now"], json!(-1));
+        assert_eq!(mid_buy["match_json"]["debt_now"], json!(1));
+        assert_eq!(mid_buy["match_json"]["gen_refund_avail"], json!(1));
+        assert_eq!(mid_buy["match_json"]["payable_capacity"], json!(1));
+        assert_eq!(mid_buy["match_json"]["can_end_turn"], json!(false));
+        // `march` must NOT be offered in legal_moves because spending the last credit on March
+        // would drop `gen_refund_avail` to 0 and leave $1 unpayable debt!
+        let legal_keys: Vec<&str> = mid_buy["match_json"]["techline"]["legal_moves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["key"].as_str())
+            .collect();
+        assert!(!legal_keys.contains(&"march"), "march must be filtered out when debt needs tech refund");
+        assert!(legal_keys.contains(&"tech:0"), "tech:0 (+1 refund) must remain legal");
+
+        // Attempting `march` directly with `board_mvs` must fail with HTTP 400 (unpayable debt).
+        let tok_mid = mid_buy["match_state"].as_str().unwrap().to_string();
+        assert!(
+            handle(
+                "/gen_move",
+                &HashMap::from([
+                    ("match_state".to_string(), tok_mid.clone()),
+                    ("board_mvs".to_string(), buy_zombie_hex.clone()),
+                    ("move".to_string(), "march".to_string()),
+                ]),
+            )
+            .is_err(),
+            "march must be rejected when it makes turn debt unpayable"
+        );
+
+        // Attempting to end turn BEFORE paying the $1 debt / spending tech credit must fail.
+        let pick_hex = hex(&Minions::encode_move(&MinionsMove::PickSpell { idx: 0 }));
+        let ep_hex = hex(&Minions::encode_move(&MinionsMove::EndPhase));
+        assert!(
+            handle(
+                "/gen_board_apply",
+                &HashMap::from([
+                    ("match_state".to_string(), tok_mid.clone()),
+                    ("board_mvs".to_string(), buy_zombie_hex.clone()),
+                    ("mvs".to_string(), format!("{pick_hex},{ep_hex}")),
+                ]),
+            )
+            .is_err(),
+            "ending turn with unpaid debt & unspent tech credit must fail"
+        );
+
+        // 2. Now interleave `tech:0` (+$1 refund) while preserving `board_mvs` -> pays off the $1 debt!
+        let r_tech = handle(
+            "/gen_move",
+            &HashMap::from([
+                ("match_state".to_string(), tok_mid),
+                ("board_mvs".to_string(), buy_zombie_hex.clone()),
+                ("move".to_string(), "tech:0".to_string()),
+            ]),
+        )
+        .expect("tech:0 with interleaved board_mvs ok");
+        assert_eq!(r_tech["match_json"]["cash_now"], json!(0));
+        assert_eq!(r_tech["match_json"]["debt_now"], json!(0));
+        assert_eq!(r_tech["match_json"]["can_end_turn"], json!(true));
+        assert_eq!(r_tech["board_mvs"], json!([buy_zombie_hex]));
+
+        // 3. End turn directly from `Generaling` (without ever manually clicking EndGeneraling!):
+        //    auto-finalizes Generaling and reconciles debt cleanly!
+        let r_end = handle(
+            "/gen_board_apply",
+            &HashMap::from([
+                ("match_state".to_string(), r_tech["match_state"].as_str().unwrap().to_string()),
+                ("board_mvs".to_string(), buy_zombie_hex),
+                ("mvs".to_string(), format!("{pick_hex},{ep_hex}")),
+            ]),
+        )
+        .expect("end turn auto-finalizes generaling and reconciles debt");
+        assert_eq!(r_end["turn_ended"], json!(true));
+        assert_eq!(r_end["match_json"]["side"], json!(1));
+        assert_eq!(r_end["delta"]["buy_spend"], json!(2));
+
+        // 4. Doomed Skeleton debt reconciliation: with $2 debt backed solely by a doomed Skeleton ($2 rebate),
+        //    buying another $2 Zombie (debt $4 > $2 payable) is rejected immediately, while exiling
+        //    the doomed Skeleton collects its $2 doom rebate (`destroy_doomed_leaving_unit`), paying the debt!
+        let mut ms_d = MatchState::decode_match_token(&tok0).unwrap();
+        let z_cell = cells(ms_d.boards[0].as_ref().unwrap().side_bb(0))
+            .find(|&c| ms_d.boards[0].as_ref().unwrap().piece_at(c) == Some((0, Unit::ZOMBIE)))
+            .expect("yellow starting zombie");
+        {
+            let b0 = ms_d.boards[0].as_mut().unwrap();
+            b0.cells[z_cell as usize] = encode_cell(0, Unit::SKELETON);
+            let sp = b0.spells.as_deref_mut().unwrap();
+            sp.unit_durs[z_cell as usize].flags |= 1u8 << DUR_DOOM_SHIFT;
+            sp.has_any_dur = true;
+        }
+        ms_d.refresh_turn_doom_baseline();
+        ms_d.m_eff_rem = 0; // $2 debt backed solely by the doomed Skeleton's $2 rebate
+        {
+            let tl = ms_d.techline.as_mut().unwrap();
+            tl.credits_left = 0;
+            tl.free_credit_left = false;
+        }
+        let d_tok = ms_d.encode_match_token().unwrap();
+        let buy_z_hex = hex(&Minions::encode_move(&MinionsMove::Buy(Unit::ZOMBIE)));
+        assert!(
+            handle(
+                "/gen_board_apply",
+                &HashMap::from([
+                    ("match_state".to_string(), d_tok.clone()),
+                    ("mv".to_string(), buy_z_hex),
+                ]),
+            )
+            .is_err(),
+            "buying past payable doom-rebate capacity must be rejected immediately"
+        );
+        let exile_hex = hex(&Minions::encode_move(&MinionsMove::Exile { at: z_cell }));
+        let r_exile = handle(
+            "/gen_board_apply",
+            &HashMap::from([
+                ("match_state".to_string(), d_tok.clone()),
+                ("mv".to_string(), exile_hex.clone()),
+            ]),
+        )
+        .expect("exiling doomed Skeleton collects $2 doom rebate and clears $2 debt");
+        assert_eq!(r_exile["match_json"]["cash_now"], json!(0));
+        assert_eq!(r_exile["match_json"]["debt_now"], json!(0));
+        assert_eq!(r_exile["match_json"]["can_end_turn"], json!(true));
+        let r_doom_end = handle(
+            "/gen_board_apply",
+            &HashMap::from([
+                ("match_state".to_string(), d_tok),
+                ("board_mvs".to_string(), exile_hex),
+                ("mvs".to_string(), format!("{pick_hex},{ep_hex}")),
+            ]),
+        )
+        .expect("ending turn after collecting doom rebate reconciles debt cleanly");
+        assert_eq!(r_doom_end["turn_ended"], json!(true));
+        assert_eq!(r_doom_end["delta"]["doom_rebate_collected"], json!(2));
     }
 
     #[test]

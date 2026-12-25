@@ -2240,7 +2240,11 @@ export interface StagedPreview {
  *  turn 0 and post-reset opener turns have no spawn phase). Any staged spawn
  *  that is not legal against the current post-attack board is cleanly dropped
  *  back into reinforcements. */
-export function applyStagedSpawns(base: DecodedBoard, ops: readonly StagedSpawnOp[]): StagedPreview {
+export function applyStagedSpawns(
+  base: DecodedBoard,
+  ops: readonly StagedSpawnOp[],
+  extraCredit = 0,
+): StagedPreview {
   const stagedCells = new Set<number>();
   const droppedCells: number[] = [];
   if (ops.length === 0 || base.winner !== 0) {
@@ -2258,14 +2262,16 @@ export function applyStagedSpawns(base: DecodedBoard, ops: readonly StagedSpawnO
     reinforcements,
   };
   const me = base.side;
+  let spendLeft = money[me] + Math.max(0, extraCredit);
   const applied: StagedSpawnOp[] = [];
   for (const op of ops) {
     const slot = op.unit >= 1 && op.unit < NUM_UNITS_EXT ? op.unit - 1 : -1;
     if (slot < 0) continue;
     if (op.kind === "buy") {
       const cost = unitDefFor(board, me, op.unit).cost;
-      if (money[me] >= cost) {
-        money[me] -= cost;
+      if (spendLeft >= cost) {
+        spendLeft -= cost;
+        money[me] = Math.max(0, money[me] - cost);
         reinforcements[me][slot] = (reinforcements[me][slot] ?? 0) + 1;
         applied.push(op);
       }
