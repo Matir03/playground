@@ -11660,10 +11660,24 @@ fn sample_generaling_game_start(
     let tries = cfg.even_bid_screen_tries.max(1);
     let target = even_bid_target(0);
     let tol = cfg.even_bid_screen_tol;
-    // Honor `open_even_bid_zero_frac` cleanly: Turn-0 exact starts evaluate the signed fair bid
-    // `h in min_h..=max_h` (`[0, h]` for `h >= 0`, `[-h, 0]` for `h < 0`).
-    let _is_zero_open =
+    // Honor `open_even_bid_zero_frac` cleanly: when triggered, start directly at `h = 0`
+    // (skipping the bid search) so Turn 0 continuously observes ground-truth `h = 0` outcomes.
+    let is_zero_open =
         cfg.open_even_bid_zero_frac > 0.0 && rng.gen::<f64>() < cfg.open_even_bid_zero_frac;
+    if is_zero_open {
+        let ms = init_generaling_match_state(
+            nb,
+            p2w,
+            eff_turn_cap,
+            cfg.spells_wave,
+            0,
+            cfg.random_map_frac,
+            cfg.water_frac,
+            cfg.adv_necro_sel,
+            rng,
+        )?;
+        return Ok((ms, p2w, 0));
+    }
     let mut best_cand: Option<(MatchState, i16, f32)> = None;
     for attempt in 0..tries {
         let ms = init_generaling_match_state(
@@ -28485,6 +28499,7 @@ mod generaling_perf_rules_tests {
     use std::collections::HashSet;
     use std::env::temp_dir;
     use std::fs::{read as fs_read, remove_dir_all, write as fs_write};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29953,5 +29968,94 @@ mod generaling_perf_rules_tests {
         );
 
         let _ = remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sample_generaling_game_start_zero_open_skips_bid_search_and_sets_h0() {
+        struct CountingBidEval {
+            inner: DummyGenEval,
+            gen_core_calls: AtomicUsize,
+        }
+        impl GeneralingEval for CountingBidEval {
+            fn t1_split_global(&self) -> bool {
+                self.inner.t1_split_global()
+            }
+            fn has_gen_core(&self) -> bool {
+                self.inner.has_gen_core()
+            }
+            fn has_board_ebm(&self) -> bool {
+                false
+            }
+            fn set_active_ctx(&self, ctx: Option<[f32; GEN_CTX_DIM]>) {
+                self.inner.set_active_ctx(ctx);
+            }
+            fn set_active_ctx_pair(&self, pair: Option<[[f32; GEN_CTX_DIM]; 2]>) {
+                self.inner.set_active_ctx_pair(pair);
+            }
+            fn eval_pool_h128_batch(
+                &self,
+                states: &[&StepState],
+            ) -> Result<Vec<[f32; POOL_H128_DIM]>> {
+                self.inner.eval_pool_h128_batch(states)
+            }
+            fn eval_values_with_ctx(
+                &self,
+                states: &[&StepState],
+                ctx_128: &[[f32; GEN_CTX_DIM]],
+            ) -> Result<Vec<f32>> {
+                self.inner.eval_values_with_ctx(states, ctx_128)
+            }
+            fn eval_techline_ctx(
+                &self,
+                tech_slots: &[[f32; TECH_SLOT_DIM]; MAX_TECHLINE],
+                gen_scal: &[f32; GEN_SCAL_DIM],
+            ) -> Result<[f32; 64]> {
+                self.inner.eval_techline_ctx(tech_slots, gen_scal)
+            }
+            fn eval_gen_core_batch(
+                &self,
+                groups: &[GenCoreGroupIn],
+                grp: &[i32],
+                cand_delta: &[[f32; CAND_DELTA_DIM]],
+            ) -> Result<GenCoreOut> {
+                self.gen_core_calls.fetch_add(1, Relaxed);
+                self.inner.eval_gen_core_batch(groups, grp, cand_delta)
+            }
+            fn eval_board_ebm_batch(
+                &self,
+                props: &[BoardPropIn],
+                evals: &[BoardEbmEvalIn],
+            ) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)> {
+                self.inner.eval_board_ebm_batch(props, evals)
+            }
+        }
+
+        let mut cfg = GenConfig::s_era_default();
+        cfg.open_even_bid_frac = 1.0;
+        cfg.open_even_bid_zero_frac = 1.0;
+        cfg.open_even_bid_jitter_frac = 1.0; // must NOT jitter zero-open starts!
+        let mut rng = ChaCha8Rng::seed_from_u64(0x2e00_0001);
+        let gen_eval = CountingBidEval {
+            inner: DummyGenEval::default(),
+            gen_core_calls: AtomicUsize::new(0),
+        };
+        for game_id in 0..8u64 {
+            let (ms, _p2w, h) = sample_generaling_game_start(
+                &cfg,
+                1,
+                &DummyBoardEval,
+                &gen_eval,
+                game_id,
+                &mut rng,
+            )
+            .unwrap();
+            assert_eq!(h, 0, "open_even_bid_zero_frac=1.0 must always start at h=0");
+            assert_eq!(ms.money, [0, 0], "h=0 start must have [0, 0] money");
+        }
+        assert_eq!(
+            gen_eval.gen_core_calls.load(Relaxed),
+            0,
+            "is_zero_open must skip bid search (0 eval_gen_core_batch calls)"
+        );
     }
 }

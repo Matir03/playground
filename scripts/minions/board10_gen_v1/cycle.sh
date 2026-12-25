@@ -88,7 +88,7 @@ export CARRYOVER_FILE=${CARRYOVER_FILE:-$D/carryover_gen_v1_b${NUM_BOARDS}_w${SP
 # Optional fast lower-N1 Generaling-Only Auxiliary harvest (emits ONLY MLG1/MLG2/MLBD + GEN_ONLY_DATA)
 # Uses its own dedicated carryover file (completely separate from $CARRYOVER_FILE) so aux games
 # finish across generations with real full-game win/loss outcomes across early/mid/late game.
-export GEN_AUX=${GEN_AUX:-1}
+export GEN_AUX=${GEN_AUX:-0}
 export GEN_AUX_N1=${GEN_AUX_N1:-80}
 export GEN_AUX_MENU_VISITS=${GEN_AUX_MENU_VISITS:-32}
 export GEN_AUX_TARGET_MLG1=${GEN_AUX_TARGET_MLG1:-12000}
@@ -98,26 +98,41 @@ export GEN_AUX_CARRYOVER_FILE=${GEN_AUX_CARRYOVER_FILE:-$D/carryover_genaux.bin}
 # Training hyperparameters (`--preset s-era` supplies canonical board10_spells recipe)
 export LEARN_PRESET=${LEARN_PRESET:-s-era}
 export ENERGY_MIN_GROUP_VISITS=${ENERGY_MIN_GROUP_VISITS:-$((N1 * 3 / 4))}
-export LR=${LR:-1.5e-4}
+export LR=${LR:-5e-5}
+export OPT_WARM_SCHEDULE=${OPT_WARM_SCHEDULE:-constant}
+export TRUNK_LR_SCALE=${TRUNK_LR_SCALE:-0.3}
+if [ -z "${MLBD_WEIGHT:-}" ]; then
+  if [ "$PLY3_EBM" = 1 ]; then
+    MLBD_WEIGHT=1.0
+  else
+    MLBD_WEIGHT=0.0
+  fi
+fi
+export MLBD_WEIGHT
 export EPOCHS=${EPOCHS:-0.5}
 export T1_BATCH=${T1_BATCH:-512}
 export T2_BATCH=${T2_BATCH:-512}
 export T1_ARCH=${T1_ARCH:-pos:128x10}
 export T2_ARCH=${T2_ARCH:-48x6}
-export WINDOW=${WINDOW:-12}
+export WINDOW=${WINDOW:-24}
 export MIN_WINDOW=${MIN_WINDOW:-1}
-export KEEP_DATA=${KEEP_DATA:-16}
+export KEEP_DATA=${KEEP_DATA:-28}
 export KEEP_TRT_CACHES=${KEEP_TRT_CACHES:-4}
 export CHAIN=${CHAIN:-1}
 
 # Promotion & diagnostic gates (every 4 gens: g4, g8, g12, ...)
 export CHECK_EVERY=${CHECK_EVERY:-4}
-export CHECK_PAIRS=${CHECK_PAIRS:-20}
+export CHECK_PAIRS=${CHECK_PAIRS:-30}
 export GEN_ONLY_PAIRS=${GEN_ONLY_PAIRS:-20}
 export EVAL_N1=${EVAL_N1:-$N1}
 export PROMOTE_SCORE=${PROMOTE_SCORE:-0.53}
 export GATE_THREADS=${GATE_THREADS:-16}
 export GATE_SESSIONS=${GATE_SESSIONS:-1}
+
+# Fixed-anchor Elo gate (read-only diagnostic vs frozen anchor gen; never modifies champion/chain)
+export ANCHOR_GEN=${ANCHOR_GEN:-80}
+export ANCHOR_EVERY=${ANCHOR_EVERY:-8}
+export ANCHOR_PAIRS=${ANCHOR_PAIRS:-50}
 
 # Permanent game_id-disjoint fixed_holdout
 export FIXED_HOLDOUT_DIR=${FIXED_HOLDOUT_DIR:-$D/fixed_holdout}
@@ -258,6 +273,7 @@ prune_trt_caches() {
     [ "$old" -le $((cur - keep)) ] || continue
     [ "$old" = "$c_champ" ] && continue
     [ -n "$c_chain" ] && [ "$old" = "$c_chain" ] && continue
+    [ -n "${ANCHOR_GEN:-}" ] && [ "$old" = "$ANCHOR_GEN" ] && continue
     rm -rf "$D/nets/g$old/"*.trt_cache
   done
 }
@@ -269,7 +285,7 @@ train_gen() {
     [ -f "$D/data/g$w/DONE" ] || continue
     data="$data $D/data/g$w"
     have=$((have + 1))
-    if [ -f "$D/data/g${w}_genaux/DONE" ] && [ -f "$D/data/g${w}_genaux/GEN_ONLY_DATA" ]; then
+    if [ "${GEN_AUX_TRAIN:-$GEN_AUX}" = 1 ] && [ -f "$D/data/g${w}_genaux/DONE" ] && [ -f "$D/data/g${w}_genaux/GEN_ONLY_DATA" ]; then
       data="$data $D/data/g${w}_genaux"
     fi
   done
@@ -317,6 +333,9 @@ train_gen() {
       "${gen_init_args[@]}" "${opt_args[@]}" "${ho_args[@]}" \
       --out "$D/nets/g$g.tmp" \
       --epochs "$EPOCHS" --lr "$LR" --seed "$g" \
+      --opt-warm-schedule "$OPT_WARM_SCHEDULE" \
+      --trunk-lr-scale "$TRUNK_LR_SCALE" \
+      --mlbd-weight "$MLBD_WEIGHT" \
       --t1-batch "$T1_BATCH" --batch "$T2_BATCH" \
       --energy-min-group-visits "$ENERGY_MIN_GROUP_VISITS" \
       $LEARN_FLAGS \
@@ -394,8 +413,30 @@ gate_gen() {
 
 }
 
-echo "=== board10_gen_v1 cycle start: start=g$gen champ=g$(champ) boards=$NUM_BOARDS wave=$SPELLS_WAVE det_k=$SPELLS_SP_DET_K ev_mode=$EV_MODE ply3_ebm=$PLY3_EBM workers=$WORKERS concurrent=$GEN_CONCURRENT rooted_tasks=$ROOTED_TASKS sessions=$LATTICE_SESSIONS N1=$N1 TARGET_T1=$TARGET_T1 turn_cap=$TURN_CAP carryover=$CARRYOVER gen_aux=$GEN_AUX(n1=$GEN_AUX_N1,mv=$GEN_AUX_MENU_VISITS,target=$GEN_AUX_TARGET_MLG1,secs=$GEN_AUX_SECS) mp_probs=$MP_PROBS adv_necro=$ADV_NECRO_SEL check_every=$CHECK_EVERY oom_adj=$OOM_ADJ ($(date '+%m-%d %T'))"
-echo "===   s*-era defaults baked in Rust (search/TRT/batching/even-bid/decided_n1) & Python (preset=$LEARN_PRESET, epochs=$EPOCHS, lr=$LR, t1_batch=$T1_BATCH, t2_batch=$T2_BATCH, energy_min_group_visits=$ENERGY_MIN_GROUP_VISITS)"
+anchor_gate_gen() {
+  local cand=$1
+  if [ -z "${ANCHOR_GEN:-}" ] || [ ! -f "$D/nets/g$ANCHOR_GEN/lattice.json" ]; then
+    echo "=== g$cand: skipping fixed-anchor gate (anchor g${ANCHOR_GEN:-unset} not found)"
+    return 0
+  fi
+  echo "=== g$cand: read-only fixed-anchor gate vs g$ANCHOR_GEN ($ANCHOR_PAIRS pairs, N1=$EVAL_N1, threads=$GATE_THREADS, sessions=$GATE_SESSIONS, boards=$NUM_BOARDS) ($(date +%T))"
+  local alog="$D/nets/g$cand.anchor_g${ANCHOR_GEN}.log"
+  # Read-only anchor diagnostic: NEVER modifies $D/champion or $D/chain!
+  # shellcheck disable=SC2086
+  run_oom "$BIN" lattice-match \
+    --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/g$ANCHOR_GEN" \
+    --pairs "$ANCHOR_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$INFLIGHT" \
+    --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
+    --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
+    --random-maps --water-maps \
+    --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
+    --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
+    --seed $((50000 + cand)) > "$alog" 2>&1 || return 1
+  sed 's/^/  /' "$alog"
+}
+
+echo "=== board10_gen_v1 cycle start: start=g$gen champ=g$(champ) boards=$NUM_BOARDS wave=$SPELLS_WAVE det_k=$SPELLS_SP_DET_K ev_mode=$EV_MODE ply3_ebm=$PLY3_EBM workers=$WORKERS concurrent=$GEN_CONCURRENT rooted_tasks=$ROOTED_TASKS sessions=$LATTICE_SESSIONS N1=$N1 TARGET_T1=$TARGET_T1 turn_cap=$TURN_CAP carryover=$CARRYOVER gen_aux=$GEN_AUX(n1=$GEN_AUX_N1,mv=$GEN_AUX_MENU_VISITS,target=$GEN_AUX_TARGET_MLG1,secs=$GEN_AUX_SECS) mp_probs=$MP_PROBS adv_necro=$ADV_NECRO_SEL check_every=$CHECK_EVERY(pairs=$CHECK_PAIRS) anchor=g${ANCHOR_GEN}/every=${ANCHOR_EVERY}/pairs=${ANCHOR_PAIRS} oom_adj=$OOM_ADJ ($(date '+%m-%d %T'))"
+echo "===   s*-era defaults baked in Rust (search/TRT/batching/even-bid/decided_n1) & Python (preset=$LEARN_PRESET, epochs=$EPOCHS, lr=$LR, opt_warm_schedule=$OPT_WARM_SCHEDULE, trunk_lr_scale=$TRUNK_LR_SCALE, mlbd_weight=$MLBD_WEIGHT, window=$WINDOW, keep_data=$KEEP_DATA, t1_batch=$T1_BATCH, t2_batch=$T2_BATCH, energy_min_group_visits=$ENERGY_MIN_GROUP_VISITS)"
 echo "===   overrides: SEARCH_FLAGS='${SEARCH_FLAGS}' VP='${VP}' LEARN_FLAGS='${LEARN_FLAGS}' T1_EARLY_N1=$T1_EARLY_N1"
 
 # Generate permanent game_id-disjoint fixed_holdout once BEFORE the g1+ training loop
@@ -564,6 +605,9 @@ while [ ! -f "$D/STOP" ]; do
 
   if [ ! -f "$D/nets/g$gen/COPY" ] && [ "$CHECK_EVERY" -gt 0 ] && [ $((gen % CHECK_EVERY)) = 0 ]; then
     gate_gen "$gen" || echo "  warning: gate_gen g$gen exited non-zero"
+  fi
+  if [ ! -f "$D/nets/g$gen/COPY" ] && [ "$ANCHOR_EVERY" -gt 0 ] && [ "$ANCHOR_PAIRS" -gt 0 ] && [ $((gen % ANCHOR_EVERY)) = 0 ]; then
+    anchor_gate_gen "$gen" || echo "  warning: anchor_gate_gen g$gen exited non-zero"
   fi
 
   # Prune old data dirs (main g* and g*_genaux) beyond KEEP_DATA and stale TRT caches

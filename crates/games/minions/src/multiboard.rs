@@ -657,6 +657,11 @@ impl MatchState {
     /// Prepare a standalone copy of board `board_idx` for `BoardPlay` under `allocated_budget`,
     /// injecting `avail_this_turn`, `offer_row`, `DeckMode::PerTeamDeck`, and `money[side]`.
     ///
+    /// Note on `avail[opp]`: during Hero's Ply-1 board play, legality only checks `can_buy(me, u)`.
+    /// Stamping `out.avail[opp] = tl.avail_this_turn[opp] | tl.teched[opp]` on the returned copy
+    /// (without mutating `self.boards[board_idx]`'s own public view) lets Ply-2 opponent nodes in
+    /// Stage-2 `Tier1` and `build_ply1_money_menu` legally buy units `opp` completed on Turn `T-1`.
+    ///
     /// Note on the max-doom-rebate baseline: if the caller is allocating an adjusted budget
     /// `adj_budget_b` to board `b`, pass `allocated_budget = adj_budget_b.saturating_sub(r_doom_board[b])`
     /// so `MinionsState` sees exact spendable cash before any mid-turn doom rebate is collected.
@@ -673,6 +678,10 @@ impl MatchState {
         };
         let mut out = board.clone();
         self.sync_single_board_view(&mut out, true);
+        if let Some(tl) = self.techline {
+            let opp = (1 - self.side) as usize;
+            out.avail[opp] = tl.avail_this_turn[opp] | tl.teched[opp];
+        }
         out.money[self.side as usize] = allocated_budget;
         out.money[(1 - self.side) as usize] = self.money[(1 - self.side) as usize];
         Ok(out)
@@ -1515,5 +1524,43 @@ mod tests {
         }
         assert!(ms.check_spell_conservation(0));
         assert!(ms.check_spell_conservation(1));
+    }
+
+    #[test]
+    fn prepare_board_for_play_syncs_opp_teched_avail_without_mutating_public_view() {
+        let mut tl = TechlineState::from_order(&[TechSlot::Unit(Unit::SKELETON.0), TechSlot::Unit(Unit::GHOST.0)]);
+        let skel_bit = 1u32 << Unit::SKELETON.0;
+        let ghost_bit = 1u32 << Unit::GHOST.0;
+        // Side 1 (opp) completed Skeleton on Turn T-1 (`teched[1]` has it, `avail_this_turn[1]` does not yet).
+        // Side 0 (me) completed Ghost on Turn T (`teched[0]` has it, `avail_this_turn[0]` must stay locked!).
+        tl.avail_this_turn = [ZOMBIE_AVAIL_BIT, ZOMBIE_AVAIL_BIT];
+        tl.teched = [ZOMBIE_AVAIL_BIT | ghost_bit, ZOMBIE_AVAIL_BIT | skel_bit];
+        let b0 = MinionsState::default();
+        let ms = MatchState::new(
+            vec![b0],
+            Some(TechlineConfig::LOCKED),
+            Some(tl),
+            [6, 6],
+            1,
+            MAX_TURNS,
+            0,
+            None,
+        )
+        .unwrap();
+
+        // Public view on MatchState.boards[0] keeps exact `avail_this_turn` (no mutation).
+        let pub_b0 = ms.boards[0].as_ref().unwrap();
+        assert_eq!(pub_b0.avail[0], ZOMBIE_AVAIL_BIT);
+        assert_eq!(pub_b0.avail[1], ZOMBIE_AVAIL_BIT);
+
+        // Prepared standalone copy for Stage-2 / Ply-1 menu exposes opp's pending `teched[opp]`
+        // for Ply-2 opponent nodes while keeping Hero's newly completed `teched[me]` locked.
+        let prep = ms.prepare_board_for_play(0, 6).unwrap();
+        assert_eq!(prep.avail[0], ZOMBIE_AVAIL_BIT);
+        assert_eq!(prep.avail[1], ZOMBIE_AVAIL_BIT | skel_bit);
+        assert!(!prep.can_buy(0, Unit::GHOST));
+        assert!(prep.can_buy(1, Unit::SKELETON));
+        // Original MatchState.boards[0] remains untouched.
+        assert_eq!(ms.boards[0].as_ref().unwrap().avail[1], ZOMBIE_AVAIL_BIT);
     }
 }

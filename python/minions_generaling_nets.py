@@ -1085,23 +1085,41 @@ def proposal_fkl_loss(
     target_inc,
     target_reb,
     weights=None,
+    m_eff_rem=None,
 ):
-    """Forward-KL (mode-covering weighted MLE) loss for factorized `BoardProposalNet`."""
+    """Forward-KL (mode-covering weighted MLE) loss for factorized `BoardProposalNet`.
+
+    Safely guards against over-budget targets (`target_m > floor(m_eff_rem)`) that would otherwise
+    index `-1e4`-masked bins in `logits_m` and cause `+10,000` cross-entropy spikes: over-budget
+    rows are masked out of the weighted average AND `tm` is clamped into a legal bin before CE.
+    """
     tc = target_c.long()
-    tm = target_m.long().clamp(0, logits_m.shape[-1] - 1)
+    max_m_bin = logits_m.shape[-1] - 1
+    tm_raw = target_m.long()
+    tm = tm_raw.clamp(0, max_m_bin)
     ti = target_inc.long().clamp(0, logits_inc.shape[-1] - 1)
     tr = target_reb.long().clamp(0, logits_reb.shape[-1] - 1)
     row = torch.arange(tc.shape[0], device=tc.device)
+    lm_row = logits_m.float()[row, tc]
+    if m_eff_rem is not None:
+        m_cap = torch.floor(m_eff_rem.float().reshape(-1).clamp_min(0.0) + 1e-4).long().clamp(0, max_m_bin)
+        in_budget = (tm_raw >= 0) & (tm_raw <= m_cap)
+        tm = torch.minimum(tm, m_cap)
+    else:
+        in_budget = (tm_raw >= 0) & (lm_row[row, tm] > -5000.0)
+        tm = torch.where(in_budget, tm, torch.zeros_like(tm))
     nll = (
         F.cross_entropy(logits_c.float(), tc, reduction="none")
-        + F.cross_entropy(logits_m.float()[row, tc], tm, reduction="none")
+        + F.cross_entropy(lm_row, tm, reduction="none")
         + F.cross_entropy(logits_inc.float()[row, tc], ti, reduction="none")
         + F.cross_entropy(logits_reb.float()[row, tc], tr, reduction="none")
     )
     if weights is None:
-        return nll.mean()
-    w = weights.float().clamp_min(0.0)
-    return (w * nll).sum() / w.sum().clamp_min(1e-6)
+        w = in_budget.float()
+    else:
+        w = weights.float().clamp_min(0.0) * in_budget.float()
+    w_sum = w.sum()
+    return torch.where(w_sum > 0.0, (w * nll).sum() / w_sum.clamp_min(1e-6), nll.sum() * 0.0)
 
 
 class BoardEbmExport(nn.Module):
@@ -2148,12 +2166,20 @@ class GctxSidecar:
         out.gen_scal = self.gen_scal[idx]
         return out
 
-    def live_techline_ctx(self, techline_enc, idx, dev, dtype=torch.float32):
+    def live_techline_ctx(self, techline_enc, idx, dev, dtype=torch.float32, grad_scale=0.0):
         idx_cpu = idx.detach().to("cpu") if torch.is_tensor(idx) else torch.as_tensor(idx, dtype=torch.long)
         ts = self.tech_slots[idx_cpu].to(device=dev, dtype=torch.float32, non_blocking=True)
         gs = self.gen_scal[idx_cpu].to(device=dev, dtype=torch.float32, non_blocking=True)
-        with torch.no_grad():
-            tctx = techline_enc(ts, gs).detach()
+        s = float(grad_scale)
+        if s > 0.0 and torch.is_grad_enabled():
+            tctx_live = techline_enc(ts, gs)
+            if abs(s - 1.0) <= 1e-6:
+                tctx = tctx_live
+            else:
+                tctx = tctx_live.detach() + (tctx_live - tctx_live.detach()) * s
+        else:
+            with torch.no_grad():
+                tctx = techline_enc(ts, gs).detach()
         return tctx.to(dtype=dtype)
 
 
@@ -2201,10 +2227,46 @@ def read_gctx_for_chunks(dirs, subdir, expected_n=None):
     return GctxSidecar(full)
 
 
-def _resolve_tctx(gctx, techline_enc, idx, dev, dtype):
+def _resolve_tctx(gctx, techline_enc, idx, dev, dtype, grad_scale=0.0):
     if gctx is not None and techline_enc is not None:
-        return gctx.live_techline_ctx(techline_enc, idx, dev, dtype=dtype)
+        return gctx.live_techline_ctx(techline_enc, idx, dev, dtype=dtype, grad_scale=grad_scale)
     return torch.zeros(len(idx), D_EMB, device=dev, dtype=dtype)
+
+
+def mlg1_outcome_value_discounted(r_g1, max_turns=L.MAX_TURNS, depth_lambda=L.DEPTH_LAMBDA):
+    """Compute depth-discounted `MLG1` outcome targets matching Rust `StepState::terminal_value`
+    and `L.outcome_value_discounted` (`DEPTH_LAMBDA=0.5`, `MAX_TURNS=30`).
+
+    Uses each game's final recorded `turns_left` from `gen_scal[:, 9]` (`turns_left / 30.0`)
+    grouped by `game_id`:
+      - `min_tl_int >= max_turns` (game ended >= 30 turns before turn_cap): `rem = max_turns` -> exact `1.0 / 0.5 / 0.0`.
+      - `min_tl_int <= 1` (turn-cap adjudication after `turn = cap - 1`): `rem = 0` -> `0.75 / 0.5 / 0.25`.
+      - `2 <= min_tl_int < max_turns`: `rem = min_tl_int`, `eff_end = max_turns - rem`,
+        `margin = 0.5 * (1 - depth_lambda * eff_end / max_turns)`.
+    Unknown / explore-masked rows (`outcome < 0` or non-finite) remain `-1.0`.
+    """
+    n = len(r_g1)
+    if n == 0:
+        return np.zeros(0, dtype=np.float32)
+    mt = int(max_turns)
+    oc = r_g1["outcome"].astype(np.float32)
+    known = np.isfinite(oc) & (oc >= np.float32(0.0))
+    if not bool(known.any()):
+        return np.full(n, -1.0, dtype=np.float32)
+
+    tl_frac = np.clip(np.nan_to_num(r_g1["gen_scal"][:, 9].astype(np.float32), nan=1.0), 0.0, 1.0)
+    tl_int = np.rint(tl_frac * float(mt)).astype(np.int32)
+    gids = r_g1["game_id"]
+    u_gids, inv = np.unique(gids, return_inverse=True)
+    g_min_tl = np.full(len(u_gids), mt, dtype=np.int32)
+    np.minimum.at(g_min_tl, inv, tl_int)
+    min_tl_row = g_min_tl[inv]
+    rem = np.where(min_tl_row <= 1, np.int32(0), np.minimum(min_tl_row, np.int32(mt)))
+    eff_end = np.maximum(np.int32(mt) - rem, np.int32(0)).astype(np.float32)
+    margin = np.float32(0.5) * (np.float32(1.0) - np.float32(depth_lambda) * eff_end / np.float32(mt))
+    sign = np.float32(2.0) * np.clip(oc, 0.0, 1.0) - np.float32(1.0)
+    z_d = np.where(known, np.float32(0.5) + margin * sign, np.float32(-1.0)).astype(np.float32)
+    return z_d
 
 
 def write_gen_chunk(path, magic, recs, version=GEN_BIN_VERSION):
@@ -3647,7 +3709,7 @@ def export_split_global_checkpoint(
 def _split_global_losses_arb(
     t0_net, trunk, adapter, post_film, ds, idx,
     grad_trunk=True, node_visit_n0=0.0,
-    gctx=None, techline_enc=None,
+    gctx=None, techline_enc=None, techline_grad_scale=0.0,
 ):
     """Exact Split-Global equivalent of `L.losses_arb`: canonicalizes `rscal` globals (stripping
     `0.5*(r0-r1)` from `rscal[5]`), computes per-row `film_gb = post_film(global_scal, 0, techline_ctx)`
@@ -3675,7 +3737,7 @@ def _split_global_losses_arb(
         )
     gscal = extract_global_scal(rscal)
     z0 = torch.zeros(len(idx), D_EMB, device=rscal.device, dtype=gscal.dtype)
-    tctx = _resolve_tctx(gctx, techline_enc, idx, rscal.device, gscal.dtype)
+    tctx = _resolve_tctx(gctx, techline_enc, idx, rscal.device, gscal.dtype, grad_scale=techline_grad_scale)
     fgb = post_film(gscal, z0, tctx)
     hidx = torch.arange(len(idx), device=rscal.device, dtype=torch.int32)
     logit, vlog, v, _ = adapter.forward_t2_dense(
@@ -3806,7 +3868,7 @@ def _split_global_energy_loss_arb(
     t0_net, trunk, adapter, post_film, es, g,
     grad_trunk=True, max_kids=None, backward_scale=None,
     amp_ctx=None, scaler=None, detach_body=False,
-    gctx=None, techline_enc=None,
+    gctx=None, techline_enc=None, techline_grad_scale=0.0,
 ):
     """Exact Split-Global equivalent of `L.energy_loss_arb`, propagating gradients into `trunk`,
     `t0_net`, `post_film`, and `t2` (respecting `detach_body`, `ENERGY_TARGET`, and `max_kids`)."""
@@ -3842,7 +3904,10 @@ def _split_global_energy_loss_arb(
     rscal_rc = canonicalize_rscal_global(rscal_r, strip_money_from_nw=True)
     gscal_r = extract_global_scal(rscal_r)
     z0_r = torch.zeros(len(g_cpu), D_EMB, device=dev, dtype=gscal_r.dtype)
-    tctx_r = _resolve_tctx(gctx, techline_enc, g_cpu, dev, gscal_r.dtype)
+    tctx_r = _resolve_tctx(
+        gctx, techline_enc, g_cpu, dev, gscal_r.dtype,
+        grad_scale=0.0 if detach_body else techline_grad_scale,
+    )
 
     use_grad_trunk = grad_trunk and not detach_body
     body_mods, body_modes = [], []
@@ -4073,6 +4138,24 @@ def run_split_global_rl_train(
     gen_e_var_l2 = float(raw_gevl2_cfg) if raw_gevl2_cfg is not None else (float(args.energy_var_l2) if float(args.energy_var_l2) > 0.0 else 5e-3)
     if gen_e_var_l2 < 0.0 or not math.isfinite(gen_e_var_l2):
         raise ValueError(f"--gen-e-var-l2 must be finite and >= 0, got {gen_e_var_l2}")
+    gen_v_scale = float(getattr(args, "gen_v_scale", 2.5))
+    gen_e_weight = float(getattr(args, "gen_e_weight", 0.15))
+    gen_e_dq_margin = float(getattr(args, "gen_e_dq_margin", 0.01))
+    gen_tw_weight = float(getattr(args, "gen_tw_weight", 0.0))
+    gen_outcome_weight = float(getattr(args, "gen_outcome_weight", 0.5))
+    techline_board_grad_scale = float(getattr(args, "techline_board_grad_scale", 0.0))
+    mlbd_weight = float(getattr(args, "mlbd_weight", 1.0))
+    for _fn, _fv in (
+        ("--gen-v-scale", gen_v_scale),
+        ("--gen-e-weight", gen_e_weight),
+        ("--gen-e-dq-margin", gen_e_dq_margin),
+        ("--gen-tw-weight", gen_tw_weight),
+        ("--gen-outcome-weight", gen_outcome_weight),
+        ("--techline-board-grad-scale", techline_board_grad_scale),
+        ("--mlbd-weight", mlbd_weight),
+    ):
+        if _fv < 0.0 or not math.isfinite(_fv):
+            raise ValueError(f"{_fn} must be finite and >= 0, got {_fv}")
     print(
         f"split-global RL config: preset={getattr(args, 'preset', 's-era')} "
         f"energy=({L.ENERGY_TARGET['kind']}, w={args.energy_weight}, tau={L.ENERGY_TARGET['tau']}, "
@@ -4081,6 +4164,8 @@ def run_split_global_rl_train(
         f"var_l2={L.ENERGY_TARGET.get('var_l2', 0.0)}, gen_e_var_l2={gen_e_var_l2}, wf=({L.ENERGY_TARGET.get('within_fate_weight', 0.0)},"
         f"dq={L.ENERGY_TARGET.get('within_fate_dq', 0.006)},mv={L.ENERGY_TARGET.get('within_fate_min_visits', 0)}), "
         f"detach={bool(args.energy_detach)}, max_gens={args.energy_max_gens}) "
+        f"gen=(v_scale={gen_v_scale}, e_w={gen_e_weight}, dq_margin={gen_e_dq_margin}, "
+        f"tw_w={gen_tw_weight}, oc_w={gen_outcome_weight}, tc_grad={techline_board_grad_scale}, mlbd_w={mlbd_weight}) "
         f"t1=(ow={args.outcome_weight}, disc={bool(args.outcome_discount)}, vn0={args.t1_visit_n0}, "
         f"int_mv={args.t1_int_min_visits}, node={bool(args.t1_node)}) "
         f"t2=(prn={bool(args.t2_per_record_norm)}, sw={list(t2_stage_weights) if t2_stage_weights is not None else None}) "
@@ -4261,6 +4346,7 @@ def run_split_global_rl_train(
 
     # --- 2. Load joint Generaling chunks (`MLG1`, `MLG2`, `MLBD`) when `--generaling` is enabled ---
     r_g1 = np.zeros(0, dtype=MLG1_DTYPE)
+    r_g1_oc = np.zeros(0, dtype=np.float32)
     r_g2 = np.zeros(0, dtype=MLG2_DTYPE)
     r_bd = np.zeros(0, dtype=MLBD_DTYPE)
     tr_g1_idx = ho_g1_idx = np.zeros(0, dtype=np.int64)
@@ -4269,6 +4355,11 @@ def run_split_global_rl_train(
     gen_files_info = {"mlg1_files": 0, "mlg2_files": 0, "mlbd_files": 0}
     if train_generaling:
         r_g1, n_f1, r_g2, n_f2, g2_groups_all = read_gen_t1_t2_paired(data_dirs)
+        r_g1_oc = (
+            mlg1_outcome_value_discounted(r_g1)
+            if args.outcome_discount
+            else r_g1["outcome"].astype(np.float32)
+        )
         r_bd, n_fb = read_gen_chunks(data_dirs, "board_ebm", MLBD_MAGIC, MLBD_DTYPE)
         gen_files_info = {"mlg1_files": n_f1, "mlg2_files": n_f2, "mlbd_files": n_fb}
         g_t1_min_v = int(args.t1_min_visits) if int(args.t1_min_visits) > 0 else 1
@@ -4304,6 +4395,58 @@ def run_split_global_rl_train(
         mse = (torch.sigmoid(logit) - y).pow(2).sum()
         return bce.item(), (bce - ent).item(), mse.item()
 
+    def _compute_gen_telemetry(r_g1_t, r_bd_t):
+        """Compute Turn-0 calibration (`p0_win`, `p0_sq`, `p0_v_g1_bias`) & MLBD integrity
+        (`over_budget_mlbd_pos`, `mlbd_regime1_pos`) telemetry on `r_g1_t` / `r_bd_t`."""
+        tel = {}
+        if len(r_bd_t) > 0:
+            pos_bd = r_bd_t["is_pos"] > 0
+            tel["over_budget_mlbd_pos"] = int(
+                np.sum(pos_bd & (r_bd_t["m_b_adj"].astype(np.int64) > r_bd_t["m_eff_rem"].astype(np.int64)))
+            )
+            tel["mlbd_regime1_pos"] = int(np.sum(pos_bd & (r_bd_t["regime_c"] == 1)))
+        if len(r_g1_t) > 0:
+            oc_raw = r_g1_t["outcome"].astype(np.float32)
+            known_oc = np.isfinite(oc_raw) & (oc_raw >= 0.0)
+            t0_m = (r_g1_t["turn"] == 0) & (r_g1_t["gen_scal"][:, 17] > 0.5) & known_oc
+            if not bool(t0_m.any()):
+                t0_m = (r_g1_t["turn"] == 0) & known_oc
+            if bool(t0_m.any()):
+                t0_idx = np.flatnonzero(t0_m)
+                if len(t0_idx) > 2048:
+                    t0_idx = t0_idx[np.linspace(0, len(t0_idx) - 1, 2048).round().astype(np.int64)]
+                sub_t0 = r_g1_t[t0_idx]
+                oc_t0 = sub_t0["outcome"].astype(np.float32)
+                sq_t0 = sub_t0["search_q"].astype(np.float32)
+                tel["p0_n"] = int(len(sub_t0))
+                tel["p0_win"] = float(oc_t0.mean())
+                tel["p0_sq"] = float(sq_t0.mean())
+                tel["p0_bid_mean"] = float((sub_t0["gen_scal"][:, 1].astype(np.float32) * 10.0).mean())
+                was_tr = gen_bundle.training
+                gen_bundle.eval()
+                try:
+                    with torch.no_grad(), L._fp32():
+                        v_preds = []
+                        for i0 in range(0, len(sub_t0), 512):
+                            sl = sub_t0[i0 : i0 + 512]
+                            ts_ = torch.from_numpy(np.ascontiguousarray(sl["tech_slots"])).to(dev)
+                            gs_ = torch.from_numpy(np.ascontiguousarray(sl["gen_scal"])).to(dev)
+                            bm_ = torch.from_numpy(np.ascontiguousarray(sl["board_mask"])).to(dev)
+                            ph_ = torch.from_numpy(np.ascontiguousarray(sl["pool_h128"])).to(dev)
+                            hb_ = torch.from_numpy(np.ascontiguousarray(sl["hand_b"])).to(dev)
+                            tctx_ = gen_bundle.techline_enc(ts_, gs_)
+                            zb_ = gen_bundle.board_sum(
+                                ph_.reshape(-1, 256), hb_.reshape(-1, L.SPELL_CHANNELS, L.NUM_SPELLS)
+                            ).reshape(-1, B_MAX, D_EMB)
+                            zu_ = gen_bundle.board_agg(zb_, bm_)
+                            _, vg1_ = gen_bundle.gen_t1(tctx_, zu_, gs_)
+                            v_preds.append(vg1_.float().cpu().numpy())
+                        v_all = np.concatenate(v_preds, axis=0)
+                        tel["p0_v_g1_bias"] = float((v_all - oc_t0).mean())
+                finally:
+                    gen_bundle.train(was_tr)
+        return tel
+
     def holdout(
         ds=ds, ho=ho,
         xs1=xs1, ys1=ys1, vis1=vis1, out1=out1, has_out1=has_out1, stage1=stage1,
@@ -4327,6 +4470,8 @@ def run_split_global_rl_train(
                 prior_sum = h_sum = 0.0
                 n_rec = 0
                 val_bce = val_exc = val_mse = 0.0
+                val_mse_rec_sum = 0.0
+                n_val_rec = 0
                 node_bce = node_exc = node_mse = 0.0
                 n_val = n_node = 0
                 if ds is not None and len(ho):
@@ -4385,6 +4530,13 @@ def run_split_global_rl_train(
                             val_exc += ve
                             val_mse += vm
                             n_val += nk
+                            per_kid_se = (torch.sigmoid(vl.float()) - kq.float()).pow(2) * km.float()
+                            rec_kcnt = torch.zeros(nb, device=vl.device, dtype=torch.float32).index_add_(0, rec_of, km.float())
+                            rec_ksum = torch.zeros(nb, device=vl.device, dtype=torch.float32).index_add_(0, rec_of, per_kid_se)
+                            has_k = rec_kcnt > 0
+                            if bool(has_k.any()):
+                                val_mse_rec_sum += (rec_ksum[has_k] / rec_kcnt[has_k]).sum().item()
+                                n_val_rec += int(has_k.sum().item())
                         if nq > 0:
                             nb_, ne_, nm_ = _val_metrics_sum(v[qm], ds.q[b][qm])
                             node_bce += nb_
@@ -4557,9 +4709,20 @@ def run_split_global_rl_train(
                         ex["ebm_cdf"] = float(pareto_cdf_loss(lf, is_pos, vis_b).item())
                         if bool((is_pos > 0.5).any()):
                             ex["ebm_znext"] = float(z_next_loss(z_next_p, zb_next_tgt, mask=is_pos).item())
-                            pos_m = is_pos > 0.5
-                            lc, lm, li, lr_ = gen_bundle.board_prop(zb_e[pos_m], tc_b[pos_m], m_rem[pos_m])
-                            ex["prop_fkl"] = float(proposal_fkl_loss(lc, lm, li, lr_, reg_c[pos_m], m_adj[pos_m], inc_b[pos_m], reb_b[pos_m], weights=vis_b[pos_m]).item())
+                            prop_m = (is_pos > 0.5) & (m_adj <= torch.floor(m_rem.squeeze(-1).clamp_min(0.0) + 1e-4).long())
+                            if bool(prop_m.any()):
+                                lc, lm, li, lr_ = gen_bundle.board_prop(zb_e[prop_m], tc_b[prop_m], m_rem[prop_m])
+                                ex["prop_fkl"] = float(
+                                    proposal_fkl_loss(
+                                        lc, lm, li, lr_,
+                                        reg_c[prop_m], m_adj[prop_m], inc_b[prop_m], reb_b[prop_m],
+                                        weights=vis_b[prop_m], m_eff_rem=m_rem[prop_m],
+                                    ).item()
+                                )
+                    tel_h = _compute_gen_telemetry(r_g1_h, r_bd_h)
+                    for tk in ("p0_win", "p0_sq", "p0_v_g1_bias", "over_budget_mlbd_pos", "mlbd_regime1_pos"):
+                        if tk in tel_h:
+                            ex[tk] = tel_h[tk]
 
                 if args.t1_node and n_ho1 > 0:
                     ex["pos_value_bce_excess"] = pv_bce / max(n_ho1, 1) - h1_ent
@@ -4568,6 +4731,7 @@ def run_split_global_rl_train(
                     "node_excess": node_exc / max(n_node, 1),
                     "t1_excess": t1_exc / max(n_ho1, 1),
                     "value_mse": val_mse / max(n_val, 1),
+                    "value_mse_rec": val_mse_rec_sum / max(n_val_rec, 1),
                     "node_mse": node_mse / max(n_node, 1),
                     "t1_mse": t1_mse / max(n_ho1, 1),
                 }
@@ -4817,9 +4981,39 @@ def run_split_global_rl_train(
     gn_max = torch.zeros((), device=dev, dtype=torch.float32)
     gn_cnt = torch.zeros((), device=dev, dtype=torch.int64)
     gn_zero = torch.zeros((), device=dev, dtype=torch.float32)
+    mod_param_lists = {
+        "board": [
+            p for p in list(t0_net.parameters()) + list(net1.parameters()) + list(t2.parameters()) + list(gen_bundle.post_film.parameters())
+            if p.requires_grad
+        ],
+        "gen_core": [
+            p for m in (gen_bundle.techline_enc, gen_bundle.board_sum, gen_bundle.board_agg, gen_bundle.gen_t1, gen_bundle.gen_t2)
+            for p in m.parameters()
+            if p.requires_grad
+        ],
+        "board_ebm": [
+            p for m in (gen_bundle.board_ebm, gen_bundle.board_prop)
+            for p in m.parameters()
+            if p.requires_grad
+        ],
+    }
+    gn_mod_sum = {k: torch.zeros((), device=dev, dtype=torch.float32) for k in mod_param_lists}
+    gn_mod_max = {k: torch.zeros((), device=dev, dtype=torch.float32) for k in mod_param_lists}
+    gn_mod_cnt = {k: torch.zeros((), device=dev, dtype=torch.int64) for k in mod_param_lists}
 
     def _measure_and_clip_grads():
         nonlocal gn_sum, gn_max, gn_cnt
+        for mk, mpl in mod_param_lists.items():
+            if not mpl:
+                continue
+            mgn = L._global_grad_norm(mpl)
+            if mgn is not None:
+                mgn_f = mgn.float()
+                mfin = torch.isfinite(mgn_f)
+                mgn_safe = torch.where(mfin, mgn_f, gn_zero)
+                gn_mod_sum[mk] = gn_mod_sum[mk] + mgn_safe
+                gn_mod_max[mk] = torch.maximum(gn_mod_max[mk], mgn_safe)
+                gn_mod_cnt[mk] = gn_mod_cnt[mk] + mfin.to(torch.int64)
         gn = None
         if args.grad_clip > 0.0:
             for ci, pl in enumerate(clip_param_lists):
@@ -4883,7 +5077,10 @@ def run_split_global_rl_train(
 
         g1_bs, g1_sub = _plan_gen_stream(len(tr_g1_idx), g_bs_base, 2048, max_sub=4)
         g2_bs, g2_sub = _plan_gen_stream(len(g2_groups_tr), g2_bs_base, 1024, max_sub=4)
-        bd_bs, bd_sub = _plan_gen_stream(len(tr_bd_idx), g_bs_base, 4096, max_sub=4)
+        if mlbd_weight > 0.0:
+            bd_bs, bd_sub = _plan_gen_stream(len(tr_bd_idx), g_bs_base, 4096, max_sub=4)
+        else:
+            bd_bs, bd_sub = 0, 0
         gen_batch_plan = {
             "mlg1": int(g1_bs), "mlg1_sub": int(g1_sub),
             "mlg2_groups": int(g2_bs), "mlg2_sub": int(g2_sub),
@@ -4893,7 +5090,7 @@ def run_split_global_rl_train(
             f"gen_batches (scaled to {steps} steps x epochs={args.epochs}): "
             f"mlg1={g1_bs}x{g1_sub} (tr={len(tr_g1_idx)}), "
             f"mlg2_grp={g2_bs}x{g2_sub} (tr={len(g2_groups_tr)}), "
-            f"mlbd={bd_bs}x{bd_sub} (tr={len(tr_bd_idx)})",
+            f"mlbd={bd_bs}x{bd_sub} (tr={len(tr_bd_idx)}, w={mlbd_weight})",
             flush=True,
         )
 
@@ -4939,6 +5136,7 @@ def run_split_global_rl_train(
                     grad_trunk=not (eff_freeze_trunk or args.t2_detach),
                     node_visit_n0=args.node_visit_n0,
                     gctx=t2_gctx, techline_enc=gen_bundle.techline_enc,
+                    techline_grad_scale=techline_board_grad_scale,
                 )
 
         # B. Board T1 loss (Split-Global)
@@ -4954,7 +5152,7 @@ def run_split_global_rl_train(
                 with amp_ctx():
                     gscal = extract_global_scal(rs)
                     z0 = torch.zeros(len(b1), D_EMB, device=dev, dtype=gscal.dtype)
-                    tctx = _resolve_tctx(t1_gctx, gen_bundle.techline_enc, b1, dev, gscal.dtype)
+                    tctx = _resolve_tctx(t1_gctx, gen_bundle.techline_enc, b1, dev, gscal.dtype, grad_scale=techline_board_grad_scale)
                     fgb = gen_bundle.post_film(gscal, z0, tctx)
                     pidx = torch.arange(len(b1), device=dev, dtype=torch.int32)
                     v_node, v_pos = adapter.forward_root_logits_both(
@@ -4967,7 +5165,7 @@ def run_split_global_rl_train(
                     h1, b28, rstat = trunk.forward_trunk_with_base(rb, rt, rs_c, rr, rtbl, rt0_ctx, rnecro=rnecro, rdur=rdr1)
                     gscal = extract_global_scal(rs)
                     z0 = torch.zeros(len(b1), D_EMB, device=dev, dtype=gscal.dtype)
-                    tctx = _resolve_tctx(t1_gctx, gen_bundle.techline_enc, b1, dev, gscal.dtype)
+                    tctx = _resolve_tctx(t1_gctx, gen_bundle.techline_enc, b1, dev, gscal.dtype, grad_scale=techline_board_grad_scale)
                     fgb = gen_bundle.post_film(gscal, z0, tctx)
                     pidx = torch.arange(len(b1), device=dev, dtype=torch.int32)
                     v_node, v_pos = adapter.forward_root_logits_both(
@@ -4995,6 +5193,7 @@ def run_split_global_rl_train(
                 max_kids=args.energy_chunk_kids, backward_scale=args.energy_weight,
                 amp_ctx=amp_ctx, scaler=scaler, detach_body=args.energy_detach,
                 gctx=e_gctx, techline_enc=gen_bundle.techline_enc,
+                techline_grad_scale=techline_board_grad_scale,
             )
 
         # D. Joint Generaling Engine 1 + Engine 2 losses (`MLG1` / `MLG2` / `MLBD`)
@@ -5013,19 +5212,20 @@ def run_split_global_rl_train(
                     ph = torch.from_numpy(np.ascontiguousarray(sub["pool_h128"])).to(dev)
                     hb = torch.from_numpy(np.ascontiguousarray(sub["hand_b"])).to(dev)
                     sq = torch.from_numpy(np.ascontiguousarray(sub["search_q"])).to(dev)
-                    oc = torch.from_numpy(np.ascontiguousarray(sub["outcome"])).to(dev)
+                    oc = torch.from_numpy(np.ascontiguousarray(r_g1_oc[sel])).to(dev)
                     tw = torch.from_numpy(np.ascontiguousarray(sub["t1_world_v"])).to(dev)
                     tctx = gen_bundle.techline_enc(ts, gs)
                     zb = gen_bundle.board_sum(ph.reshape(-1, 256), hb.reshape(-1, L.SPELL_CHANNELS, L.NUM_SPELLS)).reshape(-1, B_MAX, D_EMB)
                     zu = gen_bundle.board_agg(zb, bm)
                     _, v_g1 = gen_bundle.gen_t1(tctx, zu, gs)
                     l_g1 = (v_g1 - sq).pow(2).mean()
-                    if bool((tw >= 0.0).any()):
+                    if gen_tw_weight > 0.0 and bool((tw >= 0.0).any()):
                         m_tw = tw >= 0.0
-                        l_g1 = l_g1 + 0.5 * (v_g1[m_tw] - tw[m_tw]).pow(2).mean()
-                    if bool((oc >= 0.0).any()):
+                        l_g1 = l_g1 + gen_tw_weight * (v_g1[m_tw] - tw[m_tw]).pow(2).mean()
+                    if gen_outcome_weight > 0.0 and bool((oc >= 0.0).any()):
                         m_oc = oc >= 0.0
-                        l_g1 = l_g1 + 0.25 * (v_g1[m_oc] - oc[m_oc]).pow(2).mean()
+                        l_g1 = l_g1 + gen_outcome_weight * (v_g1[m_oc] - oc[m_oc]).pow(2).mean()
+                    l_g1 = gen_v_scale * l_g1
                     act_zb = zb[bm > 0.5]
                     l_vic = vicreg_loss(act_zb) if len(act_zb) >= 4 else (v_g1.sum() * 0.0)
                     l_part = (l_g1 + 0.1 * l_vic) / float(g1_sub)
@@ -5063,13 +5263,18 @@ def run_split_global_rl_train(
                     q_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(q_l, axis=0))).to(dev)
                     v_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(v_l, axis=0))).to(dev)
                     eg, vg2 = gen_bundle.gen_t2(gh_r, grp_t, cd_t)
-                    l_g2 = (gen_energy_loss(eg, grp_t, q_t, v_t, var_l2=gen_e_var_l2, wf_min_visits=gen_wf_min_v) + (vg2 - q_t).pow(2).mean()) / float(g2_sub)
+                    l_g2_e = gen_energy_loss(
+                        eg, grp_t, q_t, v_t,
+                        var_l2=gen_e_var_l2, wf_min_visits=gen_wf_min_v, dq_margin=gen_e_dq_margin,
+                    )
+                    l_g2_v = (vg2 - q_t).pow(2).mean()
+                    l_g2 = (gen_e_weight * l_g2_e + gen_v_scale * l_g2_v) / float(g2_sub)
                     l_g2_tot = l_g2 if l_g2_tot is None else (l_g2_tot + l_g2)
                 l_gen = l_g2_tot if l_gen is None else (l_gen + l_g2_tot)
 
             bd_bs = gen_batch_plan["mlbd"]
             bd_sub = gen_batch_plan["mlbd_sub"]
-            if len(tr_bd_idx) > 0 and bd_bs > 0 and bd_sub > 0:
+            if mlbd_weight > 0.0 and len(tr_bd_idx) > 0 and bd_bs > 0 and bd_sub > 0:
                 l_ebm_tot = None
                 for _ in range(bd_sub):
                     sel_b = rng_np.choice(tr_bd_idx, size=min(bd_bs, len(tr_bd_idx)), replace=len(tr_bd_idx) < bd_bs)
@@ -5086,21 +5291,25 @@ def run_split_global_rl_train(
                     inc_b = torch.from_numpy(sub_b["inc_me"].astype(np.int64)).to(dev)
                     reb_b = torch.from_numpy(sub_b["reb_opp"].astype(np.int64)).to(dev)
                     m_rem = torch.from_numpy(sub_b["m_eff_rem"].astype(np.float32)).to(dev).unsqueeze(-1)
-                    zb_e = gen_bundle.board_sum(ph_b, hb_b)
                     with torch.no_grad():
+                        zb_e = gen_bundle.board_sum(ph_b, hb_b)
                         zb_next_tgt = gen_bundle.board_sum(nph_b, nhb_b)
                     e_vec = torch.stack([m_adj.float() * 0.1, inc_b.float() * 0.1, reb_b.float() * 0.1], dim=-1)
                     c_oh = F.one_hot(reg_c.clamp(0, NUM_REGIMES - 1), num_classes=NUM_REGIMES).float()
-                    lf, z_next_p = gen_bundle.board_ebm(zb_e.detach(), tc_b, e_vec, c_oh)
+                    lf, z_next_p = gen_bundle.board_ebm(zb_e, tc_b, e_vec, c_oh)
                     l_cdf = pareto_cdf_loss(lf, is_pos, vis_b)
                     l_zn = z_next_loss(z_next_p, zb_next_tgt, mask=is_pos) if bool((is_pos > 0.5).any()) else (lf.sum() * 0.0)
-                    pos_m = is_pos > 0.5
-                    if bool(pos_m.any()):
-                        lc, lm, li, lr_ = gen_bundle.board_prop(zb_e.detach()[pos_m], tc_b[pos_m], m_rem[pos_m])
-                        l_prop = proposal_fkl_loss(lc, lm, li, lr_, reg_c[pos_m], m_adj[pos_m], inc_b[pos_m], reb_b[pos_m], weights=vis_b[pos_m])
+                    prop_m = (is_pos > 0.5) & (m_adj <= torch.floor(m_rem.squeeze(-1).clamp_min(0.0) + 1e-4).long())
+                    if bool(prop_m.any()):
+                        lc, lm, li, lr_ = gen_bundle.board_prop(zb_e[prop_m], tc_b[prop_m], m_rem[prop_m])
+                        l_prop = proposal_fkl_loss(
+                            lc, lm, li, lr_,
+                            reg_c[prop_m], m_adj[prop_m], inc_b[prop_m], reb_b[prop_m],
+                            weights=vis_b[prop_m], m_eff_rem=m_rem[prop_m],
+                        )
                     else:
                         l_prop = lf.sum() * 0.0
-                    l_ebm = (l_cdf + l_zn + l_prop) / float(bd_sub)
+                    l_ebm = mlbd_weight * (l_cdf + l_zn + l_prop) / float(bd_sub)
                     l_ebm_tot = l_ebm if l_ebm_tot is None else (l_ebm_tot + l_ebm)
                 l_gen = l_ebm_tot if l_gen is None else (l_gen + l_ebm_tot)
 
@@ -5136,11 +5345,24 @@ def run_split_global_rl_train(
             )
 
     grad_norm_mean = grad_norm_max = None
+    grad_norm_modules = None
     if steps > 0:
         gn_steps = int(gn_cnt.item())
         grad_norm_mean = float((gn_sum / max(gn_steps, 1)).item()) if gn_steps > 0 else 0.0
         grad_norm_max = float(gn_max.item()) if gn_steps > 0 else 0.0
-        print(f"grad_norm: mean={grad_norm_mean:.4f} max={grad_norm_max:.4f} steps={gn_steps}", flush=True)
+        grad_norm_modules = {}
+        for mk in ("board", "gen_core", "board_ebm"):
+            mcnt = int(gn_mod_cnt[mk].item())
+            mmean = float((gn_mod_sum[mk] / max(mcnt, 1)).item()) if mcnt > 0 else 0.0
+            mmax = float(gn_mod_max[mk].item()) if mcnt > 0 else 0.0
+            grad_norm_modules[mk] = {"mean": mmean, "max": mmax, "steps": mcnt}
+        print(
+            f"grad_norm: mean={grad_norm_mean:.4f} max={grad_norm_max:.4f} steps={gn_steps} "
+            f"board=(mean={grad_norm_modules['board']['mean']:.4f},max={grad_norm_modules['board']['max']:.4f}) "
+            f"gen_core=(mean={grad_norm_modules['gen_core']['mean']:.4f},max={grad_norm_modules['gen_core']['max']:.4f}) "
+            f"board_ebm=(mean={grad_norm_modules['board_ebm']['mean']:.4f},max={grad_norm_modules['board_ebm']['max']:.4f})",
+            flush=True,
+        )
 
     if use_wavg and wavg_count > 0:
         with torch.no_grad():
@@ -5195,6 +5417,15 @@ def run_split_global_rl_train(
     final = holdout()
     print("holdout after:", json.dumps(final), flush=True)
 
+    gen_telemetry = _compute_gen_telemetry(r_g1, r_bd) if train_generaling else {}
+    if gen_telemetry:
+        parts = []
+        for k_ in ("p0_n", "p0_win", "p0_sq", "p0_v_g1_bias", "p0_bid_mean", "over_budget_mlbd_pos", "mlbd_regime1_pos"):
+            if k_ in gen_telemetry:
+                v_ = gen_telemetry[k_]
+                parts.append(f"{k_}={v_}" if isinstance(v_, int) else f"{k_}={v_:.4f}")
+        print(f"gen_telemetry: {' '.join(parts)}", flush=True)
+
     fixed_final = None
     if args.fixed_holdout_dir is not None:
         fixed_final = _eval_fixed_holdout()
@@ -5236,6 +5467,13 @@ def run_split_global_rl_train(
         "energy_pair_rel": bool(L.ENERGY_TARGET.get("pair_rel", False)),
         "energy_var_l2": float(L.ENERGY_TARGET.get("var_l2", 0.0)),
         "gen_e_var_l2": float(gen_e_var_l2),
+        "gen_v_scale": float(gen_v_scale),
+        "gen_e_weight": float(gen_e_weight),
+        "gen_e_dq_margin": float(gen_e_dq_margin),
+        "gen_tw_weight": float(gen_tw_weight),
+        "gen_outcome_weight": float(gen_outcome_weight),
+        "techline_board_grad_scale": float(techline_board_grad_scale),
+        "mlbd_weight": float(mlbd_weight),
         "energy_within_fate_weight": float(L.ENERGY_TARGET.get("within_fate_weight", 0.0)),
         "energy_within_fate_dq": float(L.ENERGY_TARGET.get("within_fate_dq", 0.006)),
         "energy_wf_min_visits": int(L.ENERGY_TARGET.get("within_fate_min_visits", 0)),
@@ -5297,6 +5535,10 @@ def run_split_global_rl_train(
     if grad_norm_mean is not None:
         meta_out["grad_norm_mean"] = grad_norm_mean
         meta_out["grad_norm_max"] = grad_norm_max
+    if grad_norm_modules is not None:
+        meta_out["grad_norm_modules"] = grad_norm_modules
+    if gen_telemetry:
+        meta_out["gen_telemetry"] = gen_telemetry
     if args.opt_init:
         meta_out["opt_init"] = args.opt_init
         meta_out["opt_warm_loaded"] = bool(opt_warm_loaded)

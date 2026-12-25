@@ -10418,6 +10418,84 @@ def widen_opt_payload_for_exile(payload, expected_group_shapes=None):
     return new_payload, widened_info
 
 
+def regroup_opt_payload_by_name(payload, expected_param_names, expected_group_shapes):
+    """Remap an AdamW opt.pt payload across param-group splits (e.g. switching `--trunk-lr-scale`
+    from `None`/`1.0` [2 groups] to `0.3` [4 groups]) whenever the flat `(param_name, shape)` set
+    is an exact 1-to-1 bijection. Preserves every parameter's `exp_avg`, `exp_avg_sq`, `step`,
+    and `compat.bn_stats_crc`. Returns `(new_payload, remapped_desc | None)`."""
+    if not isinstance(payload, dict) or "compat" not in payload or "state_dict" not in payload:
+        return payload, None
+    compat = payload["compat"]
+    sd = payload["state_dict"]
+    if not isinstance(compat, dict) or not isinstance(sd, dict):
+        return payload, None
+    saved_names = compat.get("param_names")
+    saved_shapes = compat.get("group_shapes")
+    saved_groups = sd.get("param_groups")
+    saved_state = sd.get("state")
+    if not (
+        isinstance(saved_names, list)
+        and isinstance(saved_shapes, list)
+        and isinstance(saved_groups, list)
+        and isinstance(saved_state, dict)
+        and isinstance(expected_param_names, list)
+        and isinstance(expected_group_shapes, list)
+        and len(saved_names) == len(saved_shapes) == len(saved_groups)
+        and len(expected_param_names) == len(expected_group_shapes)
+        and len(saved_groups) > 0
+    ):
+        return payload, None
+
+    name_to_entry = {}
+    for names, shapes, pg in zip(saved_names, saved_shapes, saved_groups):
+        pids = pg.get("params", ())
+        if len(names) != len(shapes) or len(names) != len(pids):
+            return payload, None
+        for nm, sh, pid in zip(names, shapes, pids):
+            if nm in name_to_entry:
+                return payload, None
+            name_to_entry[nm] = (list(sh), pid)
+
+    exp_total = sum(len(g) for g in expected_param_names)
+    if exp_total != len(name_to_entry):
+        return payload, None
+
+    base_pg = {k: v for k, v in saved_groups[0].items() if k != "params"}
+    new_param_groups = []
+    new_state = {}
+    seen = set()
+    next_pid = 0
+    for names, shapes in zip(expected_param_names, expected_group_shapes):
+        if len(names) != len(shapes):
+            return payload, None
+        g_pids = []
+        for nm, exp_sh in zip(names, shapes):
+            if nm in seen or nm not in name_to_entry:
+                return payload, None
+            old_sh, old_pid = name_to_entry[nm]
+            if old_sh != list(exp_sh):
+                return payload, None
+            seen.add(nm)
+            if old_pid in saved_state:
+                new_state[next_pid] = dict(saved_state[old_pid])
+            g_pids.append(next_pid)
+            next_pid += 1
+        pg_new = dict(base_pg)
+        pg_new["params"] = g_pids
+        new_param_groups.append(pg_new)
+
+    new_compat = dict(compat)
+    new_compat["param_names"] = [list(g) for g in expected_param_names]
+    new_compat["group_shapes"] = [[list(s) for s in g] for g in expected_group_shapes]
+    new_sd = dict(sd)
+    new_sd["param_groups"] = new_param_groups
+    new_sd["state"] = new_state
+    new_payload = dict(payload)
+    new_payload["compat"] = new_compat
+    new_payload["state_dict"] = new_sd
+    return new_payload, f"remapped param groups {len(saved_groups)}->{len(new_param_groups)}"
+
+
 def _try_load_opt_init(opt, opt_init_path, expected_compat, dev):
     """Attempt to warm-start AdamW from `opt_init_path`. Returns `(loaded: bool, message: str | None)`.
     Never raises on missing file, corrupted checkpoint, or any compat/shape mismatch."""
@@ -10437,6 +10515,17 @@ def _try_load_opt_init(opt, opt_init_path, expected_compat, dev):
     widened_water = []
     widened_mp = []
     widened_exile = []
+    regroup_note = None
+    if (
+        saved_compat.get("no_decay_1d") == expected_compat.get("no_decay_1d")
+        and saved_compat.get("param_names") != expected_compat.get("param_names")
+    ):
+        payload, regroup_note = regroup_opt_payload_by_name(
+            payload,
+            expected_compat.get("param_names"),
+            expected_compat.get("group_shapes"),
+        )
+        saved_compat = payload["compat"]
     if saved_compat.get("param_names") == expected_compat.get("param_names") and saved_compat.get("group_shapes") != expected_compat.get("group_shapes"):
         payload, widened_water = widen_opt_payload_for_water(payload, expected_group_shapes=expected_compat.get("group_shapes"))
         saved_compat = payload["compat"]
@@ -10447,9 +10536,17 @@ def _try_load_opt_init(opt, opt_init_path, expected_compat, dev):
             payload, widened_exile = widen_opt_payload_for_exile(payload, expected_group_shapes=expected_compat.get("group_shapes"))
             saved_compat = payload["compat"]
     reasons = []
+    lr_change_note = None
     for k, exp_v in expected_compat.items():
         got_v = saved_compat.get(k)
         if got_v != exp_v:
+            if k == "lr":
+                # AdamW first/second moments (exp_avg, exp_avg_sq) are LR-scale-invariant, and
+                # orig_lrs is restored onto opt.param_groups immediately after load_state_dict;
+                # allow smooth LR cooldown without discarding warm AdamW state.
+                if got_v is not None and exp_v is not None:
+                    lr_change_note = f"lr {float(got_v):.3e}->{float(exp_v):.3e}"
+                continue
             if k in ("group_shapes", "param_names"):
                 g_len = len(got_v) if isinstance(got_v, list) else None
                 reasons.append(f"{k}(groups {g_len} vs {len(exp_v)})")
@@ -10512,6 +10609,10 @@ def _try_load_opt_init(opt, opt_init_path, expected_compat, dev):
                 elif not g.get("capturable", False):
                     st["step"] = st["step"].to(device="cpu", dtype=torch.float32)
     w_notes = []
+    if regroup_note:
+        w_notes.append(regroup_note)
+    if lr_change_note:
+        w_notes.append(lr_change_note)
     if widened_water:
         w_notes.append(f"auto-widened {len(widened_water)} tensor(s) for LV_WATER=25")
     if widened_mp:
@@ -12053,6 +12154,13 @@ def build_arg_parser():
     ap.add_argument("--energy-l2", type=float, default=0.0, help="L2 regularization weight W * e_ver.pow(2).mean() inside energy_loss (0 = off)")
     ap.add_argument("--energy-var-l2", type=float, default=None, help="pairwise_ver: shift-invariant within-group centered variance penalty W * ((e_ver - e_ver_mean)^2).mean() anchoring e_sd (s-era default: 5e-3; legacy: 0.0)")
     ap.add_argument("--gen-e-var-l2", type=float, default=5e-3, help="GenT2 energy_g: shift-invariant within-group centered variance penalty W * mean((e_g2 - mean_g(e_g2))^2) across valid candidates anchoring gen_e_sd (default: 5e-3)")
+    ap.add_argument("--gen-v-scale", type=float, default=2.5, help="GenCore value MSE scale applied to l_g1 and l_g2_v, matching board MSE_SCALE=2.5 (default: 2.5)")
+    ap.add_argument("--gen-e-weight", type=float, default=0.15, help="GenT2 energy ranking loss weight (l_g2_e), matching board energy_weight=0.2 and preventing AdamW sqrt(v_t) starvation of l_g1 (default: 0.15)")
+    ap.add_argument("--gen-e-dq-margin", type=float, default=0.01, help="GenT2 gen_energy_loss minimum |dq| margin filtering tiny-noise sibling pairs (default: 0.01)")
+    ap.add_argument("--gen-tw-weight", type=float, default=0.0, help="GenT1 l_g1 weight on t1_world_v MSE (default: 0.0; redundant with search_q)")
+    ap.add_argument("--gen-outcome-weight", type=float, default=0.5, help="GenT1 l_g1 weight on (discounted when --outcome-discount) MLG1 game outcome MSE (default: 0.5)")
+    ap.add_argument("--techline-board-grad-scale", type=float, default=0.0, help="gradient scale flowing from board T1/T2/T1E losses through live_techline_ctx into TechlineEncoder (default: 0.0 = stop-grad)")
+    ap.add_argument("--mlbd-weight", type=float, default=1.0, help="weight on MLBD (CurriedBoardEbm + BoardProposalNet) loss; 0.0 skips MLBD forward/backward steps while still exporting board_ebm.onnx (default: 1.0)")
     ap.add_argument("--energy-bn-recal", type=int, default=100, help="cumulative BatchNorm re-estimate batches for t2.ehead alone when --energy-only or fresh ehead under --freeze-bn (0 = off)")
     ap.add_argument("--energy-recal-kids", type=int, default=0, help="the same for the BatchNorm re-estimate (no gradients; 0 = one pass)")
     ap.add_argument("--energy-recal-batch", type=int, default=0,
@@ -12191,6 +12299,17 @@ def main():
         sys.exit(f"--energy-var-l2 must be finite and >= 0, got {args.energy_var_l2}")
     if args.gen_e_var_l2 < 0.0 or not math.isfinite(args.gen_e_var_l2):
         sys.exit(f"--gen-e-var-l2 must be finite and >= 0, got {args.gen_e_var_l2}")
+    for _gflag, _gval in (
+        ("--gen-v-scale", args.gen_v_scale),
+        ("--gen-e-weight", args.gen_e_weight),
+        ("--gen-e-dq-margin", args.gen_e_dq_margin),
+        ("--gen-tw-weight", args.gen_tw_weight),
+        ("--gen-outcome-weight", args.gen_outcome_weight),
+        ("--techline-board-grad-scale", args.techline_board_grad_scale),
+        ("--mlbd-weight", args.mlbd_weight),
+    ):
+        if _gval < 0.0 or not math.isfinite(_gval):
+            sys.exit(f"{_gflag} must be finite and >= 0, got {_gval}")
     if not (0.0 <= args.energy_within_fate_weight <= 1.0):
         sys.exit(f"--energy-within-fate-weight must be in [0, 1], got {args.energy_within_fate_weight}")
     if args.energy_within_fate_dq < 0.0:

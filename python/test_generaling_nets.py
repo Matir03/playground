@@ -2571,6 +2571,443 @@ class TestGeneralingNets(unittest.TestCase):
         sd_after = GN.gen_energy_sd(e_opt, grp, q_t)
         self.assertLess(sd_after, sd_before, f"expected gen_e_sd to shrink under var_l2=5e-3: {sd_before} -> {sd_after}")
 
+    def test_17_proposal_fkl_over_budget_zero_spikes(self):
+        """(a) `proposal_fkl_loss` masks & clamps over-budget `m_b_adj > floor(m_eff_rem)` rows cleanly
+        with zero `-1e4` CE spikes (synthetic mixed, all-over-budget, AND real `g112/board_ebm` rows)."""
+        torch.manual_seed(1701)
+        prop = GN.BoardProposalNet().eval()
+        n = 16
+        zb = torch.randn(n, GN.D_EMB)
+        tc = torch.randn(n, GN.D_EMB)
+        m_rem = torch.full((n, 1), 1.0)
+        lc, lm, li, lr_ = prop(zb, tc, m_rem, mask_over_budget=True)
+        reg_c = torch.zeros(n, dtype=torch.int64)
+        inc_b = torch.zeros(n, dtype=torch.int64)
+        reb_b = torch.zeros(n, dtype=torch.int64)
+        vis_b = torch.full((n,), 10.0)
+
+        # Rows 0..1 are over-budget (m_adj = 2, 5 > m_rem = 1.0 -> -1e4 masked bin!), rows 2..15 are legal (0 or 1)
+        m_adj = torch.tensor([2, 5] + [0, 1] * 7, dtype=torch.int64)
+        # Verify bin 2 & 5 truly are -1e4 masked in lm!
+        self.assertLess(float(lm[0, 0, 2]), -5000.0)
+        self.assertLess(float(lm[1, 0, 5]), -5000.0)
+
+        l_clean = GN.proposal_fkl_loss(
+            lc[2:], lm[2:], li[2:], lr_[2:], reg_c[2:], m_adj[2:], inc_b[2:], reb_b[2:],
+            weights=vis_b[2:], m_eff_rem=m_rem[2:],
+        )
+        l_with_mrem = GN.proposal_fkl_loss(
+            lc, lm, li, lr_, reg_c, m_adj, inc_b, reb_b, weights=vis_b, m_eff_rem=m_rem,
+        )
+        l_no_mrem = GN.proposal_fkl_loss(
+            lc, lm, li, lr_, reg_c, m_adj, inc_b, reb_b, weights=vis_b,
+        )
+        self.assertTrue(torch.isfinite(l_with_mrem) and float(l_with_mrem) < 20.0)
+        self.assertTrue(torch.isfinite(l_no_mrem) and float(l_no_mrem) < 20.0)
+        self.assertAlmostEqual(float(l_with_mrem), float(l_clean), places=5)
+        self.assertAlmostEqual(float(l_no_mrem), float(l_clean), places=5)
+
+        # All-over-budget batch -> exact 0.0 with finite zero gradient!
+        lc_g = lc[:2].detach().clone().requires_grad_(True)
+        lm_g = lm[:2].detach().clone().requires_grad_(True)
+        l_all_over = GN.proposal_fkl_loss(
+            lc_g, lm_g, li[:2], lr_[:2], reg_c[:2], m_adj[:2], inc_b[:2], reb_b[:2],
+            weights=vis_b[:2], m_eff_rem=m_rem[:2],
+        )
+        self.assertEqual(float(l_all_over.detach()), 0.0)
+        l_all_over.backward()
+        self.assertTrue(torch.isfinite(lc_g.grad).all() and float(lc_g.grad.abs().max()) == 0.0)
+        self.assertTrue(torch.isfinite(lm_g.grad).all() and float(lm_g.grad.abs().max()) == 0.0)
+
+        # Real g112/board_ebm over-budget rows (read-only when present on disk)
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        g112_d = os.path.join(repo_root, "data/models/minions/board10_gen_v1/data/g112")
+        g113_gen = os.path.join(repo_root, "data/models/minions/board10_gen_v1/nets/g113/gen.pt")
+        if os.path.isdir(os.path.join(g112_d, "board_ebm")) and os.path.isfile(g113_gen):
+            r_bd, _ = GN.read_gen_chunks([g112_d], "board_ebm", GN.MLBD_MAGIC, GN.MLBD_DTYPE)
+            pos = r_bd["is_pos"] > 0
+            over = pos & (r_bd["m_b_adj"].astype(np.int64) > r_bd["m_eff_rem"].astype(np.int64))
+            if bool(over.any()):
+                bundle = GN.GeneralingBundle(ch_t2=48, trunk_ch=128).eval()
+                bundle.load_state_dict(torch.load(g113_gen, map_location="cpu", weights_only=False))
+                over_idx = np.flatnonzero(over)
+                norm_idx = np.flatnonzero(pos & (~over))[:256]
+                sub_b = r_bd[np.concatenate([over_idx, norm_idx])]
+                with torch.no_grad():
+                    zb_e = bundle.board_sum(
+                        torch.from_numpy(np.ascontiguousarray(sub_b["pool_h128"])),
+                        torch.from_numpy(np.ascontiguousarray(sub_b["hand_b"])),
+                    )
+                    tc_b = torch.from_numpy(np.ascontiguousarray(sub_b["tech_ctx"]))
+                    mr_b = torch.from_numpy(sub_b["m_eff_rem"].astype(np.float32)).unsqueeze(-1)
+                    lc_r, lm_r, li_r, lr_r = bundle.board_prop(zb_e, tc_b, mr_b)
+                    fkl_r = GN.proposal_fkl_loss(
+                        lc_r, lm_r, li_r, lr_r,
+                        torch.from_numpy(sub_b["regime_c"].astype(np.int64)),
+                        torch.from_numpy(sub_b["m_b_adj"].astype(np.int64)),
+                        torch.from_numpy(sub_b["inc_me"].astype(np.int64)),
+                        torch.from_numpy(sub_b["reb_opp"].astype(np.int64)),
+                        weights=torch.from_numpy(sub_b["visits"].astype(np.float32)),
+                        m_eff_rem=mr_b,
+                    )
+                self.assertTrue(torch.isfinite(fkl_r))
+                self.assertLess(float(fkl_r), 5.0, f"expected zero spike on g112 over-budget rows, got {float(fkl_r)}")
+
+    def test_18_mlbd_weight_zero_skips_mlbd_preserves_onnx_swa_and_opt(self):
+        """(b) `--mlbd-weight 0.0` skips `MLBD` forward/backward steps completely (`board_ebm`/`board_prop`
+        weights bit-exact unchanged, `grad_norm_modules.board_ebm == 0.0`), still exports valid
+        `board_ebm.onnx`, and preserves SWA + `opt.pt` warm-load compatibility across `0.0 -> 1.0`."""
+        import argparse
+
+        rng = np.random.default_rng(1801)
+        t0, net1, trunk, t2, _ = _build_tiny_spell_models(seed=1801)
+        bundle = GN.GeneralingBundle(ch_t2=int(t2.ch), trunk_ch=int(net1.ch), spell_enc_init=t2.spell_enc)
+        ebm_w0 = {k: v.detach().clone() for k, v in bundle.board_ebm.state_dict().items()}
+        prop_w0 = {k: v.detach().clone() for k, v in bundle.board_prop.state_dict().items()}
+        tech_w0 = bundle.techline_enc.in_proj.weight.detach().clone()
+
+        with tempfile.TemporaryDirectory(prefix="mlbd_w0_") as td:
+            d_mlg = os.path.join(td, "data")
+            r1 = np.zeros(16, dtype=GN.MLG1_DTYPE)
+            r1["game_id"] = np.arange(1, 17, dtype=np.uint64)
+            r1["turn"] = 0
+            r1["num_boards"] = 1
+            r1["visits"] = 32
+            r1["search_q"] = rng.uniform(0.3, 0.7, size=16).astype(np.float32)
+            r1["outcome"] = rng.choice([0.0, 1.0], size=16).astype(np.float32)
+            r1["t1_world_v"] = r1["search_q"]
+            r1["tech_slots"] = rng.uniform(0.0, 1.0, size=(16, GN.MAX_TECHLINE, GN.TECH_SLOT_DIM)).astype(np.float32)
+            r1["gen_scal"] = rng.uniform(0.0, 1.0, size=(16, GN.GEN_SCAL_DIM)).astype(np.float32)
+            r1["gen_scal"][:, 17] = 1.0
+            r1["gen_scal"][:, 9] = 1.0
+            r1["board_mask"][:, 0] = 1.0
+            r1["pool_h128"] = rng.uniform(0.0, 1.0, size=(16, GN.B_MAX, 256)).astype(np.float32)
+            r1["hand_b"] = rng.integers(0, 3, size=(16, GN.B_MAX, L.SPELL_CHANNELS, L.NUM_SPELLS), dtype=np.uint8)
+            GN.write_gen_chunk(os.path.join(d_mlg, "gen_t1", "chunk_0000.bin"), GN.MLG1_MAGIC, r1)
+            r2 = np.zeros(24, dtype=GN.MLG2_DTYPE)
+            r2["game_id"] = np.repeat(np.arange(1, 9, dtype=np.uint64), 3)
+            r2["root_id"] = np.repeat(np.arange(8, dtype=np.uint32), 3)
+            r2["visits"] = 12
+            r2["multi_ply_q"] = rng.uniform(0.2, 0.8, size=24).astype(np.float32)
+            r2["cand_delta"] = rng.uniform(-0.5, 0.5, size=(24, GN.CAND_DELTA_DIM)).astype(np.float32)
+            GN.write_gen_chunk(os.path.join(d_mlg, "gen_t2", "chunk_0000.bin"), GN.MLG2_MAGIC, r2)
+            rb = np.zeros(16, dtype=GN.MLBD_DTYPE)
+            rb["game_id"] = np.repeat(np.arange(1, 9, dtype=np.uint64), 2)
+            rb["regime_c"] = np.tile([0, 1], 8).astype(np.uint8)
+            rb["is_pos"] = np.tile([1, 0], 8).astype(np.uint8)
+            rb["visits"] = 20
+            rb["m_b_adj"] = np.array([5, 0] + [1, 0] * 7, dtype=np.uint16)  # row 0 over-budget (5 > 1)
+            rb["m_eff_rem"] = 1
+            rb["pool_h128"] = rng.uniform(0.0, 1.0, size=(16, 256)).astype(np.float32)
+            rb["hand_b"] = rng.integers(0, 3, size=(16, L.SPELL_CHANNELS, L.NUM_SPELLS), dtype=np.uint8)
+            rb["tech_ctx"] = rng.uniform(-1.0, 1.0, size=(16, GN.D_EMB)).astype(np.float32)
+            rb["next_pool_h128"] = rng.uniform(0.0, 1.0, size=(16, 256)).astype(np.float32)
+            rb["next_hand_b"] = rng.integers(0, 3, size=(16, L.SPELL_CHANNELS, L.NUM_SPELLS), dtype=np.uint8)
+            GN.write_gen_chunk(os.path.join(d_mlg, "board_ebm", "chunk_0000.bin"), GN.MLBD_MAGIC, rb)
+
+            def _mk_args(out_p, mlbd_w, opt_init_p=""):
+                return argparse.Namespace(
+                    t1_arch="pos:128x2", arch="48x2", t1=None, init=None, out=out_p,
+                    epochs=1.0, batch=8, t1_batch=8, t1_weight=1.0, prior_weight=1.0, value_weight=1.0,
+                    energy_weight=0.2, energy_batch=2, energy_chunk_kids=128, energy_min_group_visits=0,
+                    energy_only=False, energy_detach=True, energy_max_gens=0, energy_target="pairwise_ver",
+                    energy_tau=0.05, energy_var_l2=5e-3, energy_wf_min_visits=4, t1_min_visits=1,
+                    t1_int_min_visits=0, t1_visit_n0=0.0, node_visit_n0=0.0, min_cell_support=1,
+                    t2_per_record_norm=True, t2_sub="t2", t2h_min_turns=0, t2h_drop_kids=False,
+                    t2h_share=0.0, min_prior_share=0.0, all_visit_targets=False, freeze_bn=True,
+                    bn_momentum=None, bn_recal=0, energy_bn_recal=0, freeze_trunk=False, t2_detach=False,
+                    t1_node=True, outcome_weight=0.2, outcome_weight_min=None, outcome_weight_max=None,
+                    outcome_discount=True, anchor=0.0, lr=5e-5, wd=1e-4, opt_init=opt_init_p,
+                    opt_warm_schedule="constant", adam_no_decay_1d=True, swa_start=0.5, ema_decay=0.0,
+                    grad_clip=0.0, holdout_every=5, hash_holdout=True, holdout_energy_max=2,
+                    skip_holdout_before=True, fixed_holdout_dir=None, average=None, value_prior_tau=0.0,
+                    trunk_lr_scale=0.3, seed=18, mlbd_weight=mlbd_w,
+                )
+
+            o1 = os.path.join(td, "o_mlbd0")
+            o2 = os.path.join(td, "o_mlbd1")
+            sc = torch.amp.GradScaler("cpu", enabled=False)
+            m1 = GN.run_split_global_rl_train(
+                t0, trunk, t2, bundle, [d_mlg], o1, torch.device("cpu"),
+                _mk_args(o1, 0.0), L._fp32, sc, train_generaling=True, _sl=SL,
+            )
+            self.assertEqual(m1["gen_batch_plan"]["mlbd"], 0)
+            self.assertEqual(m1["gen_batch_plan"]["mlbd_sub"], 0)
+            self.assertEqual(m1["grad_norm_modules"]["board_ebm"]["mean"], 0.0)
+            self.assertEqual(m1["grad_norm_modules"]["board_ebm"]["max"], 0.0)
+            self.assertGreater(m1["grad_norm_modules"]["gen_core"]["mean"], 0.0)
+            # board_ebm & board_prop weights stayed bit-exact unchanged while techline_enc updated!
+            for k, v0 in ebm_w0.items():
+                self.assertEqual(float((bundle.board_ebm.state_dict()[k] - v0).abs().max()), 0.0)
+            for k, v0 in prop_w0.items():
+                self.assertEqual(float((bundle.board_prop.state_dict()[k] - v0).abs().max()), 0.0)
+            self.assertGreater(float((bundle.techline_enc.in_proj.weight.detach() - tech_w0).abs().max()), 0.0)
+            # board_ebm.onnx still exported cleanly & valid in ORT!
+            ebm_onnx = os.path.join(o1, "board_ebm.onnx")
+            self.assertTrue(os.path.isfile(ebm_onnx))
+            _assert_onnx_hygiene(ebm_onnx)
+            sess_e = _ort_session(ebm_onnx)
+            self.assertEqual(len(sess_e.get_outputs()), 7)
+            # Telemetry emitted accurately (1 over-budget pos row, 0 regime1 pos rows since odd rows are neg!)
+            self.assertEqual(m1["gen_telemetry"]["over_budget_mlbd_pos"], 1)
+            self.assertEqual(m1["gen_telemetry"]["mlbd_regime1_pos"], 0)
+            for tk in ("p0_win", "p0_sq", "p0_v_g1_bias", "over_budget_mlbd_pos", "mlbd_regime1_pos"):
+                self.assertIn(tk, m1["gen_telemetry"])
+                self.assertIn(tk, m1["holdout"])
+
+            # Toggling mlbd_weight=0.0 -> 1.0 warm-loads opt.pt cleanly!
+            m2 = GN.run_split_global_rl_train(
+                t0, trunk, t2, bundle, [d_mlg], o2, torch.device("cpu"),
+                _mk_args(o2, 1.0, os.path.join(o1, "opt.pt")), L._fp32, sc, train_generaling=True, _sl=SL,
+            )
+            self.assertTrue(m2["opt_warm_loaded"])
+            self.assertEqual(m2["opt_schedule"], "warm_constant")
+            self.assertGreater(m2["grad_norm_modules"]["board_ebm"]["mean"], 0.0)
+
+    def test_19_gencore_loss_rebalance_discounted_outcomes_and_techline_grad_scale(self):
+        """(c) Verify CLI defaults, `mlg1_outcome_value_discounted`, `live_techline_ctx` `grad_scale`,
+        and that new `GenCore` loss weights drop `l_g2_e / l_g1` grad norm ratio from ~15-36x to ~1-4x."""
+        # 1. CLI defaults
+        a = L.parse_learner_args(["--arb-roster", "--spells-enabled", "--generaling", "--out", "/tmp/unused_gc_def"])
+        self.assertAlmostEqual(a.gen_v_scale, 2.5)
+        self.assertAlmostEqual(a.gen_e_weight, 0.15)
+        self.assertAlmostEqual(a.gen_e_dq_margin, 0.01)
+        self.assertAlmostEqual(a.gen_tw_weight, 0.0)
+        self.assertAlmostEqual(a.gen_outcome_weight, 0.5)
+        self.assertAlmostEqual(a.techline_board_grad_scale, 0.0)
+        self.assertAlmostEqual(a.mlbd_weight, 1.0)
+
+        # 2. mlg1_outcome_value_discounted parity with Rust StepState::terminal_value
+        r = np.zeros(5, dtype=GN.MLG1_DTYPE)
+        r["game_id"] = [10, 10, 20, 30, 40]
+        r["turn"] = [0, 119, 96, 50, 10]
+        r["outcome"] = [1.0, 0.0, 1.0, 1.0, -1.0]
+        r["gen_scal"][:, 9] = [1.0, 1.0 / 30.0, 24.0 / 30.0, 1.0, 1.0]
+        zd = GN.mlg1_outcome_value_discounted(r)
+        # Game 10 hit cap (min_tl=1 -> rem=0 -> win=0.75, loss=0.25)
+        self.assertAlmostEqual(float(zd[0]), 0.75, places=6)
+        self.assertAlmostEqual(float(zd[1]), 0.25, places=6)
+        # Game 20 ended at rem=24 (eff_end=6 -> margin=0.5*(1 - 0.5*6/30)=0.45 -> win=0.95)
+        self.assertAlmostEqual(float(zd[2]), 0.95, places=6)
+        # Game 30 ended >=30 turns before cap (rem=30 -> win=1.0)
+        self.assertAlmostEqual(float(zd[3]), 1.0, places=6)
+        # Game 40 unknown outcome -> -1.0
+        self.assertAlmostEqual(float(zd[4]), -1.0, places=6)
+
+        # 3. live_techline_ctx grad_scale=0.0 (stop-grad) vs 0.1 (exact 0.1x grad, identical forward)
+        torch.manual_seed(1903)
+        tenc = GN.TechlineEncoder().train()
+        arr_gc = np.zeros(4, dtype=GN.MLGC_DTYPE)
+        arr_gc["tech_slots"] = np.random.default_rng(1903).uniform(0, 1, size=(4, GN.MAX_TECHLINE, GN.TECH_SLOT_DIM)).astype(np.float16)
+        arr_gc["gen_scal"] = np.random.default_rng(1904).uniform(0, 1, size=(4, GN.GEN_SCAL_DIM)).astype(np.float16)
+        gctx = GN.GctxSidecar(arr_gc)
+        idx = torch.arange(4)
+
+        tenc.zero_grad(set_to_none=True)
+        out0 = gctx.live_techline_ctx(tenc, idx, torch.device("cpu"), grad_scale=0.0)
+        self.assertFalse(out0.requires_grad)
+
+        tenc.zero_grad(set_to_none=True)
+        out1 = gctx.live_techline_ctx(tenc, idx, torch.device("cpu"), grad_scale=1.0)
+        self.assertEqual(float((out1.detach() - out0).abs().max()), 0.0)
+        out1.pow(2).sum().backward()
+        g1_full = tenc.in_proj.weight.grad.detach().clone()
+
+        tenc.zero_grad(set_to_none=True)
+        out_p1 = gctx.live_techline_ctx(tenc, idx, torch.device("cpu"), grad_scale=0.1)
+        self.assertEqual(float((out_p1.detach() - out0).abs().max()), 0.0)
+        out_p1.pow(2).sum().backward()
+        g1_p1 = tenc.in_proj.weight.grad.detach().clone()
+        self.assertLess(float((g1_p1 - 0.1 * g1_full).abs().max()), 1e-5)
+
+        # 4. Real g113 + data/g113 grad-norm ratio verification (old 15-36x -> new 1-4x!)
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        g113_gen = os.path.join(repo_root, "data/models/minions/board10_gen_v1/nets/g113/gen.pt")
+        g113_d = os.path.join(repo_root, "data/models/minions/board10_gen_v1/data/g113")
+        if os.path.isfile(g113_gen) and os.path.isdir(os.path.join(g113_d, "gen_t1")):
+            bundle = GN.GeneralingBundle(ch_t2=48, trunk_ch=128).train()
+            bundle.load_state_dict(torch.load(g113_gen, map_location="cpu", weights_only=False))
+            r_g1, _, r_g2, _, g2_all = GN.read_gen_t1_t2_paired([g113_d])
+            r_g1_ocd = GN.mlg1_outcome_value_discounted(r_g1)
+            rng_g = np.random.default_rng(1913)
+            sel1 = rng_g.choice(np.flatnonzero(r_g1["visits"] >= 16), size=256, replace=False)
+            sel2 = rng_g.choice(len(g2_all), size=128, replace=False)
+
+            def _gn(m):
+                return math.sqrt(sum(float(p.grad.detach().float().pow(2).sum()) for p in m.parameters() if p.grad is not None))
+
+            def _measure_ratios(v_s, e_w, dq_m, tw_w, oc_w, disc):
+                bundle.zero_grad(set_to_none=True)
+                sub = r_g1[sel1]
+                tc = bundle.techline_enc(torch.from_numpy(np.ascontiguousarray(sub["tech_slots"])), torch.from_numpy(np.ascontiguousarray(sub["gen_scal"])))
+                zb = bundle.board_sum(
+                    torch.from_numpy(np.ascontiguousarray(sub["pool_h128"])).reshape(-1, 256),
+                    torch.from_numpy(np.ascontiguousarray(sub["hand_b"])).reshape(-1, L.SPELL_CHANNELS, L.NUM_SPELLS),
+                ).reshape(-1, GN.B_MAX, GN.D_EMB)
+                zu = bundle.board_agg(zb, torch.from_numpy(np.ascontiguousarray(sub["board_mask"])))
+                _, vg1 = bundle.gen_t1(tc, zu, torch.from_numpy(np.ascontiguousarray(sub["gen_scal"])))
+                sq = torch.from_numpy(np.ascontiguousarray(sub["search_q"]))
+                oc = torch.from_numpy(np.ascontiguousarray(r_g1_ocd[sel1] if disc else sub["outcome"]))
+                tw = torch.from_numpy(np.ascontiguousarray(sub["t1_world_v"]))
+                lg1 = (vg1 - sq).pow(2).mean()
+                if tw_w > 0 and bool((tw >= 0).any()):
+                    lg1 = lg1 + tw_w * (vg1[tw >= 0] - tw[tw >= 0]).pow(2).mean()
+                if oc_w > 0 and bool((oc >= 0).any()):
+                    lg1 = lg1 + oc_w * (vg1[oc >= 0] - oc[oc >= 0]).pow(2).mean()
+                (v_s * lg1).backward()
+                g1_bs = _gn(bundle.board_sum)
+
+                bundle.zero_grad(set_to_none=True)
+                rids = [g2_all[int(i)][0] for i in sel2]
+                sub_r = r_g1[rids]
+                tc_r = bundle.techline_enc(torch.from_numpy(np.ascontiguousarray(sub_r["tech_slots"])), torch.from_numpy(np.ascontiguousarray(sub_r["gen_scal"])))
+                zb_r = bundle.board_sum(
+                    torch.from_numpy(np.ascontiguousarray(sub_r["pool_h128"])).reshape(-1, 256),
+                    torch.from_numpy(np.ascontiguousarray(sub_r["hand_b"])).reshape(-1, L.SPELL_CHANNELS, L.NUM_SPELLS),
+                ).reshape(-1, GN.B_MAX, GN.D_EMB)
+                zu_r = bundle.board_agg(zb_r, torch.from_numpy(np.ascontiguousarray(sub_r["board_mask"])))
+                gh_r, _ = bundle.gen_t1(tc_r, zu_r, torch.from_numpy(np.ascontiguousarray(sub_r["gen_scal"])))
+                cd_l, grp_l, q_l, v_l = [], [], [], []
+                for lg_i, gi in enumerate(sel2):
+                    sc = r_g2[g2_all[int(gi)][1]]
+                    cd_l.append(sc["cand_delta"])
+                    grp_l.append(np.full(len(sc), lg_i, dtype=np.int64))
+                    q_l.append(sc["multi_ply_q"])
+                    v_l.append(sc["visits"])
+                eg, _ = bundle.gen_t2(gh_r, torch.from_numpy(np.concatenate(grp_l)), torch.from_numpy(np.ascontiguousarray(np.concatenate(cd_l))))
+                (e_w * GN.gen_energy_loss(
+                    eg, torch.from_numpy(np.concatenate(grp_l)),
+                    torch.from_numpy(np.ascontiguousarray(np.concatenate(q_l))),
+                    torch.from_numpy(np.ascontiguousarray(np.concatenate(v_l))),
+                    var_l2=5e-3, wf_min_visits=4, dq_margin=dq_m,
+                )).backward()
+                g2e_bs = _gn(bundle.board_sum)
+                return g2e_bs / max(g1_bs, 1e-8)
+
+            r_old = _measure_ratios(1.0, 1.0, 0.0, 0.5, 0.25, False)
+            r_new = _measure_ratios(2.5, 0.15, 0.01, 0.0, 0.5, True)
+            self.assertGreater(r_old, 10.0, f"expected old ratio > 10x, got {r_old:.2f}x")
+            self.assertLess(r_new, 4.0, f"expected new ratio < 4x, got {r_new:.2f}x")
+            self.assertGreater(r_new, 0.5, f"expected new ratio > 0.5x, got {r_new:.2f}x")
+
+    def test_20_value_mse_rec_resists_high_kid_outlier(self):
+        """(d) Verify per-record `value_mse_rec` prevents a single high-kid Spawn outlier (like g107's
+        474-kid record) from dominating holdout MSE."""
+        # 10 normal records (2 kids each, err=0.05 -> mse=0.0025) + 1 outlier record (474 kids, err=0.9 -> mse=0.81)
+        nb = 11
+        counts = [2] * 10 + [474]
+        rec_of = torch.repeat_interleave(torch.arange(nb), torch.tensor(counts))
+        se = torch.cat([torch.full((20,), 0.05 ** 2), torch.full((474,), 0.9 ** 2)])
+        km = torch.ones_like(se)
+        val_mse_kid = float(se.mean())
+        rec_kcnt = torch.zeros(nb).index_add_(0, rec_of, km)
+        rec_ksum = torch.zeros(nb).index_add_(0, rec_of, se)
+        val_mse_rec = float((rec_ksum / rec_kcnt).mean())
+        # Per-kid MSE is blown up to ~0.778, whereas per-record MSE stays ~0.076 (>10x smaller!)
+        self.assertGreater(val_mse_kid, 0.75)
+        self.assertLess(val_mse_rec, 0.08)
+
+    def test_21_opt_init_regroup_g113_trunk_lr_scale_and_warm_constant(self):
+        """(e) Verify loading real `g113/opt.pt` (2 groups, lr=1.5e-4) with `--trunk-lr-scale 0.3`,
+        `--lr 5e-5`, and `--opt-warm-schedule constant` cleanly remaps param groups `2->4` on CPU
+        and executes an AdamW step with zero crash (plus synthetic 2->4->2 round-trip)."""
+        # 1. Synthetic 2 -> 4 -> 2 regrouping round-trip (always runs even without g113 on disk)
+        t0, net1, trunk, t2, _ = _build_tiny_spell_models(seed=2101)
+        bundle = GN.GeneralingBundle(ch_t2=int(t2.ch), trunk_ch=int(net1.ch), spell_enc_init=t2.spell_enc)
+        bn_crc = L._bn_stats_crc(net1, t2, t0, bundle)
+        all_named = (
+            [(f"t0.{n}", p) for n, p in t0.named_parameters()]
+            + [(f"t2.{n}", p) for n, p in t2.named_parameters()]
+            + [(f"net1.{n}", p) for n, p in net1.named_parameters()]
+            + [(f"gen.{n}", p) for n, p in bundle.named_parameters()]
+        )
+        g2, gn2, gs2, _ = L._build_opt_groups([("main", all_named, 1.5e-4)], 1e-4, True)
+        opt2 = torch.optim.AdamW(g2, lr=1.5e-4, weight_decay=1e-4)
+        for p in [p for _, p in all_named]:
+            p.grad = torch.full_like(p, 0.01)
+        opt2.step()
+        c2 = L._opt_compat_dict(gn2, gs2, 1.5e-4, 1e-4, True, True, (1.0, 1.0, 1.0), False, False, bn_crc)
+
+        with tempfile.TemporaryDirectory(prefix="opt_regroup_") as td:
+            p2 = os.path.join(td, "opt2.pt")
+            torch.save({"compat": c2, "state_dict": opt2.state_dict()}, p2)
+
+            split_sets = [
+                ("main", [(f"t2.{n}", p) for n, p in t2.named_parameters()] + [(f"gen.{n}", p) for n, p in bundle.named_parameters()], 5e-5),
+                ("trunk", [(f"t0.{n}", p) for n, p in t0.named_parameters()] + [(f"net1.{n}", p) for n, p in net1.named_parameters()], 5e-5 * 0.3),
+            ]
+            g4, gn4, gs4, _ = L._build_opt_groups(split_sets, 1e-4, True)
+            opt4 = torch.optim.AdamW(g4, lr=5e-5, weight_decay=1e-4)
+            c4 = L._opt_compat_dict(gn4, gs4, 5e-5, 1e-4, True, True, (1.0, 1.0, 1.0), False, False, bn_crc)
+            ok, msg = L._try_load_opt_init(opt4, p2, c4, torch.device("cpu"))
+            self.assertTrue(ok, msg)
+            self.assertIn("remapped param groups 2->4", msg)
+            sched4, sname4, mlr4 = L._build_scheduler(opt4, g4, 20, ok, True, "constant")
+            self.assertEqual(sname4, "warm_constant")
+            self.assertAlmostEqual(mlr4, 2.5e-5, places=10)
+            self.assertAlmostEqual(opt4.param_groups[0]["lr"], 2.5e-5, places=10)
+            self.assertAlmostEqual(opt4.param_groups[2]["lr"], 7.5e-6, places=10)
+            # Every param preserved step == 1.0 & non-zero exp_avg_sq, and opt4.step() runs cleanly!
+            self.assertEqual(len(opt4.state), len(all_named))
+            for p in [p for _, p in all_named]:
+                self.assertEqual(float(opt4.state[p]["step"]), 1.0)
+                p.grad = torch.full_like(p, 0.01)
+            opt4.step()
+            sched4.step()
+
+        # 2. Real g113/opt.pt CPU test (read-only when present on disk)
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        g113_dir = os.path.join(repo_root, "data/models/minions/board10_gen_v1/nets/g113")
+        if os.path.isfile(os.path.join(g113_dir, "opt.pt")):
+            saved_sl = (SL.NORM, SL.GPOOL, SL.GPOOL_SE)
+            try:
+                SL.NORM, SL.GPOOL, SL.GPOOL_SE = "bn", True, True
+                t0_r = L.RosterT0Net(d_unit=L.D_UNIT_SPELLS_FULL)
+                t0_r.load_state_dict(torch.load(os.path.join(g113_dir, "t0.pt"), map_location="cpu", weights_only=False))
+                n1_r = L.build_t1_arb(
+                    "pos:128x10", hex_planes=False, rich_head=False, pos_tf=0,
+                    d_unit=L.D_UNIT_SPELLS_FULL, n_global_scalars=L.N_GLOBAL_SCALARS_S50,
+                    per_side_necro=True, dur_feat_dim=L.DUR_FEAT_DIM_FULL, t1_split_world=True,
+                )
+                n1_r.load_state_dict(torch.load(os.path.join(g113_dir, "net.pt"), map_location="cpu", weights_only=False))
+                t2_r = L.T2NetArb(
+                    128, 48, 6, lview=True, heads=0, energy_arch="conv3x3_pool",
+                    vhead_res=False, kid_move_gather=True, kid_adv=False,
+                    d_unit=L.D_UNIT_SPELLS_FULL, n_global_scalars=L.N_GLOBAL_SCALARS_S50,
+                    per_side_necro=True, lv_slots=L.LV_SLOTS_SPELLS_K104,
+                    dur_feat_dim=L.DUR_FEAT_DIM_FULL, flags_dim=L.FLAGS_DIM_FULL,
+                )
+                t2_r.load_state_dict(torch.load(os.path.join(g113_dir, "t2.pt"), map_location="cpu", weights_only=False))
+                gb_r = GN.GeneralingBundle(ch_t2=48, trunk_ch=128, spell_enc_init=t2_r.spell_enc)
+                gb_r.load_state_dict(torch.load(os.path.join(g113_dir, "gen.pt"), map_location="cpu", weights_only=False))
+            finally:
+                SL.NORM, SL.GPOOL, SL.GPOOL_SE = saved_sl
+
+            bn_crc_r = L._bn_stats_crc(n1_r, t2_r, t0_r, gb_r)
+            sets_r = [
+                ("main", [(f"t2.{n}", p) for n, p in t2_r.named_parameters()] + [(f"gen.{n}", p) for n, p in gb_r.named_parameters()], 5e-5),
+                ("trunk", [(f"t0.{n}", p) for n, p in t0_r.named_parameters()] + [(f"net1.{n}", p) for n, p in n1_r.named_parameters()], 5e-5 * 0.3),
+            ]
+            grps_r, gn_r, gs_r, _ = L._build_opt_groups(sets_r, 1e-4, True)
+            opt_r = torch.optim.AdamW(grps_r, lr=5e-5, weight_decay=1e-4)
+            comp_r = L._opt_compat_dict(gn_r, gs_r, 5e-5, 1e-4, True, True, (1.0, 1.0, 1.0), False, False, bn_crc_r)
+            ok_r, msg_r = L._try_load_opt_init(opt_r, os.path.join(g113_dir, "opt.pt"), comp_r, torch.device("cpu"))
+            self.assertTrue(ok_r, msg_r)
+            self.assertIn("remapped param groups 2->4", msg_r)
+            sched_r, sname_r, mlr_r = L._build_scheduler(opt_r, grps_r, 30, ok_r, True, "constant")
+            self.assertEqual(sname_r, "warm_constant")
+            self.assertAlmostEqual(mlr_r, 2.5e-5, places=10)
+            self.assertAlmostEqual(opt_r.param_groups[0]["lr"], 2.5e-5, places=10)
+            self.assertAlmostEqual(opt_r.param_groups[2]["lr"], 7.5e-6, places=10)
+            # Execute one clean CPU AdamW step on a sample param from main and trunk
+            p_m = next(t2_r.parameters())
+            p_t = next(n1_r.parameters())
+            p_m.grad = torch.zeros_like(p_m)
+            p_t.grad = torch.zeros_like(p_t)
+            opt_r.step()
+            sched_r.step()
+            self.assertTrue(torch.isfinite(p_m).all() and torch.isfinite(p_t).all())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
