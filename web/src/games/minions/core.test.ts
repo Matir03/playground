@@ -140,6 +140,7 @@ import {
   type TechlineJson,
   applyColorAssignment,
   countAvailSlots,
+  computeHexZigzagLayout,
   countTechedSlots,
   defaultNewGameConfig,
   formatGeneralingMoveToken,
@@ -4392,4 +4393,23 @@ test("v8 SPELL_WIRE_VERSION_V3: PerTeamDeck, 1..4-card offers, perTeamSide1 roun
   const dec0 = decodeBoard(encodeBoard(b0));
   assert.equal(dec0.spells?.offered, null);
   assert.equal(dec0.spells?.deckMode, "per_team");
+});
+
+test("computeHexZigzagLayout tiles 22 slots + Zombie starter as an exact isometric flat-top honeycomb", () => {
+  const lay = computeHexZigzagLayout(22, [1], 30, 4);
+  assert.equal(lay.starterCenters.length, 1);
+  assert.equal(lay.slotCenters.length, 22);
+  const dist = (a: { cx: number; cy: number }, b: { cx: number; cy: number }) =>
+    Math.hypot(a.cx - b.cx, a.cy - b.cy);
+  const expected = Math.sqrt(3) * 30 + 4;
+  // Vertical neighbor (#0 -> #2), diagonal neighbor (#0 -> #1), and starter Zombie -> #0 & #1 are all equidistant!
+  assert.ok(Math.abs(dist(lay.slotCenters[0], lay.slotCenters[2]) - expected) < 1e-6);
+  assert.ok(Math.abs(dist(lay.slotCenters[0], lay.slotCenters[1]) - expected) < 1e-6);
+  assert.ok(Math.abs(dist(lay.starterCenters[0], lay.slotCenters[0]) - expected) < 1e-6);
+  assert.ok(Math.abs(dist(lay.starterCenters[0], lay.slotCenters[1]) - expected) < 1e-6);
+  // Even slots sit left, odd slots sit right, monotonically descending in y
+  for (let i = 0; i < 22; i++) {
+    assert.equal(lay.slotCenters[i].cx, lay.col0X + (i % 2) * lay.stepX);
+    if (i > 0) assert.ok(lay.slotCenters[i].cy > lay.slotCenters[i - 1].cy);
+  }
 });

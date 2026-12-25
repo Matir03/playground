@@ -653,3 +653,66 @@ export function summarizeActiveSettings(opts: {
   if (opts.goldLabel) parts.push(opts.goldLabel);
   return parts.join(" · ");
 }
+
+export interface HexZigzagLayout {
+  r: number;
+  gap: number;
+  stepX: number;
+  stepY: number;
+  col0X: number;
+  baseY: number;
+  width: number;
+  height: number;
+  starterCenters: Array<{ unit: number; cx: number; cy: number }>;
+  slotCenters: Array<{ cx: number; cy: number }>;
+}
+
+/** Exact isometric 2-column flat-top hexagon tiling for `numSlots` zigzag entries
+ *  (even indices on the left column, odd indices staggered +0.5*stepY on the right),
+ *  with `starterUnits` (e.g. Zombie) nestled seamlessly into the top of the honeycomb. */
+export function computeHexZigzagLayout(
+  numSlots: number,
+  starterUnits: readonly number[],
+  r = 30,
+  gap = 4,
+): HexZigzagLayout {
+  const sqrt3 = Math.sqrt(3);
+  const hexH = sqrt3 * r;
+  const stepY = hexH + gap;
+  const stepX = stepY * (sqrt3 / 2);
+  const padX = 16;
+  const padY = 14;
+  const col0X = padX + r;
+
+  const extraRowsAbove =
+    starterUnits.length === 0 ? 0 : starterUnits.length === 1 ? 0.5 : Math.ceil(starterUnits.length / 2);
+  const baseY = padY + hexH / 2 + extraRowsAbove * stepY;
+
+  const starterCenters = starterUnits.map((unit, i) => {
+    if (starterUnits.length === 1) {
+      return { unit, cx: col0X + stepX, cy: baseY - 0.5 * stepY };
+    }
+    const rev = starterUnits.length - 1 - i;
+    const col = rev % 2 === 0 ? 1 : 0;
+    const rowUp = Math.floor(rev / 2);
+    const cy = baseY - (col === 1 ? rowUp + 0.5 : rowUp + 1) * stepY;
+    return { unit, cx: col0X + col * stepX, cy };
+  });
+
+  const slotCenters: Array<{ cx: number; cy: number }> = [];
+  for (let i = 0; i < numSlots; i++) {
+    const col = i % 2;
+    const row = Math.floor(i / 2);
+    slotCenters.push({
+      cx: col0X + col * stepX,
+      cy: baseY + (row + (col === 1 ? 0.5 : 0)) * stepY,
+    });
+  }
+
+  const allYs = [...starterCenters.map((s) => s.cy), ...slotCenters.map((s) => s.cy)];
+  const maxY = allYs.length > 0 ? Math.max(...allYs) : baseY;
+  const width = padX * 2 + 2 * r + stepX;
+  const height = maxY + hexH / 2 + padY;
+
+  return { r, gap, stepX, stepY, col0X, baseY, width, height, starterCenters, slotCenters };
+}

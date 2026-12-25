@@ -5208,26 +5208,14 @@ export function MinionsBoard({
         </div>
       )}
 
-      {isGeneralingMatch && d && curMatchJson && (
-        <TechlinePanel
-          matchJson={curMatchJson}
-          board={d}
-          canAct={canActGeneraling}
-          busy={busy}
-          doomRebateRequired={doomRebateRequired}
-          lastRevealToast={lastRevealToast}
-          onDismissRevealToast={() => setLastRevealToast(null)}
-          onGenMove={(moveKey) => void applyGenMove(moveKey)}
-          onHoverUnit={(unitId, side) => inspectStore.setShopUnit(unitId, side)}
-        />
-      )}
-
       {d && (
         <div
           ref={workspaceRef}
           className={`${hasRightCol ? "minions-workspace minions-workspace--3col" : "minions-workspace minions-workspace--2col"}${
-            paneWidths.board !== null ? " minions-workspace--custom-board" : ""
-          }${resizingPane ? " minions-workspace--resizing" : ""}`}
+            isGeneralingMatch && curMatchJson ? " minions-workspace--gen" : ""
+          }${paneWidths.board !== null ? " minions-workspace--custom-board" : ""}${
+            resizingPane ? " minions-workspace--resizing" : ""
+          }`}
           style={
             {
               "--board-ar": `${d.spec.svgW / d.spec.svgH}`,
@@ -5545,7 +5533,7 @@ export function MinionsBoard({
                 );
               })()}
 
-              {boardLive && (
+              {boardLive && !isGeneralingMatch && (
                 <div className="turn-card-shop">
                   <div className="turn-card-shop-header">
                     <span style={{ fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>Shop</span>
@@ -5645,6 +5633,33 @@ export function MinionsBoard({
               )}
             </div>
           </div>
+
+          {/* ── Middle Column (Generaling Mode): 2-Col Hex Techline, Folded Shop & Add Spells ── */}
+          {isGeneralingMatch && curMatchJson && (
+            <div className="minions-col-gen">
+              <TechlinePanel
+                matchJson={curMatchJson}
+                board={d}
+                canAct={canActGeneraling}
+                canActBoard={canAct && boardLive && d.winner === 0}
+                boardLive={boardLive}
+                busy={busy}
+                showStats={showStats}
+                implicitPhase={implicitPhase}
+                activeBuyableUnits={activeBuyableUnits}
+                stagedBuyCounts={stagedBuyCounts}
+                stagedCount={stagedPreview.applied.length}
+                doomRebateRequired={doomRebateRequired}
+                lastRevealToast={lastRevealToast}
+                onDismissRevealToast={() => setLastRevealToast(null)}
+                onGenMove={(moveKey) => void applyGenMove(moveKey)}
+                onBuyUnit={buy}
+                onUnbuyUnit={unbuy}
+                onDragBuyUnit={(u, e) => beginShopDrag(u, true, e)}
+                onHoverUnit={(unitId, side) => inspectStore.setShopUnit(unitId, side)}
+              />
+            </div>
+          )}
 
           {/* ── Optional Inspector: Unified Lattice Search & Analysis ─────── */}
           {hasRightCol && (
