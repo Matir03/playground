@@ -243,7 +243,13 @@ fi
 if [ -z "${START:-}" ]; then
   START=1
   for g in $(ls "$D/data" 2>/dev/null | sed -n 's/^g\([0-9]*\)$/\1/p' | sort -n); do
-    [ -f "$D/data/g$g/DONE" ] && START=$((g + 1))
+    if [ -f "$D/data/g$g/DONE" ]; then
+      if [ -f "$D/nets/g$g/meta.json" ]; then
+        START=$((g + 1))
+      else
+        START=$g
+      fi
+    fi
   done
   b_init=$(base)
   if [[ "$b_init" =~ ^[0-9]+$ ]] && [ -f "$D/nets/g$b_init/meta.json" ] && [ $((b_init + 1)) -gt "$START" ]; then
@@ -496,47 +502,52 @@ while [ ! -f "$D/STOP" ]; do
     CARRYOVER_ARGS=(--carryover-in "$CO_FILE" --carryover-out "$CO_NEXT")
   fi
 
-  echo "=== g$gen: generate with g$sp (champion g$(champ), boards=$NUM_BOARDS, workers=$WORKERS, concurrent=$GEN_CONCURRENT, rooted_tasks=$ROOTED_TASKS, N1=$N1, TARGET_T1=$TARGET_T1, carryover=$CARRYOVER) ($(date +%T))"
-  for try in 1 2; do
-    rm -rf "$D/data/g$gen"
-    # shellcheck disable=SC2086
-    run_oom "$BIN" lattice-gen \
-      --out "$D/data/g$gen" \
-      --onnx "$D/nets/g$sp" \
-      --workers "$WORKERS" \
-      --gen-concurrent "$GEN_CONCURRENT" --rooted-tasks "$ROOTED_TASKS" \
-      --lattice-sessions "$LATTICE_SESSIONS" \
-      --n1 "$N1" --inflight "$INFLIGHT" \
-      --target-t1 "$TARGET_T1" --secs "$GEN_SECS" \
-      --t1-min-visits "$T1_MIN_VISITS" \
-      --lview --arb-roster \
-      --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_SP_DET_K" \
-      --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
-      --random-map-frac "$RANDOM_MAP_FRAC" --water-frac "$WATER_FRAC" \
-      --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
-      "${T1_EARLY_ARGS[@]}" "${CARRYOVER_ARGS[@]}" \
-      $SEARCH_FLAGS \
-      --seed $((30000 + gen)) \
-      > "$D/data/g$gen.log" 2>&1
-    st=$?
-    if [ "$st" = 0 ] \
-       && [ -f "$D/data/g$gen/gen_t1/chunk_000000.bin" ] \
-       && [ -d "$D/data/g$gen/t1" ] \
-       && [ -d "$D/data/g$gen/t2" ] \
-       && [ -d "$D/data/g$gen/t1e" ]; then
-      break
-    fi
-    echo "  generation failed (status $st, try $try)"
-    tail -10 "$D/data/g$gen.log"
-    [ "$try" = 2 ] && exit 1
-    sleep 30
-  done
+  if [ -f "$D/data/g$gen/DONE" ] && [ ! -f "$D/nets/g$gen/meta.json" ]; then
+    echo "=== g$gen: reusing completed data/g$gen (nets/g$gen missing; skipping regenerate) ($(date +%T))"
+  else
+    echo "=== g$gen: generate with g$sp (champion g$(champ), boards=$NUM_BOARDS, workers=$WORKERS, concurrent=$GEN_CONCURRENT, rooted_tasks=$ROOTED_TASKS, N1=$N1, TARGET_T1=$TARGET_T1, carryover=$CARRYOVER) ($(date +%T))"
+    for try in 1 2; do
+      rm -rf "$D/data/g$gen"
+      # shellcheck disable=SC2086
+      run_oom "$BIN" lattice-gen \
+        --out "$D/data/g$gen" \
+        --onnx "$D/nets/g$sp" \
+        --workers "$WORKERS" \
+        --gen-concurrent "$GEN_CONCURRENT" --rooted-tasks "$ROOTED_TASKS" \
+        --lattice-sessions "$LATTICE_SESSIONS" \
+        --n1 "$N1" --inflight "$INFLIGHT" \
+        --target-t1 "$TARGET_T1" --secs "$GEN_SECS" \
+        --t1-min-visits "$T1_MIN_VISITS" \
+        --lview --arb-roster \
+        --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_SP_DET_K" \
+        --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
+        --random-map-frac "$RANDOM_MAP_FRAC" --water-frac "$WATER_FRAC" \
+        --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
+        "${T1_EARLY_ARGS[@]}" "${CARRYOVER_ARGS[@]}" \
+        $SEARCH_FLAGS \
+        --seed $((30000 + gen)) \
+        > "$D/data/g$gen.log" 2>&1
+      st=$?
+      if [ "$st" = 0 ] \
+         && [ -f "$D/data/g$gen/gen_t1/chunk_000000.bin" ] \
+         && [ -d "$D/data/g$gen/t1" ] \
+         && [ -d "$D/data/g$gen/t2" ] \
+         && [ -d "$D/data/g$gen/t1e" ]; then
+        break
+      fi
+      echo "  generation failed (status $st, try $try)"
+      tail -10 "$D/data/g$gen.log"
+      [ "$try" = 2 ] && exit 1
+      sleep 30
+    done
 
-  touch "$D/data/g$gen/SPLIT_GLOBAL" "$D/data/g$gen/GENERALING" "$D/data/g$gen/DONE"
-  if [ "$CARRYOVER" = 1 ] && [ -f "$CO_NEXT" ]; then
-    mv -f "$CO_NEXT" "$CO_FILE"
+    sync "$D/data/g$gen" 2>/dev/null || sync
+    touch "$D/data/g$gen/SPLIT_GLOBAL" "$D/data/g$gen/GENERALING" "$D/data/g$gen/DONE"
+    if [ "$CARRYOVER" = 1 ] && [ -f "$CO_NEXT" ]; then
+      mv -f "$CO_NEXT" "$CO_FILE"
+    fi
+    tail -5 "$D/data/g$gen.log" | sed 's/^/  /'
   fi
-  tail -5 "$D/data/g$gen.log" | sed 's/^/  /'
 
   # Optional fast lower-N1 Generaling-Only Auxiliary harvest (emits ONLY gen_t1/gen_t2/board_ebm + GEN_ONLY_DATA)
   # Uses its own dedicated carryover file ($GEN_AUX_CARRYOVER_FILE) with crash-recovery handoff.
