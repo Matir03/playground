@@ -780,33 +780,83 @@ def gen_energy_loss(
     q = target_q.float()
     vis = visits.float()
     g_ids = grp.long()
-    unique_groups = torch.unique(g_ids)
-    rank_terms = []
-    var_terms = []
-    for g in unique_groups:
-        sel_valid = (g_ids == g) & torch.isfinite(q) & torch.isfinite(e)
-        if int(sel_valid.sum()) < 2:
-            continue
-        if float(var_l2) > 0.0:
-            eg_all = e[sel_valid]
-            eg_var = (eg_all - eg_all.mean()).pow(2).mean()
-            var_terms.append(eg_var)
-        sel = sel_valid & (vis >= float(wf_min_visits))
-        if int(sel.sum()) < 2:
-            continue
-        eg = e[sel]
-        qg = q[sel]
-        dq = qg[:, None] - qg[None, :]
-        de = eg[:, None] - eg[None, :]
-        valid = dq > float(dq_margin)
-        if bool(valid.any()):
-            w = torch.where(valid, dq, torch.zeros_like(dq))
-            rank_g = (w * F.softplus(-de)).sum() / w.sum().clamp_min(1e-6)
-            rank_terms.append(rank_g)
-
     zero = e.sum() * 0.0
-    rank_loss = torch.stack(rank_terms).mean() if rank_terms else zero
-    var_loss = torch.stack(var_terms).mean() if var_terms else zero
+    if e.numel() == 0:
+        if return_parts:
+            return zero, zero, zero
+        return zero
+
+    _, inv, counts = torch.unique(g_ids, return_inverse=True, return_counts=True)
+    n_groups = int(counts.numel())
+    k_max = int(counts.max().item())
+    if n_groups == 0 or k_max < 2:
+        if return_parts:
+            return zero, zero, zero
+        return zero
+
+    order = torch.argsort(inv, stable=True)
+    inv_s = inv[order]
+    e_s = e[order]
+    q_s = q[order]
+    vis_s = vis[order]
+    starts = torch.cumsum(counts, dim=0) - counts
+    pos = torch.arange(e_s.numel(), device=e.device, dtype=torch.long) - starts[inv_s]
+
+    valid_s = torch.isfinite(q_s) & torch.isfinite(e_s)
+    ver_s = valid_s & (vis_s >= float(wf_min_visits))
+    e_valid = e_s[valid_s]
+    zero = e_valid.sum() * 0.0
+
+    e_pad = torch.zeros((n_groups, k_max), device=e.device, dtype=torch.float32)
+    q_pad = torch.zeros((n_groups, k_max), device=e.device, dtype=torch.float32)
+    valid_2d = torch.zeros((n_groups, k_max), device=e.device, dtype=torch.bool)
+    ver_2d = torch.zeros((n_groups, k_max), device=e.device, dtype=torch.bool)
+    # Index only finite entries so non-finite elements never enter the autograd graph.
+    inv_v = inv_s[valid_s]
+    pos_v = pos[valid_s]
+    e_pad[inv_v, pos_v] = e_valid
+    q_pad[inv_v, pos_v] = q_s[valid_s]
+    valid_2d[inv_v, pos_v] = True
+    ver_2d[inv_s[ver_s], pos[ver_s]] = True
+
+    if float(var_l2) > 0.0:
+        vf = valid_2d.float()
+        cnt_v = vf.sum(dim=1)
+        has_var = cnt_v >= 2.0
+        mean_e = (e_pad * vf).sum(dim=1) / cnt_v.clamp_min(1.0)
+        var_g = ((e_pad - mean_e[:, None]) * vf).pow(2).sum(dim=1) / cnt_v.clamp_min(1.0)
+        n_var = has_var.float().sum()
+        var_loss = torch.where(
+            n_var > 0.0,
+            (var_g * has_var.float()).sum() / n_var.clamp_min(1.0),
+            zero,
+        )
+    else:
+        var_loss = zero
+
+    ver_cnt = ver_2d.sum(dim=1)
+    max_elems = 4_000_000
+    chunk_g = max(1, max_elems // max(k_max * k_max, 1))
+    rank_sum = zero
+    n_rank = torch.zeros((), device=e.device, dtype=torch.float32)
+    margin = float(dq_margin)
+    for c0 in range(0, n_groups, chunk_g):
+        c1 = min(c0 + chunk_g, n_groups)
+        ec = e_pad[c0:c1]
+        qc = q_pad[c0:c1]
+        vc = ver_2d[c0:c1]
+        dq = qc[:, :, None] - qc[:, None, :]
+        de = ec[:, :, None] - ec[:, None, :]
+        pair_ok = vc[:, :, None] & vc[:, None, :] & (dq > margin)
+        w = torch.where(pair_ok, dq, torch.zeros_like(dq))
+        w_sum = w.sum(dim=(1, 2))
+        has_r = (ver_cnt[c0:c1] >= 2) & (w_sum > 0.0)
+        rank_c = (w * F.softplus(-de)).sum(dim=(1, 2)) / w_sum.clamp_min(1e-6)
+        has_rf = has_r.float()
+        rank_sum = rank_sum + (rank_c * has_rf).sum()
+        n_rank = n_rank + has_rf.sum()
+    rank_loss = torch.where(n_rank > 0.0, rank_sum / n_rank.clamp_min(1.0), zero)
+
     tot = rank_loss + float(var_l2) * var_loss
     if return_parts:
         return tot, rank_loss, var_loss
@@ -822,17 +872,23 @@ def gen_energy_sd(energy_g, grp, target_q=None):
     valid_mask = torch.isfinite(e)
     if target_q is not None:
         valid_mask = valid_mask & torch.isfinite(target_q.detach().float())
-    unique_groups = torch.unique(g_ids)
-    if len(unique_groups) == 0:
+    e_v = e[valid_mask]
+    if e_v.numel() < 2:
         return 0.0
-    sd_sum = 0.0
-    n_grp = 0
-    for g in unique_groups:
-        sel = (g_ids == g) & valid_mask
-        if int(sel.sum()) >= 2:
-            sd_sum += float(e[sel].std().item())
-            n_grp += 1
-    return float(sd_sum / n_grp) if n_grp > 0 else 0.0
+    g_v = g_ids[valid_mask]
+    _, inv, counts = torch.unique(g_v, return_inverse=True, return_counts=True)
+    n_groups = int(counts.numel())
+    cnt_f = counts.float()
+    sum_e = torch.zeros(n_groups, device=e.device, dtype=torch.float32).index_add_(0, inv, e_v)
+    mean_e = sum_e / cnt_f.clamp_min(1.0)
+    sq_diff = (e_v - mean_e[inv]).pow(2)
+    sum_sq = torch.zeros(n_groups, device=e.device, dtype=torch.float32).index_add_(0, inv, sq_diff)
+    has_g = counts >= 2
+    n_ok = int(has_g.sum().item())
+    if n_ok == 0:
+        return 0.0
+    sd_g = torch.sqrt(sum_sq[has_g] / (cnt_f[has_g] - 1.0))
+    return float(sd_g.mean().item())
 
 
 class GenCoreExport(nn.Module):
@@ -2291,10 +2347,10 @@ def _read_single_gen_chunk(path, magic, dtype):
             raise ValueError(f"{path}: incompatible version={ver} rec_bytes={rec_b} (expected {GEN_BIN_VERSION}/{dtype.itemsize})")
         if cnt <= 0:
             return np.zeros(0, dtype=dtype)
-        buf = np.frombuffer(f.read(cnt * rec_b), dtype=dtype)
+        buf = np.fromfile(f, dtype=dtype, count=cnt)
         if len(buf) != cnt:
             raise ValueError(f"{path}: expected {cnt} records, got {len(buf)}")
-        return buf.copy()
+        return buf
 
 
 def read_gen_chunks(dirs, subdir, magic, dtype):
@@ -2323,7 +2379,6 @@ def read_gen_t1_t2_paired(data_dirs):
     g1_chunks = []
     g2_chunks = []
     g2_ridx_chunks = []
-    global_gid_rows = {}
     n_f1 = 0
     n_f2 = 0
     cum_g1 = 0
@@ -2340,15 +2395,8 @@ def read_gen_t1_t2_paired(data_dirs):
             arr1 = _read_single_gen_chunk(p1, MLG1_MAGIC, MLG1_DTYPE)
             n1 = len(arr1)
             base1 = cum_g1
-            chunk_gid_rows = {}
             if n1:
                 g1_chunks.append(arr1)
-                g1_gids = arr1["game_id"]
-                for loc_i in range(n1):
-                    gid = int(g1_gids[loc_i])
-                    g_row = base1 + loc_i
-                    chunk_gid_rows.setdefault(gid, []).append(g_row)
-                    global_gid_rows.setdefault(gid, []).append(g_row)
                 cum_g1 += n1
 
             bn = os.path.basename(p1)
@@ -2359,16 +2407,22 @@ def read_gen_t1_t2_paired(data_dirs):
                 arr2 = _read_single_gen_chunk(p2, MLG2_MAGIC, MLG2_DTYPE)
                 if len(arr2):
                     g2_chunks.append(arr2)
-                    ridx_arr = np.full(len(arr2), -1, dtype=np.int64)
+                    # Vectorized fast path for chunk-local `0 <= root_id < n1` matching `game_id`.
+                    g2_rids = arr2["root_id"].astype(np.int64)
                     g2_gids = arr2["game_id"]
-                    g2_rids = arr2["root_id"]
-                    for j in range(len(arr2)):
-                        gid = int(g2_gids[j])
-                        rid = int(g2_rids[j])
-                        if 0 <= rid < n1 and int(arr1["game_id"][rid]) == gid:
-                            ridx_arr[j] = base1 + rid
-                        else:
-                            c_rows = chunk_gid_rows.get(gid)
+                    in_b = (g2_rids >= 0) & (g2_rids < n1)
+                    ok_local = np.zeros(len(arr2), dtype=bool)
+                    if n1 > 0 and bool(in_b.any()):
+                        ok_local[in_b] = arr1["game_id"][g2_rids[in_b]] == g2_gids[in_b]
+                    ridx_arr = np.where(ok_local, base1 + g2_rids, np.int64(-1))
+                    if n1 > 0 and not bool(ok_local.all()):
+                        chunk_gid_rows = {}
+                        g1_gids = arr1["game_id"]
+                        for loc_i in range(n1):
+                            chunk_gid_rows.setdefault(int(g1_gids[loc_i]), []).append(base1 + loc_i)
+                        for j in np.flatnonzero(~ok_local):
+                            c_rows = chunk_gid_rows.get(int(g2_gids[j]))
+                            rid = int(g2_rids[j])
                             if c_rows is not None and 0 <= rid < len(c_rows):
                                 ridx_arr[j] = c_rows[rid]
                     g2_ridx_chunks.append(ridx_arr)
@@ -2388,18 +2442,23 @@ def read_gen_t1_t2_paired(data_dirs):
     r_g2 = np.concatenate(g2_chunks, axis=0) if g2_chunks else np.zeros(0, dtype=MLG2_DTYPE)
     g2_ridx = np.concatenate(g2_ridx_chunks, axis=0) if g2_ridx_chunks else np.zeros(0, dtype=np.int64)
 
-    # Resolve any deferred / unpaired MLG2 rows against global_gid_rows
+    # Resolve any deferred / unpaired MLG2 rows against global `game_id -> rows` map (built lazily only if needed).
     if len(r_g1) and len(r_g2):
         unresolved = np.flatnonzero(g2_ridx < 0)
-        for j in unresolved:
-            gid = int(r_g2["game_id"][j])
-            rid = int(r_g2["root_id"][j])
-            if 0 <= rid < len(r_g1) and int(r_g1["game_id"][rid]) == gid:
-                g2_ridx[j] = rid
-            else:
-                g_rows = global_gid_rows.get(gid)
-                if g_rows is not None and 0 <= rid < len(g_rows):
-                    g2_ridx[j] = g_rows[rid]
+        if len(unresolved):
+            global_gid_rows = {}
+            g1_gids_all = r_g1["game_id"]
+            for g_row in range(len(r_g1)):
+                global_gid_rows.setdefault(int(g1_gids_all[g_row]), []).append(g_row)
+            for j in unresolved:
+                gid = int(r_g2["game_id"][j])
+                rid = int(r_g2["root_id"][j])
+                if 0 <= rid < len(r_g1) and int(r_g1["game_id"][rid]) == gid:
+                    g2_ridx[j] = rid
+                else:
+                    g_rows = global_gid_rows.get(gid)
+                    if g_rows is not None and 0 <= rid < len(g_rows):
+                        g2_ridx[j] = g_rows[rid]
 
     g2_groups = []
     if len(r_g1) and len(r_g2):
@@ -2408,20 +2467,27 @@ def read_gen_t1_t2_paired(data_dirs):
             # Group strictly by resolved global r_idx so siblings from different chunks NEVER merge!
             ord_v = valid[np.argsort(g2_ridx[valid], kind="stable")]
             r_sorted = g2_ridx[ord_v]
+            # Vectorized integrity check across ALL resolved MLG2 rows at once (exact equivalence).
+            g2_gids_ord = r_g2["game_id"][ord_v]
+            g1_gids_ord = r_g1["game_id"][r_sorted]
+            if not bool(np.all(g2_gids_ord == g1_gids_ord)):
+                bad = int(np.flatnonzero(g2_gids_ord != g1_gids_ord)[0])
+                r_idx_bad = int(r_sorted[bad])
+                raise AssertionError(
+                    f"MLG1/MLG2 game_id mismatch for r_idx={r_idx_bad}: expected {int(g1_gids_ord[bad])}, "
+                    f"got {int(g2_gids_ord[bad])}"
+                )
             splits = np.flatnonzero(np.diff(r_sorted) != 0) + 1
             starts = np.concatenate([[0], splits])
             ends = np.concatenate([splits, [len(ord_v)]])
-            for a, b_ in zip(starts, ends):
-                idx_g = ord_v[a:b_]
-                if len(idx_g) < 2:
-                    continue
-                r_idx = int(r_sorted[a])
-                expected_gid = int(r_g1["game_id"][r_idx])
-                assert bool(np.all(r_g2["game_id"][idx_g] == expected_gid)), (
-                    f"MLG1/MLG2 game_id mismatch for r_idx={r_idx}: expected {expected_gid}, "
-                    f"got {r_g2['game_id'][idx_g][:4]}"
-                )
-                g2_groups.append((r_idx, idx_g))
+            lens = ends - starts
+            r_first = r_sorted[starts]
+            slices = np.split(ord_v, splits)
+            g2_groups = [
+                (int(r_i), sl)
+                for r_i, ln, sl in zip(r_first.tolist(), lens.tolist(), slices)
+                if ln >= 2
+            ]
 
     return r_g1, n_f1, r_g2, n_f2, g2_groups
 
@@ -4360,7 +4426,10 @@ def run_split_global_rl_train(
             if args.outcome_discount
             else r_g1["outcome"].astype(np.float32)
         )
-        r_bd, n_fb = read_gen_chunks(data_dirs, "board_ebm", MLBD_MAGIC, MLBD_DTYPE)
+        # When `mlbd_weight == 0.0`, only load the newest data dir for MLBD integrity telemetry
+        # (`over_budget_mlbd_pos`, `mlbd_regime1_pos`) instead of reading millions of unused rows.
+        bd_dirs = data_dirs if mlbd_weight > 0.0 else (data_dirs[-1:] if data_dirs else [])
+        r_bd, n_fb = read_gen_chunks(bd_dirs, "board_ebm", MLBD_MAGIC, MLBD_DTYPE)
         gen_files_info = {"mlg1_files": n_f1, "mlg2_files": n_f2, "mlbd_files": n_fb}
         g_t1_min_v = int(args.t1_min_visits) if int(args.t1_min_visits) > 0 else 1
         ho_g1 = game_id_holdout_mask(r_g1["game_id"], args.holdout_every) if len(r_g1) else np.zeros(0, dtype=bool)
@@ -4374,13 +4443,34 @@ def run_split_global_rl_train(
                 else:
                     g2_groups_tr.append((r_idx, idx_g))
         ho_bd = game_id_holdout_mask(r_bd["game_id"], args.holdout_every) if len(r_bd) else np.zeros(0, dtype=bool)
-        tr_bd_idx = np.flatnonzero(~ho_bd) if len(r_bd) else np.zeros(0, dtype=np.int64)
-        ho_bd_idx = np.flatnonzero(ho_bd) if len(r_bd) else np.zeros(0, dtype=np.int64)
+        tr_bd_idx = np.flatnonzero(~ho_bd) if (mlbd_weight > 0.0 and len(r_bd)) else np.zeros(0, dtype=np.int64)
+        ho_bd_idx = np.flatnonzero(ho_bd) if (mlbd_weight > 0.0 and len(r_bd)) else np.zeros(0, dtype=np.int64)
         print(
             f"generaling joint data: mlg1={len(tr_g1_idx)}/{len(ho_g1_idx)} (tr/ho), "
             f"mlg2_groups={len(g2_groups_tr)}/{len(g2_groups_ho)}, mlbd={len(tr_bd_idx)}/{len(ho_bd_idx)}",
             flush=True,
         )
+
+    # Pre-pack `g2_groups_tr` into flat contiguous CSR arrays for fast per-step batch gathering.
+    if g2_groups_tr:
+        g2_tr_root_ids = np.array([x[0] for x in g2_groups_tr], dtype=np.int64)
+        g2_tr_lens = np.array([len(x[1]) for x in g2_groups_tr], dtype=np.int64)
+        g2_tr_starts = np.empty_like(g2_tr_lens)
+        g2_tr_starts[0] = 0
+        if len(g2_tr_lens) > 1:
+            np.cumsum(g2_tr_lens[:-1], out=g2_tr_starts[1:])
+        g2_tr_order = np.concatenate([x[1] for x in g2_groups_tr], axis=0)
+        g2_tr_cd = np.ascontiguousarray(r_g2["cand_delta"][g2_tr_order], dtype=np.float32)
+        g2_tr_q = np.ascontiguousarray(r_g2["multi_ply_q"][g2_tr_order], dtype=np.float32)
+        g2_tr_v = np.ascontiguousarray(r_g2["visits"][g2_tr_order], dtype=np.float32)
+        del g2_tr_order
+    else:
+        g2_tr_root_ids = np.zeros(0, dtype=np.int64)
+        g2_tr_starts = np.zeros(0, dtype=np.int64)
+        g2_tr_lens = np.zeros(0, dtype=np.int64)
+        g2_tr_cd = np.zeros((0, CAND_DELTA_DIM), dtype=np.float32)
+        g2_tr_q = np.zeros(0, dtype=np.float32)
+        g2_tr_v = np.zeros(0, dtype=np.float32)
 
     has_gen_data = bool(len(tr_g1_idx) or len(g2_groups_tr) or len(tr_bd_idx))
     gen_wf_min_v = int(args.energy_wf_min_visits) if int(args.energy_wf_min_visits) > 0 else 4
@@ -4790,7 +4880,10 @@ def run_split_global_rl_train(
         ho1_search_f = ho1_f[vis1_f[ho1_f] > 0] if has_fast_vis_f else ho1_f
         hoe_f_cpu = torch.arange(es_f.n, dtype=torch.int64) if es_f.n > 0 else torch.empty(0, dtype=torch.int64)
         f_r_g1, _, f_r_g2, _, f_g2_groups = read_gen_t1_t2_paired([fdir])
-        f_r_bd, _ = read_gen_chunks([fdir], "board_ebm", MLBD_MAGIC, MLBD_DTYPE)
+        if mlbd_weight > 0.0:
+            f_r_bd, _ = read_gen_chunks([fdir], "board_ebm", MLBD_MAGIC, MLBD_DTYPE)
+        else:
+            f_r_bd = np.zeros(0, dtype=MLBD_DTYPE)
         f_g_t1_min_v = int(args.t1_min_visits) if int(args.t1_min_visits) > 0 else 1
         f_ho_g1_idx = np.flatnonzero(f_r_g1["visits"] >= f_g_t1_min_v) if len(f_r_g1) else np.zeros(0, dtype=np.int64)
         if len(f_r_g1) and len(f_ho_g1_idx) == 0:
@@ -4815,7 +4908,8 @@ def run_split_global_rl_train(
     if base is not None:
         print("holdout before:", json.dumps(base), flush=True)
     fixed_base = None
-    if args.fixed_holdout_dir is not None and not args.skip_holdout_before:
+    skip_fixed_before = bool(args.skip_holdout_before or getattr(args, "skip_fixed_holdout_before", False))
+    if args.fixed_holdout_dir is not None and not skip_fixed_before:
         fixed_base = _eval_fixed_holdout()
         print("fixed_holdout before:", json.dumps(fixed_base), flush=True)
 
@@ -5217,72 +5311,82 @@ def run_split_global_rl_train(
             g1_sub = gen_batch_plan["mlg1_sub"]
             if len(tr_g1_idx) > 0 and g1_bs > 0 and g1_sub > 0:
                 l_g1_tot = None
+                n_g1_draw = min(g1_bs, len(tr_g1_idx))
                 for _ in range(g1_sub):
-                    sel = rng_np.choice(tr_g1_idx, size=min(g1_bs, len(tr_g1_idx)), replace=len(tr_g1_idx) < g1_bs)
+                    sel = tr_g1_idx[rng_np.integers(0, len(tr_g1_idx), size=n_g1_draw)]
                     sub = r_g1[sel]
-                    ts = torch.from_numpy(np.ascontiguousarray(sub["tech_slots"])).to(dev)
-                    gs = torch.from_numpy(np.ascontiguousarray(sub["gen_scal"])).to(dev)
-                    bm = torch.from_numpy(np.ascontiguousarray(sub["board_mask"])).to(dev)
-                    ph = torch.from_numpy(np.ascontiguousarray(sub["pool_h128"])).to(dev)
-                    hb = torch.from_numpy(np.ascontiguousarray(sub["hand_b"])).to(dev)
-                    sq = torch.from_numpy(np.ascontiguousarray(sub["search_q"])).to(dev)
-                    oc = torch.from_numpy(np.ascontiguousarray(r_g1_oc[sel])).to(dev)
-                    tw = torch.from_numpy(np.ascontiguousarray(sub["t1_world_v"])).to(dev)
-                    tctx = gen_bundle.techline_enc(ts, gs)
-                    zb = gen_bundle.board_sum(ph.reshape(-1, 256), hb.reshape(-1, L.SPELL_CHANNELS, L.NUM_SPELLS)).reshape(-1, B_MAX, D_EMB)
-                    zu = gen_bundle.board_agg(zb, bm)
-                    _, v_g1 = gen_bundle.gen_t1(tctx, zu, gs)
-                    l_g1 = (v_g1 - sq).pow(2).mean()
-                    if gen_tw_weight > 0.0 and bool((tw >= 0.0).any()):
-                        m_tw = tw >= 0.0
-                        l_g1 = l_g1 + gen_tw_weight * (v_g1[m_tw] - tw[m_tw]).pow(2).mean()
-                    if gen_outcome_weight > 0.0 and bool((oc >= 0.0).any()):
-                        m_oc = oc >= 0.0
-                        l_g1 = l_g1 + gen_outcome_weight * (v_g1[m_oc] - oc[m_oc]).pow(2).mean()
-                    l_g1 = gen_v_scale * l_g1
-                    act_zb = zb[bm > 0.5]
-                    l_vic = vicreg_loss(act_zb) if len(act_zb) >= 4 else (v_g1.sum() * 0.0)
-                    l_part = (l_g1 + 0.1 * l_vic) / float(g1_sub)
+                    ts = torch.from_numpy(np.ascontiguousarray(sub["tech_slots"])).to(dev, non_blocking=True)
+                    gs = torch.from_numpy(np.ascontiguousarray(sub["gen_scal"])).to(dev, non_blocking=True)
+                    bm = torch.from_numpy(np.ascontiguousarray(sub["board_mask"])).to(dev, non_blocking=True)
+                    ph = torch.from_numpy(np.ascontiguousarray(sub["pool_h128"])).to(dev, non_blocking=True)
+                    hb = torch.from_numpy(np.ascontiguousarray(sub["hand_b"])).to(dev, non_blocking=True)
+                    sq = torch.from_numpy(np.ascontiguousarray(sub["search_q"])).to(dev, non_blocking=True)
+                    oc = torch.from_numpy(np.ascontiguousarray(r_g1_oc[sel])).to(dev, non_blocking=True)
+                    tw = torch.from_numpy(np.ascontiguousarray(sub["t1_world_v"])).to(dev, non_blocking=True)
+                    with amp_ctx():
+                        tctx = gen_bundle.techline_enc(ts, gs)
+                        zb = gen_bundle.board_sum(ph.reshape(-1, 256), hb.reshape(-1, L.SPELL_CHANNELS, L.NUM_SPELLS)).reshape(-1, B_MAX, D_EMB)
+                        zu = gen_bundle.board_agg(zb, bm)
+                        _, v_g1 = gen_bundle.gen_t1(tctx, zu, gs)
+                    with L._fp32():
+                        v_g1_f = v_g1.float()
+                        l_g1 = (v_g1_f - sq).pow(2).mean()
+                        if gen_tw_weight > 0.0:
+                            m_tw = tw >= 0.0
+                            n_tw = m_tw.float().sum()
+                            l_tw = ((v_g1_f - tw).pow(2) * m_tw.float()).sum() / n_tw.clamp_min(1.0)
+                            l_g1 = l_g1 + gen_tw_weight * torch.where(n_tw > 0.0, l_tw, l_g1.new_zeros(()))
+                        if gen_outcome_weight > 0.0:
+                            m_oc = oc >= 0.0
+                            n_oc = m_oc.float().sum()
+                            l_oc = ((v_g1_f - oc).pow(2) * m_oc.float()).sum() / n_oc.clamp_min(1.0)
+                            l_g1 = l_g1 + gen_outcome_weight * torch.where(n_oc > 0.0, l_oc, l_g1.new_zeros(()))
+                        l_g1 = gen_v_scale * l_g1
+                        act_zb = zb.float()[bm > 0.5]
+                        l_vic = vicreg_loss(act_zb) if len(act_zb) >= 4 else (v_g1_f.sum() * 0.0)
+                        l_part = (l_g1 + 0.1 * l_vic) / float(g1_sub)
                     l_g1_tot = l_part if l_g1_tot is None else (l_g1_tot + l_part)
                 l_gen = l_g1_tot if l_gen is None else (l_gen + l_g1_tot)
 
             g2_bs = gen_batch_plan["mlg2_groups"]
             g2_sub = gen_batch_plan["mlg2_sub"]
-            if len(g2_groups_tr) > 0 and g2_bs > 0 and g2_sub > 0:
+            if len(g2_tr_root_ids) > 0 and g2_bs > 0 and g2_sub > 0:
                 l_g2_tot = None
-                ng_b = min(g2_bs, len(g2_groups_tr))
+                ng_b = min(g2_bs, len(g2_tr_root_ids))
                 for _ in range(g2_sub):
-                    g_sel = rng_np.choice(len(g2_groups_tr), size=ng_b, replace=False)
-                    root_ids = [g2_groups_tr[int(i)][0] for i in g_sel]
+                    g_sel = rng_np.integers(0, len(g2_tr_root_ids), size=ng_b)
+                    root_ids = g2_tr_root_ids[g_sel]
                     sub_r = r_g1[root_ids]
-                    ts_r = torch.from_numpy(np.ascontiguousarray(sub_r["tech_slots"])).to(dev)
-                    gs_r = torch.from_numpy(np.ascontiguousarray(sub_r["gen_scal"])).to(dev)
-                    bm_r = torch.from_numpy(np.ascontiguousarray(sub_r["board_mask"])).to(dev)
-                    ph_r = torch.from_numpy(np.ascontiguousarray(sub_r["pool_h128"])).to(dev)
-                    hb_r = torch.from_numpy(np.ascontiguousarray(sub_r["hand_b"])).to(dev)
-                    tctx_r = gen_bundle.techline_enc(ts_r, gs_r)
-                    zb_r = gen_bundle.board_sum(ph_r.reshape(-1, 256), hb_r.reshape(-1, L.SPELL_CHANNELS, L.NUM_SPELLS)).reshape(-1, B_MAX, D_EMB)
-                    zu_r = gen_bundle.board_agg(zb_r, bm_r)
-                    gh_r, _ = gen_bundle.gen_t1(tctx_r, zu_r, gs_r)
-                    cd_l, grp_l, q_l, v_l = [], [], [], []
-                    for loc_g, gi in enumerate(g_sel):
-                        c_idx = g2_groups_tr[int(gi)][1]
-                        sub_c = r_g2[c_idx]
-                        cd_l.append(sub_c["cand_delta"])
-                        grp_l.append(np.full(len(c_idx), loc_g, dtype=np.int64))
-                        q_l.append(sub_c["multi_ply_q"])
-                        v_l.append(sub_c["visits"])
-                    cd_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(cd_l, axis=0))).to(dev)
-                    grp_t = torch.from_numpy(np.concatenate(grp_l, axis=0)).to(dev)
-                    q_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(q_l, axis=0))).to(dev)
-                    v_t = torch.from_numpy(np.ascontiguousarray(np.concatenate(v_l, axis=0))).to(dev)
-                    eg, vg2 = gen_bundle.gen_t2(gh_r, grp_t, cd_t)
-                    l_g2_e = gen_energy_loss(
-                        eg, grp_t, q_t, v_t,
-                        var_l2=gen_e_var_l2, wf_min_visits=gen_wf_min_v, dq_margin=gen_e_dq_margin,
-                    )
-                    l_g2_v = (vg2 - q_t).pow(2).mean()
-                    l_g2 = (gen_e_weight * l_g2_e + gen_v_scale * l_g2_v) / float(g2_sub)
+                    ts_r = torch.from_numpy(np.ascontiguousarray(sub_r["tech_slots"])).to(dev, non_blocking=True)
+                    gs_r = torch.from_numpy(np.ascontiguousarray(sub_r["gen_scal"])).to(dev, non_blocking=True)
+                    bm_r = torch.from_numpy(np.ascontiguousarray(sub_r["board_mask"])).to(dev, non_blocking=True)
+                    ph_r = torch.from_numpy(np.ascontiguousarray(sub_r["pool_h128"])).to(dev, non_blocking=True)
+                    hb_r = torch.from_numpy(np.ascontiguousarray(sub_r["hand_b"])).to(dev, non_blocking=True)
+                    sel_starts = g2_tr_starts[g_sel]
+                    sel_lens = g2_tr_lens[g_sel]
+                    tot_c = int(sel_lens.sum())
+                    grp_np = np.repeat(np.arange(ng_b, dtype=np.int64), sel_lens)
+                    # Vectorized CSR expansion: flat_idx = repeat(starts, lens) + (arange(tot_c) - repeat(cumsum(lens)-lens, lens))
+                    cum_l = np.cumsum(sel_lens)
+                    base_c = cum_l - sel_lens
+                    flat_c = np.repeat(sel_starts - base_c, sel_lens) + np.arange(tot_c, dtype=np.int64)
+                    cd_t = torch.from_numpy(g2_tr_cd[flat_c]).to(dev, non_blocking=True)
+                    grp_t = torch.from_numpy(grp_np).to(dev, non_blocking=True)
+                    q_t = torch.from_numpy(g2_tr_q[flat_c]).to(dev, non_blocking=True)
+                    v_t = torch.from_numpy(g2_tr_v[flat_c]).to(dev, non_blocking=True)
+                    with amp_ctx():
+                        tctx_r = gen_bundle.techline_enc(ts_r, gs_r)
+                        zb_r = gen_bundle.board_sum(ph_r.reshape(-1, 256), hb_r.reshape(-1, L.SPELL_CHANNELS, L.NUM_SPELLS)).reshape(-1, B_MAX, D_EMB)
+                        zu_r = gen_bundle.board_agg(zb_r, bm_r)
+                        gh_r, _ = gen_bundle.gen_t1(tctx_r, zu_r, gs_r)
+                        eg, vg2 = gen_bundle.gen_t2(gh_r, grp_t, cd_t)
+                    with L._fp32():
+                        l_g2_e = gen_energy_loss(
+                            eg, grp_t, q_t, v_t,
+                            var_l2=gen_e_var_l2, wf_min_visits=gen_wf_min_v, dq_margin=gen_e_dq_margin,
+                        )
+                        l_g2_v = (vg2.float() - q_t).pow(2).mean()
+                        l_g2 = (gen_e_weight * l_g2_e + gen_v_scale * l_g2_v) / float(g2_sub)
                     l_g2_tot = l_g2 if l_g2_tot is None else (l_g2_tot + l_g2)
                 l_gen = l_g2_tot if l_gen is None else (l_gen + l_g2_tot)
 
@@ -5290,40 +5394,44 @@ def run_split_global_rl_train(
             bd_sub = gen_batch_plan["mlbd_sub"]
             if mlbd_weight > 0.0 and len(tr_bd_idx) > 0 and bd_bs > 0 and bd_sub > 0:
                 l_ebm_tot = None
+                n_bd_draw = min(bd_bs, len(tr_bd_idx))
                 for _ in range(bd_sub):
-                    sel_b = rng_np.choice(tr_bd_idx, size=min(bd_bs, len(tr_bd_idx)), replace=len(tr_bd_idx) < bd_bs)
+                    sel_b = tr_bd_idx[rng_np.integers(0, len(tr_bd_idx), size=n_bd_draw)]
                     sub_b = r_bd[sel_b]
-                    ph_b = torch.from_numpy(np.ascontiguousarray(sub_b["pool_h128"])).to(dev)
-                    hb_b = torch.from_numpy(np.ascontiguousarray(sub_b["hand_b"])).to(dev)
-                    tc_b = torch.from_numpy(np.ascontiguousarray(sub_b["tech_ctx"])).to(dev)
-                    nph_b = torch.from_numpy(np.ascontiguousarray(sub_b["next_pool_h128"])).to(dev)
-                    nhb_b = torch.from_numpy(np.ascontiguousarray(sub_b["next_hand_b"])).to(dev)
-                    reg_c = torch.from_numpy(sub_b["regime_c"].astype(np.int64)).to(dev)
-                    is_pos = torch.from_numpy(sub_b["is_pos"].astype(np.float32)).to(dev)
-                    vis_b = torch.from_numpy(sub_b["visits"].astype(np.float32)).to(dev)
-                    m_adj = torch.from_numpy(sub_b["m_b_adj"].astype(np.int64)).to(dev)
-                    inc_b = torch.from_numpy(sub_b["inc_me"].astype(np.int64)).to(dev)
-                    reb_b = torch.from_numpy(sub_b["reb_opp"].astype(np.int64)).to(dev)
-                    m_rem = torch.from_numpy(sub_b["m_eff_rem"].astype(np.float32)).to(dev).unsqueeze(-1)
-                    with torch.no_grad():
+                    ph_b = torch.from_numpy(np.ascontiguousarray(sub_b["pool_h128"])).to(dev, non_blocking=True)
+                    hb_b = torch.from_numpy(np.ascontiguousarray(sub_b["hand_b"])).to(dev, non_blocking=True)
+                    tc_b = torch.from_numpy(np.ascontiguousarray(sub_b["tech_ctx"])).to(dev, non_blocking=True)
+                    nph_b = torch.from_numpy(np.ascontiguousarray(sub_b["next_pool_h128"])).to(dev, non_blocking=True)
+                    nhb_b = torch.from_numpy(np.ascontiguousarray(sub_b["next_hand_b"])).to(dev, non_blocking=True)
+                    reg_c = torch.from_numpy(sub_b["regime_c"].astype(np.int64)).to(dev, non_blocking=True)
+                    is_pos = torch.from_numpy(sub_b["is_pos"].astype(np.float32)).to(dev, non_blocking=True)
+                    vis_b = torch.from_numpy(sub_b["visits"].astype(np.float32)).to(dev, non_blocking=True)
+                    m_adj = torch.from_numpy(sub_b["m_b_adj"].astype(np.int64)).to(dev, non_blocking=True)
+                    inc_b = torch.from_numpy(sub_b["inc_me"].astype(np.int64)).to(dev, non_blocking=True)
+                    reb_b = torch.from_numpy(sub_b["reb_opp"].astype(np.int64)).to(dev, non_blocking=True)
+                    m_rem = torch.from_numpy(sub_b["m_eff_rem"].astype(np.float32)).to(dev, non_blocking=True).unsqueeze(-1)
+                    with torch.no_grad(), amp_ctx():
                         zb_e = gen_bundle.board_sum(ph_b, hb_b)
                         zb_next_tgt = gen_bundle.board_sum(nph_b, nhb_b)
                     e_vec = torch.stack([m_adj.float() * 0.1, inc_b.float() * 0.1, reb_b.float() * 0.1], dim=-1)
                     c_oh = F.one_hot(reg_c.clamp(0, NUM_REGIMES - 1), num_classes=NUM_REGIMES).float()
-                    lf, z_next_p = gen_bundle.board_ebm(zb_e, tc_b, e_vec, c_oh)
-                    l_cdf = pareto_cdf_loss(lf, is_pos, vis_b)
-                    l_zn = z_next_loss(z_next_p, zb_next_tgt, mask=is_pos) if bool((is_pos > 0.5).any()) else (lf.sum() * 0.0)
-                    prop_m = (is_pos > 0.5) & (m_adj <= torch.floor(m_rem.squeeze(-1).clamp_min(0.0) + 1e-4).long())
-                    if bool(prop_m.any()):
-                        lc, lm, li, lr_ = gen_bundle.board_prop(zb_e[prop_m], tc_b[prop_m], m_rem[prop_m])
-                        l_prop = proposal_fkl_loss(
-                            lc, lm, li, lr_,
-                            reg_c[prop_m], m_adj[prop_m], inc_b[prop_m], reb_b[prop_m],
-                            weights=vis_b[prop_m], m_eff_rem=m_rem[prop_m],
-                        )
-                    else:
-                        l_prop = lf.sum() * 0.0
-                    l_ebm = mlbd_weight * (l_cdf + l_zn + l_prop) / float(bd_sub)
+                    with amp_ctx():
+                        lf, z_next_p = gen_bundle.board_ebm(zb_e, tc_b, e_vec, c_oh)
+                    with L._fp32():
+                        l_cdf = pareto_cdf_loss(lf.float(), is_pos, vis_b)
+                        l_zn = z_next_loss(z_next_p.float(), zb_next_tgt.float(), mask=is_pos) if bool((is_pos > 0.5).any()) else (lf.float().sum() * 0.0)
+                        prop_m = (is_pos > 0.5) & (m_adj <= torch.floor(m_rem.squeeze(-1).clamp_min(0.0) + 1e-4).long())
+                        if bool(prop_m.any()):
+                            with amp_ctx():
+                                lc, lm, li, lr_ = gen_bundle.board_prop(zb_e[prop_m], tc_b[prop_m], m_rem[prop_m])
+                            l_prop = proposal_fkl_loss(
+                                lc.float(), lm.float(), li.float(), lr_.float(),
+                                reg_c[prop_m], m_adj[prop_m], inc_b[prop_m], reb_b[prop_m],
+                                weights=vis_b[prop_m], m_eff_rem=m_rem[prop_m],
+                            )
+                        else:
+                            l_prop = lf.float().sum() * 0.0
+                        l_ebm = mlbd_weight * (l_cdf + l_zn + l_prop) / float(bd_sub)
                     l_ebm_tot = l_ebm if l_ebm_tot is None else (l_ebm_tot + l_ebm)
                 l_gen = l_ebm_tot if l_gen is None else (l_gen + l_ebm_tot)
 

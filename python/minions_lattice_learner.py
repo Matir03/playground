@@ -12195,6 +12195,7 @@ def build_arg_parser():
     ap.add_argument("--hash-holdout", action=argparse.BooleanOptionalAction, default=None, help="assign holdout membership deterministically via CRC32 of canonical board-state bytes across t2, t1, and t1e (s-era default: True)")
     ap.add_argument("--holdout-energy-max", type=int, default=None, help="cap held-out energy groups evaluated in holdout() via uniform strided subsample across gens (s-era default: 512; 0 = all)")
     ap.add_argument("--skip-holdout-before", action="store_true", help="skip the initial holdout() evaluation before training (saves ~10-25s/gen; holdout_before is recorded as null in meta.json)")
+    ap.add_argument("--skip-fixed-holdout-before", action="store_true", help="skip the initial fixed_holdout evaluation before training (redundant when CHAIN=1 since g's before == g-1's after)")
     ap.add_argument("--fixed-holdout-dir", default=None, help="frozen never-trained data dir (with t1/, t2/, optional t1e/) evaluated after training without training on it; prints 'fixed_holdout after: <json>'")
     ap.add_argument("--export-only", action="store_true", help="export --t1/--init (or random weights) to --out")
     ap.add_argument(

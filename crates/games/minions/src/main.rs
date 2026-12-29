@@ -2978,6 +2978,7 @@ fn lattice_play_with_gen_eval(
 const SELFPLAY_BATCHING_ENV_DEFAULTS: &[(&str, &str)] = &[
     ("LATTICE_PIPE_MIN", "128"),
     ("LATTICE_PIPE_CAP_US", "10000"),
+    ("LATTICE_PIPE_SINGLE_US", "1500"),
     ("LATTICE_T2_IDLE_US", "6000"),
     ("LATTICE_T2_IDLE_MIN", "96"),
     ("LATTICE_T1_GATHER_US", "10000"),

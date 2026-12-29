@@ -70,15 +70,17 @@ export RANDOM_MAP_FRAC=${RANDOM_MAP_FRAC:-1.0}
 export WATER_FRAC=${WATER_FRAC:-1.0}
 
 # Self-play concurrency (<= 16 physical cores, unlimited games/worker until TARGET_T1/GEN_SECS,
-# 3-game/worker Stage-2 pipelining = 48 concurrent games on 1 session, 16x12 = 192 rooted T2 lattices),
-# N1=400 ramp, carryover & fast Generaling-Only Aux harvest
+# empirically tuned at N1=600: 2 TRT sessions, 4-game/worker pipelining = 64 concurrent games,
+# inflight=24 [same 4.0% ratio as 16/400], 16x16 = 256 rooted T2 lattices, rooted_per_t1=2.5),
+# N1=600 ramp, carryover & fast Generaling-Only Aux harvest
 export WORKERS=${WORKERS:-16}
-export GEN_CONCURRENT=${GEN_CONCURRENT:-3}
-export LATTICE_SESSIONS=${LATTICE_SESSIONS:-1}
-export ROOTED_TASKS=${ROOTED_TASKS:-12}
-export N1=${N1:-400}
+export GEN_CONCURRENT=${GEN_CONCURRENT:-4}
+export LATTICE_SESSIONS=${LATTICE_SESSIONS:-2}
+export ROOTED_TASKS=${ROOTED_TASKS:-16}
+export ROOTED_PER_T1=${ROOTED_PER_T1:-2.5}
+export N1=${N1:-600}
 export T1_EARLY_N1=${T1_EARLY_N1:-0}
-export INFLIGHT=${INFLIGHT:-16}
+export INFLIGHT=${INFLIGHT:-24}
 export TARGET_T1=${TARGET_T1:-6000}
 export GEN_SECS=${GEN_SECS:-0}
 export T1_MIN_VISITS=${T1_MIN_VISITS:-16}
@@ -96,12 +98,14 @@ export GEN_AUX_SECS=${GEN_AUX_SECS:-180}
 export GEN_AUX_CARRYOVER_FILE=${GEN_AUX_CARRYOVER_FILE:-$D/carryover_genaux.bin}
 
 # Training hyperparameters (`--preset s-era` supplies canonical board10_spells recipe)
+# Keep ENERGY_MIN_GROUP_VISITS=300 across the N1=400->600 ramp (> decided_n1=180, < N1=400/600)
+# so prior N1=400 shards remain usable while shallow decided turns stay filtered out.
 export LEARN_PRESET=${LEARN_PRESET:-s-era}
-export ENERGY_MIN_GROUP_VISITS=${ENERGY_MIN_GROUP_VISITS:-$((N1 * 3 / 4))}
-export ENERGY_MAX_GENS=${ENERGY_MAX_GENS:-8}
-export LR=${LR:-5e-5}
-export OPT_WARM_SCHEDULE=${OPT_WARM_SCHEDULE:-constant}
-export TRUNK_LR_SCALE=${TRUNK_LR_SCALE:-0.3}
+export ENERGY_MIN_GROUP_VISITS=${ENERGY_MIN_GROUP_VISITS:-300}
+export ENERGY_MAX_GENS=${ENERGY_MAX_GENS:-6}
+export LR=${LR:-1e-4}
+export OPT_WARM_SCHEDULE=${OPT_WARM_SCHEDULE:-cosine}
+export TRUNK_LR_SCALE=${TRUNK_LR_SCALE:-0.6}
 if [ -z "${MLBD_WEIGHT:-}" ]; then
   if [ "$PLY3_EBM" = 1 ]; then
     MLBD_WEIGHT=1.0
@@ -115,26 +119,29 @@ export T1_BATCH=${T1_BATCH:-512}
 export T2_BATCH=${T2_BATCH:-512}
 export T1_ARCH=${T1_ARCH:-pos:128x10}
 export T2_ARCH=${T2_ARCH:-48x6}
-export WINDOW=${WINDOW:-16}
+export WINDOW=${WINDOW:-12}
 export MIN_WINDOW=${MIN_WINDOW:-1}
-export KEEP_DATA=${KEEP_DATA:-20}
+export KEEP_DATA=${KEEP_DATA:-16}
 export KEEP_TRT_CACHES=${KEEP_TRT_CACHES:-4}
 export CHAIN=${CHAIN:-1}
 
-# Promotion & diagnostic gates (every 4 gens: g4, g8, g12, ...)
+# Promotion & diagnostic gates (every 4 gens: combined; every 8 gens: symmetrized Gen-Only + anchor)
+# EVAL_N1 decoupled at 400 to keep Elo apples-to-apples with g160..g228 and avoid 1.5x gate tax at N1=600.
 export CHECK_EVERY=${CHECK_EVERY:-4}
-export CHECK_PAIRS=${CHECK_PAIRS:-30}
-export GEN_ONLY_PAIRS=${GEN_ONLY_PAIRS:-20}
-export EVAL_N1=${EVAL_N1:-$N1}
+export CHECK_PAIRS=${CHECK_PAIRS:-20}
+export GEN_ONLY_EVERY=${GEN_ONLY_EVERY:-8}
+export GEN_ONLY_PAIRS=${GEN_ONLY_PAIRS:-16}
+export EVAL_N1=${EVAL_N1:-400}
 export PROMOTE_SCORE=${PROMOTE_SCORE:-0.53}
 export GATE_THREADS=${GATE_THREADS:-16}
 export GATE_SESSIONS=${GATE_SESSIONS:-1}
+export GATE_INFLIGHT=${GATE_INFLIGHT:-16}
 
 # Fixed-anchor Elo gate (read-only diagnostic vs frozen anchor gen; never modifies champion/chain)
 # Updated from g80 -> g160 after g208 vs g160 measured 38-22 (0.633, +95 Elo) while stale g80 drifted non-transitively.
 export ANCHOR_GEN=${ANCHOR_GEN:-160}
 export ANCHOR_EVERY=${ANCHOR_EVERY:-8}
-export ANCHOR_PAIRS=${ANCHOR_PAIRS:-50}
+export ANCHOR_PAIRS=${ANCHOR_PAIRS:-36}
 
 # Permanent game_id-disjoint fixed_holdout
 export FIXED_HOLDOUT_DIR=${FIXED_HOLDOUT_DIR:-$D/fixed_holdout}
@@ -314,7 +321,7 @@ train_gen() {
 
   local ho_args=()
   if [ -d "$FIXED_HOLDOUT_DIR" ]; then
-    ho_args=(--fixed-holdout-dir "$FIXED_HOLDOUT_DIR")
+    ho_args=(--fixed-holdout-dir "$FIXED_HOLDOUT_DIR" --skip-fixed-holdout-before)
   fi
   local opt_args=()
   if [ -f "$prev/opt.pt" ]; then
@@ -378,7 +385,7 @@ gate_gen() {
   # shellcheck disable=SC2086
   run_oom "$BIN" lattice-match \
     --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/g$cur_champ" \
-    --pairs "$CHECK_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$INFLIGHT" \
+    --pairs "$CHECK_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
     --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
     --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
     --random-maps --water-maps \
@@ -398,7 +405,7 @@ gate_gen() {
   # Isolated Generaling-Only diagnostic gate: symmetrized across BOTH board trunks (half pairs on
   # g$cur_champ's PosNetArb/T2, half on g$cand's PosNetArb/T2) to cancel pool_h128 trunk
   # co-adaptation bias while comparing candidate gen_core (+ board_ebm) vs champion gen_core.
-  if [ "$GEN_ONLY_PAIRS" -gt 0 ]; then
+  if [ "$GEN_ONLY_PAIRS" -gt 0 ] && [ "$GEN_ONLY_EVERY" -gt 0 ] && [ $((cand % GEN_ONLY_EVERY)) = 0 ]; then
     local golog="$D/nets/g$cand.gen_only_gate.log"
     local ebm_args=()
     if [ -f "$D/nets/g$cand/board_ebm.onnx" ] && [ -f "$D/nets/g$cur_champ/board_ebm.onnx" ]; then
@@ -415,7 +422,7 @@ gate_gen() {
       --a "${VP}$D/nets/g$cur_champ" --b "${VP}$D/nets/g$cur_champ" \
       --gen-net "$D/nets/g$cand/gen_core.onnx" --gen-net-b "$D/nets/g$cur_champ/gen_core.onnx" \
       "${ebm_args[@]}" \
-      --pairs "$half_a" --n1 "$EVAL_N1" --lattice-inflight "$INFLIGHT" \
+      --pairs "$half_a" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
       --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
       --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
       --random-maps --water-maps \
@@ -432,7 +439,7 @@ gate_gen() {
         --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/g$cand" \
         --gen-net "$D/nets/g$cand/gen_core.onnx" --gen-net-b "$D/nets/g$cur_champ/gen_core.onnx" \
         "${ebm_args[@]}" \
-        --pairs "$half_b" --n1 "$EVAL_N1" --lattice-inflight "$INFLIGHT" \
+        --pairs "$half_b" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
         --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
         --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
         --random-maps --water-maps \
@@ -486,7 +493,7 @@ anchor_gate_gen() {
   # shellcheck disable=SC2086
   run_oom "$BIN" lattice-match \
     --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/g$ANCHOR_GEN" \
-    --pairs "$ANCHOR_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$INFLIGHT" \
+    --pairs "$ANCHOR_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
     --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
     --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
     --random-maps --water-maps \
@@ -567,6 +574,7 @@ while [ ! -f "$D/STOP" ]; do
         --onnx "$D/nets/g$sp" \
         --workers "$WORKERS" \
         --gen-concurrent "$GEN_CONCURRENT" --rooted-tasks "$ROOTED_TASKS" \
+        --rooted-per-t1 "$ROOTED_PER_T1" \
         --lattice-sessions "$LATTICE_SESSIONS" \
         --n1 "$N1" --inflight "$INFLIGHT" \
         --target-t1 "$TARGET_T1" --secs "$GEN_SECS" \
