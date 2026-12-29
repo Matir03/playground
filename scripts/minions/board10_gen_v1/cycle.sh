@@ -131,7 +131,8 @@ export GATE_THREADS=${GATE_THREADS:-16}
 export GATE_SESSIONS=${GATE_SESSIONS:-1}
 
 # Fixed-anchor Elo gate (read-only diagnostic vs frozen anchor gen; never modifies champion/chain)
-export ANCHOR_GEN=${ANCHOR_GEN:-80}
+# Updated from g80 -> g160 after g208 vs g160 measured 38-22 (0.633, +95 Elo) while stale g80 drifted non-transitively.
+export ANCHOR_GEN=${ANCHOR_GEN:-160}
 export ANCHOR_EVERY=${ANCHOR_EVERY:-8}
 export ANCHOR_PAIRS=${ANCHOR_PAIRS:-50}
 
@@ -394,28 +395,80 @@ gate_gen() {
     echo "  held champion g$cur_champ (g$cand score=${score:-n/a} < $PROMOTE_SCORE)"
   fi
 
-  # Isolated Generaling-Only diagnostic gate: unconfounded shared champion board net (both sides use
-  # identical PosNetArb/T2 so pool_h128 stays aligned as the trunk trains), comparing candidate
-  # gen_core (+ board_ebm when present) against champion gen_core (+ board_ebm).
+  # Isolated Generaling-Only diagnostic gate: symmetrized across BOTH board trunks (half pairs on
+  # g$cur_champ's PosNetArb/T2, half on g$cand's PosNetArb/T2) to cancel pool_h128 trunk
+  # co-adaptation bias while comparing candidate gen_core (+ board_ebm) vs champion gen_core.
   if [ "$GEN_ONLY_PAIRS" -gt 0 ]; then
     local golog="$D/nets/g$cand.gen_only_gate.log"
     local ebm_args=()
     if [ -f "$D/nets/g$cand/board_ebm.onnx" ] && [ -f "$D/nets/g$cur_champ/board_ebm.onnx" ]; then
       ebm_args=(--ebm-net "$D/nets/g$cand/board_ebm.onnx" --ebm-net-b "$D/nets/g$cur_champ/board_ebm.onnx")
     fi
-    echo "=== g$cand: isolated Generaling-Only gate vs g$cur_champ (shared board net g$cur_champ, $GEN_ONLY_PAIRS pairs) ($(date +%T))"
+    local half_a=$(( (GEN_ONLY_PAIRS + 1) / 2 ))
+    local half_b=$(( GEN_ONLY_PAIRS - half_a ))
+    echo "=== g$cand: isolated Generaling-Only gate vs g$cur_champ (symmetrized trunks: $half_a pairs on g$cur_champ + $half_b pairs on g$cand) ($(date +%T))"
+    : > "$golog"
+    local golog_a="$D/nets/g$cand.gen_only_gate.champ_trunk.log"
+    local golog_b="$D/nets/g$cand.gen_only_gate.cand_trunk.log"
     # shellcheck disable=SC2086
     run_oom "$BIN" lattice-match \
       --a "${VP}$D/nets/g$cur_champ" --b "${VP}$D/nets/g$cur_champ" \
       --gen-net "$D/nets/g$cand/gen_core.onnx" --gen-net-b "$D/nets/g$cur_champ/gen_core.onnx" \
       "${ebm_args[@]}" \
-      --pairs "$GEN_ONLY_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$INFLIGHT" \
+      --pairs "$half_a" --n1 "$EVAL_N1" --lattice-inflight "$INFLIGHT" \
       --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
       --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
       --random-maps --water-maps \
       --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
       --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
-      --seed $((45000 + cand)) > "$golog" 2>&1 || true
+      --seed $((45000 + cand)) > "$golog_a" 2>&1 || true
+    {
+      echo "[trunk=g$cur_champ ($half_a pairs)]"
+      cat "$golog_a"
+    } >> "$golog"
+    if [ "$half_b" -gt 0 ]; then
+      # shellcheck disable=SC2086
+      run_oom "$BIN" lattice-match \
+        --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/g$cand" \
+        --gen-net "$D/nets/g$cand/gen_core.onnx" --gen-net-b "$D/nets/g$cur_champ/gen_core.onnx" \
+        "${ebm_args[@]}" \
+        --pairs "$half_b" --n1 "$EVAL_N1" --lattice-inflight "$INFLIGHT" \
+        --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
+        --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
+        --random-maps --water-maps \
+        --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
+        --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
+        --seed $((47000 + cand)) > "$golog_b" 2>&1 || true
+      {
+        echo "[trunk=g$cand ($half_b pairs)]"
+        cat "$golog_b"
+      } >> "$golog"
+    fi
+    "$PY" - "$golog_a" "$golog_b" "$half_b" >> "$golog" <<'EOF'
+import math, re, sys
+pat = re.compile(r"A score [\d.]+ \+- [\d.]+ over (\d+) games \(A wins (\d+), B wins (\d+), draws (\d+), cap_hits (\d+), boards (\d+), turns (\d+)\) in ([\d.]+)s")
+files = [sys.argv[1]] + ([sys.argv[2]] if int(sys.argv[3]) > 0 else [])
+tot_g = aw = bw = dr = caps = turns = 0
+secs = 0.0
+boards = 1
+ok = 0
+for fp in files:
+    try:
+        txt = open(fp, "rb").read().decode("utf-8", errors="replace")
+    except OSError:
+        continue
+    m = pat.search(txt)
+    if m:
+        ok += 1
+        tot_g += int(m.group(1)); aw += int(m.group(2)); bw += int(m.group(3))
+        dr += int(m.group(4)); caps += int(m.group(5)); boards = int(m.group(6))
+        turns += int(m.group(7)); secs += float(m.group(8))
+if ok == len(files) and tot_g > 0:
+    sc = (aw + 0.5 * dr) / tot_g
+    se = math.sqrt(sc * (1.0 - sc) / tot_g)
+    print(f"SYMMETRIZED A score {sc:.3f} +- {se:.3f} over {tot_g} games (A wins {aw}, B wins {bw}, draws {dr}, cap_hits {caps}, boards {boards}, turns {turns}) in {secs:.1f}s")
+EOF
+    rm -f "$golog_a" "$golog_b"
     sed 's/^/  /' "$golog"
   fi
 

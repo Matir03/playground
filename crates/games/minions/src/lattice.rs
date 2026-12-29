@@ -14174,21 +14174,21 @@ impl Lattice {
             return Vec::new();
         }
         self.ensure_state(n);
-        // Restore any evicted materialized dead partial kid while `n.kids` is still intact, so
-        // if full `prepare(n)` shrinks/drops that kid, neither the dropped node nor any evicted
-        // descendant chain can ever lose its rebuild parent (`#850/#851`).
-        let dead_evicted: Vec<u32> = self.nodes[n as usize]
+        // Restore any evicted materialized partial kid (dead OR live) while `n.kids` is still
+        // intact, so if full `prepare(n)` shrinks/drops that kid (e.g. refuted dead branch,
+        // newly learned nogood, or `finish_moves_fail` cap), neither the dropped node nor any
+        // evicted descendant chain can ever lose its rebuild parent (`#850/#851`, g192 panic).
+        let evicted_kids: Vec<u32> = self.nodes[n as usize]
             .kids
             .iter()
             .filter_map(|k| {
                 (k.node != NONE
                     && k.node != self.dead_stub
-                    && (k.dead || self.nodes[k.node as usize].kind == Kind::Dead)
                     && self.nodes[k.node as usize].st.is_none())
                 .then_some(k.node)
             })
             .collect();
-        for cid in dead_evicted {
+        for cid in evicted_kids {
             self.ensure_state(cid);
         }
         let nd = &self.nodes[n as usize];
@@ -14235,10 +14235,11 @@ impl Lattice {
                     }
                 }
             } else {
-                debug_assert!(
-                    odead || child_id == NONE || self.nodes[child_id as usize].kind == Kind::Dead,
-                    "live partial kid ({ov}, {oc}) missing after full prepare of node {n}"
-                );
+                // A previously materialized partial kid (dead or live, e.g. newly refuted by
+                // nogood learning or dropped under a `finish_moves_fail` cap) is absent from
+                // the full `prepare` kid list. Because `snapshot_partial_kids` restored every
+                // evicted partial kid before `prepare`, the cleanup loop below will strip the
+                // stale parent edge and pin `child_id`'s live state so descendants still rebuild.
             }
             if child_id != NONE
                 && child_id != self.dead_stub
@@ -53860,7 +53861,7 @@ mod wave20_rooted_reach_tests {
         );
 
         // --- Case 3: In-range shrink with a second valid parent `(p2, k2)` preserved ---
-        let mut lat3 = Lattice::new_unpooled(start).unwrap();
+        let mut lat3 = Lattice::new_unpooled(start.clone()).unwrap();
         assert!(lat3.prepare(0).unwrap());
         let c_shared = lat3.child(0, 0).unwrap();
         let p2 = lat3.child(0, 1).unwrap();
@@ -53880,6 +53881,38 @@ mod wave20_rooted_reach_tests {
             &[fake_p2_edge],
             "stale (0, 0) must be stripped while valid second parent (p2, 0) remains"
         );
+
+        // --- Case 4: Live evicted partial kid + evicted descendant dropped by full prepare ---
+        let mut lat4 = Lattice::new_unpooled(start).unwrap();
+        assert!(lat4.prepare(0).unwrap());
+        assert!(lat4.nodes[0].kids.len() >= 2, "need >=2 kids at root");
+        let c_live = lat4.child(0, 1).unwrap();
+        assert!(lat4.prepare(c_live).unwrap());
+        assert!(!lat4.nodes[c_live as usize].kids.is_empty());
+        let d_live = lat4.child(c_live, 0).unwrap();
+        let orig_c_live_key = lat4.nodes[c_live as usize].key;
+        let orig_d_live_key = lat4.nodes[d_live as usize].key;
+        // Keep `c_live` and `d_live` LIVE (not marked dead), then evict both.
+        assert!(!lat4.nodes[0].kids[1].dead);
+        assert_ne!(lat4.nodes[c_live as usize].kind, Kind::Dead);
+        assert!(lat4.evict_state(d_live));
+        assert!(lat4.evict_state(c_live));
+        assert_eq!(lat4.evicted, 2);
+
+        let old_kids4 = lat4.snapshot_partial_kids(0);
+        let kept_kid4 = lat4.nodes[0].kids[0];
+        lat4.nodes[0].kids = ArenaVec::from_iter(&mut lat4.arena, [kept_kid4]);
+        let _ = lat4.merge_partial_kids(0, &old_kids4);
+        assert!(lat4.nodes[c_live as usize].parents.is_empty());
+        assert!(
+            lat4.nodes[c_live as usize].pinned() && lat4.nodes[c_live as usize].has_state(),
+            "dropped live partial kid must be restored and pinned so evicted descendant rebuilds"
+        );
+        lat4.restore_states();
+        assert_eq!(lat4.evicted, 0);
+        assert!(lat4.nodes[d_live as usize].has_state());
+        assert_eq!(lat4.nodes[c_live as usize].key, orig_c_live_key);
+        assert_eq!(lat4.nodes[d_live as usize].key, orig_d_live_key);
     }
 
     /// Wave-25 regression test (`#866` Request 1): verify that on a board where combat spells

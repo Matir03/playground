@@ -4239,10 +4239,13 @@ pub fn play_generaling_match(
         }
         Ok(())
     })?;
-    let pair_starts: Vec<(MatchState, u64, u32)> = pair_starts_raw
+    let mut pair_starts: Vec<(MatchState, u64, u32)> = pair_starts_raw
         .into_iter()
         .map(|m| m.into_inner().unwrap().expect("pair start initialized"))
         .collect();
+    // Dispatch longest (`p2w=3`, then `p2w=2`, then `p2w=1`) pairs first so multi-point games
+    // never land at the tail of the match and leave 15/16 threads idle waiting on 1 straggler.
+    pair_starts.sort_by(|x, y| y.2.cmp(&x.2));
 
     // Phase 2: Schedule `2 * pairs` individual game tasks across `cfg.threads.min(2 * pairs)`.
     let threads = cfg.threads.max(1).min(total_games);
