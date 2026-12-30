@@ -551,7 +551,8 @@ gate_gen() {
 }
 
 anchor_gate_gen() {
-  local cand=$1 target_name="g$cand" anchor_name
+  local cand=$1
+  local target_name="g$cand" anchor_name
   anchor_name=$(net_name "${ANCHOR_GEN:-}")
   if [ -z "${ANCHOR_GEN:-}" ] || [ ! -f "$D/nets/$anchor_name/lattice.json" ]; then
     echo "=== g$cand: skipping fixed-anchor gate (anchor ${anchor_name:-unset} not found)"
