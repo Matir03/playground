@@ -125,14 +125,17 @@ export KEEP_DATA=${KEEP_DATA:-16}
 export KEEP_TRT_CACHES=${KEEP_TRT_CACHES:-4}
 export CHAIN=${CHAIN:-1}
 
-# Promotion & diagnostic gates (every 4 gens: combined; every 8 gens: symmetrized Gen-Only + anchor)
-# EVAL_N1 decoupled at 400 to keep Elo apples-to-apples with g160..g228 and avoid 1.5x gate tax at N1=600.
+# Promotion & diagnostic gates (every 4 gens: two-track Board-Only + Gen-Only cross-stitch promotion;
+# every 8 gens: fixed-anchor gate vs g160).
+# EVAL_N1 decoupled at 400 to keep Elo apples-to-apples with g160..g240 and avoid 1.5x gate tax at N1=600.
+export TWO_TRACK_GATES=${TWO_TRACK_GATES:-1}
 export CHECK_EVERY=${CHECK_EVERY:-4}
 export CHECK_PAIRS=${CHECK_PAIRS:-20}
-export GEN_ONLY_EVERY=${GEN_ONLY_EVERY:-8}
-export GEN_ONLY_PAIRS=${GEN_ONLY_PAIRS:-16}
+export GEN_ONLY_EVERY=${GEN_ONLY_EVERY:-4}
+export GEN_ONLY_PAIRS=${GEN_ONLY_PAIRS:-20}
 export EVAL_N1=${EVAL_N1:-400}
 export PROMOTE_SCORE=${PROMOTE_SCORE:-0.53}
+export REGRESS_SNAP_SCORE=${REGRESS_SNAP_SCORE:-0.45}
 export GATE_THREADS=${GATE_THREADS:-16}
 export GATE_SESSIONS=${GATE_SESSIONS:-1}
 export GATE_INFLIGHT=${GATE_INFLIGHT:-16}
@@ -234,16 +237,30 @@ if ! is_gen_net "$D/nets/g0"; then
   exit 1
 fi
 
-champ() { cat "$D/champion" 2>/dev/null || echo 0; }
+# Normalize checkpoint ref: bare integer "232" -> "g232"; named ref "g240_stitch" -> "g240_stitch".
+net_name() {
+  local raw="${1:-0}"
+  if [[ "$raw" =~ ^[0-9]+$ ]]; then
+    echo "g$raw"
+  else
+    echo "$raw"
+  fi
+}
+
+champ() { net_name "$(cat "$D/champion" 2>/dev/null || echo 0)"; }
+champ_board() { net_name "$(cat "$D/champion_board" 2>/dev/null || champ)"; }
+champ_gen() { net_name "$(cat "$D/champion_gen" 2>/dev/null || champ)"; }
 base() {
   if [ "$CHAIN" = 1 ] && [ -f "$D/chain" ]; then
-    cat "$D/chain"
+    net_name "$(cat "$D/chain")"
   else
     champ
   fi
 }
 
-[ -f "$D/champion" ] || echo 0 > "$D/champion"
+[ -f "$D/champion" ] || echo g0 > "$D/champion"
+[ -f "$D/champion_board" ] || champ > "$D/champion_board"
+[ -f "$D/champion_gen" ] || champ > "$D/champion_gen"
 if [ "$CHAIN" = 1 ] && [ ! -f "$D/chain" ]; then
   champ > "$D/chain"
 fi
@@ -260,8 +277,11 @@ if [ -z "${START:-}" ]; then
     fi
   done
   b_init=$(base)
-  if [[ "$b_init" =~ ^[0-9]+$ ]] && [ -f "$D/nets/g$b_init/meta.json" ] && [ $((b_init + 1)) -gt "$START" ]; then
-    START=$((b_init + 1))
+  if [[ "$b_init" =~ ^g([0-9]+)$ ]]; then
+    b_num="${BASH_REMATCH[1]}"
+    if [ -f "$D/nets/$b_init/meta.json" ] && [ $((b_num + 1)) -gt "$START" ]; then
+      START=$((b_num + 1))
+    fi
   fi
 fi
 gen=$START
@@ -281,20 +301,29 @@ fi
 
 prune_trt_caches() {
   local cur=$1 keep=${KEEP_TRT_CACHES:-4}
-  local c_champ c_chain old
+  local c_champ c_board c_gen c_chain c_anchor item old_num
   c_champ=$(champ)
-  c_chain=$(cat "$D/chain" 2>/dev/null || true)
-  for old in $(ls "$D/nets" 2>/dev/null | sed -n 's/^g\([0-9]*\)$/\1/p' | sort -n); do
-    [ "$old" -le $((cur - keep)) ] || continue
-    [ "$old" = "$c_champ" ] && continue
-    [ -n "$c_chain" ] && [ "$old" = "$c_chain" ] && continue
-    [ -n "${ANCHOR_GEN:-}" ] && [ "$old" = "$ANCHOR_GEN" ] && continue
-    rm -rf "$D/nets/g$old/"*.trt_cache
+  c_board=$(champ_board)
+  c_gen=$(champ_gen)
+  c_chain=$(base)
+  c_anchor=""
+  [ -n "${ANCHOR_GEN:-}" ] && c_anchor=$(net_name "$ANCHOR_GEN")
+  for item in $(ls "$D/nets" 2>/dev/null | sed -n 's/^\(g[0-9]*\(_stitch\)\{0,1\}\)$/\1/p'); do
+    old_num=$(echo "$item" | sed -n 's/^g\([0-9]*\).*/\1/p')
+    [ -n "$old_num" ] && [ "$old_num" -le $((cur - keep)) ] || continue
+    [ "$item" = "$c_champ" ] && continue
+    [ "$item" = "$c_board" ] && continue
+    [ "$item" = "$c_gen" ] && continue
+    [ "$item" = "$c_chain" ] && continue
+    [ -n "$c_anchor" ] && [ "$item" = "$c_anchor" ] && continue
+    rm -rf "$D/nets/$item/"*.trt_cache
   done
 }
 
 train_gen() {
-  local g=$1 data="" have=0 w try prev="$D/nets/g$(base)"
+  local g=$1 data="" have=0 w try prev_name prev
+  prev_name=$(base)
+  prev="$D/nets/$prev_name"
   for w in $(seq $((g - WINDOW + 1)) "$g"); do
     [ "$w" -lt 1 ] && continue
     [ -f "$D/data/g$w/DONE" ] || continue
@@ -305,7 +334,7 @@ train_gen() {
     fi
   done
   if [ "$have" -lt "$MIN_WINDOW" ]; then
-    echo "=== g$g: $have of $MIN_WINDOW generations available; copying g$(base)"
+    echo "=== g$g: $have of $MIN_WINDOW generations available; copying $prev_name"
     rm -rf "$D/nets/g$g"
     mkdir -p "$D/nets/g$g"
     for item in "$prev"/*; do
@@ -372,19 +401,135 @@ train_gen() {
   fi
   rm -rf "$D/nets/g$g"
   mv "$D/nets/g$g.tmp" "$D/nets/g$g"
-  [ "$CHAIN" = 1 ] && echo "$g" > "$D/chain"
+  [ "$CHAIN" = 1 ] && echo "g$g" > "$D/chain"
   (grep -E '^(learner preset:|split-global RL config:|\[opt-init\]|\[fixed_holdout\]|gen_batches|energy_batch:|swa |t2:|holdout|fixed_holdout|gen_|grad_norm:)' "$D/nets/g$g.train.log" || true) | sed 's/^/  /'
   return 0
 }
 
+score_ge() {
+  [ -n "${1:-}" ] && awk -v s="$1" -v thr="$2" 'BEGIN { exit !(s + 0 >= thr + 0) }'
+}
+
+score_lt() {
+  [ -n "${1:-}" ] && awk -v s="$1" -v thr="$2" 'BEGIN { exit !(s + 0 < thr + 0) }'
+}
+
 gate_gen() {
-  local cand=$1 cur_champ
+  local cand=$1 cur_champ cur_board cur_gen
   cur_champ=$(champ)
-  echo "=== g$cand: combined promotion gate vs champion g$cur_champ ($CHECK_PAIRS pairs, N1=$EVAL_N1, threads=$GATE_THREADS, sessions=$GATE_SESSIONS, boards=$NUM_BOARDS) ($(date +%T))"
+  cur_board=$(champ_board)
+  cur_gen=$(champ_gen)
+
+  if [ "$TWO_TRACK_GATES" = 1 ]; then
+    # Track 1: Board-Only Gate (cand board + cur_champ gen vs cur_champ board + cur_champ gen)
+    local blog="$D/nets/g$cand.board_gate.log"
+    local ebm_same=()
+    if [ -f "$D/nets/$cur_champ/board_ebm.onnx" ]; then
+      ebm_same=(--ebm-net "$D/nets/$cur_champ/board_ebm.onnx" --ebm-net-b "$D/nets/$cur_champ/board_ebm.onnx")
+    fi
+    echo "=== g$cand: [Track 1/Board] gate vs $cur_champ (board=$cur_board, shared gen=$cur_gen, $CHECK_PAIRS pairs, N1=$EVAL_N1) ($(date +%T))"
+    # shellcheck disable=SC2086
+    run_oom "$BIN" lattice-match \
+      --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/$cur_champ" \
+      --gen-net "$D/nets/$cur_champ/gen_core.onnx" --gen-net-b "$D/nets/$cur_champ/gen_core.onnx" \
+      "${ebm_same[@]}" \
+      --pairs "$CHECK_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
+      --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
+      --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
+      --random-maps --water-maps \
+      --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
+      --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
+      --seed $((40000 + cand)) > "$blog" 2>&1 || return 1
+    sed 's/^/  /' "$blog"
+    local b_score b_prom=0 win_board="$cur_champ" new_board="$cur_board"
+    b_score=$(grep -E '^A score ' "$blog" | tail -1 | awk '{print $3}')
+    if score_ge "$b_score" "$PROMOTE_SCORE"; then
+      b_prom=1
+      win_board="g$cand"
+      new_board="g$cand"
+      echo "  [Track 1/Board] PROMOTED g$cand board (score=$b_score >= $PROMOTE_SCORE)"
+    else
+      echo "  [Track 1/Board] held $cur_board board (g$cand score=${b_score:-n/a} < $PROMOTE_SCORE)"
+    fi
+
+    # Track 2: Generaling-Only Gate on winning board (win_board + cand gen vs win_board + cur_champ gen)
+    local golog="$D/nets/g$cand.gen_only_gate.log"
+    local ebm_diff=()
+    if [ -f "$D/nets/g$cand/board_ebm.onnx" ] && [ -f "$D/nets/$cur_champ/board_ebm.onnx" ]; then
+      ebm_diff=(--ebm-net "$D/nets/g$cand/board_ebm.onnx" --ebm-net-b "$D/nets/$cur_champ/board_ebm.onnx")
+    fi
+    local g_score="" g_prom=0 new_gen="$cur_gen"
+    if [ "$GEN_ONLY_PAIRS" -gt 0 ]; then
+      echo "=== g$cand: [Track 2/Gen] gate vs $cur_gen on board=$win_board ($GEN_ONLY_PAIRS pairs, N1=$EVAL_N1) ($(date +%T))"
+      # shellcheck disable=SC2086
+      run_oom "$BIN" lattice-match \
+        --a "${VP}$D/nets/$win_board" --b "${VP}$D/nets/$win_board" \
+        --gen-net "$D/nets/g$cand/gen_core.onnx" --gen-net-b "$D/nets/$cur_champ/gen_core.onnx" \
+        "${ebm_diff[@]}" \
+        --pairs "$GEN_ONLY_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
+        --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
+        --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
+        --random-maps --water-maps \
+        --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
+        --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
+        --seed $((45000 + cand)) > "$golog" 2>&1 || return 1
+      sed 's/^/  /' "$golog"
+      g_score=$(grep -E '^A score ' "$golog" | tail -1 | awk '{print $3}')
+      if score_ge "$g_score" "$PROMOTE_SCORE"; then
+        g_prom=1
+        new_gen="g$cand"
+        echo "  [Track 2/Gen] PROMOTED g$cand gen (score=$g_score >= $PROMOTE_SCORE)"
+      else
+        echo "  [Track 2/Gen] held $cur_gen gen (g$cand score=${g_score:-n/a} < $PROMOTE_SCORE)"
+      fi
+    fi
+
+    # Apply independent track promotions & cross-stitch whenever exactly one track wins
+    if [ "$b_prom" = 1 ] && [ "$g_prom" = 1 ]; then
+      echo "g$cand" > "$D/champion_board"
+      echo "g$cand" > "$D/champion_gen"
+      echo "g$cand" > "$D/champion"
+      [ "$CHAIN" = 1 ] && echo "g$cand" > "$D/chain"
+      echo 0 > "$D/stale_gates"
+      echo "  [Two-Track] BOTH tracks promoted -> champion=g$cand (board=g$cand, gen=g$cand)"
+    elif [ "$b_prom" = 1 ] || [ "$g_prom" = 1 ]; then
+      local stitch_name="g${cand}_stitch"
+      echo "  [Two-Track] CROSS-STITCHING $stitch_name <= board=$new_board + gen=$new_gen"
+      if "$PY" python/stitch_generaling_ckpt.py \
+           --board "$D/nets/$new_board" \
+           --gen "$D/nets/$new_gen" \
+           --out "$D/nets/$stitch_name" && is_gen_net "$D/nets/$stitch_name"; then
+        echo "$new_board" > "$D/champion_board"
+        echo "$new_gen" > "$D/champion_gen"
+        echo "$stitch_name" > "$D/champion"
+        [ "$CHAIN" = 1 ] && echo "$stitch_name" > "$D/chain"
+        echo 0 > "$D/stale_gates"
+        echo "  [Two-Track] PROMOTED $stitch_name & re-chained -> chain=$stitch_name (board=$new_board, gen=$new_gen)"
+      else
+        echo "  ERROR: cross-stitch failed for $stitch_name; holding champion=$cur_champ" >&2
+        return 1
+      fi
+    else
+      local stale
+      stale=$(( $(cat "$D/stale_gates" 2>/dev/null || echo 0) + 1 ))
+      if [ "$CHAIN" = 1 ] && { [ "$stale" -ge 2 ] || score_lt "$b_score" "$REGRESS_SNAP_SCORE" || score_lt "$g_score" "$REGRESS_SNAP_SCORE"; }; then
+        echo "$cur_champ" > "$D/chain"
+        echo 0 > "$D/stale_gates"
+        echo "  [Two-Track] neither track promoted (b=${b_score:-n/a}, g=${g_score:-n/a}, stale=$stale) -> snapped chain back to $cur_champ"
+      else
+        echo "$stale" > "$D/stale_gates"
+        echo "  [Two-Track] held champion=$cur_champ (board=$cur_board, gen=$cur_gen; stale=$stale)"
+      fi
+    fi
+    return 0
+  fi
+
+  # Legacy monolithic combined gate (TWO_TRACK_GATES=0)
+  echo "=== g$cand: combined promotion gate vs champion $cur_champ ($CHECK_PAIRS pairs, N1=$EVAL_N1, threads=$GATE_THREADS, sessions=$GATE_SESSIONS, boards=$NUM_BOARDS) ($(date +%T))"
   local log="$D/nets/g$cand.gate.log"
   # shellcheck disable=SC2086
   run_oom "$BIN" lattice-match \
-    --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/g$cur_champ" \
+    --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/$cur_champ" \
     --pairs "$CHECK_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
     --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
     --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
@@ -395,104 +540,32 @@ gate_gen() {
   sed 's/^/  /' "$log"
   local score
   score=$(grep -E '^A score ' "$log" | tail -1 | awk '{print $3}')
-  if [ -n "$score" ] && awk -v s="$score" -v thr="$PROMOTE_SCORE" 'BEGIN { exit !(s + 0 >= thr + 0) }'; then
-    echo "$cand" > "$D/champion"
+  if score_ge "$score" "$PROMOTE_SCORE"; then
+    echo "g$cand" > "$D/champion"
+    echo "g$cand" > "$D/champion_board"
+    echo "g$cand" > "$D/champion_gen"
     echo "  PROMOTED g$cand as new champion (score=$score >= $PROMOTE_SCORE)"
   else
-    echo "  held champion g$cur_champ (g$cand score=${score:-n/a} < $PROMOTE_SCORE)"
+    echo "  held champion $cur_champ (g$cand score=${score:-n/a} < $PROMOTE_SCORE)"
   fi
-
-  # Isolated Generaling-Only diagnostic gate: symmetrized across BOTH board trunks (half pairs on
-  # g$cur_champ's PosNetArb/T2, half on g$cand's PosNetArb/T2) to cancel pool_h128 trunk
-  # co-adaptation bias while comparing candidate gen_core (+ board_ebm) vs champion gen_core.
-  if [ "$GEN_ONLY_PAIRS" -gt 0 ] && [ "$GEN_ONLY_EVERY" -gt 0 ] && [ $((cand % GEN_ONLY_EVERY)) = 0 ]; then
-    local golog="$D/nets/g$cand.gen_only_gate.log"
-    local ebm_args=()
-    if [ -f "$D/nets/g$cand/board_ebm.onnx" ] && [ -f "$D/nets/g$cur_champ/board_ebm.onnx" ]; then
-      ebm_args=(--ebm-net "$D/nets/g$cand/board_ebm.onnx" --ebm-net-b "$D/nets/g$cur_champ/board_ebm.onnx")
-    fi
-    local half_a=$(( (GEN_ONLY_PAIRS + 1) / 2 ))
-    local half_b=$(( GEN_ONLY_PAIRS - half_a ))
-    echo "=== g$cand: isolated Generaling-Only gate vs g$cur_champ (symmetrized trunks: $half_a pairs on g$cur_champ + $half_b pairs on g$cand) ($(date +%T))"
-    : > "$golog"
-    local golog_a="$D/nets/g$cand.gen_only_gate.champ_trunk.log"
-    local golog_b="$D/nets/g$cand.gen_only_gate.cand_trunk.log"
-    # shellcheck disable=SC2086
-    run_oom "$BIN" lattice-match \
-      --a "${VP}$D/nets/g$cur_champ" --b "${VP}$D/nets/g$cur_champ" \
-      --gen-net "$D/nets/g$cand/gen_core.onnx" --gen-net-b "$D/nets/g$cur_champ/gen_core.onnx" \
-      "${ebm_args[@]}" \
-      --pairs "$half_a" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
-      --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
-      --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
-      --random-maps --water-maps \
-      --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
-      --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
-      --seed $((45000 + cand)) > "$golog_a" 2>&1 || true
-    {
-      echo "[trunk=g$cur_champ ($half_a pairs)]"
-      cat "$golog_a"
-    } >> "$golog"
-    if [ "$half_b" -gt 0 ]; then
-      # shellcheck disable=SC2086
-      run_oom "$BIN" lattice-match \
-        --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/g$cand" \
-        --gen-net "$D/nets/g$cand/gen_core.onnx" --gen-net-b "$D/nets/g$cur_champ/gen_core.onnx" \
-        "${ebm_args[@]}" \
-        --pairs "$half_b" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
-        --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
-        --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
-        --random-maps --water-maps \
-        --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
-        --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
-        --seed $((47000 + cand)) > "$golog_b" 2>&1 || true
-      {
-        echo "[trunk=g$cand ($half_b pairs)]"
-        cat "$golog_b"
-      } >> "$golog"
-    fi
-    "$PY" - "$golog_a" "$golog_b" "$half_b" >> "$golog" <<'EOF'
-import math, re, sys
-pat = re.compile(r"A score [\d.]+ \+- [\d.]+ over (\d+) games \(A wins (\d+), B wins (\d+), draws (\d+), cap_hits (\d+), boards (\d+), turns (\d+)\) in ([\d.]+)s")
-files = [sys.argv[1]] + ([sys.argv[2]] if int(sys.argv[3]) > 0 else [])
-tot_g = aw = bw = dr = caps = turns = 0
-secs = 0.0
-boards = 1
-ok = 0
-for fp in files:
-    try:
-        txt = open(fp, "rb").read().decode("utf-8", errors="replace")
-    except OSError:
-        continue
-    m = pat.search(txt)
-    if m:
-        ok += 1
-        tot_g += int(m.group(1)); aw += int(m.group(2)); bw += int(m.group(3))
-        dr += int(m.group(4)); caps += int(m.group(5)); boards = int(m.group(6))
-        turns += int(m.group(7)); secs += float(m.group(8))
-if ok == len(files) and tot_g > 0:
-    sc = (aw + 0.5 * dr) / tot_g
-    se = math.sqrt(sc * (1.0 - sc) / tot_g)
-    print(f"SYMMETRIZED A score {sc:.3f} +- {se:.3f} over {tot_g} games (A wins {aw}, B wins {bw}, draws {dr}, cap_hits {caps}, boards {boards}, turns {turns}) in {secs:.1f}s")
-EOF
-    rm -f "$golog_a" "$golog_b"
-    sed 's/^/  /' "$golog"
-  fi
-
 }
 
 anchor_gate_gen() {
-  local cand=$1
-  if [ -z "${ANCHOR_GEN:-}" ] || [ ! -f "$D/nets/g$ANCHOR_GEN/lattice.json" ]; then
-    echo "=== g$cand: skipping fixed-anchor gate (anchor g${ANCHOR_GEN:-unset} not found)"
+  local cand=$1 target_name="g$cand" anchor_name
+  anchor_name=$(net_name "${ANCHOR_GEN:-}")
+  if [ -z "${ANCHOR_GEN:-}" ] || [ ! -f "$D/nets/$anchor_name/lattice.json" ]; then
+    echo "=== g$cand: skipping fixed-anchor gate (anchor ${anchor_name:-unset} not found)"
     return 0
   fi
-  echo "=== g$cand: read-only fixed-anchor gate vs g$ANCHOR_GEN ($ANCHOR_PAIRS pairs, N1=$EVAL_N1, threads=$GATE_THREADS, sessions=$GATE_SESSIONS, boards=$NUM_BOARDS) ($(date +%T))"
-  local alog="$D/nets/g$cand.anchor_g${ANCHOR_GEN}.log"
+  if [ -f "$D/nets/g${cand}_stitch/lattice.json" ] && [ "$(champ)" = "g${cand}_stitch" ]; then
+    target_name="g${cand}_stitch"
+  fi
+  echo "=== $target_name: read-only fixed-anchor gate vs $anchor_name ($ANCHOR_PAIRS pairs, N1=$EVAL_N1, threads=$GATE_THREADS, sessions=$GATE_SESSIONS, boards=$NUM_BOARDS) ($(date +%T))"
+  local alog="$D/nets/${target_name}.anchor_${anchor_name}.log"
   # Read-only anchor diagnostic: NEVER modifies $D/champion or $D/chain!
   # shellcheck disable=SC2086
   run_oom "$BIN" lattice-match \
-    --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/g$ANCHOR_GEN" \
+    --a "${VP}$D/nets/$target_name" --b "${VP}$D/nets/$anchor_name" \
     --pairs "$ANCHOR_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
     --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
     --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
@@ -503,7 +576,7 @@ anchor_gate_gen() {
   sed 's/^/  /' "$alog"
 }
 
-echo "=== board10_gen_v1 cycle start: start=g$gen champ=g$(champ) boards=$NUM_BOARDS wave=$SPELLS_WAVE det_k=$SPELLS_SP_DET_K ev_mode=$EV_MODE ply3_ebm=$PLY3_EBM workers=$WORKERS concurrent=$GEN_CONCURRENT rooted_tasks=$ROOTED_TASKS sessions=$LATTICE_SESSIONS N1=$N1 TARGET_T1=$TARGET_T1 turn_cap=$TURN_CAP carryover=$CARRYOVER gen_aux=$GEN_AUX(n1=$GEN_AUX_N1,mv=$GEN_AUX_MENU_VISITS,target=$GEN_AUX_TARGET_MLG1,secs=$GEN_AUX_SECS) mp_probs=$MP_PROBS adv_necro=$ADV_NECRO_SEL check_every=$CHECK_EVERY(pairs=$CHECK_PAIRS) anchor=g${ANCHOR_GEN}/every=${ANCHOR_EVERY}/pairs=${ANCHOR_PAIRS} oom_adj=$OOM_ADJ ($(date '+%m-%d %T'))"
+echo "=== board10_gen_v1 cycle start: start=g$gen champ=$(champ)(board=$(champ_board),gen=$(champ_gen)) chain=$(base) two_track=$TWO_TRACK_GATES boards=$NUM_BOARDS wave=$SPELLS_WAVE det_k=$SPELLS_SP_DET_K ev_mode=$EV_MODE ply3_ebm=$PLY3_EBM workers=$WORKERS concurrent=$GEN_CONCURRENT rooted_tasks=$ROOTED_TASKS sessions=$LATTICE_SESSIONS N1=$N1 TARGET_T1=$TARGET_T1 turn_cap=$TURN_CAP carryover=$CARRYOVER gen_aux=$GEN_AUX(n1=$GEN_AUX_N1,mv=$GEN_AUX_MENU_VISITS,target=$GEN_AUX_TARGET_MLG1,secs=$GEN_AUX_SECS) mp_probs=$MP_PROBS adv_necro=$ADV_NECRO_SEL check_every=$CHECK_EVERY(board_pairs=$CHECK_PAIRS,gen_pairs=$GEN_ONLY_PAIRS) anchor=g${ANCHOR_GEN}/every=${ANCHOR_EVERY}/pairs=${ANCHOR_PAIRS} oom_adj=$OOM_ADJ ($(date '+%m-%d %T'))"
 echo "===   s*-era defaults baked in Rust (search/TRT/batching/even-bid/decided_n1) & Python (preset=$LEARN_PRESET, epochs=$EPOCHS, lr=$LR, opt_warm_schedule=$OPT_WARM_SCHEDULE, trunk_lr_scale=$TRUNK_LR_SCALE, mlbd_weight=$MLBD_WEIGHT, window=$WINDOW, keep_data=$KEEP_DATA, t1_batch=$T1_BATCH, t2_batch=$T2_BATCH, energy_min_group_visits=$ENERGY_MIN_GROUP_VISITS)"
 echo "===   overrides: SEARCH_FLAGS='${SEARCH_FLAGS}' VP='${VP}' LEARN_FLAGS='${LEARN_FLAGS}' T1_EARLY_N1=$T1_EARLY_N1"
 
@@ -546,7 +619,7 @@ fi
 
 while [ ! -f "$D/STOP" ]; do
   sp=$(base)
-  if ! is_gen_net "$D/nets/g$sp"; then
+  if ! is_gen_net "$D/nets/$sp"; then
     exit 1
   fi
   CO_FILE="$CARRYOVER_FILE"
@@ -565,13 +638,13 @@ while [ ! -f "$D/STOP" ]; do
   if [ -f "$D/data/g$gen/DONE" ] && [ ! -f "$D/nets/g$gen/meta.json" ]; then
     echo "=== g$gen: reusing completed data/g$gen (nets/g$gen missing; skipping regenerate) ($(date +%T))"
   else
-    echo "=== g$gen: generate with g$sp (champion g$(champ), boards=$NUM_BOARDS, workers=$WORKERS, concurrent=$GEN_CONCURRENT, rooted_tasks=$ROOTED_TASKS, N1=$N1, TARGET_T1=$TARGET_T1, carryover=$CARRYOVER) ($(date +%T))"
+    echo "=== g$gen: generate with $sp (champion $(champ)[b=$(champ_board),g=$(champ_gen)], boards=$NUM_BOARDS, workers=$WORKERS, concurrent=$GEN_CONCURRENT, rooted_tasks=$ROOTED_TASKS, N1=$N1, TARGET_T1=$TARGET_T1, carryover=$CARRYOVER) ($(date +%T))"
     for try in 1 2; do
       rm -rf "$D/data/g$gen"
       # shellcheck disable=SC2086
       run_oom "$BIN" lattice-gen \
         --out "$D/data/g$gen" \
-        --onnx "$D/nets/g$sp" \
+        --onnx "$D/nets/$sp" \
         --workers "$WORKERS" \
         --gen-concurrent "$GEN_CONCURRENT" --rooted-tasks "$ROOTED_TASKS" \
         --rooted-per-t1 "$ROOTED_PER_T1" \
@@ -625,14 +698,14 @@ while [ ! -f "$D/STOP" ]; do
       AUX_CARRYOVER_ARGS=(--carryover-in "$AUX_CO_FILE" --carryover-out "$AUX_CO_NEXT")
     fi
 
-    echo "=== g${gen}_genaux: fast Generaling-Only aux harvest with g$sp (N1=$GEN_AUX_N1, menu_visits=$GEN_AUX_MENU_VISITS, target_mlg1=$GEN_AUX_TARGET_MLG1, secs=$GEN_AUX_SECS, carryover=$CARRYOVER) ($(date +%T))"
+    echo "=== g${gen}_genaux: fast Generaling-Only aux harvest with $sp (N1=$GEN_AUX_N1, menu_visits=$GEN_AUX_MENU_VISITS, target_mlg1=$GEN_AUX_TARGET_MLG1, secs=$GEN_AUX_SECS, carryover=$CARRYOVER) ($(date +%T))"
     aux_ok=0
     for try in 1 2; do
       rm -rf "$D/data/g${gen}_genaux"
       # shellcheck disable=SC2086
       run_oom "$BIN" lattice-gen \
         --out "$D/data/g${gen}_genaux" \
-        --onnx "$D/nets/g$sp" \
+        --onnx "$D/nets/$sp" \
         --workers "$WORKERS" \
         --gen-concurrent "$GEN_CONCURRENT" \
         --lattice-sessions "$LATTICE_SESSIONS" \
