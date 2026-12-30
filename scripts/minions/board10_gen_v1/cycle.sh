@@ -103,9 +103,9 @@ export GEN_AUX_CARRYOVER_FILE=${GEN_AUX_CARRYOVER_FILE:-$D/carryover_genaux.bin}
 export LEARN_PRESET=${LEARN_PRESET:-s-era}
 export ENERGY_MIN_GROUP_VISITS=${ENERGY_MIN_GROUP_VISITS:-300}
 export ENERGY_MAX_GENS=${ENERGY_MAX_GENS:-6}
-export LR=${LR:-1e-4}
+export LR=${LR:-6e-5}
 export OPT_WARM_SCHEDULE=${OPT_WARM_SCHEDULE:-cosine}
-export TRUNK_LR_SCALE=${TRUNK_LR_SCALE:-0.6}
+export TRUNK_LR_SCALE=${TRUNK_LR_SCALE:-0.45}
 if [ -z "${MLBD_WEIGHT:-}" ]; then
   if [ "$PLY3_EBM" = 1 ]; then
     MLBD_WEIGHT=1.0
