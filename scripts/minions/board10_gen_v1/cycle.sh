@@ -414,6 +414,61 @@ score_lt() {
   [ -n "${1:-}" ] && awk -v s="$1" -v thr="$2" 'BEGIN { exit !(s + 0 < thr + 0) }'
 }
 
+symmetrize_two_logs() {
+  local label=$1 log1=$2 log2=$3 out_log=$4
+  "$PY" - "$label" "$log1" "$log2" "$out_log" <<'EOF'
+import math, re, sys
+
+label, log1, log2, out_log = sys.argv[1:5]
+pat = re.compile(
+    r"^A score ([0-9.]+) \+- ([0-9.]+) over (\d+) games "
+    r"\(A wins (\d+), B wins (\d+), draws (\d+), cap_hits (\d+), boards (\d+), turns (\d+)\) in ([0-9.]+)s"
+)
+
+def parse(path):
+    hit = None
+    with open(path, errors="replace") as f:
+        for line in f:
+            m = pat.match(line.strip())
+            if m:
+                hit = m
+    if hit is None:
+        raise SystemExit(f"ERROR: no A score line in {path}")
+    return {
+        "score": float(hit.group(1)),
+        "games": int(hit.group(3)),
+        "aw": int(hit.group(4)),
+        "bw": int(hit.group(5)),
+        "dr": int(hit.group(6)),
+        "cap": int(hit.group(7)),
+        "boards": int(hit.group(8)),
+        "turns": int(hit.group(9)),
+        "secs": float(hit.group(10)),
+    }
+
+r1, r2 = parse(log1), parse(log2)
+n = r1["games"] + r2["games"]
+aw = r1["aw"] + r2["aw"]
+bw = r1["bw"] + r2["bw"]
+dr = r1["dr"] + r2["dr"]
+cap = r1["cap"] + r2["cap"]
+turns = r1["turns"] + r2["turns"]
+secs = r1["secs"] + r2["secs"]
+p = (aw + 0.5 * dr) / max(1, n)
+se = math.sqrt(max(0.0, p * (1.0 - p)) / max(1, n))
+delta = r2["score"] - r1["score"]
+line = (
+    f"SYMMETRIZED A score {p:.3f} +- {se:.3f} over {n} games "
+    f"(A wins {aw}, B wins {bw}, draws {dr}, cap_hits {cap}, boards {r1['boards']}, turns {turns}; "
+    f"half1={r1['score']:.3f}, half2={r2['score']:.3f}, coupling_delta={delta:+.3f}) "
+    f"[{label}] in {secs:.1f}s\n"
+)
+with open(out_log, "w") as f:
+    f.write(line)
+sys.stdout.write("  " + line)
+EOF
+}
+
 gate_gen() {
   local cand=$1 cur_champ cur_board cur_gen
   cur_champ=$(champ)
@@ -421,60 +476,137 @@ gate_gen() {
   cur_gen=$(champ_gen)
 
   if [ "$TWO_TRACK_GATES" = 1 ]; then
-    # Track 1: Board-Only Gate (cand board + cur_champ gen vs cur_champ board + cur_champ gen)
+    # Track 1: Symmetrized Board-Only Gate (half on cur_champ gen + half on cand gen)
+    # Cancels cross-trunk pool_h256 -> board_sum distortion so trunk drift doesn't handicap cand.
     local blog="$D/nets/g$cand.board_gate.log"
-    local ebm_same=()
+    local blog1="$D/nets/g$cand.board_gate.h1.log"
+    local blog2="$D/nets/g$cand.board_gate.h2.log"
+    local p1 p2
+    p1=$((CHECK_PAIRS / 2))
+    p2=$((CHECK_PAIRS - p1))
+    local ebm_champ=() ebm_cand=()
     if [ -f "$D/nets/$cur_champ/board_ebm.onnx" ]; then
-      ebm_same=(--ebm-net "$D/nets/$cur_champ/board_ebm.onnx" --ebm-net-b "$D/nets/$cur_champ/board_ebm.onnx")
+      ebm_champ=(--ebm-net "$D/nets/$cur_champ/board_ebm.onnx" --ebm-net-b "$D/nets/$cur_champ/board_ebm.onnx")
     fi
-    echo "=== g$cand: [Track 1/Board] gate vs $cur_champ (board=$cur_board, shared gen=$cur_gen, $CHECK_PAIRS pairs, N1=$EVAL_N1) ($(date +%T))"
-    # shellcheck disable=SC2086
-    run_oom "$BIN" lattice-match \
-      --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/$cur_champ" \
-      --gen-net "$D/nets/$cur_champ/gen_core.onnx" --gen-net-b "$D/nets/$cur_champ/gen_core.onnx" \
-      "${ebm_same[@]}" \
-      --pairs "$CHECK_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
-      --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
-      --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
-      --random-maps --water-maps \
-      --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
-      --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
-      --seed $((40000 + cand)) > "$blog" 2>&1 || return 1
-    sed 's/^/  /' "$blog"
-    local b_score b_prom=0 win_board="$cur_champ" new_board="$cur_board"
-    b_score=$(grep -E '^A score ' "$blog" | tail -1 | awk '{print $3}')
+    if [ -f "$D/nets/g$cand/board_ebm.onnx" ]; then
+      ebm_cand=(--ebm-net "$D/nets/g$cand/board_ebm.onnx" --ebm-net-b "$D/nets/g$cand/board_ebm.onnx")
+    fi
+    local b_score b_prom=0 new_board="$cur_board"
+    if [ "$p1" -gt 0 ] && [ "$p2" -gt 0 ]; then
+      echo "=== g$cand: [Track 1/Board] symmetrized gate vs $cur_champ (board=$cur_board; $p1 pairs on $cur_gen gen + $p2 pairs on g$cand gen, N1=$EVAL_N1) ($(date +%T))"
+      # shellcheck disable=SC2086
+      run_oom "$BIN" lattice-match \
+        --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/$cur_champ" \
+        --gen-net "$D/nets/$cur_champ/gen_core.onnx" --gen-net-b "$D/nets/$cur_champ/gen_core.onnx" \
+        "${ebm_champ[@]}" \
+        --pairs "$p1" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
+        --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
+        --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
+        --random-maps --water-maps \
+        --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
+        --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
+        --seed $((40000 + cand)) > "$blog1" 2>&1 || return 1
+      sed 's/^/  [h1:'"$cur_gen"'_gen] /' "$blog1" | grep -E '\[h1:.*\] (A |B |A score |trt_timing_cache: cold static build done)' || sed 's/^/  /' "$blog1"
+      # shellcheck disable=SC2086
+      run_oom "$BIN" lattice-match \
+        --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/$cur_champ" \
+        --gen-net "$D/nets/g$cand/gen_core.onnx" --gen-net-b "$D/nets/g$cand/gen_core.onnx" \
+        "${ebm_cand[@]}" \
+        --pairs "$p2" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
+        --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
+        --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
+        --random-maps --water-maps \
+        --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
+        --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
+        --seed $((42000 + cand)) > "$blog2" 2>&1 || return 1
+      sed 's/^/  [h2:g'"$cand"'_gen] /' "$blog2" | grep -E '\[h2:.*\] (A |B |A score |trt_timing_cache: cold static build done)' || sed 's/^/  /' "$blog2"
+      symmetrize_two_logs "Track 1/Board" "$blog1" "$blog2" "$blog" || return 1
+      b_score=$(grep -E '^SYMMETRIZED A score ' "$blog" | tail -1 | awk '{print $4}')
+    else
+      echo "=== g$cand: [Track 1/Board] gate vs $cur_champ (board=$cur_board, shared gen=$cur_gen, $CHECK_PAIRS pairs, N1=$EVAL_N1) ($(date +%T))"
+      # shellcheck disable=SC2086
+      run_oom "$BIN" lattice-match \
+        --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/$cur_champ" \
+        --gen-net "$D/nets/$cur_champ/gen_core.onnx" --gen-net-b "$D/nets/$cur_champ/gen_core.onnx" \
+        "${ebm_champ[@]}" \
+        --pairs "$CHECK_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
+        --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
+        --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
+        --random-maps --water-maps \
+        --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
+        --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
+        --seed $((40000 + cand)) > "$blog" 2>&1 || return 1
+      sed 's/^/  /' "$blog"
+      b_score=$(grep -E '^A score ' "$blog" | tail -1 | awk '{print $3}')
+    fi
     if score_ge "$b_score" "$PROMOTE_SCORE"; then
       b_prom=1
-      win_board="g$cand"
       new_board="g$cand"
       echo "  [Track 1/Board] PROMOTED g$cand board (score=$b_score >= $PROMOTE_SCORE)"
     else
       echo "  [Track 1/Board] held $cur_board board (g$cand score=${b_score:-n/a} < $PROMOTE_SCORE)"
     fi
 
-    # Track 2: Generaling-Only Gate on winning board (win_board + cand gen vs win_board + cur_champ gen)
+    # Track 2: Symmetrized Generaling-Only Gate (half on cur_champ board + half on cand board)
     local golog="$D/nets/g$cand.gen_only_gate.log"
+    local golog1="$D/nets/g$cand.gen_only_gate.h1.log"
+    local golog2="$D/nets/g$cand.gen_only_gate.h2.log"
     local ebm_diff=()
     if [ -f "$D/nets/g$cand/board_ebm.onnx" ] && [ -f "$D/nets/$cur_champ/board_ebm.onnx" ]; then
       ebm_diff=(--ebm-net "$D/nets/g$cand/board_ebm.onnx" --ebm-net-b "$D/nets/$cur_champ/board_ebm.onnx")
     fi
     local g_score="" g_prom=0 new_gen="$cur_gen"
     if [ "$GEN_ONLY_PAIRS" -gt 0 ]; then
-      echo "=== g$cand: [Track 2/Gen] gate vs $cur_gen on board=$win_board ($GEN_ONLY_PAIRS pairs, N1=$EVAL_N1) ($(date +%T))"
-      # shellcheck disable=SC2086
-      run_oom "$BIN" lattice-match \
-        --a "${VP}$D/nets/$win_board" --b "${VP}$D/nets/$win_board" \
-        --gen-net "$D/nets/g$cand/gen_core.onnx" --gen-net-b "$D/nets/$cur_champ/gen_core.onnx" \
-        "${ebm_diff[@]}" \
-        --pairs "$GEN_ONLY_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
-        --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
-        --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
-        --random-maps --water-maps \
-        --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
-        --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
-        --seed $((45000 + cand)) > "$golog" 2>&1 || return 1
-      sed 's/^/  /' "$golog"
-      g_score=$(grep -E '^A score ' "$golog" | tail -1 | awk '{print $3}')
+      local gp1 gp2
+      gp1=$((GEN_ONLY_PAIRS / 2))
+      gp2=$((GEN_ONLY_PAIRS - gp1))
+      if [ "$gp1" -gt 0 ] && [ "$gp2" -gt 0 ]; then
+        echo "=== g$cand: [Track 2/Gen] symmetrized gate vs $cur_gen ($gp1 pairs on $cur_champ board + $gp2 pairs on g$cand board, N1=$EVAL_N1) ($(date +%T))"
+        # shellcheck disable=SC2086
+        run_oom "$BIN" lattice-match \
+          --a "${VP}$D/nets/$cur_champ" --b "${VP}$D/nets/$cur_champ" \
+          --gen-net "$D/nets/g$cand/gen_core.onnx" --gen-net-b "$D/nets/$cur_champ/gen_core.onnx" \
+          "${ebm_diff[@]}" \
+          --pairs "$gp1" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
+          --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
+          --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
+          --random-maps --water-maps \
+          --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
+          --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
+          --seed $((45000 + cand)) > "$golog1" 2>&1 || return 1
+        sed 's/^/  [h1:'"$cur_board"'_board] /' "$golog1" | grep -E '\[h1:.*\] (A |B |A score |trt_timing_cache: cold static build done)' || sed 's/^/  /' "$golog1"
+        # shellcheck disable=SC2086
+        run_oom "$BIN" lattice-match \
+          --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/g$cand" \
+          --gen-net "$D/nets/g$cand/gen_core.onnx" --gen-net-b "$D/nets/$cur_champ/gen_core.onnx" \
+          "${ebm_diff[@]}" \
+          --pairs "$gp2" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
+          --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
+          --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
+          --random-maps --water-maps \
+          --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
+          --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
+          --seed $((47000 + cand)) > "$golog2" 2>&1 || return 1
+        sed 's/^/  [h2:g'"$cand"'_board] /' "$golog2" | grep -E '\[h2:.*\] (A |B |A score |trt_timing_cache: cold static build done)' || sed 's/^/  /' "$golog2"
+        symmetrize_two_logs "Track 2/Gen" "$golog1" "$golog2" "$golog" || return 1
+        g_score=$(grep -E '^SYMMETRIZED A score ' "$golog" | tail -1 | awk '{print $4}')
+      else
+        echo "=== g$cand: [Track 2/Gen] gate vs $cur_gen on board=$cur_champ ($GEN_ONLY_PAIRS pairs, N1=$EVAL_N1) ($(date +%T))"
+        # shellcheck disable=SC2086
+        run_oom "$BIN" lattice-match \
+          --a "${VP}$D/nets/$cur_champ" --b "${VP}$D/nets/$cur_champ" \
+          --gen-net "$D/nets/g$cand/gen_core.onnx" --gen-net-b "$D/nets/$cur_champ/gen_core.onnx" \
+          "${ebm_diff[@]}" \
+          --pairs "$GEN_ONLY_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
+          --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
+          --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
+          --random-maps --water-maps \
+          --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
+          --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
+          --seed $((45000 + cand)) > "$golog" 2>&1 || return 1
+        sed 's/^/  /' "$golog"
+        g_score=$(grep -E '^A score ' "$golog" | tail -1 | awk '{print $3}')
+      fi
       if score_ge "$g_score" "$PROMOTE_SCORE"; then
         g_prom=1
         new_gen="g$cand"
