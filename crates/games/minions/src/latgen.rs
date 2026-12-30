@@ -13371,9 +13371,11 @@ fn record_generaling_turn_out(
             let (root_entry, root_side) = canonical_roster_entry(&root_st);
             let root_turn_in = arb_turn_inputs(&root_st.base);
 
-            // (a) Stage-2 `t1/` (`MSTA v2`, enforcing `root_n >= min_t1_visits`)
+            // (a) Stage-2 `t1/` (`MSTA v2`, enforcing `root_n >= min_t1_visits`),
+            // skipping unsearched `nodes[0].terminal` short-circuits (`necro_kill`) to match
+            // legacy `board10_spells` (`latgen.rs:9149`) 1:1.
             let root_n = t1_tree.nodes[0].done_n();
-            if root_n >= min_t1_visits {
+            if t1_tree.nodes[0].terminal.is_none() && root_n >= min_t1_visits {
                 let rn = &t1_tree.nodes[0];
                 let root_q = if rn.chance_kind == ChanceKind::RootWorld {
                     let mut sw = 0u32;

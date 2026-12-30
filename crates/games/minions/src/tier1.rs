@@ -69,7 +69,8 @@ use crate::spells::{
     TERRAIN_OP_TERRAFORM,
 };
 use crate::steps::{
-    apply_spell_turn_spec, set_dp_tl, set_no_handoff_tl, PooledState, Stage, StepState, TurnBase,
+    apply_spell_turn_spec, set_dp_tl, set_no_handoff_tl, turn_actions, PooledState, Stage,
+    StepState, TurnBase,
 };
 use crate::techline::{
     GeneralingMove, SpecialTech, TechSlot, TechlineConfig, TechlineState, MAX_TECHLINE,
@@ -17321,6 +17322,8 @@ fn fallback_pass_actions(
 
 /// Convert a canonical `StepState` sink (or `SpecialTurn`) into real-frame `MinionsMove` actions
 /// and verify via `board.step_board_for_match(...)`.
+/// Uses exact `turn_actions` (handling `PickNecro`, `pcb_mode == 1`, Wave-43 `PickSpell` hoist,
+/// `dp_decide_log`, `realize_sequential`, and `exact_complete`) with greedy `realize` fallback.
 fn realize_sink_to_delta(
     board: &MinionsState,
     allocated_budget: u16,
@@ -17328,24 +17331,66 @@ fn realize_sink_to_delta(
     spec: &TurnSpec,
     special: Option<&SpecialTurn>,
 ) -> Option<(Vec<MinionsMove>, BoardDelta)> {
-    let acts_canon = match special {
-        Some(SpecialTurn::NecroReset(a) | SpecialTurn::Resign(a)) => a.clone(),
-        None => {
-            let mut b_canon = board.clone();
-            b_canon.money[b_canon.side as usize] = allocated_budget;
-            let canon = b_canon.canonical();
-            realize(&canon, spec).actions
+    let acts_real: Vec<MinionsMove> = match special {
+        Some(SpecialTurn::NecroReset(a) | SpecialTurn::Resign(a)) => {
+            if board.side == 1 {
+                a.iter().map(MinionsMove::rotated).collect()
+            } else {
+                a.clone()
+            }
         }
-    };
-    let acts_real: Vec<MinionsMove> = if board.side == 1 {
-        acts_canon.iter().map(MinionsMove::rotated).collect()
-    } else {
-        acts_canon
+        None => {
+            let mut b_budget = board.clone();
+            b_budget.money[b_budget.side as usize] = allocated_budget;
+            match turn_actions(&b_budget, spec) {
+                Ok(acts) => acts,
+                Err(_) => {
+                    let canon = b_budget.canonical();
+                    let acts_c = realize(&canon, spec).actions;
+                    if board.side == 1 {
+                        acts_c.iter().map(MinionsMove::rotated).collect()
+                    } else {
+                        acts_c
+                    }
+                }
+            }
+        }
     };
     let step_delta = board
         .step_board_for_match(allocated_budget, &acts_real, thaumaturgy_penalty)
         .ok()?;
     Some((acts_real, BoardDelta::from(step_delta)))
+}
+
+/// Realize a forced match-winning 1-turn Necromancer kill when `Lattice::new` short-circuited
+/// `t1.nodes[0].terminal = Some(v)` (leaving `t1.nodes[0].children` empty).
+fn realize_terminal_necro_kill_delta(
+    board: &MinionsState,
+    allocated_budget: u16,
+    thaumaturgy_penalty: u16,
+    t1: &Tier1,
+) -> Option<(Vec<MinionsMove>, BoardDelta)> {
+    if t1.nodes[0].terminal.is_none() {
+        return None;
+    }
+    if let Some(spec) = t1.nodes[0].lattice.as_ref().and_then(|l| l.terminal_spec) {
+        if let Some(pair) =
+            realize_sink_to_delta(board, allocated_budget, thaumaturgy_penalty, &spec, None)
+        {
+            return Some(pair);
+        }
+    }
+    let mut b_budget = board.clone();
+    b_budget.money[b_budget.side as usize] = allocated_budget;
+    let pt = necro_kill_min_rebate(&b_budget)?;
+    let special = SpecialTurn::NecroReset(pt.actions);
+    realize_sink_to_delta(
+        board,
+        allocated_budget,
+        thaumaturgy_penalty,
+        &TurnSpec::empty(),
+        Some(&special),
+    )
 }
 
 #[inline]
@@ -17415,6 +17460,30 @@ fn build_ply1_money_menu(
     let _ = t1.run_inflight(board_eval, screen_visits, 16);
 
     let mut lattice_sink_count = 0usize;
+    if let Some((_, delta)) =
+        realize_terminal_necro_kill_delta(&board, alloc_max, thaum_pen, &t1)
+    {
+        let reg = regime_of_delta(&delta);
+        let key = (
+            delta.adjusted_spend_me,
+            delta.eot_income_me,
+            delta.rebate_opp,
+            reg,
+            delta.offer_pick_slot,
+        );
+        if seen_keys.insert(key) {
+            let mut next_for_step = delta.next_board.clone();
+            if next_for_step.side != ms.side {
+                next_for_step.turn = ms.turn.saturating_add(1);
+            }
+            let step_next = StepState::begin(&next_for_step, salt ^ 0x4E4B_0001);
+            sinks.push(MoneyMenuSink {
+                delta,
+                step_next,
+                regime_c: reg,
+            });
+        }
+    }
     let mut child_ids: Vec<u32> = t1.nodes[0].children.clone();
     child_ids.sort_by(|&a, &b| {
         let na = &t1.nodes[a as usize];
@@ -18819,6 +18888,15 @@ fn harvest_mlbd_from_stage2_tree(
     out: &mut Vec<MlbdSample>,
 ) {
     let mut positives: Vec<(BoardDelta, u32, f32, StepState)> = Vec::new();
+    if let Some((_, delta)) =
+        realize_terminal_necro_kill_delta(board, allocated_budget, thaum_pen, t1)
+    {
+        if delta.adjusted_spend_me <= ms.m_eff_rem {
+            let next_ss = StepState::begin(&delta.next_board, 0x4E4B_0002);
+            let q_term = t1.nodes[0].terminal.unwrap_or(1.0).clamp(0.0, 1.0);
+            positives.push((delta, t1.nodes[0].done_n().max(1), q_term, next_ss));
+        }
+    }
     let child_ids: Vec<u32> = t1.nodes[0].children.clone();
     for cid in child_ids {
         let (sink_id, special, dn, q_p) = {
@@ -19138,7 +19216,11 @@ impl Stage2BoardSearch {
             self.t1.prefetch(&mut self.vis);
             let mut reqs: Vec<T1Req> = Vec::new();
             loop {
-                let cap = self.t1.inflight_cap(self.inflight);
+                let cap = if self.t1.nodes[0].lattice.is_none() {
+                    1
+                } else {
+                    self.t1.inflight_cap(self.inflight)
+                };
                 while self.vis.len() < cap.max(1) && self.started < cur_target {
                     self.vis.push(self.t1.visit());
                     self.started += 1;
@@ -19446,46 +19528,55 @@ impl Stage2SearchState {
             // Realize best legal child (strictly enforcing adjusted_spend_me <= m_eff_rem!)
             let mut chosen_delta: Option<(Vec<MinionsMove>, BoardDelta)> = None;
             let mut chosen_sink = NONE;
-            let mut candidates: Vec<u32> = Vec::new();
-            if let Some(bc) = bs.t1.best_child() {
-                candidates.push(bc);
-            }
-            for &c in &bs.t1.nodes[0].children {
-                if !candidates.contains(&c) {
-                    candidates.push(c);
+            if let Some((acts, d)) =
+                realize_terminal_necro_kill_delta(&bs.board, bs.alloc, self.thaum_pen, &bs.t1)
+            {
+                if d.adjusted_spend_me <= state.m_eff_rem {
+                    chosen_delta = Some((acts, d));
                 }
             }
-            for cid in candidates {
-                let (sink_id, special) = {
-                    let cn = &bs.t1.nodes[cid as usize];
-                    (cn.sink, cn.special_turn.clone())
-                };
-                let spec_opt = if special.is_some() {
-                    Some(TurnSpec::empty())
-                } else if sink_id != NONE {
-                    if let Some(lat) = bs.t1.nodes[0].lattice.as_deref_mut() {
-                        lat.ensure_state(sink_id);
-                        lat.nodes
-                            .get(sink_id as usize)
-                            .map(|nd| *nd.state().done())
+            if chosen_delta.is_none() {
+                let mut candidates: Vec<u32> = Vec::new();
+                if let Some(bc) = bs.t1.best_child() {
+                    candidates.push(bc);
+                }
+                for &c in &bs.t1.nodes[0].children {
+                    if !candidates.contains(&c) {
+                        candidates.push(c);
+                    }
+                }
+                for cid in candidates {
+                    let (sink_id, special) = {
+                        let cn = &bs.t1.nodes[cid as usize];
+                        (cn.sink, cn.special_turn.clone())
+                    };
+                    let spec_opt = if special.is_some() {
+                        Some(TurnSpec::empty())
+                    } else if sink_id != NONE {
+                        if let Some(lat) = bs.t1.nodes[0].lattice.as_deref_mut() {
+                            lat.ensure_state(sink_id);
+                            lat.nodes
+                                .get(sink_id as usize)
+                                .map(|nd| *nd.state().done())
+                        } else {
+                            None
+                        }
                     } else {
                         None
-                    }
-                } else {
-                    None
-                };
-                if let Some(spec) = spec_opt {
-                    if let Some((acts, d)) = realize_sink_to_delta(
-                        &bs.board,
-                        bs.alloc,
-                        self.thaum_pen,
-                        &spec,
-                        special.as_ref(),
-                    ) {
-                        if d.adjusted_spend_me <= state.m_eff_rem {
-                            chosen_delta = Some((acts, d));
-                            chosen_sink = sink_id;
-                            break;
+                    };
+                    if let Some(spec) = spec_opt {
+                        if let Some((acts, d)) = realize_sink_to_delta(
+                            &bs.board,
+                            bs.alloc,
+                            self.thaum_pen,
+                            &spec,
+                            special.as_ref(),
+                        ) {
+                            if d.adjusted_spend_me <= state.m_eff_rem {
+                                chosen_delta = Some((acts, d));
+                                chosen_sink = sink_id;
+                                break;
+                            }
                         }
                     }
                 }
@@ -19534,7 +19625,13 @@ impl Stage2SearchState {
                     &mut self.mlbd_samples,
                 );
 
-                // Collect top legal sinks for board b (plus guaranteed pass fallback)
+                // Collect top legal sinks for board b (plus forced terminal kill & guaranteed pass fallback)
+                if let Some((acts, d)) =
+                    realize_terminal_necro_kill_delta(&bs.board, bs.alloc, self.thaum_pen, &bs.t1)
+                {
+                    let q_term = bs.t1.nodes[0].terminal.unwrap_or(1.0).clamp(0.01, 0.999);
+                    per_board_opts[b].push((acts, d, q_term));
+                }
                 let cids: Vec<u32> = bs.t1.nodes[0].children.clone();
                 for cid in cids {
                     let (sink_id, special, q_p) = {
@@ -35069,7 +35166,7 @@ mod generaling_two_stage_tests {
         fallback_pass_actions, harvest_mlbd_from_stage2_tree, match_menu_cache_key,
         match_pool_h128_cache_key, max_possible_completion_refunds,
     };
-    use crate::game::{encode_cell, MinionsMove, MinionsState, MAX_TURNS};
+    use crate::game::{encode_cell, MinionsMove, MinionsState, MAX_TURNS, PHASE_ATTACK};
     use crate::latgen::init_generaling_match_state;
     use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
     use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut, NONE};
@@ -35078,7 +35175,7 @@ mod generaling_two_stage_tests {
         GEN_CTX_DIM,
     };
     use crate::lview::arb_turn_inputs;
-    use crate::map::{DEFAULT_GRAVEYARD_BB, NEIGHBORS, NO_CELL};
+    use crate::map::{idx, DEFAULT_GRAVEYARD_BB, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::multiboard::{BoardDelta, MatchState, TurnPhase, B_MAX};
     use crate::spells::{spell_mask_for_wave, SpellId, NUM_SPELLS, RSPELL_CHANNELS};
     use crate::steps::{Stage, StepState};
@@ -37652,5 +37749,76 @@ mod generaling_two_stage_tests {
                 .collect::<Vec<_>>()
         );
         let _ = REGIME_NONE;
+    }
+
+    #[test]
+    fn stage2_executes_forced_1turn_necro_kill_for_both_sides() {
+        // Regression test: when `Lattice::new` detects a 1-turn match-winning Necromancer kill
+        // (`l.terminal = Some(v)` -> `nodes[0].children` is empty), `Stage2SearchState::finish`
+        // MUST execute the winning Necromancer kill (`ms.winner == mover + 1`) instead of falling
+        // through to `fallback_pass_actions()`!
+        for mover_side in [0u8, 1u8] {
+            let mut rng = ChaCha8Rng::seed_from_u64(0x4E4B_2000 ^ u64::from(mover_side));
+            let mut ms =
+                init_generaling_match_state(1, 1, 120, 6, 0, 0.0, 0.0, true, &mut rng).unwrap();
+            ms.side = mover_side;
+            ms.money = [6, 6];
+            ms.phase = TurnPhase::BoardPlay;
+            let opp_side = 1 - mover_side;
+            let b = ms.boards[0].as_mut().unwrap();
+            b.cells = [0u8; NUM_CELLS];
+            b.side = mover_side;
+            b.phase = PHASE_ATTACK;
+            b.scores = [0, 0];
+            b.points_to_win = 1;
+            b.turn_cap = 120;
+            // Place mover's Necromancer safely away, opp's Necromancer (7 HP) surrounded by 3 Serpents (3x3=9 dmg)
+            let my_necro_c = idx(0, 0);
+            let opp_necro_c = idx(5, 5);
+            let atk1_c = idx(5, 4);
+            let atk2_c = idx(4, 5);
+            let atk3_c = idx(6, 5);
+            b.cells[my_necro_c as usize] = encode_cell(mover_side, Unit::NECROMANCER);
+            b.cells[opp_necro_c as usize] = encode_cell(opp_side, Unit::NECROMANCER);
+            b.cells[atk1_c as usize] = encode_cell(mover_side, Unit::SERPENT);
+            b.cells[atk2_c as usize] = encode_cell(mover_side, Unit::SERPENT);
+            b.cells[atk3_c as usize] = encode_cell(mover_side, Unit::SERPENT);
+            b.prime_nw_hist();
+            ms.refresh_turn_doom_baseline();
+
+            let cfg = TwoStageConfig {
+                t1_params: T1Params::default(),
+                n1_stage1: 8,
+                n1_stage2: 64,
+                menu_visits: 8,
+                inflight: 24,
+                ev_mode: EvMode::ChainComonotone,
+                ply3_ebm: false,
+                greedy_techline: false,
+                self_play: false,
+                seed: 0x4E4B_1000 ^ u64::from(mover_side),
+                ..TwoStageConfig::default()
+            };
+            let gen_eval = DummyGenEval { enable_ebm: false };
+            let out = Tier1::run_two_stage(&mut ms, &DummyBoardEval, &gen_eval, &cfg).unwrap();
+            let expected_winner = mover_side + 1;
+            assert_eq!(
+                ms.winner, expected_winner,
+                "side {mover_side} must win immediately via forced 1-turn necro kill (not fallback_pass_actions!)"
+            );
+            assert_eq!(
+                out.deltas[0].d_points_me, 1,
+                "side {mover_side} delta must score +1 point on necro kill"
+            );
+            assert!(
+                out.board_t1_trees[0].nodes[0].terminal.is_some(),
+                "side {mover_side} root must be recognized as terminal necro kill"
+            );
+            assert!(
+                out.board_t1_trees[0].nodes[0].done_n() <= 2,
+                "forced necro kill should stop immediately without 24 wasted inflight visits (got {})",
+                out.board_t1_trees[0].nodes[0].done_n()
+            );
+        }
     }
 }

@@ -4318,6 +4318,18 @@ def run_split_global_rl_train(
         print(f"t1_int_min_visits={args.t1_int_min_visits}: kept {len(r1)}/{n_before_i1} T1 records (dropped {n_before_i1 - len(r1)} shallow outcome==0 interior records)")
     if len(r1):
         keep1 = np.isin(r1["stage"], (0, 3))
+        # Purge historical unsearched `l.terminal` necro-kill pass-loop stubs (`stage == 0`,
+        # `visits <= 25`, `target == prior >= 0.75`) emitted before the Stage-2 necro-kill fix.
+        term_stub = (
+            (r1["stage"] == 0)
+            & (r1["visits"] <= 25)
+            & (r1["target"] >= 0.75)
+            & (np.abs(r1["target"].astype(np.float32) - r1["prior"].astype(np.float32)) < 1e-4)
+        )
+        n_stub = int((keep1 & term_stub).sum())
+        if n_stub > 0 and int((keep1 & (~term_stub)).sum()) > 0:
+            keep1 = keep1 & (~term_stub)
+            print(f"t1_terminal_stub_filter: dropped {n_stub} unsearched vis<=25 terminal stubs", flush=True)
         r1 = r1[keep1]
         t1_rids = t1_rids[keep1]
         if t1_gctx is not None:

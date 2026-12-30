@@ -6156,6 +6156,8 @@ pub struct Lattice {
     /// The mover can kill the enemy necromancer: the turn is terminal with
     /// this value and has no lattice.
     pub terminal: Option<f32>,
+    /// Winning `TurnSpec` (canonical mover frame) discovered by [`necro_kill`] when `terminal` is set.
+    pub terminal_spec: Option<TurnSpec>,
     /// A node about to be killed as undecided (see `prep_begin`): its kill records no nogood.
     no_nogood: Option<u32>,
     /// Minimal UNSAT core `(node, fixes)` captured from `take_refute_core()` for the node about
@@ -11088,6 +11090,7 @@ impl Lattice {
             ng_moves: Vec::new(),
             ng_index: HashMap::default(),
             terminal: None,
+            terminal_spec: None,
             no_nogood: None,
             refute_core: None,
             unknown_keys: HashSet::default(),
@@ -11220,6 +11223,7 @@ impl Lattice {
         let root = match necro_kill(&l.start) {
             Ok(end) => {
                 l.terminal = Some(for_root(&l.start, &end, end.terminal_value()));
+                l.terminal_spec = Some(*end.done());
                 return Ok(l);
             }
             Err(r) => r,
