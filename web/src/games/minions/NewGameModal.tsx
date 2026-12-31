@@ -343,21 +343,6 @@ export function NewGameModal({
                 </select>
               </label>
               <label className="new-game-field">
-                <span className="new-game-field-label">Determinization (detK)</span>
-                <select
-                  aria-label="Spells detK"
-                  value={draft.spellsDetK}
-                  disabled={!latticeAvail || draft.spellsWave === 0}
-                  onChange={(e) => update("spellsDetK", Number(e.target.value))}
-                >
-                  {[1, 2, 4, 8, 16, 32, 64].map((k) => (
-                    <option key={k} value={k}>
-                      K = {k}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="new-game-field">
                 <span className="new-game-field-label">Points to Win</span>
                 <select
                   aria-label="Points to win"

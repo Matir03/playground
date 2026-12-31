@@ -515,7 +515,7 @@ export const TechlinePanel = memo(function TechlinePanel({
         (!yOwns && !bOwns && !activePendingUnlock && activeStatus === "locked"));
 
     const clipId = `${clipPrefix}-slot-${slot.idx}`;
-    const showUnitStats = showStats && isUnit && (yOwns || bOwns);
+    const showUnitStats = showStats && isUnit;
     const glyphScale = (showUnitStats ? 0.82 : 0.98) * s;
     const glyphY = (showUnitStats ? 0.0 : -0.6) * s;
 
@@ -732,9 +732,9 @@ export const TechlinePanel = memo(function TechlinePanel({
 
         {/* Bottom-center explicit action / status pill: +TECH | USE | NEXT | #idx */}
         {canTechNow ? (
-          <g transform={`translate(0,${(tileR * 0.72).toFixed(1)})`} style={{ pointerEvents: "none" }}>
-            <rect x={-16.5} y={-5.4} width={33} height={10.8} rx={4} fill="#10b981" stroke="#064e3b" strokeWidth={0.8} />
-            <text textAnchor="middle" dy="0.35em" fontSize={6.7} fontWeight={900} fill="#042f2e" letterSpacing="0.03em">
+          <g transform={`translate(0,${(tileR * (showUnitStats ? 0.96 : 0.72)).toFixed(1)})`} style={{ pointerEvents: "none" }}>
+            <rect x={-16.5} y={-5.0} width={33} height={10.0} rx={4} fill="#10b981" stroke="#064e3b" strokeWidth={0.8} />
+            <text textAnchor="middle" dy="0.35em" fontSize={6.5} fontWeight={900} fill="#042f2e" letterSpacing="0.03em">
               +TECH
             </text>
           </g>
@@ -746,9 +746,9 @@ export const TechlinePanel = memo(function TechlinePanel({
             </text>
           </g>
         ) : activePendingUnlock ? (
-          <g transform={`translate(0,${(tileR * 0.72).toFixed(1)})`} style={{ pointerEvents: "none" }}>
-            <rect x={-14.5} y={-5.2} width={29} height={10.4} rx={3.5} fill="rgba(250,204,21,0.9)" stroke="#422006" strokeWidth={0.7} />
-            <text textAnchor="middle" dy="0.35em" fontSize={6.5} fontWeight={800} fill="#422006" letterSpacing="0.03em">
+          <g transform={`translate(0,${(tileR * (showUnitStats ? 0.96 : 0.72)).toFixed(1)})`} style={{ pointerEvents: "none" }}>
+            <rect x={-14.5} y={-4.8} width={29} height={9.6} rx={3.5} fill="rgba(250,204,21,0.92)" stroke="#422006" strokeWidth={0.7} />
+            <text textAnchor="middle" dy="0.35em" fontSize={6.3} fontWeight={800} fill="#422006" letterSpacing="0.03em">
               NEXT
             </text>
           </g>
