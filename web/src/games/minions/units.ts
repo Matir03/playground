@@ -258,6 +258,89 @@ export const NECRO_CATALOG_WAVE3: readonly NecroSpec[] = [
   },
 ];
 
+interface AdoptedCatalogEntry {
+  name: string;
+  ch: string;
+  cost: number;
+  rebate: number;
+  damage: number;
+  unsummonCount: number;
+  defense: number;
+  speed: number;
+  range: number;
+  lumbering: boolean;
+  flying: boolean;
+  persistent: boolean;
+  spawn: boolean;
+  flurry: boolean;
+  blink: boolean;
+}
+
+/** Canonical 22 buyable units (exact stat parity with `crates/games/minions/src/units.rs`
+ *  `ADOPTED_CATALOG` / `CATALOG_SPELLS` / `CATALOG_SPELLS_WAVE3`, plus classic Serpent). */
+const ADOPTED_UNIT_CATALOG: readonly AdoptedCatalogEntry[] = [
+  { name: "harpy", ch: "H", cost: 8, rebate: 5, damage: 2, unsummonCount: 0, defense: 5, speed: 2, range: 2, lumbering: false, flying: true, persistent: false, spawn: false, flurry: false, blink: false },
+  { name: "goblin", ch: "O", cost: 3, rebate: 0, damage: 1, unsummonCount: 0, defense: 2, speed: 1, range: 2, lumbering: false, flying: false, persistent: false, spawn: false, flurry: false, blink: false },
+  { name: "bat", ch: "A", cost: 4, rebate: 2, damage: 1, unsummonCount: 0, defense: 1, speed: 3, range: 1, lumbering: false, flying: true, persistent: false, spawn: false, flurry: false, blink: false },
+  { name: "skeleton", ch: "K", cost: 4, rebate: 2, damage: 5, unsummonCount: 0, defense: 2, speed: 1, range: 1, lumbering: false, flying: true, persistent: true, spawn: false, flurry: false, blink: false },
+  { name: "serpent", ch: "R", cost: 4, rebate: 2, damage: 3, unsummonCount: 0, defense: 1, speed: 2, range: 1, lumbering: false, flying: false, persistent: false, spawn: true, flurry: false, blink: false },
+  { name: "serpent", ch: "R", cost: 4, rebate: 2, damage: 3, unsummonCount: 0, defense: 1, speed: 2, range: 1, lumbering: false, flying: false, persistent: false, spawn: false, flurry: false, blink: false },
+  { name: "warg", ch: "W", cost: 3, rebate: 1, damage: 1, unsummonCount: 0, defense: 1, speed: 3, range: 1, lumbering: false, flying: false, persistent: false, spawn: false, flurry: false, blink: false },
+  { name: "shrieker", ch: "S", cost: 5, rebate: 2, damage: 3, unsummonCount: 0, defense: 1, speed: 3, range: 1, lumbering: false, flying: false, persistent: false, spawn: false, flurry: false, blink: false },
+  { name: "specter", ch: "P", cost: 4, rebate: 2, damage: 1, unsummonCount: 0, defense: 5, speed: 2, range: 1, lumbering: false, flying: true, persistent: false, spawn: false, flurry: false, blink: false },
+  { name: "rat", ch: "T", cost: 2, rebate: 1, damage: 5, unsummonCount: 0, defense: 1, speed: 1, range: 1, lumbering: false, flying: false, persistent: false, spawn: true, flurry: false, blink: false },
+  { name: "witch", ch: "C", cost: 3, rebate: 0, damage: 1, unsummonCount: 0, defense: 2, speed: 2, range: 2, lumbering: false, flying: true, persistent: false, spawn: false, flurry: false, blink: false },
+  { name: "vampire", ch: "V", cost: 4, rebate: 2, damage: 3, unsummonCount: 0, defense: 5, speed: 1, range: 1, lumbering: false, flying: true, persistent: true, spawn: false, flurry: false, blink: false },
+  { name: "lich", ch: "L", cost: 5, rebate: 2, damage: 7, unsummonCount: 0, defense: 2, speed: 1, range: 2, lumbering: false, flying: false, persistent: false, spawn: false, flurry: false, blink: false },
+  { name: "wraith", ch: "I", cost: 5, rebate: 2, damage: 4, unsummonCount: 0, defense: 7, speed: 2, range: 2, lumbering: true, flying: true, persistent: true, spawn: true, flurry: false, blink: false },
+  { name: "banshee", ch: "B", cost: 5, rebate: 3, damage: 9, unsummonCount: 0, defense: 2, speed: 2, range: 1, lumbering: false, flying: true, persistent: true, spawn: false, flurry: false, blink: false },
+  { name: "ghost", ch: "G", cost: 3, rebate: 0, damage: 1, unsummonCount: 0, defense: 4, speed: 1, range: 1, lumbering: false, flying: true, persistent: true, spawn: false, flurry: false, blink: false },
+  { name: "wight", ch: "F", cost: 4, rebate: 1, damage: 5, unsummonCount: 0, defense: 3, speed: 2, range: 2, lumbering: true, flying: false, persistent: false, spawn: false, flurry: true, blink: false },
+  { name: "sorcerer", ch: "Q", cost: 5, rebate: 2, damage: 0, unsummonCount: 2, defense: 3, speed: 2, range: 1, lumbering: false, flying: false, persistent: true, spawn: false, flurry: false, blink: true },
+  { name: "gargoyle", ch: "Y", cost: 4, rebate: 1, damage: 5, unsummonCount: 0, defense: 7, speed: 1, range: 1, lumbering: false, flying: true, persistent: false, spawn: false, flurry: false, blink: false },
+  { name: "horror", ch: "X", cost: 3, rebate: 0, damage: 10, unsummonCount: 0, defense: 6, speed: 1, range: 1, lumbering: false, flying: false, persistent: false, spawn: false, flurry: true, blink: true },
+  { name: "haunt", ch: "U", cost: 5, rebate: 1, damage: 2, unsummonCount: 0, defense: 2, speed: 2, range: 3, lumbering: true, flying: false, persistent: false, spawn: false, flurry: false, blink: true },
+  { name: "void", ch: "D", cost: 4, rebate: 0, damage: 0, unsummonCount: 1, defense: 2, speed: 3, range: 1, lumbering: false, flying: false, persistent: false, spawn: false, flurry: false, blink: true },
+  { name: "cerberus", ch: "E", cost: 5, rebate: 3, damage: 2, unsummonCount: 0, defense: 3, speed: 3, range: 1, lumbering: false, flying: false, persistent: true, spawn: false, flurry: true, blink: false },
+];
+
+function matchAdoptedCatalog(
+  cost: number,
+  rebate: number,
+  damage: number,
+  unsummonCount: number,
+  defense: number,
+  speed: number,
+  range: number,
+  lumbering: boolean,
+  flying: boolean,
+  persistent: boolean,
+  spawn: boolean,
+  flurry: boolean,
+  blink: boolean,
+): AdoptedCatalogEntry | null {
+  for (const e of ADOPTED_UNIT_CATALOG) {
+    if (
+      e.cost === cost &&
+      e.rebate === rebate &&
+      e.damage === damage &&
+      e.unsummonCount === unsummonCount &&
+      e.defense === defense &&
+      e.speed === speed &&
+      e.range === range &&
+      e.lumbering === lumbering &&
+      e.flying === flying &&
+      e.persistent === persistent &&
+      e.spawn === spawn &&
+      e.flurry === flurry &&
+      e.blink === blink
+    ) {
+      return e;
+    }
+  }
+  return null;
+}
+
 /** Decode an 8-byte wire `UnitDef` (`units.rs::UnitDef::from_bytes`). */
 export function decodeUnitDefBytes(b: Uint8Array, offset: number, unitIdx: number): UnitDef | null {
   const attackDmg = b[offset];
@@ -273,6 +356,14 @@ export function decodeUnitDefBytes(b: Uint8Array, offset: number, unitIdx: numbe
 
   const isUnsummon = (flags & FLAG_UNSUMMON) !== 0;
   const unsummonCount = isUnsummon ? (attackDmg === 0 ? 1 : attackDmg) : 0;
+  const damage = isUnsummon ? 0 : attackDmg;
+  const lumbering = (flags & FLAG_LUMBERING) !== 0;
+  const flying = (flags & FLAG_FLYING) !== 0;
+  const persistent = (flags & FLAG_PERSISTENT) !== 0;
+  const spawn = (flags & FLAG_SPAWN) !== 0;
+  const necromancer = (flags & FLAG_NECRO) !== 0;
+  const flurry = (flags2 & FLAG2_FLURRY) !== 0;
+  const blink = (flags2 & FLAG2_BLINK) !== 0;
   const terrainSpawn: TerrainId[] = [];
   if ((flags2 & FLAG2_TERRAIN_FIRESTORM) !== 0) terrainSpawn.push(0);
   if ((flags2 & FLAG2_TERRAIN_EARTHQUAKE) !== 0) terrainSpawn.push(1);
@@ -290,32 +381,51 @@ export function decodeUnitDefBytes(b: Uint8Array, offset: number, unitIdx: numbe
     classic.range === range &&
     classic.cost === cost &&
     classic.rebate === rebate &&
-    !!classic.lumbering === ((flags & FLAG_LUMBERING) !== 0) &&
-    !!classic.flying === ((flags & FLAG_FLYING) !== 0) &&
-    !!classic.persistent === ((flags & FLAG_PERSISTENT) !== 0) &&
-    !!classic.spawn === ((flags & FLAG_SPAWN) !== 0) &&
+    !!classic.lumbering === lumbering &&
+    !!classic.flying === flying &&
+    !!classic.persistent === persistent &&
+    !!classic.spawn === spawn &&
     (classic.attack === "unsummon") === isUnsummon &&
     (isUnsummon || classic.damage === attackDmg) &&
     flags2 === 0;
 
+  const adopted =
+    !matchesClassic && !necromancer
+      ? matchAdoptedCatalog(
+          cost,
+          rebate,
+          damage,
+          unsummonCount,
+          defense,
+          speed,
+          range,
+          lumbering,
+          flying,
+          persistent,
+          spawn,
+          flurry,
+          blink,
+        )
+      : null;
+
   return {
-    name: matchesClassic ? classic.name : fallbackName,
-    ch: matchesClassic ? classic.ch : fallbackCh,
+    name: matchesClassic ? classic.name : (adopted?.name ?? fallbackName),
+    ch: matchesClassic ? classic.ch : (adopted?.ch ?? fallbackCh),
     attack: isUnsummon ? "unsummon" : String(attackDmg),
-    damage: isUnsummon ? 0 : attackDmg,
+    damage,
     unsummonCount,
     defense,
     speed,
     range,
     cost,
     rebate,
-    necromancer: (flags & FLAG_NECRO) !== 0 || undefined,
-    lumbering: (flags & FLAG_LUMBERING) !== 0 || undefined,
-    flying: (flags & FLAG_FLYING) !== 0 || undefined,
-    persistent: (flags & FLAG_PERSISTENT) !== 0 || undefined,
-    spawn: (flags & FLAG_SPAWN) !== 0 || undefined,
-    flurry: (flags2 & FLAG2_FLURRY) !== 0 || undefined,
-    blink: (flags2 & FLAG2_BLINK) !== 0 || undefined,
+    necromancer: necromancer || undefined,
+    lumbering: lumbering || undefined,
+    flying: flying || undefined,
+    persistent: persistent || undefined,
+    spawn: spawn || undefined,
+    flurry: flurry || undefined,
+    blink: blink || undefined,
     ward: (flags2 & FLAG2_WARD) !== 0 ? 1 : undefined,
     infMana: (flags2 & FLAG2_INF_MANA) !== 0 || undefined,
     terrainSpawn: terrainSpawn.length > 0 ? terrainSpawn : undefined,

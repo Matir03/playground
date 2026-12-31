@@ -12,6 +12,7 @@
  */
 
 import { FALLBACK_UNIT_CHARS, formatUnitAttack, type UnitDef } from "./units";
+import type { SpecialTechKind } from "./generaling";
 
 // ── hex tile geometry ───────────────────────────────────────────────────────
 
@@ -56,6 +57,91 @@ export interface UnitGlyphProps {
   y?: number;
 }
 
+function necroVariantKey(def?: UnitDef | null): string | null {
+  const n = def?.name?.toLowerCase().trim() ?? "";
+  if (n.includes("arcane")) return "arcane";
+  if (n.includes("zombie") && (def?.necromancer || n.includes("necro"))) return "zombie";
+  if (n.includes("deadly")) return "deadly";
+  if (n.includes("ranged")) return "ranged";
+  if (n.includes("flurry")) return "flurry";
+  if (n.includes("mounted")) return "mounted";
+  if (n.includes("mana")) return "mana";
+  if (n.includes("terrain")) return "terrain";
+  if (def?.necromancer) {
+    if (def.infMana) return "mana";
+    if ((def.terrainSpawn?.length ?? 0) > 0) return "terrain";
+    if (def.flurry) return "flurry";
+    if (def.speed >= 2) return "mounted";
+    if (def.range >= 2) return "ranged";
+    if (def.damage >= 10) return "deadly";
+  }
+  return null;
+}
+
+function NecroBannerSigil({ variant, color, cutout }: { variant: string | null; color: string; cutout: string }) {
+  switch (variant) {
+    case "arcane": // Arcane Necro — 4-point star
+      return (
+        <path d="M-6.4,-10.6 L-5.8,-8.9 L-4.4,-8.4 L-5.8,-7.9 L-6.4,-6.2 L-7.0,-7.9 L-8.4,-8.4 L-7.0,-8.9 Z" />
+      );
+    case "zombie": // Zombie Necro — mini skull
+      return (
+        <>
+          <circle cx={-6.4} cy={-8.8} r={1.45} />
+          <rect x={-7.2} y={-7.6} width={1.6} height={1.2} />
+          <circle cx={-6.9} cy={-9.0} r={0.4} fill={cutout} />
+          <circle cx={-5.9} cy={-9.0} r={0.4} fill={cutout} />
+        </>
+      );
+    case "deadly": // Deadly Necro — upright blade
+      return (
+        <path d="M-6.4,-10.8 L-5.5,-9.4 L-5.8,-7.0 L-4.8,-7.0 L-4.8,-6.3 L-6.0,-6.3 L-6.0,-5.5 L-6.8,-5.5 L-6.8,-6.3 L-8.0,-6.3 L-8.0,-7.0 L-7.0,-7.0 L-7.3,-9.4 Z" />
+      );
+    case "ranged": // Ranged Necro — target bullseye
+      return (
+        <>
+          <circle cx={-6.4} cy={-8.4} r={1.5} fill="none" stroke={color} strokeWidth={0.75} />
+          <circle cx={-6.4} cy={-8.4} r={0.55} />
+        </>
+      );
+    case "flurry": // Flurry Necro — triple-star dots
+      return (
+        <>
+          <circle cx={-6.4} cy={-10.0} r={0.68} />
+          <circle cx={-7.4} cy={-7.6} r={0.68} />
+          <circle cx={-5.4} cy={-7.6} r={0.68} />
+        </>
+      );
+    case "mounted": // Mounted Necro — swift chevron
+      return <path d="M-7.8,-6.6 L-6.4,-10.2 L-5.0,-6.6 L-5.9,-6.6 L-6.4,-8.2 L-6.9,-6.6 Z" />;
+    case "mana": // Mana Necro — arcane droplet
+      return (
+        <>
+          <path d="M-6.4,-10.6 C-5.0,-9.0 -4.8,-7.4 -6.4,-6.2 C-8.0,-7.4 -7.8,-9.0 -6.4,-10.6 Z" />
+          <circle cx={-6.4} cy={-8.0} r={0.55} fill={cutout} />
+        </>
+      );
+    case "terrain": // Terrain Necro — 4-element diamond cross
+      return (
+        <path d="M-6.4,-10.6 L-5.7,-9.6 L-6.4,-8.6 L-7.1,-9.6 Z M-6.4,-8.2 L-5.7,-7.2 L-6.4,-6.2 L-7.1,-7.2 Z M-8.1,-8.4 L-7.2,-9.1 L-6.5,-8.4 L-7.2,-7.7 Z M-4.7,-8.4 L-5.6,-9.1 L-6.3,-8.4 L-5.6,-7.7 Z" />
+      );
+    default:
+      return null;
+  }
+}
+
+const CLASSIC_KEYS: readonly string[] = ["necromancer", "zombie", "skeleton", "serpent", "warg", "ghost"];
+
+function resolveUnitIconKey(unit: number, def?: UnitDef | null): string | null {
+  if (unit === 0 || def?.necromancer) return "necromancer";
+  const raw = def?.name?.toLowerCase().trim() ?? "";
+  if (raw && !raw.startsWith("slot") && !raw.startsWith("unit")) {
+    return raw;
+  }
+  if (unit >= 0 && unit < CLASSIC_KEYS.length) return CLASSIC_KEYS[unit];
+  return null;
+}
+
 /** Clean, minimal monochrome vector glyph for each unit, centered in `-12..12`. */
 export function UnitGlyph({
   unit,
@@ -68,16 +154,19 @@ export function UnitGlyph({
 }: UnitGlyphProps) {
   const tf =
     x !== 0 || y !== 0 || scale !== 1 ? `translate(${x},${y}) scale(${scale})` : undefined;
+  const iconKey = resolveUnitIconKey(unit, def);
 
-  switch (unit) {
-    case 0: // Necromancer — clean icon-like asymmetric-arm N5 silhouette + full-pole blank banner clear of head
+  switch (iconKey) {
+    case "necromancer": { // Necromancer — clean asymmetric-arm silhouette + full-pole banner (with optional advanced necro sigil)
+      const necroVar = necroVariantKey(def);
       return (
         <g transform={tf} fill={color}>
           {/* Full-height banner pole extending to the floor behind left sleeve, banner fully clear of hood */}
           <line x1={-6.4} y1={-12.4} x2={-6.4} y2={9.8} stroke={color} strokeWidth={1.3} strokeLinecap="round" />
           <line x1={-9.2} y1={-11.8} x2={-3.6} y2={-11.8} stroke={color} strokeWidth={1.3} strokeLinecap="round" />
           <rect x={-8.6} y={-11.6} width={4.4} height={6.4} rx={0.45} fill={cutout} stroke={color} strokeWidth={1.15} />
-          {/* Smooth rounded faceless hood + A5 asymmetric sleeves (left raised, right sweeping low) + flared robe */}
+          <NecroBannerSigil variant={necroVar} color={color} cutout={cutout} />
+          {/* Smooth rounded faceless hood + asymmetric sleeves (left raised, right sweeping low) + flared robe */}
           <g transform="translate(1.2,0)">
             <path d="M0,-8.6 C2.6,-8.6 4.0,-6.6 3.8,-3.6 C7.0,-3.2 9.6,-1.8 11.4,0.8 C10.6,3.4 9.2,5.2 7.2,6.0 C6.2,4.0 5.2,2.4 4.0,1.8 L6.2,9.8 L-6.2,9.8 L-4.0,1.6 C-5.2,1.8 -6.4,2.4 -7.6,3.2 C-9.4,1.4 -10.8,-1.0 -11.4,-4.0 C-9.2,-4.4 -6.6,-4.2 -3.8,-3.6 C-4.0,-6.6 -2.6,-8.6 0,-8.6 Z" />
             {/* Smooth rounded faceless oval void (no eyes) */}
@@ -87,8 +176,9 @@ export function UnitGlyph({
           </g>
         </g>
       );
+    }
 
-    case 1: // Zombie — bold front-3/4 shambling undead (matching physical tile's lurching pose in clean flat silhouette)
+    case "zombie": // Zombie — bold front-3/4 shambling undead (matching physical tile's lurching pose in clean flat silhouette)
       return (
         <g transform={tf} fill={color}>
           {/* Tilted gaunt head */}
@@ -100,7 +190,7 @@ export function UnitGlyph({
         </g>
       );
 
-    case 2: // Skeleton — skeletal warrior unit wielding a sweeping diagonal poleaxe
+    case "skeleton": // Skeleton — skeletal warrior unit wielding a sweeping diagonal poleaxe
       return (
         <g transform={tf} fill={color}>
           {/* Diagonal halberd shaft + spear tip */}
@@ -125,7 +215,7 @@ export function UnitGlyph({
         </g>
       );
 
-    case 3: // Serpent — sleek heraldic coiled King Cobra with flared hood
+    case "serpent": // Serpent — sleek heraldic coiled King Cobra with flared hood
       return (
         <g transform={tf} fill={color}>
           {/* Raised head, broad flared hood & flowing S-coil body */}
@@ -144,7 +234,7 @@ export function UnitGlyph({
         </g>
       );
 
-    case 4: // Warg — clean bold geometric wolf head profile (close to original Warg silhouette)
+    case "warg": // Warg — clean bold geometric wolf head profile (close to original Warg silhouette)
       return (
         <g transform={tf} fill={color}>
           <path d="M-6.8,8.4 L-5.8,-1.8 L-7.4,-8.6 L-2.6,-5.2 L1.4,-8.4 L2.8,-4.2 L8.8,-1.4 L8.0,1.6 L3.6,1.8 L7.0,3.2 L5.8,4.8 L2.4,3.8 L4.6,8.4 Z" />
@@ -152,7 +242,7 @@ export function UnitGlyph({
         </g>
       );
 
-    case 5: // Ghost — clean flowing spectral phantom with hollow eyes & drifting wispy tail
+    case "ghost": // Ghost — clean flowing spectral phantom with hollow eyes & drifting wispy tail
       return (
         <g transform={tf} fill={color}>
           <path d="M0.6,-9.2 C4.2,-9.2 6.4,-6.6 6.4,-2.8 C7.8,-1.8 9.0,-0.4 9.4,1.2 C7.6,1.0 6.4,1.6 5.4,2.8 C4.6,5.4 3.0,7.4 0.8,8.8 L1.4,6.0 C-0.4,8.0 -2.6,9.0 -5.0,8.8 L-3.2,6.2 C-5.6,7.6 -8.0,7.4 -9.6,6.0 C-7.2,4.4 -6.0,2.4 -5.4,-0.2 C-6.4,-0.2 -7.6,0.0 -8.6,0.6 C-7.6,-1.6 -6.2,-3.0 -4.8,-3.6 C-4.6,-6.8 -2.6,-9.2 0.6,-9.2 Z" />
@@ -161,8 +251,221 @@ export function UnitGlyph({
         </g>
       );
 
+    case "rat": // Rat (Proposal A: Hunched Profile)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-6.4,3.4 C-6.6,-1.4 -3.8,-5.2 0.2,-5.2 C2.2,-5.2 3.8,-4.2 5.0,-3.0 C6.8,-2.4 8.8,-1.2 10.4,-0.2 C8.8,1.2 6.6,2.0 4.6,2.0 L5.8,4.6 L3.6,4.6 L2.4,2.4 C0.4,3.0 -1.6,3.0 -3.2,2.4 L-2.4,4.8 L-5.2,4.8 C-6.0,4.6 -6.4,4.0 -6.4,3.4 Z" />
+          <circle cx={2.2} cy={-5.6} r={2.3} />
+          <circle cx={2.3} cy={-5.5} r={1.0} fill={cutout} />
+          <path d="M-5.8,2.6 C-9.6,2.0 -10.4,-2.2 -7.8,-4.6 C-6.4,-5.8 -4.4,-5.4 -4.6,-3.8" fill="none" stroke={color} strokeWidth={1.35} strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M-5.8,3.6 C-9.4,5.4 -5.4,8.8 1.6,8.2 C5.2,7.8 8.0,6.8 9.2,5.6" fill="none" stroke={color} strokeWidth={1.2} strokeLinecap="round" strokeLinejoin="round" />
+          <circle cx={5.8} cy={-1.2} r={0.85} fill={cutout} />
+          <path d="M7.6,0.2 L9.4,0.8 M7.4,1.0 L8.8,1.8" fill="none" stroke={cutout} strokeWidth={0.65} strokeLinecap="round" strokeLinejoin="round" />
+        </g>
+      );
+
+    case "bat": // Bat (Proposal A: Spread-Wing Scallop)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M0,-4.4 L-1.8,-8.0 L-3.2,-4.0 C-5.4,-6.8 -8.8,-7.4 -11.4,-4.6 C-10.4,-1.0 -9.6,2.2 -8.4,5.0 C-7.4,2.8 -6.0,2.2 -4.8,3.6 C-3.8,1.8 -2.4,1.8 -1.6,4.2 L0,6.6 L1.6,4.2 C2.4,1.8 3.8,1.8 4.8,3.6 C6.0,2.2 7.4,2.8 8.4,5.0 C9.6,2.2 10.4,-1.0 11.4,-4.6 C8.8,-7.4 5.4,-6.8 3.2,-4.0 L1.8,-8.0 Z" />
+          <circle cx={-1.3} cy={-2.4} r={0.78} fill={cutout} />
+          <circle cx={1.3} cy={-2.4} r={0.78} fill={cutout} />
+          <path d="M-1.2,0.0 L-0.4,0.0 L-0.8,1.6 Z M1.2,0.0 L0.4,0.0 L0.8,1.6 Z" fill={cutout} />
+        </g>
+      );
+
+    case "cerberus": // Cerberus (Proposal A: Tri-Head Heraldic Bust)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-2.8,-2.0 L-3.6,-9.2 L-0.8,-6.2 L0.8,-6.2 L3.6,-9.2 L2.8,-2.0 L2.2,2.8 L-2.2,2.8 Z" />
+          <path d="M-3.0,3.2 L-6.4,1.2 L-10.8,0.4 L-9.4,-2.2 L-11.0,-3.6 L-6.4,-4.4 L-7.2,-7.6 L-3.6,-4.4 L-2.6,1.0 Z" />
+          <path d="M3.0,3.2 L6.4,1.2 L10.8,0.4 L9.4,-2.2 L11.0,-3.6 L6.4,-4.4 L7.2,-7.6 L3.6,-4.4 L2.6,1.0 Z" />
+          <path d="M-6.4,3.0 L6.4,3.0 L7.6,8.8 L-7.6,8.8 Z" />
+          <path d="M-6.6,4.8 L6.6,4.8" fill="none" stroke={cutout} strokeWidth={1.05} strokeLinecap="round" strokeLinejoin="round" />
+          <circle cx={-1.1} cy={-3.4} r={0.72} fill={cutout} />
+          <circle cx={1.1} cy={-3.4} r={0.72} fill={cutout} />
+          <circle cx={-6.0} cy={-2.4} r={0.78} fill={cutout} />
+          <circle cx={6.0} cy={-2.4} r={0.78} fill={cutout} />
+          <circle cx={-3.4} cy={6.8} r={0.8} fill={cutout} />
+          <circle cx={0.0} cy={6.8} r={0.8} fill={cutout} />
+          <circle cx={3.4} cy={6.8} r={0.8} fill={cutout} />
+        </g>
+      );
+
+    case "harpy": // Harpy (Proposal B: Swooping Raptor Profile)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-9.8,-6.2 C-5.4,-8.6 -0.8,-7.2 2.2,-4.0 C3.6,-6.2 6.2,-6.8 8.2,-5.4 C6.8,-4.4 6.6,-3.2 7.8,-2.2 C6.2,-1.6 4.6,-1.6 3.4,-2.2 C2.8,0.4 3.4,2.8 5.2,5.0 L7.6,6.4 L5.2,6.8 L6.2,9.0 L3.6,7.6 L2.2,9.4 L1.2,6.4 C-1.4,5.4 -3.8,3.6 -5.4,1.2 L-9.6,3.2 L-7.4,-0.4 L-10.6,-1.6 L-7.4,-3.4 Z" />
+          <circle cx={4.8} cy={-4.6} r={0.72} fill={cutout} />
+          <path d="M-7.2,-4.4 L-1.4,-4.2 M-6.8,-1.8 L-1.8,-2.0 M-5.2,0.4 L-1.6,-0.2" fill="none" stroke={cutout} strokeWidth={0.8} strokeLinecap="round" strokeLinejoin="round" />
+        </g>
+      );
+
+    case "goblin": // Goblin (Proposal B: Crouched Goblin Archer)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-3.2,-8.4 C-1.2,-8.4 0.2,-7.0 0.2,-5.0 L-1.2,-3.8 L1.8,-2.4 L1.2,2.6 L3.0,8.6 L0.8,8.6 L-0.8,4.0 L-3.2,8.6 L-5.4,8.6 L-4.2,2.4 L-6.2,-1.4 L-5.0,-4.4 L-9.6,-6.2 L-5.4,-6.4 C-5.2,-7.8 -4.4,-8.4 -3.2,-8.4 Z" />
+          <circle cx={-2.0} cy={-6.0} r={0.7} fill={cutout} />
+          <path d="M4.2,-7.6 C8.4,-4.4 8.4,2.8 4.2,6.0" fill="none" stroke={color} strokeWidth={1.35} strokeLinecap="round" strokeLinejoin="round" />
+          <line x1={4.2} y1={-7.2} x2={4.2} y2={5.6} stroke={color} strokeWidth={0.7} strokeLinecap="round" />
+          <line x1={0.0} y1={-0.8} x2={10.0} y2={-0.8} stroke={color} strokeWidth={1.05} strokeLinecap="round" />
+          <path d="M8.0,-2.4 L10.8,-0.8 L8.0,0.8 Z" />
+        </g>
+      );
+
+    case "gargoyle": // Gargoyle (Proposal A: Perched Gothic Gargoyle)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-2.2,-1.6 C-5.6,-6.8 -8.8,-8.8 -10.8,-6.2 C-10.6,-1.6 -9.0,2.4 -5.8,4.6 L-4.8,1.6 Z" />
+          <path d="M2.2,-1.6 C5.6,-6.8 8.8,-8.8 10.8,-6.2 C10.6,-1.6 9.0,2.4 5.8,4.6 L4.8,1.6 Z" />
+          <path d="M0,-6.6 L-2.6,-9.8 L-3.4,-6.2 C-4.4,-4.8 -4.4,-2.8 -3.2,-1.6 L-4.8,2.2 L-5.8,6.6 L-7.8,6.6 L-7.8,9.2 L7.8,9.2 L7.8,6.6 L5.8,6.6 L4.8,2.2 L3.2,-1.6 C4.4,-2.8 4.4,-4.8 3.4,-6.2 L2.6,-9.8 Z" />
+          <ellipse cx={-1.5} cy={-4.4} rx={0.95} ry={0.6} transform="rotate(16 -1.5 -4.4)" fill={cutout} />
+          <ellipse cx={1.5} cy={-4.4} rx={0.95} ry={0.6} transform="rotate(-16 1.5 -4.4)" fill={cutout} />
+          <path d="M-1.8,2.4 L1.8,2.4 L1.0,6.4 L-1.0,6.4 Z" fill={cutout} />
+        </g>
+      );
+
+    case "specter": // Specter (Proposal A: Hooded Reaper Shroud)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-1.0,-9.8 C2.0,-8.2 3.8,-5.4 3.4,-2.4 C5.4,-1.4 6.6,0.4 6.8,2.6 C4.6,2.2 3.4,3.4 2.6,5.8 L-1.0,9.8 L-4.4,5.4 C-5.4,3.2 -6.8,2.4 -8.8,2.8 C-8.4,0.2 -7.0,-1.6 -5.0,-2.4 C-5.4,-5.4 -3.6,-8.2 -1.0,-9.8 Z" />
+          <ellipse cx={-1.0} cy={-4.6} rx={2.2} ry={2.6} fill={cutout} />
+          <circle cx={-1.8} cy={-4.8} r={0.62} />
+          <circle cx={-0.2} cy={-4.8} r={0.62} />
+          <path d="M4.2,8.4 L6.4,-4.4" fill="none" stroke={color} strokeWidth={1.15} strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M6.4,-4.8 C9.8,-4.6 10.6,-1.4 9.0,1.2 C9.0,-1.0 8.2,-2.6 6.2,-3.0 Z" />
+        </g>
+      );
+
+    case "wraith": // Wraith (Proposal A: Crowned Ringwraith)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-4.6,-4.2 L-5.2,-8.8 L-2.8,-6.2 L-2.0,-9.8 L0,-6.8 L2.0,-9.8 L2.8,-6.2 L5.2,-8.8 L4.6,-4.2 Z" />
+          <path d="M-4.6,-3.8 L4.6,-3.8 L9.8,0.2 L7.6,4.0 L5.4,2.8 L6.6,9.4 L2.6,7.4 L0,9.8 L-2.6,7.4 L-6.6,9.4 L-5.4,2.8 L-7.6,4.0 L-9.8,0.2 Z" />
+          <path d="M-3.0,-3.2 L3.0,-3.2 L2.2,-0.8 L0,0.2 L-2.2,-0.8 Z" fill={cutout} />
+          <path d="M0,1.2 L0,7.2 M-4.2,0.4 L-1.6,1.8 M4.2,0.4 L1.6,1.8" fill="none" stroke={cutout} strokeWidth={0.85} strokeLinecap="round" strokeLinejoin="round" />
+        </g>
+      );
+
+    case "banshee": // Banshee (Proposal B: Sonic-Wail Banshee)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-3.6,-8.8 C-0.8,-8.8 1.2,-6.8 1.4,-4.2 L2.2,-1.6 L0.2,0.4 L1.8,2.6 C0.4,5.4 -1.4,7.6 -3.8,9.2 C-4.6,6.4 -5.8,4.8 -8.2,4.4 C-6.8,2.4 -6.6,0.4 -7.4,-1.4 C-9.0,-1.8 -10.2,-3.0 -10.8,-4.6 C-8.6,-4.8 -7.4,-6.0 -6.6,-7.6 C-5.8,-8.4 -4.8,-8.8 -3.6,-8.8 Z" />
+          <circle cx={-1.6} cy={-4.6} r={0.95} fill={cutout} />
+          <ellipse cx={0.4} cy={-1.0} rx={1.3} ry={1.9} transform="rotate(-10 0.4 -1.0)" fill={cutout} />
+          <path d="M4.2,-4.6 C6.2,-2.4 6.2,1.6 4.2,3.8" fill="none" stroke={color} strokeWidth={1.3} strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M6.8,-6.8 C9.8,-3.4 9.8,2.6 6.8,6.0" fill="none" stroke={color} strokeWidth={1.3} strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M9.4,-8.6 C11.4,-4.4 11.4,3.6 9.4,7.8" fill="none" stroke={color} strokeWidth={1.1} strokeLinecap="round" strokeLinejoin="round" />
+        </g>
+      );
+
+    case "wight": // Wight (Proposal A: Horned Helm & Twin Blades)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-9.6,-8.6 L-7.4,-9.6 L9.4,7.4 L7.4,9.2 Z" />
+          <path d="M9.6,-8.6 L7.4,-9.6 L-9.4,7.4 L-7.4,9.2 Z" />
+          <path d="M0,-6.6 C3.6,-6.6 5.6,-4.2 5.6,-0.4 L4.8,5.4 L0,8.2 L-4.8,5.4 L-5.6,-0.4 C-5.6,-4.2 -3.6,-6.6 0,-6.6 Z" stroke={cutout} strokeWidth={0.9} strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M-5.2,-2.6 C-8.4,-3.8 -9.8,-6.4 -9.2,-9.4 C-7.4,-7.6 -5.8,-6.2 -3.8,-5.4 Z" />
+          <path d="M5.2,-2.6 C8.4,-3.8 9.8,-6.4 9.2,-9.4 C7.4,-7.6 5.8,-6.2 3.8,-5.4 Z" />
+          <path d="M-3.6,-2.2 L3.6,-2.2 L3.6,-0.4 L0.9,-0.4 L0.9,4.8 L-0.9,4.8 L-0.9,-0.4 L-3.6,-0.4 Z" fill={cutout} />
+        </g>
+      );
+
+    case "vampire": // Vampire (Proposal A: High-Collared Count)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-3.4,-3.8 L-8.6,-8.6 L-9.8,-1.8 C-10.8,1.8 -10.2,5.6 -8.0,8.6 C-6.2,6.4 -4.4,6.4 -3.2,8.8 L0,6.6 L3.2,8.8 C4.4,6.4 6.2,6.4 8.0,8.6 C10.2,5.6 10.8,1.8 9.8,-1.8 L8.6,-8.6 L3.4,-3.8 Z" />
+          <path d="M0,-9.2 C2.6,-9.2 4.0,-7.4 3.8,-4.6 C3.6,-2.0 2.0,-0.4 0,0.0 C-2.0,-0.4 -3.6,-2.0 -3.8,-4.6 C-4.0,-7.4 -2.6,-9.2 0,-9.2 Z" stroke={cutout} strokeWidth={0.9} strokeLinecap="round" strokeLinejoin="round" />
+          <ellipse cx={-1.4} cy={-5.0} rx={0.95} ry={0.55} transform="rotate(16 -1.4 -5.0)" fill={cutout} />
+          <ellipse cx={1.4} cy={-5.0} rx={0.95} ry={0.55} transform="rotate(-16 1.4 -5.0)" fill={cutout} />
+          <path d="M-1.2,-2.2 L-0.4,-2.2 L-0.8,-0.8 Z M1.2,-2.2 L0.4,-2.2 L0.8,-0.8 Z" fill={cutout} />
+          <path d="M-2.2,0.8 L2.2,0.8 L0,5.2 Z" fill={cutout} />
+        </g>
+      );
+
+    case "haunt": // Haunt (Proposal A: Ghost-Flame Lantern)
+      return (
+        <g transform={tf} fill={color}>
+          <circle cx={0} cy={-8.8} r={1.4} fill="none" stroke={color} strokeWidth={1.1} />
+          <path d="M-5.8,-5.4 L0,-8.0 L5.8,-5.4 Z" />
+          <path d="M-5.2,-5.0 L5.2,-5.0 L4.2,5.6 L-4.2,5.6 Z" />
+          <path d="M-3.4,-3.8 L3.4,-3.8 L2.6,4.2 L-2.6,4.2 Z" fill={cutout} />
+          <path d="M0,-3.2 C1.8,-1.4 2.2,1.2 1.4,3.0 C0.6,3.8 -0.6,3.8 -1.4,3.0 C-2.2,1.2 -1.8,-1.4 0,-3.2 Z" />
+          <circle cx={-0.7} cy={0.4} r={0.48} fill={cutout} />
+          <circle cx={0.7} cy={0.4} r={0.48} fill={cutout} />
+          <path d="M-5.2,5.6 L5.2,5.6 L2.4,8.6 L0,9.8 L-2.4,8.6 Z" />
+          <path d="M-7.2,-2.0 C-9.4,-0.4 -9.2,2.6 -7.2,4.4 M7.2,-2.0 C9.4,-0.4 9.2,2.6 7.2,4.4" fill="none" stroke={color} strokeWidth={1.0} strokeLinecap="round" strokeLinejoin="round" />
+        </g>
+      );
+
+    case "witch": // Witch (Proposal B: Flying Witch on Broom)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-9.8,5.8 L9.8,-2.0" fill="none" stroke={color} strokeWidth={1.3} strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M-11.0,4.0 L-6.4,3.4 L-6.0,7.6 L-10.8,8.4 L-9.4,6.4 Z" />
+          <path d="M-3.0,-1.8 L-1.6,-5.2 L-5.2,-5.6 L-1.2,-7.0 L1.8,-10.0 L1.6,-6.4 L4.2,-5.4 L1.2,-4.4 L1.6,-1.6 L4.6,-0.2 L3.8,1.4 L0.8,0.6 L0.2,3.2 L-3.6,3.4 L-4.8,0.4 Z" />
+          <path d="M-3.0,-1.4 C-5.8,-1.8 -8.2,-0.6 -9.6,1.2 C-7.2,1.0 -5.2,1.4 -3.6,2.2 Z" />
+        </g>
+      );
+
+    case "lich": // Lich (Proposal A: Crowned Skull & Phylactery)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-5.4,-4.6 L-6.0,-9.2 L-2.6,-6.8 L0,-10.2 L2.6,-6.8 L6.0,-9.2 L5.4,-4.6 Z" />
+          <path d="M-5.2,-4.0 L5.2,-4.0 C6.2,-1.6 5.8,1.4 4.0,3.2 L3.4,5.8 L-3.4,5.8 L-4.0,3.2 C-5.8,1.4 -6.2,-1.6 -5.2,-4.0 Z" />
+          <ellipse cx={-2.2} cy={-1.2} rx={1.35} ry={1.45} transform="rotate(-8 -2.2 -1.2)" fill={cutout} />
+          <ellipse cx={2.2} cy={-1.2} rx={1.35} ry={1.45} transform="rotate(8 2.2 -1.2)" fill={cutout} />
+          <path d="M0,0.4 L1.0,2.4 L-1.0,2.4 Z" fill={cutout} />
+          <path d="M-1.8,3.6 L-1.8,5.4 M0,3.6 L0,5.4 M1.8,3.6 L1.8,5.4" fill="none" stroke={cutout} strokeWidth={0.75} strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M0,6.4 L3.4,8.2 L0,10.0 L-3.4,8.2 Z" />
+          <circle cx={0} cy={8.2} r={0.8} fill={cutout} />
+        </g>
+      );
+
+    case "sorcerer": // Sorcerer (Proposal A: Twin Unsummon Stars Mage)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M0,-8.8 C2.4,-8.8 3.8,-7.0 3.6,-4.2 L6.8,-2.2 L5.8,0.4 L3.6,-0.6 L5.4,9.2 L-5.4,9.2 L-3.6,-0.6 L-5.8,0.4 L-6.8,-2.2 L-3.6,-4.2 C-3.8,-7.0 -2.4,-8.8 0,-8.8 Z" />
+          <path d="M0,-7.0 L1.8,-4.2 L0,-2.0 L-1.8,-4.2 Z" fill={cutout} />
+          <path d="M0,0.4 L0,7.4" fill="none" stroke={cutout} strokeWidth={0.9} strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M-8.0,-7.8 L-7.2,-5.4 L-4.8,-4.6 L-7.2,-3.8 L-8.0,-1.4 L-8.8,-3.8 L-11.2,-4.6 L-8.8,-5.4 Z" />
+          <path d="M8.0,-7.8 L8.8,-5.4 L11.2,-4.6 L8.8,-3.8 L8.0,-1.4 L7.2,-3.8 L4.8,-4.6 L7.2,-5.4 Z" />
+        </g>
+      );
+
+    case "shrieker": // Shrieker (Proposal C: Sprinting Shrieker Stalker)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-9.6,3.2 C-7.4,-1.4 -4.0,-4.4 0.8,-4.6 L-1.2,-7.6 L3.0,-5.4 L2.6,-8.2 L6.4,-5.0 L10.2,-3.6 L5.2,-0.8 L9.6,2.0 L5.0,3.0 L6.8,7.6 L4.2,7.6 L2.4,3.4 C0.0,4.0 -2.6,3.8 -4.8,3.2 L-5.4,7.8 L-8.0,7.8 L-7.2,3.6 Z" />
+          <circle cx={4.0} cy={-3.4} r={0.88} fill={cutout} />
+          <path d="M-7.8,-2.2 L-10.6,-2.2 M-8.6,0.2 L-11.2,0.2" fill="none" stroke={color} strokeWidth={1.0} strokeLinecap="round" strokeLinejoin="round" />
+        </g>
+      );
+
+    case "horror": // Horror (Proposal A: Eldritch Tentacled Eye-Mass)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M0,-9.0 C5.0,-9.0 8.2,-5.8 8.0,-1.4 C7.8,1.2 6.6,3.0 5.0,4.0 C7.0,5.2 9.2,5.0 10.6,3.2 C10.4,6.4 8.2,8.4 4.8,7.6 C4.4,9.2 3.2,10.0 1.8,9.8 C2.4,8.0 2.0,6.4 1.0,5.4 L0,9.4 L-1.0,5.4 C-2.0,6.4 -2.4,8.0 -1.8,9.8 C-3.2,10.0 -4.4,9.2 -4.8,7.6 C-8.2,8.4 -10.4,6.4 -10.6,3.2 C-9.2,5.0 -7.0,5.2 -5.0,4.0 C-6.6,3.0 -7.8,1.2 -8.0,-1.4 C-8.2,-5.8 -5.0,-9.0 0,-9.0 Z" />
+          <ellipse cx={0} cy={-3.0} rx={3.0} ry={2.1} fill={cutout} />
+          <ellipse cx={0} cy={-3.0} rx={0.8} ry={1.8} />
+          <circle cx={-4.8} cy={-1.6} r={1.1} fill={cutout} />
+          <circle cx={4.8} cy={-1.6} r={1.1} fill={cutout} />
+          <circle cx={-3.2} cy={1.4} r={0.85} fill={cutout} />
+          <circle cx={3.2} cy={1.4} r={0.85} fill={cutout} />
+        </g>
+      );
+
+    case "void": // Void (Proposal A: 3-Arm Black-Hole Vortex)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M0,-9.6 C4.4,-9.4 7.6,-6.6 7.8,-2.8 C5.6,-4.8 3.2,-5.8 0.4,-5.4 C2.6,-3.8 4.0,-1.4 3.6,1.4 C6.8,1.0 9.0,-0.8 10.0,-3.4 C10.4,1.2 8.2,5.6 4.0,7.8 C4.8,5.0 4.6,2.4 2.8,0.4 C2.2,3.0 0.4,5.0 -2.2,5.6 C-0.2,8.0 2.4,9.2 5.4,9.0 C1.2,10.6 -3.8,9.4 -6.8,6.2 C-4.0,6.2 -1.6,5.2 -0.2,3.2 C-2.8,3.4 -5.2,2.2 -6.6,-0.2 C-8.2,2.2 -8.6,5.2 -7.4,7.8 C-10.4,4.2 -10.8,-1.0 -8.2,-5.4 C-7.4,-2.6 -5.8,-0.8 -3.4,-0.2 C-4.8,-2.8 -4.4,-5.8 -2.6,-8.0 C-5.4,-7.8 -7.8,-6.6 -9.4,-4.4 C-7.2,-8.2 -3.8,-9.8 0,-9.6 Z" />
+          <circle cx={0} cy={0} r={3.8} fill={cutout} />
+          <path d="M0,-2.8 L0.8,-0.8 L2.8,0 L0.8,0.8 L0,2.8 L-0.8,0.8 L-2.8,0 L-0.8,-0.8 Z" />
+        </g>
+      );
+
     default: {
-      // Variable arb24 / Wave-3+ roster unit: iconic crest silhouette with unit letter.
+      // Unknown custom roster unit: iconic crest silhouette with unit letter.
       const letter = def?.ch ?? FALLBACK_UNIT_CHARS[unit] ?? "?";
       const isFly = !!def?.flying;
       const isRanged = (def?.range ?? 1) >= 2;
@@ -194,6 +497,60 @@ export function UnitGlyph({
         </g>
       );
     }
+  }
+}
+
+export interface SpecialTechGlyphProps {
+  kind: SpecialTechKind;
+  color: string;
+  cutout?: string;
+  scale?: number;
+  x?: number;
+  y?: number;
+}
+
+/** Monochrome vector silhouette glyph for the 3 Generaling Special Tech slots (`-12..12`). */
+export function SpecialTechGlyph({
+  kind,
+  color,
+  cutout = "#252938",
+  scale = 1,
+  x = 0,
+  y = 0,
+}: SpecialTechGlyphProps) {
+  const tf =
+    x !== 0 || y !== 0 || scale !== 1 ? `translate(${x},${y}) scale(${scale})` : undefined;
+  switch (kind) {
+    case "copycat": // Copycat (Proposal A: Twin Phantom Masks)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-2.6,-9.4 C1.4,-9.4 4.0,-6.8 3.8,-2.8 C3.6,1.0 1.2,4.2 -2.6,5.2 C-6.4,4.2 -8.8,1.0 -9.0,-2.8 C-9.2,-6.8 -6.6,-9.4 -2.6,-9.4 Z" />
+          <path d="M2.6,-4.4 C6.6,-4.4 9.2,-1.8 9.0,2.2 C8.8,6.0 6.4,9.0 2.6,10.0 C-1.2,9.0 -3.6,6.0 -3.8,2.2 C-4.0,-1.8 -1.4,-4.4 2.6,-4.4 Z" stroke={cutout} strokeWidth={1.1} strokeLinecap="round" strokeLinejoin="round" />
+          <ellipse cx={-4.4} cy={-4.4} rx={1.25} ry={0.75} transform="rotate(18 -4.4 -4.4)" fill={cutout} />
+          <ellipse cx={-0.8} cy={-4.4} rx={1.25} ry={0.75} transform="rotate(-18 -0.8 -4.4)" fill={cutout} />
+          <ellipse cx={0.8} cy={0.4} rx={1.3} ry={0.78} transform="rotate(18 0.8 0.4)" fill={cutout} />
+          <ellipse cx={4.4} cy={0.4} rx={1.3} ry={0.78} transform="rotate(-18 4.4 0.4)" fill={cutout} />
+          <path d="M1.0,4.8 L2.6,3.8 L4.2,4.8 L2.6,6.2 Z" fill={cutout} />
+        </g>
+      );
+    case "metamagic": // Metamagic (Proposal A: Twin Spell Cards & Star)
+      return (
+        <g transform={tf} fill={color}>
+          <path d="M-8.8,-5.4 L-1.2,-7.6 L1.8,5.4 L-5.8,7.6 Z" />
+          <path d="M-1.4,-7.4 L7.6,-5.2 L4.8,7.8 L-4.2,5.6 Z" stroke={cutout} strokeWidth={1.15} strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M2.6,-3.4 L3.6,-0.6 L6.2,0.2 L3.6,1.0 L2.6,3.8 L1.6,1.0 L-1.0,0.2 L1.6,-0.6 Z" fill={cutout} />
+        </g>
+      );
+    case "thaumaturgy": // Thaumaturgy (Proposal A: Lightning Coin Drain)
+      return (
+        <g transform={tf} fill={color}>
+          <circle cx={0} cy={0.4} r={8.2} />
+          <circle cx={0} cy={0.4} r={6.2} fill={cutout} />
+          <circle cx={0} cy={0.4} r={5.2} />
+          <path d="M2.6,-10.4 L-4.8,0.6 L0.2,0.6 L-2.8,10.6 L5.4,-0.8 L0.2,-0.8 Z" fill={cutout} />
+          <path d="M1.8,-9.2 L-3.4,0.0 L1.0,0.0 L-1.8,9.0 L4.0,-0.2 L-0.4,-0.2 Z" />
+        </g>
+      );
   }
 }
 

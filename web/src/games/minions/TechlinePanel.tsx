@@ -47,7 +47,7 @@ import {
   slotStatusForSide,
   specialTechMeta,
 } from "./generaling";
-import { HexStatsOverlay, UnitGlyph, roundedHexPath } from "./unitArt";
+import { HexStatsOverlay, SpecialTechGlyph, UnitGlyph, roundedHexPath } from "./unitArt";
 import { NUM_UNITS_EXT, SIDE_FILL, SIDE_NAME, type UnitDef } from "./units";
 
 const SIDE_INK = ["#4a3506", "#ffffff"] as const;
@@ -476,7 +476,11 @@ export const TechlinePanel = memo(function TechlinePanel({
     const activeStatus = slotStatusForSide(slot, activeSide);
     const isUnit = slot.kind === "unit" && slot.unit_id != null;
     const u = isUnit ? slot.unit_id! : -1;
-    const def = isUnit ? unitDefFor(board, activeSide, u) : null;
+    const rawDef = isUnit ? unitDefFor(board, activeSide, u) : null;
+    const def =
+      rawDef && slot.name && (rawDef.name.startsWith("slot") || rawDef.name.startsWith("unit"))
+        ? { ...rawDef, name: slot.name.toLowerCase() }
+        : rawDef;
     const specMeta = slot.kind === "special" ? specialTechMeta(slot.special) : null;
     const specActivateMove = slot.kind === "special" && slot.special ? activateSpecialMoveByKind.get(slot.special) ?? null : null;
 
@@ -592,25 +596,28 @@ export const TechlinePanel = memo(function TechlinePanel({
           : "rgba(15,20,28,0.72)";
     const hexStrokeW = canTechNow || buyClickable ? 1.65 : 1.15;
 
-    const drawSpecialContent = (ink: string) => (
-      <g>
-        <text x={0} y={-3.5} textAnchor="middle" dy="0.35em" fontSize={13.5} fill={ink}>
-          {specMeta?.glyph ?? "★"}
-        </text>
-        <text
-          x={0}
-          y={9.5}
-          textAnchor="middle"
-          dy="0.35em"
-          fontSize={7.4}
-          fontWeight={800}
-          fill={ink}
-          letterSpacing="0.04em"
-        >
-          {specMeta?.short ?? slot.ch}
-        </text>
-      </g>
-    );
+    const drawSpecialContent = (ink: string, cutout: string) =>
+      slot.special ? (
+        <SpecialTechGlyph kind={slot.special} color={ink} cutout={cutout} scale={glyphScale} y={glyphY} />
+      ) : (
+        <g>
+          <text x={0} y={-3.5} textAnchor="middle" dy="0.35em" fontSize={13.5} fill={ink}>
+            {specMeta?.glyph ?? "★"}
+          </text>
+          <text
+            x={0}
+            y={9.5}
+            textAnchor="middle"
+            dy="0.35em"
+            fontSize={7.4}
+            fontWeight={800}
+            fill={ink}
+            letterSpacing="0.04em"
+          >
+            {specMeta?.short ?? slot.ch}
+          </text>
+        </g>
+      );
 
     return (
       <g
@@ -689,7 +696,7 @@ export const TechlinePanel = memo(function TechlinePanel({
               (ink, cut) =>
                 isUnit && def
                   ? renderUnitGlyphNode(u, def, ink, cut, glyphScale, glyphY)
-                  : drawSpecialContent(ink),
+                  : drawSpecialContent(ink, cut),
               hexStroke,
               hexStrokeW,
               showUnitStats && def ? <HexStatsOverlay def={def} tileR={tileR} /> : null,
@@ -709,7 +716,7 @@ export const TechlinePanel = memo(function TechlinePanel({
                     {showUnitStats && <HexStatsOverlay def={def} tileR={tileR} />}
                   </>
                 ) : (
-                  drawSpecialContent(glyphInk)
+                  drawSpecialContent(glyphInk, tileFill)
                 )}
               </g>
             </>
