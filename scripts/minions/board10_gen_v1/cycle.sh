@@ -642,15 +642,50 @@ gate_gen() {
         return 1
       fi
     else
+      # Co-Adapted Combined Rescue: when neither split track passed independently AND neither
+      # track regressed (< REGRESS_SNAP_SCORE), test unstitched g$cand vs cur_champ if cur_champ
+      # is a stitched checkpoint (mismatched trunk/gen_core) or combined split sum >= 0.98.
+      local want_rescue=0 comb_score=""
+      if ! score_lt "$b_score" "$REGRESS_SNAP_SCORE" && ! score_lt "$g_score" "$REGRESS_SNAP_SCORE"; then
+        if [[ "$cur_champ" == *_stitch ]] || awk -v b="${b_score:-0}" -v g="${g_score:-0}" 'BEGIN { exit !((b + g) >= 0.98) }'; then
+          want_rescue=1
+        fi
+      fi
+      if [ "$want_rescue" = 1 ]; then
+        local clog="$D/nets/g$cand.combined_rescue.log"
+        echo "=== g$cand: [Two-Track/Combined Rescue] unstitched g$cand vs $cur_champ (b=${b_score:-n/a}, g=${g_score:-n/a}; $CHECK_PAIRS pairs, N1=$EVAL_N1) ($(date +%T))"
+        # shellcheck disable=SC2086
+        run_oom "$BIN" lattice-match \
+          --a "${VP}$D/nets/g$cand" --b "${VP}$D/nets/$cur_champ" \
+          --pairs "$CHECK_PAIRS" --n1 "$EVAL_N1" --lattice-inflight "$GATE_INFLIGHT" \
+          --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
+          --turn-cap "$TURN_CAP" --mp-probs "$MP_PROBS" $ADV_NECRO_FLAG \
+          --random-maps --water-maps \
+          --generaling --split-global --num-boards "$NUM_BOARDS" --ev-mode "$EV_MODE" $PLY3_FLAG \
+          --threads "$GATE_THREADS" --lattice-sessions "$GATE_SESSIONS" \
+          --seed $((49000 + cand)) > "$clog" 2>&1 || return 1
+        sed 's/^/  [rescue] /' "$clog" | grep -E '\[rescue\] (A |B |A score |trt_timing_cache: cold static build done)' || sed 's/^/  /' "$clog"
+        comb_score=$(grep -E '^A score ' "$clog" | tail -1 | awk '{print $3}')
+        if score_ge "$comb_score" "$PROMOTE_SCORE"; then
+          echo "g$cand" > "$D/champion_board"
+          echo "g$cand" > "$D/champion_gen"
+          echo "g$cand" > "$D/champion"
+          [ "$CHAIN" = 1 ] && echo "g$cand" > "$D/chain"
+          echo 0 > "$D/stale_gates"
+          echo "  [Two-Track] COMBINED RESCUE PROMOTED unstitched g$cand (comb=$comb_score >= $PROMOTE_SCORE; b=${b_score:-n/a}, g=${g_score:-n/a})"
+          return 0
+        fi
+        echo "  [Two-Track] Combined Rescue held $cur_champ (comb=${comb_score:-n/a} < $PROMOTE_SCORE)"
+      fi
       local stale
       stale=$(( $(cat "$D/stale_gates" 2>/dev/null || echo 0) + 1 ))
       if [ "$CHAIN" = 1 ] && { [ "$stale" -ge 2 ] || score_lt "$b_score" "$REGRESS_SNAP_SCORE" || score_lt "$g_score" "$REGRESS_SNAP_SCORE"; }; then
         echo "$cur_champ" > "$D/chain"
         echo 0 > "$D/stale_gates"
-        echo "  [Two-Track] neither track promoted (b=${b_score:-n/a}, g=${g_score:-n/a}, stale=$stale) -> snapped chain back to $cur_champ"
+        echo "  [Two-Track] neither track promoted (b=${b_score:-n/a}, g=${g_score:-n/a}, comb=${comb_score:-n/a}, stale=$stale) -> snapped chain back to $cur_champ"
       else
         echo "$stale" > "$D/stale_gates"
-        echo "  [Two-Track] held champion=$cur_champ (board=$cur_board, gen=$cur_gen; stale=$stale)"
+        echo "  [Two-Track] held champion=$cur_champ (board=$cur_board, gen=$cur_gen; b=${b_score:-n/a}, g=${g_score:-n/a}, comb=${comb_score:-n/a}, stale=$stale)"
       fi
     fi
     return 0
