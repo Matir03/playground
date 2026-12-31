@@ -12,8 +12,6 @@ import {
   type BoardSpec,
   type DecodedBoard,
   PHASE_SPAWN,
-  bytesToHex,
-  encodeDiscardSpellMove,
 } from "./boardModel";
 import {
   type LegalMoveItem,
@@ -25,6 +23,7 @@ import {
   spellMetaById,
   spellMetaByName,
 } from "./spells";
+import { type GeneralingLegalMove } from "./generaling";
 import { ADV_NECRO_FULL_NAMES, NECRO_CATALOG_WAVE3, SIDE_FILL, SIDE_NAME } from "./units";
 
 // ── Interactive Spell Selection State Machine (pure & testable) ──────────────
@@ -294,14 +293,23 @@ export function resolveSpellCellClick(
 
 // ── SpellPanel Component ─────────────────────────────────────────────────────
 
+export interface PickedOfferInfo {
+  offer: ReadonlyArray<{ id: number; name: string }>;
+  pickedIdx: number;
+}
+
 export interface SpellPanelProps {
   board: DecodedBoard;
   /** Authoritative backend `/latapi/state` spell JSON when available; falls back to `board.spells`. */
   spellJson?: SpellStateJson | null;
   /** Legal moves returned by `/latapi/legal` for the active position. */
   legalMoves: readonly LegalMoveItem[];
-  /** Post-pick legal moves previewed per offer index (`0 | 1`) for direct cast/discard from offer. */
+  /** Post-pick legal moves previewed per offer index (`0 | 1`) for direct cast from Pick Zone. */
   offerPreviewMoves?: OfferPreviewMoves;
+  /** When the player already picked a spell from the Pick Zone earlier this turn, enables partial undo / direct switch. */
+  pickedOffer?: PickedOfferInfo | null;
+  /** Partial spell-choice undo (`newIdx = null`) or direct switch (`newIdx >= 0`, optionally casting right away). */
+  onUndoOrSwitchOfferPick?: (newIdx: number | null, directCast?: boolean) => void;
   /** Whether the local user can submit interactive actions right now. */
   canAct: boolean;
   /** Whether an action RPC is currently in flight. */
@@ -311,11 +319,22 @@ export interface SpellPanelProps {
   onSelect: (next: SpellCastSelection | null) => void;
   /** Execute a backend-validated move (`mv_hex` + display `label`). */
   onExecuteMove: (move: LegalMoveItem) => void;
-  /** Execute an atomic sequence of backend-validated moves (e.g. `[PickSpell, cast/discard]`). */
+  /** Execute an atomic sequence of backend-validated moves (e.g. `[PickSpell, cast]`). */
   onExecuteMoveSeq?: (moves: readonly LegalMoveItem[]) => void;
   /** Analysis reveal toggle (`reveal=1` shows opponent hand & remaining deck counts). */
   reveal: boolean;
   onToggleReveal: () => void;
+  /** Optional Generaling extra-credit / add-spell controls consolidated into the playing-zone Spells panel. */
+  generalingAddSpell?: {
+    move: GeneralingLegalMove | null;
+    costDisplay: number;
+    canBuy: boolean;
+    inGeneraling: boolean;
+    onBuy: () => void;
+    decks?: [number, number] | null;
+    lastRevealToast?: { cards: string[]; seq: number } | null;
+    onDismissRevealToast?: () => void;
+  } | null;
 }
 
 export function SpellPanel({
@@ -323,6 +342,8 @@ export function SpellPanel({
   spellJson,
   legalMoves,
   offerPreviewMoves,
+  pickedOffer = null,
+  onUndoOrSwitchOfferPick,
   canAct,
   busy = false,
   selection,
@@ -331,6 +352,7 @@ export function SpellPanel({
   onExecuteMoveSeq,
   reveal,
   onToggleReveal,
+  generalingAddSpell = null,
 }: SpellPanelProps) {
   const [showDeck, setShowDeck] = useState(false);
 
@@ -547,6 +569,11 @@ export function SpellPanel({
     });
   };
 
+  const hasPickZone = Boolean(
+    (view && view.offerPending && view.offer && view.offer.length > 0) ||
+      (pickedOffer && pickedOffer.offer.length > 0),
+  );
+
   return (
     <div
       className="panel-card spell-panel"
@@ -577,10 +604,14 @@ export function SpellPanel({
                   border: `1px solid ${view.manaDebt > 0 ? "rgba(239,68,68,0.4)" : "rgba(56,189,248,0.35)"}`,
                   fontWeight: 700,
                 }}
-                title="Active player's mana available this turn"
+                title={
+                  view.manaDebt > 0
+                    ? `Mana debt (${view.manaDebt}M): right-click hand cards to discard for +1M, or end turn to settle randomly`
+                    : "Active player's mana available this turn"
+                }
               >
                 {view.infMana ? "∞M" : `${view.mana}M`}
-                {view.manaDebt > 0 && ` −${view.manaDebt}`}
+                {view.manaDebt > 0 && ` (−${view.manaDebt}M debt)`}
               </span>
               {view.manaWellUsed && (
                 <span className="badge badge--warn" style={{ fontSize: "0.64rem", padding: "0.04rem 0.32rem" }} title="Mana Well already used this turn">
@@ -676,31 +707,79 @@ export function SpellPanel({
         </div>
       )}
 
-      {/* Playable-this-turn 1-of-N Spell Offer Prompt */}
-      {view && view.offerPending && view.offer && view.offer.length > 0 && (() => {
+      {/* Generaling: Buy Extra Credit & Add Spell into Offer Row (consolidated in Spells panel) */}
+      {generalingAddSpell && (
+        <div className="techline-spells-box" aria-label="Add spells and extra tech credits">
+          <div className="techline-spells-head">
+            <span className="techline-spells-title">✦ Add Spell &amp; Tech Credit</span>
+            {generalingAddSpell.decks && (
+              <span className="techline-pool-decks" title="Remaining cards in Yellow / Blue spell decks">
+                Decks Y:{generalingAddSpell.decks[0]} · B:{generalingAddSpell.decks[1]}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn btn--sm techline-btn--credit techline-add-spell-btn"
+            disabled={!generalingAddSpell.canBuy}
+            onClick={generalingAddSpell.onBuy}
+            title={
+              generalingAddSpell.move && generalingAddSpell.canBuy
+                ? `${generalingAddSpell.move.label} — adds +1 tech credit and reveals 1 new spell card into the offer row`
+                : generalingAddSpell.inGeneraling
+                  ? `Need $${generalingAddSpell.costDisplay} spendable budget (and an unpicked spell offer) to add a spell & extra credit`
+                  : "Available before ending your turn"
+            }
+          >
+            <span>
+              + Buy Spell &amp; Credit (${generalingAddSpell.costDisplay}
+              {generalingAddSpell.move?.discounted ? " disc." : ""})
+            </span>
+            <span className="techline-add-spell-sub">+1 cr · +1 offer</span>
+          </button>
+          {generalingAddSpell.lastRevealToast && generalingAddSpell.lastRevealToast.cards.length > 0 && (
+            <div className="techline-reveal-toast" role="status">
+              <span>
+                ✦ <strong>Added:</strong> {generalingAddSpell.lastRevealToast.cards.join(", ")}
+              </span>
+              {generalingAddSpell.onDismissRevealToast && (
+                <button
+                  type="button"
+                  className="btn btn--sm btn--subtle"
+                  onClick={generalingAddSpell.onDismissRevealToast}
+                  aria-label="Dismiss revealed spell notice"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Separate Pick Zone (L-click: pick, R-click: cast directly; or undo/switch if picked this turn) */}
+      {view && view.offerPending && view.offer && view.offer.length > 0 ? (() => {
         const offerList = view.offer;
-        const allSame = offerList.every((o) => o.id === offerList[0].id);
         return (
           <div
             style={{
-              padding: "0.3rem 0.42rem",
+              padding: "0.34rem 0.44rem",
               borderRadius: "var(--radius-sm)",
-              background: "rgba(167, 139, 250, 0.14)",
-              border: "1px solid rgba(167, 139, 250, 0.48)",
+              background: "rgba(99, 102, 241, 0.12)",
+              border: "1px solid rgba(129, 140, 248, 0.46)",
               display: "flex",
               flexDirection: "column",
-              gap: "0.24rem",
+              gap: "0.26rem",
             }}
+            aria-label="Spell Pick Zone"
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.3rem" }}>
-              <strong style={{ fontSize: "0.72rem", color: "#ddd6fe" }}>
-                {view.offerMustPick ? `Pick 1 of ${offerList.length} Offered` : `Offered (${offerList.length}) · Playable This Turn`}
+              <strong style={{ fontSize: "0.71rem", color: "#c7d2fe", letterSpacing: "0.03em", textTransform: "uppercase" }}>
+                Pick Zone ({offerList.length})
               </strong>
-              <span style={{ fontSize: "0.62rem", opacity: 0.72 }}>
-                {allSame ? (offerList.length === 1 ? "Single offer" : "Identical cards") : "Pick, cast, or +1M"}
-              </span>
+              <span style={{ fontSize: "0.61rem", opacity: 0.72 }}>L-click: pick · R-click: cast</span>
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "0.26rem" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "0.24rem" }}>
               {offerList.map((item, slotIdx) => {
                 const canonIdx = offerList.findIndex((o) => o.id === item.id);
                 const effectiveIdx = canonIdx >= 0 ? canonIdx : slotIdx;
@@ -711,151 +790,179 @@ export function SpellPanel({
                 const previewMoves = offerPreviewMoves?.[slotIdx] ?? offerPreviewMoves?.[effectiveIdx];
                 const castMoves = pickMove && previewMoves ? movesForSpell(previewMoves, item.id, item.name) : [];
                 const canDirectCast = canPick && castMoves.length > 0;
-                const previewDiscard =
-                  pickMove && previewMoves
-                    ? previewMoves.find((m) => m.type === "discard_spell" && (m.spell_id === item.id || m.spell === item.name))
-                    : undefined;
-                const fallbackDiscard: LegalMoveItem | undefined =
-                  canPick && previewMoves === undefined && meta && !meta.cantrip
-                    ? {
-                        type: "discard_spell",
-                        label: `discard ${item.name}`,
-                        mv_hex: bytesToHex(encodeDiscardSpellMove(item.id)),
-                        spell: item.name,
-                        spell_id: item.id,
-                      }
-                    : undefined;
-                const discardMove = previewDiscard ?? fallbackDiscard;
                 const isOfferSelected =
                   selection?.kind === "spell" &&
                   selection.autoPickIdx === effectiveIdx &&
                   selection.spellId === item.id &&
                   (selection.autoPickSlot == null || selection.autoPickSlot === slotIdx);
+                const actionHints = [
+                  canPick ? "Left-click: pick into hand" : null,
+                  canDirectCast ? "Right-click: pick & cast directly" : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
                 const cardTitle = meta
-                  ? `${meta.label} (${meta.cost}M${meta.cantrip ? ", Cantrip" : ""}${meta.duration ? ", Duration" : ""}${meta.banner ? ", Banner" : ""})\n${meta.targetHint ? `${meta.targetHint}\n` : ""}${meta.description}`
-                  : item.name;
+                  ? `${meta.label} (${meta.cost}M${meta.cantrip ? ", Cantrip" : ""}${meta.duration ? ", Duration" : ""}${meta.banner ? ", Banner" : ""})\n${meta.targetHint ? `${meta.targetHint}\n` : ""}${meta.description}${actionHints ? `\n\n${actionHints}` : ""}`
+                  : `${item.name}${actionHints ? `\n\n${actionHints}` : ""}`;
                 return (
-                  <div
+                  <button
                     key={`${slotIdx}-${item.id}`}
+                    type="button"
+                    disabled={!canPick}
+                    onClick={() => {
+                      if (!pickMove) return;
+                      onSelect(null);
+                      onExecuteMove(pickMove);
+                    }}
+                    onContextMenu={(e) => {
+                      if (!canDirectCast || !pickMove) return;
+                      e.preventDefault();
+                      handleOfferDirectCast(item.id, item.name, effectiveIdx, slotIdx, pickMove, castMoves);
+                    }}
                     style={{
                       display: "flex",
-                      flexDirection: "column",
+                      alignItems: "center",
+                      justifyContent: "space-between",
                       gap: "0.2rem",
-                      padding: "0.22rem 0.34rem",
+                      padding: "0.24rem 0.36rem",
                       borderRadius: "var(--radius-sm)",
                       background: isOfferSelected ? "rgba(192, 132, 252, 0.24)" : "var(--surface-subtle)",
-                      border: `1px solid ${isOfferSelected ? "#c084fc" : "rgba(167, 139, 250, 0.45)"}`,
+                      border: `1px solid ${isOfferSelected ? "#c084fc" : "rgba(129, 140, 248, 0.45)"}`,
                       borderLeft: catStyle ? `3px solid ${catStyle.color}` : undefined,
+                      color: "inherit",
+                      font: "inherit",
+                      fontWeight: 700,
+                      fontSize: "0.73rem",
+                      textAlign: "left",
+                      cursor: canPick ? "pointer" : "default",
                       opacity: canPick ? 1 : 0.62,
                     }}
                     title={cardTitle}
                   >
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.2rem" }}>
-                      <button
-                        type="button"
-                        disabled={!canPick}
-                        onClick={() => {
-                          if (!pickMove) return;
-                          onSelect(null);
-                          onExecuteMove(pickMove);
-                        }}
-                        style={{
-                          background: "none",
-                          border: "none",
-                          padding: 0,
-                          color: "inherit",
-                          font: "inherit",
-                          fontWeight: 700,
-                          fontSize: "0.73rem",
-                          textAlign: "left",
-                          cursor: canPick ? "pointer" : "default",
-                          flex: "1 1 auto",
-                          minWidth: 0,
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                        title={`Pick ${meta?.label ?? formatSpellName(item.name)} into hand`}
-                      >
-                        {meta?.label ?? formatSpellName(item.name)}
-                      </button>
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 2, flex: "0 0 auto" }}>
-                        {meta?.cantrip && (
-                          <span className="badge badge--ok" style={{ fontSize: "0.58rem", padding: "0 0.2rem" }} title="Cantrip (+1 mana)">
-                            C
-                          </span>
-                        )}
-                        <span
-                          className="badge"
-                          style={{
-                            fontSize: "0.61rem",
-                            padding: "0 0.24rem",
-                            background: (meta?.cost ?? 0) > 0 ? "rgba(56,189,248,0.18)" : "rgba(148,163,184,0.16)",
-                            color: (meta?.cost ?? 0) > 0 ? "#7dd3fc" : "var(--text-muted)",
-                          }}
-                        >
-                          {meta ? `${meta.cost}M` : ""}
+                    <span style={{ flex: "1 1 auto", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {meta?.label ?? formatSpellName(item.name)}
+                    </span>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 2, flex: "0 0 auto" }}>
+                      {meta?.cantrip && (
+                        <span className="badge badge--ok" style={{ fontSize: "0.58rem", padding: "0 0.2rem" }} title="Cantrip (+1 mana)">
+                          C
                         </span>
-                      </span>
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: "0.2rem" }}>
-                      <button
-                        type="button"
-                        className="btn btn--sm btn--subtle"
-                        disabled={!canPick}
-                        onClick={() => {
-                          if (!pickMove) return;
-                          onSelect(null);
-                          onExecuteMove(pickMove);
-                        }}
-                        style={{ padding: "0.04rem 0.28rem", fontSize: "0.61rem", flex: "1 1 auto" }}
-                        title={`Pick ${meta?.label ?? formatSpellName(item.name)} into hand`}
-                      >
-                        Pick
-                      </button>
-                      <button
-                        type="button"
-                        className={`btn btn--sm${isOfferSelected ? " btn--active" : " btn--subtle"}`}
-                        disabled={!canDirectCast}
-                        onClick={() => pickMove && handleOfferDirectCast(item.id, item.name, effectiveIdx, slotIdx, pickMove, castMoves)}
-                        style={{
-                          padding: "0.04rem 0.28rem",
-                          fontSize: "0.61rem",
-                          flex: "1 1 auto",
-                          borderColor: canDirectCast ? "rgba(167, 139, 250, 0.55)" : undefined,
-                        }}
-                        title={
-                          canDirectCast
-                            ? `Auto-pick and cast ${meta?.label ?? formatSpellName(item.name)} this turn`
-                            : `Cannot cast ${meta?.label ?? formatSpellName(item.name)} right now`
-                        }
-                      >
-                        Cast
-                      </button>
-                      {!meta?.cantrip && (
-                        <button
-                          type="button"
-                          className="btn btn--sm btn--subtle"
-                          disabled={!canPick || !discardMove}
-                          onClick={() => {
-                            if (!pickMove || !discardMove) return;
-                            onSelect(null);
-                            runMoveSeq([pickMove, discardMove]);
-                          }}
-                          style={{ padding: "0.04rem 0.24rem", fontSize: "0.6rem", flex: "0 0 auto" }}
-                          title={`Auto-pick and discard ${meta?.label ?? formatSpellName(item.name)} for +1 mana`}
-                        >
-                          +1M
-                        </button>
                       )}
-                    </div>
-                  </div>
+                      <span
+                        className="badge"
+                        style={{
+                          fontSize: "0.61rem",
+                          padding: "0 0.24rem",
+                          background: (meta?.cost ?? 0) > 0 ? "rgba(56,189,248,0.18)" : "rgba(148,163,184,0.16)",
+                          color: (meta?.cost ?? 0) > 0 ? "#7dd3fc" : "var(--text-muted)",
+                        }}
+                      >
+                        {meta ? `${meta.cost}M` : ""}
+                      </span>
+                    </span>
+                  </button>
                 );
               })}
             </div>
           </div>
         );
-      })()}
+      })() : pickedOffer && pickedOffer.offer.length > 0 && onUndoOrSwitchOfferPick ? (
+        <div
+          style={{
+            padding: "0.3rem 0.42rem",
+            borderRadius: "var(--radius-sm)",
+            background: "rgba(99, 102, 241, 0.08)",
+            border: "1px dashed rgba(129, 140, 248, 0.4)",
+            display: "flex",
+            flexDirection: "column",
+            gap: "0.24rem",
+          }}
+          aria-label="Spell Pick Zone (Picked)"
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.3rem" }}>
+            <strong style={{ fontSize: "0.69rem", color: "#a5b4fc", letterSpacing: "0.03em", textTransform: "uppercase" }}>
+              Pick Zone · Picked
+            </strong>
+            <span style={{ fontSize: "0.59rem", opacity: 0.7 }}>L-click: undo/switch · R-click: cast</span>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "0.24rem" }}>
+            {pickedOffer.offer.map((item, slotIdx) => {
+              const isPicked = slotIdx === pickedOffer.pickedIdx;
+              const meta = spellMetaById(item.id);
+              const catStyle = meta ? SPELL_CATEGORY_STYLE[meta.category] : null;
+              const canSwitch = canAct && !busy;
+              return (
+                <button
+                  key={`${slotIdx}-${item.id}`}
+                  type="button"
+                  disabled={!canSwitch}
+                  onClick={() => {
+                    if (!canSwitch) return;
+                    onSelect(null);
+                    onUndoOrSwitchOfferPick(isPicked ? null : slotIdx, false);
+                  }}
+                  onContextMenu={(e) => {
+                    if (!canSwitch) return;
+                    e.preventDefault();
+                    onSelect(null);
+                    if (isPicked) {
+                      onUndoOrSwitchOfferPick(null, false);
+                    } else {
+                      onUndoOrSwitchOfferPick(slotIdx, true);
+                    }
+                  }}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "0.2rem",
+                    padding: "0.22rem 0.34rem",
+                    borderRadius: "var(--radius-sm)",
+                    background: isPicked ? "rgba(52, 211, 153, 0.16)" : "rgba(15, 23, 42, 0.25)",
+                    border: `1px solid ${isPicked ? "rgba(52, 211, 153, 0.55)" : "rgba(148, 163, 184, 0.32)"}`,
+                    borderLeft: catStyle ? `3px solid ${catStyle.color}` : undefined,
+                    color: "inherit",
+                    font: "inherit",
+                    fontWeight: 700,
+                    fontSize: "0.72rem",
+                    textAlign: "left",
+                    cursor: canSwitch ? "pointer" : "default",
+                    opacity: isPicked ? 1 : 0.78,
+                  }}
+                  title={
+                    isPicked
+                      ? `${meta?.label ?? formatSpellName(item.name)} (picked this turn)\nClick to undo spell pick`
+                      : `${meta?.label ?? formatSpellName(item.name)}\nLeft-click: switch pick to this spell · Right-click: switch & cast`
+                  }
+                >
+                  <span style={{ flex: "1 1 auto", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {isPicked ? "✓ " : ""}
+                    {meta?.label ?? formatSpellName(item.name)}
+                  </span>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 2, flex: "0 0 auto" }}>
+                    {meta?.cantrip && (
+                      <span className="badge badge--ok" style={{ fontSize: "0.58rem", padding: "0 0.2rem" }}>
+                        C
+                      </span>
+                    )}
+                    <span
+                      className="badge"
+                      style={{
+                        fontSize: "0.61rem",
+                        padding: "0 0.24rem",
+                        background: (meta?.cost ?? 0) > 0 ? "rgba(56,189,248,0.18)" : "rgba(148,163,184,0.16)",
+                        color: (meta?.cost ?? 0) > 0 ? "#7dd3fc" : "var(--text-muted)",
+                      }}
+                    >
+                      {meta ? `${meta.cost}M` : ""}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
 
       {/* Active Target-Selection Prompt Banner */}
       {selection && (
@@ -909,11 +1016,25 @@ export function SpellPanel({
         </div>
       )}
 
-      {/* Active Player's Spell Hand */}
+      {/* Active Player's Spell Hand (separate from Pick Zone; Left-click = Cast, Right-click = Discard +1M) */}
       {view && (
-        <div style={{ display: "flex", flexDirection: "column", gap: "0.2rem" }}>
-          <div style={{ fontSize: "0.64rem", fontWeight: 700, letterSpacing: "0.05em", textTransform: "uppercase", opacity: 0.65 }}>
-            {SIDE_NAME[activeSide]} Hand ({view.myHand.reduce((s, c) => s + c.count, 0)})
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: "0.22rem",
+            paddingTop: hasPickZone ? "0.3rem" : undefined,
+            borderTop: hasPickZone ? "1px solid var(--border)" : undefined,
+          }}
+          aria-label="Spell Hand"
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.3rem" }}>
+            <span style={{ fontSize: "0.64rem", fontWeight: 700, letterSpacing: "0.05em", textTransform: "uppercase", opacity: 0.72 }}>
+              {SIDE_NAME[activeSide]} Hand ({view.myHand.reduce((s, c) => s + c.count, 0)})
+            </span>
+            {view.myHand.length > 0 && (
+              <span style={{ fontSize: "0.6rem", opacity: 0.62 }}>L-click: cast · R-click: +1M</span>
+            )}
           </div>
           {view.myHand.length === 0 ? (
             <div style={{ fontSize: "0.71rem", opacity: 0.6 }}>No spells in hand.</div>
@@ -924,42 +1045,67 @@ export function SpellPanel({
                 const catStyle = meta ? SPELL_CATEGORY_STYLE[meta.category] : null;
                 const canCast = canAct && legalCastSpellIds.has(item.id);
                 const discardMv = canAct ? legalDiscardBySpellId.get(item.id) : undefined;
+                const canInteract = !busy && (canCast || !!discardMv);
                 const isSelected = selection?.kind === "spell" && selection.autoPickIdx == null && selection.spellId === item.id;
+                const actionHints = [
+                  canCast ? "Left-click: cast" : null,
+                  discardMv ? "Right-click: discard for +1M" : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
                 return (
                   <div
                     key={item.id}
+                    role={canInteract ? "button" : undefined}
+                    tabIndex={canInteract ? 0 : undefined}
+                    onClick={() => {
+                      if (canCast && !busy) handleCardClick(item.id, item.name);
+                    }}
+                    onContextMenu={(e) => {
+                      if (!discardMv || busy) return;
+                      e.preventDefault();
+                      onSelect(null);
+                      onExecuteMove(discardMv);
+                    }}
+                    onKeyDown={(e) => {
+                      if ((e.key === "Enter" || e.key === " ") && canCast && !busy) {
+                        e.preventDefault();
+                        handleCardClick(item.id, item.name);
+                      }
+                    }}
                     style={{
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "space-between",
                       gap: "0.2rem",
-                      padding: "0.2rem 0.34rem",
+                      padding: "0.22rem 0.36rem",
                       borderRadius: "var(--radius-sm)",
                       background: isSelected
                         ? "rgba(192, 132, 252, 0.22)"
                         : canCast
                           ? "var(--surface-subtle)"
                           : "rgba(15, 23, 42, 0.25)",
-                      border: `1px solid ${isSelected ? "#c084fc" : canCast ? "rgba(167,139,250,0.45)" : "var(--border)"}`,
+                      border: `1px solid ${
+                        isSelected
+                          ? "#c084fc"
+                          : canCast
+                            ? "rgba(167,139,250,0.45)"
+                            : discardMv
+                              ? "rgba(148,163,184,0.38)"
+                              : "var(--border)"
+                      }`,
                       borderLeft: catStyle ? `3px solid ${catStyle.color}` : undefined,
-                      opacity: canCast || discardMv ? 1 : 0.62,
+                      opacity: canCast || discardMv ? 1 : 0.58,
+                      cursor: canCast && !busy ? "pointer" : discardMv && !busy ? "context-menu" : "default",
+                      userSelect: "none",
                     }}
-                    title={`${meta?.label ?? item.name} (${meta?.cost ?? 0}M${meta?.cantrip ? ", Cantrip" : ""}${meta?.duration ? ", Duration" : ""}${meta?.banner ? ", Banner" : ""})\n${meta?.targetHint ?? ""}\n${meta?.description ?? ""}`}
+                    title={`${meta?.label ?? item.name} (${meta?.cost ?? 0}M${meta?.cantrip ? ", Cantrip" : ""}${meta?.duration ? ", Duration" : ""}${meta?.banner ? ", Banner" : ""})\n${meta?.targetHint ? `${meta.targetHint}\n` : ""}${meta?.description ?? ""}${actionHints ? `\n\n${actionHints}` : ""}`}
                   >
-                    <button
-                      type="button"
-                      disabled={!canCast || busy}
-                      onClick={() => handleCardClick(item.id, item.name)}
+                    <span
                       style={{
-                        background: "none",
-                        border: "none",
-                        padding: 0,
-                        color: "inherit",
-                        font: "inherit",
                         fontWeight: 700,
                         fontSize: "0.73rem",
                         textAlign: "left",
-                        cursor: canCast && !busy ? "pointer" : "default",
                         flex: "1 1 auto",
                         minWidth: 0,
                         overflow: "hidden",
@@ -969,7 +1115,7 @@ export function SpellPanel({
                     >
                       {meta?.label ?? formatSpellName(item.name)}
                       {item.count > 1 && <span style={{ opacity: 0.72, marginLeft: 3 }}>×{item.count}</span>}
-                    </button>
+                    </span>
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 2, flex: "0 0 auto" }}>
                       {meta?.cantrip && (
                         <span className="badge badge--ok" style={{ fontSize: "0.58rem", padding: "0 0.2rem" }} title="Cantrip (+1 mana)">
@@ -987,21 +1133,6 @@ export function SpellPanel({
                       >
                         {meta?.cost ?? 0}M
                       </span>
-                      {discardMv && (
-                        <button
-                          type="button"
-                          className="btn btn--sm btn--subtle"
-                          disabled={busy}
-                          onClick={() => {
-                            onSelect(null);
-                            onExecuteMove(discardMv);
-                          }}
-                          style={{ padding: "0 0.22rem", fontSize: "0.6rem", flex: "0 0 auto" }}
-                          title={`Discard ${meta?.label ?? item.name} for +1 mana`}
-                        >
-                          +1M
-                        </button>
-                      )}
                     </span>
                   </div>
                 );

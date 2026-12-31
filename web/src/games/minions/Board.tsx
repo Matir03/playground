@@ -101,6 +101,7 @@ import {
   effectiveGoldMode,
   encodeBoard,
   encodeCell,
+  encodeDiscardSpellMove,
   encodeExileMove,
   encodePickSpellMove,
   encodeResignMove,
@@ -170,9 +171,11 @@ import {
   type SpellStateJson,
   TERRAINS,
   setRuntimeSpellCatalog,
+  spellMetaById,
 } from "./spells";
 import {
   type OfferPreviewMoves,
+  type PickedOfferInfo,
   SpellPanel,
   type SpellCastSelection,
   computeSpellTargeting,
@@ -700,11 +703,14 @@ export function MinionsBoard({
   const isGeneralingMatch = Boolean(curMatchState && curMatchJson);
   const inGeneralingPhase = isGeneralingMatch && isGeneralingActive(curMatchJson);
   const inPickNecroPhase = isGeneralingMatch && needsNecroPick(curMatchJson);
-  const boardBlockedByGen =
-    isGeneralingMatch &&
-    !!curMatchJson &&
-    !curMatchJson.terminal &&
-    (inPickNecroPhase || curMatchJson.phase === "between_color" || curMatchJson.phase === "spell_reveal");
+  const isBoardBlockedByGen = (mj: MatchJson | null | undefined): boolean =>
+    Boolean(mj && !mj.terminal && (needsNecroPick(mj) || mj.phase === "between_color" || mj.phase === "spell_reveal"));
+  const genExtraCreditOf = (mj: MatchJson | null | undefined, board: DecodedBoard): number => {
+    if (!mj) return 0;
+    if (typeof mj.spendable_budget === "number") return Math.max(0, mj.spendable_budget - board.money[board.side]);
+    return Math.max(0, mj.payable_capacity ?? 0);
+  };
+  const boardBlockedByGen = isGeneralingMatch && isBoardBlockedByGen(curMatchJson);
 
   const [handle, setHandleState] = useState<GameHandle | null>(null);
   const handleRef = useRef<GameHandle | null>(null);
@@ -2346,25 +2352,16 @@ export function MinionsBoard({
       const seq: Uint8Array[] = [];
       if (cur.outcome === Outcome.IN_PROGRESS && turnInfo(cur).side === side0) {
         const dec = safeDecode(cur);
-        const needOfferPick = Boolean(
-          dec?.spellsEnabled &&
-            dec.spells?.offered &&
-            dec.spells.offered.length >= 2 &&
-            dec.spells.offered.some((id) => id !== dec.spells!.offered![0]),
-        );
+        const autoOffer = autoOfferPayloadsForEndTurn(dec, null);
         if (dec && dec.phase === PHASE_ATTACK) {
           if (!dec.spawnLocked) {
-            seq.push(new Uint8Array([4]), ...stagedPayloads);
-            if (needOfferPick) seq.push(new Uint8Array([12, 0]));
-            seq.push(new Uint8Array([4]));
+            seq.push(new Uint8Array([4]), ...stagedPayloads, ...autoOffer, new Uint8Array([4]));
           } else {
-            seq.push(...stagedPayloads);
-            if (needOfferPick) seq.push(new Uint8Array([12, 0]));
-            seq.push(new Uint8Array([4]));
+            seq.push(...stagedPayloads, ...autoOffer, new Uint8Array([4]));
           }
         } else {
-          if (dec && dec.phase === PHASE_SPAWN && needOfferPick) {
-            seq.push(new Uint8Array([12, 0]));
+          if (dec && dec.phase === PHASE_SPAWN) {
+            seq.push(...autoOffer);
           }
           seq.push(new Uint8Array([4]));
         }
@@ -2772,17 +2769,20 @@ export function MinionsBoard({
       st != null &&
       nodeSeat === "human";
     const liveBaseD = safeDecode(st);
-    const liveInGen = Boolean(node?.matchJson && isGeneralingActive(node.matchJson));
+    const liveBlockedByGen = isBoardBlockedByGen(node?.matchJson);
     const liveImplicit =
       !!liveBaseD &&
       st?.outcome === Outcome.IN_PROGRESS &&
       liveBaseD.winner === 0 &&
       liveBaseD.phase === PHASE_ATTACK &&
-      !liveInGen &&
+      !liveBlockedByGen &&
       !walk &&
       nodeSeat === "human";
     const ops = stagedSpawnsRef.current;
-    const liveHasStagedUndo = liveImplicit && ops.length > 0 && applyStagedSpawns(liveBaseD, ops).applied.length > 0;
+    const liveHasStagedUndo =
+      liveImplicit &&
+      ops.length > 0 &&
+      applyStagedSpawns(liveBaseD, ops, genExtraCreditOf(node?.matchJson, liveBaseD)).applied.length > 0;
     if (!liveEngineCanUndo && !liveHasStagedUndo) return;
     const kinds = undoKindsRef.current;
     const lastKind = kinds[kinds.length - 1];
@@ -3017,20 +3017,36 @@ export function MinionsBoard({
     if (extra) for (const cell of extra) out.add(cell);
     return out;
   }, [d, canPlaceSpawn, spawnUnit, spawnHeld, spellGrantSpawnCells]);
-  const mustPickOffer = Boolean(
-    baseD?.spellsEnabled &&
-      (spellStateJson?.offer_must_pick ??
-        (!!baseD.spells?.offered &&
-          baseD.spells.offered.length >= 2 &&
-          baseD.spells.offered.some((id) => id !== baseD.spells!.offered![0]) &&
-          (baseD.phase === PHASE_SPAWN || baseD.spawnLocked))),
-  );
+  /** Build auto-pick (+ prioritized discard when paying mana debt) payloads for unpicked spells on End Turn. */
+  const autoOfferPayloadsForEndTurn = (dec: DecodedBoard | null, spJson: SpellStateJson | null): Uint8Array[] => {
+    if (!dec?.spellsEnabled) return [];
+    const offerIds: number[] =
+      spJson?.spell_offer && spJson.spell_offer.length > 0
+        ? spJson.spell_offer.map((o) => o.id)
+        : dec.spells?.offered && dec.spells.offered.length > 0
+          ? [...dec.spells.offered]
+          : [];
+    if (offerIds.length === 0) return [];
+    const debt = spJson?.mana_debt ?? dec.spells?.manaDebt ?? 0;
+    if (debt > 0) {
+      // Prioritize discarding an unpicked spell to pay mana debt before touching cards in hand.
+      const discardableIdxs = offerIds
+        .map((id, idx) => ({ id, idx }))
+        .filter(({ id }) => !spellMetaById(id)?.cantrip);
+      if (discardableIdxs.length > 0) {
+        const chosen = discardableIdxs[Math.floor(Math.random() * discardableIdxs.length)];
+        return [encodePickSpellMove(chosen.idx), encodeDiscardSpellMove(chosen.id)];
+      }
+    }
+    const pickIdx = Math.floor(Math.random() * offerIds.length);
+    return [encodePickSpellMove(pickIdx)];
+  };
 
   // Fetch authoritative spell legal actions & spell state JSON whenever a spell/necro-pick board is shown
-  // (skipped during Stage-1 Generaling while board actions are locked).
+  // (skipped only when board is blocked by PickNecro / between_color / spell_reveal).
   const [offerPreviewMoves, setOfferPreviewMoves] = useState<OfferPreviewMoves>({});
   const shownHex = useMemo(() => (shownState ? bytesToHex(shownState.payload) : null), [shownState]);
-  const needsSpellApi = Boolean(!inGeneralingPhase && baseD && (baseD.spellsEnabled || baseD.necroPickPending?.some(Boolean)));
+  const needsSpellApi = Boolean(!boardBlockedByGen && baseD && (baseD.spellsEnabled || baseD.necroPickPending?.some(Boolean)));
   useEffect(() => {
     setOfferPreviewMoves({});
     if (!needsSpellApi || !shownHex || !latticeAvail) {
@@ -3277,8 +3293,9 @@ export function MinionsBoard({
    *  atomically; on spawn-locked opener turns commits any staged buys before
    *  ending the turn directly. */
   const endPhase = useStableCallback(async () => {
-    if (!canAct || !baseD || mustPickOffer) return;
+    if (!canAct || !baseD) return;
     setConfirmResign(false);
+    const autoOfferEnd = autoOfferPayloadsForEndTurn(baseD, spellStateJson);
     if (compose) {
       const c0 = composeRef.current;
       if (!c0 || busyRef.current) return;
@@ -3288,8 +3305,8 @@ export function MinionsBoard({
             ? baseD.spellsEnabled
               ? [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes)]
               : [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
-            : [...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
-          : [new Uint8Array([4])];
+            : [...stagedPreview.applied.map(opToBytes), ...autoOfferEnd, new Uint8Array([4])]
+          : [...autoOfferEnd, new Uint8Array([4])];
       setStagedSpawns([]);
       setUndoKinds([]);
       setRedoStack([]);
@@ -3336,7 +3353,7 @@ export function MinionsBoard({
       setRedoStack([]);
       setSpawnUnit(null);
       clearSelection();
-      void sendMoveSeq([new Uint8Array([4])], { recordUndo: false });
+      void sendMoveSeq([...autoOfferEnd, new Uint8Array([4])], { recordUndo: false });
       return;
     }
     const h0 = histRef.current;
@@ -3350,7 +3367,7 @@ export function MinionsBoard({
         ? baseD.spellsEnabled
           ? [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes)]
           : [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
-        : [...stagedPreview.applied.map(opToBytes), new Uint8Array([4])];
+        : [...stagedPreview.applied.map(opToBytes), ...autoOfferEnd, new Uint8Array([4])];
 
     // Generaling mode BoardPlay: commit atomically via POST /latapi/gen_board_apply.
     // On HTTP 400 (e.g. uncollected doom rebate), preserve staged spawns and show the error toast.
@@ -3902,19 +3919,185 @@ export function MinionsBoard({
     return null;
   };
 
+  /** Detect if the player already picked from the Pick Zone earlier this turn,
+   *  enabling partial spell-choice undo and direct switching to another offered spell. */
+  const pickedOfferThisTurn = useMemo<PickedOfferInfo | null>(() => {
+    if (compose || walk || !hist || !baseD?.spellsEnabled) return null;
+    if (hist.current !== H.tipOf(hist, hist.current)) return null;
+    const hasActiveOffer =
+      (spellStateJson?.offer_pending && (spellStateJson.spell_offer?.length ?? 0) > 0) ||
+      (baseD.spells?.offered != null && baseD.spells.offered.length > 0);
+    if (hasActiveOffer) return null;
+    const startId = H.turnStart(hist, hist.current, turnInfo);
+    if (startId === hist.current) return null;
+    const path = H.path(hist, hist.current);
+    const startIdx = path.findIndex((n) => n.id === startId);
+    if (startIdx < 0 || startIdx >= path.length - 1) return null;
+    for (let k = path.length - 1; k > startIdx; k--) {
+      const n = path[k];
+      if (!n.isGenStep && n.move && n.move.length >= 2 && n.move[0] === 12 && n.parent !== null) {
+        const parentBoard = safeDecode(H.node(hist, n.parent)?.state);
+        const offered = parentBoard?.spells?.offered;
+        if (offered && offered.length > 0) {
+          return {
+            offer: offered.map((id) => ({ id, name: spellMetaById(id)?.name ?? `spell_${id}` })),
+            pickedIdx: n.move[1],
+          };
+        }
+        break;
+      }
+    }
+    return null;
+  }, [compose, walk, hist, baseD, spellStateJson]);
+
+  /** Partial spell-choice undo (`newIdx = null`) or direct switch (`newIdx >= 0`) from this turn's Pick Zone.
+   *  Rewinds only the `PickSpell` decision and replays subsequent independent board/generaling steps. */
+  const undoOrSwitchOfferPick = useStableCallback(async (newIdx: number | null, directCast = false) => {
+    if (busyRef.current || composeRef.current || pendingAuctionRef.current) return;
+    const h0 = histRef.current;
+    if (!h0 || walk || thinking) return;
+    if (h0.current !== H.tipOf(h0, h0.current)) return;
+    const startId = H.turnStart(h0, h0.current, turnInfo);
+    if (startId === h0.current) return;
+    const path = H.path(h0, h0.current);
+    const startIdx = path.findIndex((n) => n.id === startId);
+    if (startIdx < 0 || startIdx >= path.length - 1) return;
+    let pickPathIdx = -1;
+    for (let k = path.length - 1; k > startIdx; k--) {
+      const n = path[k];
+      if (!n.isGenStep && n.move && n.move.length >= 2 && n.move[0] === 12 && n.parent !== null) {
+        pickPathIdx = k;
+        break;
+      }
+    }
+    if (pickPathIdx < 0) return;
+    const pickNode = path[pickPathIdx];
+    const parentBoard = safeDecode(H.node(h0, pickNode.parent!)?.state);
+    const offeredIds = parentBoard?.spells?.offered ?? [];
+    const oldPickedSpellId = offeredIds[pickNode.move![1]];
+    const newPickedSpellId = newIdx != null ? offeredIds[newIdx] : undefined;
+    const rawSuffix = path
+      .slice(pickPathIdx + 1)
+      .filter((n): n is H.HNode & { move: Uint8Array } => n.move !== null)
+      .filter((n) => {
+        // Drop any cast/discard of the old picked spell if we're unpicking or switching away from it.
+        if (n.isGenStep || oldPickedSpellId == null || oldPickedSpellId === newPickedSpellId) return true;
+        const tag = n.move[0];
+        if ((tag === 9 || tag === 10 || tag === 11 || tag === 14) && n.move.length >= 2 && n.move[1] === oldPickedSpellId) {
+          return false;
+        }
+        return true;
+      });
+    const droppedCount = path.length - pickPathIdx;
+    const curHist = H.drop(h0, pickNode.id);
+    if (handleAt.current !== null && !curHist.nodes.has(handleAt.current)) handleAt.current = null;
+    commitHist(curHist);
+    invalidateView();
+    dropAnalysis();
+    setDoomRebateRequired(H.node(curHist, curHist.current)?.matchJson?.debt_now ?? 0);
+    setUndoKinds((prev) => {
+      const next = [...prev];
+      let left = droppedCount;
+      for (let k = next.length - 1; k >= 0 && left > 0; k--) {
+        if (next[k] === "engine") {
+          next.splice(k, 1);
+          left--;
+        }
+      }
+      return next;
+    });
+    setRedoStack([]);
+    clearSelection();
+    setError(null);
+
+    const replaySteps: Array<{ isGenStep: boolean; move: Uint8Array }> = [];
+    if (newIdx != null) {
+      replaySteps.push({ isGenStep: false, move: encodePickSpellMove(newIdx) });
+    }
+    for (const s of rawSuffix) {
+      replaySteps.push({ isGenStep: !!s.isGenStep, move: s.move });
+    }
+    for (const step of replaySteps) {
+      try {
+        if (step.isGenStep) {
+          const decoded = new TextDecoder().decode(step.move);
+          const moveKey = decoded.startsWith("gen:") ? decoded.slice(4) : decoded;
+          if (moveKey) await applyGenMove(moveKey);
+        } else {
+          await sendMoveSeq([step.move], { keepRedo: false, recordUndo: true });
+        }
+      } catch {
+        // Ignore downstream dependent steps that are no longer legal after switching spell pick.
+      }
+    }
+    if (directCast && newPickedSpellId != null) {
+      const meta = spellMetaById(newPickedSpellId);
+      const spellName = meta?.name ?? `spell_${newPickedSpellId}`;
+      const latestHex = (() => {
+        const hNow = histRef.current;
+        const stNow = hNow ? H.node(hNow, hNow.current)?.state : null;
+        return stNow ? bytesToHex(stNow.payload) : null;
+      })();
+      if (latestHex) {
+        try {
+          const legR = await fetch(`/latapi/legal?state=${encodeURIComponent(latestHex)}`, { cache: "no-store" });
+          if (legR.ok) {
+            const legJson = (await legR.json()) as LegalMovesResponse;
+            const castMvs = (legJson.moves ?? []).filter(
+              (m) =>
+                (m.type === "cast_spell" || m.type === "cast_spell2" || m.type === "cast_spell3") &&
+                (m.spell_id === newPickedSpellId || m.spell === spellName),
+            );
+            if (castMvs.length === 1 && castMvs[0].type === "cast_spell" && castMvs[0].target == null && castMvs[0].target_xy == null) {
+              executeSpellMove(castMvs[0]);
+            } else if (castMvs.length > 0) {
+              setSpellLegalMoves(legJson.moves ?? []);
+              setSpellSelection({ kind: "spell", spellId: newPickedSpellId, spellName, target1: null, target2: null });
+            }
+          }
+        } catch {
+          // Switching still succeeded even if direct-cast preview fetch failed.
+        }
+      }
+    }
+  });
+
+  const replayInterleavedGenSuffix = useStableCallback(
+    async (steps: ReadonlyArray<{ isGenStep: boolean; move: Uint8Array }>) => {
+      for (const step of steps) {
+        if (step.isGenStep) {
+          const decoded = new TextDecoder().decode(step.move);
+          const moveKey = decoded.startsWith("gen:") ? decoded.slice(4) : decoded;
+          if (moveKey) await applyGenMove(moveKey);
+        } else {
+          await sendMoveSeq([step.move], { keepRedo: false, recordUndo: true });
+        }
+      }
+    },
+  );
+
   const undoUnitAt = useStableCallback((i: number): boolean => {
     if (busyRef.current || pendingAuctionRef.current) return false;
     const c0 = composeRef.current;
     const h0 = histRef.current;
     let liveState: GameState | null = null;
+    let liveMatchJson: MatchJson | null = null;
     if (c0) {
       if (c0.state.outcome !== Outcome.IN_PROGRESS) return false;
       liveState = c0.state;
     } else {
       if (!h0 || walk || thinking) return false;
       if (h0.current !== H.tipOf(h0, h0.current)) return false;
-      const st = H.node(h0, h0.current)?.state ?? null;
-      if (!st || st.outcome !== Outcome.IN_PROGRESS || seatOf(st) !== "human") return false;
+      const curN = H.node(h0, h0.current);
+      const st = curN?.state ?? null;
+      liveMatchJson = curN?.matchJson ?? null;
+      const curSeat = liveMatchJson
+        ? seatsRef.current[liveMatchJson.side === 1 ? 1 : 0]
+        : st
+          ? seatOf(st)
+          : "human";
+      if (!st || st.outcome !== Outcome.IN_PROGRESS || curSeat !== "human") return false;
+      if (isBoardBlockedByGen(liveMatchJson)) return false;
       liveState = st;
     }
     const liveBaseD = safeDecode(liveState);
@@ -3922,7 +4105,11 @@ export function MinionsBoard({
     const liveImplicit = liveBaseD.phase === PHASE_ATTACK;
 
     // 1. Staged spawn on this hex: unstage cleanly back into reinforcements.
-    if (liveImplicit && stagedSpawnsRef.current.length > 0 && applyStagedSpawns(liveBaseD, stagedSpawnsRef.current).stagedCells.has(i)) {
+    if (
+      liveImplicit &&
+      stagedSpawnsRef.current.length > 0 &&
+      applyStagedSpawns(liveBaseD, stagedSpawnsRef.current, genExtraCreditOf(liveMatchJson, liveBaseD)).stagedCells.has(i)
+    ) {
       setRedoStack([]);
       setStagedSpawns((prev) => {
         const idx = prev.findIndex((op) => op.kind === "spawn" && op.cell === i);
@@ -3979,8 +4166,7 @@ export function MinionsBoard({
 
     if (!h0) return false;
     const nodeNow = H.node(h0, h0.current);
-    const inGenNow = Boolean(nodeNow?.matchJson && isGeneralingActive(nodeNow.matchJson));
-    if (inGenNow) return false;
+    if (isBoardBlockedByGen(nodeNow?.matchJson)) return false;
     const startId = H.turnStart(h0, h0.current, turnInfo);
     if (startId === h0.current) return false;
     const path = H.path(h0, h0.current);
@@ -3996,22 +4182,30 @@ export function MinionsBoard({
     const res = removeUnitActionFromTurn(turnMoves, target);
     if (!res) return false;
 
-    // Keep the unchanged prefix of this turn intact in `hist`; drop from the
-    // removed action onward and replay only the suffix locally in <0.1ms (or
-    // via engine RPC / `/gen_board_apply` when spells, generaling, or tag>=8 moves are active).
-    const firstBoardParentId = turnEntries[0].parent ?? startId;
-    const prefixEndId = res.removedIndex === 0 ? firstBoardParentId : turnEntries[res.removedIndex - 1].id;
-    const dropId = turnEntries[res.removedIndex].id;
+    // Keep the unchanged prefix of this turn intact in `hist` (including any
+    // Generaling steps before the undone board move); drop from the removed
+    // action onward and replay only the suffix locally in <0.1ms (or via
+    // engine RPC / `/gen_board_apply` + `/gen_move` when spells, generaling,
+    // or tag>=8 moves are active).
+    const dropNode = turnEntries[res.removedIndex];
+    const dropId = dropNode.id;
+    const dropPathIdx = path.findIndex((n) => n.id === dropId);
+    if (dropPathIdx < 0) return false;
+    const prefixEndId = dropNode.parent ?? startId;
     const prefixBoard = safeDecode(H.node(h0, prefixEndId)?.state);
     if (!prefixBoard) return false;
-    const suffixMoves = turnEntries.slice(res.removedIndex + 1).map((n) => n.move);
+    const rawSuffixNodes = path
+      .slice(dropPathIdx + 1)
+      .filter((n): n is H.HNode & { move: Uint8Array } => n.move !== null);
+    const suffixHasGenSteps = rawSuffixNodes.some((n) => !!n.isGenStep);
+    const suffixMoves = rawSuffixNodes.filter((n) => !n.isGenStep).map((n) => n.move);
     const isGenMatchNow = Boolean(nodeNow?.matchState);
     const hasSpellOrExt = isGenMatchNow || !!liveBaseD.spellsEnabled || turnMoves.some((m) => (m[0] ?? 0) >= 8);
 
     let curHist = H.drop(h0, dropId);
     let parentId = prefixEndId;
     let keptSuffix = 0;
-    const replayViaRpc = suffixMoves.length > 0 && hasSpellOrExt;
+    const replayViaRpc = rawSuffixNodes.length > 0 && (hasSpellOrExt || suffixHasGenSteps);
     if (suffixMoves.length > 0 && !replayViaRpc) {
       const replayed = replayMovesLocal(prefixBoard, suffixMoves);
       for (const step of replayed.steps) {
@@ -4020,12 +4214,13 @@ export function MinionsBoard({
       }
       keptSuffix = replayed.steps.length;
     }
-    const removedEngineCount = turnEntries.length - (res.removedIndex + keptSuffix);
+    const removedEngineCount = rawSuffixNodes.length + 1 - keptSuffix;
 
     if (handleAt.current !== null && !curHist.nodes.has(handleAt.current)) handleAt.current = null;
     commitHist(curHist);
     invalidateView();
     dropAnalysis();
+    setDoomRebateRequired(H.node(curHist, curHist.current)?.matchJson?.debt_now ?? 0);
     if (removedEngineCount > 0) {
       setUndoKinds((prev) => {
         const next = [...prev];
@@ -4043,7 +4238,11 @@ export function MinionsBoard({
     clearSelection();
     setError(null);
     if (replayViaRpc) {
-      void sendMoveSeq(suffixMoves, { keepRedo: false, recordUndo: true });
+      if (suffixHasGenSteps) {
+        void replayInterleavedGenSuffix(rawSuffixNodes.map((n) => ({ isGenStep: !!n.isGenStep, move: n.move })));
+      } else {
+        void sendMoveSeq(suffixMoves, { keepRedo: false, recordUndo: true });
+      }
     }
     return true;
   });
@@ -5038,15 +5237,13 @@ export function MinionsBoard({
       ? "End"
       : inPickNecroPhase
         ? "Pick Necromancer"
-        : mustPickOffer
-          ? "Pick spell offer"
-          : isEnteringSpawnPhase
-            ? "Spawn & Spells →"
-            : liveEndTurnBlocker
-              ? liveDebtNow > (curMatchJson?.remaining_doom_rebate ?? 0)
-                ? `Pay $${liveDebtNow} debt`
-                : "Spend tech credit"
-              : "End turn";
+        : isEnteringSpawnPhase
+          ? "Spawn & Spells →"
+          : liveEndTurnBlocker
+            ? liveDebtNow > (curMatchJson?.remaining_doom_rebate ?? 0)
+              ? `Pay $${liveDebtNow} debt`
+              : "Spend tech credit"
+            : "End turn";
   const hasRightCol = latticeOn || analysisOn;
   const inspectStore = useMemo(() => new InspectStore(), []);
   useEffect(() => {
@@ -5286,15 +5483,17 @@ export function MinionsBoard({
                     type="button"
                     className="btn btn--sm btn--primary"
                     onClick={() => void endPhase()}
-                    disabled={!canAct || mustPickOffer || !!liveEndTurnBlocker}
+                    disabled={!canAct || !!liveEndTurnBlocker}
                     title={
                       liveEndTurnBlocker
                         ? liveEndTurnBlocker
-                        : mustPickOffer
-                          ? "Pick one of the offered spells in the Spell Panel before ending the turn"
-                          : baseD?.spellsEnabled && baseD.phase === PHASE_ATTACK && !baseD.spawnLocked
-                            ? "Enter Spawn & Spells phase (commit staged buys/spawns, cast post-spawn spells)"
-                            : undefined
+                        : baseD?.spellsEnabled && baseD.phase === PHASE_ATTACK && !baseD.spawnLocked
+                          ? "Enter Spawn & Spells phase (commit staged buys/spawns, cast post-spawn spells)"
+                          : (spellStateJson?.mana_debt ?? baseD?.spells?.manaDebt ?? 0) > 0
+                            ? `End turn and settle ${spellStateJson?.mana_debt ?? baseD?.spells?.manaDebt ?? 0}M mana debt (prioritizing any unpicked spells, then random hand cards)`
+                            : spellStateJson?.offer_pending || (baseD?.spells?.offered?.length ?? 0) > 0
+                              ? "End turn (any unpicked spell offer will be picked randomly)"
+                              : undefined
                     }
                   >
                     {endLabel}
@@ -5478,8 +5677,43 @@ export function MinionsBoard({
                 onExecuteMove={executeSpellMove}
                 onExecuteMoveSeq={executeSpellMoveSeq}
                 offerPreviewMoves={offerPreviewMoves}
+                pickedOffer={pickedOfferThisTurn}
+                onUndoOrSwitchOfferPick={(idx, directCast) => void undoOrSwitchOfferPick(idx, directCast)}
                 reveal={spellReveal}
                 onToggleReveal={() => setSpellReveal((v) => !v)}
+                generalingAddSpell={
+                  isGeneralingMatch && curMatchJson
+                    ? (() => {
+                        const tl = curMatchJson.techline;
+                        const extraMove = tl.legal_moves.find((m) => m.kind === "buy_extra_credit") ?? null;
+                        const costDisplay = extraMove?.cost ?? tl.extra_credit_cost;
+                        const canInteractGenNow =
+                          canActGeneraling &&
+                          !busy &&
+                          !curMatchJson.terminal &&
+                          curMatchJson.phase === "generaling" &&
+                          !inPickNecroPhase;
+                        const stagedPayable =
+                          extraMove !== null &&
+                          liveCashNow - costDisplay + livePayableCapacity + (extraMove.discounted ? 0 : 1) >= 0 &&
+                          (stagedBuySpend === 0 || liveSpendable >= costDisplay);
+                        return {
+                          move: extraMove,
+                          costDisplay,
+                          canBuy: canInteractGenNow && stagedPayable,
+                          inGeneraling: inGeneralingPhase,
+                          onBuy: () => {
+                            if (extraMove && canInteractGenNow && stagedPayable) {
+                              void applyGenMove(extraMove.key);
+                            }
+                          },
+                          decks: curMatchJson.spell_pool?.deck_remaining ?? null,
+                          lastRevealToast,
+                          onDismissRevealToast: () => setLastRevealToast(null),
+                        };
+                      })()
+                    : null
+                }
               />
             )}
             <LiveUnitInspector d={d} selected={selected} inspectStore={inspectStore} />
@@ -5704,14 +5938,11 @@ export function MinionsBoard({
                 activeBuyableUnits={activeBuyableUnits}
                 stagedBuyCounts={stagedBuyCounts}
                 stagedCount={stagedPreview.applied.length}
-                stagedBuySpend={stagedBuySpend}
                 liveCashNow={liveCashNow}
                 liveDebtNow={liveDebtNow}
                 liveSpendable={liveSpendable}
                 payableCapacity={livePayableCapacity}
                 doomRebateRequired={doomRebateRequired}
-                lastRevealToast={lastRevealToast}
-                onDismissRevealToast={() => setLastRevealToast(null)}
                 onGenMove={(moveKey) => void applyGenMove(moveKey)}
                 onBuyUnit={buy}
                 onUnbuyUnit={unbuy}

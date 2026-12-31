@@ -67,8 +67,6 @@ export interface TechlinePanelProps {
   activeBuyableUnits: readonly number[];
   stagedBuyCounts: ReadonlyMap<number, number>;
   stagedCount?: number;
-  /** Total gold spent on client-side staged buys not yet sent to backend. */
-  stagedBuySpend?: number;
   /** Live signed cash (after generalling, committed buys, doom rebates, and staged buys). */
   liveCashNow: number;
   /** Live temporary debt (`max(0, -liveCashNow)`). */
@@ -79,9 +77,6 @@ export interface TechlinePanelProps {
   payableCapacity: number;
   /** Required doom rebate for current mid-turn BoardPlay state (from `/gen_board_apply`). */
   doomRebateRequired?: number;
-  /** Toast shown when `buy_extra_credit` reveals spell card(s) into the offer row. */
-  lastRevealToast?: { cards: string[]; seq: number } | null;
-  onDismissRevealToast?: () => void;
   onGenMove: (moveKey: string) => void;
   onBuyUnit: (unit: number) => void;
   onUnbuyUnit: (unit: number) => void;
@@ -129,14 +124,11 @@ export const TechlinePanel = memo(function TechlinePanel({
   activeBuyableUnits,
   stagedBuyCounts,
   stagedCount = 0,
-  stagedBuySpend = 0,
   liveCashNow,
   liveDebtNow,
   liveSpendable,
   payableCapacity,
   doomRebateRequired = 0,
-  lastRevealToast = null,
-  onDismissRevealToast,
   onGenMove,
   onBuyUnit,
   onUnbuyUnit,
@@ -176,10 +168,6 @@ export const TechlinePanel = memo(function TechlinePanel({
     [tl.slots.length, starterUnits],
   );
 
-  const extraCreditMove = useMemo<GeneralingLegalMove | null>(
-    () => tl.legal_moves.find((m) => m.kind === "buy_extra_credit") ?? null,
-    [tl.legal_moves],
-  );
   const activateSpecialMoveByKind = useMemo(() => {
     const map = new Map<string, GeneralingLegalMove>();
     for (const m of tl.legal_moves) {
@@ -188,7 +176,7 @@ export const TechlinePanel = memo(function TechlinePanel({
     }
     return map;
   }, [tl.legal_moves]);
-  // Omit `end_generaling` (auto-finalized at End Turn!) and `buy_extra_credit` (in dedicated Add Spells box).
+  // Omit `end_generaling` (auto-finalized at End Turn!) and `buy_extra_credit` (consolidated in Spells panel).
   const primaryGenMoves = useMemo<GeneralingLegalMove[]>(
     () =>
       tl.legal_moves.filter(
@@ -204,13 +192,6 @@ export const TechlinePanel = memo(function TechlinePanel({
   const canInteractGen = canAct && !busy && !matchJson.terminal && matchJson.phase === "generaling" && !pickNecro;
   const canInteractPickNecro = canAct && !busy && !matchJson.terminal && pickNecro;
   const canShopNow = boardLive && canBoardNow && canActBoard && !busy;
-
-  // Client-side guard: ensure staged buys haven't eaten the budget needed for `buy_extra_credit`!
-  const extraCostDisplay = extraCreditMove?.cost ?? tl.extra_credit_cost;
-  const extraCreditStagedPayable =
-    extraCreditMove !== null &&
-    liveCashNow - extraCostDisplay + payableCapacity + (extraCreditMove.discounted ? 0 : 1) >= 0 &&
-    (stagedBuySpend === 0 || liveSpendable >= extraCostDisplay);
 
   const activeSpecials: string[] = [];
   if (tl.thaumaturgy_active[0]) activeSpecials.push("Y Thau −$2");
@@ -975,68 +956,6 @@ export const TechlinePanel = memo(function TechlinePanel({
           {layout.starterCenters.map((sc) => renderStarterHex(sc.unit, sc.cx, sc.cy))}
           {tl.slots.map((slot, i) => renderSlotHex(slot, i))}
         </svg>
-      </div>
-
-      {/* ── Section C: Separate Add Spells & Extra Credit Area ───────────── */}
-      <div className="techline-spells-box" aria-label="Add spells and extra tech credits">
-        <div className="techline-spells-head">
-          <span className="techline-spells-title">✦ Add Spells</span>
-          {matchJson.spell_pool && (
-            <span className="techline-pool-decks" title="Remaining cards in Yellow / Blue spell decks">
-              Decks Y:{matchJson.spell_pool.deck_remaining[0]} · B:{matchJson.spell_pool.deck_remaining[1]}
-            </span>
-          )}
-        </div>
-
-        <button
-          type="button"
-          className="btn btn--sm techline-btn--credit techline-add-spell-btn"
-          disabled={!canInteractGen || !extraCreditStagedPayable}
-          onClick={() => {
-            if (extraCreditMove && extraCreditStagedPayable) onGenMove(extraCreditMove.key);
-          }}
-          title={
-            extraCreditMove && extraCreditStagedPayable
-              ? `${extraCreditMove.label} — adds +1 tech credit and reveals 1 new spell card into the offer row`
-              : inGeneraling
-                ? `Need $${extraCostDisplay} spendable budget (and an unpicked spell offer) to add a spell & extra credit`
-                : "Available before ending your turn"
-          }
-        >
-          <span>
-            + Add Spell &amp; Credit (${extraCostDisplay}
-            {extraCreditMove?.discounted ? " disc." : ""})
-          </span>
-          <span className="techline-add-spell-sub">+1 cr · +1 offer</span>
-        </button>
-
-        {lastRevealToast && lastRevealToast.cards.length > 0 && (
-          <div className="techline-reveal-toast" role="status">
-            <span>
-              ✦ <strong>Added:</strong> {lastRevealToast.cards.join(", ")}
-            </span>
-            {onDismissRevealToast && (
-              <button
-                type="button"
-                className="btn btn--sm btn--subtle"
-                onClick={onDismissRevealToast}
-                aria-label="Dismiss revealed spell notice"
-              >
-                ✕
-              </button>
-            )}
-          </div>
-        )}
-
-        {matchJson.spell_pool && matchJson.spell_pool.offer_row.length > 0 && (
-          <div className="techline-pool-offers" title="Current team spell offer row">
-            {matchJson.spell_pool.offer_row.map((o) => (
-              <span key={`${o.idx}-${o.id}`} className="techline-offer-chip">
-                ✦ {o.display_name || o.name}
-              </span>
-            ))}
-          </div>
-        )}
       </div>
     </div>
   );
