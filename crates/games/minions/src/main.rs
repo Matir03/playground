@@ -2527,6 +2527,10 @@ struct ParsedLatticeSpec<'a> {
 /// Defaults to [`T1Params::s_era_default`] unless `legacy_defaults` is true or the spec
 /// starts with `legacy:`. Every explicit prefix overrides only its own field(s).
 fn parse_lattice_spec_params(spec: &str, legacy_defaults: bool) -> Result<ParsedLatticeSpec<'_>> {
+    let (spec, ignore_spells) = match spec.strip_prefix("nospells:") {
+        Some(s) => (s, true),
+        None => (spec, false),
+    };
     let (spec, use_legacy) = match spec.strip_prefix("legacy:") {
         Some(s) => (s, true),
         None => (spec, legacy_defaults),
@@ -2674,6 +2678,9 @@ fn parse_lattice_spec_params(spec: &str, legacy_defaults: bool) -> Result<Parsed
     apply_t1x(&mut params, &t1x)?;
     if let Some(vt) = vtau {
         params.value_prior_tau = vt;
+    }
+    if ignore_spells {
+        params.ignore_spells = true;
     }
     Ok(ParsedLatticeSpec {
         spec,

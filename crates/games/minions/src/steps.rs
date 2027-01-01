@@ -16005,7 +16005,9 @@ impl StepState {
             if legal_eager() || (legal_on() && t_st.necromancer && v == TARGET_KILL) {
                 match combat_check(&self.base, &spec, fated_slice, &[]) {
                     Some(Ok((w, path))) => {
-                        if fated_slice.len() == self.enemies.len() && self.friends.is_empty() {
+                        if (t_st.necromancer && v == TARGET_KILL)
+                            || (fated_slice.len() == self.enemies.len() && self.friends.is_empty())
+                        {
                             exact_cache_put(&self.base, &w, &path);
                         }
                         out.push(v);
@@ -16053,7 +16055,10 @@ impl StepState {
             let r = exact_realize(&self.base, &spec, 0, fated, exact_budget());
             exact_site(0, t0);
             match r {
-                Exact::Found(w, _) => {
+                Exact::Found(w, path) => {
+                    if t_st.necromancer && v == TARGET_KILL && !path.is_empty() {
+                        exact_cache_put(&self.base, &w, &path);
+                    }
                     out.push(v);
                     ws.push(w);
                     lg.add(v, CL_EXACT_OK);
@@ -16064,7 +16069,10 @@ impl StepState {
                     if !legal_eager() && !(legal_on() && t_st.necromancer && v == TARGET_KILL) {
                         match combat_check(&self.base, &spec, fated_slice, &[]) {
                             Some(Ok((w, path))) => {
-                                if fated_slice.len() == self.enemies.len() && self.friends.is_empty() {
+                                if (t_st.necromancer && v == TARGET_KILL)
+                                    || (fated_slice.len() == self.enemies.len()
+                                        && self.friends.is_empty())
+                                {
                                     exact_cache_put(&self.base, &w, &path);
                                 }
                                 out.push(v);
@@ -22589,9 +22597,19 @@ fn exact_realize_inner(
             }
         }
     }
-    if spell_or_terrain_assist {
+    let is_necro_kill_query = fated != 0
+        && cells(fated).any(|e| {
+            spec.targets[e as usize] == TARGET_KILL
+                && base
+                    .piece_at(e)
+                    .is_some_and(|(sd, u)| base.stats_for(sd, u).necromancer)
+        });
+    if spell_or_terrain_assist && !is_necro_kill_query {
         // Pure-unit atomic DFS does not cast combat spells or clear terrains; defer to
         // `combat_check_exile` / `TurnSat::new_with_spells` instead of returning a false `Impossible`.
+        // For enemy Necromancer kills (`is_necro_kill_query`), still search for a pure-unit kill
+        // (sound on the real `base` via `Minions::apply`) while mapping `Impossible -> Unknown`
+        // so spell-assisted kills are never falsely refuted.
         return Exact::Unknown;
     }
     use std::collections::HashSet;
@@ -23298,7 +23316,10 @@ fn exact_realize_inner(
     }
     // A partial declaration the relaxed DP refutes is impossible (STEPS_RELAXED_DP; ~2-3 us, never wrong on the
     // corpus, see `relaxed_dp`).
-    if relaxed_dp_on() && (decided != side_bb(base, 0) || fated != side_bb(base, 1)) {
+    if !spell_or_terrain_assist
+        && relaxed_dp_on()
+        && (decided != side_bb(base, 0) || fated != side_bb(base, 1))
+    {
         let t0 = std::time::Instant::now();
         let r = relaxed_dp(base, spec, decided, fated, 4096);
         RELAXED_DP_STATS[0].fetch_add(1, Relaxed);
@@ -23312,7 +23333,10 @@ fn exact_realize_inner(
     // A partial declaration goes to the plan-space search first (see
     // `plan`); its complete declarations come back here for verification.
     let mut plan_ns = 0;
-    if plan_enabled() && (decided != side_bb(base, 0) || fated != side_bb(base, 1)) {
+    let allow_plan = plan_enabled()
+        && (decided != side_bb(base, 0) || fated != side_bb(base, 1))
+        && (!spell_or_terrain_assist || !has_dp_unsupported_spell_state(base));
+    if allow_plan {
         let t0 = Instant::now();
         let mut r = plan_realize(base, spec, decided, fated);
         let retry = plan_retry_scale();
@@ -23343,9 +23367,41 @@ fn exact_realize_inner(
                     // (existence queries); callers needing a replayable path pass full declarations.
                     Vec::new()
                 });
-                Some((0, Exact::Found(w, path)))
+                let path_ok = if !spell_or_terrain_assist {
+                    true
+                } else if path.is_empty() {
+                    false
+                } else if !base.has_any_terrain_or_blockade() {
+                    true
+                } else {
+                    let mut cur = base.clone();
+                    let mut ok = true;
+                    for mv in &path {
+                        if !Minions::is_legal(&cur, mv) {
+                            ok = false;
+                            break;
+                        }
+                        cur.apply_in_place(mv);
+                    }
+                    ok && cur.winner == 1
+                };
+                if !path_ok {
+                    None
+                } else {
+                    Some((0, Exact::Found(w, path)))
+                }
             }
-            Plan::Impossible => Some((1, Exact::Impossible)),
+            Plan::Impossible => {
+                if spell_or_terrain_assist {
+                    if base.has_any_terrain_or_blockade() {
+                        None
+                    } else {
+                        Some((2, Exact::Unknown))
+                    }
+                } else {
+                    Some((1, Exact::Impossible))
+                }
+            }
             Plan::Unknown => None,
         };
         if let Some((o, e)) = out {
@@ -23446,6 +23502,9 @@ fn exact_realize_inner(
         if _deadline.0 && past_deadline() {
             DEADLINE_HITS.fetch_add(1, Relaxed);
         }
+        EXACT_STATS[2].fetch_add(1, Relaxed);
+        Exact::Unknown
+    } else if spell_or_terrain_assist {
         EXACT_STATS[2].fetch_add(1, Relaxed);
         Exact::Unknown
     } else {

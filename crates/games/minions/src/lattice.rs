@@ -45941,6 +45941,7 @@ mod spell_convergence_rooted_tests {
 
 #[cfg(test)]
 mod lattice_xworld_speedup_tests {
+    use playground_core::Game;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
@@ -45950,11 +45951,12 @@ mod lattice_xworld_speedup_tests {
         StepState, TurnSpec, ValueOut,
     };
     use crate::bitboard::{bit, cells};
-    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NUM_CELLS};
     use crate::spells::{SpellId, SpellState, WAVE6_SPELL_MASK};
     use crate::steps::{
-        set_lazy_witness_test_override, Stage, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
+        set_lazy_witness_test_override, turn_actions, Stage, PCB_DONE_CHOICE,
+        PCB_NECRO_BASE_CHOICE,
     };
     use crate::units::{TerrainKind, Unit, NECRO_BASIC, NECRO_DEADLY, NUM_BUYABLE};
 
@@ -46136,6 +46138,67 @@ mod lattice_xworld_speedup_tests {
             necro_kill(&StepState::begin(&s_b, 1)).is_ok(),
             "world A's failed spell necro_kill must NOT poison world B via NO_NECRO_KILL"
         );
+    }
+
+    #[test]
+    fn spell_enabled_necro_kill_matches_pure_unit_blocker_clear_kill() {
+        // Regression: under `spells_enabled = true` with combat spells in hand (`has_spell_combat_assist`),
+        // a pure-unit blocker-clearing Necromancer kill where `legal::check` returns `Undecided` must
+        // still be found by `necro_kill` (both without and with unrelated active terrains) instead of
+        // returning `Exact::Unknown` -> `pending` -> `Err`.
+        let mut base =
+            MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_DEADLY, NECRO_BASIC]);
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.graveyards = 0;
+        base.water = 0;
+        base.side = 0;
+        base.phase = PHASE_ATTACK;
+        base.turn = 6;
+        base.spawn_locked = false;
+        base.money = [4, 4];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        // Enemy Necromancer at (4,4) (7 HP) surrounded by 5 enemy Zombies except (3,4) which
+        // holds an enemy 1-HP Zombie blocker. Friendly Skeleton (atk 5) at (2,4) kills the
+        // blocker at (3,4), vacating (3,4) so friendly Deadly Necromancer (atk 10, speed 1)
+        // at (2,5) steps onto (3,4) and 1-shots the enemy Necromancer at (4,4).
+        let en_necro = idx(4, 4);
+        base.cells[en_necro as usize] = encode_cell(1, Unit::NECROMANCER);
+        for &(r, c) in &[(4u8, 3u8), (4, 5), (5, 4), (3, 5), (5, 3)] {
+            base.cells[idx(r, c) as usize] = encode_cell(1, Unit::ZOMBIE);
+        }
+        base.cells[idx(3, 4) as usize] = encode_cell(1, Unit::ZOMBIE);
+        base.cells[idx(2, 4) as usize] = encode_cell(0, Unit::SKELETON);
+        base.cells[idx(2, 5) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.prime_nw_hist();
+
+        // Pure no-spells baseline must find the kill.
+        assert!(
+            necro_kill(&StepState::begin(&base, 7)).is_ok(),
+            "baseline pure-unit necro_kill must succeed"
+        );
+
+        // Same board with Wave-6 spells enabled + combat spells in hand + active terrain elsewhere.
+        let mut sp = SpellState::empty_hands(WAVE6_SPELL_MASK, true, 0xCAFE_1234);
+        sp.cold_mut().hands[0][SpellId::Fester.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::CriticalHit.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Unsummon.index()] = 1;
+        sp.terrains[TerrainKind::Firestorm.index()] = idx(0, 4);
+        let mut s_sp = base;
+        s_sp.spells_enabled = true;
+        s_sp.spells = Some(Box::new(sp));
+        s_sp.prime_nw_hist();
+
+        let end = necro_kill(&StepState::begin(&s_sp, 7))
+            .expect("necro_kill with combat spells in hand must still find pure-unit blocker-clear kill");
+        assert!(end.is_terminal());
+        let acts = turn_actions(&s_sp, end.done()).expect("turn_actions for spell necro_kill");
+        let mut cur = s_sp;
+        for mv in &acts {
+            assert!(Minions::is_legal(&cur, mv), "illegal action {mv:?}");
+            cur.apply_in_place(mv);
+        }
+        assert_eq!(cur.winner, 1, "replayed necro_kill must win the game");
     }
 
     #[test]

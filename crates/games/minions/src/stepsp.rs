@@ -39,7 +39,7 @@ use serde_json::{json, Value};
 use crate::bfs::{Evaluator, Params, SearchStats, Tree};
 use crate::bitboard::Bb;
 use crate::cgt::EvMode;
-use crate::game::{Minions, MinionsMove, MinionsState, BID_MAX, BID_MIN, MAX_TURNS};
+use crate::game::{Minions, MinionsMove, MinionsState, BID_MAX, BID_MIN, MAX_TURNS, PHASE_ATTACK};
 use crate::latgen::{
     apply_generaling_bid_handicap, init_generaling_match_state, lattice_bid_on_map_cap,
     parse_necro_mix, pick_best_generaling_bid, pick_ordinal, sample_necro_mix_for_wave,
@@ -55,7 +55,7 @@ use crate::selfplay::random_opening_on_map;
 use crate::spells::MAX_SPELLS_WAVE;
 use crate::steps::{
     attack_part, exact_sat_fallback_count, finish_moves_fail_count, set_dp_tl, set_no_handoff_tl,
-    Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16,
+    turn_actions, Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16,
 };
 use crate::tier1::{
     effective_menu_visits, eval_generaling_bid_values, set_t1_nnue_tl, GeneralingEval, SpecialTurn,
@@ -1231,9 +1231,20 @@ pub fn with_money_bid(s: &crate::game::MinionsState, x: i16) -> crate::game::Min
 /// Bids range over this many dollars either way.
 pub const EVEN_BID_MAX: i16 = 30;
 
+fn strip_spells_for_blind_player(s: &MinionsState) -> MinionsState {
+    let mut stripped = s.clone();
+    stripped.spells_enabled = false;
+    stripped.spells = None;
+    stripped
+}
+
 /// A player's [`even_bid_with_val`]: returns `(bid, yellow_value_at_bid)`.
 fn player_even_bid_with_val(p: &Player, s: &MinionsState, salt: u64) -> Result<(i16, f32)> {
     match p.lattice.as_ref() {
+        Some(l) if l.params.ignore_spells && s.spells_enabled => {
+            let stripped = strip_spells_for_blind_player(s);
+            lattice_even_bid_with_val(l.eval.as_ref(), &stripped, salt)
+        }
         Some(l) => lattice_even_bid_with_val(l.eval.as_ref(), s, salt),
         None => even_bid_with_val(p.eval.as_ref(), s, salt),
     }
@@ -1242,6 +1253,10 @@ fn player_even_bid_with_val(p: &Player, s: &MinionsState, salt: u64) -> Result<(
 /// Evaluate yellow's static win probability at `s` under player `p`'s evaluator.
 fn player_yellow_value(p: &Player, s: &MinionsState, salt: u64) -> Result<f32> {
     let v = match p.lattice.as_ref() {
+        Some(l) if l.params.ignore_spells && s.spells_enabled => {
+            let stripped = strip_spells_for_blind_player(s);
+            l.eval.value(&[&StepState::begin(&stripped, salt)])?[0]
+        }
         Some(l) => l.eval.value(&[&StepState::begin(s, salt)])?[0],
         None => p.eval.eval(&[StepState::begin(s, salt).view()])?[0],
     };
@@ -2133,6 +2148,105 @@ fn legal_fallback_turn(real: &MinionsState) -> MinionsState {
     cur
 }
 
+/// Diagnostic `nospells:` turn: run a pre-spells (or spell-blind) lattice search on a
+/// spell-stripped copy of `real`, then replay every still-legal board action onto ground-truth
+/// `real` (auto-picking offer slot 0 without casting or discarding any spells).
+fn lattice_turn_ignore_spells(
+    real: &MinionsState,
+    lp: &LatticePlay,
+    salt: u64,
+) -> Result<(MinionsState, Option<Value>)> {
+    let t0 = Instant::now();
+    let stripped = strip_spells_for_blind_player(real);
+    let start = StepState::begin(&stripped, salt);
+    let mut blind_params = lp.params.clone();
+    blind_params.c_ch1 = 0.0;
+    blind_params.c_ch = 0.0;
+    blind_params.spells_det_k = 1;
+
+    let acts: Vec<MinionsMove> = if !start.is_terminal() && necro_kill(&start).is_ok() {
+        let end = necro_kill(&start).unwrap();
+        turn_actions(&stripped.canonical(), end.done()).unwrap_or_default()
+    } else {
+        let mut t = Tier1::new(start.clone(), blind_params);
+        if lp.secs > 0.0 {
+            let dl = t0 + Duration::from_secs_f64(lp.secs);
+            t.run_until(lp.eval.as_ref(), u32::MAX, lp.inflight, Some(dl))?;
+        } else {
+            t.run_inflight(lp.eval.as_ref(), lp.n1, lp.inflight)?;
+        }
+        if let Some(cid) = t.best_child() {
+            let ch = &t.nodes[cid as usize];
+            if let Some(special) = &ch.special_turn {
+                match special {
+                    SpecialTurn::NecroReset(a) | SpecialTurn::Resign(a) => a.clone(),
+                }
+            } else {
+                turn_actions(&stripped.canonical(), ch.state.done()).unwrap_or_default()
+            }
+        } else {
+            Vec::new()
+        }
+    };
+
+    let mut cur = real.canonical();
+    let mut skipped_illegal = 0usize;
+    if cur.necro_pick_pending[0] {
+        let picked = acts
+            .iter()
+            .copied()
+            .find(|mv| matches!(mv, MinionsMove::PickNecro(_)) && Minions::is_legal(&cur, mv))
+            .unwrap_or(MinionsMove::PickNecro(0));
+        if Minions::is_legal(&cur, &picked) {
+            cur = Minions::apply(&cur, &picked);
+        }
+    } else {
+        // Satisfy any pending spell offer silently (never casts or discards spells).
+        let pick0 = MinionsMove::PickSpell { idx: 0 };
+        if Minions::is_legal(&cur, &pick0) {
+            cur = Minions::apply(&cur, &pick0);
+        }
+        for mv in &acts {
+            if Minions::outcome(&cur).is_terminal() || cur.side != 0 || cur.turn != real.turn {
+                break;
+            }
+            if Minions::is_legal(&cur, mv) {
+                cur = Minions::apply(&cur, mv);
+            } else {
+                skipped_illegal += 1;
+            }
+        }
+        // Close out the turn cleanly if still active.
+        for _ in 0..3 {
+            if Minions::outcome(&cur).is_terminal() || cur.side != 0 || cur.turn != real.turn {
+                break;
+            }
+            if Minions::is_legal(&cur, &pick0) {
+                cur = Minions::apply(&cur, &pick0);
+                continue;
+            }
+            if Minions::is_legal(&cur, &MinionsMove::EndPhase) {
+                cur = Minions::apply(&cur, &MinionsMove::EndPhase);
+            } else if cur.phase == PHASE_ATTACK {
+                break;
+            } else {
+                break;
+            }
+        }
+    }
+    let next = if real.side == 1 { cur.rotated() } else { cur };
+    let log = match_logging().then(|| {
+        json!({
+            "ignore_spells": true,
+            "acts": acts.len(),
+            "skipped_illegal": skipped_illegal,
+            "secs": t0.elapsed().as_secs_f64(),
+            "played": format!("nospells turn={} acts={} skip={}", real.turn, acts.len(), skipped_illegal),
+        })
+    });
+    Ok((next, log))
+}
+
 /// Paired-CRN `K`-world root chance-node search for `spells_enabled` match play (`A2`):
 /// runs ONE unified `Tier1` tree at the full `lp.n1` budget over `K` paired worlds
 /// `w_0..w_{K-1}` (exact unweighted `p=1` expectation across worlds, zero majority-vote
@@ -2340,6 +2454,9 @@ pub fn lattice_turn_logged(
     set_nnue_walk_tl(lp.params.nnue_walk);
     set_t1_nnue_tl(lp.params.t1_nnue);
     if real.spells_enabled {
+        if lp.params.ignore_spells {
+            return lattice_turn_ignore_spells(real, lp, salt);
+        }
         return lattice_turn_spells_det(real, lp, salt);
     }
     let start = StepState::begin(real, salt);

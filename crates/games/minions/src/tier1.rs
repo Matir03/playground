@@ -929,6 +929,9 @@ pub struct T1Params {
     /// Number of paired-CRN PIMC root spell worlds (`K >= 2` activates batched `K`-world
     /// `LatValue` sink averaging and root chance-node routing when `spells_enabled && c_ch1 == 0.0`; `1` = off).
     pub spells_det_k: usize,
+    /// Diagnostic eval mode (`nospells:` player spec): strip spells from this player's search &
+    /// bid view so a pre-spells (or spell-blind) engine plays purely board moves on spellful games.
+    pub ignore_spells: bool,
     /// Enable Option 1A+ cross-world turn sharing (`ChanceTurnPool` + deferred lattice) across
     /// sibling worlds under chance nodes (`t1x cws=0|1`).
     pub cross_world_share: bool,
@@ -1232,6 +1235,7 @@ impl Default for T1Params {
             bs_g: 1.0,
             ts_k0: 1.0,
             spells_det_k: 1,
+            ignore_spells: false,
             cross_world_share: true,
             c_ch1: 0.0,
             alpha_ch1: 0.5,
