@@ -82,6 +82,7 @@ use crate::direct_spell_dp::{
 };
 use crate::map::{cell_name, dist, rot, rot_bb, NO_CELL, NUM_CELLS};
 use crate::pcb::{pcb_enumerate_pareto, pcb_realize_to_moves, PcbCtx, PcbRealization};
+use crate::post_cat3::realize_post_cat3_from_spec;
 use crate::sat::{
     enumerate_combat_pareto, has_cached_pure_sat, has_cached_spell_sat, has_combat_spells,
     has_disp_spells, populate_combat_spell_spec, pure_sat_complete, verify as sat_verify, Fix,
@@ -1416,7 +1417,7 @@ pub fn kernel(state: &MinionsState, a: &TurnSpec, b: &TurnSpec, sigma: f32) -> f
 /// search played a turn the nets never saw. Pinning the frame to the mover
 /// makes `realize` commute with the rotation exactly.
 pub fn realize(state: &MinionsState, spec: &TurnSpec) -> Realized {
-    if spec.spells.pcb_mode == 1 {
+    if spec.spells.pcb_mode >= 1 {
         if let Ok(actions) = realize_pcb_turn(state, spec) {
             let mut next = state.clone();
             for mv in &actions {
@@ -2061,7 +2062,7 @@ fn realize_combat_with_pure_sat(
                 let k = spec.moves[c as usize];
                 if k != NO_MOVE {
                     fixes.push(Fix::Move { cell: c, k });
-                } else if spec.spells.pcb_mode == 1 {
+                } else if spec.spells.pcb_mode >= 1 {
                     fixes.push(Fix::Move { cell: c, k: 0 });
                 }
             }
@@ -2163,7 +2164,7 @@ fn realize_combat_with_spells_sat(
                 let k = spec.moves[c as usize];
                 if k != NO_MOVE {
                     fixes.push(Fix::Move { cell: c, k });
-                } else if spec.spells.pcb_mode == 1 {
+                } else if spec.spells.pcb_mode >= 1 {
                     fixes.push(Fix::Move { cell: c, k: 0 });
                 }
             }
@@ -2270,7 +2271,7 @@ pub(crate) fn attack_part_combat_only_fast(
     fc.spawns = [0; NUM_CELLS];
     fc.spells = SpellTurnSpec::EMPTY;
     fc.spells.pick_offer = spec.spells.pick_offer;
-    if spec.spells.pcb_mode == 1 {
+    if spec.spells.pcb_mode >= 1 {
         let (combat_mask, _) = combat_mask_with_cspell_relocators(base, spec);
         for c in 0..NUM_CELLS {
             if !has(combat_mask, c as u8) {
@@ -2349,7 +2350,7 @@ fn attack_part_combat_only_inner_with_mask(
     fc.spawns = [0; NUM_CELLS];
     fc.spells = SpellTurnSpec::EMPTY;
     fc.spells.pick_offer = spec.spells.pick_offer;
-    if spec.spells.pcb_mode == 1 {
+    if spec.spells.pcb_mode >= 1 {
         let combat_mask = combat_mask_override
             .unwrap_or_else(|| combat_mask_with_cspell_relocators(base, spec).0);
         for c in 0..NUM_CELLS {
@@ -2502,7 +2503,7 @@ fn combat_mask_with_cspell_relocators(base: &MinionsState, spec: &TurnSpec) -> (
     // non-killing chipper into `combat_mask` even though `Stage::Moves` never moved it
     // (`spec.moves[f] == NO_MOVE`) and `PostCombatBoard` moved it freely. Drop those unmoved
     // Hook-(e) promotions so `PcbCtx::new` does not falsely pin them as `forced_stay`.
-    if spec.spells.pcb_mode == 1 && spec.spells.n_disps == 0 && combat_mask != 0 {
+    if spec.spells.pcb_mode >= 1 && spec.spells.n_disps == 0 && combat_mask != 0 {
         let mut filtered: Bb = 0;
         let mut filtered_dests: Bb = 0;
         for f in cells(combat_mask) {
@@ -2540,7 +2541,7 @@ fn combat_mask_with_cspell_relocators(base: &MinionsState, spec: &TurnSpec) -> (
                 if k == NO_MOVE || k == MOVE_EXILE || (k as usize) >= N_OFFSETS {
                     continue;
                 }
-                if spec.spells.pcb_mode == 1
+                if spec.spells.pcb_mode >= 1
                     && (k == 0
                         || base
                             .piece_at(f)
@@ -2549,7 +2550,7 @@ fn combat_mask_with_cspell_relocators(base: &MinionsState, spec: &TurnSpec) -> (
                     continue;
                 }
                 let d = MOVE_DEST[f as usize][k as usize];
-                if spec.spells.pcb_mode == 1
+                if spec.spells.pcb_mode >= 1
                     && d != NO_CELL
                     && d != f
                     && has(all_friends, d)
@@ -3117,7 +3118,7 @@ fn realize_combat_with_cspell_with_mask(
         }
         // Compute pre-`PickSpell` `combat_mask` on `base` BEFORE dropping the passed offered card
         // so `combat_mask` stays 100% identical to `StepState`'s turn-start `combat_mask`!
-        let pre_cm = if spec.spells.pcb_mode == 1 {
+        let pre_cm = if spec.spells.pcb_mode >= 1 {
             Some(
                 combat_mask_override
                     .unwrap_or_else(|| combat_mask_with_cspell_relocators(base, spec).0),
@@ -3206,7 +3207,7 @@ fn realize_combat_with_cspell_with_mask(
     fc.spells.combat_doom_ward_mana = spec.spells.combat_doom_ward_mana;
     fc.spells.cat2a_cards = spec.spells.cat2a_cards;
     fc.spells.use_mana_well = if hoist_well { 0 } else { spec.spells.use_mana_well };
-    let eff_cm: Option<Bb> = if spec.spells.pcb_mode == 1 {
+    let eff_cm: Option<Bb> = if spec.spells.pcb_mode >= 1 {
         let combat_mask = combat_mask_override
             .unwrap_or_else(|| combat_mask_with_cspell_relocators(base, spec).0);
         for c in 0..NUM_CELLS {
@@ -3683,7 +3684,7 @@ where
     fc.spells.combat_doom_ward_mana = spec.spells.combat_doom_ward_mana;
     fc.spells.cat2a_cards = spec.spells.cat2a_cards;
     fc.spells.use_mana_well = spec.spells.use_mana_well;
-    let eff_cm: Option<Bb> = if spec.spells.pcb_mode == 1 {
+    let eff_cm: Option<Bb> = if spec.spells.pcb_mode >= 1 {
         let combat_mask = combat_mask_override
             .unwrap_or_else(|| combat_mask_with_cspell_relocators(base, spec).0);
         for c in 0..NUM_CELLS {
@@ -4023,42 +4024,48 @@ fn finish_pcb_from_combat_state(
         );
     }
 
-    let combat_units_alive = committed_combat_dests & s_cs.side_bb(0);
-    let ctx = PcbCtx::new(base, &s_cs, combat_units_alive);
-    let mut necro_move = if ctx.necro_orig != NO_CELL {
-        spec.moves[ctx.necro_orig as usize]
+    let pcb_moves = if spec.spells.pcb_mode == 2 {
+        realize_post_cat3_from_spec(&s_cs, base, spec)
+            .map_err(|_| "post_cat3 realize failed")?
+            .1
     } else {
-        NO_MOVE
+        let combat_units_alive = committed_combat_dests & s_cs.side_bb(0);
+        let ctx = PcbCtx::new(base, &s_cs, combat_units_alive);
+        let mut necro_move = if ctx.necro_orig != NO_CELL {
+            spec.moves[ctx.necro_orig as usize]
+        } else {
+            NO_MOVE
+        };
+        if necro_move == NO_MOVE && ctx.forced_necro_move != NO_MOVE {
+            necro_move = ctx.forced_necro_move;
+        }
+
+        // Match declared `(pcb_cards, pcb_money_spent, pcb_exiled_mask)` against `pcb_enumerate_pareto`
+        // (or construct target directly if caller declared a non-Pareto valid realization).
+        let declared_cards = spec.spells.pcb_cards;
+        let declared_gold = spec.spells.pcb_money_spent();
+        let declared_exiled = spec.spells.pcb_exiled_mask();
+        let pareto = pcb_enumerate_pareto(&s_cs, &ctx, necro_move, &spec.spawns);
+        let target = pareto
+            .iter()
+            .find(|r| {
+                r.counts == declared_cards
+                    && r.gold_spent == declared_gold
+                    && r.exiled_mask == declared_exiled
+            })
+            .or_else(|| {
+                pareto
+                    .iter()
+                    .find(|r| r.counts == declared_cards && r.gold_spent == declared_gold)
+            })
+            .or_else(|| pareto.iter().find(|r| r.counts == declared_cards))
+            .cloned()
+            .unwrap_or_else(|| {
+                PcbRealization::from_parts(declared_cards, declared_gold, ctx.reinf_0, declared_exiled)
+            });
+
+        pcb_realize_to_moves(&s_cs, &ctx, necro_move, &spec.spawns, &target)?
     };
-    if necro_move == NO_MOVE && ctx.forced_necro_move != NO_MOVE {
-        necro_move = ctx.forced_necro_move;
-    }
-
-    // Match declared `(pcb_cards, pcb_money_spent, pcb_exiled_mask)` against `pcb_enumerate_pareto`
-    // (or construct target directly if caller declared a non-Pareto valid realization).
-    let declared_cards = spec.spells.pcb_cards;
-    let declared_gold = spec.spells.pcb_money_spent();
-    let declared_exiled = spec.spells.pcb_exiled_mask();
-    let pareto = pcb_enumerate_pareto(&s_cs, &ctx, necro_move, &spec.spawns);
-    let target = pareto
-        .iter()
-        .find(|r| {
-            r.counts == declared_cards
-                && r.gold_spent == declared_gold
-                && r.exiled_mask == declared_exiled
-        })
-        .or_else(|| {
-            pareto
-                .iter()
-                .find(|r| r.counts == declared_cards && r.gold_spent == declared_gold)
-        })
-        .or_else(|| pareto.iter().find(|r| r.counts == declared_cards))
-        .cloned()
-        .unwrap_or_else(|| {
-            PcbRealization::from_parts(declared_cards, declared_gold, ctx.reinf_0, declared_exiled)
-        });
-
-    let pcb_moves = pcb_realize_to_moves(&s_cs, &ctx, necro_move, &spec.spawns, &target)?;
     let mut doom_chipped = false;
     for mv in pcb_moves {
         // `#1620 M7.3`: splice Hook (b) `choose_doom_chips` strictly BEFORE `EndPhase`
@@ -4153,7 +4160,7 @@ fn try_pcb_combat_pareto_recovery(
     for &op in cs_ops {
         let _ = fc_verify.spells.push_cs_terrain_op(op);
     }
-    if spec.spells.pcb_mode == 1 {
+    if spec.spells.pcb_mode >= 1 {
         for c in 0..NUM_CELLS {
             if !has(combat_mask, c as u8) {
                 fc_verify.moves[c] = NO_MOVE;
@@ -4444,7 +4451,7 @@ fn realize_pcb_turn_with_masks(
         fc_verify.spawns = [0; NUM_CELLS];
         fc_verify.spells = SpellTurnSpec::EMPTY;
         fc_verify.spells.pcb_mode = spec.spells.pcb_mode;
-        if spec.spells.pcb_mode == 1 {
+        if spec.spells.pcb_mode >= 1 {
             for c in 0..NUM_CELLS {
                 if !has(combat_mask, c as u8) {
                     fc_verify.moves[c] = NO_MOVE;

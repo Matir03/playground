@@ -37,14 +37,17 @@ use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
 use crate::game::{byte_mask, cell_side, cell_unit, MinionsState, EXHAUSTED, MAX_TURNS};
 use crate::map::{NO_CELL, NUM_CELLS};
 use crate::pcb::{PcbCtx, CAT3_RAISE, NUM_CAT3};
+use crate::post_cat3::{
+    PostCat3State, PORTAL_DONE_CHOICE, POST_MOVE_EXILE_DST, SPAWN_RAISE_ZOMBIE_CHOICE,
+};
 use crate::spells::{
     encode_rdur_cell_with_terrain, init_offer_alive, multiset_total, offer_slot_bit, EnemyDisp,
     SpellId, SpellTurnSpec, UnitDur, NUM_SPELLS, OFFER_MASK_NONE, RDUR_CHANNELS, RSPELL_CHANNELS,
-    TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
+    RSPELL_WORLD_CHANNELS, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
 use crate::steps::{
     project_end_terrains_and_blockades, write_mp_scalars, SpellEvalCtx, Stage, StepState,
-    MAX_ACTIVE, N_SCALARS, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
+    CS_DISP_BASE_CHOICE, MAX_ACTIVE, N_SCALARS, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
 };
 use crate::turn::{
     move_dest_opt, TurnSpec, MOVE_EXILE, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY,
@@ -149,7 +152,17 @@ pub const NET_SLOTS_ARB_K98: usize = 98;
 pub const NET_SLOTS_ARB_K104: usize = 104;
 /// Alias matching Python `LV_SLOTS_SPELLS_K104`.
 pub const LV_SLOTS_SPELLS_K104: usize = NET_SLOTS_ARB_K104;
-/// Current maximum arbitrary-roster (`arb24`) output slots per cell (`k104`).
+/// PostMoves 1-Cat-3a (`Reposition`/`Retreat`) board-wide move output slot (`104`).
+pub const POST_MOVE_REPO1_SLOT: usize = 104;
+/// PostMoves 2+-Cat-3a (`Reposition` chain) board-wide move output slot (`105`).
+pub const POST_MOVE_REPO2_SLOT: usize = 105;
+/// PostPortal (`Portal` swap `src <-> dst`) board-wide output slot (`106`).
+pub const POST_PORTAL_SWAP_SLOT: usize = 106;
+/// Spawns free `$0` `RaiseZombie` output slot (`107`).
+pub const SPAWN_RAISE_ZOMBIE_SLOT: usize = 107;
+/// Full-46 + PostMoves/PostPortal/RaiseZombie arbitrary-roster output slots (`k108`).
+pub const NET_SLOTS_ARB_K108: usize = 108;
+/// Current maximum arbitrary-roster (`arb24`) output slots per cell (`k104` default compat).
 pub const NET_SLOTS_ARB: usize = NET_SLOTS_ARB_K104;
 /// Full-46 Spell Era unit stat width (`d_unit = 20`: `to_stat_vec_20`).
 pub const D_UNIT_SPELLS_FULL: usize = D_UNIT_SPELLS_W3;
@@ -211,6 +224,31 @@ pub fn net_slot_for(lv_slots: usize, stage: Stage, choice: u8) -> u8 {
             EXILE_SLOT as u8
         };
     }
+    if stage == Stage::PostMoves {
+        return if choice == POST_MOVE_EXILE_DST {
+            EXILE_SLOT_ARB as u8
+        } else if lv_slots >= NET_SLOTS_ARB_K108 {
+            POST_MOVE_REPO1_SLOT as u8
+        } else {
+            MOVE_OFF as u8
+        };
+    }
+    if stage == Stage::PostPortal {
+        return if choice == PORTAL_DONE_CHOICE {
+            END_DUR_DONE_SLOT as u8
+        } else if lv_slots >= NET_SLOTS_ARB_K108 {
+            POST_PORTAL_SWAP_SLOT as u8
+        } else {
+            END_DUR_DONE_SLOT as u8
+        };
+    }
+    if stage == Stage::Spawns && choice == SPAWN_RAISE_ZOMBIE_CHOICE {
+        return if lv_slots >= NET_SLOTS_ARB_K108 {
+            SPAWN_RAISE_ZOMBIE_SLOT as u8
+        } else {
+            (SPAWN_OFF + 1) as u8
+        };
+    }
     if stage == Stage::PostCombatBoard {
         return if choice == PCB_DONE_CHOICE {
             END_DUR_DONE_SLOT as u8
@@ -239,7 +277,9 @@ pub fn net_slot_for(lv_slots: usize, stage: Stage, choice: u8) -> u8 {
         Stage::PickNecro => PICK_NECRO_OFF,
         Stage::EndDurations => END_DUR_DONE_SLOT,
         Stage::CardSettlement => SETTLE_USE_MANA_WELL_SLOT,
-        Stage::PostCombatBoard | Stage::CombatSpells => unreachable!(),
+        Stage::PostCombatBoard | Stage::CombatSpells | Stage::PostMoves | Stage::PostPortal => {
+            unreachable!()
+        }
     };
     (off + choice as usize) as u8
 }
@@ -248,6 +288,104 @@ pub fn net_slot_for(lv_slots: usize, stage: Stage, choice: u8) -> u8 {
 #[inline]
 pub fn net_slot(stage: Stage, choice: u8) -> u8 {
     net_slot_for(NET_SLOTS, stage, choice)
+}
+
+/// Pack a Stage-2 `k_pack_v2` 31-bit descriptor:
+/// `((local_r as i32) << 21) | ((slot as i32) << 14) | ((src as i32) << 7) | (dst as i32)`.
+///
+/// Requires `local_r < 1024`, `slot < 128`, `src <= NUM_CELLS` (`NUM_CELLS` = virtual global
+/// cell), and `dst < NUM_CELLS` (`0` for global choices).
+#[inline]
+pub const fn pack_k_pack_v2(local_r: usize, slot: u8, src: u8, dst: u8) -> i32 {
+    debug_assert!(local_r < 1024);
+    debug_assert!(slot < 128);
+    debug_assert!((src as usize) <= NUM_CELLS && src < 128);
+    debug_assert!((dst as usize) < NUM_CELLS && dst < 128);
+    ((local_r as i32) << 21) | ((slot as i32) << 14) | ((src as i32) << 7) | (dst as i32)
+}
+
+/// Single-source-of-truth `(slot, src, dst)` mapping for `k_pack_v2` and `MLTK` v2
+/// across all lattice stages.
+///
+/// Virtual global cell index is `NUM_CELLS as u8` (`100` at `N=10`, `49` at `N=7`).
+/// For `CardSettlement` card-id choices (`cell = spell_id < NUM_CELLS`), `src = cell`
+/// preserves `spell_id` while `slot_lut[slot]` marks the slot as global (`y_src = g_y`).
+#[inline]
+pub fn kid_slot_src_dst(lv_slots: usize, node: &StepState, cell: u8, choice: u8) -> (u8, u8, u8) {
+    let g_cell = NUM_CELLS as u8;
+    match node.stage {
+        Stage::PostMoves => {
+            let raw_slot = node.post_move_option_slot(cell, choice);
+            let slot = if lv_slots >= NET_SLOTS_ARB_K108 || (raw_slot as usize) < lv_slots {
+                raw_slot
+            } else {
+                MOVE_OFF as u8
+            };
+            let dst = if choice == POST_MOVE_EXILE_DST {
+                cell
+            } else {
+                choice
+            };
+            (slot, cell, dst)
+        }
+        Stage::PostPortal => {
+            if choice == PORTAL_DONE_CHOICE {
+                (END_DUR_DONE_SLOT as u8, g_cell, 0)
+            } else {
+                let slot = net_slot_for(lv_slots, Stage::PostPortal, choice);
+                (slot, cell, choice)
+            }
+        }
+        Stage::Moves => {
+            let slot = net_slot_for(lv_slots, Stage::Moves, choice);
+            let dst = move_dest_opt(cell as usize, choice).map_or(cell, |d| d as u8);
+            (slot, cell, dst)
+        }
+        Stage::CombatSpells => {
+            let slot = net_slot_for(lv_slots, Stage::CombatSpells, choice);
+            if choice > CS_DISP_BASE_CHOICE
+                && ((choice - CS_DISP_BASE_CHOICE) as usize) < N_OFFSETS
+            {
+                let k = choice - CS_DISP_BASE_CHOICE;
+                let dst = move_dest_opt(cell as usize, k).map_or(cell, |d| d as u8);
+                (slot, cell, dst)
+            } else if (cell as usize) < NUM_CELLS {
+                (slot, cell, cell)
+            } else {
+                (slot, g_cell, 0)
+            }
+        }
+        Stage::PostCombatBoard => {
+            let slot = net_slot_for(lv_slots, Stage::PostCombatBoard, choice);
+            if choice >= PCB_NECRO_BASE_CHOICE
+                && ((choice - PCB_NECRO_BASE_CHOICE) as usize) < N_OFFSETS
+            {
+                let k = choice - PCB_NECRO_BASE_CHOICE;
+                let dst = move_dest_opt(cell as usize, k).map_or(cell, |d| d as u8);
+                (slot, cell, dst)
+            } else if (cell as usize) < NUM_CELLS {
+                (slot, cell, cell)
+            } else {
+                (slot, g_cell, 0)
+            }
+        }
+        Stage::Spawns => {
+            let slot = net_slot_for(lv_slots, Stage::Spawns, choice);
+            (slot, cell, cell)
+        }
+        Stage::Fates
+        | Stage::PickNecro
+        | Stage::EndDurations
+        | Stage::CardSettlement
+        | Stage::Terminal => {
+            let slot = net_slot_for(lv_slots, node.stage, choice);
+            if (cell as usize) < NUM_CELLS {
+                (slot, cell, cell)
+            } else {
+                (slot, g_cell, 0)
+            }
+        }
+    }
 }
 
 /// The decisions of a (partial) turn: which enemies are fated, which
@@ -269,14 +407,23 @@ fn decided_of(s: &StepState) -> Decided<'_> {
             all(&s.friends),
             all(&s.spawn_cells[..s.idx]),
         ),
-        Stage::PostCombatBoard | Stage::EndDurations | Stage::CardSettlement => (
+        Stage::PostCombatBoard
+        | Stage::PostMoves
+        | Stage::PostPortal
+        | Stage::EndDurations
+        | Stage::CardSettlement => (
             s.base.side_bb(1),
             s.base.side_bb(0),
             all(&s.spawn_cells),
         ),
-        Stage::Terminal | Stage::CombatSpells => {
-            (all(&s.enemies), all(&s.friends), all(&s.spawn_cells))
+        Stage::Terminal => {
+            if s.spec.spells.pcb_mode >= 1 {
+                (s.base.side_bb(1), s.base.side_bb(0), all(&s.spawn_cells))
+            } else {
+                (all(&s.enemies), all(&s.friends), all(&s.spawn_cells))
+            }
         }
+        Stage::CombatSpells => (all(&s.enemies), all(&s.friends), all(&s.spawn_cells)),
         Stage::PickNecro => (0, 0, 0),
     };
     Decided {
@@ -1142,7 +1289,7 @@ pub fn decl_features_ver(
     sc: &mut [f32; N_SCALARS],
 ) {
     let all = |v: &[u8]| v.iter().fold(0, |b, &c| b | bit(c));
-    let (fated, movers) = if start.is_lazy_turn() {
+    let (fated, movers) = if start.is_lazy_turn() || spec.spells.pcb_mode >= 1 {
         (start.base.side_bb(1), start.base.side_bb(0))
     } else {
         (all(&start.enemies), all(&start.friends))
@@ -1206,6 +1353,9 @@ pub struct ArbTurnInputs {
     pub rscal: [f32; N_GLOBAL_SCALARS],
     /// Mover-observable-ONLY spell counts `[my_hand, pub_spent, my_passed, offer_mask]` (`[4, 46]`).
     pub rspell: [[u8; NUM_SPELLS]; RSPELL_CHANNELS],
+    /// Dual-hand world spell counts `[my_hand, opp_hand, pub_spent, my_passed, offer_mask]` (`[5, 46]`).
+    /// Strictly for determinized worlds in `Tier1` (`tier1_world_head`) and completed self-play training targets.
+    pub rspell_world: [[u8; NUM_SPELLS]; RSPELL_WORLD_CHANNELS],
     /// Turn-start active board durations `[def_shift, def_add.min(255), atk_red, flags]` (`[CELLS, 4]`).
     pub rdur: [[u8; RDUR_CHANNELS]; NUM_CELLS],
 }
@@ -1650,10 +1800,12 @@ fn pack_slot_reinf(reinf: &[[u8; NUM_BUYABLE]; 2]) -> [[u8; 2]; MAX_ROSTER_SLOTS
 #[inline]
 fn arb_stage_scalars(s: &StepState, sc: &mut [f32; N_GLOBAL_SCALARS]) {
     sc[9] = f32::from(u8::from(
-        s.stage == Stage::Moves || s.stage == Stage::CombatSpells,
+        s.stage == Stage::Moves || s.stage == Stage::CombatSpells || s.stage == Stage::PostMoves,
     ));
     sc[10] = f32::from(u8::from(
-        s.stage == Stage::Spawns || s.stage == Stage::PostCombatBoard,
+        s.stage == Stage::Spawns
+            || s.stage == Stage::PostCombatBoard
+            || s.stage == Stage::PostPortal,
     ));
     sc[11] = if s.stage == Stage::Spawns {
         s.spawn_cells.len().saturating_sub(s.idx) as f32 / 10.0
@@ -1746,6 +1898,12 @@ pub(crate) fn precompute_arb_base(base: &MinionsState) -> ArbBasePrecomp {
     write_arb_mp_scalars(base, &mut rscal);
 
     let (rspell, rdur) = encode_root_spell_tensors(base);
+    let rspell_world = base
+        .spells
+        .as_deref()
+        .map_or([[0; NUM_SPELLS]; RSPELL_WORLD_CHANNELS], |sp| {
+            sp.encode_world_rspell(base.side)
+        });
 
     ArbBasePrecomp {
         turn: ArbTurnInputs {
@@ -1754,6 +1912,7 @@ pub(crate) fn precompute_arb_base(base: &MinionsState) -> ArbBasePrecomp {
             rreinf,
             rscal,
             rspell,
+            rspell_world,
             rdur,
         },
         board_nw,
@@ -1837,12 +1996,389 @@ fn apply_net_enemy_disps(
     }
 }
 
+/// Project a `pcb_mode == 2` (`PostMoves -> Spawns -> PostPortal`) declaration from `(base, d)`:
+/// replays `spec.moves`, `spec.spells.cat3_moves` (incl. `POST_MOVE_EXILE_DST`), `spec.spawns`
+/// (treating `spec.spells.raise_zombies_slice()` as free `$0`), `spec.spells.portals_slice()`,
+/// and `spec.spells.disps_slice()` into `nfinal`, `nflags`, `money`, `reinf`, and board summaries.
+fn project_pcb2_board_state(
+    base: &MinionsState,
+    d: &Decided,
+    nfinal: &mut [u8; NUM_CELLS],
+    nflags: &mut [u8; NUM_CELLS],
+    money: &mut [u16; 2],
+    reinf: &mut [[u8; NUM_BUYABLE]; 2],
+) -> ([i32; 2], Bb, Bb, Option<u8>, Option<u8>) {
+    nfinal.fill(0);
+    nflags.fill(0);
+    let mut nw = [0i32; 2];
+    let mut opp_bb: Bb = 0;
+    let mut opp_necro: Option<u8> = None;
+
+    for e in cells(d.fated) {
+        let cell = base.cells[e as usize];
+        match d.spec.targets[e as usize] {
+            TARGET_STAY => {
+                nflags[e as usize] |= NFLAG_STAY;
+            }
+            TARGET_KILL => {
+                nflags[e as usize] |= NFLAG_KILL;
+                if cell != 0 {
+                    let side = usize::from(cell_side(cell));
+                    money[side] = money[side].saturating_add(cell_rebate(base, cell));
+                }
+            }
+            TARGET_UNSUMMON => {
+                nflags[e as usize] |= NFLAG_UNSUMMON;
+                if cell != 0 {
+                    let side = usize::from(cell_side(cell));
+                    let u_idx = cell_unit(cell).index();
+                    if u_idx > 0 {
+                        reinf[side][u_idx - 1] = reinf[side][u_idx - 1].saturating_add(1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for c in cells(base.side_bb(1)) {
+        let removed = has(d.fated, c)
+            && matches!(
+                d.spec.targets[c as usize],
+                TARGET_KILL | TARGET_UNSUMMON
+            );
+        if !removed {
+            let cell = base.cells[c as usize];
+            nw[1] += cell_cost(base, cell);
+            opp_bb |= bit(c);
+            if cell == 1 + NUM_UNITS as u8 && opp_necro.is_none() {
+                opp_necro = Some(c);
+            }
+        }
+    }
+
+    // 1. Apply `spec.moves` from `base` origins -> `s_cs_cells` (+ exhaustion mask for blink exile).
+    let mut s_cs_cells = [0u8; NUM_CELLS];
+    let mut s_cs_exh: Bb = 0;
+    for f in cells(base.side_bb(0)) {
+        let cell = base.cells[f as usize];
+        if has(d.movers, f) {
+            nflags[f as usize] |= NFLAG_DECIDED;
+            let k = d.spec.moves[f as usize];
+            if k == MOVE_EXILE {
+                if let Some(slot) = blink_exile_slot(base, f) {
+                    reinf[0][slot] = reinf[0][slot].saturating_add(1);
+                }
+                continue;
+            }
+            let dest = if k == NO_MOVE {
+                f
+            } else {
+                move_dest_opt(f as usize, k).map_or(NO_CELL, |x| x as u8)
+            };
+            if (dest as usize) < NUM_CELLS {
+                s_cs_cells[dest as usize] = cell;
+                if (base.pstate[f as usize] & EXHAUSTED) != 0 || (k != 0 && k != NO_MOVE) {
+                    s_cs_exh |= bit(dest);
+                }
+            }
+        } else {
+            s_cs_cells[f as usize] = cell;
+            if (base.pstate[f as usize] & EXHAUSTED) != 0 {
+                s_cs_exh |= bit(f);
+            }
+        }
+    }
+
+    // 2. Apply `spec.spells.cat3_moves_slice()` simultaneously from `s_cs_cells` -> `post_cells`.
+    let mut post_cells = s_cs_cells;
+    for m in d.spec.spells.cat3_moves_slice() {
+        if (m.src as usize) < NUM_CELLS && s_cs_cells[m.src as usize] != 0 {
+            post_cells[m.src as usize] = 0;
+        }
+    }
+    for m in d.spec.spells.cat3_moves_slice() {
+        if (m.src as usize) >= NUM_CELLS {
+            continue;
+        }
+        let cell = s_cs_cells[m.src as usize];
+        if cell == 0 {
+            continue;
+        }
+        if m.dst == POST_MOVE_EXILE_DST {
+            if !has(s_cs_exh, m.src) {
+                let u = cell_unit(cell);
+                if base.stats_for(0, u).blink && u.index() > 0 && u.index() <= NUM_BUYABLE {
+                    reinf[0][u.index() - 1] = reinf[0][u.index() - 1].saturating_add(1);
+                }
+            }
+        } else if (m.dst as usize) < NUM_CELLS {
+            post_cells[m.dst as usize] = cell;
+        }
+    }
+
+    // 3. Apply `d.spawns` (`spec.spawns`), keeping `raise_zombies_slice()` strictly free ($0).
+    let mut rz_bb: Bb = 0;
+    for &c in d.spec.spells.raise_zombies_slice() {
+        if (c as usize) < NUM_CELLS {
+            rz_bb |= bit(c);
+        }
+    }
+    for c in cells(d.spawns) {
+        let code = d.spec.spawns[c as usize];
+        if code == 0 {
+            nflags[c as usize] |= NFLAG_SPAWN_SKIP;
+            continue;
+        }
+        if (code as usize) >= NUM_UNITS {
+            continue;
+        }
+        post_cells[c as usize] = 1 + code;
+        nflags[c as usize] |= NFLAG_SPAWNED;
+        if !has(rz_bb, c) {
+            let slot = code as usize - 1;
+            let cost = base.buyable_stats(Unit(code)).cost;
+            if reinf[0][slot] > 0 {
+                reinf[0][slot] -= 1;
+            } else {
+                money[0] = money[0].saturating_sub(cost);
+            }
+        }
+    }
+
+    // 4. Apply `spec.spells.portals_slice()` swaps in order.
+    for p in d.spec.spells.portals_slice() {
+        if (p.src as usize) < NUM_CELLS && (p.dst as usize) < NUM_CELLS {
+            post_cells.swap(p.src as usize, p.dst as usize);
+        }
+    }
+
+    // 5. Populate `nfinal`, `my_bb`, `my_necro`, `nw[0]` and apply net enemy displacements.
+    let mut my_bb: Bb = 0;
+    let mut my_necro: Option<u8> = None;
+    for c in 0..NUM_CELLS {
+        let cell = post_cells[c];
+        if cell != 0 {
+            nfinal[c] = cell;
+            my_bb |= bit(c as u8);
+            nw[0] += cell_cost(base, cell);
+            if cell == 1 && my_necro.is_none() {
+                my_necro = Some(c as u8);
+            }
+        }
+    }
+    apply_net_enemy_disps(
+        base,
+        d.spec.spells.disps_slice(),
+        d.fated,
+        &d.spec.targets,
+        nfinal,
+        nflags,
+        Some(&mut opp_bb),
+        Some(&mut opp_necro),
+    );
+    (nw, my_bb, opp_bb, my_necro, opp_necro)
+}
+
+/// Live `Stage::PostMoves` (`pcb_mode == 2`) `nfinal`/`nflags`/`nreinf`/`sc` builder:
+/// reflects `s_cs` (`p`) updated by already-committed `p3.moves`, and marks ONLY decided
+/// friendly units (combat/immovable on `s_cs` + `p3.moves`) with `NFLAG_DECIDED`.
+fn arb_post_moves_decided_and_scalars(
+    s: &StepState,
+    p: &MinionsState,
+    p3: &PostCat3State,
+    nfinal: &mut [u8; NUM_CELLS],
+    nflags: &mut [u8; NUM_CELLS],
+    nreinf: &mut [[u8; 2]; MAX_ROSTER_SLOTS],
+    sc: &mut [f32; N_GLOBAL_SCALARS],
+) {
+    nfinal.fill(0);
+    nflags.fill(0);
+    let fated = s.base.side_bb(1);
+    for e in cells(fated) {
+        let bit_flag = match s.spec.targets[e as usize] {
+            TARGET_STAY => NFLAG_STAY,
+            TARGET_KILL => NFLAG_KILL,
+            TARGET_UNSUMMON => NFLAG_UNSUMMON,
+            _ => continue,
+        };
+        nflags[e as usize] |= bit_flag;
+    }
+    for c in cells(p.side_bb(0) & !p3.mover_origs_bb) {
+        nfinal[c as usize] = p.cells[c as usize];
+        nflags[c as usize] |= NFLAG_DECIDED;
+    }
+    for m in &p3.moves {
+        if (m.orig as usize) >= NUM_CELLS {
+            continue;
+        }
+        nflags[m.orig as usize] |= NFLAG_DECIDED;
+        if m.dst != POST_MOVE_EXILE_DST && (m.dst as usize) < NUM_CELLS {
+            nfinal[m.dst as usize] = p.cells[m.orig as usize];
+        }
+    }
+    // Expose undecided PostMoves movers at their `s_cs` cells in `nfinal` (if unoccupied by a
+    // committed destination) while keeping `NFLAG_DECIDED` unset so `tier2.onnx` gathering
+    // `y[src]` sees which unit stands at `src` even when it moved during combat (`src != orig_base`).
+    for &u in &s.friends[s.idx.min(s.friends.len())..] {
+        if (u as usize) < NUM_CELLS && nfinal[u as usize] == 0 {
+            nfinal[u as usize] = p.cells[u as usize];
+        }
+    }
+    apply_net_enemy_disps(
+        &s.base,
+        s.spec.spells.disps_slice(),
+        fated,
+        &s.spec.targets,
+        nfinal,
+        nflags,
+        None,
+        None,
+    );
+
+    let money = p.money;
+    let mut reinf = p.reinforcements;
+    let mut nw = [0i32; 2];
+    let mut my_bb: Bb = 0;
+    let mut opp_bb: Bb = 0;
+    let mut my_necro: Option<u8> = None;
+    let mut opp_necro: Option<u8> = None;
+    for c in cells(byte_mask(&p.cells, 1, 2 * NUM_UNITS as u8)) {
+        let cell = p.cells[c as usize];
+        if cell <= NUM_UNITS as u8 {
+            nw[0] += cell_cost(p, cell);
+            my_bb |= bit(c);
+            if cell == 1 && my_necro.is_none() {
+                my_necro = Some(c);
+            }
+        } else {
+            nw[1] += cell_cost(p, cell);
+            opp_bb |= bit(c);
+            if cell == 1 + NUM_UNITS as u8 && opp_necro.is_none() {
+                opp_necro = Some(c);
+            }
+        }
+    }
+    let mut next_necro = my_necro;
+    for m in &p3.moves {
+        if (m.orig as usize) < NUM_CELLS {
+            let cell = p.cells[m.orig as usize];
+            if cell != 0 && cell <= NUM_UNITS as u8 {
+                my_bb &= !bit(m.orig);
+            }
+        }
+    }
+    for m in &p3.moves {
+        if (m.orig as usize) >= NUM_CELLS {
+            continue;
+        }
+        let cell = p.cells[m.orig as usize];
+        if cell == 0 || cell > NUM_UNITS as u8 {
+            continue;
+        }
+        if m.dst == POST_MOVE_EXILE_DST {
+            nw[0] -= cell_cost(p, cell);
+            if let Some(slot) = blink_exile_slot(p, m.orig) {
+                reinf[0][slot] = reinf[0][slot].saturating_add(1);
+            }
+            if my_necro == Some(m.orig) {
+                next_necro = None;
+            }
+        } else if (m.dst as usize) < NUM_CELLS {
+            my_bb |= bit(m.dst);
+            if my_necro == Some(m.orig) {
+                next_necro = Some(m.dst);
+            }
+        }
+    }
+    my_necro = next_necro;
+    nw[0] += i32::from(money[0]);
+    nw[1] += i32::from(money[1]);
+    for side in 0..2 {
+        for (slot, &n) in reinf[side].iter().enumerate() {
+            if n > 0 {
+                nw[side] += i32::from(n) * p.buyable_stats(BUYABLE[slot]).cost as i32;
+            }
+        }
+    }
+    *nreinf = pack_slot_reinf(&reinf);
+    sc.fill(0.0);
+    sc[0] = f32::from(money[0]) / 10.0;
+    sc[1] = f32::from(money[1]) / 10.0;
+    sc[2] = f32::from(reinf[0][0]);
+    sc[3] = f32::from(reinf[1][0]);
+    sc[4] = f32::from(s.base.turns_left().min(MAX_TURNS)) / f32::from(MAX_TURNS);
+    write_arb_mp_scalars(&s.base, sc);
+    let my_esc = necro_escape_count(my_necro, p.necros[0].def.is_flying(), my_bb, opp_bb, p.water);
+    let opp_esc = necro_escape_count(opp_necro, p.necros[1].def.is_flying(), my_bb, opp_bb, p.water);
+    let gy_diff =
+        (my_bb & p.graveyards).count_ones() as i32 - (opp_bb & p.graveyards).count_ones() as i32;
+    sc[5] = (nw[0] - nw[1]) as f32 / 20.0;
+    sc[6] = my_esc as f32 / 6.0;
+    sc[7] = opp_esc as f32 / 6.0;
+    sc[8] = gy_diff as f32 / 4.0;
+    arb_stage_scalars(s, sc);
+}
+
+/// Live post-`PostMoves` (`Stage::Spawns | PostPortal | EndDurations | CardSettlement` under
+/// `pcb_mode == 2`) `nfinal` & `nflags` builder reading final friendly placements directly from
+/// live `p = s.post()` (which already reflects combat moves, `cat3_moves`, spawns, and portals).
+fn arb_post_cat3_live_decided_arrays(
+    s: &StepState,
+    p: &MinionsState,
+    d: &Decided,
+    nfinal: &mut [u8; NUM_CELLS],
+    nflags: &mut [u8; NUM_CELLS],
+) {
+    nfinal.fill(0);
+    nflags.fill(0);
+    let fated = s.base.side_bb(1);
+    for e in cells(fated) {
+        let bit_flag = match s.spec.targets[e as usize] {
+            TARGET_STAY => NFLAG_STAY,
+            TARGET_KILL => NFLAG_KILL,
+            TARGET_UNSUMMON => NFLAG_UNSUMMON,
+            _ => continue,
+        };
+        nflags[e as usize] |= bit_flag;
+    }
+    for f in cells(s.base.side_bb(0)) {
+        nflags[f as usize] |= NFLAG_DECIDED;
+    }
+    for c in cells(p.side_bb(0)) {
+        nfinal[c as usize] = p.cells[c as usize];
+    }
+    for c in cells(d.spawns | byte_mask(&s.spec.spawns, 1, u8::MAX)) {
+        let code = s.spec.spawns[c as usize];
+        if code == 0 {
+            nflags[c as usize] |= NFLAG_SPAWN_SKIP;
+        } else if (code as usize) < NUM_UNITS {
+            nflags[c as usize] |= NFLAG_SPAWNED;
+        }
+    }
+    apply_net_enemy_disps(
+        &s.base,
+        s.spec.spells.disps_slice(),
+        fated,
+        &s.spec.targets,
+        nfinal,
+        nflags,
+        None,
+        None,
+    );
+}
+
 fn arb_decided_arrays(
     base: &MinionsState,
     d: &Decided,
     nfinal: &mut [u8; NUM_CELLS],
     nflags: &mut [u8; NUM_CELLS],
 ) {
+    if d.spec.spells.pcb_mode == 2 {
+        let mut money = base.money;
+        let mut reinf = base.reinforcements;
+        let _ = project_pcb2_board_state(base, d, nfinal, nflags, &mut money, &mut reinf);
+        return;
+    }
     nfinal.fill(0);
     nflags.fill(0);
     for e in cells(d.fated) {
@@ -1944,6 +2480,50 @@ fn arb_decided_and_scalars_with_board(
     nreinf: &mut [[u8; 2]; MAX_ROSTER_SLOTS],
     sc: &mut [f32; N_GLOBAL_SCALARS],
 ) {
+    if d.spec.spells.pcb_mode == 2 {
+        let mut money = base.money;
+        let mut reinf = base.reinforcements;
+        let (mut nw, my_bb, opp_bb, my_necro, opp_necro) =
+            project_pcb2_board_state(base, d, nfinal, nflags, &mut money, &mut reinf);
+        nw[0] += i32::from(money[0]);
+        nw[1] += i32::from(money[1]);
+        for side in 0..2 {
+            for (slot, &n) in reinf[side].iter().enumerate() {
+                if n > 0 {
+                    nw[side] += i32::from(n) * base.buyable_stats(BUYABLE[slot]).cost as i32;
+                }
+            }
+        }
+        *nreinf = pack_slot_reinf(&reinf);
+        sc.fill(0.0);
+        sc[0] = f32::from(money[0]) / 10.0;
+        sc[1] = f32::from(money[1]) / 10.0;
+        sc[2] = f32::from(reinf[0][0]);
+        sc[3] = f32::from(reinf[1][0]);
+        sc[4] = f32::from(base.turns_left().min(MAX_TURNS)) / f32::from(MAX_TURNS);
+        write_arb_mp_scalars(base, sc);
+        let my_esc = necro_escape_count(
+            my_necro,
+            base.necros[0].def.is_flying(),
+            my_bb,
+            opp_bb,
+            base.water,
+        );
+        let opp_esc = necro_escape_count(
+            opp_necro,
+            base.necros[1].def.is_flying(),
+            my_bb,
+            opp_bb,
+            base.water,
+        );
+        let my_gy = (my_bb & base.graveyards).count_ones() as i32;
+        let opp_gy = (opp_bb & base.graveyards).count_ones() as i32;
+        sc[5] = (nw[0] - nw[1]) as f32 / 20.0;
+        sc[6] = my_esc as f32 / 6.0;
+        sc[7] = opp_esc as f32 / 6.0;
+        sc[8] = (my_gy - opp_gy) as f32 / 4.0;
+        return;
+    }
     if d.spec.spells.pcb_mode == 1 {
         arb_decided_arrays(base, d, nfinal, nflags);
         let mut money = base.money;
@@ -2785,6 +3365,8 @@ pub(crate) fn arb_node_inputs_with_base(s: &StepState, pre: &ArbBasePrecomp) -> 
     let mut ndur = [[0u8; RDUR_CHANNELS]; NUM_CELLS];
     if let (
         Stage::Spawns
+        | Stage::PostMoves
+        | Stage::PostPortal
         | Stage::PostCombatBoard
         | Stage::CombatSpells
         | Stage::EndDurations
@@ -2792,15 +3374,40 @@ pub(crate) fn arb_node_inputs_with_base(s: &StepState, pre: &ArbBasePrecomp) -> 
         Some(p),
     ) = (s.stage, s.post())
     {
-        arb_decided_arrays(&s.base, &d, &mut nfinal, &mut nflags);
-        if s.stage == Stage::PostCombatBoard {
-            if let Some(ctx) = s.pcb_ctx() {
-                arb_pcb_scalars(s, p, ctx, &mut nreinf, &mut nscal);
+        if s.stage == Stage::PostMoves {
+            if let Some(p3) = s.post_cat3() {
+                arb_post_moves_decided_and_scalars(
+                    s,
+                    p,
+                    p3,
+                    &mut nfinal,
+                    &mut nflags,
+                    &mut nreinf,
+                    &mut nscal,
+                );
+            } else {
+                arb_decided_arrays(&s.base, &d, &mut nfinal, &mut nflags);
+                arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
+            }
+        } else if s.spec.spells.pcb_mode == 2
+            && matches!(
+                s.stage,
+                Stage::Spawns | Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement
+            )
+        {
+            arb_post_cat3_live_decided_arrays(s, p, &d, &mut nfinal, &mut nflags);
+            arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
+        } else {
+            arb_decided_arrays(&s.base, &d, &mut nfinal, &mut nflags);
+            if s.stage == Stage::PostCombatBoard {
+                if let Some(ctx) = s.pcb_ctx() {
+                    arb_pcb_scalars(s, p, ctx, &mut nreinf, &mut nscal);
+                } else {
+                    arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
+                }
             } else {
                 arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
             }
-        } else {
-            arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
         }
         if s.base.spells_enabled {
             project_node_spells(
@@ -2871,6 +3478,8 @@ pub fn arb_node_inputs(s: &StepState) -> ArbNodeInputs {
     let mut ndur = [[0u8; RDUR_CHANNELS]; NUM_CELLS];
     if let (
         Stage::Spawns
+        | Stage::PostMoves
+        | Stage::PostPortal
         | Stage::PostCombatBoard
         | Stage::CombatSpells
         | Stage::EndDurations
@@ -2878,15 +3487,40 @@ pub fn arb_node_inputs(s: &StepState) -> ArbNodeInputs {
         Some(p),
     ) = (s.stage, s.post())
     {
-        arb_decided_arrays(&s.base, &d, &mut nfinal, &mut nflags);
-        if s.stage == Stage::PostCombatBoard {
-            if let Some(ctx) = s.pcb_ctx() {
-                arb_pcb_scalars(s, p, ctx, &mut nreinf, &mut nscal);
+        if s.stage == Stage::PostMoves {
+            if let Some(p3) = s.post_cat3() {
+                arb_post_moves_decided_and_scalars(
+                    s,
+                    p,
+                    p3,
+                    &mut nfinal,
+                    &mut nflags,
+                    &mut nreinf,
+                    &mut nscal,
+                );
+            } else {
+                arb_decided_arrays(&s.base, &d, &mut nfinal, &mut nflags);
+                arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
+            }
+        } else if s.spec.spells.pcb_mode == 2
+            && matches!(
+                s.stage,
+                Stage::Spawns | Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement
+            )
+        {
+            arb_post_cat3_live_decided_arrays(s, p, &d, &mut nfinal, &mut nflags);
+            arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
+        } else {
+            arb_decided_arrays(&s.base, &d, &mut nfinal, &mut nflags);
+            if s.stage == Stage::PostCombatBoard {
+                if let Some(ctx) = s.pcb_ctx() {
+                    arb_pcb_scalars(s, p, ctx, &mut nreinf, &mut nscal);
+                } else {
+                    arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
+                }
             } else {
                 arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
             }
-        } else {
-            arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
         }
         if s.base.spells_enabled {
             project_node_spells(
@@ -3010,7 +3644,7 @@ fn project_terminal_decl_spells(
 /// Build mover-relative [`ArbNodeInputs`] for a complete declaration `spec` from `start` (`MLAE` child).
 pub fn arb_decl_inputs(start: &StepState, spec: &TurnSpec) -> ArbNodeInputs {
     let all = |v: &[u8]| v.iter().fold(0, |b, &c| b | bit(c));
-    let (fated, movers) = if start.is_lazy_turn() {
+    let (fated, movers) = if start.is_lazy_turn() || spec.spells.pcb_mode >= 1 {
         (start.base.side_bb(1), start.base.side_bb(0))
     } else {
         (all(&start.enemies), all(&start.friends))
@@ -5022,9 +5656,11 @@ mod exile_tests {
         TerrainOp, UnitDur, FULL_46_SPELL_MASK, NUM_SPELLS, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
         WAVE2_SPELL_MASK,
     };
+    use crate::post_cat3::SPAWN_RAISE_ZOMBIE_CHOICE;
     use crate::steps::{
-        Stage, StepState, END_DUR_DONE_CHOICE, N_SCALARS, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
-        SETTLE_ALT_CARD_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE, SPELL_PHASE_S1_WELL,
+        use_post_cat3_pipeline, Stage, StepState, END_DUR_DONE_CHOICE, N_SCALARS, PCB_DONE_CHOICE,
+        PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
+        SPELL_PHASE_S1_WELL,
     };
     use crate::turn::{TurnSpec, MOVE_EXILE, MOVE_OFF, TARGET_STAY};
     use crate::units::{
@@ -5238,7 +5874,22 @@ mod exile_tests {
         }
         let t1 = arb_turn_inputs(&s1);
         let t2 = arb_turn_inputs(&s2);
-        assert_eq!(t1, t2, "ArbTurnInputs leaked opponent hidden spell state!");
+        // Mover-observable fields of ArbTurnInputs must be bit-identical; only `rspell_world[1]`
+        // (determinized opponent hand channel for 5-ch `tier1_world_head`) reflects `hands[opp]`.
+        assert_eq!(t1.rboard, t2.rboard, "ArbTurnInputs.rboard leaked opponent hidden spell state!");
+        assert_eq!(t1.rterr, t2.rterr, "ArbTurnInputs.rterr leaked opponent hidden spell state!");
+        assert_eq!(t1.rreinf, t2.rreinf, "ArbTurnInputs.rreinf leaked opponent hidden spell state!");
+        assert_eq!(t1.rscal, t2.rscal, "ArbTurnInputs.rscal leaked opponent hidden spell state!");
+        assert_eq!(t1.rspell, t2.rspell, "ArbTurnInputs.rspell leaked opponent hidden spell state!");
+        assert_eq!(t1.rdur, t2.rdur, "ArbTurnInputs.rdur leaked opponent hidden spell state!");
+        assert_eq!(t1.rspell_world[0], t2.rspell_world[0]);
+        assert_eq!(t1.rspell_world[2], t2.rspell_world[2]);
+        assert_eq!(t1.rspell_world[3], t2.rspell_world[3]);
+        assert_eq!(t1.rspell_world[4], t2.rspell_world[4]);
+        assert_ne!(
+            t1.rspell_world[1], t2.rspell_world[1],
+            "ArbTurnInputs.rspell_world[1] must encode opp_hand for determinized Tier1 worlds"
+        );
 
         let st1 = StepState::begin(&s1, 0);
         let st2 = StepState::begin(&s2, 0);
@@ -5441,19 +6092,19 @@ mod exile_tests {
         );
         assert_eq!(ti.rdur[idx(0, 0) as usize], [0; 4]);
 
-        // 4. Bit-exact `decl_state == arb_decl_inputs` parity under `pcb_mode == 1` across BOTH
-        //    single-realization and multi-realization `S0_ALT_CARD` turns (M6), plus zero-leak on
-        //    `Stage::PostCombatBoard`.
+        // 4. Bit-exact `decl_state == arb_decl_inputs` parity under the active Wave 2+ pipeline
+        //    (`PostMoves -> Spawns -> EndDurations -> CardSettlement` with `pcb_mode == 2`, or
+        //    legacy `PostCombatBoard` with `pcb_mode == 1` when `MINIONS_LEGACY_PCB=1`), plus
+        //    zero-leak on post-combat stages and `C2` `ndur` terrain/blockade parity.
         let mut start = StepState::begin(&s_t, 55);
         while start.stage == Stage::Fates {
             let c = start.undecided()[0];
             let w = *start.witness();
             start = start.lattice_child_at(Some(c), 0, w);
         }
-        assert_eq!(start.stage, Stage::PostCombatBoard);
         let pre = precompute_arb_base(&start.base);
 
-        // Zero-leak on PostCombatBoard: mutating opponent hidden hand/passed/deck must not change arb_node_inputs.
+        // Zero-leak on post-combat stage: mutating opponent hidden hand/passed/deck must not change arb_node_inputs.
         let mut s_t2 = s_t.clone();
         {
             let c2 = s_t2.spells.as_deref_mut().unwrap().cold_mut();
@@ -5469,21 +6120,6 @@ mod exile_tests {
         }
         assert_eq!(arb_node_inputs(&start), arb_node_inputs(&start2));
 
-        // Walk two complete PCB turns (Buy+Spawn vs RaiseZombie via S0_ALT_CARD + Shield duration).
-        // Also check X3b net-worth conservation on PostCombatBoard when placing a bought/reinf Zombie
-        // (and C2 ndur terrain/blockade consistency on non-joint empty-spec stages).
-        let ni_before_spawn = arb_node_inputs(&start.spell_child(PCB_NECRO_BASE_CHOICE, idx(0, 0)).spell_child(Unit::SKELETON.0, idx(1, 0)));
-        let st_spawn = start
-            .spell_child(PCB_NECRO_BASE_CHOICE, idx(0, 0))
-            .spell_child(Unit::SKELETON.0, idx(1, 0))
-            .spell_child(Unit::ZOMBIE.0, idx(0, 1));
-        let ni_after_spawn = arb_node_inputs(&st_spawn);
-        assert!(
-            ni_after_spawn.nscal[5] >= ni_before_spawn.nscal[5] - 1e-6,
-            "X3b: placing a spawn in PostCombatBoard must conserve (or credit free RaiseZombie) net worth sc[5]: before={} after={}",
-            ni_before_spawn.nscal[5],
-            ni_after_spawn.nscal[5]
-        );
         // C2: non-joint empty-spec stage (`Stage::Terminal` / `Stage::Spawns`) still populates `ndur`
         // terrain/blockade bytes consistently.
         let st_term_empty = decl_state(&StepState::begin(&s_t, 55), &TurnSpec::empty());
@@ -5499,19 +6135,104 @@ mod exile_tests {
             arb_decl_inputs(&StepState::begin(&s_t, 55), &TurnSpec::empty()),
             "C2: decl_state == arb_decl_inputs parity with terrains/blockades on empty spec"
         );
-        let st_ed = st_spawn.spell_child(PCB_DONE_CHOICE, 0);
-        let sh_ch = 1u8; // Shield
-        let mut st_s0 = st_ed.spell_child(sh_ch, idx(1, 0));
-        if st_s0.stage == Stage::EndDurations {
-            st_s0 = st_s0.spell_child(END_DUR_DONE_CHOICE, 0);
-        }
-        assert_eq!(st_s0.stage, Stage::CardSettlement);
-        let sink_buy = st_s0.spell_child(SETTLE_SKIP_OR_RANDOM_CHOICE, 0);
-        let sink_raise = st_s0.spell_child(SETTLE_ALT_CARD_CHOICE, SpellId::RaiseZombie as u8);
+
+        let (expected_pcb_mode, sink_buy, sink_raise) = if use_post_cat3_pipeline() {
+            assert_eq!(start.stage, Stage::PostMoves);
+            let mut st_sp = start.clone();
+            while st_sp.stage == Stage::PostMoves {
+                let c = st_sp.undecided()[0];
+                let w = *st_sp.witness();
+                st_sp = st_sp.lattice_child_at(Some(c), c, w);
+            }
+            assert_eq!(st_sp.stage, Stage::Spawns);
+            let finish_spawn_turn = |mut st: StepState, spawn_choice: u8| -> StepState {
+                let target_cell = idx(0, 1);
+                let mut placed = false;
+                while st.stage == Stage::Spawns {
+                    let c = st.undecided()[0];
+                    let w = *st.witness();
+                    let ch = if c == target_cell && !placed {
+                        placed = true;
+                        spawn_choice
+                    } else {
+                        0
+                    };
+                    st = st.lattice_child_at(Some(c), ch, w);
+                }
+                assert!(placed, "must visit spawn hex (0,1)");
+                while st.stage == Stage::PostPortal {
+                    let opts = st.spell_options();
+                    let &(ch, cell) = opts.first().expect("post_portal opt");
+                    st = st.spell_child(ch, cell);
+                }
+                if st.stage == Stage::EndDurations {
+                    let sh_ch = 1u8; // Shield
+                    st = st.spell_child(sh_ch, idx(1, 0));
+                    if st.stage == Stage::EndDurations {
+                        st = st.spell_child(END_DUR_DONE_CHOICE, 0);
+                    }
+                }
+                while st.stage == Stage::CardSettlement {
+                    let opts = st.spell_options();
+                    let &(ch, cell) = opts.first().expect("settlement opt");
+                    st = st.spell_child(ch, cell);
+                }
+                st
+            };
+            // Verify net-worth conservation on placing bought Zombie in Stage::Spawns.
+            let mut st_at_01 = st_sp.clone();
+            while st_at_01.stage == Stage::Spawns && st_at_01.undecided()[0] != idx(0, 1) {
+                let c = st_at_01.undecided()[0];
+                let w = *st_at_01.witness();
+                st_at_01 = st_at_01.lattice_child_at(Some(c), 0, w);
+            }
+            let ni_before_spawn = arb_node_inputs(&st_at_01);
+            let w_01 = *st_at_01.witness();
+            let st_after_spawn = st_at_01.lattice_child_at(Some(idx(0, 1)), Unit::ZOMBIE.0, w_01);
+            let ni_after_spawn = arb_node_inputs(&st_after_spawn);
+            assert!(
+                ni_after_spawn.nscal[5] >= ni_before_spawn.nscal[5] - 1e-6,
+                "X3b: placing a spawn in Stage::Spawns must conserve net worth sc[5]: before={} after={}",
+                ni_before_spawn.nscal[5],
+                ni_after_spawn.nscal[5]
+            );
+            let s_buy = finish_spawn_turn(st_sp.clone(), Unit::ZOMBIE.0);
+            let s_raise = finish_spawn_turn(st_sp, SPAWN_RAISE_ZOMBIE_CHOICE);
+            (2u8, s_buy, s_raise)
+        } else {
+            assert_eq!(start.stage, Stage::PostCombatBoard);
+            let ni_before_spawn = arb_node_inputs(
+                &start
+                    .spell_child(PCB_NECRO_BASE_CHOICE, idx(0, 0))
+                    .spell_child(Unit::SKELETON.0, idx(1, 0)),
+            );
+            let st_spawn = start
+                .spell_child(PCB_NECRO_BASE_CHOICE, idx(0, 0))
+                .spell_child(Unit::SKELETON.0, idx(1, 0))
+                .spell_child(Unit::ZOMBIE.0, idx(0, 1));
+            let ni_after_spawn = arb_node_inputs(&st_spawn);
+            assert!(
+                ni_after_spawn.nscal[5] >= ni_before_spawn.nscal[5] - 1e-6,
+                "X3b: placing a spawn in PostCombatBoard must conserve (or credit free RaiseZombie) net worth sc[5]: before={} after={}",
+                ni_before_spawn.nscal[5],
+                ni_after_spawn.nscal[5]
+            );
+            let st_ed = st_spawn.spell_child(PCB_DONE_CHOICE, 0);
+            let sh_ch = 1u8; // Shield
+            let mut st_s0 = st_ed.spell_child(sh_ch, idx(1, 0));
+            if st_s0.stage == Stage::EndDurations {
+                st_s0 = st_s0.spell_child(END_DUR_DONE_CHOICE, 0);
+            }
+            assert_eq!(st_s0.stage, Stage::CardSettlement);
+            let s_buy = st_s0.spell_child(SETTLE_SKIP_OR_RANDOM_CHOICE, 0);
+            let s_raise = st_s0.spell_child(SETTLE_ALT_CARD_CHOICE, SpellId::RaiseZombie as u8);
+            (1u8, s_buy, s_raise)
+        };
+
         for (label, sink) in [("buy_spawn", &sink_buy), ("raise_zombie", &sink_raise)] {
             assert!(!sink.invalid, "{label}: settled sink must be valid");
             let spec = sink.done();
-            assert_eq!(spec.spells.pcb_mode, 1);
+            assert_eq!(spec.spells.pcb_mode, expected_pcb_mode);
             let d_st = decl_state(&start, spec);
             let got_pre = arb_node_inputs_with_base(&d_st, &pre);
             let got_dir = arb_node_inputs(&d_st);
@@ -5948,5 +6669,569 @@ mod exile_tests {
                 assert_eq!(expected.nscal[7].to_bits(), (3.0f32 / 6.0).to_bits());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stage2_kpack_v2_tests {
+    use super::{
+        arb_decl_inputs, arb_node_inputs, arb_node_inputs_with_base, decl_state, kid_slot_src_dst,
+        net_slot_for, pack_k_pack_v2, precompute_arb_base, END_DUR_DONE_SLOT, END_DUR_DRAIN_SLOT,
+        EXILE_SLOT_ARB, MOVE_OFF, NET_SLOTS_ARB_K104, NET_SLOTS_ARB_K108, NFLAG_DECIDED,
+        NFLAG_SPAWNED, PICK_NECRO_OFF, POST_MOVE_REPO1_SLOT, POST_MOVE_REPO2_SLOT,
+        POST_PORTAL_SWAP_SLOT, SETTLE_ALT_CARD_SLOT, SETTLE_DISCARD_SPELL_SLOT,
+        SETTLE_PICK_OFFER_SLOT, SETTLE_SKIP_MANA_WELL_SLOT, SETTLE_USE_MANA_WELL_SLOT, SPAWN_OFF,
+        SPAWN_RAISE_ZOMBIE_SLOT,
+    };
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NO_CELL, NUM_CELLS};
+    use crate::post_cat3::{PORTAL_DONE_CHOICE, POST_MOVE_EXILE_DST, SPAWN_RAISE_ZOMBIE_CHOICE};
+    use crate::spells::{encode_rdur_cell_with_terrain, SpellId, SpellState, UnitDur, FULL_46_SPELL_MASK};
+    use crate::steps::{
+        Stage, StepState, CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, CS_DOOM_CHOICE,
+        CS_NORMALIZE_CHOICE, CS_RELOCATE_BASE_CHOICE, END_DUR_DONE_CHOICE, END_DUR_DRAIN_CHOICE,
+        PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE, SETTLE_DISCARD_CHOICE,
+        SETTLE_PICK_OFFER_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE, SETTLE_USE_WELL_CHOICE,
+    };
+    use crate::turn::{move_dest_opt, MOVE_EXILE, TARGET_KILL, TARGET_STAY};
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+
+    #[test]
+    fn kid_slot_src_dst_all_stages_and_pack_roundtrip() {
+        let g_cell = NUM_CELLS as u8;
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.graveyards = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.money = [10, 10];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let c_orig = idx(3, 3) as u8;
+        let c_enemy = idx(3, 5) as u8;
+        let c_far = idx(0, 0) as u8;
+        s.cells[c_orig as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[c_enemy as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 123);
+        sp.mana = 5;
+        sp.cold_mut().hands[0][SpellId::Reposition.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::Portal.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::RaiseZombie.index()] = 1;
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+
+        let mut node = StepState::begin(&s, 77);
+
+        // 1. Fates
+        node.stage = Stage::Fates;
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_enemy, TARGET_STAY),
+            (0, c_enemy, c_enemy)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_enemy, TARGET_KILL),
+            (1, c_enemy, c_enemy)
+        );
+
+        // 2. Moves: stay (offset 0), step k=1, exile
+        node.stage = Stage::Moves;
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, 0),
+            (MOVE_OFF as u8, c_orig, c_orig)
+        );
+        let d1 = move_dest_opt(c_orig as usize, 1).unwrap() as u8;
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, 1),
+            ((MOVE_OFF + 1) as u8, c_orig, d1)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, MOVE_EXILE),
+            (EXILE_SLOT_ARB as u8, c_orig, c_orig)
+        );
+
+        // 3. Spawns: skip (0), Zombie (1), roster slot 0 (2), RaiseZombie (26 -> slot 107)
+        node.stage = Stage::Spawns;
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, 0),
+            (SPAWN_OFF as u8, c_orig, c_orig)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, 1),
+            ((SPAWN_OFF + 1) as u8, c_orig, c_orig)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, SPAWN_RAISE_ZOMBIE_CHOICE),
+            (SPAWN_RAISE_ZOMBIE_SLOT as u8, c_orig, c_orig)
+        );
+        // k104 fallback maps RaiseZombie back to Zombie slot (41)
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K104, &node, c_orig, SPAWN_RAISE_ZOMBIE_CHOICE),
+            ((SPAWN_OFF + 1) as u8, c_orig, c_orig)
+        );
+
+        // 4. CombatSpells: Done, Normalize, Relocate, Doom (choice 6 -> slot 103, NOT disp!), Disp (choice 7 -> k=1, slot 4)
+        node.stage = Stage::CombatSpells;
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, 0, CS_DONE_CHOICE),
+            (END_DUR_DONE_SLOT as u8, 0, 0)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, NO_CELL, CS_DONE_CHOICE),
+            (END_DUR_DONE_SLOT as u8, g_cell, 0)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, CS_NORMALIZE_CHOICE),
+            (98, c_orig, c_orig)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, CS_RELOCATE_BASE_CHOICE),
+            (99, c_orig, c_orig)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_enemy, CS_DOOM_CHOICE),
+            (103, c_enemy, c_enemy)
+        );
+        let disp_dst = move_dest_opt(c_enemy as usize, 1).unwrap() as u8;
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_enemy, CS_DISP_BASE_CHOICE + 1),
+            ((MOVE_OFF + 1) as u8, c_enemy, disp_dst)
+        );
+
+        // 5. PostCombatBoard: Done, spawn, necro move
+        node.stage = Stage::PostCombatBoard;
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, 0, PCB_DONE_CHOICE),
+            (END_DUR_DONE_SLOT as u8, 0, 0)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, 1),
+            ((SPAWN_OFF + 1) as u8, c_orig, c_orig)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, PCB_NECRO_BASE_CHOICE + 1),
+            ((MOVE_OFF + 1) as u8, c_orig, d1)
+        );
+
+        // 6. PostMoves (both fallback without post_cat3 and real Wave-6 PostCat3State)
+        node.stage = Stage::PostMoves;
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, POST_MOVE_EXILE_DST),
+            (EXILE_SLOT_ARB as u8, c_orig, c_orig)
+        );
+        // Cell 37 (== MOVE_EXILE) must be treated as hex cell 37 in PostMoves, NEVER as exile!
+        if (MOVE_EXILE as usize) < NUM_CELLS {
+            let (sl37, src37, dst37) =
+                kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, MOVE_EXILE);
+            assert_eq!(src37, c_orig);
+            assert_eq!(dst37, MOVE_EXILE);
+            assert_ne!(sl37, EXILE_SLOT_ARB as u8);
+        }
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, d1),
+            ((MOVE_OFF + 1) as u8, c_orig, d1)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, c_far),
+            (POST_MOVE_REPO1_SLOT as u8, c_orig, c_far)
+        );
+        // k104 fallback clamps 104 -> MOVE_OFF (3)
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K104, &node, c_orig, c_far),
+            (MOVE_OFF as u8, c_orig, c_far)
+        );
+
+        // 7. PostPortal: Done -> (75, g_cell, 0); swap (c1, c2) -> (106, c1, c2)
+        node.stage = Stage::PostPortal;
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, 0, PORTAL_DONE_CHOICE),
+            (END_DUR_DONE_SLOT as u8, g_cell, 0)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, c_far),
+            (POST_PORTAL_SWAP_SLOT as u8, c_orig, c_far)
+        );
+
+        // 8. EndDurations & CardSettlement & PickNecro
+        node.stage = Stage::EndDurations;
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, 0, END_DUR_DONE_CHOICE),
+            (END_DUR_DONE_SLOT as u8, 0, 0)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, 0, END_DUR_DRAIN_CHOICE),
+            (END_DUR_DRAIN_SLOT as u8, 0, 0)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, 1),
+            (76, c_orig, c_orig)
+        );
+
+        node.stage = Stage::CardSettlement;
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, 0, SETTLE_USE_WELL_CHOICE),
+            (SETTLE_USE_MANA_WELL_SLOT as u8, 0, 0)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, 0, SETTLE_SKIP_OR_RANDOM_CHOICE),
+            (SETTLE_SKIP_MANA_WELL_SLOT as u8, 0, 0)
+        );
+        let spell_id = SpellId::Reposition.index() as u8;
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, spell_id, SETTLE_DISCARD_CHOICE),
+            (SETTLE_DISCARD_SPELL_SLOT as u8, spell_id, spell_id)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, spell_id, SETTLE_PICK_OFFER_CHOICE),
+            (SETTLE_PICK_OFFER_SLOT as u8, spell_id, spell_id)
+        );
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, spell_id, SETTLE_ALT_CARD_CHOICE),
+            (SETTLE_ALT_CARD_SLOT as u8, spell_id, spell_id)
+        );
+
+        node.stage = Stage::PickNecro;
+        assert_eq!(
+            kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, 0, 2),
+            ((PICK_NECRO_OFF + 2) as u8, 0, 2_u8.min(0))
+        );
+
+        // 9. Verify real Wave-6 PostMoves 2-card Reposition chain -> slot 105 (on non-Necro Zombie)!
+        let mut s_w6 = MinionsState::with_bid(0).with_spells_wave6(42);
+        s_w6.cells.fill(0);
+        s_w6.pstate.fill(0);
+        s_w6.water = 0;
+        let my_n = idx(0, 0) as u8;
+        let my_z = idx(2, 2) as u8;
+        let opp_n = idx(5, 5) as u8;
+        s_w6.cells[my_n as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_w6.cells[my_z as usize] = encode_cell(0, Unit::ZOMBIE);
+        s_w6.cells[opp_n as usize] = encode_cell(1, Unit::NECROMANCER);
+        if let Some(sp6) = s_w6.spells.as_deref_mut() {
+            sp6.mana = 6;
+            sp6.cold_mut().hands[0] = [0; 46];
+            sp6.cold_mut().hands[0][SpellId::Reposition.index()] = 2;
+        }
+        let mut st6 = StepState::begin(&s_w6, 99);
+        // Step through Fates (STAY) -> Moves (stay = 0) -> CombatSpells (DONE) -> PostMoves
+        let mut guard = 0usize;
+        while st6.stage != Stage::PostMoves && st6.stage != Stage::Terminal && guard < 32 {
+            guard += 1;
+            let next = match st6.stage {
+                Stage::Fates => st6.child(TARGET_STAY),
+                Stage::Moves => st6.child(0),
+                Stage::CombatSpells => st6.spell_child(CS_DONE_CHOICE, 0),
+                _ => break,
+            };
+            st6 = next;
+        }
+        assert_eq!(st6.stage, Stage::PostMoves, "must reach Stage::PostMoves");
+        // Advance until current PostMoves variable is `my_z` (non-Necro Zombie)
+        if st6.friends[st6.idx] != my_z {
+            let cur = st6.friends[st6.idx];
+            st6 = st6.child(cur);
+        }
+        assert_eq!(st6.stage, Stage::PostMoves);
+        assert_eq!(st6.friends[st6.idx], my_z);
+        let opts = st6.options();
+        let mut saw_repo1 = false;
+        let mut saw_repo2 = false;
+        for &dst in &opts {
+            let (sl, src, d) = kid_slot_src_dst(NET_SLOTS_ARB_K108, &st6, my_z, dst);
+            assert_eq!(src, my_z);
+            if dst == POST_MOVE_EXILE_DST {
+                assert_eq!(d, my_z);
+                assert_eq!(sl, EXILE_SLOT_ARB as u8);
+            } else {
+                assert_eq!(d, dst);
+                if sl == POST_MOVE_REPO1_SLOT as u8 {
+                    saw_repo1 = true;
+                } else if sl == POST_MOVE_REPO2_SLOT as u8 {
+                    saw_repo2 = true;
+                }
+            }
+        }
+        assert!(saw_repo1, "expected 1-Reposition option -> slot 104");
+        assert!(saw_repo2, "expected 2-Reposition chain option -> slot 105");
+
+        // 10. pack_k_pack_v2 exact 31-bit round-trip across boundary values
+        let cases = [
+            (0usize, 0u8, 0u8, 0u8),
+            (1, POST_MOVE_REPO1_SLOT as u8, c_orig, c_far),
+            (17, POST_MOVE_REPO2_SLOT as u8, c_orig, c_far),
+            (511, POST_PORTAL_SWAP_SLOT as u8, c_orig, c_far),
+            (1023, END_DUR_DONE_SLOT as u8, g_cell, 0),
+            (1023, SPAWN_RAISE_ZOMBIE_SLOT as u8, (NUM_CELLS - 1) as u8, (NUM_CELLS - 1) as u8),
+        ];
+        for (row, slot, src, dst) in cases {
+            let pk = pack_k_pack_v2(row, slot, src, dst);
+            assert!(pk >= 0, "k_pack_v2 must be non-negative i32");
+            assert_eq!((pk >> 21) as usize, row);
+            assert_eq!(((pk >> 14) & 0x7F) as u8, slot);
+            assert_eq!(((pk >> 7) & 0x7F) as u8, src);
+            assert_eq!((pk & 0x7F) as u8, dst);
+        }
+        assert_eq!(
+            net_slot_for(NET_SLOTS_ARB_K108, Stage::Spawns, SPAWN_RAISE_ZOMBIE_CHOICE),
+            SPAWN_RAISE_ZOMBIE_SLOT as u8
+        );
+    }
+
+    #[test]
+    fn c2_pcb_mode_2_postmoves_spawns_portal_raise_zombie_and_end_dur_parity() {
+        // Build a Wave-6 board exercising every C2 scenario under `pcb_mode == 2`:
+        // 1. Friendly Skeleton moves in combat to kill an adjacent enemy Ghost (combat_dst != orig).
+        // 2. Friendly Zombie moves via `Reposition` (`cat3_moves`) in `Stage::PostMoves`.
+        // 3. Free `$0` `RaiseZombie` spawn in `Stage::Spawns` (`money[0]` and `reinf[0][0]` unchanged).
+        // 4. `Portal` swaps two friendly non-Necro units in `Stage::PostPortal`.
+        // 5. `Shield` in `Stage::EndDurations` targets the post-portal swapped unit (`ndur` populated).
+        // Verify live `arb_node_inputs` at every stage AND bit-exact `decl_state == arb_decl_inputs`!
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.graveyards = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.money = [5, 2];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.reinforcements[0][0] = 1; // 1 Zombie in reinf — free RaiseZombie must NOT consume it!
+        let c_necro = idx(0, 0) as u8;
+        let c_sk_orig = idx(2, 2) as u8;
+        let c_enemy_gh = idx(3, 2) as u8; // 1 HP Ghost killed by Skeleton (atk=2)
+        let c_z_orig = idx(0, 2) as u8;
+        let c_opp_n = idx(6, 6) as u8;
+        s.cells[c_necro as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[c_sk_orig as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[c_z_orig as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[c_enemy_gh as usize] = encode_cell(1, Unit::GHOST);
+        s.cells[c_opp_n as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 0xC200);
+        sp.mana = 6;
+        {
+            let c = sp.cold_mut();
+            c.hands[0][SpellId::Reposition.index()] = 1;
+            c.hands[0][SpellId::RaiseZombie.index()] = 1;
+            c.hands[0][SpellId::Portal.index()] = 1;
+            c.hands[0][SpellId::Shield.index()] = 1;
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+
+        let root = StepState::begin(&s, 202);
+        let pre = precompute_arb_base(&root.base);
+        let mut st = root.clone();
+
+        // 1. Fates: KILL enemy Ghost at c_enemy_gh, STAY opp Necro
+        while st.stage == Stage::Fates {
+            let cur = st.undecided()[0];
+            let ch = if cur == c_enemy_gh {
+                TARGET_KILL
+            } else {
+                TARGET_STAY
+            };
+            st = st.child(ch);
+        }
+        // 2. Moves: move Skeleton onto c_enemy_gh (or adjacent combat hex), others stay if asked
+        while st.stage == Stage::Moves {
+            let cur = st.undecided()[0];
+            let opts = st.options();
+            let ch = if cur == c_sk_orig {
+                opts.iter()
+                    .copied()
+                    .find(|&k| {
+                        k != 0
+                            && k != MOVE_EXILE
+                            && move_dest_opt(cur as usize, k)
+                                .is_some_and(|d| d as u8 != cur)
+                    })
+                    .unwrap_or(opts[0])
+            } else {
+                opts.iter().copied().find(|&k| k == 0).unwrap_or(opts[0])
+            };
+            st = st.child(ch);
+        }
+        if st.stage == Stage::CombatSpells {
+            st = st.spell_child(CS_DONE_CHOICE, 0);
+        }
+        assert_eq!(st.stage, Stage::PostMoves, "must reach Stage::PostMoves");
+        assert_eq!(st.spec.spells.pcb_mode, 2);
+
+        // Locate where the combat-moved Skeleton landed on s_cs
+        let s_cs = st.post().expect("s_cs present in PostMoves");
+        let sk_scs = (0..NUM_CELLS)
+            .find(|&c| s_cs.cells[c] == encode_cell(0, Unit::SKELETON))
+            .expect("Skeleton present on s_cs") as u8;
+        let p3_init = st.post_cat3().expect("post_cat3 present");
+        let ni_pm0 = arb_node_inputs(&st);
+        // At PostMoves idx==0, undecided movers MUST NOT have NFLAG_DECIDED, AND must still
+        // appear at their `s_cs` cell in `nfinal` (critical for combat-moved Skeleton at `sk_scs`!).
+        for &mv in &st.friends {
+            assert_eq!(
+                ni_pm0.nflags[mv as usize] & NFLAG_DECIDED,
+                0,
+                "undecided PostMoves mover {mv} must not have NFLAG_DECIDED at idx==0"
+            );
+            assert_eq!(
+                ni_pm0.nfinal[mv as usize], s_cs.cells[mv as usize],
+                "undecided PostMoves mover {mv} must expose its s_cs unit in nfinal"
+            );
+        }
+        assert_eq!(
+            ni_pm0.nfinal[sk_scs as usize],
+            encode_cell(0, Unit::SKELETON),
+            "combat-moved Skeleton at sk_scs must be visible in nfinal during PostMoves"
+        );
+        // Any non-mover friendly unit on s_cs (e.g. combat-moved Skeleton if immovable in PostMoves)
+        // must appear in nfinal with NFLAG_DECIDED.
+        if (p3_init.mover_origs_bb & (1u128 << sk_scs)) == 0 {
+            assert_eq!(ni_pm0.nfinal[sk_scs as usize], encode_cell(0, Unit::SKELETON));
+            assert_ne!(ni_pm0.nflags[sk_scs as usize] & NFLAG_DECIDED, 0);
+        }
+
+        // 3. PostMoves: Reposition Zombie `c_z_orig` to a far hex (cat3_moves!), others stay.
+        let mut z_dst = c_z_orig;
+        while st.stage == Stage::PostMoves {
+            let cur = st.friends[st.idx];
+            let opts = st.options();
+            let pick = if cur == c_z_orig {
+                let far = opts
+                    .iter()
+                    .copied()
+                    .find(|&d| {
+                        d != POST_MOVE_EXILE_DST
+                            && d != cur
+                            && st.post_move_option_slot(cur, d) == POST_MOVE_REPO1_SLOT as u8
+                    })
+                    .expect("expected 1-Reposition move for Zombie");
+                z_dst = far;
+                far
+            } else {
+                cur
+            };
+            st = st.child(pick);
+            if st.stage == Stage::PostMoves && cur == c_z_orig {
+                let ni_mid = arb_node_inputs(&st);
+                assert_ne!(
+                    ni_mid.nflags[c_z_orig as usize] & NFLAG_DECIDED,
+                    0,
+                    "committed PostMoves mover must be marked NFLAG_DECIDED"
+                );
+                assert_eq!(
+                    ni_mid.nfinal[z_dst as usize],
+                    encode_cell(0, Unit::ZOMBIE),
+                    "committed PostMoves Reposition destination must appear in nfinal"
+                );
+            }
+        }
+        assert_ne!(z_dst, c_z_orig);
+        assert_eq!(st.stage, Stage::Spawns, "must reach Stage::Spawns");
+
+        // At Stage::Spawns, BOTH combat-moved Skeleton AND Reposition-moved Zombie MUST be in nfinal!
+        let ni_sp0 = arb_node_inputs(&st);
+        assert_eq!(
+            ni_sp0.nfinal[sk_scs as usize],
+            encode_cell(0, Unit::SKELETON),
+            "Stage::Spawns must NOT drop combat-moved Skeleton from nfinal"
+        );
+        assert_eq!(
+            ni_sp0.nfinal[z_dst as usize],
+            encode_cell(0, Unit::ZOMBIE),
+            "Stage::Spawns must show Reposition-moved Zombie at z_dst in nfinal"
+        );
+
+        // 4. Spawns: cast free `$0` RaiseZombie on first eligible spawn cell, skip the rest.
+        let mut rz_cell = NO_CELL;
+        while st.stage == Stage::Spawns {
+            let cur = st.undecided()[0];
+            let opts = st.options();
+            let ch = if rz_cell == NO_CELL && opts.contains(&SPAWN_RAISE_ZOMBIE_CHOICE) {
+                rz_cell = cur;
+                SPAWN_RAISE_ZOMBIE_CHOICE
+            } else {
+                0
+            };
+            st = st.child(ch);
+        }
+        assert_ne!(rz_cell, NO_CELL, "must cast free RaiseZombie in Stage::Spawns");
+        assert_eq!(st.stage, Stage::PostPortal, "must reach Stage::PostPortal");
+
+        // 5. PostPortal: swap Skeleton (`sk_scs`) and Repositioned Zombie (`z_dst`), then DONE.
+        let p_opts = st.spell_options();
+        let (p_ch, p_cell) = p_opts
+            .iter()
+            .copied()
+            .find(|&(ch, cell)| {
+                ch != PORTAL_DONE_CHOICE
+                    && ((cell == sk_scs && ch == z_dst) || (cell == z_dst && ch == sk_scs))
+            })
+            .expect("expected Portal swap between Skeleton and Repositioned Zombie");
+        st = st.spell_child(p_ch, p_cell);
+        if st.stage == Stage::PostPortal {
+            st = st.spell_child(PORTAL_DONE_CHOICE, 0);
+        }
+        assert_eq!(st.stage, Stage::EndDurations, "must reach Stage::EndDurations");
+
+        // After Portal swap, Skeleton is now at `z_dst` and Zombie is at `sk_scs`!
+        let ni_ed0 = arb_node_inputs(&st);
+        assert_eq!(ni_ed0.nfinal[z_dst as usize], encode_cell(0, Unit::SKELETON));
+        assert_eq!(ni_ed0.nfinal[sk_scs as usize], encode_cell(0, Unit::ZOMBIE));
+        assert_eq!(ni_ed0.nfinal[rz_cell as usize], encode_cell(0, Unit::ZOMBIE));
+        assert_ne!(ni_ed0.nflags[rz_cell as usize] & NFLAG_SPAWNED, 0);
+        // Free RaiseZombie must NOT charge $2 from money[0] (=5) or consume reinf[0][0] (=1)!
+        assert!((ni_ed0.nscal[0] - 0.5).abs() < 1e-6, "money[0] must remain 5 (got {})", ni_ed0.nscal[0]);
+        assert!((ni_ed0.nscal[2] - 1.0).abs() < 1e-6, "reinf[0][0] must remain 1 (got {})", ni_ed0.nscal[2]);
+
+        // 6. EndDurations: cast Shield (choice=1) on the post-portal Skeleton at `z_dst`, then DONE!
+        let sh_ch = 1u8; // Shield
+        st = st.spell_child(sh_ch, z_dst);
+        if st.stage == Stage::EndDurations {
+            st = st.spell_child(END_DUR_DONE_CHOICE, 0);
+        }
+        while st.stage == Stage::CardSettlement {
+            let opts = st.spell_options();
+            let &(ch, cell) = opts.first().expect("settlement opt");
+            st = st.spell_child(ch, cell);
+        }
+        assert!(!st.invalid && st.flipped, "must settle to valid next-turn sink");
+        let spec = st.done();
+        assert_eq!(spec.spells.pcb_mode, 2);
+        assert!(!spec.spells.cat3_moves_slice().is_empty());
+        assert!(!spec.spells.portals_slice().is_empty());
+        assert_eq!(spec.spells.raise_zombies_slice(), &[rz_cell]);
+
+        // 7. Terminal declaration parity: `decl_state + pre == decl_state direct == arb_decl_inputs`,
+        //    with exact post-portal `nfinal`, free `$0` RaiseZombie `nscal[0]`/`nscal[2]`, and Shield `ndur`!
+        let d_st = decl_state(&root, spec);
+        let got_pre = arb_node_inputs_with_base(&d_st, &pre);
+        let got_dir = arb_node_inputs(&d_st);
+        let expected = arb_decl_inputs(&root, spec);
+        assert_eq!(got_pre, expected, "pcb_mode=2: decl_state+pre != arb_decl_inputs");
+        assert_eq!(got_dir, expected, "pcb_mode=2: decl_state direct != arb_decl_inputs");
+        assert_eq!(expected.nfinal[z_dst as usize], encode_cell(0, Unit::SKELETON));
+        assert_eq!(expected.nfinal[sk_scs as usize], encode_cell(0, Unit::ZOMBIE));
+        assert_eq!(expected.nfinal[rz_cell as usize], encode_cell(0, Unit::ZOMBIE));
+        assert!(
+            (expected.nscal[0] - 0.5).abs() < 1e-6,
+            "decl_state must NOT charge $2 for free RaiseZombie (sc[0]={})",
+            expected.nscal[0]
+        );
+        assert!(
+            (expected.nscal[2] - 1.0).abs() < 1e-6,
+            "decl_state must NOT consume Zombie reinf for free RaiseZombie (sc[2]={})",
+            expected.nscal[2]
+        );
+        let mut sh_dur = UnitDur::EMPTY;
+        let sk_stats = s.stats_for(0, Unit::SKELETON);
+        sh_dur.apply_spell(&sk_stats, SpellId::Shield);
+        assert_eq!(
+            expected.ndur[z_dst as usize],
+            encode_rdur_cell_with_terrain(Some(&sk_stats), &sh_dur, None, false),
+            "Shield on post-portal swapped Skeleton at z_dst must populate ndur[z_dst]"
+        );
     }
 }

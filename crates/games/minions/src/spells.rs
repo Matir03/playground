@@ -148,6 +148,15 @@ pub const MAX_END_TERRAIN_OPS: usize = 6;
 /// Maximum mid-turn Cat 2a enemy displacements tracked in one [`SpellTurnSpec`].
 pub const MAX_ENEMY_DISPS: usize = 8;
 
+/// Maximum Cat-3a (`Reposition`/`Retreat`) non-combat move overrides in one [`SpellTurnSpec`].
+pub const MAX_CAT3_MOVES: usize = 12;
+
+/// Maximum `Portal` swaps in one [`SpellTurnSpec`].
+pub const MAX_PORTALS: usize = 2;
+
+/// Maximum free `RaiseZombie` spawns in one [`SpellTurnSpec`].
+pub const MAX_RAISE_ZOMBIES: usize = 2;
+
 /// Legacy Wave-1 fixed byte width of [`SpellTurnSpec`] (`45B`, `repr(C)`, align 1).
 pub const SPELL_TURN_SPEC_BYTES_W1: usize = MAX_DUR_CASTS * 2 + 1 + 1 + MAX_VOLUNTARY_DISCARDS + 3;
 
@@ -169,12 +178,24 @@ pub const SPELL_TURN_SPEC_BYTES_W4: usize = SPELL_TURN_SPEC_BYTES_W3 + 8 + 1 + 2
 /// 113B Wave-4 prefix + `combat_dooms` (1B) + `combat_doom_ward_mana` (1B).
 pub const SPELL_TURN_SPEC_BYTES_W5: usize = SPELL_TURN_SPEC_BYTES_W4 + 2;
 
-/// Fixed Wave-6 byte width of [`SpellTurnSpec`] (`137B`, `repr(C)`, align 1):
+/// Legacy Wave-6 fixed byte width of [`SpellTurnSpec`] (`137B`, `repr(C)`, align 1):
 /// 115B Wave-5 prefix + `disps` (`[EnemyDisp; 8]`, 16B) + `n_disps` (1B) + `cat2a_cards` (`[u8; 5]`, 5B).
-pub const SPELL_TURN_SPEC_BYTES: usize = SPELL_TURN_SPEC_BYTES_W5 + MAX_ENEMY_DISPS * 2 + 1 + 5;
+pub const SPELL_TURN_SPEC_BYTES_W6: usize = SPELL_TURN_SPEC_BYTES_W5 + MAX_ENEMY_DISPS * 2 + 1 + 5;
+
+/// Current fixed byte width of [`SpellTurnSpec`] (`170B`, `repr(C)`, align 1):
+/// 137B Wave-6 prefix + `cat3_moves` (`[EnemyDisp; 12]`, 24B) + `n_cat3_moves` (1B)
+/// + `portals` (`[EnemyDisp; 2]`, 4B) + `n_portals` (1B)
+/// + `raise_zombies` (`[u8; 2]`, 2B) + `n_raise_zombies` (1B).
+pub const SPELL_TURN_SPEC_BYTES: usize =
+    SPELL_TURN_SPEC_BYTES_W6 + MAX_CAT3_MOVES * 2 + 1 + MAX_PORTALS * 2 + 1 + MAX_RAISE_ZOMBIES + 1;
 
 /// Number of channels in `rspell` / `nspell` (`[my_hand, pub_spent, my_passed, offer_mask]`).
 pub const RSPELL_CHANNELS: usize = 4;
+
+/// Number of channels in dual-hand world `rspell_world` for `tier1_world_head` (`V_world`):
+/// `[my_hand, opp_hand, pub_spent, my_passed, offer_mask]`.
+/// Strictly populated from determinized worlds inside `Tier1` (zero real hidden-hand leakage).
+pub const RSPELL_WORLD_CHANNELS: usize = 5;
 
 /// Number of channels per cell in `rdur` / `ndur`.
 pub const RDUR_CHANNELS: usize = 4;
@@ -2113,6 +2134,29 @@ impl PartialEq for SpellState {
 }
 
 impl SpellState {
+    /// Encode the dual-hand world `rspell_world` tensor (`[5, 46]`):
+    /// `[my_hand, opp_hand, pub_spent, my_passed, offer_mask]`.
+    /// MUST ONLY be called on determinized world states inside `Tier1` (or completed self-play
+    /// training targets), NEVER on real un-determinized hidden opponent hands during play.
+    pub fn encode_world_rspell(&self, side: u8) -> [[u8; NUM_SPELLS]; RSPELL_WORLD_CHANNELS] {
+        let me = (side & 1) as usize;
+        let opp = 1 - me;
+        let c = &self.cold;
+        let mut offer_mask = [0u8; NUM_SPELLS];
+        if let Some(pool) = c.offered {
+            for &card in pool.as_slice() {
+                offer_mask[card.index()] = offer_mask[card.index()].saturating_add(1);
+            }
+        }
+        [
+            c.hands[me],
+            c.hands[opp],
+            *c.pub_spent_for(side),
+            c.passed[me],
+            offer_mask,
+        ]
+    }
+
     /// Allocate a `Box<SpellState>` directly from `self` in one heap copy + `Arc::clone`,
     /// avoiding a 1.35 KiB stack intermediate copy on `MinionsState::clone()`.
     #[inline]
@@ -3374,10 +3418,22 @@ pub struct SpellTurnSpec {
     pub n_disps: u8,
     /// Wave 6 (`#1618 M10`): net-spent Cat 2a cards `[Stumble, DoubleStumble, ForceBack, WildCard, Trap]` (`SpellId 8..=12`).
     pub cat2a_cards: [u8; 5],
+    /// Post-combat Cat-3a (`Reposition`/`Retreat`) non-combat move overrides `(from_on_s_cs, dst)` (`0..n_cat3_moves`).
+    pub cat3_moves: [EnemyDisp; MAX_CAT3_MOVES],
+    /// Number of active entries in `cat3_moves` (`0..=MAX_CAT3_MOVES`).
+    pub n_cat3_moves: u8,
+    /// Post-spawn `Portal` swaps `(c1, c2)` in cast order (`0..n_portals`).
+    pub portals: [EnemyDisp; MAX_PORTALS],
+    /// Number of active entries in `portals` (`0..=MAX_PORTALS`).
+    pub n_portals: u8,
+    /// Cells spawned via free `RaiseZombie` (`0..n_raise_zombies`).
+    pub raise_zombies: [u8; MAX_RAISE_ZOMBIES],
+    /// Number of active entries in `raise_zombies` (`0..=MAX_RAISE_ZOMBIES`).
+    pub n_raise_zombies: u8,
 }
 
 const _: () = assert!(
-    size_of::<SpellTurnSpec>() == 137
+    size_of::<SpellTurnSpec>() == 170
         && size_of::<SpellTurnSpec>() == SPELL_TURN_SPEC_BYTES
         && align_of::<SpellTurnSpec>() == 1
 );
@@ -3418,6 +3474,12 @@ impl SpellTurnSpec {
         disps: [EnemyDisp::EMPTY; MAX_ENEMY_DISPS],
         n_disps: 0,
         cat2a_cards: [0; 5],
+        cat3_moves: [EnemyDisp::EMPTY; MAX_CAT3_MOVES],
+        n_cat3_moves: 0,
+        portals: [EnemyDisp::EMPTY; MAX_PORTALS],
+        n_portals: 0,
+        raise_zombies: [NO_CELL; MAX_RAISE_ZOMBIES],
+        n_raise_zombies: 0,
     };
 
     #[inline]
@@ -3483,6 +3545,9 @@ impl SpellTurnSpec {
             && self.cat2a_cards[2] == 0
             && self.cat2a_cards[3] == 0
             && self.cat2a_cards[4] == 0
+            && self.n_cat3_moves == 0
+            && self.n_portals == 0
+            && self.n_raise_zombies == 0
     }
 
     /// True if any Wave-4 combat spell, `Repeat`, Wave-5 combat `ImpendingDoom`, or Wave-6 Cat 2a field is non-zero.
@@ -3658,7 +3723,73 @@ impl SpellTurnSpec {
         for d in &mut out.disps[..n_d] {
             *d = d.rotated();
         }
+        let n_c3m = (out.n_cat3_moves as usize).min(MAX_CAT3_MOVES);
+        for m in &mut out.cat3_moves[..n_c3m] {
+            *m = m.rotated();
+        }
+        let n_p = (out.n_portals as usize).min(MAX_PORTALS);
+        for p in &mut out.portals[..n_p] {
+            *p = p.rotated();
+            if p.src > p.dst {
+                swap(&mut p.src, &mut p.dst);
+            }
+        }
+        let n_rz = (out.n_raise_zombies as usize).min(MAX_RAISE_ZOMBIES);
+        for c in &mut out.raise_zombies[..n_rz] {
+            if (*c as usize) < NUM_CELLS {
+                *c = rot(*c as usize) as u8;
+            }
+        }
         out
+    }
+
+    #[inline]
+    pub fn cat3_moves_slice(&self) -> &[EnemyDisp] {
+        &self.cat3_moves[..(self.n_cat3_moves as usize).min(MAX_CAT3_MOVES)]
+    }
+
+    #[inline]
+    pub fn push_cat3_move(&mut self, src: u8, dst: u8) -> bool {
+        let n = self.n_cat3_moves as usize;
+        if n >= MAX_CAT3_MOVES {
+            return false;
+        }
+        self.cat3_moves[n] = EnemyDisp { src, dst };
+        self.n_cat3_moves = (n + 1) as u8;
+        true
+    }
+
+    #[inline]
+    pub fn portals_slice(&self) -> &[EnemyDisp] {
+        &self.portals[..(self.n_portals as usize).min(MAX_PORTALS)]
+    }
+
+    #[inline]
+    pub fn push_portal(&mut self, c1: u8, c2: u8) -> bool {
+        let n = self.n_portals as usize;
+        if n >= MAX_PORTALS {
+            return false;
+        }
+        let (a, b) = if c1 <= c2 { (c1, c2) } else { (c2, c1) };
+        self.portals[n] = EnemyDisp { src: a, dst: b };
+        self.n_portals = (n + 1) as u8;
+        true
+    }
+
+    #[inline]
+    pub fn raise_zombies_slice(&self) -> &[u8] {
+        &self.raise_zombies[..(self.n_raise_zombies as usize).min(MAX_RAISE_ZOMBIES)]
+    }
+
+    #[inline]
+    pub fn push_raise_zombie(&mut self, cell: u8) -> bool {
+        let n = self.n_raise_zombies as usize;
+        if n >= MAX_RAISE_ZOMBIES {
+            return false;
+        }
+        self.raise_zombies[n] = cell;
+        self.n_raise_zombies = (n + 1) as u8;
+        true
     }
 
     /// Return the declared `durs` ordered in canonical optimal realization order (`W5`):
@@ -3696,7 +3827,7 @@ impl SpellTurnSpec {
         }
         self.use_mana_well = u8::from(self.use_mana_well != 0);
         self.settle_random = u8::from(self.settle_random != 0);
-        self.pcb_mode = u8::from(self.pcb_mode != 0);
+        self.pcb_mode = self.pcb_mode.min(2);
         if (self.pick_offer as usize) > MAX_OFFER {
             self.pick_offer = 0;
         }
@@ -3715,6 +3846,21 @@ impl SpellTurnSpec {
         self.n_disps = n_d as u8;
         for d in &mut self.disps[n_d..] {
             *d = EnemyDisp::EMPTY;
+        }
+        let n_c3m = (self.n_cat3_moves as usize).min(MAX_CAT3_MOVES);
+        self.n_cat3_moves = n_c3m as u8;
+        for m in &mut self.cat3_moves[n_c3m..] {
+            *m = EnemyDisp::EMPTY;
+        }
+        let n_p = (self.n_portals as usize).min(MAX_PORTALS);
+        self.n_portals = n_p as u8;
+        for p in &mut self.portals[n_p..] {
+            *p = EnemyDisp::EMPTY;
+        }
+        let n_rz = (self.n_raise_zombies as usize).min(MAX_RAISE_ZOMBIES);
+        self.n_raise_zombies = n_rz as u8;
+        for c in &mut self.raise_zombies[n_rz..] {
+            *c = NO_CELL;
         }
     }
 
@@ -3789,22 +3935,41 @@ impl SpellTurnSpec {
         at += 1;
         out[at..at + 5].copy_from_slice(&self.cat2a_cards);
         at += 5;
+        debug_assert_eq!(at, SPELL_TURN_SPEC_BYTES_W6);
+        for m in &self.cat3_moves {
+            out[at] = m.src;
+            out[at + 1] = m.dst;
+            at += 2;
+        }
+        out[at] = self.n_cat3_moves;
+        at += 1;
+        for p in &self.portals {
+            out[at] = p.src;
+            out[at + 1] = p.dst;
+            at += 2;
+        }
+        out[at] = self.n_portals;
+        at += 1;
+        out[at..at + MAX_RAISE_ZOMBIES].copy_from_slice(&self.raise_zombies);
+        at += MAX_RAISE_ZOMBIES;
+        out[at] = self.n_raise_zombies;
+        at += 1;
         debug_assert_eq!(at, SPELL_TURN_SPEC_BYTES);
         out
     }
 
-    /// Deserialize from Wave-1 (`45B`), Wave-2 (`59B`), Wave-3 (`101B`), Wave-4 (`113B`),
-    /// Wave-5 (`115B`), or Wave-6 (`SPELL_TURN_SPEC_BYTES` = `137B`) raw bytes with validation.
+    /// Deserialize from Wave-1..Wave-6 (`45/59/101/113/115/137B`) or current (`170B`) raw bytes.
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
         if b.len() != SPELL_TURN_SPEC_BYTES_W1
             && b.len() != SPELL_TURN_SPEC_BYTES_W2
             && b.len() != SPELL_TURN_SPEC_BYTES_W3
             && b.len() != SPELL_TURN_SPEC_BYTES_W4
             && b.len() != SPELL_TURN_SPEC_BYTES_W5
+            && b.len() != SPELL_TURN_SPEC_BYTES_W6
             && b.len() != SPELL_TURN_SPEC_BYTES
         {
             bail!(
-                "spell turn spec: expected {SPELL_TURN_SPEC_BYTES_W1}, {SPELL_TURN_SPEC_BYTES_W2}, {SPELL_TURN_SPEC_BYTES_W3}, {SPELL_TURN_SPEC_BYTES_W4}, {SPELL_TURN_SPEC_BYTES_W5}, or {SPELL_TURN_SPEC_BYTES} bytes, got {}",
+                "spell turn spec: expected {SPELL_TURN_SPEC_BYTES_W1}/{SPELL_TURN_SPEC_BYTES_W2}/{SPELL_TURN_SPEC_BYTES_W3}/{SPELL_TURN_SPEC_BYTES_W4}/{SPELL_TURN_SPEC_BYTES_W5}/{SPELL_TURN_SPEC_BYTES_W6}/{SPELL_TURN_SPEC_BYTES} bytes, got {}",
                 b.len()
             );
         }
@@ -3829,7 +3994,7 @@ impl SpellTurnSpec {
         if b.len() >= SPELL_TURN_SPEC_BYTES_W2 {
             s.pcb_mode = b[at];
             at += 1;
-            if s.pcb_mode > 1 {
+            if s.pcb_mode > 2 {
                 bail!("spell turn spec: invalid pcb_mode {}", s.pcb_mode);
             }
             s.pcb_cards.copy_from_slice(&b[at..at + 7]);
@@ -3874,7 +4039,7 @@ impl SpellTurnSpec {
             s.combat_doom_ward_mana = b[at + 1];
             at += 2;
         }
-        if b.len() >= SPELL_TURN_SPEC_BYTES {
+        if b.len() >= SPELL_TURN_SPEC_BYTES_W6 {
             for d in &mut s.disps {
                 d.src = b[at];
                 d.dst = b[at + 1];
@@ -3883,6 +4048,27 @@ impl SpellTurnSpec {
             s.n_disps = b[at];
             at += 1;
             s.cat2a_cards.copy_from_slice(&b[at..at + 5]);
+            at += 5;
+        }
+        if b.len() >= SPELL_TURN_SPEC_BYTES {
+            for m in &mut s.cat3_moves {
+                m.src = b[at];
+                m.dst = b[at + 1];
+                at += 2;
+            }
+            s.n_cat3_moves = b[at];
+            at += 1;
+            for p in &mut s.portals {
+                p.src = b[at];
+                p.dst = b[at + 1];
+                at += 2;
+            }
+            s.n_portals = b[at];
+            at += 1;
+            s.raise_zombies
+                .copy_from_slice(&b[at..at + MAX_RAISE_ZOMBIES]);
+            at += MAX_RAISE_ZOMBIES;
+            s.n_raise_zombies = b[at];
         }
         if (s.n_durs as usize) > MAX_DUR_CASTS {
             bail!("spell turn spec: n_durs {} > {MAX_DUR_CASTS}", s.n_durs);

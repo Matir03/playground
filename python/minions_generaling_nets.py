@@ -339,52 +339,61 @@ def perturb_global_scalars_cf(
 # 1. Offer-Scaled SpellEncoder (`2.0 / clamp_min(offer_total, 2.0)`)
 # =============================================================================
 class ScaledSpellEncoder(nn.Module):
-    """Drop-in `SpellEncoder` with `2.0 / clamp_min(offer_total, 2.0)` scaling on channel 3 (`offer_mask`).
+    """Drop-in `SpellEncoder` with `2.0 / clamp_min(offer_total, 2.0)` scaling on the `offer_mask` channel
+    (channel 3 for 4-ch mover-observable, channel 4 for 5-ch dual-hand world encoder).
 
     - Bit-exact `1.0` multiplier whenever `offer_total <= 2` (exact IEEE-754 parity with `L.SpellEncoder`).
     - Prevents `bmm` norm blowup when `offer_total = B + 1 + k` reaches `5..24`.
-    - Op #1 on `spell_u8: uint8[B, 4, 46]` is `spell_u8.float()` before any Slice/Transpose/Mul/Reshape.
+    - Op #1 on `spell_u8: uint8[B, C, 46]` is `spell_u8.float()` before any Slice/Transpose/Mul/Reshape.
     """
 
-    def __init__(self, emb_dim=L.SPELL_EMB_DIM, h_dim=L.SPELL_H_DIM, ctx_dim=L.SPELL_CTX_DIM):
+    def __init__(self, emb_dim=L.SPELL_EMB_DIM, h_dim=L.SPELL_H_DIM, ctx_dim=L.SPELL_CTX_DIM, spell_channels=L.SPELL_CHANNELS):
         super().__init__()
         self.emb_dim = int(emb_dim)
         self.h_dim = int(h_dim)
         self.ctx_dim = int(ctx_dim)
+        self.spell_channels = int(spell_channels)
+        if self.spell_channels not in L.VALID_WORLD_RSPELL_CHANNELS:
+            raise ValueError(
+                f"unsupported ScaledSpellEncoder spell_channels={self.spell_channels}; expected one of {L.VALID_WORLD_RSPELL_CHANNELS}"
+            )
+        scales = L.SPELL_CNT_SCALE_5 if self.spell_channels == L.SPELL_WORLD_CHANNELS else L.SPELL_CNT_SCALE_4
         self.register_buffer("spell_meta", torch.from_numpy(L.SPELL_META_TABLE.copy()), persistent=False)
         self.register_buffer(
             "cnt_scale",
-            torch.tensor([0.25, 0.1, 0.25, 1.0], dtype=torch.float32).view(1, L.SPELL_CHANNELS, 1),
+            torch.tensor(scales, dtype=torch.float32).view(1, self.spell_channels, 1),
             persistent=False,
         )
         self.spell_emb = nn.Parameter(torch.randn(L.NUM_SPELLS, self.emb_dim) * 0.05)
-        self.in_proj = nn.Linear(8 + self.emb_dim + L.SPELL_CHANNELS, self.h_dim)
-        self.ctx_proj = nn.Linear(L.SPELL_CHANNELS * self.h_dim, self.ctx_dim)
+        self.in_proj = nn.Linear(8 + self.emb_dim + self.spell_channels, self.h_dim)
+        self.ctx_proj = nn.Linear(self.spell_channels * self.h_dim, self.ctx_dim)
 
     @classmethod
     def from_legacy(cls, legacy_enc):
-        """Construct a `ScaledSpellEncoder` with exact copied weights from `L.SpellEncoder`."""
-        mod = cls(emb_dim=legacy_enc.emb_dim, h_dim=legacy_enc.h_dim, ctx_dim=legacy_enc.ctx_dim)
+        """Construct a `ScaledSpellEncoder` with exact copied weights from `L.SpellEncoder` (4-ch or 5-ch)."""
+        sc = int(getattr(legacy_enc, "spell_channels", L.SPELL_CHANNELS))
+        mod = cls(emb_dim=legacy_enc.emb_dim, h_dim=legacy_enc.h_dim, ctx_dim=legacy_enc.ctx_dim, spell_channels=sc)
         mod.load_state_dict(legacy_enc.state_dict(), strict=True)
         return mod.to(device=legacy_enc.spell_emb.device)
 
     def forward_float(self, sp_f, dtype=None):
-        """Run on an already-cast float tensor `sp_f: float[B, 4, 46]`."""
+        """Run on an already-cast float tensor `sp_f: float[B, C, 46]` (`C in {4, 5}`)."""
         dt = sp_f.dtype if dtype is None else dtype
         if sp_f.dtype != dt:
             sp_f = sp_f.to(dtype=dt)
-        # Channel 3 (`offer_mask`) scaling: 2.0 / clamp_min(offer_total, 2.0) -> bit-exact 1.0 at offer_total <= 2.
-        offer_total = sp_f[:, 3:4, :].sum(dim=2, keepdim=True)  # [B, 1, 1]
+        # Last channel (`offer_mask`, idx 3 for 4-ch or idx 4 for 5-ch) scaling: 2.0 / clamp_min(offer_total, 2.0)
+        offer_idx = self.spell_channels - 1
+        offer_total = sp_f[:, offer_idx : offer_idx + 1, :].sum(dim=2, keepdim=True)  # [B, 1, 1]
         offer_scale = 2.0 / torch.clamp_min(offer_total, 2.0)  # [B, 1, 1]
         one_ch = offer_scale * 0.0 + 1.0  # static broadcast, zero dynamic Shape/Expand
-        ch_scale = torch.cat([one_ch, one_ch, one_ch, offer_scale], dim=1)  # [B, 4, 1]
+        ch_scale = torch.cat([one_ch] * offer_idx + [offer_scale], dim=1)  # [B, C, 1]
 
-        sp_norm = sp_f * (self.cnt_scale.to(dtype=dt) * ch_scale)  # [B, 4, 46]
-        sp_cnts = sp_norm.transpose(1, 2)  # [B, 46, 4]
+        sp_norm = sp_f * (self.cnt_scale.to(dtype=dt) * ch_scale)  # [B, C, 46]
+        sp_cnts = sp_norm.transpose(1, 2)  # [B, 46, C]
         base_s = torch.cat([self.spell_meta.to(dtype=dt), self.spell_emb.to(dtype=dt)], dim=1)  # [46, 32]
         base_b = base_s.unsqueeze(0) + (sp_cnts[:, :, :1] * 0.0)
         spell_h = F.silu(self.in_proj(torch.cat([base_b, sp_cnts], dim=2)))  # [B, 46, 32]
-        pooled = torch.bmm(sp_norm, spell_h).reshape(-1, L.SPELL_CHANNELS * self.h_dim)  # [B, 128]
+        pooled = torch.bmm(sp_norm, spell_h).reshape(-1, self.spell_channels * self.h_dim)  # [B, C*32]
         spell_ctx = F.silu(self.ctx_proj(pooled))  # [B, 32]
         return spell_ctx, spell_h
 
@@ -396,21 +405,29 @@ class ScaledSpellEncoder(nn.Module):
 
 def forward_scaled_spell_enc(spell_enc, spell_u8, dtype=None):
     """Run offer-scaled (`2.0 / clamp_min(offer_total, 2.0)`) forward directly on an existing
-    `L.SpellEncoder` or `ScaledSpellEncoder` WITHOUT copying parameters (preserves live gradients!)."""
+    `L.SpellEncoder` or `ScaledSpellEncoder` (4-ch or 5-ch) WITHOUT copying parameters (preserves live gradients!)."""
+    sc = int(getattr(spell_enc, "spell_channels", L.SPELL_CHANNELS))
+    if spell_u8.shape[1] != sc:
+        spell_u8 = (
+            L.promote_rspell_4_to_5_tensor(spell_u8)
+            if sc == L.SPELL_WORLD_CHANNELS
+            else L.demote_rspell_5_to_4_tensor(spell_u8)
+        )
     sp_f = spell_u8.float()
     dt = sp_f.dtype if dtype is None else dtype
     if sp_f.dtype != dt:
         sp_f = sp_f.to(dtype=dt)
-    offer_total = sp_f[:, 3:4, :].sum(dim=2, keepdim=True)
+    offer_idx = sc - 1
+    offer_total = sp_f[:, offer_idx : offer_idx + 1, :].sum(dim=2, keepdim=True)
     offer_scale = 2.0 / torch.clamp_min(offer_total, 2.0)
     one_ch = offer_scale * 0.0 + 1.0
-    ch_scale = torch.cat([one_ch, one_ch, one_ch, offer_scale], dim=1)
+    ch_scale = torch.cat([one_ch] * offer_idx + [offer_scale], dim=1)
     sp_norm = sp_f * (spell_enc.cnt_scale.to(dtype=dt) * ch_scale)
     sp_cnts = sp_norm.transpose(1, 2)
     base_s = torch.cat([spell_enc.spell_meta.to(dtype=dt), spell_enc.spell_emb.to(dtype=dt)], dim=1)
     base_b = base_s.unsqueeze(0) + (sp_cnts[:, :, :1] * 0.0)
     spell_h = F.silu(spell_enc.in_proj(torch.cat([base_b, sp_cnts], dim=2)))
-    pooled = torch.bmm(sp_norm, spell_h).reshape(-1, L.SPELL_CHANNELS * spell_enc.h_dim)
+    pooled = torch.bmm(sp_norm, spell_h).reshape(-1, sc * spell_enc.h_dim)
     spell_ctx = F.silu(spell_enc.ctx_proj(pooled))
     return spell_ctx, spell_h
 
@@ -1314,7 +1331,8 @@ class SplitGlobalTier1WorldHeadExport(nn.Module):
         self.pos_value = bool(pos_value)
         self.fp16_io = bool(fp16_io)
         self.post_film = copy.deepcopy(post_film).to(dev)
-        self.t2_spell_enc = ScaledSpellEncoder.from_legacy(t2.spell_enc).to(dev)
+        self.t2_spell_enc = ScaledSpellEncoder.from_legacy(t2.root_spell_encoder()).to(dev)
+        self.world_rspell_channels = int(self.t2_spell_enc.spell_channels)
         self.register_buffer("w_spell_ctx", f["w_spell_ctx"].clone(), persistent=False)
         self.register_buffer(
             "w_scal_global_t",
@@ -1420,15 +1438,17 @@ class SplitGlobalTier2Export(nn.Module):
     (`global_scal: f32[B, 8]` from lattice root turn-start `rscal`, `ctx_128: f16/f32[B, 128]`)
     and `ScaledSpellEncoder`."""
 
-    def __init__(self, t2, post_film, folded=None, fuse_gpool_se=True, fp16_io=True, include_ehead=False):
+    def __init__(self, t2, post_film, folded=None, fuse_gpool_se=True, fp16_io=True, include_ehead=False, k_pack_v2=False):
         super().__init__()
         f = L.fold_t2_arb_weights(t2) if folded is None else folded
         self.base = L.Tier2ExportArbCompact(
-            t2, folded=f, fuse_gpool_se=fuse_gpool_se, fp16_io=fp16_io, include_ehead=include_ehead
+            t2, folded=f, fuse_gpool_se=fuse_gpool_se, fp16_io=fp16_io, include_ehead=include_ehead,
+            k_pack_v2=k_pack_v2,
         )
         self.ch = self.base.ch
         self.spells_enabled = self.base.spells_enabled
         self.fp16_io = bool(fp16_io)
+        self.k_pack_v2 = bool(k_pack_v2)
         self.stem = SplitGlobalT2CompactStem(t2, post_film, folded=f, fp16_io=fp16_io)
         # Drop duplicate stem weights from inner base so exported graph has zero unused initializers
         self.base.stem = nn.Identity()
@@ -1442,18 +1462,38 @@ class SplitGlobalTier2Export(nn.Module):
         y = b.blocks(x)
 
         k_i64 = k_pack.long()
-        k_row = torch.div(k_i64, 16384, rounding_mode="trunc")
-        sc_idx = k_i64 - k_row * 16384
-        ki = b.k_lut_i32.index_select(0, sc_idx).long()
-        kf = b.k_lut_f.index_select(0, sc_idx)
-        k_slot_c, k_yidx_c, k_dst_c, k_sp_off_c, k_spell_id_c = torch.split(ki, 1, dim=1)
-        k_slot = k_slot_c.reshape(-1)
         stride_y = CELLS + 1
-        k_src = k_row * stride_y + k_yidx_c.reshape(-1)
-        k_dst = k_row * stride_y + k_dst_c.reshape(-1)
-        k_sp_idx = k_row * L.MAX_ROSTER_SLOTS + k_sp_off_c.reshape(-1)
-        k_spell_idx = k_row * L.NUM_SPELLS + k_spell_id_c.reshape(-1)
-        k_mv_scale, k_sp_mask, k_spell_masks = torch.split(kf, [1, 1, 4], dim=1)
+        if self.k_pack_v2:
+            k_row = torch.div(k_i64, 2097152, rounding_mode="trunc")
+            rem0 = k_i64 - k_row * 2097152
+            k_slot = torch.div(rem0, 16384, rounding_mode="trunc")
+            rem1 = rem0 - k_slot * 16384
+            k_src_cell = torch.div(rem1, 128, rounding_mode="trunc")
+            k_dst_cell = rem1 - k_src_cell * 128
+            si = b.slot_lut_i32.index_select(0, k_slot).long()
+            sf = b.slot_lut_f.index_select(0, k_slot)
+            is_glob_c, sp_off_c, fixed_sp_c, use_src_sp_c = torch.split(si, 1, dim=1)
+            is_glob = is_glob_c.reshape(-1)
+            k_y_src_cell = k_src_cell * (1 - is_glob) + is_glob * CELLS
+            k_src = k_row * stride_y + k_y_src_cell
+            k_dst = k_row * stride_y + k_dst_cell
+            k_sp_idx = k_row * L.MAX_ROSTER_SLOTS + sp_off_c.reshape(-1)
+            use_src_sp = use_src_sp_c.reshape(-1)
+            k_spell_id = fixed_sp_c.reshape(-1) * (1 - use_src_sp) + k_src_cell * use_src_sp
+            k_spell_idx = k_row * L.NUM_SPELLS + k_spell_id
+            k_mv_scale, k_sp_mask, k_spell_masks = torch.split(sf, [1, 1, 4], dim=1)
+        else:
+            k_row = torch.div(k_i64, 16384, rounding_mode="trunc")
+            sc_idx = k_i64 - k_row * 16384
+            ki = b.k_lut_i32.index_select(0, sc_idx).long()
+            kf = b.k_lut_f.index_select(0, sc_idx)
+            k_slot_c, k_yidx_c, k_dst_c, k_sp_off_c, k_spell_id_c = torch.split(ki, 1, dim=1)
+            k_slot = k_slot_c.reshape(-1)
+            k_src = k_row * stride_y + k_yidx_c.reshape(-1)
+            k_dst = k_row * stride_y + k_dst_c.reshape(-1)
+            k_sp_idx = k_row * L.MAX_ROSTER_SLOTS + k_sp_off_c.reshape(-1)
+            k_spell_idx = k_row * L.NUM_SPELLS + k_spell_id_c.reshape(-1)
+            k_mv_scale, k_sp_mask, k_spell_masks = torch.split(kf, [1, 1, 4], dim=1)
         y_cells = y.reshape(-1, ch, CELLS).transpose(1, 2)
         g_y = y.mean(dim=(2, 3))
         y_flat = torch.cat([y_cells, g_y.unsqueeze(1)], dim=1).reshape(-1, ch)
@@ -1631,7 +1671,7 @@ class SplitGlobalT2Adapter(nn.Module):
         w_glob[:, 1] = w_glob[:, 1] - 0.5 * w_nw
         rb_glob = F.linear(global_scal.to(dtype=dt), w_glob * scale.unsqueeze(1))
 
-        sp_ctx, _ = forward_scaled_spell_enc(t2.spell_enc, rspell, dtype=dt)
+        sp_ctx, _ = forward_scaled_spell_enc(t2.root_spell_encoder(), rspell, dtype=dt)
         y_sp = F.linear(sp_ctx, t2.spell_to_inp.weight.to(dtype=dt)) * scale.unsqueeze(0)
         r_bias = (rb_local.index_select(0, idx) + rb_glob + y_sp).reshape(-1, t2.ch, 1, 1)
 
@@ -1761,6 +1801,7 @@ class SplitGlobalT2Adapter(nn.Module):
             h_trunk, base_p, t0_ctx, rtbl, hidx, nfinal, nflags, nreinf, nscal, film_gb,
             rnecro=rnecro, rdur=rdur, ndur=ndur, nspell=nspell,
         )
+        t2.last_y = y
         SLOTS = t2.lv_slots
         out = t2.kid(y)
         logit = out[:, :SLOTS].reshape(-1, SLOTS, CELLS).transpose(1, 2)
@@ -1836,8 +1877,12 @@ class SplitGlobalT2Adapter(nn.Module):
             vlog[:, :, L.LV_SETTLE_DISCARD_SPELL_SLOT:card_end].mean(dim=1, keepdim=True).expand(-1, CELLS, -1) + card_v
         )
         if SLOTS > L.LV_SLOTS_SPELLS_K98:
-            logit_parts.append(logit[:, :, L.LV_SLOTS_SPELLS_K98:SLOTS] + cs_dur_p)
-            vlog_parts.append(vlog[:, :, L.LV_SLOTS_SPELLS_K98:SLOTS] + cs_dur_v)
+            cs_end = min(SLOTS, L.LV_SLOTS_SPELLS_K104)
+            logit_parts.append(logit[:, :, L.LV_SLOTS_SPELLS_K98:cs_end] + cs_dur_p)
+            vlog_parts.append(vlog[:, :, L.LV_SLOTS_SPELLS_K98:cs_end] + cs_dur_v)
+            if SLOTS > L.LV_SLOTS_SPELLS_K104:
+                logit_parts.append(logit[:, :, L.LV_SLOTS_SPELLS_K104:SLOTS])
+                vlog_parts.append(vlog[:, :, L.LV_SLOTS_SPELLS_K104:SLOTS])
 
         logit_d = torch.cat(logit_parts, dim=2).reshape(-1, CELLS * SLOTS)
         vlog_d = torch.cat(vlog_parts, dim=2).reshape(-1, CELLS * SLOTS)
@@ -1988,7 +2033,7 @@ def export_board_ebm_onnx(bundle, out_path, dev="cpu", fp16_io=True):
 
 
 def export_split_global_board_onnx(
-    trunk, t2, out_dir, post_film=None, dev="cpu", pos_value=True, folded=None, fp16_io=True
+    trunk, t2, out_dir, post_film=None, dev="cpu", pos_value=True, folded=None, fp16_io=True, k_pack_v2=None
 ):
     """Export the 4 Split-Global ONNX graphs (`tier1_board.onnx`, `tier1_world_head.onnx`,
     `tier2.onnx`, `tier2_energy.onnx`) into `out_dir` with in-graph `PostCacheFiLM`
@@ -2003,6 +2048,11 @@ def export_split_global_board_onnx(
     ch = int(t2.ch)
     d_unit = int(t2.d_unit)
     ns = int(t2.n_scalars)
+    world_rspell_channels = int(getattr(t2, "world_rspell_channels", L.SPELL_CHANNELS))
+    if k_pack_v2 is None:
+        k_pack_v2 = (int(t2.lv_slots) >= L.LV_SLOTS_SPELLS_K108)
+    else:
+        k_pack_v2 = bool(k_pack_v2)
     io_dt = torch.float16 if fp16_io else torch.float32
     pack_dim = L.ut0_pack_dim(ch, d_unit=d_unit)
 
@@ -2038,7 +2088,7 @@ def export_split_global_board_onnx(
         torch.zeros(u, ch, N, N, dtype=io_dt, device=dev),
         torch.zeros(u, ch, dtype=torch.float32, device=dev),
         (torch.arange(b, dtype=torch.int32, device=dev) % u),
-        torch.zeros(b, L.SPELL_CHANNELS, L.NUM_SPELLS, dtype=torch.uint8, device=dev),
+        torch.zeros(b, world_rspell_channels, L.NUM_SPELLS, dtype=torch.uint8, device=dev),
         torch.zeros(b, GLOBAL_SCAL_DIM, dtype=torch.float32, device=dev),
         torch.zeros(b, GEN_CTX_DIM, dtype=io_dt, device=dev),
     )
@@ -2059,7 +2109,7 @@ def export_split_global_board_onnx(
 
     # 3. tier2.onnx (embeds PostCacheFiLM; takes per-row global_scal[b, 8] & ctx_128[b, 128])
     t2_mod = SplitGlobalTier2Export(
-        t2, post_film, folded=f_w, fp16_io=fp16_io, include_ehead=False
+        t2, post_film, folded=f_w, fp16_io=fp16_io, include_ehead=False, k_pack_v2=k_pack_v2
     ).to(dev).eval()
     t2_common = (
         torch.zeros(u, ch, N, N, dtype=io_dt, device=dev),
@@ -2847,7 +2897,7 @@ def evaluate_split_global_vs_teacher(
             rec_of, kid_idx = t2_set.batch(bi)
             kflat = t2_set.kflat[kid_idx].long()
             stage_b = t2_set.stage_t[bi]
-            g_cell = torch.where(stage_b[rec_of] >= 4, torch.zeros_like(rec_of), t2_set.kcell[kid_idx].long())
+            g_cell = torch.where(L.is_joint_stage_tensor(stage_b[rec_of]), torch.zeros_like(rec_of), t2_set.kcell[kid_idx].long())
             grp_id = (rec_of * CELLS + g_cell).cpu().numpy()
             lt_k = lg_t[rec_of, kflat].cpu().numpy()
             ls_k = lg_s[rec_of, kflat].cpu().numpy()
@@ -3308,7 +3358,7 @@ def run_split_global_distill(
         rec_of, kid_idx = t2_set.batch(bi2)
         kflat = t2_set.kflat[kid_idx].long()
         stage_b2 = t2_set.stage_t[bi2]
-        g_cell2 = torch.where(stage_b2[rec_of] >= 4, torch.zeros_like(rec_of), t2_set.kcell[kid_idx].long())
+        g_cell2 = torch.where(L.is_joint_stage_tensor(stage_b2[rec_of]), torch.zeros_like(rec_of), t2_set.kcell[kid_idx].long())
 
         if use_cf:
             nb2 = len(bi2)
@@ -3597,6 +3647,8 @@ def run_split_global_distill(
     os.makedirs(out_dir, exist_ok=True)
     t0_cpu = copy.deepcopy(t0_net).cpu().eval()
     trunk_cpu = copy.deepcopy(trunk).cpu().eval()
+    if hasattr(t2, "last_y"):
+        t2.last_y = None
     t2_cpu = copy.deepcopy(t2).cpu().eval()
     gen_cpu = copy.deepcopy(gen_bundle).cpu().eval()
 
@@ -3697,6 +3749,7 @@ def export_split_global_checkpoint(
     opt_payload=None,
     value_prior_tau=0.0,
     fp16_io=True,
+    k_pack_v2=None,
 ):
     """Save weights (`t0.pt`, `net.pt`, `t2.pt`, `gen.pt`, optional `opt.pt`), export all 7 static
     Split-Global + Generaling ONNX graphs (`t0.onnx`, `tier1_board.onnx`, `tier1_world_head.onnx`,
@@ -3707,8 +3760,15 @@ def export_split_global_checkpoint(
 
     t0_cpu = copy.deepcopy(t0_net).cpu().eval()
     trunk_cpu = copy.deepcopy(trunk).cpu().eval()
+    if hasattr(t2, "last_y"):
+        t2.last_y = None
     t2_cpu = copy.deepcopy(t2).cpu().eval()
     gen_cpu = copy.deepcopy(gen_bundle).cpu().eval()
+    world_rspell_channels = int(getattr(t2_cpu, "world_rspell_channels", L.SPELL_CHANNELS))
+    if k_pack_v2 is None:
+        k_pack_v2 = (int(t2_cpu.lv_slots) >= L.LV_SLOTS_SPELLS_K108)
+    else:
+        k_pack_v2 = bool(k_pack_v2)
 
     torch.save(t0_cpu.state_dict(), os.path.join(out_dir, "t0.pt"))
     torch.save(trunk_cpu.net.state_dict(), os.path.join(out_dir, "net.pt"))
@@ -3722,7 +3782,7 @@ def export_split_global_checkpoint(
     L._check_onnx_no_uint8_init(os.path.join(out_dir, "t0.onnx"))
     export_split_global_board_onnx(
         trunk_cpu, t2_cpu, out_dir, post_film=gen_cpu.post_film, dev="cpu",
-        pos_value=pos_value, folded=f_w, fp16_io=fp16_io,
+        pos_value=pos_value, folded=f_w, fp16_io=fp16_io, k_pack_v2=k_pack_v2,
     )
     export_gen_core_onnx(gen_cpu, os.path.join(out_dir, "gen_core.onnx"), dev="cpu", fp16_io=fp16_io)
     export_board_ebm_onnx(gen_cpu, os.path.join(out_dir, "board_ebm.onnx"), dev="cpu", fp16_io=fp16_io)
@@ -3753,6 +3813,7 @@ def export_split_global_checkpoint(
         "adv_necro_sel": True,
         "spells_enabled": True,
         "num_spells": L.NUM_SPELLS,
+        "world_rspell_channels": int(world_rspell_channels),
         "dur_feat_dim": int(t2_cpu.dur_feat_dim),
         "flags_dim": int(t2_cpu.flags_dim),
         "arb_folded": True,
@@ -3761,6 +3822,8 @@ def export_split_global_checkpoint(
         "split_ehead": True,
         "ut0_pack_dim": L.ut0_pack_dim(int(t2_cpu.ch), d_unit=int(t2_cpu.d_unit)),
     }
+    if k_pack_v2:
+        lat_json["k_pack_v2"] = True
     if float(value_prior_tau) > 0.0:
         lat_json["value_prior_tau"] = float(value_prior_tau)
     with open(os.path.join(out_dir, "lattice.json"), "w") as f:
@@ -3815,8 +3878,13 @@ def _split_global_losses_arb(
     flat = ds.kflat[kid].long()
     lg = logit[rec_of, flat]
     vl = vlog[rec_of, flat]
+    if getattr(ds, "has_kdst", False):
+        lg, vl = adapter.t2.add_explicit_move_gather(
+            adapter.t2.last_y, rec_of, ds.ksrc[kid], ds.kslot[kid], ds.kdst[kid], lg, vl
+        )
+    adapter.t2.last_y = None
     stage_b_u8 = ds.stage_t[idx]
-    group_cell = torch.where(stage_b_u8[rec_of] >= 4, 0, ds.kcell[kid].long())
+    group_cell = torch.where(L.is_joint_stage_tensor(stage_b_u8[rec_of]), 0, ds.kcell[kid].long())
     group = rec_of * CELLS + group_cell
     ng = len(idx) * CELLS
     lp = L.group_log_softmax(lg, group, ng)
@@ -3827,7 +3895,8 @@ def _split_global_losses_arb(
         tau_spec = getattr(ds, "stage_tau", None)
         if tau_spec is not None and any(float(v_) > 0.0 for v_ in tau_spec):
             nb_tau = len(idx)
-            tau_key = (tuple(float(x) for x in tau_spec), str(lg.device))
+            tau_vals = tuple(float(x) for x in tau_spec) + (0.0,) * max(0, 10 - len(tau_spec))
+            tau_key = (tau_vals[:10], str(lg.device))
             tau_cache = getattr(ds, "_tau_tbl_cache", None)
             if tau_cache is not None and tau_cache[0] == tau_key:
                 tau_tbl = tau_cache[1]
@@ -3841,7 +3910,7 @@ def _split_global_losses_arb(
             ds_sink = getattr(ds, "sink", None)
             rec_sink = ds_sink[idx] if ds_sink is not None else torch.zeros(nb_tau, dtype=torch.bool, device=lg.device)
             stage_l = stage_b_u8.long()
-            tau_rec = torch.where(stage_l < 8, tau_tbl[stage_l.clamp(0, 7)], torch.zeros(nb_tau, device=lg.device, dtype=torch.float32))
+            tau_rec = torch.where(stage_l < 10, tau_tbl[stage_l.clamp(0, 9)], torch.zeros(nb_tau, device=lg.device, dtype=torch.float32))
             retau_rec = rec_is_t2 & rec_sink & (tau_rec > 0.0)
             retau_kid = retau_rec[rec_of]
             pos = kn > 0
@@ -3874,9 +3943,9 @@ def _split_global_losses_arb(
             nb = len(idx)
             if sw_spec is not None:
                 stage_b = ds.stage_t[idx].long()
-                sw_vals = list(sw_spec) + [1.0] * max(0, 8 - len(sw_spec))
-                sw_tbl = torch.tensor(sw_vals[:8], device=lg.device, dtype=torch.float32)
-                sw = sw_tbl[stage_b.clamp(0, 7)]
+                sw_vals = list(sw_spec) + [1.0] * max(0, 10 - len(sw_spec))
+                sw_tbl = torch.tensor(sw_vals[:10], device=lg.device, dtype=torch.float32)
+                sw = sw_tbl[stage_b.clamp(0, 9)]
             else:
                 sw = None
             kid_ce = -(tgt * lp)
@@ -4251,6 +4320,9 @@ def run_split_global_rl_train(
     ns = int(t2.n_scalars)
     ls = int(t2.lv_slots)
     d_unit = int(t2.d_unit)
+    world_rspell_channels = int(getattr(t2, "world_rspell_channels", L.SPELL_CHANNELS))
+    req_kp2 = getattr(args, "k_pack_v2", None)
+    k_pack_v2 = bool(req_kp2) if req_kp2 is not None else (ls >= L.LV_SLOTS_SPELLS_K108)
     bn_crc_before = L._bn_stats_crc(net1, t2, t0_net, gen_bundle)
 
     if args.average:
@@ -4306,7 +4378,9 @@ def run_split_global_rl_train(
 
     t2_gctx = read_gctx_for_chunks(data_dirs, args.t2_sub, expected_n=len(recs)) if len(recs) else None
 
-    r1, t1_rids, _ = L.load_t1_arb(data_dirs, bank, n_scalars=ns, int_min_visits=0)
+    r1, t1_rids, _ = L.load_t1_arb(
+        data_dirs, bank, n_scalars=ns, int_min_visits=0, world_rspell_channels=world_rspell_channels
+    )
     t1_gctx = read_gctx_for_chunks(data_dirs, "t1", expected_n=len(r1)) if len(r1) else None
     if args.t1_int_min_visits > 0 and len(r1):
         n_before_i1 = len(r1)
@@ -4336,7 +4410,8 @@ def run_split_global_rl_train(
             t1_gctx = t1_gctx.subset(keep1)
     e_dirs, _ = L.select_energy_dirs(data_dirs, args.energy_max_gens)
     es, _, keep_e_g = L.ArbESet.from_dirs(
-        e_dirs, bank, dev, min_visits=args.energy_min_group_visits, n_scalars=ns
+        e_dirs, bank, dev, min_visits=args.energy_min_group_visits, n_scalars=ns,
+        world_rspell_channels=world_rspell_channels,
     )
     e_gctx_raw = read_gctx_for_chunks(e_dirs, "t1e", expected_n=len(keep_e_g)) if len(keep_e_g) else None
     e_gctx = e_gctx_raw.subset(keep_e_g) if e_gctx_raw is not None else None
@@ -4607,8 +4682,13 @@ def run_split_global_rl_train(
                         flat = ds.kflat[kid].long()
                         lg = logit[rec_of, flat].float()
                         vl = vlog[rec_of, flat].float()
+                        if getattr(ds, "has_kdst", False):
+                            lg, vl = adapter.t2.add_explicit_move_gather(
+                                adapter.t2.last_y, rec_of, ds.ksrc[kid], ds.kslot[kid], ds.kdst[kid], lg, vl
+                            )
+                        adapter.t2.last_y = None
                         v = v.float()
-                        group_cell = torch.where(ds.stage_t[b][rec_of] >= 4, 0, ds.kcell[kid].long())
+                        group_cell = torch.where(L.is_joint_stage_tensor(ds.stage_t[b][rec_of]), 0, ds.kcell[kid].long())
                         group = rec_of * CELLS + group_cell
                         ng = nb * CELLS
                         lp = L.group_log_softmax(lg, group, ng)
@@ -4859,21 +4939,26 @@ def run_split_global_rl_train(
         f_bank = L.RosterBank(d_unit=d_unit)
         f_recs, f_kids, f_t2_rids = L.load_t2_arb([fdir], f_bank, sub=args.t2_sub, n_scalars=ns)
         f_t2_gctx = read_gctx_for_chunks([fdir], args.t2_sub, expected_n=len(f_recs)) if len(f_recs) else None
-        f_r1, f_t1_rids, _ = L.load_t1_arb([fdir], f_bank, n_scalars=ns)
+        f_r1, f_t1_rids, _ = L.load_t1_arb([fdir], f_bank, n_scalars=ns, world_rspell_channels=world_rspell_channels)
         f_t1_gctx = read_gctx_for_chunks([fdir], "t1", expected_n=len(f_r1)) if len(f_r1) else None
         if len(f_r1):
             m1 = np.isin(f_r1["stage"], (0, 3))
             f_r1, f_t1_rids = f_r1[m1], f_t1_rids[m1]
             if f_t1_gctx is not None:
                 f_t1_gctx = f_t1_gctx.subset(m1)
-        es_f, _, f_keep_e_g = L.ArbESet.from_dirs([fdir], f_bank, dev, min_visits=args.energy_min_group_visits, n_scalars=ns)
+        es_f, _, f_keep_e_g = L.ArbESet.from_dirs(
+            [fdir], f_bank, dev, min_visits=args.energy_min_group_visits, n_scalars=ns,
+            world_rspell_channels=world_rspell_channels,
+        )
         if len(f_keep_e_g) > 0 and es_f.n == 0 and args.energy_min_group_visits > 0:
             print(
                 f"[fixed_holdout] energy_min_group_visits={args.energy_min_group_visits} kept 0/{len(f_keep_e_g)} groups; "
                 f"evaluating fixed_holdout energy with min_visits=0",
                 flush=True,
             )
-            es_f, _, f_keep_e_g = L.ArbESet.from_dirs([fdir], f_bank, dev, min_visits=0, n_scalars=ns)
+            es_f, _, f_keep_e_g = L.ArbESet.from_dirs(
+                [fdir], f_bank, dev, min_visits=0, n_scalars=ns, world_rspell_channels=world_rspell_channels
+            )
         f_e_gctx_raw = read_gctx_for_chunks([fdir], "t1e", expected_n=len(f_keep_e_g)) if len(f_keep_e_g) else None
         f_e_gctx = f_e_gctx_raw.subset(f_keep_e_g) if f_e_gctx_raw is not None else None
         f_bank.to_device(dev)
@@ -5648,6 +5733,8 @@ def run_split_global_rl_train(
         "adv_necro_sel": True,
         "spells_enabled": True,
         "num_spells": L.NUM_SPELLS,
+        "world_rspell_channels": int(world_rspell_channels),
+        "k_pack_v2": bool(k_pack_v2),
         "dur_feat_dim": int(t2.dur_feat_dim),
         "flags_dim": int(t2.flags_dim),
         "trunk_lr_scale": trunk_lr_scale,
@@ -5684,7 +5771,7 @@ def run_split_global_rl_train(
     export_split_global_checkpoint(
         t0_net, trunk, t2, gen_bundle, out_dir,
         pos_value=pos_value, meta_out=meta_out, opt_payload=opt_payload,
-        value_prior_tau=args.value_prior_tau, fp16_io=True,
+        value_prior_tau=args.value_prior_tau, fp16_io=True, k_pack_v2=k_pack_v2,
     )
     final_summary = {
         "holdout": final,
@@ -5699,3 +5786,203 @@ def run_split_global_rl_train(
         final_summary["grad_norm_max"] = round(grad_norm_max, 6)
     print("final", json.dumps(final_summary), flush=True)
     return meta_out
+
+
+# =============================================================================
+# 10. Warm-Start Seed Utility (`gen760` + `g256_stitch` -> `k108 + k_pack_v2 + rw5`)
+# =============================================================================
+def warm_start_k108_v3_seed(
+    board_src_dir,
+    gen_spell_src_dir,
+    out_dir,
+    world_rspell_channels=L.SPELL_WORLD_CHANNELS,
+    k_pack_v2=True,
+    export_onnx=True,
+    fp16_io=True,
+    pos_value=False,
+):
+    """Build a fresh Split-Global Generaling `k108 + k_pack_v2 + world_rspell_channels=5` seed
+    checkpoint in `out_dir` (strictly READ-ONLY on source dirs!):
+
+      - Board trunk + T2 Moves/Spawns/Fates/PickNecro/Value/Energy from `board_src_dir`
+        (e.g. `data/models/minions/board10/nets/gen760`, widened losslessly `d15/s36/k73/flags6 -> d20/s50/k108/flags8/dur21`,
+        or an already-s50/k104 checkpoint).
+      - `GenCore` + `BoardEbm` + `PostCacheFiLM` (`gen.pt`) AND spell heads (`spell_enc` 4-ch,
+        function-preserving 4->5 `world_spell_enc`, `spell_to_inp`, `spell_gather`, `rdur_proj`,
+        `rdur_to_inp`, `ndur_to_inp`, plus spell kid slots `73..104`) from `gen_spell_src_dir`
+        (e.g. `data/models/minions/board10_gen_v1/nets/g256_stitch`).
+      - New Stage-2 kid slots `104..107` (`PostMoveRepo1`, `PostMoveRepo2`, `PostPortalSwap`,
+        `RaiseZombie`) are zero-initialized; `world_spell_enc` channel `1` (`opp_hand`) is zero-initialized.
+    """
+    import upgrade_to_spells as US
+    import minions_steps_learner as SL
+
+    board_src_dir = os.path.abspath(board_src_dir)
+    gen_spell_src_dir = os.path.abspath(gen_spell_src_dir)
+    out_dir = os.path.abspath(out_dir)
+    assert os.path.isdir(board_src_dir), f"missing board_src_dir: {board_src_dir}"
+    assert os.path.isdir(gen_spell_src_dir), f"missing gen_spell_src_dir: {gen_spell_src_dir}"
+    wch = int(world_rspell_channels)
+    assert wch in L.VALID_WORLD_RSPELL_CHANNELS, wch
+
+    # Load read-only source state dicts on CPU
+    b_t0_sd = torch.load(os.path.join(board_src_dir, "t0.pt"), map_location="cpu", weights_only=False)
+    b_n1_sd = torch.load(os.path.join(board_src_dir, "net.pt"), map_location="cpu", weights_only=False)
+    b_t2_sd = torch.load(os.path.join(board_src_dir, "t2.pt"), map_location="cpu", weights_only=False)
+
+    g_t2_sd = torch.load(os.path.join(gen_spell_src_dir, "t2.pt"), map_location="cpu", weights_only=False)
+    g_n1_sd = torch.load(os.path.join(gen_spell_src_dir, "net.pt"), map_location="cpu", weights_only=False)
+    g_gen_sd = torch.load(os.path.join(gen_spell_src_dir, "gen.pt"), map_location="cpu", weights_only=False)
+
+    with open(os.path.join(board_src_dir, "lattice.json")) as f:
+        b_lat = json.load(f)
+    with open(os.path.join(gen_spell_src_dir, "lattice.json")) as f:
+        g_lat = json.load(f)
+
+    old_d = int(b_lat["d_unit"])
+    old_ns = int(b_lat["n_global_scalars"])
+    old_ls = int(b_lat["lv_slots"])
+    old_fl = int(b_lat.get("flags_dim", L.FLAGS_DIM_LEGACY))
+    c_trunk = int(b_lat["c_trunk"])
+    c_t2 = int(b_lat.get("c_hs", b_t2_sd["inp.0.weight"].shape[0]))
+    n_b1 = sum(1 for k in b_n1_sd if k.startswith("blocks.") and k.endswith(".c1.weight"))
+    n_b2 = sum(1 for k in b_t2_sd if k.startswith("blocks.") and k.endswith(".c1.weight"))
+    hex_planes = bool(b_lat.get("hex_planes", False))
+    rich_head = "head.head.c3.0.weight" in b_n1_sd
+    energy_arch = "conv3x3_pool" if any(k.startswith("ehead.c3.") for k in b_t2_sd) else "orig"
+    has_gpool = any(".gp." in k for k in b_n1_sd)
+    has_gpool_se = any(".se." in k for k in b_n1_sd)
+    has_mv_gather = "move_gather.q.weight" in b_t2_sd
+
+    target_d = L.D_UNIT_SPELLS_FULL  # 20
+    target_ns = L.N_GLOBAL_SCALARS_S50  # 50
+    target_ls = L.LV_SLOTS_SPELLS_K108  # 108
+    target_fl = L.FLAGS_DIM_FULL  # 8
+    target_dur = L.DUR_FEAT_DIM_FULL  # 21
+
+    prev_gpool, prev_gpool_se, prev_norm = SL.GPOOL, SL.GPOOL_SE, SL.NORM
+    SL.GPOOL, SL.GPOOL_SE, SL.NORM = has_gpool, has_gpool_se, "bn"
+    try:
+        t0_net = L.RosterT0Net(d_unit=target_d).eval()
+        net1 = L.PosNetArb(
+            c_trunk, n_b1, hex_planes=hex_planes, rich_head=rich_head,
+            d_unit=target_d, n_global_scalars=target_ns, per_side_necro=True,
+            dur_feat_dim=target_dur, t1_split_world=True, world_rspell_channels=wch,
+        ).eval()
+        trunk = L.TrunkArb(net1, update_unused_head_bn=False).eval()
+        t2 = L.T2NetArb(
+            c_trunk, c_t2, n_b2, lview=True, energy_arch=energy_arch,
+            kid_move_gather=has_mv_gather, d_unit=target_d, n_global_scalars=target_ns,
+            per_side_necro=True, lv_slots=target_ls, dur_feat_dim=target_dur,
+            flags_dim=target_fl, world_rspell_channels=wch,
+        ).eval()
+        gen_bundle = GeneralingBundle(ch_t2=c_t2, trunk_ch=c_trunk, spell_enc_init=t2.spell_enc).eval()
+    finally:
+        SL.GPOOL, SL.GPOOL_SE, SL.NORM = prev_gpool, prev_gpool_se, prev_norm
+
+    # Step 1: Losslessly widen board_src (t0, net1, t2) to d20/s50/flags8/dur21/k108
+    t0_new = {k: v.clone() for k, v in b_t0_sd.items()}
+    n1_new = {k: v.clone() for k, v in b_n1_sd.items() if not (k.startswith("spell_enc.") or k.startswith("spell_film."))}
+    t2_new = {k: v.clone() for k, v in b_t2_sd.items()}
+
+    if old_d < target_d or old_ns < target_ns or old_fl < target_fl:
+        specs = US.build_spells_widen_specs(
+            c_trunk, hex_planes,
+            old_d_unit=old_d, new_d_unit=target_d,
+            old_n_scalars=old_ns, new_n_scalars=target_ns,
+            old_lv_slots=old_ls, new_lv_slots=target_ls,
+            old_flags_dim=old_fl, new_flags_dim=target_fl,
+            old_dur_feat_dim=None if old_ns < target_ns else int(b_lat.get("dur_feat_dim", L.DUR_FEAT_DIM)),
+            new_dur_feat_dim=target_dur,
+        )
+        t0_new["in_proj.weight"] = US.insert_multi_slices(t0_new["in_proj.weight"], 1, specs["t0.in_proj.weight"]["insertions"], use_seed=False)
+        n1_new["stem.0.weight"] = US.insert_multi_slices(n1_new["stem.0.weight"], 1, specs["net1.stem.0.weight"]["insertions"], use_seed=False)
+        t2_new["inp.0.weight"] = US.insert_multi_slices(t2_new["inp.0.weight"], 1, specs["t2.inp.0.weight"]["insertions"], use_seed=False)
+        t2_new["spawn_gather.stat_q.weight"] = US.insert_multi_slices(t2_new["spawn_gather.stat_q.weight"], 0, specs["t2.spawn_gather.stat_q.weight"]["insertions"], use_seed=False)
+        t2_new["spawn_gather.stat_b.weight"] = US.insert_multi_slices(t2_new["spawn_gather.stat_b.weight"], 1, specs["t2.spawn_gather.stat_b.weight"]["insertions"], use_seed=False)
+
+    # Function-preserving kid widening old_ls -> target_ls (0..old_ls verbatim, old_ls..108 zero-init)
+    t2_new, _ = L.widen_arb_t2_kid_sd(t2_new, target_ls)
+
+    # Step 2: Overlay spell heads from gen_spell_src_dir (keeping board trunk + Moves/Spawns 0..old_ls from board_src)
+    if "rdur_proj.weight" in g_n1_sd:
+        n1_new["rdur_proj.weight"] = g_n1_sd["rdur_proj.weight"].clone()
+    else:
+        n1_new["rdur_proj.weight"] = torch.zeros_like(net1.rdur_proj.weight)
+
+    for k, v in g_t2_sd.items():
+        if k.startswith(("spell_enc.", "spell_to_inp.", "spell_gather.", "rdur_to_inp.", "ndur_to_inp.")):
+            t2_new[k] = v.clone()
+    # Overlay spell kid slots [old_ls .. min(g_ls, 104)] from gen_spell_src_dir, leaving 104..108 strictly zero-init!
+    g_ls = int(g_t2_sd["kid.weight"].shape[0] // 2)
+    sp_hi = min(g_ls, L.LV_SLOTS_SPELLS_K104)
+    if old_ls < sp_hi:
+        t2_new["kid.weight"][old_ls:sp_hi] = g_t2_sd["kid.weight"][old_ls:sp_hi].clone()
+        t2_new["kid.weight"][target_ls + old_ls : target_ls + sp_hi] = g_t2_sd["kid.weight"][g_ls + old_ls : g_ls + sp_hi].clone()
+        t2_new["kid.bias"][old_ls:sp_hi] = g_t2_sd["kid.bias"][old_ls:sp_hi].clone()
+        t2_new["kid.bias"][target_ls + old_ls : target_ls + sp_hi] = g_t2_sd["kid.bias"][g_ls + old_ls : g_ls + sp_hi].clone()
+
+    # Exact function-preserving 4->5 transfer into world_spell_enc when world_rspell_channels == 5
+    if wch == L.SPELL_WORLD_CHANNELS:
+        w45 = L.widen_spell_encoder_sd_4_to_5(t2_new, src_prefix="spell_enc.", dst_prefix="world_spell_enc.")
+        t2_new.update(w45)
+
+    t0_net.load_state_dict(t0_new, strict=True)
+    net1.load_state_dict(n1_new, strict=True)
+    t2.load_state_dict(t2_new, strict=True)
+    gen_bundle.load_state_dict(g_gen_sd, strict=True)
+
+    meta_out = {
+        "arb_roster": True,
+        "t1_split_world": True,
+        "t1_split_global": True,
+        "generaling_enabled": True,
+        "b_max": B_MAX,
+        "film_dim": 2 * c_t2,
+        "ctx_dim": GEN_CTX_DIM,
+        "in_graph_post_film": True,
+        "lv_slots": target_ls,
+        "n_global_scalars": target_ns,
+        "per_side_necro": True,
+        "d_unit": target_d,
+        "d_unit_pad": L.d_unit_pad_for(target_d),
+        "dur_feat_dim": target_dur,
+        "flags_dim": target_fl,
+        "spells_enabled": True,
+        "adv_necro_sel": True,
+        "num_spells": L.NUM_SPELLS,
+        "world_rspell_channels": wch,
+        "k_pack_v2": bool(k_pack_v2),
+        "t1_node": not bool(pos_value),
+        "warm_start_seed": {
+            "board_src": board_src_dir,
+            "gen_spell_src": gen_spell_src_dir,
+            "old_board_schema": {"d_unit": old_d, "n_global_scalars": old_ns, "lv_slots": old_ls, "flags_dim": old_fl},
+            "gen_spell_lv_slots": g_ls,
+        },
+        "bn_stats_crc": int(L._bn_stats_crc(net1, t2, t0_net, gen_bundle)),
+    }
+
+    if export_onnx:
+        lat_json = export_split_global_checkpoint(
+            t0_net, trunk, t2, gen_bundle, out_dir,
+            pos_value=pos_value, meta_out=meta_out, fp16_io=fp16_io, k_pack_v2=k_pack_v2,
+        )
+    else:
+        os.makedirs(out_dir, exist_ok=True)
+        torch.save(t0_net.state_dict(), os.path.join(out_dir, "t0.pt"))
+        torch.save(net1.state_dict(), os.path.join(out_dir, "net.pt"))
+        torch.save(t2.state_dict(), os.path.join(out_dir, "t2.pt"))
+        torch.save(gen_bundle.state_dict(), os.path.join(out_dir, "gen.pt"))
+        with open(os.path.join(out_dir, "meta.json"), "w") as f:
+            json.dump(meta_out, f, indent=1)
+        lat_json = None
+
+    return {
+        "t0": t0_net,
+        "trunk": trunk,
+        "t2": t2,
+        "gen_bundle": gen_bundle,
+        "lattice_json": lat_json,
+        "meta": meta_out,
+    }

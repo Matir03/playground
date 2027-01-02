@@ -28,7 +28,9 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::env::var as env_var;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::mem::{align_of, needs_drop, replace, size_of, take, MaybeUninit};
-use std::ops::{Index, IndexMut, Range};
+use std::ops::{
+    BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Index, IndexMut, Not, Range,
+};
 use std::ptr::{
     copy, copy_nonoverlapping, drop_in_place, null_mut, slice_from_raw_parts_mut, NonNull,
 };
@@ -63,6 +65,7 @@ use crate::pcb::{
     pcb_feasible_cached_lookup, pcb_partial_witness_lazy_tier1, pcb_witness_completion_steps,
     PcbCtx, PcbFastAccept, PcbFastWitness, PcbFeasVerdict, PcbWitnessSteps, NUM_CAT3,
 };
+use crate::post_cat3::PORTAL_DONE_CHOICE;
 use crate::sat::{
     has_disp_spells, pure_sat_complete, spell_sat_complete, verify as sat_verify, Fix, SatResult,
 };
@@ -275,25 +278,266 @@ fn prof(i: usize, t0: crate::clock::Tick) {
 }
 
 /// Variables per turn the key can hold.
-/// Variables per turn (enemies, friendly units, spawn cells): 64 on 7x7; 128 for board10 (2026-11-10: random 10x10
-/// games reached 68), with a u128 mask.
+/// On 7x7 (`NUM_CELLS = 49`): `n_fm + pm_off + sbb <= 97 < 128`, so `MAX_VARS = 128`.
+/// On board10 (`NUM_CELLS = 100`): `n_fm + pm_off + sbb <= 216 < 255`, so `MAX_VARS = 256`
+/// (with `MAX_USABLE_VARS = 255` so no variable index collides with `u8::MAX` sentinels).
 #[cfg(not(feature = "board10"))]
-pub const MAX_VARS: usize = 64;
-#[cfg(feature = "board10")]
 pub const MAX_VARS: usize = 128;
-#[cfg(not(feature = "board10"))]
-pub type KMask = u64;
 #[cfg(feature = "board10")]
-pub type KMask = u128;
-const PER_WORD: usize = 10;
+pub const MAX_VARS: usize = 256;
 
-/// (2026-11-15) `1 << v` as a [`KMask`] by table (a variable 128-bit shift is a multi-instruction sequence on
-/// board10); `v & (MAX_VARS - 1)`, the shift amount release builds use.
+/// Maximum assignable variable index (`< u8::MAX` on `board10` so `u8::MAX` remains a safe
+/// sentinel in `NgGroup.p2`, `var_of`, and `canon_kid_key`).
+pub const MAX_USABLE_VARS: usize = if MAX_VARS > 255 { 255 } else { MAX_VARS };
+
+#[cfg(not(feature = "board10"))]
+const KM_WORDS: usize = 2;
+#[cfg(feature = "board10")]
+const KM_WORDS: usize = 4;
+const PER_WORD: usize = 8;
+
+/// Bitmask over `MAX_VARS` lattice variables (`128` bits on 7x7, `256` bits on `board10`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KMask(pub [u64; KM_WORDS]);
+
+impl KMask {
+    pub const ZERO: Self = Self([0u64; KM_WORDS]);
+    pub const ALL: Self = Self([u64::MAX; KM_WORDS]);
+    pub const BITS: u32 = MAX_VARS as u32;
+
+    #[inline]
+    pub const fn from_bit(v: usize) -> Self {
+        let mut w = [0u64; KM_WORDS];
+        let i = v & (MAX_VARS - 1);
+        w[i >> 6] = 1u64 << (i & 63);
+        Self(w)
+    }
+
+    #[inline]
+    pub const fn lo_mask(n: usize) -> Self {
+        if n >= MAX_VARS {
+            return Self::ALL;
+        }
+        let mut w = [0u64; KM_WORDS];
+        let full = n >> 6;
+        let rem = n & 63;
+        let mut i = 0;
+        while i < full {
+            w[i] = u64::MAX;
+            i += 1;
+        }
+        if rem != 0 {
+            w[full] = (1u64 << rem) - 1;
+        }
+        Self(w)
+    }
+
+    #[inline]
+    pub const fn is_zero(self) -> bool {
+        let mut acc = 0u64;
+        let mut i = 0;
+        while i < KM_WORDS {
+            acc |= self.0[i];
+            i += 1;
+        }
+        acc == 0
+    }
+
+    #[inline]
+    pub const fn is_nonzero(self) -> bool {
+        !self.is_zero()
+    }
+
+    #[inline]
+    pub const fn test(self, v: usize) -> bool {
+        let i = v & (MAX_VARS - 1);
+        ((self.0[i >> 6] >> (i & 63)) & 1) != 0
+    }
+
+    #[inline]
+    pub const fn count_ones(self) -> u32 {
+        let mut c = 0u32;
+        let mut i = 0;
+        while i < KM_WORDS {
+            c += self.0[i].count_ones();
+            i += 1;
+        }
+        c
+    }
+
+    #[inline]
+    pub const fn trailing_zeros(self) -> u32 {
+        let mut i = 0;
+        while i < KM_WORDS {
+            if self.0[i] != 0 {
+                return (i as u32) * 64 + self.0[i].trailing_zeros();
+            }
+            i += 1;
+        }
+        Self::BITS
+    }
+
+    #[inline]
+    pub const fn leading_zeros(self) -> u32 {
+        let mut i = KM_WORDS;
+        while i > 0 {
+            i -= 1;
+            if self.0[i] != 0 {
+                return ((KM_WORDS - 1 - i) as u32) * 64 + self.0[i].leading_zeros();
+            }
+        }
+        Self::BITS
+    }
+
+    /// Clear the lowest set bit (`m & (m - 1)`).
+    #[inline]
+    pub const fn clear_lsb(mut self) -> Self {
+        let mut i = 0;
+        while i < KM_WORDS {
+            if self.0[i] != 0 {
+                self.0[i] &= self.0[i] - 1;
+                break;
+            }
+            i += 1;
+        }
+        self
+    }
+
+    /// True iff `self` has exactly one set bit.
+    #[inline]
+    pub const fn is_power_of_two(self) -> bool {
+        self.is_nonzero() && self.clear_lsb().is_zero()
+    }
+
+    /// Low 64 bits (for fast hash mixing).
+    #[inline]
+    pub const fn lo64(self) -> u64 {
+        self.0[0]
+    }
+
+    /// Low 128 bits (`Key.mask`).
+    #[inline]
+    pub const fn lo128(self) -> u128 {
+        (self.0[0] as u128) | ((self.0[1] as u128) << 64)
+    }
+
+    /// High 128 bits (`Key.mask_hi` on `board10`).
+    #[cfg(feature = "board10")]
+    #[inline]
+    pub const fn hi128(self) -> u128 {
+        (self.0[2] as u128) | ((self.0[3] as u128) << 64)
+    }
+
+    /// Construct from `(lo128, hi128)` on `board10`.
+    #[cfg(feature = "board10")]
+    #[inline]
+    pub const fn from_u128_pair(lo: u128, hi: u128) -> Self {
+        Self([lo as u64, (lo >> 64) as u64, hi as u64, (hi >> 64) as u64])
+    }
+
+    /// Construct from `lo128` on 7x7.
+    #[cfg(not(feature = "board10"))]
+    #[inline]
+    pub const fn from_u128(lo: u128) -> Self {
+        Self([lo as u64, (lo >> 64) as u64])
+    }
+}
+
+impl BitAnd for KMask {
+    type Output = Self;
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self {
+        let mut w = [0u64; KM_WORDS];
+        let mut i = 0;
+        while i < KM_WORDS {
+            w[i] = self.0[i] & rhs.0[i];
+            i += 1;
+        }
+        Self(w)
+    }
+}
+
+impl BitAndAssign for KMask {
+    #[inline]
+    fn bitand_assign(&mut self, rhs: Self) {
+        let mut i = 0;
+        while i < KM_WORDS {
+            self.0[i] &= rhs.0[i];
+            i += 1;
+        }
+    }
+}
+
+impl BitOr for KMask {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        let mut w = [0u64; KM_WORDS];
+        let mut i = 0;
+        while i < KM_WORDS {
+            w[i] = self.0[i] | rhs.0[i];
+            i += 1;
+        }
+        Self(w)
+    }
+}
+
+impl BitOrAssign for KMask {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        let mut i = 0;
+        while i < KM_WORDS {
+            self.0[i] |= rhs.0[i];
+            i += 1;
+        }
+    }
+}
+
+impl BitXor for KMask {
+    type Output = Self;
+    #[inline]
+    fn bitxor(self, rhs: Self) -> Self {
+        let mut w = [0u64; KM_WORDS];
+        let mut i = 0;
+        while i < KM_WORDS {
+            w[i] = self.0[i] ^ rhs.0[i];
+            i += 1;
+        }
+        Self(w)
+    }
+}
+
+impl BitXorAssign for KMask {
+    #[inline]
+    fn bitxor_assign(&mut self, rhs: Self) {
+        let mut i = 0;
+        while i < KM_WORDS {
+            self.0[i] ^= rhs.0[i];
+            i += 1;
+        }
+    }
+}
+
+impl Not for KMask {
+    type Output = Self;
+    #[inline]
+    fn not(self) -> Self {
+        let mut w = [0u64; KM_WORDS];
+        let mut i = 0;
+        while i < KM_WORDS {
+            w[i] = !self.0[i];
+            i += 1;
+        }
+        Self(w)
+    }
+}
+
+/// `1 << v` as a [`KMask`] by table; `v & (MAX_VARS - 1)`.
 static KBITS: [KMask; MAX_VARS] = {
-    let mut t = [0 as KMask; MAX_VARS];
+    let mut t = [KMask::ZERO; MAX_VARS];
     let mut i = 0;
     while i < MAX_VARS {
-        t[i] = (1 as KMask) << i;
+        t[i] = KMask::from_bit(i);
         i += 1;
     }
     t
@@ -304,41 +548,43 @@ fn kbit(v: u8) -> KMask {
     KBITS[v as usize & (MAX_VARS - 1)]
 }
 
-/// (2026-11-15) The variables of a [`KMask`], ascending, by 64-bit halves (u128 trailing_zeros and `m &= m - 1` are
-/// multi-instruction sequences).
+/// The variables of a [`KMask`], ascending, by 64-bit words.
 #[derive(Clone, Copy)]
-struct KBits(u64, u64);
+struct KBits {
+    words: [u64; KM_WORDS],
+    idx: usize,
+}
 
 impl Iterator for KBits {
     type Item = usize;
     #[inline]
     fn next(&mut self) -> Option<usize> {
-        if self.0 != 0 {
-            let v = self.0.trailing_zeros() as usize;
-            self.0 &= self.0 - 1;
-            Some(v)
-        } else if self.1 != 0 {
-            let v = self.1.trailing_zeros() as usize;
-            self.1 &= self.1 - 1;
-            Some(64 + v)
-        } else {
-            None
+        while self.idx < KM_WORDS {
+            let w = self.words[self.idx];
+            if w != 0 {
+                let b = w.trailing_zeros() as usize;
+                self.words[self.idx] = w & (w - 1);
+                return Some((self.idx << 6) + b);
+            }
+            self.idx += 1;
         }
+        None
     }
 }
 
 #[inline]
 fn kbits(m: KMask) -> KBits {
-    #[allow(clippy::unnecessary_cast)]
-    let m = m as u128;
-    KBits(m as u64, (m >> 64) as u64)
+    KBits {
+        words: m.0,
+        idx: 0,
+    }
 }
-/// Per variable: its key word and bit shift.
+/// Per variable: its key word and bit shift (8 bits per variable).
 const FIELD_AT: [(u8, u8); MAX_VARS] = {
     let mut t = [(0u8, 0u8); MAX_VARS];
     let mut v = 0;
     while v < MAX_VARS {
-        t[v] = ((v / PER_WORD) as u8, (6 * (v % PER_WORD)) as u8);
+        t[v] = ((v / PER_WORD) as u8, (8 * (v % PER_WORD)) as u8);
         v += 1;
     }
     t
@@ -346,20 +592,58 @@ const FIELD_AT: [(u8, u8); MAX_VARS] = {
 const WORDS: usize = MAX_VARS.div_ceil(PER_WORD);
 pub const NONE: u32 = u32::MAX;
 
-/// A node's commitments: one bit per decided variable and its choice in a
-/// 6-bit field. Variables are numbered per turn: the non-necromancer enemies
-/// (sorted by cell), then the friendly units, then the spawn cells (sorted
-/// by cell; only ever compared between nodes whose fates and moves agree).
+/// A node's commitments: one bit per decided variable and its choice in an
+/// 8-bit field. Variables are numbered per turn: the non-necromancer enemies
+/// (sorted by cell), then the friendly units, then post-move / spawn cells
+/// (sorted by cell; only ever compared between nodes whose fates and moves agree).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Key {
-    pub mask: KMask,
+    /// Low 128 variable commitment bits (`v in 0..128`).
+    pub mask: u128,
+    /// High 128 variable commitment bits (`v in 128..256`) on `board10`.
+    #[cfg(feature = "board10")]
+    pub mask_hi: u128,
     pub packed: [u64; WORDS],
 }
 
 impl Key {
+    /// Full [`KMask`] over all `MAX_VARS` variables.
+    #[inline]
+    pub fn kmask(&self) -> KMask {
+        #[cfg(feature = "board10")]
+        {
+            KMask::from_u128_pair(self.mask, self.mask_hi)
+        }
+        #[cfg(not(feature = "board10"))]
+        {
+            KMask::from_u128(self.mask)
+        }
+    }
+
+    /// Overwrite the full variable mask from `m`.
+    #[inline]
+    pub fn set_kmask(&mut self, m: KMask) {
+        self.mask = m.lo128();
+        #[cfg(feature = "board10")]
+        {
+            self.mask_hi = m.hi128();
+        }
+    }
+
+    /// True iff variable `v` is decided in this key.
+    #[inline]
+    pub fn has(&self, v: usize) -> bool {
+        self.kmask().test(v)
+    }
+
     /// A 64-bit mix of the key (wyhash-style multiply-folds).
     pub(crate) fn hash64(&self) -> u64 {
-        let mut h = (self.mask as u64 ^ (self.mask >> 32 >> 32) as u64) ^ 0x9e37_79b9_7f4a_7c15;
+        let km = self.kmask();
+        let mut h = 0x9e37_79b9_7f4a_7c15u64;
+        for &mw in &km.0 {
+            let m = u128::from(h ^ mw) * 0xa076_1d64_78bd_642f;
+            h = (m as u64) ^ ((m >> 64) as u64);
+        }
         for &w in &self.packed {
             let m = u128::from(h ^ w) * 0xa076_1d64_78bd_642f;
             h = (m as u64) ^ ((m >> 64) as u64);
@@ -407,7 +691,7 @@ impl PcbNodeKey {
         match kind {
             Kind::Sink => {
                 let done = st.done();
-                if done.spells.pcb_mode == 0 {
+                if done.spells.pcb_mode != 1 {
                     return None;
                 }
                 let necro_move = if start_necro_orig != NO_CELL {
@@ -573,6 +857,7 @@ fn joint_taken_state_key(st: &StepState, ply_dedup: bool) -> Option<u128> {
         Stage::PostCombatBoard => 1u8,
         Stage::EndDurations => 2u8,
         Stage::CardSettlement => 3u8,
+        Stage::PostPortal => 4u8,
         _ => return None,
     };
     if st.combat_pareto().is_some() || st.pcb_pareto().is_some() {
@@ -1334,7 +1619,7 @@ fn proven_moves_will_finish_nogood(
     if st.stage != Stage::Moves || !st.invalid {
         return None;
     }
-    if n_f > 0 && (key.mask & kmask_lo(n_f)) != kmask_lo(n_f) {
+    if n_f > 0 && (key.kmask() & kmask_lo(n_f)) != kmask_lo(n_f) {
         return None;
     }
     let for_pcb = st.use_pcb();
@@ -1345,13 +1630,13 @@ fn proven_moves_will_finish_nogood(
         }
         for f in cells(cm) {
             let v = var_of[f as usize] as usize;
-            if v < n_f || v >= n_fm || (key.mask & kbit(v as u8)) == 0 {
+            if v < n_f || v >= n_fm || !key.has(v) {
                 return None;
             }
         }
         cm
     } else {
-        if st.idx < st.friends.len() || (key.mask & kmask_lo(n_fm)) != kmask_lo(n_fm) {
+        if st.idx < st.friends.len() || (key.kmask() & kmask_lo(n_fm)) != kmask_lo(n_fm) {
             return None;
         }
         st.base.side_bb(0)
@@ -1470,12 +1755,12 @@ pub(crate) fn project_nogood_key_from_fixes(
             }
             Fix::NotMove { .. } | Fix::NotFate { .. } => return None,
         };
-        if (key.mask & kbit(v as u8)) == 0 || key.get(v) != val {
+        if !key.has(v) || key.get(v) != val {
             return None;
         }
         proj = proj.with(v, val);
     }
-    if proj.mask == 0 {
+    if proj.kmask().is_zero() {
         None
     } else {
         Some(proj)
@@ -1645,7 +1930,9 @@ impl CsNodeKey {
                 if matches!(
                     st.stage,
                     Stage::PostCombatBoard
+                        | Stage::PostMoves
                         | Stage::Spawns
+                        | Stage::PostPortal
                         | Stage::EndDurations
                         | Stage::CardSettlement
                 ) =>
@@ -1792,10 +2079,15 @@ fn cs_kid_matches_key(
     }
 }
 
-/// Canonical DAG deduplication & ancestor-subset key for `Stage::EndDurations`,
+/// Canonical DAG deduplication & ancestor-subset key for `Stage::PostPortal`, `Stage::EndDurations`,
 /// `Stage::CardSettlement`, and `Kind::Sink` nodes under `spells_enabled` (`W3` + `M7` + `#1617 M9` + `#1621 M4/M6` + `#1618 M5`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SpellNodeKey {
+    /// Committed `Stage::PostPortal` swaps (`0..=2`), sorted canonical `(min, max)`.
+    pub portals: [EnemyDisp; 2],
+    pub n_portals: u8,
+    /// `0` while in `Stage::PostPortal`; `1` in `EndDurations`/`CardSettlement`/`Sink`.
+    pub portal_done: u8,
     pub durs: [DurCast; MAX_DUR_CASTS],
     pub n_durs: u8,
     pub end_terrain_ops: [TerrainOp; MAX_END_TERRAIN_OPS],
@@ -1886,10 +2178,26 @@ impl SpellNodeKey {
                 sp.repeat_spent,
             ]
         };
+        let make_portals = |sp: &SpellTurnSpec| -> ([EnemyDisp; 2], u8) {
+            let mut ps = [EnemyDisp::EMPTY; 2];
+            let n = (sp.n_portals as usize).min(2);
+            for i in 0..n {
+                let p = sp.portals[i];
+                ps[i] = EnemyDisp {
+                    src: p.src.min(p.dst),
+                    dst: p.src.max(p.dst),
+                };
+            }
+            if n == 2 && (ps[1].src, ps[1].dst) < (ps[0].src, ps[0].dst) {
+                ps.swap(0, 1);
+            }
+            (ps, n as u8)
+        };
         match kind {
             Kind::Sink => {
                 let mut sp = st.done().spells;
                 sp.canonicalize();
+                let (portals, n_portals) = make_portals(&sp);
                 let (end_terrain_ops, n_end_terrain) = canonical_end_terrain_ops(&sp);
                 let sink_offer_alive = if sp.pick_offer >= 1 {
                     offer_slot_bit(sp.pick_offer - 1)
@@ -1897,6 +2205,9 @@ impl SpellNodeKey {
                     st.offer_alive
                 };
                 Some(Self {
+                    portals,
+                    n_portals,
+                    portal_done: 1,
                     durs: sp.durs,
                     n_durs: sp.n_durs,
                     end_terrain_ops,
@@ -1917,12 +2228,44 @@ impl SpellNodeKey {
                     is_sink: 1,
                 })
             }
+            Kind::Inner if st.stage == Stage::PostPortal => {
+                let mut sp = st.spec.spells;
+                sp.canonicalize();
+                let (portals, n_portals) = make_portals(&sp);
+                Some(Self {
+                    portals,
+                    n_portals,
+                    portal_done: 0,
+                    durs: [DurCast::default(); MAX_DUR_CASTS],
+                    n_durs: 0,
+                    end_terrain_ops: [TerrainOp::EMPTY; MAX_END_TERRAIN_OPS],
+                    n_end_terrain: 0,
+                    durs_done: 0,
+                    combat_alt: make_combat_alt(&sp),
+                    cat2a_alt: [0; 5],
+                    terr_alt: [0; 5],
+                    pcb_alt_committed: sp.pcb_cards,
+                    pcb_alt_done: 0,
+                    well_state: 0,
+                    discards: [0; MAX_VOLUNTARY_DISCARDS],
+                    n_discards: 0,
+                    debt_done: 0,
+                    settle_random: 0,
+                    offer_pick: 0,
+                    offer_alive: st.offer_alive,
+                    is_sink: 0,
+                })
+            }
             Kind::Inner if st.stage == Stage::EndDurations => {
                 let mut sp = st.spec.spells;
                 sp.canonicalize();
+                let (portals, n_portals) = make_portals(&sp);
                 let (end_terrain_ops, n_end_terrain) = canonical_end_terrain_ops(&sp);
                 let has_alt = st.has_any_s0_alt();
                 Some(Self {
+                    portals,
+                    n_portals,
+                    portal_done: 1,
                     durs: sp.durs,
                     n_durs: sp.n_durs,
                     end_terrain_ops,
@@ -1946,6 +2289,7 @@ impl SpellNodeKey {
             Kind::Inner if st.stage == Stage::CardSettlement => {
                 let mut sp = st.spec.spells;
                 sp.canonicalize();
+                let (portals, n_portals) = make_portals(&sp);
                 let (end_terrain_ops, n_end_terrain) = canonical_end_terrain_ops(&sp);
                 let pcb_alt_done = u8::from(st.spell_phase >= SPELL_PHASE_S1_WELL);
                 let terr_alt = if pcb_alt_done == 0 {
@@ -1968,6 +2312,9 @@ impl SpellNodeKey {
                     0
                 };
                 Some(Self {
+                    portals,
+                    n_portals,
+                    portal_done: 1,
                     durs: sp.durs,
                     n_durs: sp.n_durs,
                     end_terrain_ops,
@@ -1990,6 +2337,11 @@ impl SpellNodeKey {
             }
             _ => None,
         }
+    }
+
+    #[inline]
+    pub fn portals_slice(&self) -> &[EnemyDisp] {
+        &self.portals[..(self.n_portals as usize).min(2)]
     }
 
     #[inline]
@@ -2033,6 +2385,17 @@ impl SpellNodeKey {
             self.is_sink,
         ]);
         mix(&mut h, hdr);
+        let pr_w = u64::from_le_bytes([
+            self.portals[0].src,
+            self.portals[0].dst,
+            self.portals[1].src,
+            self.portals[1].dst,
+            self.n_portals,
+            self.portal_done,
+            0,
+            0,
+        ]);
+        mix(&mut h, pr_w);
         let pcb_w = u64::from_le_bytes([
             self.pcb_alt_committed[0],
             self.pcb_alt_committed[1],
@@ -2106,6 +2469,15 @@ impl SpellNodeKey {
             return self == desc;
         }
         if (desc.offer_alive & !self.offer_alive) != 0 {
+            return false;
+        }
+        if self.portal_done == 0 {
+            return self
+                .portals_slice()
+                .iter()
+                .all(|p| desc.portals_slice().contains(p));
+        }
+        if desc.portal_done == 0 || desc.portals_slice() != self.portals_slice() {
             return false;
         }
         if self.durs_done == 0 {
@@ -2416,6 +2788,20 @@ fn spell_kid_matches_key(
     desc: &SpellNodeKey,
 ) -> bool {
     match stage {
+        Stage::PostPortal => {
+            if !p_sk.is_ancestor_of(desc) {
+                return false;
+            }
+            if choice == PORTAL_DONE_CHOICE {
+                desc.portal_done != 0 && desc.portals_slice() == p_sk.portals_slice()
+            } else {
+                let pr = EnemyDisp {
+                    src: cell.min(choice),
+                    dst: cell.max(choice),
+                };
+                !p_sk.portals_slice().contains(&pr) && desc.portals_slice().contains(&pr)
+            }
+        }
         Stage::EndDurations => {
             if !p_sk.is_ancestor_of(desc) {
                 return false;
@@ -2649,11 +3035,13 @@ fn stage_discriminant(stage: Stage) -> u8 {
         Stage::Fates => 1,
         Stage::Moves => 2,
         Stage::CombatSpells => 3,
-        Stage::Spawns => 4,
-        Stage::PostCombatBoard => 5,
-        Stage::EndDurations => 6,
-        Stage::CardSettlement => 7,
-        Stage::Terminal => 8,
+        Stage::PostMoves => 4,
+        Stage::Spawns => 5,
+        Stage::PostCombatBoard => 6,
+        Stage::PostPortal => 7,
+        Stage::EndDurations => 8,
+        Stage::CardSettlement => 9,
+        Stage::Terminal => 10,
     }
 }
 
@@ -3116,7 +3504,7 @@ struct NgGroup {
     p2: u8,
     by1: Vec<(u16, u32)>,
     by2: Vec<(u16, u32)>,
-    /// (2026-11-16) by both pivots' choices (`c1 * 64 + c2`), indices ascending per key: a node deciding both reads
+    /// (2026-11-16) by both pivots' choices (`c1 * 256 + c2`), indices ascending per key: a node deciding both reads
     /// only the nogoods agreeing on both (the same ones, in the same order, that agree there in `by1`'s run)
     by12: Vec<(u16, u32)>,
 }
@@ -3124,8 +3512,12 @@ struct NgGroup {
 impl NgGroup {
     fn new(mask: KMask) -> Self {
         let p1 = mask.trailing_zeros() as u8;
-        let rest = mask & (mask - 1);
-        let p2 = if rest == 0 { u8::MAX } else { rest.trailing_zeros() as u8 };
+        let rest = mask.clear_lsb();
+        let p2 = if rest.is_zero() {
+            u8::MAX
+        } else {
+            rest.trailing_zeros() as u8
+        };
         NgGroup { mask, p1, p2, by1: Vec::new(), by2: Vec::new(), by12: Vec::new() }
     }
 
@@ -3162,7 +3554,7 @@ impl NgGroup {
         if self.p2 != u8::MAX {
             let c2 = u16::from(g.get(self.p2 as usize));
             rekey_run(&mut self.by2, c2);
-            rekey_run(&mut self.by12, c1 * 64 + c2);
+            rekey_run(&mut self.by12, c1 * 256 + c2);
         }
     }
 
@@ -3188,10 +3580,11 @@ impl NgGroup {
 
     /// Candidate nogoods in a strict-superset group whose committed variables may agree with `g`.
     fn run_for_subset(&self, g: &Key) -> &[(u16, u32)] {
-        let has_p1 = (g.mask >> self.p1) & 1 != 0;
-        let has_p2 = self.p2 != u8::MAX && (g.mask >> self.p2) & 1 != 0;
+        let gm = g.kmask();
+        let has_p1 = gm.test(self.p1 as usize);
+        let has_p2 = self.p2 != u8::MAX && gm.test(self.p2 as usize);
         if has_p1 && has_p2 {
-            let c = u16::from(g.get(self.p1 as usize)) * 64 + u16::from(g.get(self.p2 as usize));
+            let c = u16::from(g.get(self.p1 as usize)) * 256 + u16::from(g.get(self.p2 as usize));
             Self::find_run(&self.by12, c)
         } else if has_p1 {
             let c = u16::from(g.get(self.p1 as usize));
@@ -3207,11 +3600,12 @@ impl NgGroup {
     /// The nogoods agreeing with `xk` at a pivot `xk` decides (all of them when the mask's one variable is the
     /// undecided one).
     fn run(&self, xk: &Key) -> &[(u16, u32)] {
-        if self.p2 != u8::MAX && xk.mask >> self.p1 & 1 != 0 && xk.mask >> self.p2 & 1 != 0 {
-            let c = u16::from(xk.get(self.p1 as usize)) * 64 + u16::from(xk.get(self.p2 as usize));
+        let xm = xk.kmask();
+        if self.p2 != u8::MAX && xm.test(self.p1 as usize) && xm.test(self.p2 as usize) {
+            let c = u16::from(xk.get(self.p1 as usize)) * 256 + u16::from(xk.get(self.p2 as usize));
             return Self::find_run(&self.by12, c);
         }
-        let p = if xk.mask >> self.p1 & 1 != 0 {
+        let p = if xm.test(self.p1 as usize) {
             self.p1
         } else if self.p2 == u8::MAX {
             return &self.by1;
@@ -3224,18 +3618,18 @@ impl NgGroup {
     }
 }
 
-/// For each 10-bit group of a variable mask, the 6-bit fields it covers.
-const FIELD: [u64; 1024] = build_field();
+/// For each 8-bit group of a variable mask, the 8-bit fields it covers.
+const FIELD: [u64; 256] = build_field();
 
-const fn build_field() -> [u64; 1024] {
-    let mut t = [0u64; 1024];
+const fn build_field() -> [u64; 256] {
+    let mut t = [0u64; 256];
     let mut m = 0;
-    while m < 1024 {
+    while m < 256 {
         let mut f = 0u64;
         let mut i = 0;
         while i < PER_WORD {
             if (m >> i) & 1 == 1 {
-                f |= 63 << (6 * i);
+                f |= 0xFF << (8 * i);
             }
             i += 1;
         }
@@ -3250,14 +3644,14 @@ impl Key {
     pub fn get(&self, v: usize) -> u8 {
         // (2026-11-15) word and shift from a table (the division by PER_WORD was on the stats' hottest path)
         let (w, sh) = FIELD_AT[v];
-        ((self.packed[w as usize] >> sh) & 63) as u8
+        ((self.packed[w as usize] >> sh) & 0xFF) as u8
     }
 
     #[inline]
     pub fn with(mut self, v: usize, c: u8) -> Key {
-        debug_assert!(v < MAX_VARS && c < 64 && self.mask & KBITS[v] == 0);
+        debug_assert!(v < MAX_VARS && !self.has(v));
         let (w, sh) = FIELD_AT[v];
-        self.mask |= KBITS[v];
+        self.set_kmask(self.kmask() | KBITS[v]);
         self.packed[w as usize] |= u64::from(c) << sh;
         self
     }
@@ -3265,49 +3659,36 @@ impl Key {
     /// Some variable decided in both, differently.
     #[inline]
     pub fn conflicts(&self, o: &Key) -> bool {
-        let common = self.mask & o.mask;
-        if common == 0 {
+        let common = self.kmask() & o.kmask();
+        if common.is_zero() {
             return false;
         }
-        #[cfg(feature = "board10")]
-        if (common >> 64) == 0 {
-            let mut m = common as u64;
-            let mut i = 0;
+        for k in 0..KM_WORDS {
+            let mut m = common.0[k];
+            let mut i = k << 3;
             while m != 0 {
-                let chunk = (m & 1023) as usize;
+                let chunk = (m & 255) as usize;
                 if chunk != 0 && (self.packed[i] ^ o.packed[i]) & FIELD[chunk] != 0 {
                     return true;
                 }
                 m >>= PER_WORD;
                 i += 1;
             }
-            return false;
-        }
-        // Words past the last common variable have nothing to compare.
-        let mut common = common;
-        let mut i = 0;
-        while common != 0 {
-            let chunk = (common & 1023) as usize;
-            if chunk != 0 && (self.packed[i] ^ o.packed[i]) & FIELD[chunk] != 0 {
-                return true;
-            }
-            common >>= PER_WORD;
-            i += 1;
         }
         false
     }
 
     /// Every commitment of `o` is one of ours.
     pub fn includes(&self, o: &Key) -> bool {
-        o.mask & !self.mask == 0 && !self.conflicts(o)
+        (o.kmask() & !self.kmask()).is_zero() && !self.conflicts(o)
     }
 
     /// With variable `v` undecided.
     #[inline]
     pub fn without(mut self, v: usize) -> Key {
         let (w, sh) = FIELD_AT[v];
-        self.mask &= !KBITS[v];
-        self.packed[w as usize] &= !(63 << sh);
+        self.set_kmask(self.kmask() & !KBITS[v]);
+        self.packed[w as usize] &= !(0xFFu64 << sh);
         self
     }
 
@@ -3315,8 +3696,9 @@ impl Key {
     #[inline]
     pub fn set(mut self, v: usize, c: u8) -> Key {
         let (w, sh) = FIELD_AT[v];
-        self.mask |= KBITS[v];
-        self.packed[w as usize] = (self.packed[w as usize] & !(63 << sh)) | (u64::from(c) << sh);
+        self.set_kmask(self.kmask() | KBITS[v]);
+        self.packed[w as usize] =
+            (self.packed[w as usize] & !(0xFFu64 << sh)) | (u64::from(c) << sh);
         self
     }
 
@@ -3324,14 +3706,19 @@ impl Key {
     #[inline]
     fn prefix(&self, n: usize) -> Key {
         let mut out = Key::default();
-        let keep: KMask = if n >= MAX_VARS { !0 } else { KBITS[n] - 1 };
-        let mut m = self.mask & keep;
-        out.mask = m;
-        let mut i = 0;
-        while m != 0 {
-            out.packed[i] = self.packed[i] & FIELD[(m & 1023) as usize];
-            m >>= PER_WORD;
-            i += 1;
+        let m = self.kmask() & kmask_lo(n);
+        out.set_kmask(m);
+        for k in 0..KM_WORDS {
+            let mut wmask = m.0[k];
+            let mut i = k << 3;
+            while wmask != 0 {
+                let chunk = (wmask & 255) as usize;
+                if chunk != 0 {
+                    out.packed[i] = self.packed[i] & FIELD[chunk];
+                }
+                wmask >>= PER_WORD;
+                i += 1;
+            }
         }
         out
     }
@@ -4311,7 +4698,7 @@ impl LNode {
             tpos: NONE,
             scache_idx: NONE,
             kids: ArenaVec::new(),
-            kvars: 0,
+            kvars: KMask::ZERO,
             wit_tbl: null_mut(),
             kid_n: 0,
             kid_w: 0.0,
@@ -4353,7 +4740,7 @@ impl LNode {
             tpos: NONE,
             scache_idx: NONE,
             kids: ArenaVec::new(),
-            kvars: 0,
+            kvars: KMask::ZERO,
             wit_tbl: null_mut(),
             kid_n: 0,
             kid_w: 0.0,
@@ -5044,28 +5431,36 @@ fn stats_reset_zeroed(st: &mut Stats, nk: usize, quick: bool) {
     }
 }
 
-/// Build the per-word 6-bit field masks of `mask` and return `(pf, lo, nw)` where `lo..nw` is the
+/// Build the per-word 8-bit field masks of `mask` and return `(pf, lo, nw)` where `lo..nw` is the
 /// minimal contiguous word range covering all set bits of `mask` (`lo == nw` iff `mask == 0`).
 /// Slicing `&pf[lo..nw]` alongside `&packed[lo..nw]` avoids bounds checks and lets callers iterate
 /// in reverse (`nw - 1` down to `lo`) so conflicts in deeper stages (Spawns/Moves) reject first.
 #[inline]
-fn key_fields(mut mask: KMask) -> ([u64; WORDS], usize, usize) {
+fn key_fields(mask: KMask) -> ([u64; WORDS], usize, usize) {
     let mut pf = [0u64; WORDS];
-    if mask == 0 {
+    if mask.is_zero() {
         return (pf, 0, 0);
     }
     let mut nw = 0usize;
     let mut lo = WORDS;
-    while mask != 0 {
-        let chunk = (mask & 1023) as usize;
-        if chunk != 0 {
-            if lo == WORDS {
-                lo = nw;
-            }
-            pf[nw] = FIELD[chunk];
+    for k in 0..KM_WORDS {
+        let mut m = mask.0[k];
+        if m == 0 {
+            continue;
         }
-        mask >>= PER_WORD;
-        nw += 1;
+        let mut w = k << 3;
+        while m != 0 {
+            let chunk = (m & 255) as usize;
+            if chunk != 0 {
+                if lo == WORDS {
+                    lo = w;
+                }
+                pf[w] = FIELD[chunk];
+                nw = w + 1;
+            }
+            m >>= PER_WORD;
+            w += 1;
+        }
     }
     (pf, lo, nw)
 }
@@ -5073,18 +5468,24 @@ fn key_fields(mut mask: KMask) -> ([u64; WORDS], usize, usize) {
 /// Compact non-zero `(word_idx, field_mask, p_word)` entries of `mask` in reverse word order
 /// (Spawns -> Moves -> Fates) so deeper-stage conflicts reject immediately without touching empty words.
 #[inline]
-fn key_fields_nz(mut mask: KMask, packed: &[u64; WORDS]) -> ([(u8, u64, u64); WORDS], usize) {
+fn key_fields_nz(mask: KMask, packed: &[u64; WORDS]) -> ([(u8, u64, u64); WORDS], usize) {
     let mut out = [(0u8, 0u64, 0u64); WORDS];
     let mut n = 0usize;
-    let mut w = 0usize;
-    while mask != 0 {
-        let chunk = (mask & 1023) as usize;
-        if chunk != 0 {
-            out[n] = (w as u8, FIELD[chunk], packed[w]);
-            n += 1;
+    for k in 0..KM_WORDS {
+        let mut m = mask.0[k];
+        if m == 0 {
+            continue;
         }
-        mask >>= PER_WORD;
-        w += 1;
+        let mut w = k << 3;
+        while m != 0 {
+            let chunk = (m & 255) as usize;
+            if chunk != 0 {
+                out[n] = (w as u8, FIELD[chunk], packed[w]);
+                n += 1;
+            }
+            m >>= PER_WORD;
+            w += 1;
+        }
     }
     out[..n].reverse();
     (out, n)
@@ -5097,7 +5498,7 @@ fn key_fields_nz_without(
     v: usize,
 ) -> ([(u8, u64, u64); WORDS], usize) {
     let (mw, msh) = FIELD_AT[v];
-    let mfield = 63u64 << msh;
+    let mfield = 0xFFu64 << msh;
     let mut out = [(0u8, 0u64, 0u64); WORDS];
     let mut n = 0usize;
     for &(w, f, pw) in pf_nz {
@@ -5123,7 +5524,7 @@ fn packed_conflicts(pf_nz: &[(u8, u64, u64)], xp: &[u64; WORDS]) -> bool {
 #[inline]
 fn packed_conflicts_without(pf_nz: &[(u8, u64, u64)], xp: &[u64; WORDS], mv: usize) -> bool {
     let (mw, msh) = FIELD_AT[mv];
-    let mfield = 63u64 << msh;
+    let mfield = 0xFFu64 << msh;
     for &(w, f, pw) in pf_nz {
         let f2 = if w == mw { f & !mfield } else { f };
         if (pw ^ xp[w as usize]) & f2 != 0 {
@@ -5136,7 +5537,7 @@ fn packed_conflicts_without(pf_nz: &[(u8, u64, u64)], xp: &[u64; WORDS], mv: usi
 #[inline]
 fn packed_get(packed: &[u64; WORDS], v: usize) -> u8 {
     let (w, sh) = FIELD_AT[v];
-    ((packed[w as usize] >> sh) & 63) as u8
+    ((packed[w as usize] >> sh) & 0xFF) as u8
 }
 
 #[inline]
@@ -5146,13 +5547,13 @@ fn canon_kid_slot_packed(
     slot: &[u16; SLOTS],
     stop_slot: u16,
 ) -> Option<u16> {
-    if raw_extra == 0 {
+    if raw_extra.is_zero() {
         return None;
     }
     for v in kbits(raw_extra) {
         let c = packed_get(xp, v) as usize;
         if c != 0 {
-            let s = slot[(v * 64 + c) & (SLOTS - 1)];
+            let s = slot[(v * 256 + c) & (SLOTS - 1)];
             return (s != u16::MAX).then_some(s);
         }
     }
@@ -6134,13 +6535,14 @@ pub struct Lattice {
     wit0: TurnSpec,
     /// Known witnesses (keys over every fate and move variable) and their
     /// hashes, to keep them distinct.
-    /// Packed: each key's mask, then its first `pool_words` words (the
-    /// fate and move variables'; the rest are zero).
-    pool: Vec<KMask>,
+    /// Split SoA: one `KMask` per row in `pool_masks`, and its first `pool_words`
+    /// packed `u64` words in `pool_packed` (fate and move variables only).
+    pool_masks: Vec<KMask>,
+    pool_packed: Vec<u64>,
     pool_words: usize,
     /// (2026-11-15) Key::hash64 values under the pass-through hasher (was SipHash twice: the key, then the u64).
     pool_seen: std::collections::HashSet<u64, std::hash::BuildHasherDefault<Prehashed>>,
-    /// Pool rows by commitment, `var << 6 | choice` -> ascending row indices in `self.arena`
+    /// Pool rows by commitment, `var * 256 + choice` -> ascending row indices in `self.arena`
     /// (`pool_including` scans only the rows sharing the node's rarest commitment; zero per-key heap frees).
     pool_post: HashMap<u16, ArenaVec<u32>, FxBuild>,
     /// Known infeasible commitment sets: every node including one is dead.
@@ -6742,12 +7144,12 @@ struct Delta {
 
 const _: () = assert!(size_of::<Delta>() == 12);
 
-/// `c % 3` lookup table for 6-bit choice codes `0..64` (keeps fate choices `0, 1, 2` exact;
+/// `c % 3` lookup table for 8-bit choice codes `0..256` (keeps fate choices `0, 1, 2` exact;
 /// folds move/spawn choices into `0, 1, 2` so `3` stays reserved for "undecided").
-const MOD3: [u8; 64] = {
-    let mut t = [0u8; 64];
+const MOD3: [u8; 256] = {
+    let mut t = [0u8; 256];
     let mut i = 0;
-    while i < 64 {
+    while i < 256 {
         t[i] = (i % 3) as u8;
         i += 1;
     }
@@ -6757,10 +7159,10 @@ const MOD3: [u8; 64] = {
 #[inline]
 fn sig_locs(vars: [u8; 4]) -> [(u8, u8); 4] {
     [
-        ((vars[0] as usize / PER_WORD) as u8, ((vars[0] as usize % PER_WORD) * 6) as u8),
-        ((vars[1] as usize / PER_WORD) as u8, ((vars[1] as usize % PER_WORD) * 6) as u8),
-        ((vars[2] as usize / PER_WORD) as u8, ((vars[2] as usize % PER_WORD) * 6) as u8),
-        ((vars[3] as usize / PER_WORD) as u8, ((vars[3] as usize % PER_WORD) * 6) as u8),
+        ((vars[0] as usize / PER_WORD) as u8, ((vars[0] as usize % PER_WORD) * 8) as u8),
+        ((vars[1] as usize / PER_WORD) as u8, ((vars[1] as usize % PER_WORD) * 8) as u8),
+        ((vars[2] as usize / PER_WORD) as u8, ((vars[2] as usize % PER_WORD) * 8) as u8),
+        ((vars[3] as usize / PER_WORD) as u8, ((vars[3] as usize % PER_WORD) * 8) as u8),
     ]
 }
 
@@ -6772,9 +7174,9 @@ fn low_sig(k: &Key, vars: [u8; 4], loc: [(u8, u8); 4]) -> u8 {
     let mut l = 0;
     while l < 4 {
         let v = vars[l];
-        let c = if (k.mask & kbit(v)) != 0 {
+        let c = if k.has(v as usize) {
             let (w, sh) = loc[l];
-            MOD3[((k.packed[w as usize] >> sh) & 63) as usize]
+            MOD3[((k.packed[w as usize] >> sh) & 0xFF) as usize]
         } else {
             3
         };
@@ -7502,9 +7904,10 @@ fn stage_code(s: Stage) -> u32 {
     match s {
         Stage::Fates => 0,
         Stage::Moves => 1,
-        Stage::Spawns => 2,
+        Stage::PostMoves | Stage::Spawns => 2,
         Stage::Terminal
         | Stage::PickNecro
+        | Stage::PostPortal
         | Stage::EndDurations
         | Stage::CardSettlement
         | Stage::PostCombatBoard
@@ -7712,17 +8115,17 @@ impl<T: Copy> IdxVec<T> {
 }
 
 /// Compact arena-backed commitment posting index (`(var, choice)` -> ascending `u32` positions).
-/// Uses flat `var_off` + `row_slots` (stride 64 per populated variable) and `IdxArena` chunks
+/// Uses flat `var_off` + `row_slots` (stride 256 per populated variable) and `IdxArena` chunks
 /// (zero per-var / per-list heap allocations).
 #[derive(Default)]
 struct CommitIndex {
     var_off: Vec<u32>,
-    row_slots: Vec<u16>,
+    row_slots: Vec<u32>,
     lists: Vec<IdxVec<u32>>,
     arena: IdxArena,
 }
 
-const _: () = assert!(MAX_VARS * 64 < u16::MAX as usize);
+const _: () = assert!(MAX_VARS * 256 < u32::MAX as usize);
 
 impl CommitIndex {
     #[inline]
@@ -7741,7 +8144,7 @@ impl CommitIndex {
 
     #[inline]
     fn index_packed(&mut self, packed: &[u64; WORDS], mask: KMask, pos: u32) {
-        if mask == 0 {
+        if mask.is_zero() {
             return;
         }
         let max_v = (KMask::BITS as usize - 1) - (mask.leading_zeros() as usize);
@@ -7754,7 +8157,7 @@ impl CommitIndex {
                 let o = &mut self.var_off[v];
                 if *o == u32::MAX {
                     let base = self.row_slots.len() as u32;
-                    self.row_slots.resize(base as usize + 64, 0);
+                    self.row_slots.resize(base as usize + 256, 0);
                     *o = base;
                 }
                 *o as usize
@@ -7762,10 +8165,10 @@ impl CommitIndex {
             let slot = &mut self.row_slots[off + c];
             if *slot == 0 {
                 let id = self.lists.len() + 1;
-                debug_assert!(id <= u16::MAX as usize);
+                debug_assert!(id <= u32::MAX as usize);
                 let vlist = IdxVec::with_first(&mut self.arena, 4, pos);
                 self.lists.push(vlist);
-                *slot = id as u16;
+                *slot = id as u32;
             } else {
                 self.lists[*slot as usize - 1].push(&mut self.arena, pos);
             }
@@ -7781,7 +8184,7 @@ impl CommitIndex {
 
     fn bytes(&self) -> usize {
         self.var_off.capacity() * 4
-            + self.row_slots.capacity() * 2
+            + self.row_slots.capacity() * 4
             + self.lists.capacity() * size_of::<IdxVec<u32>>()
             + self.arena.reserved()
     }
@@ -7812,17 +8215,17 @@ const _: () = assert!(size_of::<KidxEntry>() == 8);
 #[derive(Default)]
 struct KidIndex {
     var_off: Vec<u32>,
-    row_slots: Vec<u16>,
+    row_slots: Vec<u32>,
     lists: Vec<IdxVec<KidxEntry>>,
     dirty_bits: Vec<u64>,
-    dirty_ids: Vec<u16>,
+    dirty_ids: Vec<u32>,
     dirty_count: usize,
     arena: IdxArena,
 }
 
 impl KidIndex {
     #[inline]
-    fn slot_id(&self, var: usize, choice: usize) -> u16 {
+    fn slot_id(&self, var: usize, choice: usize) -> u32 {
         let off = self.var_off.get(var).copied().unwrap_or(u32::MAX);
         if off == u32::MAX {
             0
@@ -7846,7 +8249,7 @@ impl KidIndex {
         let bit = 1u64 << (idx & 63);
         if self.dirty_bits[w] & bit == 0 {
             self.dirty_bits[w] |= bit;
-            self.dirty_ids.push(idx as u16);
+            self.dirty_ids.push(idx as u32);
             self.dirty_count += 1;
         }
     }
@@ -7895,7 +8298,7 @@ impl KidIndex {
                 let o = &mut self.var_off[v];
                 if *o == u32::MAX {
                     let base = self.row_slots.len() as u32;
-                    self.row_slots.resize(base as usize + 64, 0);
+                    self.row_slots.resize(base as usize + 256, 0);
                     *o = base;
                 }
                 *o as usize
@@ -7908,10 +8311,10 @@ impl KidIndex {
                 let slot = &mut self.row_slots[off + kid.choice as usize];
                 if *slot == 0 {
                     let id = self.lists.len() + 1;
-                    debug_assert!(id <= u16::MAX as usize);
+                    debug_assert!(id <= u32::MAX as usize);
                     let list = IdxVec::with_first(&mut self.arena, 2, entry);
                     self.lists.push(list);
-                    *slot = id as u16;
+                    *slot = id as u32;
                 } else {
                     let idx = *slot as usize - 1;
                     let list = &mut self.lists[idx];
@@ -8012,10 +8415,10 @@ impl KidIndex {
 
     fn bytes(&self) -> usize {
         self.var_off.capacity() * 4
-            + self.row_slots.capacity() * 2
+            + self.row_slots.capacity() * 4
             + self.lists.capacity() * size_of::<IdxVec<KidxEntry>>()
             + self.dirty_bits.capacity() * 8
-            + self.dirty_ids.capacity() * 2
+            + self.dirty_ids.capacity() * 4
             + self.arena.reserved()
     }
 
@@ -8031,21 +8434,17 @@ impl KidIndex {
 
 #[inline]
 fn kmask_lo(n: usize) -> KMask {
-    if n >= MAX_VARS {
-        !0
-    } else {
-        ((1 as KMask) << n) - 1
-    }
+    KMask::lo_mask(n)
 }
 
-/// The stats scans' kid-slot table size (`var * 64 + choice`), a power of two.
-const SLOTS: usize = MAX_VARS * 64;
+/// The stats scans' kid-slot table size (`var * 256 + choice`), a power of two.
+const SLOTS: usize = MAX_VARS * 256;
 const _: () = assert!(SLOTS.is_power_of_two());
 
 thread_local! {
     /// Touched positions a full stats scan visits (reused buffer).
-    /// Kid index by `var * 64 + choice` during a stats scan.
-    static SLOT: RefCell<Vec<u16>> = RefCell::new(vec![u16::MAX; MAX_VARS * 64]);
+    /// Kid index by `var * 256 + choice` during a stats scan.
+    static SLOT: RefCell<Vec<u16>> = RefCell::new(vec![u16::MAX; MAX_VARS * 256]);
     /// Reusable scratch `(logits, values)` for zero-alloc [`Lattice::inherit_expand`].
     static INHERIT_SCRATCH: RefCell<(Vec<f32>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
     /// Reusable scratch `(logp, v)` for zero-alloc canonical spawn folding in [`Lattice::feed_expand_slices`].
@@ -8136,7 +8535,16 @@ impl Iterator for ScanIter<'_> {
 
 fn var_index(var_of: &[u8; NUM_CELLS], n_fm: usize, s: &StepState, cell: u8) -> usize {
     match s.stage {
-        Stage::Spawns => n_fm + s.spawn_cells.iter().filter(|&&c| c < cell).count(),
+        Stage::PostMoves => {
+            let mbb = s.post_cat3().map_or(0, |p3| p3.mover_origs_bb);
+            n_fm + (mbb & (bit(cell) - 1)).count_ones() as usize
+        }
+        Stage::Spawns => {
+            let pm_off = s
+                .post_cat3()
+                .map_or(0, |p3| p3.mover_origs_bb.count_ones() as usize);
+            n_fm + pm_off + s.spawn_cells.iter().filter(|&&c| c < cell).count()
+        }
         _ => var_of[cell as usize] as usize,
     }
 }
@@ -8214,8 +8622,8 @@ enum QuickStep {
 /// (Item 3b) At a canonical spawn-stage node `nd`, the kid leading toward `tk`: the lowest undecided var in `tk`
 /// with nonzero choice, or the stop kid when every undecided var in `tk` is 0.
 fn canon_next_kid<F: Fn(&Kid) -> bool>(nd: &LNode, tk: Key, ok: F) -> Option<usize> {
-    let raw_extra = tk.mask & !nd.key.mask;
-    if raw_extra == 0 {
+    let raw_extra = tk.kmask() & !nd.key.kmask();
+    if raw_extra.is_zero() {
         return None;
     }
     for v in kbits(raw_extra) {
@@ -8335,7 +8743,7 @@ fn canon_zero_keys(mut key: Key, st: &StepState, n_fm: usize, until: Option<u8>)
     for &c in st.undecided() {
         if until.is_none_or(|h| c < h) {
             let v = n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
-            if v >= MAX_VARS {
+            if v >= MAX_USABLE_VARS {
                 bail!("spawn variable {v}");
             }
             key = key.with(v, 0);
@@ -8359,7 +8767,35 @@ fn collapse_unbuyable_spawns(
     start_flipped: bool,
     n_fm: usize,
 ) -> Result<Key> {
-    if st.stage != Stage::Spawns || st.flipped != start_flipped {
+    if st.invalid || st.stage != Stage::Spawns || st.flipped != start_flipped {
+        return Ok(key);
+    }
+    if st.post_cat3().is_some() {
+        let mut forced_zeros = [0u8; NUM_CELLS];
+        let mut n_fz = 0usize;
+        if let (Some(p3), Some(post)) = (st.post_cat3(), st.post()) {
+            for &c in st.undecided() {
+                if p3.spawn_options_at(post, c, st.offer_alive).len() <= 1 {
+                    forced_zeros[n_fz] = c;
+                    n_fz += 1;
+                }
+            }
+        }
+        if n_fz > 0 {
+            let pm_off = st
+                .post_cat3()
+                .map_or(0, |p3| p3.mover_origs_bb.count_ones() as usize);
+            let sbb: Bb = st.spawn_cells.iter().fold(0, |b, &x| b | bit(x));
+            for &c in &forced_zeros[..n_fz] {
+                let v = n_fm + pm_off + (sbb & (bit(c) - 1)).count_ones() as usize;
+                if v >= MAX_USABLE_VARS {
+                    bail!("post-cat3 spawn variable {v}");
+                }
+                key = key.with(v, 0);
+                st.decide_spawn(c, 0);
+            }
+            st.settle_lazy();
+        }
         return Ok(key);
     }
     if !st.can_afford_any_spawn() {
@@ -8380,7 +8816,7 @@ fn collapse_unbuyable_spawns(
                 let sbb: Bb = st.spawn_cells.iter().fold(0, |b, &x| b | bit(x));
                 for c in cells(water_open) {
                     let v = n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
-                    if v >= MAX_VARS {
+                    if v >= MAX_USABLE_VARS {
                         bail!("spawn variable {v}");
                     }
                     key = key.with(v, 0);
@@ -8572,11 +9008,12 @@ fn inherit_stage(st: Stage) -> bool {
     };
     match st {
         Stage::Fates => m[0],
-        Stage::Moves => m[1],
+        Stage::Moves | Stage::PostMoves => m[1],
         Stage::Spawns | Stage::PostCombatBoard => m[2],
         Stage::Terminal
         | Stage::PickNecro
         | Stage::CombatSpells
+        | Stage::PostPortal
         | Stage::EndDurations
         | Stage::CardSettlement => false,
     }
@@ -9723,12 +10160,11 @@ pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
 
 /// Count a finished plain descent's shadow chains against its sink `key`.
 fn shadow_finish(key: &Key, plans: &mut Vec<ShadowPlan>) {
-    use std::sync::atomic::Ordering::Relaxed;
     for p in plans.drain(..) {
         let agree = p
             .cells
             .iter()
-            .filter(|&&(v, c)| key.mask >> v & 1 == 1 && key.get(v as usize) == c)
+            .filter(|&&(v, c)| key.has(v as usize) && key.get(v as usize) == c)
             .count();
         let all = agree == p.cells.len();
         let same = p.same == Some(true);
@@ -10124,7 +10560,8 @@ struct LatBufs {
     cidx: CommitIndex,
     kidx: KidIndex,
     exp_pending: Vec<u32>,
-    pool: Vec<KMask>,
+    pool_masks: Vec<KMask>,
+    pool_packed: Vec<u64>,
     pool_seen: HashSet<u64, BuildHasherDefault<Prehashed>>,
     pool_post: HashMap<u16, ArenaVec<u32>, FxBuild>,
     dlog: Vec<Delta>,
@@ -10172,7 +10609,8 @@ impl LatBufs {
             + self.cidx.bytes()
             + self.kidx.bytes()
             + self.exp_pending.capacity() * size_of::<u32>()
-            + self.pool.capacity() * size_of::<KMask>()
+            + self.pool_masks.capacity() * size_of::<KMask>()
+            + self.pool_packed.capacity() * size_of::<u64>()
             + self.pool_seen.capacity() * (size_of::<u64>() + 8)
             + self.pool_post.capacity() * (size_of::<u16>() + size_of::<ArenaVec<u32>>() + 8)
             + self.dlog.capacity() * size_of::<Delta>()
@@ -10799,7 +11237,9 @@ impl Lattice {
             out[7] += (tr.len() * 2) as f64 / Arc::strong_count(tr) as f64;
         }
         out[6] += self.index.bytes() as f64;
-        out[9] += (self.pool.capacity() * 8 + self.pool_seen.capacity() * 9) as f64;
+        out[9] += (self.pool_masks.capacity() * size_of::<KMask>()
+            + self.pool_packed.capacity() * size_of::<u64>()
+            + self.pool_seen.capacity() * 9) as f64;
         out[9] += self.pool_post.values().map(|l| l.capacity() * 4 + 40).sum::<usize>() as f64;
         out[10] += (self.nogoods.capacity() * size_of::<Key>()
             + (self.ng_fates.capacity() + self.ng_moves.capacity()) * size_of::<(KMask, u32)>()) as f64;
@@ -10964,7 +11404,8 @@ impl Lattice {
             cidx: take(&mut self.cidx).keep(vec_lim),
             kidx: take(&mut self.kidx).keep(vec_lim),
             exp_pending: keep_vec(take(&mut self.exp_pending), vec_lim),
-            pool: keep_vec(take(&mut self.pool), vec_lim),
+            pool_masks: keep_vec(take(&mut self.pool_masks), vec_lim),
+            pool_packed: keep_vec(take(&mut self.pool_packed), vec_lim),
             pool_seen: keep_set(take(&mut self.pool_seen), vec_lim),
             pool_post: keep_map(take(&mut self.pool_post), vec_lim),
             dlog: keep_vec(take(&mut self.dlog), vec_lim),
@@ -11094,7 +11535,7 @@ impl Lattice {
             kidx: bufs.kidx,
             kidx_n: 0,
             kidx_enabled: false,
-            idx_root_mask: 0,
+            idx_root_mask: KMask::ZERO,
             idx_root_key: Key::default(),
             exp_pending: bufs.exp_pending,
             var_of: [u8::MAX; NUM_CELLS],
@@ -11102,7 +11543,8 @@ impl Lattice {
             n_fm: 0,
             n_f: 0,
             wit0: TurnSpec::default(),
-            pool: bufs.pool,
+            pool_masks: bufs.pool_masks,
+            pool_packed: bufs.pool_packed,
             pool_words: WORDS,
             pool_seen: bufs.pool_seen,
             pool_post: bufs.pool_post,
@@ -11233,7 +11675,7 @@ impl Lattice {
             l.pool_words = 1;
             l.wit0 = TurnSpec::empty();
             let root_key = Key::default();
-            l.idx_root_mask = root_key.mask;
+            l.idx_root_mask = root_key.kmask();
             l.idx_root_key = root_key;
             let kind = l.classify(&l.start);
             let node = LNode::new(root_key, PooledState::new(l.start.clone()), kind);
@@ -11273,13 +11715,13 @@ impl Lattice {
         l.pool_words = l.n_fm.div_ceil(PER_WORD).max(1);
         l.n_f = n_fates;
         l.wit0 = *root.witness();
-        if l.n_fm >= MAX_VARS {
+        if l.n_fm >= MAX_USABLE_VARS {
             bail!("{} fate and move variables", l.n_fm);
         }
         let mut root = root;
         let root_key =
             collapse_unbuyable_spawns(Key::default(), &mut root, l.start.flipped, l.n_fm)?;
-        l.idx_root_mask = root_key.mask;
+        l.idx_root_mask = root_key.kmask();
         l.idx_root_key = root_key;
         let kind = l.classify(&root);
         let cs_id = l.intern_cs_key(CsNodeKey::from_state(
@@ -11410,7 +11852,9 @@ impl Lattice {
         let nd = &self.nodes[n as usize];
         if nd.stage == Stage::CombatSpells
             || nd.stage == Stage::PostCombatBoard
+            || nd.stage == Stage::PostMoves
             || nd.stage == Stage::Spawns
+            || nd.stage == Stage::PostPortal
             || nd.stage.is_spell_stage()
             || nd.kind == Kind::Sink
         {
@@ -11533,7 +11977,9 @@ impl Lattice {
         let in_cs = self.start.base.spells_enabled
             && (stage == Stage::CombatSpells
                 || stage == Stage::PostCombatBoard
+                || stage == Stage::PostMoves
                 || stage == Stage::Spawns
+                || stage == Stage::PostPortal
                 || stage.is_spell_stage()
                 || kind == Kind::Sink
                 || is_turn_sink_parts(self.start.stage, self.start.flipped, stage, flipped));
@@ -11581,7 +12027,9 @@ impl Lattice {
         let in_cs = self.start.base.spells_enabled
             && (stage == Stage::CombatSpells
                 || stage == Stage::PostCombatBoard
+                || stage == Stage::PostMoves
                 || stage == Stage::Spawns
+                || stage == Stage::PostPortal
                 || stage.is_spell_stage()
                 || kind == Kind::Sink
                 || is_turn_sink_parts(self.start.stage, self.start.flipped, stage, flipped));
@@ -11638,7 +12086,9 @@ impl Lattice {
         let in_cs = self.start.base.spells_enabled
             && (stage == Stage::CombatSpells
                 || stage == Stage::PostCombatBoard
+                || stage == Stage::PostMoves
                 || stage == Stage::Spawns
+                || stage == Stage::PostPortal
                 || stage.is_spell_stage()
                 || kind == Kind::Sink
                 || is_turn_sink_parts(self.start.stage, self.start.flipped, stage, flipped));
@@ -11872,12 +12322,12 @@ impl Lattice {
         }
         let nd = &self.nodes[at as usize];
         let rk = nd.key;
-        self.idx_root_mask = rk.mask;
+        self.idx_root_mask = rk.kmask();
         self.idx_root_key = rk;
-        let mask = rk.mask;
+        let mask = rk.kmask();
         let mut vars = [0u8; 4];
         let mut k = 0usize;
-        let mut chosen_mask: KMask = 0;
+        let mut chosen_mask = KMask::ZERO;
         if nd.prepared && !nd.kids.is_empty() {
             let mut cnt = [0u16; MAX_VARS];
             let mut mod3_bits = [0u8; MAX_VARS];
@@ -11886,9 +12336,9 @@ impl Lattice {
                     continue;
                 }
                 let v = kid.var as usize;
-                if v < MAX_VARS && (mask & kbit(kid.var)) == 0 {
+                if v < MAX_VARS && !mask.test(v) {
                     cnt[v] = cnt[v].saturating_add(1);
-                    mod3_bits[v] |= 1u8 << MOD3[(kid.choice as usize) & 63];
+                    mod3_bits[v] |= 1u8 << MOD3[kid.choice as usize];
                 }
             }
             let mut cands: [(u8, u16, u8, u8); MAX_VARS] = [(0, 0, 0, 0); MAX_VARS];
@@ -11937,8 +12387,9 @@ impl Lattice {
 
     #[inline]
     fn ensure_root_mask(&mut self, key: &Key) {
-        if self.idx_root_mask != 0
-            && ((self.idx_root_mask & !key.mask) != 0 || key.conflicts(&self.idx_root_key))
+        if self.idx_root_mask.is_nonzero()
+            && ((self.idx_root_mask & !key.kmask()).is_nonzero()
+                || key.conflicts(&self.idx_root_key))
         {
             self.clear_root_mask();
         }
@@ -11946,7 +12397,7 @@ impl Lattice {
 
     #[cold]
     fn clear_root_mask(&mut self) {
-        self.idx_root_mask = 0;
+        self.idx_root_mask = KMask::ZERO;
         self.idx_root_key = Key::default();
         self.cidx.clear_lists();
         self.kidx.clear_lists();
@@ -11956,60 +12407,55 @@ impl Lattice {
     }
 
     fn pool_len(&self) -> usize {
-        self.pool.len() / (1 + self.pool_words)
+        self.pool_masks.len()
     }
 
     fn pool_key(&self, i: usize) -> Key {
-        let st = 1 + self.pool_words;
-        let r = &self.pool[i * st..(i + 1) * st];
-        let mut k = Key {
-            mask: r[0],
-            ..Key::default()
-        };
-        for (d, &w) in k.packed[..self.pool_words].iter_mut().zip(&r[1..]) {
-            *d = w as u64;
-        }
+        let mut k = Key::default();
+        k.set_kmask(self.pool_masks[i]);
+        let pw = self.pool_words;
+        k.packed[..pw].copy_from_slice(&self.pool_packed[i * pw..(i + 1) * pw]);
         k
     }
 
     /// The pool's keys that include `x`, compared in place.
     fn pool_including_into(&self, x: &Key, out: &mut Vec<Key>) {
         out.clear();
-        let st = 1 + self.pool_words;
+        let pw = self.pool_words;
         // Every word of `x` past `pool_words` is empty (its variables are
         // fates and moves).
-        debug_assert!(x.packed[self.pool_words..].iter().all(|&w| w == 0));
+        debug_assert!(x.packed[pw..].iter().all(|&w| w == 0));
+        let xm = x.kmask();
         // The rows sharing x's rarest commitment (in row order, as the full scan); all rows when x has none.
         let mut cand: Option<&[u32]> = None;
-        let mut m = x.mask;
-        while m != 0 {
-            let v = m.trailing_zeros() as usize;
-            m &= m - 1;
-            match self.pool_post.get(&((v as u16) << 6 | u16::from(x.get(v)))) {
+        for v in kbits(xm) {
+            match self.pool_post.get(&((v as u16) << 8 | u16::from(x.get(v)))) {
                 None => return,
                 Some(l) if cand.is_none_or(|c| l.len() < c.len()) => cand = Some(&l[..]),
                 Some(_) => {}
             }
         }
         let check_row = |i: usize, out: &mut Vec<Key>| {
-            let r = &self.pool[i * st..(i + 1) * st];
-            if x.mask & !r[0] != 0 {
+            if (xm & !self.pool_masks[i]).is_nonzero() {
                 return;
             }
-            let mut m = x.mask;
-            for (w, &pw) in r[1..].iter().enumerate() {
-                if m == 0 {
-                    break;
+            let r = &self.pool_packed[i * pw..(i + 1) * pw];
+            for k in 0..KM_WORDS {
+                let mut m = xm.0[k];
+                let mut w = k << 3;
+                while m != 0 && w < pw {
+                    let chunk = (m & 255) as usize;
+                    if chunk != 0 && (r[w] ^ x.packed[w]) & FIELD[chunk] != 0 {
+                        return;
+                    }
+                    m >>= PER_WORD;
+                    w += 1;
                 }
-                if (pw as u64 ^ x.packed[w]) & FIELD[(m & 1023) as usize] != 0 {
-                    return;
-                }
-                m >>= PER_WORD;
             }
             out.push(self.pool_key(i));
         };
         if let Some(rows) = cand {
-            // (2026-11-15) sized for the candidate rows up front (growing a list of ~120-byte keys re-copied it)
+            // (2026-11-15) sized for the candidate rows up front (growing a list of keys re-copied it)
             if out.capacity() < rows.len() {
                 out.reserve(rows.len());
             }
@@ -12041,17 +12487,16 @@ impl Lattice {
         if self.pool_seen.insert(k.hash64()) {
             debug_assert!(k.packed[self.pool_words..].iter().all(|&w| w == 0));
             let row = self.pool_len() as u32;
-            let mut m = k.mask;
-            while m != 0 {
-                let v = m.trailing_zeros() as usize;
-                m &= m - 1;
+            let km = k.kmask();
+            for v in kbits(km) {
                 self.pool_post
-                    .entry((v as u16) << 6 | u16::from(k.get(v)))
+                    .entry((v as u16) << 8 | u16::from(k.get(v)))
                     .or_default()
                     .push(&mut self.arena, row);
             }
-            self.pool.push(k.mask);
-            self.pool.extend(k.packed[..self.pool_words].iter().map(|&w| w as KMask));
+            self.pool_masks.push(km);
+            self.pool_packed
+                .extend_from_slice(&k.packed[..self.pool_words]);
         }
     }
 
@@ -12168,7 +12613,7 @@ impl Lattice {
             );
             return Ok((key, st));
         }
-        if self.canon_spawns {
+        if self.canon_spawns && !self.use_pcb {
             return canon_child_state(
                 pn.state(),
                 pn.key,
@@ -12184,14 +12629,18 @@ impl Lattice {
         let mut st = pn
             .state()
             .lattice_child_at_pooled_same(Some(kid.cell), kid.choice, &wit, same_wit);
-        // Collapse unbuyable spawn cells (all remaining when broke, or buyless water cells when no flyer is affordable).
+        // Collapse unbuyable spawn cells (all remaining when broke, buyless water cells when no
+        // flyer is affordable, or forced-zero `post_cat3` spawn cells with only `[0]`).
         if st.stage == Stage::Spawns
             && st.flipped == self.start.flipped
-            && st.resolve_pending_is_noop()
+            && (st.post_cat3().is_some() || st.resolve_pending_is_noop())
         {
             key = collapse_unbuyable_spawns(key, &mut st, self.start.flipped, self.n_fm)?;
         } else {
-            while st.stage == Stage::Spawns && st.flipped == self.start.flipped {
+            while st.stage == Stage::Spawns
+                && st.flipped == self.start.flipped
+                && st.post_cat3().is_none()
+            {
                 let mut same = SparseOut::default();
                 let (o, w) = st.lattice_options_sparse(&mut same);
                 if o.is_empty() {
@@ -12210,7 +12659,7 @@ impl Lattice {
                 let w0: &TurnSpec = if is_same { st.witness() } else { &w[0] };
                 let c = st.undecided()[0];
                 let v = self.var(&st, c);
-                if v >= MAX_VARS {
+                if v >= MAX_USABLE_VARS {
                     bail!("spawn variable {v}");
                 }
                 key = key.with(v, 0);
@@ -12879,7 +13328,7 @@ impl Lattice {
                 (eid != p && self.nodes[eid as usize].stage == Stage::PostCombatBoard)
                     .then_some(eid)
             }
-            Stage::EndDurations | Stage::CardSettlement => {
+            Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
                 let p_sk = self.spell_key_ref(p)?;
                 let (offered, base_hand) = self
                     .start
@@ -12907,12 +13356,14 @@ impl Lattice {
             if let Some(id) = self.try_joint_transposition_fast(p, kid) {
                 return self.attach_child(p, k, id);
             }
-        } else if p_cs_id == 0 && (!self.canon_spawns || p_stage != Stage::Spawns) {
+        } else if p_cs_id == 0 && (!self.canon_spawns || self.use_pcb || p_stage != Stage::Spawns) {
             let key0 = self.nodes[p as usize].key.with(kid.var as usize, kid.choice);
             let may_enter_cs = self.start.base.spells_enabled
                 && (p_stage == Stage::Moves || p_stage == Stage::Fates)
-                && (key0.mask & kmask_lo(self.n_fm)) == kmask_lo(self.n_fm);
-            if !may_enter_cs {
+                && (key0.kmask() & kmask_lo(self.n_fm)) == kmask_lo(self.n_fm);
+            let may_enter_spell = self.start.base.spells_enabled
+                && matches!(p_stage, Stage::PostMoves | Stage::Spawns);
+            if !may_enter_cs && !may_enter_spell {
                 if let Some(id) = self.index.get(&self.nodes, &key0) {
                     return self.attach_child(p, k, id);
                 }
@@ -13153,11 +13604,12 @@ impl Lattice {
     /// Insert nogood `g` within `cap`, deduplicating exact matches and allowing a narrower core to
     /// evict strictly subsumed (strict-superset) wider nogoods. Never evicts an unsubsumed nogood.
     fn nogood_push_with_cap(&mut self, g: Key, cap: usize) -> bool {
-        if cap == 0 || g.mask == 0 {
+        let gm = g.kmask();
+        if cap == 0 || gm.is_zero() {
             return false;
         }
-        // Skip exact duplicates already resident in `g.mask`'s group.
-        if let Some(&gi) = self.ng_index.get(&g.mask) {
+        // Skip exact duplicates already resident in `gm`'s group.
+        if let Some(&gi) = self.ng_index.get(&gm) {
             let grp = &self.ng_groups[gi as usize];
             for &(_, idx) in grp.run(&g) {
                 if self.nogoods[idx as usize] == g {
@@ -13166,19 +13618,19 @@ impl Lattice {
             }
         }
         let at_cap = self.nogoods.len() >= cap;
-        let width = g.mask.count_ones();
+        let width = gm.count_ones();
         let fate_mask = kmask_lo(self.n_f);
         let check_subsume = at_cap || width <= NOGOOD_SUBSUME_MAX_WIDTH;
         if check_subsume {
             let mut evict: Vec<u32> = Vec::new();
-            let slices: [&[(KMask, u32)]; 2] = if (g.mask & !fate_mask) == 0 {
+            let slices: [&[(KMask, u32)]; 2] = if (gm & !fate_mask).is_zero() {
                 [&self.ng_fates, &self.ng_moves]
             } else {
                 [&self.ng_moves, &[]]
             };
             for slice in slices {
                 for &(mask, gi) in slice {
-                    if mask == g.mask || (mask & g.mask) != g.mask {
+                    if mask == gm || (mask & gm) != gm {
                         continue;
                     }
                     let grp = &self.ng_groups[gi as usize];
@@ -13198,11 +13650,11 @@ impl Lattice {
                 for idx in evict {
                     let last = (self.nogoods.len() - 1) as u32;
                     let removed = self.nogoods.swap_remove(idx as usize);
-                    let rgi = self.ng_index[&removed.mask] as usize;
+                    let rgi = self.ng_index[&removed.kmask()] as usize;
                     self.ng_groups[rgi].remove(idx);
                     if idx != last {
                         let moved = self.nogoods[idx as usize];
-                        let mgi = self.ng_index[&moved.mask] as usize;
+                        let mgi = self.ng_index[&moved.kmask()] as usize;
                         self.ng_groups[mgi].rekey(last, idx, &moved);
                     }
                 }
@@ -13212,13 +13664,13 @@ impl Lattice {
         }
         let i = self.nogoods.len() as u32;
         self.nogoods.push(g);
-        let gi = *self.ng_index.entry(g.mask).or_insert_with(|| {
+        let gi = *self.ng_index.entry(gm).or_insert_with(|| {
             let gi = self.ng_groups.len() as u32;
-            self.ng_groups.push(NgGroup::new(g.mask));
-            if (g.mask & !fate_mask) == 0 {
-                self.ng_fates.push((g.mask, gi));
+            self.ng_groups.push(NgGroup::new(gm));
+            if (gm & !fate_mask).is_zero() {
+                self.ng_fates.push((gm, gi));
             } else {
-                self.ng_moves.push((g.mask, gi));
+                self.ng_moves.push((gm, gi));
             }
             gi
         });
@@ -13228,7 +13680,7 @@ impl Lattice {
         if grp.p2 != u8::MAX {
             let c2 = u16::from(g.get(grp.p2 as usize));
             NgGroup::insert(&mut grp.by2, c2, i);
-            NgGroup::insert(&mut grp.by12, c1 * 64 + c2, i);
+            NgGroup::insert(&mut grp.by12, c1 * 256 + c2, i);
         }
         true
     }
@@ -13418,7 +13870,7 @@ impl Lattice {
                 parts.sort_unstable_by_key(|p| p.0);
                 // Ensure each part's choices are strictly ascending (only `Stage::Fates` with `own != 0` can be unsorted).
                 let mut total = 0usize;
-                let mut kvars: KMask = 0;
+                let mut kvars = KMask::ZERO;
                 let mut all_same_wit = edits.is_empty();
                 for p in parts.iter() {
                     let cnt = p.2.len();
@@ -13722,6 +14174,140 @@ impl Lattice {
                 };
                 Ok(alive)
             }
+            Stage::PostMoves => {
+                let Some(p3) = st.post_cat3() else {
+                    self.nodes[n as usize].st = Some(st);
+                    bail!("Stage::PostMoves without PostCat3State");
+                };
+                let mbb = p3.mover_origs_bb;
+                let undecided_bb = st.post_moves_undecided_bb();
+                let mut open = [0u8; NUM_CELLS];
+                let mut n_open = 0usize;
+                for &c in st.undecided() {
+                    if only.map_or(true, |oc| oc == c) {
+                        open[n_open] = c;
+                        n_open += 1;
+                    }
+                }
+                open[..n_open].sort_unstable();
+                let mut parts: Vec<(usize, u8, Vec<u8>)> = Vec::with_capacity(n_open);
+                let mut n_kids = 0usize;
+                let mut kvars = KMask::ZERO;
+                for &c in &open[..n_open] {
+                    let v = self.n_fm + (mbb & (bit(c) - 1)).count_ones() as usize;
+                    if v >= MAX_USABLE_VARS {
+                        self.nodes[n as usize].st = Some(st);
+                        bail!("post-move variable {v}");
+                    }
+                    let mut dsts: Vec<u8> = p3
+                        .move_options_for(c, undecided_bb, st.offer_alive)
+                        .into_iter()
+                        .map(|o| o.dst)
+                        .collect();
+                    dsts.sort_unstable();
+                    if !dsts.is_empty() {
+                        n_kids += dsts.len();
+                        kvars |= kbit(v as u8);
+                        parts.push((v, c, dsts));
+                    }
+                }
+                let arena = &mut self.arena;
+                let mut kids_av = ArenaVec::with_capacity(arena, n_kids);
+                for (v, c, dsts) in parts {
+                    for dst in dsts {
+                        kids_av.push(
+                            arena,
+                            Kid {
+                                var: v as u8,
+                                choice: dst,
+                                cell: c,
+                                dead: false,
+                                logp: 0.0,
+                                v: 0.0,
+                                node: NONE,
+                            },
+                        );
+                    }
+                }
+                let node = &mut self.nodes[n as usize];
+                node.st = Some(st);
+                node.kids = kids_av;
+                node.kvars = kvars;
+                node.wit_tbl = null_mut();
+                node.set_non_own_pending(false);
+                tally_add_signed(TALLY_LIVE + 2, n_kids as i64 - old_kids.len() as i64);
+                tally_add_signed(TALLY_LIVE + 3, -(old_wit_ex as i64));
+                let alive = if old_kids.is_empty() {
+                    n_kids > 0
+                } else {
+                    self.merge_partial_kids(n, &old_kids)
+                };
+                Ok(alive)
+            }
+            Stage::Spawns if st.post_cat3().is_some() => {
+                let p3 = st.post_cat3().expect("post_cat3");
+                let post = st.post().expect("spawn phase state");
+                let pm_off = p3.mover_origs_bb.count_ones() as usize;
+                let sbb: Bb = st.spawn_cells.iter().fold(0, |b, &x| b | bit(x));
+                let mut open = [0u8; NUM_CELLS];
+                let mut n_open = 0usize;
+                for &c in st.undecided() {
+                    if only.map_or(true, |oc| oc == c) {
+                        open[n_open] = c;
+                        n_open += 1;
+                    }
+                }
+                open[..n_open].sort_unstable();
+                let mut parts: Vec<(usize, u8, Vec<u8>)> = Vec::with_capacity(n_open);
+                let mut n_kids = 0usize;
+                let mut kvars = KMask::ZERO;
+                for &c in &open[..n_open] {
+                    let v = self.n_fm + pm_off + (sbb & (bit(c) - 1)).count_ones() as usize;
+                    if v >= MAX_USABLE_VARS {
+                        self.nodes[n as usize].st = Some(st);
+                        bail!("post-cat3 spawn variable {v}");
+                    }
+                    let mut opts = p3.spawn_options_at(post, c, st.offer_alive);
+                    opts.sort_unstable();
+                    if !opts.is_empty() {
+                        n_kids += opts.len();
+                        kvars |= kbit(v as u8);
+                        parts.push((v, c, opts));
+                    }
+                }
+                let arena = &mut self.arena;
+                let mut kids_av = ArenaVec::with_capacity(arena, n_kids);
+                for (v, c, opts) in parts {
+                    for ch in opts {
+                        kids_av.push(
+                            arena,
+                            Kid {
+                                var: v as u8,
+                                choice: ch,
+                                cell: c,
+                                dead: false,
+                                logp: 0.0,
+                                v: 0.0,
+                                node: NONE,
+                            },
+                        );
+                    }
+                }
+                let node = &mut self.nodes[n as usize];
+                node.st = Some(st);
+                node.kids = kids_av;
+                node.kvars = kvars;
+                node.wit_tbl = null_mut();
+                node.set_non_own_pending(false);
+                tally_add_signed(TALLY_LIVE + 2, n_kids as i64 - old_kids.len() as i64);
+                tally_add_signed(TALLY_LIVE + 3, -(old_wit_ex as i64));
+                let alive = if old_kids.is_empty() {
+                    n_kids > 0
+                } else {
+                    self.merge_partial_kids(n, &old_kids)
+                };
+                Ok(alive)
+            }
             Stage::Spawns if canon_spawns => {
                 let mut same2 = SparseOut::default();
                 let (o, w) = st.lattice_options_sparse(&mut same2);
@@ -13764,14 +14350,14 @@ impl Lattice {
                 let sbb: Bb = st.spawn_cells.iter().fold(0, |b, &x| b | bit(x));
                 let max_v =
                     self.n_fm + (sbb & (bit(open[n_open - 1]) - 1)).count_ones() as usize;
-                if max_v >= MAX_VARS {
+                if max_v >= MAX_USABLE_VARS {
                     let mut tmp = vec![w];
                     recycle_wits(&mut tmp);
                     self.nodes[n as usize].st = Some(st);
                     bail!("spawn variable {max_v}");
                 }
                 let mut n_kids = 1usize;
-                let mut kvars: KMask = 0;
+                let mut kvars = KMask::ZERO;
                 for &c in &open[..n_open] {
                     let v = self.n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
                     kvars |= kbit(v as u8);
@@ -13902,10 +14488,10 @@ impl Lattice {
                 open[..n_open].sort_unstable();
                 let sbb: Bb = st.spawn_cells.iter().fold(0, |b, &x| b | bit(x));
                 let mut n_kids = 0usize;
-                let mut kvars: KMask = 0;
+                let mut kvars = KMask::ZERO;
                 for &c in &open[..n_open] {
                     let v = self.n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
-                    if v >= MAX_VARS {
+                    if v >= MAX_USABLE_VARS {
                         let mut tmp = vec![w];
                         recycle_wits(&mut tmp);
                         self.nodes[n as usize].st = Some(st);
@@ -14028,7 +14614,7 @@ impl Lattice {
                 let node = &mut self.nodes[n as usize];
                 node.st = Some(st);
                 node.kids = kids_av;
-                node.kvars = if n_kids > 0 { kbit(0) } else { 0 };
+                node.kvars = if n_kids > 0 { kbit(0) } else { KMask::ZERO };
                 node.wit_tbl = null_mut();
                 node.set_non_own_pending(false);
                 tally_add_signed(TALLY_LIVE + 2, n_kids as i64 - old_kids.len() as i64);
@@ -14040,7 +14626,8 @@ impl Lattice {
                 };
                 Ok(alive)
             }
-            Stage::EndDurations
+            Stage::PostPortal
+            | Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
             | Stage::CombatSpells => {
@@ -14050,7 +14637,10 @@ impl Lattice {
                     && !self.taken_joint_states.is_empty()
                     && matches!(
                         stage,
-                        Stage::PostCombatBoard | Stage::EndDurations | Stage::CardSettlement
+                        Stage::PostCombatBoard
+                            | Stage::PostPortal
+                            | Stage::EndDurations
+                            | Stage::CardSettlement
                     )
                     && joint_taken_state_key(&st, self.ply_dedup)
                         .is_some_and(|jk| self.taken_joint_states.contains(&jk))
@@ -14058,7 +14648,7 @@ impl Lattice {
                     let node = &mut self.nodes[n as usize];
                     node.st = Some(st);
                     node.kids = ArenaVec::new();
-                    node.kvars = 0;
+                    node.kvars = KMask::ZERO;
                     node.wit_tbl = null_mut();
                     node.set_non_own_pending(false);
                     tally_add_signed(TALLY_LIVE + 2, -(old_kids.len() as i64));
@@ -14166,7 +14756,7 @@ impl Lattice {
                 node.st = Some(st);
                 node.kids = kids_av;
                 // Keep `kvars = 0` so Fates/Moves/Spawns `miss == 1` never aliases spell `var = 0`.
-                node.kvars = 0;
+                node.kvars = KMask::ZERO;
                 node.wit_tbl = null_mut();
                 node.set_non_own_pending(false);
                 tally_add_signed(TALLY_LIVE + 2, n_kids as i64 - old_kids.len() as i64);
@@ -14377,10 +14967,11 @@ impl Lattice {
         refuted.clear();
         hits.clear();
         if fm {
+            let xkm = xk.kmask();
             let stage_mask = match stage {
                 Stage::Fates => kmask_lo(self.n_f),
                 Stage::Moves => kmask_lo(self.n_fm) & !kmask_lo(self.n_f),
-                _ => 0,
+                _ => KMask::ZERO,
             };
             let ng_slices: [&[(KMask, u32)]; 2] = if stage == Stage::Fates {
                 [&self.ng_fates, &[]]
@@ -14389,13 +14980,13 @@ impl Lattice {
             };
             for (si, slice) in ng_slices.iter().enumerate() {
                 for &(mask, gi) in *slice {
-                    let extra = mask & !xk.mask;
+                    let extra = mask & !xkm;
                     if stage == Stage::Moves && si == 0 {
-                        if extra != 0 {
+                        if extra.is_nonzero() {
                             continue;
                         }
-                    } else if extra != 0
-                        && ((extra & extra.wrapping_sub(1)) != 0 || (extra & stage_mask) == 0)
+                    } else if extra.is_nonzero()
+                        && (!extra.is_power_of_two() || (extra & stage_mask).is_zero())
                     {
                         continue;
                     }
@@ -14404,11 +14995,11 @@ impl Lattice {
                     if run.is_empty() {
                         continue;
                     }
-                    let (pf_buf, lo, nw) = key_fields(grp.mask & xk.mask);
+                    let (pf_buf, lo, nw) = key_fields(grp.mask & xkm);
                     let (pf, xp) = (&pf_buf[lo..nw], &xk.packed[lo..nw]);
                     for &(_, i) in run {
                         let g = &self.nogoods[i as usize];
-                        debug_assert_eq!(g.mask, grp.mask);
+                        debug_assert_eq!(g.kmask(), grp.mask);
                         if !pf
                             .iter()
                             .zip(xp)
@@ -14416,7 +15007,7 @@ impl Lattice {
                             .rev()
                             .any(|((&f, &a), &b)| (a ^ b) & f != 0)
                         {
-                            if extra == 0 {
+                            if extra.is_zero() {
                                 WIT_RESOLVE[3].fetch_add(1, Relaxed);
                                 return Ok(Err(false));
                             }
@@ -14426,7 +15017,7 @@ impl Lattice {
                     }
                 }
             }
-            if !self.pool.is_empty() {
+            if !self.pool_masks.is_empty() {
                 self.pool_including_into(&xk, hits);
             }
         }
@@ -14602,7 +15193,10 @@ impl Lattice {
             && !self.taken_joint_states.is_empty()
             && matches!(
                 n_stage,
-                Stage::PostCombatBoard | Stage::EndDurations | Stage::CardSettlement
+                Stage::PostCombatBoard
+                    | Stage::PostPortal
+                    | Stage::EndDurations
+                    | Stage::CardSettlement
             )
             && joint_taken_state_key(self.nodes[n as usize].state(), self.ply_dedup)
                 .is_some_and(|jk| self.taken_joint_states.contains(&jk))
@@ -14959,17 +15553,17 @@ impl Lattice {
             Some(runs) => {
                 node.kids = ArenaVec::from_slices(arena, runs.iter().map(|&(_, a, b)| &kids[a as usize..b as usize]), kids.len());
                 node.kvars = if stage.is_joint_stage() {
-                    0
+                    KMask::ZERO
                 } else {
-                    runs.iter().fold(0, |m, r| m | kbit(r.0))
+                    runs.iter().fold(KMask::ZERO, |m, r| m | kbit(r.0))
                 };
             }
             None => {
                 node.kids = ArenaVec::from_iter(arena, ord.iter().map(|&j| kids[j as usize]));
                 node.kvars = if stage.is_joint_stage() {
-                    0
+                    KMask::ZERO
                 } else {
-                    node.kids.iter().fold(0, |m, k| m | kbit(k.var))
+                    node.kids.iter().fold(KMask::ZERO, |m, k| m | kbit(k.var))
                 };
             }
         }
@@ -15069,12 +15663,14 @@ impl Lattice {
                 self.attach_child(p, k as usize, id)?;
                 return Ok(None);
             }
-        } else if p_cs_id == 0 && (!self.canon_spawns || p_stage != Stage::Spawns) {
+        } else if p_cs_id == 0 && (!self.canon_spawns || self.use_pcb || p_stage != Stage::Spawns) {
             let key0 = self.nodes[p as usize].key.with(kid.var as usize, kid.choice);
             let may_enter_cs = self.start.base.spells_enabled
                 && (p_stage == Stage::Moves || p_stage == Stage::Fates)
-                && (key0.mask & kmask_lo(self.n_fm)) == kmask_lo(self.n_fm);
-            if !may_enter_cs {
+                && (key0.kmask() & kmask_lo(self.n_fm)) == kmask_lo(self.n_fm);
+            let may_enter_spell = self.start.base.spells_enabled
+                && matches!(p_stage, Stage::PostMoves | Stage::Spawns);
+            if !may_enter_cs && !may_enter_spell {
                 if let Some(id) = self.index.get(&self.nodes, &key0) {
                     self.child_release(p, k);
                     self.attach_child(p, k as usize, id)?;
@@ -16001,7 +16597,7 @@ impl Lattice {
                 };
                 (dead_pcb_core_hash(nd.key.hash64(), nd.cs_id), pk.hash64())
             }
-            Stage::EndDurations | Stage::CardSettlement => {
+            Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
                 let Some(sk) = self.spell_key_ref(x) else {
                     return;
                 };
@@ -16033,7 +16629,10 @@ impl Lattice {
             }
             let stage = nd0.stage;
             if (stage == Stage::PostCombatBoard && self.pcb_index.is_empty())
-                || (stage.is_spell_stage() && self.spell_index.is_empty())
+                || (matches!(
+                    stage,
+                    Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement
+                ) && self.spell_index.is_empty())
             {
                 return Ok(true);
             }
@@ -16093,7 +16692,7 @@ impl Lattice {
                         }
                     }
                 }
-                Stage::EndDurations | Stage::CardSettlement => {
+                Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
                     let Some(p_sk) = self.spell_key_ref(n) else {
                         return Ok(true);
                     };
@@ -16254,7 +16853,7 @@ impl Lattice {
 
     /// (Item 3b) Whether node `nd` decides the spawn stage canonically: its kids are one decision (joint priors).
     fn canon_at(&self, nd: &LNode) -> bool {
-        self.canon_spawns && nd.stage == Stage::Spawns
+        self.canon_spawns && nd.stage == Stage::Spawns && !self.use_pcb
     }
 
     pub fn feed_expand(&mut self, n: u32, out: &ExpandOut) {
@@ -16310,7 +16909,7 @@ impl Lattice {
         }
         let node = &mut self.nodes[n as usize];
         debug_assert!(node.prepared);
-        let canon = self.canon_spawns && node.stage == Stage::Spawns;
+        let canon = self.canon_spawns && !self.use_pcb && node.stage == Stage::Spawns;
         let is_joint = canon || node.stage.is_joint_stage();
         let compact = !canon && raw_logits.len() != node.kids.len();
         debug_assert!(
@@ -17253,7 +17852,7 @@ impl Lattice {
         let pk_id = self.pcb_key_id_of(n);
         let has_spell_key = self.spell_key_id_of(n) != NONE;
         self.touched.push(n | flags);
-        self.tmasks.push(nkey.mask);
+        self.tmasks.push(nkey.kmask());
         self.tpacked.push(nkey.packed);
         self.tsig.push(sig);
         self.texp_seq.push(0);
@@ -17262,7 +17861,9 @@ impl Lattice {
         if self.start.base.spells_enabled
             && (node_stage == Stage::CombatSpells
                 || node_stage == Stage::PostCombatBoard
+                || node_stage == Stage::PostMoves
                 || node_stage == Stage::Spawns
+                || node_stage == Stage::PostPortal
                 || node_stage.is_spell_stage()
                 || node_kind == Kind::Sink
                 || is_turn_sink_parts(self.start.stage, self.start.flipped, node_stage, node_flipped))
@@ -18370,7 +18971,7 @@ impl Lattice {
         // On non-canonical nodes, every offered variable in `pn.kvars` must be assigned on every complete turn,
         // so once `var`'s contiguous kid group is all-dead `p` has 0 remaining legal completions (O(m) cascade).
         let is_joint = pn.stage.is_joint_stage();
-        let canon = (self.canon_spawns && pn.stage == Stage::Spawns) || is_joint;
+        let canon = (self.canon_spawns && !self.use_pcb && pn.stage == Stage::Spawns) || is_joint;
         let all_dead = pn.prepared
             && if canon {
                 pn.kids.iter().all(|kid| kid.dead)
@@ -18418,6 +19019,14 @@ impl Lattice {
                 self.bump_joint_epochs(p);
                 self.invalidate_joint_scache(p);
             }
+        } else if !all_dead
+            && tstats_changed
+            && self.start.base.spells_enabled
+            && matches!(pn_stage, Stage::PostMoves | Stage::Spawns)
+        {
+            // Keep `Stage::CombatSpells` ancestor `scache` entries bit-exact when a `PostMoves`
+            // or `Spawns` descendant drops an expansion kid (`ta.kid_n -= 1`).
+            self.push_joint_real_delta(p, PCB_DELTA_DROP, k as u16, v);
         }
         if self.kidx_enabled && expanded && tpos != NONE && (tpos as usize) < self.kidx_n {
             self.kidx.remove(var as usize, choice as usize, tpos);
@@ -18648,7 +19257,7 @@ impl Lattice {
             self.stats_joint_into(p, &mut st);
             return st;
         }
-        if stage == Stage::Spawns && self.cs_keys.len() > 1 {
+        if matches!(stage, Stage::PostMoves | Stage::Spawns) && self.cs_keys.len() > 1 {
             return SLOT.with(|slot| self.stats_with(p, &mut slot.borrow_mut(), false));
         }
         if self.incremental {
@@ -18723,7 +19332,7 @@ impl Lattice {
                         b.real_log.len() as u32,
                     )
                 }),
-            Stage::EndDurations | Stage::CardSettlement => {
+            Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
                 let bh = Self::board_hash_of(&pn.key, self.pcb_key_ref(p), pn.cs_id);
                 self.spell_touched_by_board
                     .get(&bh)
@@ -18780,7 +19389,7 @@ impl Lattice {
                 .map_or((0, 0, 0), |b| {
                     (b.real_epoch, b.vl_epoch, b.real_log.len() as u32)
                 }),
-            Stage::EndDurations | Stage::CardSettlement => {
+            Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
                 let bh = Self::board_hash_of(&pn.key, self.pcb_key_ref(p), pn.cs_id);
                 self.spell_touched_by_board
                     .get(&bh)
@@ -18832,7 +19441,7 @@ impl Lattice {
             Stage::PostCombatBoard => {
                 self.stats_pcb_into_with_vl(p, st, vl_total, vl_kids, pre_zeroed_mask)
             }
-            Stage::EndDurations | Stage::CardSettlement => {
+            Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
                 self.stats_spell_into_with_vl(p, st, vl_total, vl_kids, pre_zeroed_mask)
             }
             _ => {
@@ -19133,6 +19742,31 @@ impl Lattice {
             .windows(2)
             .all(|w| (w[0].choice, w[0].cell) < (w[1].choice, w[1].cell)));
         match pn.stage {
+            Stage::PostPortal => {
+                if x_sk.portal_done != 0 && x_sk.portals_slice() == p_sk.portals_slice() {
+                    if let Ok(i) = pn
+                        .kids
+                        .binary_search_by_key(&(PORTAL_DONE_CHOICE, 0), |k| (k.choice, k.cell))
+                    {
+                        if !pn.kids[i].dead {
+                            credit_kid(i);
+                        }
+                    }
+                }
+                let p_pr = p_sk.portals_slice();
+                for &pr in x_sk.portals_slice() {
+                    if !p_pr.contains(&pr) {
+                        if let Ok(i) = pn
+                            .kids
+                            .binary_search_by_key(&(pr.dst, pr.src), |k| (k.choice, k.cell))
+                        {
+                            if !pn.kids[i].dead {
+                                credit_kid(i);
+                            }
+                        }
+                    }
+                }
+            }
             Stage::EndDurations => {
                 if x_sk.durs_done != 0
                     && x_sk.durs_slice() == p_sk.durs_slice()
@@ -19501,7 +20135,7 @@ impl Lattice {
                     }
                 }
             }
-            Stage::EndDurations | Stage::CardSettlement => {
+            Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
                 let p_sk_id = self.spell_key_id_of(p);
                 if p_sk_id == NONE {
                     return;
@@ -20009,7 +20643,7 @@ impl Lattice {
                             .cs_touched_by_core
                             .get(&pn.key.prefix(self.n_fm).hash64())
                             .is_some_and(|b| delta_len <= b.nodes.len()),
-                        Stage::EndDurations | Stage::CardSettlement => {
+                        Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
                             let bh =
                                 Self::board_hash_of(&pn.key, self.pcb_key_ref(p), pn.cs_id);
                             self.spell_touched_by_board
@@ -20070,7 +20704,7 @@ impl Lattice {
                                     prev_pos as usize,
                                     cur_log_len as usize,
                                 ),
-                                Stage::EndDurations | Stage::CardSettlement => {
+                                Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
                                     self.apply_spell_real_log_into(
                                         p,
                                         acc,
@@ -21006,7 +21640,9 @@ impl Lattice {
                 _ => self.stats_spell_sq(p),
             };
         }
-        if !self.incremental || check_stats() || (stage == Stage::Spawns && self.cs_keys.len() > 1)
+        if !self.incremental
+            || check_stats()
+            || (matches!(stage, Stage::PostMoves | Stage::Spawns) && self.cs_keys.len() > 1)
         {
             let st = self.stats(p);
             return (st.sn, st.qn);
@@ -21034,7 +21670,9 @@ impl Lattice {
             });
             return if fresh_ret { sn <= 0.0 } else { qn - own <= 1e-9 };
         }
-        if !self.incremental || check_stats() || (stage == Stage::Spawns && self.cs_keys.len() > 1)
+        if !self.incremental
+            || check_stats()
+            || (matches!(stage, Stage::PostMoves | Stage::Spawns) && self.cs_keys.len() > 1)
         {
             let (sn, qn) = self.stats_sq(p);
             return if fresh_ret { sn <= 0.0 } else { qn - own <= 1e-9 };
@@ -21052,13 +21690,13 @@ impl Lattice {
             return r;
         }
         let pk = self.nodes[p as usize].key;
-        if self.idx_root_mask != 0 && pk.conflicts(&self.idx_root_key) {
+        if self.idx_root_mask.is_nonzero() && pk.conflicts(&self.idx_root_key) {
             prof(1, t0);
             return if fresh_ret { true } else { -own <= 1e-9 };
         }
-        let active_mask = pk.mask & !self.idx_root_mask;
+        let active_mask = pk.kmask() & !self.idx_root_mask;
         let vls = self.vls();
-        if active_mask == 0 || vls < 0.0 {
+        if active_mask.is_zero() || vls < 0.0 {
             let idx = self.stats_refresh_mode(p, !self.quick_visited_plain);
             let c = &self.scache[idx];
             let r = if fresh_ret {
@@ -21098,7 +21736,7 @@ impl Lattice {
                 if (sx ^ psig) & pknown & !(u | u << 1) != 0 {
                     continue;
                 }
-                if (active_mask & !tmasks[t]) != 0 {
+                if (active_mask & !tmasks[t]).is_nonzero() {
                     continue;
                 }
                 if packed_conflicts(pf_nz, &tpacked[t]) {
@@ -21149,7 +21787,7 @@ impl Lattice {
                 if (sx ^ psig) & pknown & !(u | u << 1) != 0 {
                     continue;
                 }
-                if (active_mask & !tmasks[t]) != 0 {
+                if (active_mask & !tmasks[t]).is_nonzero() {
                     continue;
                 }
                 if packed_conflicts(pf_nz, &tpacked[t]) {
@@ -21205,7 +21843,7 @@ impl Lattice {
                     let kids = &self.nodes[x].kids[..];
                     debug_assert!(
                         kids.iter()
-                            .all(|k| k.dead || (kbit(k.var) & self.idx_root_mask) == 0)
+                            .all(|k| k.dead || (kbit(k.var) & self.idx_root_mask).is_zero())
                     );
                     self.kidx.insert_node_kids(kids, tpos as u32);
                 }
@@ -21225,7 +21863,7 @@ impl Lattice {
                         let kids = &self.nodes[x].kids[..];
                         debug_assert!(
                             kids.iter()
-                                .all(|k| k.dead || (kbit(k.var) & self.idx_root_mask) == 0)
+                                .all(|k| k.dead || (kbit(k.var) & self.idx_root_mask).is_zero())
                         );
                         self.kidx.insert_node_kids(kids, tpos);
                     }
@@ -21346,10 +21984,10 @@ impl Lattice {
         if nt == 0 {
             return 0;
         }
-        if self.idx_root_mask != 0 && pk.conflicts(&self.idx_root_key) {
+        if self.idx_root_mask.is_nonzero() && pk.conflicts(&self.idx_root_key) {
             return 0;
         }
-        let active_mask = pk.mask & !self.idx_root_mask;
+        let active_mask = pk.kmask() & !self.idx_root_mask;
         let active_ones = active_mask.count_ones();
         if active_ones == 0 {
             return nt;
@@ -21447,7 +22085,7 @@ impl Lattice {
         let stage = self.nodes[p as usize].stage;
         if !self.incremental
             || check_stats()
-            || (stage == Stage::Spawns && self.cs_keys.len() > 1)
+            || (matches!(stage, Stage::PostMoves | Stage::Spawns) && self.cs_keys.len() > 1)
         {
             return None;
         }
@@ -21515,11 +22153,11 @@ impl Lattice {
             tally_add(TALLY_PROF + 4, self.touched.len() as u64);
             SCANS.fetch_add(1, Relaxed);
             let pk = self.nodes[p as usize].key;
-            let active_mask = pk.mask & !self.idx_root_mask;
+            let active_mask = pk.kmask() & !self.idx_root_mask;
             let active_ones = active_mask.count_ones();
             self.catch_up_cidx();
             let has_nz = active_ones > 0 && kbits(active_mask).any(|v| pk.get(v) != 0);
-            let min_exp = if self.idx_root_mask != 0 {
+            let min_exp = if self.idx_root_mask.is_nonzero() {
                 kidx_min_exp_rooted()
             } else {
                 kidx_min_exp()
@@ -21589,8 +22227,8 @@ impl Lattice {
                 let seq0 = self.dseq0 + cpos as u64;
                 if self.kidx_enabled && self.last_drop_or_kill_seq < seq0 {
                     let pk = self.nodes[p as usize].key;
-                    let active_mask = pk.mask & !self.idx_root_mask;
-                    if active_mask != 0 && kbits(active_mask).any(|v| pk.get(v) != 0) {
+                    let active_mask = pk.kmask() & !self.idx_root_mask;
+                    if active_mask.is_nonzero() && kbits(active_mask).any(|v| pk.get(v) != 0) {
                         self.catch_up_kidx();
                         self.kidx.ensure_sorted_for(&pk, active_mask);
                     }
@@ -21653,7 +22291,7 @@ impl Lattice {
         let pn = &self.nodes[p as usize];
         let pk = pn.key;
         let len = self.dlog.len();
-        if self.idx_root_mask != 0 && pk.conflicts(&self.idx_root_key) {
+        if self.idx_root_mask.is_nonzero() && pk.conflicts(&self.idx_root_key) {
             c.pos = len;
             return;
         }
@@ -21676,8 +22314,9 @@ impl Lattice {
     ) {
         let pn = &self.nodes[p as usize];
         let pk = pn.key;
+        let pkm = pk.kmask();
         let len = self.dlog.len();
-        let active_mask = pk.mask & !self.idx_root_mask;
+        let active_mask = pkm & !self.idx_root_mask;
         let active_ones = active_mask.count_ones();
         let canon = self.canon_at(pn);
         let p_stage = stage_code(pn.stage);
@@ -21711,7 +22350,7 @@ impl Lattice {
         let mut min_exp_tpos = u32::MAX;
         // Lazy `slot_m` init: skip ~50-100 scattered writes on calls with 0 matching log entries.
         let mut slot_ready = false;
-        let mut allowed: KMask = 0;
+        let mut allowed = KMask::ZERO;
         let mut stop_slot = u16::MAX;
         macro_rules! ensure_slot {
             () => {
@@ -21720,7 +22359,7 @@ impl Lattice {
                     for (i, k) in pn.kids.iter().enumerate() {
                         if !k.dead {
                             allowed |= kbit(k.var);
-                            slot_m[k.var as usize * 64 + k.choice as usize] = i as u16;
+                            slot_m[k.var as usize * 256 + k.choice as usize] = i as u16;
                             if canon && canon_is_stop(k) {
                                 stop_slot = i as u16;
                             }
@@ -21791,7 +22430,7 @@ impl Lattice {
                 let t = d.tpos as usize;
                 let xmask = tmasks[t];
                 let missing = active_mask & !xmask;
-                if missing != 0 {
+                if missing.is_nonzero() {
                     let kid_atoms = matches!(d.tag, Tag::Expand | Tag::Drop | Tag::Unkid);
                     if !(kid_atoms && missing.is_power_of_two()) {
                         continue;
@@ -21821,7 +22460,7 @@ impl Lattice {
                     let slot: &[u16; SLOTS] = (&slot_m[..SLOTS]).try_into().expect("slot table");
                     let x = raw & TNODE_MASK;
                     let xn = &self.nodes[x as usize];
-                    let raw_extra = xmask & !pk.mask;
+                    let raw_extra = xmask & !pkm;
                     let extra = raw_extra & allowed;
                     let credit_miss = |st: &mut StatsAcc<'_>, sign: f64, kv: f32| {
                         let w = sign * f64::from(kv);
@@ -21837,7 +22476,7 @@ impl Lattice {
                             return;
                         }
                         for v in kbits(extra) {
-                            let s = slot[(v * 64 + packed_get(xp, v) as usize) & (SLOTS - 1)];
+                            let s = slot[(v * 256 + packed_get(xp, v) as usize) & (SLOTS - 1)];
                             if let Some(k) = st.kids.get_mut(s as usize) {
                                 k.0 += sign;
                                 k.1 += w;
@@ -21846,7 +22485,7 @@ impl Lattice {
                     };
                     match d.tag {
                         Tag::Expand => {
-                            if xn.kvars & missing != 0 {
+                            if (xn.kvars & missing).is_nonzero() {
                                 let key = (mv as u8, pk.get(mv));
                                 if let Ok(i) = xn.kids.binary_search_by_key(&key, |k| (k.var, k.choice)) {
                                     let k = &xn.kids[i];
@@ -21879,7 +22518,7 @@ impl Lattice {
                 }
                 ensure_slot!();
                 let slot: &[u16; SLOTS] = (&slot_m[..SLOTS]).try_into().expect("slot table");
-                let raw_extra = xmask & !pk.mask;
+                let raw_extra = xmask & !pkm;
                 let extra = raw_extra & allowed;
                 let credit = |kids: &mut [(f64, f64)], cn: f64, cw: f64| {
                     if canon {
@@ -21892,7 +22531,7 @@ impl Lattice {
                         return;
                     }
                     for v in kbits(extra) {
-                        let s = slot[(v * 64 + packed_get(xp, v) as usize) & (SLOTS - 1)];
+                        let s = slot[(v * 256 + packed_get(xp, v) as usize) & (SLOTS - 1)];
                         if let Some(k) = kids.get_mut(s as usize) {
                             k.0 += cn;
                             k.1 += cw;
@@ -21926,7 +22565,7 @@ impl Lattice {
                         }
                     } else {
                         for v in kbits(extra) {
-                            let s = slot[(v * 64 + packed_get(xp, v) as usize) & (SLOTS - 1)];
+                            let s = slot[(v * 256 + packed_get(xp, v) as usize) & (SLOTS - 1)];
                             if s != u16::MAX {
                                 sl[ns] = s;
                                 ns += 1;
@@ -22006,7 +22645,7 @@ impl Lattice {
                                 while i < ks.len() && ks[i].var == v {
                                     let k = &ks[i];
                                     let sl =
-                                        slot[(v as usize * 64 + k.choice as usize) & (SLOTS - 1)];
+                                        slot[(v as usize * 256 + k.choice as usize) & (SLOTS - 1)];
                                     if sl != u16::MAX
                                         && (!k.dead
                                             || (has_kdeath
@@ -22034,9 +22673,11 @@ impl Lattice {
                             st.w -= w;
                             credit(st.kids, -1.0, -w);
                         }
-                        if t_stage == p_stage && (!canon || x == p) && (allowed & kbit(k.var)) != 0
+                        if t_stage == p_stage
+                            && (!canon || x == p)
+                            && (allowed & kbit(k.var)).is_nonzero()
                         {
-                            let s = slot[(k.var as usize * 64 + k.choice as usize) & (SLOTS - 1)];
+                            let s = slot[(k.var as usize * 256 + k.choice as usize) & (SLOTS - 1)];
                             if let Some(slot_k) = st.kids.get_mut(s as usize) {
                                 slot_k.0 -= 1.0;
                                 slot_k.1 -= f64::from(k.v);
@@ -22048,9 +22689,11 @@ impl Lattice {
                         let x = raw & TNODE_MASK;
                         let t_stage = (raw >> TSTAGE_SHIFT) & 3;
                         let k = &self.nodes[x as usize].kids[d.kid as usize];
-                        if t_stage == p_stage && (!canon || x == p) && (allowed & kbit(k.var)) != 0
+                        if t_stage == p_stage
+                            && (!canon || x == p)
+                            && (allowed & kbit(k.var)).is_nonzero()
                         {
-                            let s = slot[(k.var as usize * 64 + k.choice as usize) & (SLOTS - 1)];
+                            let s = slot[(k.var as usize * 256 + k.choice as usize) & (SLOTS - 1)];
                             if let Some(slot_k) = st.kids.get_mut(s as usize) {
                                 slot_k.0 -= 1.0;
                                 slot_k.1 -= f64::from(k.v);
@@ -22081,7 +22724,7 @@ impl Lattice {
                             let kv = f64::from(e.v);
                             st.n += 1.0;
                             st.w += kv;
-                            let raw_extra = tmasks[t] & !pk.mask;
+                            let raw_extra = tmasks[t] & !pkm;
                             if canon {
                                 if let Some(s) =
                                     canon_kid_slot_packed(&tpacked[t], raw_extra, slot, stop_slot)
@@ -22093,11 +22736,11 @@ impl Lattice {
                                 }
                             } else {
                                 let extra = raw_extra & allowed;
-                                if extra != 0 {
+                                if extra.is_nonzero() {
                                     let xp = &tpacked[t];
                                     for ev in kbits(extra) {
                                         let s = slot
-                                            [(ev * 64 + packed_get(xp, ev) as usize) & (SLOTS - 1)];
+                                            [(ev * 256 + packed_get(xp, ev) as usize) & (SLOTS - 1)];
                                         if let Some(k) = st.kids.get_mut(s as usize) {
                                             k.0 += 1.0;
                                             k.1 += kv;
@@ -22143,7 +22786,7 @@ impl Lattice {
                         let kv = f64::from(e.v);
                         st.n += 1.0;
                         st.w += kv;
-                        let raw_extra = xmask & !pk.mask;
+                        let raw_extra = xmask & !pkm;
                         if canon {
                             if let Some(s) = canon_kid_slot_packed(xp, raw_extra, slot, stop_slot) {
                                 if let Some(k) = st.kids.get_mut(s as usize) {
@@ -22155,7 +22798,7 @@ impl Lattice {
                             let extra = raw_extra & allowed;
                             for ev in kbits(extra) {
                                 let s =
-                                    slot[(ev * 64 + packed_get(xp, ev) as usize) & (SLOTS - 1)];
+                                    slot[(ev * 256 + packed_get(xp, ev) as usize) & (SLOTS - 1)];
                                 if let Some(k) = st.kids.get_mut(s as usize) {
                                     k.0 += 1.0;
                                     k.1 += kv;
@@ -22168,7 +22811,7 @@ impl Lattice {
         }
         if slot_ready {
             for k in &pn.kids {
-                slot_m[k.var as usize * 64 + k.choice as usize] = u16::MAX;
+                slot_m[k.var as usize * 256 + k.choice as usize] = u16::MAX;
             }
         }
     }
@@ -22219,22 +22862,26 @@ impl Lattice {
     ) {
         let pn = &self.nodes[p as usize];
         let pk = pn.key;
+        let pkm = pk.kmask();
         let canon = self.canon_at(pn);
         let p_stage = stage_code(pn.stage);
-        let filter_cs = pn.stage == Stage::Spawns && self.cs_keys.len() > 1;
+        let filter_cs =
+            matches!(pn.stage, Stage::PostMoves | Stage::Spawns) && self.cs_keys.len() > 1;
         let p_cs_id = pn.cs_id;
         st.reset_with_mask(pre_zeroed_mask);
         let nt = self.touched.len();
-        if nt == 0 || (use_index && self.idx_root_mask != 0 && pk.conflicts(&self.idx_root_key)) {
+        if nt == 0
+            || (use_index && self.idx_root_mask.is_nonzero() && pk.conflicts(&self.idx_root_key))
+        {
             return;
         }
-        let can_cidx = use_index && self.cidx_n == nt;
+        let can_cidx = use_index && !filter_cs && self.cidx_n == nt;
         let can_kidx =
             can_cidx && self.kidx_enabled && self.kidx_n == nt && self.exp_pending.is_empty();
         let active_mask = if use_index {
-            pk.mask & !self.idx_root_mask
+            pkm & !self.idx_root_mask
         } else {
-            pk.mask
+            pkm
         };
         let active_ones = active_mask.count_ones();
         let (positions, scan_v) = if can_cidx && active_ones > 0 {
@@ -22249,12 +22896,12 @@ impl Lattice {
             ScanIter::All(r) if r.is_empty() => return,
             _ => {}
         }
-        let mut allowed: KMask = 0;
+        let mut allowed = KMask::ZERO;
         let mut stop_slot = u16::MAX;
         for (i, k) in pn.kids.iter().enumerate() {
             if !k.dead {
                 allowed |= kbit(k.var);
-                slot_m[k.var as usize * 64 + k.choice as usize] = i as u16;
+                slot_m[k.var as usize * 256 + k.choice as usize] = i as u16;
                 if canon && canon_is_stop(k) {
                     stop_slot = i as u16;
                 }
@@ -22283,7 +22930,7 @@ impl Lattice {
             |st: &mut StatsAcc<'_>, xmask: KMask, xp: &[u64; WORDS], cn: f64, cw: f64| {
                 st.n += cn;
                 st.w += cw;
-                let raw_extra = xmask & !pk.mask;
+                let raw_extra = xmask & !pkm;
                 if canon {
                     if let Some(s) = canon_kid_slot_packed(xp, raw_extra, slot, stop_slot) {
                         if let Some(k) = st.kids.get_mut(s as usize) {
@@ -22295,7 +22942,7 @@ impl Lattice {
                 }
                 let extra = raw_extra & allowed;
                 for v in kbits(extra) {
-                    let s = slot[(v * 64 + packed_get(xp, v) as usize) & (SLOTS - 1)];
+                    let s = slot[(v * 256 + packed_get(xp, v) as usize) & (SLOTS - 1)];
                     if let Some(k) = st.kids.get_mut(s as usize) {
                         k.0 += cn;
                         k.1 += cw;
@@ -22330,11 +22977,11 @@ impl Lattice {
             }
             let xmask = tmasks[t];
             let missing = if active_ones == 0 {
-                0
+                KMask::ZERO
             } else {
                 let miss = active_mask & !xmask;
-                if miss != 0 {
-                    if (use_index && (raw & TEXP_BIT) == 0) || miss & miss.wrapping_sub(1) != 0 {
+                if miss.is_nonzero() {
+                    if (use_index && (raw & TEXP_BIT) == 0) || !miss.is_power_of_two() {
                         return;
                     }
                     let mv = miss.trailing_zeros() as usize;
@@ -22410,9 +23057,9 @@ impl Lattice {
                 }
                 k
             };
-            let raw_extra = xmask & !pk.mask;
+            let raw_extra = xmask & !pkm;
             let extra = raw_extra & allowed;
-            if missing == 0 {
+            if missing.is_zero() {
                 let ta = &tstats[t];
                 let (xn_n, xn_vl) = if kept {
                     (ta.n.saturating_sub(ta.vl), 0)
@@ -22481,7 +23128,7 @@ impl Lattice {
                     }
                 } else {
                     for v in kbits(extra) {
-                        let s = slot[(v * 64 + packed_get(xp, v) as usize) & (SLOTS - 1)];
+                        let s = slot[(v * 256 + packed_get(xp, v) as usize) & (SLOTS - 1)];
                         if s == u16::MAX {
                             continue;
                         }
@@ -22527,7 +23174,7 @@ impl Lattice {
                             if kid.dead {
                                 continue;
                             }
-                            let s = slot[(v as usize * 64 + kid.choice as usize) & (SLOTS - 1)];
+                            let s = slot[(v as usize * 256 + kid.choice as usize) & (SLOTS - 1)];
                             if let Some(k) = st.kids.get_mut(s as usize) {
                                 k.0 += 1.0;
                                 k.1 += f64::from(kid.v);
@@ -22537,7 +23184,7 @@ impl Lattice {
                 }
             } else if missing.count_ones() == 1 && (raw & TEXP_BIT) != 0 {
                 let xn = &self.nodes[x as usize];
-                if !xn.stage.is_joint_stage() && (xn.kvars & missing) != 0 {
+                if !xn.stage.is_joint_stage() && (xn.kvars & missing).is_nonzero() {
                     let v = missing.trailing_zeros() as u8;
                     let c = pk.get(v as usize);
                     if let Ok(i) = xn.kids.binary_search_by_key(&(v, c), |k| (k.var, k.choice)) {
@@ -22664,7 +23311,7 @@ impl Lattice {
         }
         SCAN_VISITED.fetch_add(n_pos, Relaxed);
         for k in &pn.kids {
-            slot_m[k.var as usize * 64 + k.choice as usize] = u16::MAX;
+            slot_m[k.var as usize * 256 + k.choice as usize] = u16::MAX;
         }
     }
 
@@ -23705,8 +24352,11 @@ impl Lattice {
         let bit = match self.nodes[n as usize].stage {
             Stage::Fates => 1,
             Stage::Moves => 2,
-            Stage::Spawns => 4,
-            Stage::Terminal
+            Stage::Spawns if !self.use_pcb => 4,
+            Stage::Spawns
+            | Stage::PostMoves
+            | Stage::PostPortal
+            | Stage::Terminal
             | Stage::PickNecro
             | Stage::PostCombatBoard
             | Stage::CombatSpells
@@ -23846,9 +24496,10 @@ impl Lattice {
             });
         }
         let xk = xn.key;
+        let xkm = xk.kmask();
         let stage = xn.stage;
         let var_bit = kbit(var);
-        if xk.mask & var_bit != 0 {
+        if (xkm & var_bit).is_nonzero() {
             return Ok(QuickStep::Missing);
         }
         match stage {
@@ -23871,12 +24522,12 @@ impl Lattice {
             };
             for (si, slice) in ng_slices.iter().enumerate() {
                 for &(mask, gi) in *slice {
-                    let extra = mask & !xk.mask;
+                    let extra = mask & !xkm;
                     if stage == Stage::Moves && si == 0 {
-                        if extra != 0 {
+                        if extra.is_nonzero() {
                             continue;
                         }
-                    } else if extra != 0 && extra != var_bit {
+                    } else if extra.is_nonzero() && extra != var_bit {
                         continue;
                     }
                     let grp = &self.ng_groups[gi as usize];
@@ -23884,7 +24535,7 @@ impl Lattice {
                     if run.is_empty() {
                         continue;
                     }
-                    let (pf_buf, lo, nw) = key_fields(grp.mask & xk.mask);
+                    let (pf_buf, lo, nw) = key_fields(grp.mask & xkm);
                     let (pf, xp) = (&pf_buf[lo..nw], &xk.packed[lo..nw]);
                     for &(_, i) in run {
                         let g = &self.nogoods[i as usize];
@@ -23895,7 +24546,7 @@ impl Lattice {
                             .rev()
                             .any(|((&f, &a), &b)| (a ^ b) & f != 0)
                         {
-                            if extra == 0 {
+                            if extra.is_zero() {
                                 WIT_RESOLVE[3].fetch_add(1, Relaxed);
                                 return Ok(QuickStep::Dead);
                             }
@@ -23917,7 +24568,7 @@ impl Lattice {
         let mut hits_loaded = false;
         if fm && !self.nodes[x as usize].state().resolve_pending_is_noop() {
             let t_res = Tick::now();
-            if !self.pool.is_empty() {
+            if !self.pool_masks.is_empty() {
                 hits = self.pool_including(&xk);
                 hits_loaded = true;
             }
@@ -24095,7 +24746,7 @@ impl Lattice {
                             });
                         st.ensure_turn_lists();
                         st.derive_ictx_from_parent(parent);
-                        if !hits_loaded && !self.pool.is_empty() {
+                        if !hits_loaded && !self.pool_masks.is_empty() {
                             hits = self.pool_including(&xk);
                         }
                         let ng_cap = nogood_cap();
@@ -24299,7 +24950,9 @@ impl Lattice {
                 }
                 Ok(QuickStep::Kid(k))
             }
-            Stage::PostCombatBoard
+            Stage::PostMoves
+            | Stage::PostPortal
+            | Stage::PostCombatBoard
             | Stage::CombatSpells
             | Stage::EndDurations
             | Stage::CardSettlement => Ok(QuickStep::Missing),
@@ -25636,17 +26289,19 @@ impl Lattice {
         }
         if matches!(
             stage,
-            Stage::Spawns
+            Stage::PostMoves
+                | Stage::Spawns
                 | Stage::Terminal
                 | Stage::PickNecro
                 | Stage::CombatSpells
+                | Stage::PostPortal
                 | Stage::EndDurations
                 | Stage::CardSettlement
         ) {
             FEV.with(|c| c.set(4));
             if self.take_mode
                 && !self.taken_joint_states.is_empty()
-                && matches!(stage, Stage::EndDurations | Stage::CardSettlement)
+                && matches!(stage, Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement)
             {
                 self.ensure_state(n);
                 if let Some(jk) =
@@ -25660,12 +26315,13 @@ impl Lattice {
                 }
             }
             // Prefer any live stage-exit `DONE` choice immediately on spell joint stages
-            // (`CombatSpells`, `EndDurations`, `CardSettlement` except `S1_WELL`) so follow mode
-            // exits cleanly in 1 step (0 backtracks, 0 follow give-ups), falling through to `select`
-            // only if `DONE` is already dead/taken. At `S1_WELL` (2 kids: `UseManaWell` vs
-            // `SkipManaWell`, 0 dead-end risk), let PUCT `select` choose freely (Wave 46).
+            // (`CombatSpells`, `PostPortal`, `EndDurations`, `CardSettlement` except `S1_WELL`) so
+            // follow mode exits cleanly in 1 step (0 backtracks, 0 follow give-ups), falling
+            // through to `select` only if `DONE` is already dead/taken. At `S1_WELL` (2 kids:
+            // `UseManaWell` vs `SkipManaWell`, 0 dead-end risk), let PUCT `select` choose freely.
             let done_choice = match stage {
                 Stage::CombatSpells => Some(CS_DONE_CHOICE),
+                Stage::PostPortal => Some(PORTAL_DONE_CHOICE),
                 Stage::EndDurations => Some(END_DUR_DONE_CHOICE),
                 Stage::CardSettlement => {
                     let is_s1_well = self.nodes[n as usize]
@@ -27400,7 +28056,8 @@ impl Lattice {
                 at = self.child(at, k)?;
                 continue;
             }
-            let cs_filter = (nd.stage == Stage::Spawns).then_some(nd.cs_id);
+            let cs_filter =
+    matches!(nd.stage, Stage::PostMoves | Stage::Spawns).then_some(nd.cs_id);
             let (n, w) = sum(&nd.key, cs_filter);
             if n <= 0.0 {
                 break;
@@ -27446,7 +28103,7 @@ impl Lattice {
                     .map(|k| k.var)
                     .collect();
                 vars.dedup();
-                vars.retain(|&v| tk.mask & (1 << v) != 0);
+                vars.retain(|&v| tk.has(v as usize));
                 if vars.is_empty() {
                     break;
                 }
@@ -27492,7 +28149,8 @@ impl Lattice {
                 .collect();
             return (tot, per);
         }
-        let cs_filter = (nd.stage == Stage::Spawns).then_some(nd.cs_id);
+        let cs_filter =
+    matches!(nd.stage, Stage::PostMoves | Stage::Spawns).then_some(nd.cs_id);
         let keys: Vec<(Key, u16, f64, f64)> = turns
             .iter()
             .map(|&(s, n, w)| {
@@ -27548,7 +28206,8 @@ impl Lattice {
             .map(|(k, (kn, kw))| (k.cell, k.choice, kn as f32, ret_mean(kn, kw), kn as f32))
             .collect();
         if self.canon_at(nd) {
-            let cs_filter = (nd.stage == Stage::Spawns).then_some(nd.cs_id);
+            let cs_filter =
+    matches!(nd.stage, Stage::PostMoves | Stage::Spawns).then_some(nd.cs_id);
             let keys: Vec<(Key, u16, f64, f64)> = turns
                 .iter()
                 .map(|&(s, tn, tw)| {
@@ -27922,7 +28581,7 @@ impl Lattice {
         if self.canon_at(nd) || nd.stage.is_joint_stage() {
             return nd.kids.iter().all(|k| k.dead);
         }
-        let mut live_vars: KMask = 0;
+        let mut live_vars = KMask::ZERO;
         for k in &nd.kids {
             if !k.dead {
                 live_vars |= kbit(k.var);
@@ -27950,7 +28609,7 @@ impl Lattice {
             return live_idx;
         }
         let mut first_live = None;
-        let mut live_vars: KMask = 0;
+        let mut live_vars = KMask::ZERO;
         let mut prev_var = u8::MAX;
         let mut var_live = 0u32;
         for (idx, k) in nd.kids.iter().enumerate() {
@@ -28084,7 +28743,7 @@ impl Lattice {
                     .map(|k| k.var)
                     .collect();
                 vars.dedup();
-                vars.retain(|&v| tk.mask & (1 << v) != 0);
+                vars.retain(|&v| tk.has(v as usize));
                 if vars.is_empty() {
                     break;
                 }
@@ -28672,7 +29331,7 @@ impl Lattice {
                                     }
                                 }
                             }
-                            Stage::EndDurations | Stage::CardSettlement => {
+                            Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
                                 if let Some(p_sk) = self.spell_key_ref(n) {
                                     let offered = if node.stage == Stage::CardSettlement {
                                         self.spell_node_offered(n)
@@ -28721,19 +29380,20 @@ impl Lattice {
                         continue;
                     }
                     let pk = node.key;
-                    let filter_cs = node.stage == Stage::Spawns
+                    let pkm = pk.kmask();
+                    let filter_cs = matches!(node.stage, Stage::PostMoves | Stage::Spawns)
                         && self.cs_keys.len() > 1
                         && !spell_atoms.is_empty();
                     let p_cs_id = node.cs_id;
-                    let canon = self.canon_at(node);
-                    let (pf_buf, lo, nw) = key_fields(pk.mask);
+                    let canon = self.canon_spawns && !self.use_pcb && node.stage == Stage::Spawns;
+                    let (pf_buf, lo, nw) = key_fields(pkm);
                     let (pf, pp) = (&pf_buf[lo..nw], &pk.packed[lo..nw]);
                     kid_stats.clear();
                     kid_stats.resize(node.kids.len(), (0.0f64, 0.0f64));
                     let tot = SLOT.with(|slot_cell| {
                         let mut slot_m = slot_cell.borrow_mut();
-                        let mut allowed: KMask = 0;
-                        let mut open_mask: KMask = 0;
+                        let mut allowed = KMask::ZERO;
+                        let mut open_mask = KMask::ZERO;
                         let mut stop_slot = u16::MAX;
                         for (k, kid) in node.kids.iter().enumerate() {
                             if canon && !canon_is_stop(kid) {
@@ -28744,7 +29404,7 @@ impl Lattice {
                                     stop_slot = k as u16;
                                 } else {
                                     allowed |= kbit(kid.var);
-                                    slot_m[kid.var as usize * 64 + kid.choice as usize] = k as u16;
+                                    slot_m[kid.var as usize * 256 + kid.choice as usize] = k as u16;
                                 }
                             }
                         }
@@ -28756,7 +29416,8 @@ impl Lattice {
                             {
                                 continue;
                             }
-                            if pk.mask & !ak.mask != 0
+                            let akm = ak.kmask();
+                            if (pkm & !akm).is_nonzero()
                                 || pf
                                     .iter()
                                     .zip(pp)
@@ -28771,14 +29432,14 @@ impl Lattice {
                             if canon {
                                 let mut all_zero = true;
                                 for v in kbits(open_mask) {
-                                    if ak.mask & kbit(v as u8) == 0 {
+                                    if !akm.test(v) {
                                         all_zero = false;
                                         break;
                                     }
                                     let c = ak.get(v) as usize;
                                     if c != 0 {
                                         all_zero = false;
-                                        let s = slot[(v * 64 + c) & (SLOTS - 1)];
+                                        let s = slot[(v * 256 + c) & (SLOTS - 1)];
                                         if let Some(ks) = kid_stats.get_mut(s as usize) {
                                             ks.0 += 1.0;
                                             ks.1 += v64;
@@ -28793,9 +29454,9 @@ impl Lattice {
                                     }
                                 }
                             } else {
-                                let e = ak.mask & !pk.mask & allowed;
+                                let e = akm & !pkm & allowed;
                                 for v in kbits(e) {
-                                    let s = slot[(v * 64 + ak.get(v) as usize) & (SLOTS - 1)];
+                                    let s = slot[(v * 256 + ak.get(v) as usize) & (SLOTS - 1)];
                                     if let Some(ks) = kid_stats.get_mut(s as usize) {
                                         ks.0 += 1.0;
                                         ks.1 += v64;
@@ -28804,7 +29465,7 @@ impl Lattice {
                             }
                         }
                         for kid in &node.kids {
-                            slot_m[kid.var as usize * 64 + kid.choice as usize] = u16::MAX;
+                            slot_m[kid.var as usize * 256 + kid.choice as usize] = u16::MAX;
                         }
                         tot_n as f64
                     });
@@ -29024,9 +29685,9 @@ impl Lattice {
             }
         } else if self.start.stage == Stage::PickNecro {
             Stage::PickNecro
-        } else if (target.mask & !kmask_lo(self.n_fm)) != 0 {
+        } else if (target.kmask() & !kmask_lo(self.n_fm)).is_nonzero() {
             Stage::Spawns
-        } else if (target.mask & !kmask_lo(self.n_f)) != 0 {
+        } else if (target.kmask() & !kmask_lo(self.n_f)).is_nonzero() {
             Stage::Moves
         } else {
             self.nodes[0].stage
@@ -29045,7 +29706,7 @@ impl Lattice {
             fail_reason,
             wit_reason,
             last_reached_stage: nd.stage,
-            last_reached_key_bits: nd.key.mask.count_ones(),
+            last_reached_key_bits: nd.key.kmask().count_ones(),
             last_reached_cs_key: self.node_cs_key(at),
             last_reached_pcb_key: self.node_pcb_key(at),
             last_reached_spell_key: self.node_spell_key(at),
@@ -29238,7 +29899,10 @@ impl Lattice {
             && tck.n_disps == 0
             && pcb_target.is_none()
             && spell_target.is_none()
-            && stage == Stage::PostCombatBoard
+            && matches!(
+                stage,
+                Stage::PostCombatBoard | Stage::PostMoves | Stage::Spawns
+            )
             && kind == Kind::Inner
             && cur_ck == Some(&CsNodeKey::EMPTY_DONE)
     }
@@ -29333,7 +29997,7 @@ impl Lattice {
                 } else {
                     nd.kids.iter().position(|k| {
                         !k.dead
-                            && (target.mask & kbit(k.var)) != 0
+                            && target.has(k.var as usize)
                             && target.get(k.var as usize) == k.choice
                     })
                 };
@@ -29468,7 +30132,7 @@ impl Lattice {
                         .enumerate()
                         .filter(|(_, k)| {
                             !k.dead
-                                && (target.mask & kbit(k.var)) != 0
+                                && target.has(k.var as usize)
                                 && target.get(k.var as usize) == k.choice
                         })
                         .map(|(i, _)| i)
@@ -29583,6 +30247,27 @@ impl Lattice {
             if st.invalid {
                 continue;
             }
+            while st.stage == Stage::PostMoves
+                && st.flipped == self.start.flipped
+                && !st.invalid
+                && key != *target
+            {
+                let next = st.undecided().iter().copied().find(|&c| {
+                    let v = self.var(&st, c);
+                    v < MAX_VARS && target.has(v)
+                });
+                let Some(c) = next else { break };
+                let v = self.var(&st, c);
+                let ch = target.get(v);
+                key = key.with(v, ch);
+                st = st.lattice_child_at_pooled_same(Some(c), ch, wit_fm, Some(true));
+                if st.stage == Stage::Spawns && st.flipped == self.start.flipped {
+                    stepped = true;
+                }
+            }
+            if st.invalid {
+                continue;
+            }
             if stepped && st.stage == Stage::Spawns && st.flipped == self.start.flipped {
                 key = collapse_unbuyable_spawns(key, &mut st, self.start.flipped, self.n_fm)?;
                 stepped = false;
@@ -29594,13 +30279,20 @@ impl Lattice {
             {
                 let next = st.undecided().iter().copied().find(|&c| {
                     let v = self.var(&st, c);
-                    v < MAX_VARS && (target.mask & kbit(v as u8)) != 0
+                    v < MAX_VARS && target.has(v)
                 });
                 let Some(c) = next else { break };
                 let v = self.var(&st, c);
                 let ch = target.get(v);
                 key = key.with(v, ch);
                 st = st.lattice_child_at_pooled_same(Some(c), ch, wit_fm, Some(true));
+                if st.stage == Stage::Spawns
+                    && st.flipped == self.start.flipped
+                    && !st.invalid
+                    && (st.post_cat3().is_some() || st.resolve_pending_is_noop())
+                {
+                    key = collapse_unbuyable_spawns(key, &mut st, self.start.flipped, self.n_fm)?;
+                }
             }
             if st.invalid {
                 continue;
@@ -29804,7 +30496,7 @@ impl Lattice {
         // Verify witness agrees with every fate/move committed in `target` (never repair a
         // mismatched witness — return `Err` so `reach_with_witness_full_diag` falls through cleanly
         // to `reach_walk`).
-        for v in kbits(target.mask) {
+        for v in kbits(target.kmask()) {
             if v >= self.n_fm {
                 break;
             }
@@ -29848,7 +30540,7 @@ impl Lattice {
                         let v = self.var_of[c] as usize;
                         if v >= self.n_f
                             && v < self.n_fm
-                            && (target.mask & kbit(v as u8)) != 0
+                            && target.has(v)
                             && target.get(v) != 0
                         {
                             return Ok(Err("wit_pcb_noncombat_move_mismatch"));
@@ -29877,7 +30569,7 @@ impl Lattice {
         while st.stage == Stage::Fates && st.flipped == self.start.flipped && !st.invalid {
             let next = st.undecided().iter().copied().find(|&c| {
                 let v = self.var(&st, c);
-                v < MAX_VARS && (target.mask & kbit(v as u8)) != 0
+                v < MAX_VARS && target.has(v)
             });
             let Some(c) = next else { break };
             let v = self.var(&st, c);
@@ -29891,7 +30583,7 @@ impl Lattice {
         while st.stage == Stage::Moves && st.flipped == self.start.flipped && !st.invalid {
             let next = st.undecided().iter().copied().find(|&c| {
                 let v = self.var(&st, c);
-                v < MAX_VARS && (target.mask & kbit(v as u8)) != 0
+                v < MAX_VARS && target.has(v)
             });
             let Some(c) = next else { break };
             let v = self.var(&st, c);
@@ -29948,6 +30640,29 @@ impl Lattice {
         if greedy_err.is_none() && st.invalid {
             greedy_err = Some("wit_cs_invalid");
         }
+        if greedy_err.is_none() {
+            while st.stage == Stage::PostMoves
+                && st.flipped == self.start.flipped
+                && !st.invalid
+                && key != *target
+            {
+                let next = st.undecided().iter().copied().find(|&c| {
+                    let v = self.var(&st, c);
+                    v < MAX_VARS && target.has(v)
+                });
+                let Some(c) = next else { break };
+                let v = self.var(&st, c);
+                let ch = target.get(v);
+                key = key.with(v, ch);
+                st = st.lattice_child_at_pooled_same(Some(c), ch, &wit_fm, Some(true));
+                if st.stage == Stage::Spawns && st.flipped == self.start.flipped {
+                    stepped_to_spawns = true;
+                }
+            }
+            if st.invalid {
+                greedy_err = Some("wit_post_moves_invalid");
+            }
+        }
         if greedy_err.is_none()
             && stepped_to_spawns
             && st.stage == Stage::Spawns
@@ -29956,16 +30671,27 @@ impl Lattice {
             key = collapse_unbuyable_spawns(key, &mut st, self.start.flipped, self.n_fm)?;
         }
         if greedy_err.is_none() {
-            while st.stage == Stage::Spawns && st.flipped == self.start.flipped && key != *target {
+            while st.stage == Stage::Spawns
+                && st.flipped == self.start.flipped
+                && !st.invalid
+                && key != *target
+            {
                 let next = st.undecided().iter().copied().find(|&c| {
                     let v = self.var(&st, c);
-                    v < MAX_VARS && (target.mask & kbit(v as u8)) != 0
+                    v < MAX_VARS && target.has(v)
                 });
                 let Some(c) = next else { break };
                 let v = self.var(&st, c);
                 let ch = target.get(v);
                 key = key.with(v, ch);
                 st = st.lattice_child_at_pooled_same(Some(c), ch, &wit_fm, Some(true));
+                if st.stage == Stage::Spawns
+                    && st.flipped == self.start.flipped
+                    && !st.invalid
+                    && (st.post_cat3().is_some() || st.resolve_pending_is_noop())
+                {
+                    key = collapse_unbuyable_spawns(key, &mut st, self.start.flipped, self.n_fm)?;
+                }
             }
             if key != *target || st.invalid {
                 greedy_err = Some("wit_spawns_key_mismatch");
@@ -30142,7 +30868,7 @@ impl Lattice {
     ) -> Result<StdResult<u32, &'static str>> {
         let mut wit_fm = Self::strip_post_combat_witness_spells(witness, false);
         // Verify witness agrees with every fate/move committed in `target`.
-        for v in kbits(target.mask) {
+        for v in kbits(target.kmask()) {
             if v >= self.n_fm {
                 break;
             }
@@ -30187,7 +30913,7 @@ impl Lattice {
                         let v = self.var_of[c] as usize;
                         if v >= self.n_f
                             && v < self.n_fm
-                            && (target.mask & kbit(v as u8)) != 0
+                            && target.has(v)
                             && target.get(v) != 0
                         {
                             return Ok(Err("wit_pcb_noncombat_move_mismatch"));
@@ -30218,7 +30944,7 @@ impl Lattice {
         while st.stage == Stage::Fates && st.flipped == self.start.flipped && !st.invalid {
             let next = st.undecided().iter().copied().find(|&c| {
                 let v = self.var(&st, c);
-                v < MAX_VARS && (target.mask & kbit(v as u8)) != 0
+                v < MAX_VARS && target.has(v)
             });
             let Some(c) = next else {
                 break;
@@ -30235,7 +30961,7 @@ impl Lattice {
         while st.stage == Stage::Moves && st.flipped == self.start.flipped && !st.invalid {
             let next = st.undecided().iter().copied().find(|&c| {
                 let v = self.var(&st, c);
-                v < MAX_VARS && (target.mask & kbit(v as u8)) != 0
+                v < MAX_VARS && target.has(v)
             });
             let Some(c) = next else {
                 break;
@@ -30251,6 +30977,30 @@ impl Lattice {
         if st.invalid {
             return Ok(Err("wit_fm_invalid"));
         }
+        // 2b. Step through any `Stage::PostMoves` commitments in `target`.
+        while st.stage == Stage::PostMoves
+            && st.flipped == self.start.flipped
+            && !st.invalid
+            && key != *target
+        {
+            let next = st.undecided().iter().copied().find(|&c| {
+                let v = self.var(&st, c);
+                v < MAX_VARS && target.has(v)
+            });
+            let Some(c) = next else {
+                break;
+            };
+            let v = self.var(&st, c);
+            let ch = target.get(v);
+            key = key.with(v, ch);
+            st = st.lattice_child_at_pooled_same(Some(c), ch, &wit_fm, Some(true));
+            if st.stage == Stage::Spawns && st.flipped == self.start.flipped {
+                stepped_to_spawns = true;
+            }
+        }
+        if st.invalid {
+            return Ok(Err("wit_post_moves_invalid"));
+        }
         if stepped_to_spawns && st.stage == Stage::Spawns && st.flipped == self.start.flipped {
             key = collapse_unbuyable_spawns(key, &mut st, self.start.flipped, self.n_fm)?;
         }
@@ -30262,8 +31012,8 @@ impl Lattice {
                     && !st.invalid
                     && key != *target
                 {
-                    let raw_extra = target.mask & !key.mask;
-                    if raw_extra == 0 {
+                    let raw_extra = target.kmask() & !key.kmask();
+                    if raw_extra.is_zero() {
                         break;
                     }
                     let nz = kbits(raw_extra).find(|&v| target.get(v) != 0);
@@ -30290,9 +31040,7 @@ impl Lattice {
                     } else {
                         let all_in_target = st.undecided().iter().all(|&c| {
                             let v = self.var(&st, c);
-                            v < MAX_VARS
-                                && (raw_extra & kbit(v as u8)) != 0
-                                && target.get(v) == 0
+                            v < MAX_VARS && raw_extra.test(v) && target.get(v) == 0
                         });
                         if !all_in_target {
                             return Ok(Err("wit_spawn_canon_zero_mismatch"));
@@ -30314,7 +31062,7 @@ impl Lattice {
                 {
                     let next = st.undecided().iter().copied().find(|&c| {
                         let v = self.var(&st, c);
-                        v < MAX_VARS && ((target.mask & !key.mask) & kbit(v as u8)) != 0
+                        v < MAX_VARS && (target.kmask() & !key.kmask()).test(v)
                     });
                     let Some(c) = next else {
                         break;
@@ -30400,7 +31148,7 @@ impl Lattice {
                 canon_next_kid(nd, key, |k| !k.dead)
             } else {
                 nd.kids.iter().position(|k| {
-                    !k.dead && key.mask & kbit(k.var) != 0 && key.get(k.var as usize) == k.choice
+                    !k.dead && key.has(k.var as usize) && key.get(k.var as usize) == k.choice
                 })
             };
             let Some(k) = k else {
@@ -30421,7 +31169,7 @@ impl Lattice {
             let nd = &self.nodes[best_at as usize];
             reach_progress_score(
                 nd.stage,
-                nd.key.mask.count_ones(),
+                nd.key.kmask().count_ones(),
                 self.node_cs_key(best_at).as_ref(),
                 self.node_pcb_key(best_at).as_ref(),
                 self.node_spell_key(best_at).as_ref(),
@@ -30444,7 +31192,7 @@ impl Lattice {
             }
             let sc = reach_progress_score(
                 nd.stage,
-                nd.key.mask.count_ones(),
+                nd.key.kmask().count_ones(),
                 self.node_cs_key(cur).as_ref(),
                 self.node_pcb_key(cur).as_ref(),
                 self.node_spell_key(cur).as_ref(),
@@ -30472,7 +31220,7 @@ impl Lattice {
                         .enumerate()
                         .filter(|(_, k)| {
                             !k.dead
-                                && key.mask & kbit(k.var) != 0
+                                && key.has(k.var as usize)
                                 && key.get(k.var as usize) == k.choice
                         })
                         .map(|(i, _)| i)
@@ -30588,12 +31336,8 @@ impl Lattice {
 
     /// Compute the fate+move subkey of a sink from its `source_key` and `spec`.
     fn fm_key_of(&self, source_key: Key, spec: &TurnSpec) -> Key {
-        let fm_mask: KMask = if self.n_fm >= MAX_VARS {
-            !0
-        } else {
-            KBITS[self.n_fm] - 1
-        };
-        if source_key.mask & fm_mask == fm_mask {
+        let fm_mask = kmask_lo(self.n_fm);
+        if (source_key.kmask() & fm_mask) == fm_mask {
             source_key.prefix(self.n_fm)
         } else {
             self.witness_key(spec)
@@ -31837,7 +32581,7 @@ impl Lattice {
         let spec = *self.nodes[source_sink as usize].state().done();
         let mut vars = [0u8; MAX_VARS];
         let mut nvars = 0usize;
-        for v in kbits(source_key.mask) {
+        for v in kbits(source_key.kmask()) {
             if v < MAX_VARS {
                 vars[nvars] = v as u8;
                 nvars += 1;
@@ -33055,7 +33799,11 @@ impl Lattice {
             } else {
                 let stage_min = match stage {
                     Stage::Fates | Stage::CardSettlement | Stage::PickNecro => p.min_fates,
-                    Stage::Moves | Stage::CombatSpells | Stage::EndDurations => p.min_moves,
+                    Stage::Moves
+                    | Stage::PostMoves
+                    | Stage::CombatSpells
+                    | Stage::PostPortal
+                    | Stage::EndDurations => p.min_moves,
                     Stage::Spawns | Stage::PostCombatBoard => p.min_spawns,
                     Stage::Terminal => 0,
                 };
@@ -33066,7 +33814,11 @@ impl Lattice {
                 };
                 let stage_cap = match stage {
                     Stage::Fates | Stage::CardSettlement | Stage::PickNecro => p.cap_fates,
-                    Stage::Moves | Stage::CombatSpells | Stage::EndDurations => p.cap_moves,
+                    Stage::Moves
+                    | Stage::PostMoves
+                    | Stage::CombatSpells
+                    | Stage::PostPortal
+                    | Stage::EndDurations => p.cap_moves,
                     Stage::Spawns | Stage::PostCombatBoard => p.cap_spawns,
                     Stage::Terminal => 0,
                 };
@@ -33078,7 +33830,7 @@ impl Lattice {
                 {
                     let mut h = self.start.salt
                         ^ u64::from(self.start.base.state.turn).wrapping_mul(0x517C_C1B7_2722_0A95)
-                        ^ (nd.key.mask as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
+                        ^ nd.key.kmask().lo64().wrapping_mul(0x94D0_49BB_1331_11EB)
                         ^ u64::from(at).wrapping_mul(0x9E37_79B9_7F4A_7C15)
                         ^ (live.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
                     h ^= h >> 30;
@@ -33409,12 +34161,12 @@ impl Lattice {
         let mut on: HashSet<(u8, u8)> = nd
             .kids
             .iter()
-            .filter(|k| key.mask & kbit(k.var) != 0 && key.get(k.var as usize) == k.choice)
+            .filter(|k| key.has(k.var as usize) && key.get(k.var as usize) == k.choice)
             .map(|k| (k.cell, k.choice))
             .collect();
         if self.canon_at(nd) {
             for &(v, c) in canon_open_vars(&nd.kids[..]).iter().skip(1) {
-                if key.mask & kbit(v) != 0 && key.get(v as usize) == 0 {
+                if key.has(v as usize) && key.get(v as usize) == 0 {
                     on.insert((c, 0));
                 }
             }
@@ -33528,7 +34280,7 @@ impl Lattice {
                             self.joint_kid_matches_node(at, choice, cell, *sk)
                         } else {
                             let key = self.nodes[*sk as usize].key;
-                            key.mask & kbit(var) != 0 && key.get(var as usize) == choice
+                            key.has(var as usize) && key.get(var as usize) == choice
                         };
                         matched
                             && (own.is_none()
@@ -33601,7 +34353,7 @@ impl Lattice {
                 let matched = if is_spell {
                     self.joint_kid_matches_node(r.at, choice, cell, s)
                 } else {
-                    key.mask & kbit(var) != 0 && key.get(var as usize) == choice
+                    key.has(var as usize) && key.get(var as usize) == choice
                 };
                 if matched {
                     best[k] = best[k].max(v);
@@ -33724,7 +34476,7 @@ impl Lattice {
                 let matched = if is_spell {
                     self.joint_kid_matches_node(r.at, choice, cell, x.0)
                 } else {
-                    key.mask & kbit(var) != 0 && key.get(var as usize) == choice
+                    key.has(var as usize) && key.get(var as usize) == choice
                 };
                 if matched {
                     w[k] += wt;
@@ -34356,7 +35108,7 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
                         let w0: &TurnSpec = if is_same { st.witness() } else { &w[0] };
                         let c = st.undecided()[0];
                         let v = var_index(&full.var_of, full.n_fm, &st, c);
-                        if v >= MAX_VARS {
+                        if v >= MAX_USABLE_VARS {
                             bail!("spawn variable {v}");
                         }
                         key = key.with(v, 0);
@@ -34727,6 +35479,80 @@ fn prep_compute_inner(
             }
             cand_log::on(false);
         }
+        Stage::PostMoves => {
+            if let Some(p3) = st.post_cat3() {
+                let mbb = p3.mover_origs_bb;
+                let undecided_bb = st.post_moves_undecided_bb();
+                let mut open: Vec<u8> = st
+                    .undecided()
+                    .iter()
+                    .copied()
+                    .filter(|&c| only.map_or(true, |o| o == c))
+                    .collect();
+                open.sort_unstable();
+                for &c in &open {
+                    let v = n_fm + (mbb & (bit(c) - 1)).count_ones() as usize;
+                    if v >= MAX_USABLE_VARS {
+                        return PrepOut {
+                            kids,
+                            wits,
+                            wloc,
+                            edits,
+                            new_nogoods,
+                            logs,
+                            deferred_pcb_fast: None,
+                            err: Some(anyhow!("post-move variable {v}")),
+                        };
+                    }
+                    let mut dsts: Vec<u8> = p3
+                        .move_options_for(c, undecided_bb, st.offer_alive)
+                        .into_iter()
+                        .map(|o| o.dst)
+                        .collect();
+                    dsts.sort_unstable();
+                    for dst in dsts {
+                        kids.push(kid(v, dst, c));
+                        wloc.push((0, SAME_WIT));
+                    }
+                }
+            }
+            wits.push(Vec::new());
+        }
+        Stage::Spawns if st.post_cat3().is_some() => {
+            let p3 = st.post_cat3().expect("post_cat3");
+            let post = st.post().expect("spawn phase state");
+            let pm_off = p3.mover_origs_bb.count_ones() as usize;
+            let sbb: Bb = st.spawn_cells.iter().fold(0, |b, &x| b | bit(x));
+            let mut open: Vec<u8> = st
+                .undecided()
+                .iter()
+                .copied()
+                .filter(|&c| only.map_or(true, |o| o == c))
+                .collect();
+            open.sort_unstable();
+            for &c in &open {
+                let v = n_fm + pm_off + (sbb & (bit(c) - 1)).count_ones() as usize;
+                if v >= MAX_USABLE_VARS {
+                    return PrepOut {
+                        kids,
+                        wits,
+                        wloc,
+                        edits,
+                        new_nogoods,
+                        logs,
+                        deferred_pcb_fast: None,
+                        err: Some(anyhow!("post-cat3 spawn variable {v}")),
+                    };
+                }
+                let mut opts = p3.spawn_options_at(post, c, st.offer_alive);
+                opts.sort_unstable();
+                for ch in opts {
+                    kids.push(kid(v, ch, c));
+                    wloc.push((0, SAME_WIT));
+                }
+            }
+            wits.push(Vec::new());
+        }
         Stage::Spawns if canon_spawns => {
             // (Item 3b) One canonical decision: buy an affordable unit at an undecided cell (every one lies above the
             // cells decided so far: a buy decides the cells it skips empty), or stop. Every option's witness is the
@@ -34774,7 +35600,7 @@ fn prep_compute_inner(
                 };
             }
             let max_v = n_fm + (sbb & (bit(*open.last().expect("open")) - 1)).count_ones() as usize;
-            if max_v >= MAX_VARS {
+            if max_v >= MAX_USABLE_VARS {
                 return PrepOut {
                     kids,
                     wits,
@@ -34853,7 +35679,7 @@ fn prep_compute_inner(
             {
                 let v = n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
                 debug_assert_eq!(v, var_index(var_of, n_fm, st, c));
-                if v >= MAX_VARS {
+                if v >= MAX_USABLE_VARS {
                     return PrepOut {
                         kids,
                         wits,
@@ -34897,7 +35723,8 @@ fn prep_compute_inner(
             }
             wits.push(Vec::new());
         }
-        Stage::EndDurations
+        Stage::PostPortal
+        | Stage::EndDurations
         | Stage::CardSettlement
         | Stage::PostCombatBoard
         | Stage::CombatSpells => {
@@ -36218,7 +37045,7 @@ pub(crate) mod tests {
                             .iter()
                             .filter(|&&(sn, _)| {
                                 let sk = f.nodes[sn as usize].key;
-                                sk.mask & (1 << kid.var) != 0
+                                sk.has(kid.var as usize)
                                     && sk.get(kid.var as usize) == kid.choice
                             })
                             .map(|x| x.1)
@@ -36246,7 +37073,7 @@ pub(crate) mod tests {
                             .iter()
                             .filter(|&&(sn, _)| {
                                 let sk = f.nodes[sn as usize].key;
-                                sk.mask & (1 << kid.var) != 0
+                                sk.has(kid.var as usize)
                                     && sk.get(kid.var as usize) == kid.choice
                             })
                             .map(|x| x.1)
@@ -36341,7 +37168,7 @@ pub(crate) mod tests {
                     let (mut w, mut wv) = (0.0, 0.0);
                     for (x, &wt) in reached.iter().zip(&ws) {
                         let sk = f.nodes[x.0 as usize].key;
-                        if sk.mask & (1 << kid.var) != 0 && sk.get(kid.var as usize) == kid.choice {
+                        if sk.has(kid.var as usize) && sk.get(kid.var as usize) == kid.choice {
                             w += wt;
                             wv += wt * x.2;
                         }
@@ -37620,7 +38447,7 @@ pub(crate) mod tests {
         // spawn var must be a buy (`choice != 0`, never an empty-spawn node), with every skipped cell below it set to 0.
         let mut last_sp = None;
         for v in n_fm..MAX_VARS {
-            if key.mask & kbit(v as u8) != 0 {
+            if key.has(v) {
                 assert!(v < n_fm + ns, "spawn var {v} out of range (n_fm {n_fm}, ns {ns})");
                 last_sp = Some((v, key.get(v)));
             }
@@ -37629,7 +38456,7 @@ pub(crate) mod tests {
             let (lv, lc) = last_sp.expect("non-root canonical spawn node has decided spawn vars");
             assert!(lc != 0, "canonical inner node ended in an empty spawn at var {lv}");
             for v in n_fm..lv {
-                assert!(key.mask & kbit(v as u8) != 0, "skipped spawn var {v} missing from canonical key");
+                assert!(key.has(v), "skipped spawn var {v} missing from canonical key");
             }
         } else {
             assert!(last_sp.is_none());
@@ -37656,10 +38483,10 @@ pub(crate) mod tests {
                     assert!(depth + 1 <= bought + 1 && depth + 1 >= bought.max(1), "depth {} for {bought} purchases", depth + 1);
                     // Legacy-identical sink key: every open spawn cell is committed (`0` or bought unit), zero extra vars.
                     for v in n_fm..n_fm + ns {
-                        assert!(nd.key.mask & kbit(v as u8) != 0, "sink key missing spawn var {v}");
+                        assert!(nd.key.has(v), "sink key missing spawn var {v}");
                     }
                     for v in n_fm + ns..MAX_VARS {
-                        assert!(nd.key.mask & kbit(v as u8) == 0, "sink key has extra var {v}");
+                        assert!(!nd.key.has(v), "sink key has extra var {v}");
                     }
                     let prev = turns.insert((st.base.key(), st.flipped), depth + 1);
                     assert!(prev.is_none(), "a turn reached by two canonical paths");
@@ -37788,7 +38615,7 @@ pub(crate) mod tests {
                 let ns = nd.state().spawn_cells.len();
                 let mut last_sp = None;
                 for v in n_fm..n_fm + ns {
-                    if nd.key.mask & kbit(v as u8) != 0 {
+                    if nd.key.has(v) {
                         last_sp = Some(nd.key.get(v));
                     }
                 }
@@ -38958,8 +39785,7 @@ pub(crate) mod tests {
         let mut rng = ChaCha8Rng::seed_from_u64(0xB10C_0F11);
         let ref_conflicts = |a: &Key, b: &Key| -> bool {
             for v in 0..MAX_VARS {
-                let bit_v = kbit(v as u8);
-                if (a.mask & b.mask & bit_v) != 0 && a.get(v) != b.get(v) {
+                if a.has(v) && b.has(v) && a.get(v) != b.get(v) {
                     return true;
                 }
             }
@@ -38983,20 +39809,22 @@ pub(crate) mod tests {
             let nv = rng.gen_range(0..=12);
             for _ in 0..nv {
                 let v = rng.gen_range(lo..hi);
-                if k.mask & kbit(v as u8) == 0 {
-                    let c = rng.gen_range(0..64u8);
+                if !k.has(v) {
+                    let c = rng.gen_range(0..=u8::MAX);
                     k = k.with(v, c);
                 }
             }
             keys.push(k);
         }
         for a in &keys {
-            let (pf_buf, lo, nw) = key_fields(a.mask);
+            let am = a.kmask();
+            let (pf_buf, lo, nw) = key_fields(am);
             let (pf, pp) = (&pf_buf[lo..nw], &a.packed[lo..nw]);
             for b in &keys {
+                let bm = b.kmask();
                 let expected = ref_conflicts(a, b);
                 assert_eq!(a.conflicts(b), expected, "Key::conflicts mismatch");
-                if (a.mask & !b.mask) == 0 {
+                if (am & !bm).is_zero() {
                     let got = pf
                         .iter()
                         .zip(pp)
@@ -39005,12 +39833,12 @@ pub(crate) mod tests {
                         .any(|((&f, &x), &y)| (x ^ y) & f != 0);
                     assert_eq!(got, expected);
                 }
-                let miss = a.mask & !b.mask;
-                if miss != 0 && miss.is_power_of_two() {
+                let miss = am & !bm;
+                if miss.is_power_of_two() {
                     let mv = miss.trailing_zeros() as usize;
                     let (mw_u8, msh) = FIELD_AT[mv];
                     let mw = mw_u8 as usize - lo;
-                    let mfield = 63u64 << msh;
+                    let mfield = 0xFFu64 << msh;
                     let xp = &b.packed[lo..nw];
                     let mut clash = false;
                     for w in (0..pf.len()).rev() {
@@ -39023,6 +39851,78 @@ pub(crate) mod tests {
                     assert_eq!(clash, expected);
                 }
             }
+        }
+    }
+
+    /// Regression test for C4 (`MAX_VARS` widening): verify `Key`, `KMask`, `key_fields`,
+    /// `key_fields_nz`, `NgGroup`, and `CommitIndex` work accurately across variables above the
+    /// old ceiling (`v in 128..255` on `board10`, `v in 64..128` on 7x7).
+    #[test]
+    fn c4_wide_key_ng_group_and_commit_index_high_vars() {
+        #[cfg(feature = "board10")]
+        assert_eq!((MAX_VARS, MAX_USABLE_VARS), (256, 255));
+        #[cfg(not(feature = "board10"))]
+        assert_eq!((MAX_VARS, MAX_USABLE_VARS), (128, 128));
+
+        let old_limit = MAX_VARS / 2;
+        let hi_vars = [
+            old_limit,
+            old_limit + 1,
+            old_limit + 7,
+            old_limit + 33,
+            MAX_USABLE_VARS - 2,
+            MAX_USABLE_VARS - 1,
+        ];
+        let mut k = Key::default();
+        k = k.with(0, 7).with(old_limit - 1, 19);
+        for (i, &v) in hi_vars.iter().enumerate() {
+            k = k.with(v, (100 + i * 17) as u8);
+        }
+        assert_eq!(k.kmask().count_ones(), (2 + hi_vars.len()) as u32);
+        assert_eq!(k.get(0), 7);
+        assert_eq!(k.get(old_limit - 1), 19);
+        for (i, &v) in hi_vars.iter().enumerate() {
+            assert!(k.has(v), "high var {v} must be set");
+            assert_eq!(k.get(v), (100 + i * 17) as u8);
+        }
+        let collected: Vec<usize> = kbits(k.kmask()).collect();
+        let mut expected = vec![0, old_limit - 1];
+        expected.extend_from_slice(&hi_vars);
+        assert_eq!(collected, expected);
+
+        // `prefix`, `without`, `set`, `includes`, `conflicts`, `hash64` across high vars.
+        let pref = k.prefix(old_limit);
+        assert_eq!(pref.kmask().count_ones(), 2);
+        assert!(k.includes(&pref));
+        assert!(!pref.includes(&k));
+        let k_mod = k.set(MAX_USABLE_VARS - 1, 251);
+        assert!(k.conflicts(&k_mod));
+        assert_ne!(k.hash64(), k_mod.hash64());
+        let k_drop = k.without(MAX_USABLE_VARS - 1);
+        assert!(!k_drop.has(MAX_USABLE_VARS - 1));
+        assert!(k.includes(&k_drop));
+        assert!(!k_drop.conflicts(&k_mod));
+
+        // `NgGroup` with both pivots above `old_limit` (`p2 < u8::MAX`).
+        let ng_mask = kbit(hi_vars[0] as u8) | kbit(hi_vars[5] as u8);
+        let mut ng = NgGroup::new(ng_mask);
+        assert_eq!(ng.p1, hi_vars[0] as u8);
+        assert_eq!(ng.p2, hi_vars[5] as u8);
+        let c1 = u16::from(k.get(hi_vars[0]));
+        let c2 = u16::from(k.get(hi_vars[5]));
+        NgGroup::insert(&mut ng.by1, c1, 42);
+        NgGroup::insert(&mut ng.by2, c2, 42);
+        NgGroup::insert(&mut ng.by12, c1 * 256 + c2, 42);
+        assert_eq!(ng.run(&k), &[(c1 * 256 + c2, 42)]);
+        assert_eq!(ng.run(&k_drop), &[(c1, 42)]);
+        assert_eq!(ng.run_for_subset(&k_drop), &[(c1, 42)]);
+
+        // `CommitIndex` with `u32` row slots indexing variables up to `MAX_USABLE_VARS - 1`.
+        let mut cidx = CommitIndex::default();
+        cidx.index_packed(&k.packed, k.kmask(), 9);
+        for (i, &v) in hi_vars.iter().enumerate() {
+            assert_eq!(cidx.get(v, 100 + i * 17), &[9]);
+            assert!(cidx.get(v, 0).is_empty());
         }
     }
 
@@ -39284,11 +40184,13 @@ pub(crate) mod tests {
                 }
                 at = lat.child(at, live[0]).unwrap();
             }
-            if lat.nodes[at as usize].kind != Kind::Inner || lat.nodes[at as usize].key.mask == 0 {
+            if lat.nodes[at as usize].kind != Kind::Inner
+                || lat.nodes[at as usize].key.kmask().is_zero()
+            {
                 continue;
             }
             lat.retarget_sig(at);
-            assert_eq!(lat.idx_root_mask, lat.nodes[at as usize].key.mask);
+            assert_eq!(lat.idx_root_mask, lat.nodes[at as usize].key.kmask());
             tested_rooted_mask = true;
             let mut r = Rooted::new(at);
             let rp = RootedParams {
@@ -39323,7 +40225,10 @@ pub(crate) mod tests {
                     }
                 }
             }
-            assert_ne!(lat.idx_root_mask, 0, "rooted search must keep idx_root_mask active");
+            assert!(
+                lat.idx_root_mask.is_nonzero(),
+                "rooted search must keep idx_root_mask active"
+            );
             assert!(lat.kidx.bytes() > 0, "kidx must be populated during rooted search");
             // Fixed root variables must not be indexed in cidx.
             for v in kbits(lat.idx_root_mask) {
@@ -39352,7 +40257,8 @@ pub(crate) mod tests {
                 if lat.nodes[sib as usize].kind == Kind::Inner {
                     let _ = lat.descend(&HashLatticeEval, Cursor::at(sib, 0.0), 1.5);
                     assert_eq!(
-                        lat.idx_root_mask, 0,
+                        lat.idx_root_mask,
+                        KMask::ZERO,
                         "touching out-of-subtree node must clear idx_root_mask"
                     );
                     tested_clear_fallback = true;
@@ -40559,13 +41465,14 @@ pub(crate) mod tests {
 
     #[test]
     fn quick_step_single_partial_merge_and_node_slab_parity() {
-        // 1) Compact LNode layout check (down from 336 B pre-optimization).
+        // 1) Compact LNode layout check (256-var 8-bit Key on board10 = 288B + 32B kvars + 144B = 464B;
+        //    128-var 8-bit Key on 7x7 = 144B + 16B kvars + 144B = 304B).
         #[cfg(not(debug_assertions))]
-        assert!(size_of::<LNode>() <= 288, "LNode size regressed: {}", size_of::<LNode>());
+        assert!(size_of::<LNode>() <= 464, "LNode size regressed: {}", size_of::<LNode>());
         #[cfg(all(not(debug_assertions), not(feature = "board10")))]
-        assert!(size_of::<LNode>() <= 216, "7x7 LNode size regressed: {}", size_of::<LNode>());
+        assert!(size_of::<LNode>() <= 304, "7x7 LNode size regressed: {}", size_of::<LNode>());
         #[cfg(debug_assertions)]
-        assert!(size_of::<LNode>() <= 304, "LNode size regressed: {}", size_of::<LNode>());
+        assert!(size_of::<LNode>() <= 480, "LNode size regressed: {}", size_of::<LNode>());
 
         // 2) NodeSlab multi-segment push, indexing, iteration, clear, shrink_to_fit, and reuse.
         let mut slab: NodeSlab<u64> = NodeSlab::new();
@@ -40819,7 +41726,7 @@ mod water_tests {
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
-    use super::{child_compute, kbit, necro_kill, ExpandOut, Kind, Lattice};
+    use super::{child_compute, necro_kill, ExpandOut, Kind, Lattice};
     use crate::bitboard::{bit, cells, has};
     use crate::game::{MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NEIGHBORS, NO_CELL};
@@ -40957,7 +41864,7 @@ mod water_tests {
             let water_var = lat.n_fm; // c_water < c_land -> rank 0 in spawn_bb(0)
             let land_var = lat.n_fm + 1;
             assert!(
-                lat.nodes[sp_node as usize].key.mask & kbit(water_var as u8) != 0
+                lat.nodes[sp_node as usize].key.has(water_var)
                     && lat.nodes[sp_node as usize].key.get(water_var) == 0,
                 "canon={canon}: water cell variable must be committed as 0 in key"
             );
@@ -43757,7 +44664,7 @@ mod opt4_cpu_lattice_tests {
                     .unwrap()
                     .expect("valid witness must reach target");
                 assert_eq!(lat_w.nodes[got as usize].key, key);
-                if key.mask != 0 {
+                if key.kmask().is_nonzero() {
                     assert_eq!(
                         lat_w.nodes.len(),
                         2,
@@ -43899,7 +44806,7 @@ mod opt4_cpu_lattice_tests {
             if nd.kind != Kind::Inner || !nd.prepared {
                 continue;
             }
-            let active = nd.key.mask & !lat.idx_root_mask;
+            let active = nd.key.kmask() & !lat.idx_root_mask;
             if active.count_ones() == 1 {
                 let v = active.trailing_zeros() as usize;
                 if nd.key.get(v) == 0 {
@@ -45273,15 +46180,21 @@ mod spells_wave3456_lattice_tests {
                 "quick={quick}: Stage::CombatSpells nodes must receive non-zero backup visits!"
             );
 
-            // 2. Zero cross-branch contamination in PostCombatBoard / EndDurations!
+            // 2. Zero cross-branch contamination in post-CombatSpells stages!
             let mut distinct_cs_ids = Vec::new();
             for id in 0..lat.nodes.len() as u32 {
-                let (nd_stage, nd_expanded, nd_cs_id) = {
+                let (nd_stage, nd_expanded, nd_cs_id, nd_key) = {
                     let nd = &lat.nodes[id as usize];
-                    (nd.stage, nd.expanded, nd.cs_id)
+                    (nd.stage, nd.expanded, nd.cs_id, nd.key)
                 };
-                if (nd_stage == Stage::PostCombatBoard || nd_stage == Stage::EndDurations)
-                    && nd_expanded
+                if matches!(
+                    nd_stage,
+                    Stage::PostCombatBoard
+                        | Stage::PostMoves
+                        | Stage::Spawns
+                        | Stage::PostPortal
+                        | Stage::EndDurations
+                ) && nd_expanded
                 {
                     if !distinct_cs_ids.contains(&nd_cs_id) {
                         distinct_cs_ids.push(nd_cs_id);
@@ -45293,7 +46206,11 @@ mod spells_wave3456_lattice_tests {
                             xn.kind != Kind::Dead
                                 && xn.ret_n > 0
                                 && xn.cs_id == nd_cs_id
-                                && lat.joint_node_is_ancestor(id, x)
+                                && if nd_stage.is_joint_stage() {
+                                    lat.joint_node_is_ancestor(id, x)
+                                } else {
+                                    xn.key.includes(&nd_key)
+                                }
                         })
                         .map(|x| f64::from(lat.nodes[x as usize].ret_n))
                         .sum();
@@ -45406,7 +46323,9 @@ mod spells_wave3456_lattice_tests {
                     if nd.expanded {
                         match nd.stage {
                             Stage::CombatSpells => saw_cs += 1,
-                            Stage::PostCombatBoard => saw_pcb += 1,
+                            Stage::PostCombatBoard | Stage::PostMoves | Stage::PostPortal => {
+                                saw_pcb += 1
+                            }
                             Stage::EndDurations => saw_ed += 1,
                             Stage::CardSettlement => saw_settle += 1,
                             _ => {}
@@ -48343,7 +49262,7 @@ mod final_15m_regression_tests {
         for v in 4..10usize {
             full_key = full_key.with(v, (v - 4) as u8);
         }
-        assert_eq!(full_key.mask.count_ones(), 10);
+        assert_eq!(full_key.kmask().count_ones(), 10);
 
         // 1. Minimal width-2 core `{Fate(0, KILL), Move(12, 2)}` projects cleanly.
         let core = [
@@ -48355,7 +49274,7 @@ mod final_15m_regression_tests {
         ];
         let proj = project_nogood_key_from_fixes(&var_of, n_f, n_fm, full_key, &core)
             .expect("valid core subset must project");
-        assert_eq!(proj.mask.count_ones(), 2);
+        assert_eq!(proj.kmask().count_ones(), 2);
         assert_eq!(proj.get(0), TARGET_KILL);
         assert_eq!(proj.get(6), 2);
         assert!(full_key.includes(&proj));
@@ -51678,9 +52597,9 @@ mod wave19_gpu_opt_tests {
     use crate::map::{idx, NUM_CELLS};
     use crate::spells::{OfferPool, SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{
-        set_lazy_witness_test_override, Stage, CS_DONE_CHOICE, END_DUR_DONE_CHOICE,
-        PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE, SETTLE_DISCARD_CHOICE,
-        SETTLE_SKIP_OR_RANDOM_CHOICE,
+        set_lazy_witness_test_override, use_post_cat3_pipeline, Stage, CS_DONE_CHOICE,
+        END_DUR_DONE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE,
+        SETTLE_DISCARD_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
     };
     use crate::units::{TerrainKind, Unit, BUYABLE, NECRO_BASIC, NUM_BUYABLE, NUM_UNITS};
 
@@ -51894,7 +52813,7 @@ mod wave19_gpu_opt_tests {
                                 _ => false,
                             }
                         }
-                        Stage::EndDurations | Stage::CardSettlement => {
+                        Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
                             match (lat.spell_key_ref(p), lat.spell_key_ref(x)) {
                                 (Some(p_sk), Some(x_sk)) => spell_kid_matches_key(
                                     pn.stage, p_sk, kid.choice, kid.cell, offered, x_sk,
@@ -52493,8 +53412,13 @@ mod wave19_gpu_opt_tests {
             }
         }
 
+        let mid_ok = if use_post_cat3_pipeline() {
+            stages_checked[0] > 0
+        } else {
+            stages_checked[1] > 0
+        };
         assert!(
-            total_checked >= 50 && stages_checked[1] > 0 && stages_checked[2] > 0,
+            total_checked >= 50 && mid_ok && stages_checked[2] > 0,
             "expected substantial joint-stage coverage, got total={total_checked} stages={stages_checked:?}"
         );
 
@@ -53251,7 +54175,7 @@ mod wave20_rooted_reach_tests {
             .into_iter()
             .filter(|&n| {
                 let nd = &lat.nodes[n as usize];
-                nd.key.mask != 0 && matches!(nd.stage, Stage::Fates | Stage::Moves)
+                nd.key.kmask().is_nonzero() && matches!(nd.stage, Stage::Fates | Stage::Moves)
             })
             .collect();
         assert!(!fm_nodes.is_empty(), "expected non-root Fates/Moves nodes on path");
@@ -54144,7 +55068,11 @@ mod wave20_rooted_reach_tests {
                     "Moves witness must preserve use_mana_well == 1 (#1617 M2.3)"
                 );
                 tested_moves += 1;
-            } else if matches!(stg, Stage::CombatSpells | Stage::PostCombatBoard) && sk.is_none() {
+            } else if matches!(
+                stg,
+                Stage::CombatSpells | Stage::PostCombatBoard | Stage::PostMoves
+            ) && sk.is_none()
+            {
                 let reached = fresh
                     .reach_with_witness_full_diag(&key, ck.as_ref(), pk.as_ref(), None, Some(&sink_wit))
                     .unwrap()
@@ -54654,7 +55582,7 @@ mod wave20_rooted_reach_tests {
             .expect("normal lazy child() along capped prefix must drop into dead_stub");
         let stub_id = lat_stub.dead_stub;
         let stub_stage_before = lat_stub.nodes[stub_id as usize].stage;
-        let stub_bits_before = lat_stub.nodes[stub_id as usize].key.mask.count_ones();
+        let stub_bits_before = lat_stub.nodes[stub_id as usize].key.kmask().count_ones();
         let id_rescued = lat_stub
             .reach_with_witness_full_diag(
                 &case.pcb_root_key,
@@ -54670,7 +55598,7 @@ mod wave20_rooted_reach_tests {
         assert!(lat_stub.nodes[p as usize].kids[ki].dead);
         assert_eq!(lat_stub.nodes[stub_id as usize].stage, stub_stage_before);
         assert_eq!(
-            lat_stub.nodes[stub_id as usize].key.mask.count_ones(),
+            lat_stub.nodes[stub_id as usize].key.kmask().count_ones(),
             stub_bits_before
         );
     }
@@ -54961,7 +55889,7 @@ mod wave20_rooted_reach_tests {
         assert_eq!(lat.nodes[at as usize].stage, Stage::PostCombatBoard);
         assert_eq!(lat.nodes[at as usize].kind, Kind::Inner);
         let pcb_key = lat.nodes[at as usize].key;
-        let pcb_bits = pcb_key.mask.count_ones();
+        let pcb_bits = pcb_key.kmask().count_ones();
         assert!(pcb_bits > 0, "prev_at must have >0 key bits");
         let pcb_ck = lat.node_cs_key(at);
         let p_pk = lat.node_pcb_key(at).expect("prev_at must have PcbNodeKey");
@@ -55928,7 +56856,7 @@ mod wave28_lattice_stats_tests {
                         let stg = nd.stage;
                         let si = match stg {
                             Stage::CombatSpells => 0,
-                            Stage::PostCombatBoard => 1,
+                            Stage::PostCombatBoard | Stage::PostPortal => 1,
                             Stage::EndDurations => 2,
                             Stage::CardSettlement => 3,
                             _ => unreachable!(),
@@ -56193,20 +57121,20 @@ mod wave28_lattice_stats_tests {
         for grp in &lat.ng_groups {
             for &(c, idx) in &grp.by1 {
                 let g = &lat.nogoods[idx as usize];
-                assert_eq!(g.mask, grp.mask);
+                assert_eq!(g.kmask(), grp.mask);
                 assert_eq!(u16::from(g.get(grp.p1 as usize)), c);
             }
             if grp.p2 != u8::MAX {
                 for &(c, idx) in &grp.by2 {
                     let g = &lat.nogoods[idx as usize];
-                    assert_eq!(g.mask, grp.mask);
+                    assert_eq!(g.kmask(), grp.mask);
                     assert_eq!(u16::from(g.get(grp.p2 as usize)), c);
                 }
                 for &(c12, idx) in &grp.by12 {
                     let g = &lat.nogoods[idx as usize];
-                    assert_eq!(g.mask, grp.mask);
+                    assert_eq!(g.kmask(), grp.mask);
                     assert_eq!(
-                        u16::from(g.get(grp.p1 as usize)) * 64 + u16::from(g.get(grp.p2 as usize)),
+                        u16::from(g.get(grp.p1 as usize)) * 256 + u16::from(g.get(grp.p2 as usize)),
                         c12
                     );
                 }
@@ -56214,7 +57142,7 @@ mod wave28_lattice_stats_tests {
         }
         // Verify lookup via `grp.run(&query)` finds `core` and `w2..w5` and never panics!
         let q_sub = mk(&[(0, 1), (1, 2), (2, 1), (3, 1)]);
-        let gi_core = lat.ng_index[&core.mask] as usize;
+        let gi_core = lat.ng_index[&core.kmask()] as usize;
         assert!(
             lat.ng_groups[gi_core]
                 .run(&q_sub)
@@ -56508,10 +57436,18 @@ mod wave28_lattice_stats_tests {
             "StepState must NOT bloat RSS (got {})",
             size_of::<StepState>()
         );
+        let max_lnode = if cfg!(feature = "board10") {
+            if cfg!(debug_assertions) { 480 } else { 464 }
+        } else if cfg!(debug_assertions) {
+            320
+        } else {
+            304
+        };
         assert!(
-            size_of::<LNode>() <= 288,
-            "LNode must NOT bloat RSS (got {})",
-            size_of::<LNode>()
+            size_of::<LNode>() <= max_lnode,
+            "LNode must NOT bloat RSS (got {}, limit {})",
+            size_of::<LNode>(),
+            max_lnode
         );
         assert!(
             size_of::<JointBucket>() <= 64,
@@ -56946,6 +57882,13 @@ mod wave28_lattice_stats_tests {
                     if kind != Kind::Inner || !prepared {
                         continue;
                     }
+                    if matches!(stage, Stage::PostMoves | Stage::Spawns) && lat.cs_keys.len() > 1 {
+                        assert!(
+                            lat.stats_cached_mode(p, true).is_none(),
+                            "PostMoves/Spawns with multi-cs_id must bypass scache"
+                        );
+                        continue;
+                    }
                     let idx = lat.stats_cached_mode(p, true).expect("scache active");
                     assert!(lat.scache.len() <= SCACHE_CAP);
                     let got = lat.stats_zero_dead_kids(
@@ -57024,7 +57967,8 @@ mod wave30_t4_tests {
     use crate::steps::{
         clear_pcb_done_memo, reset_step_raw_clone_count, set_lazy_witness_test_override,
         step_raw_clone_count, tl_exact_sat_fallback_count, tl_finish_moves_fail_count,
-        witness_is_pending, Stage, CS_DONE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
+        witness_is_pending, use_post_cat3_pipeline, Stage, CS_DONE_CHOICE, PCB_DONE_CHOICE,
+        PCB_NECRO_BASE_CHOICE,
     };
     use crate::terrain_solve::TerrainClearInfo;
     use crate::turn::{TARGET_KILL, TARGET_STAY, TurnSpec};
@@ -57579,10 +58523,15 @@ mod wave30_t4_tests {
                 .unwrap_or(0);
             at = lat.child(at, ki).unwrap();
         }
+        let expected_post_cs_stage = if use_post_cat3_pipeline() {
+            Stage::PostMoves
+        } else {
+            Stage::PostCombatBoard
+        };
         assert_eq!(
             lat.nodes[at as usize].stage,
-            Stage::PostCombatBoard,
-            "precondition: CombatSpells must auto-skip to PostCombatBoard"
+            expected_post_cs_stage,
+            "precondition: CombatSpells must auto-skip to {expected_post_cs_stage:?}"
         );
         let target_key = lat.nodes[at as usize].key;
         let cs_open = CsNodeKey {
@@ -57595,7 +58544,7 @@ mod wave30_t4_tests {
         wit.spells.pcb_mode = 1;
 
         // 1. Both fallback walk (`witness = None`) and witness-guided walk (`witness = Some(&wit)`)
-        //    must reach the auto-skipped `PostCombatBoard` child cleanly instead of failing with
+        //    must reach the auto-skipped post-CombatSpells child cleanly instead of failing with
         //    `walk_pcb_missing_target` / `wit_pcb_missing_target` (`#1134`/`#1135`)!
         for wit_opt in [None, Some(&wit)] {
             let mut fresh = Lattice::new_unpooled(start.clone()).unwrap();
@@ -57608,7 +58557,7 @@ mod wave30_t4_tests {
                         wit_opt.is_some()
                     )
                 });
-            assert_eq!(fresh.nodes[reached as usize].stage, Stage::PostCombatBoard);
+            assert_eq!(fresh.nodes[reached as usize].stage, expected_post_cs_stage);
             assert_eq!(fresh.nodes[reached as usize].kind, Kind::Inner);
             assert_eq!(fresh.nodes[reached as usize].key, target_key);
         }
@@ -58373,6 +59322,10 @@ mod wave31_t5_tests {
                 let nd = &lat.nodes[p as usize];
                 let stage = nd.stage;
                 let nk = nd.kids.len();
+                if matches!(stage, Stage::PostMoves | Stage::Spawns) && lat.cs_keys.len() > 1 {
+                    assert!(lat.stats_cached_mode(p, false).is_none());
+                    continue;
+                }
                 let idx_compact = lat.stats_cached_mode(p, false).expect("cached compact");
                 let compact_kids = lat.scache[idx_compact].as_view(&lat.scache_buf).kids.to_vec();
                 let idx_full = lat.stats_cached_mode(p, true).expect("cached full");
@@ -58571,7 +59524,8 @@ mod wave31_t5_tests {
             b.pcb_index.reserve(64);
             b.pcb_touched_by_core.reserve(8);
             b.cs_touched_by_core.reserve(8);
-            b.pool.reserve(64);
+            b.pool_masks.reserve(64);
+            b.pool_packed.reserve(64);
             b.pool_seen.reserve(64);
         };
 
@@ -58896,7 +59850,7 @@ mod wave31_t5_tests {
                         "proven Moves will_finish death must tally DEATH_CAUSE[1]"
                     );
                     let ng = *lat.nogoods.last().unwrap();
-                    assert_ne!(ng.mask, 0);
+                    assert!(ng.kmask().is_nonzero());
                     // Replay the exact same walk on a fresh lattice and trigger async
                     // `child_job -> child_compute -> child_done` on the same `will_finish` kid!
                     let mut lat_async = Lattice::new_unpooled(st0.clone()).unwrap();
@@ -62143,7 +63097,7 @@ mod w37_t2_tests {
     use crate::bitboard::bit;
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::lattice::{
-        clear_worker_tls_pools, reclaim_mimalloc_heap, set_evict_level_test_override,
+        clear_worker_tls_pools, kmask_lo, reclaim_mimalloc_heap, set_evict_level_test_override,
         ExpandOut, Key, Lattice, NgGroup, StepState, LAT_POOL, LAT_POOL_MAX_BYTES,
         LAT_POOL_SLOTS, LAT_POOL_STATS, NONE, SCACHE_CHUNK_POOL, SMALL_LAT_POOL,
     };
@@ -62532,20 +63486,20 @@ mod w37_t2_tests {
         let incr_patch_us = t3.elapsed().as_micros();
 
         // 3. `NgGroup::run` exact parity + speed smoke test.
-        let mut ng = NgGroup::new(0b11);
+        let mut ng = NgGroup::new(kmask_lo(2));
         for i in 0..128u32 {
             let c1 = (i % 16) as u16;
             let c2 = ((i / 16) % 8) as u16;
             NgGroup::insert(&mut ng.by1, c1, i);
             NgGroup::insert(&mut ng.by2, c2, i);
-            NgGroup::insert(&mut ng.by12, c1 * 64 + c2, i);
+            NgGroup::insert(&mut ng.by12, c1 * 256 + c2, i);
         }
         let mut probe_hit = 0usize;
         for c1 in 0..20u8 {
             for c2 in 0..10u8 {
                 let k = Key::default().with(0, c1).with(1, c2);
                 let run = ng.run(&k);
-                let c = u16::from(c1) * 64 + u16::from(c2);
+                let c = u16::from(c1) * 256 + u16::from(c2);
                 let lo = ng.by12.partition_point(|x| x.0 < c);
                 let hi = lo + ng.by12[lo..].partition_point(|x| x.0 == c);
                 assert_eq!(run, &ng.by12[lo..hi], "NgGroup::run parity mismatch");
@@ -63183,7 +64137,7 @@ mod sink_prefix_bugfix_tests {
     use crate::map::{idx, NUM_CELLS};
     use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{
-        StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
+        use_post_cat3_pipeline, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
     };
     use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
 
@@ -63591,10 +64545,15 @@ mod sink_prefix_bugfix_tests {
         lat.ensure_state(base_sink);
 
         // Locate the entry node for each of the 4 stages along the root-to-sink path.
+        let mid_stage = if use_post_cat3_pipeline() {
+            Stage::PostMoves
+        } else {
+            Stage::PostCombatBoard
+        };
         for target_stage in [
             Stage::Moves,
             Stage::CombatSpells,
-            Stage::PostCombatBoard,
+            mid_stage,
             Stage::EndDurations,
         ] {
             let pos = base_path

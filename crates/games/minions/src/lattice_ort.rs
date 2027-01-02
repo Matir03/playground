@@ -61,14 +61,15 @@ use crate::lattice::{
 #[cfg(test)]
 use crate::lview::N_GLOBAL_SCALARS;
 use crate::lview::{
-    arb_node_inputs_with_base, net_slot_for, node_features_ver, node_features_with_base,
-    precompute_arb_base, precompute_base, roster_static_of, roster_static_of_16,
-    roster_static_of_20, roster_tbl_of, roster_tbl_of_16, roster_tbl_of_20, ArbBasePrecomp,
-    ArbNodeInputs, ArbTurnInputs, BasePrecomp, D_UNIT_PAD_FULL, D_UNIT_SPELLS_FULL, EXILE_SLOT_ARB,
-    MOVE_OFF, MOVE_SLOTS, NET_SLOTS, NET_SLOTS_ARB, NET_SLOTS_ARB_K104, NET_SLOTS_ARB_K67,
-    NET_SLOTS_ARB_K73, NET_SLOTS_ARB_K98, NET_SLOTS_V46, N_GLOBAL_SCALARS_S18,
-    N_GLOBAL_SCALARS_S22, N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50, ROSTER_STATIC_DIM,
-    SPAWN_OFF, T0_CTX_DIM, T0_SLOT_DIM,
+    arb_node_inputs_with_base, kid_slot_src_dst, net_slot_for, node_features_ver,
+    node_features_with_base, precompute_arb_base, precompute_base, roster_static_of,
+    roster_static_of_16, roster_static_of_20, roster_tbl_of, roster_tbl_of_16, roster_tbl_of_20,
+    ArbBasePrecomp, ArbNodeInputs, ArbTurnInputs, BasePrecomp, D_UNIT_PAD_FULL,
+    D_UNIT_SPELLS_FULL, EXILE_SLOT_ARB, MOVE_OFF, MOVE_SLOTS, NET_SLOTS, NET_SLOTS_ARB,
+    NET_SLOTS_ARB_K104, NET_SLOTS_ARB_K108, NET_SLOTS_ARB_K67, NET_SLOTS_ARB_K73,
+    NET_SLOTS_ARB_K98, NET_SLOTS_V46, N_GLOBAL_SCALARS_S18, N_GLOBAL_SCALARS_S22,
+    N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50, POST_MOVE_REPO1_SLOT, POST_MOVE_REPO2_SLOT,
+    POST_PORTAL_SWAP_SLOT, ROSTER_STATIC_DIM, SPAWN_OFF, T0_CTX_DIM, T0_SLOT_DIM,
 };
 use crate::map::{N as MAPN, NO_CELL, NUM_CELLS as CELLS};
 use crate::ort_net::{
@@ -76,7 +77,8 @@ use crate::ort_net::{
     trt_timing_cache_dir_for_arch, TrtBuildOpts,
 };
 use crate::spells::{
-    ObservableSpellView, NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS, WAVE2_SPELL_MASK,
+    ObservableSpellView, NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS, RSPELL_WORLD_CHANNELS,
+    WAVE2_SPELL_MASK,
 };
 use crate::steps::{
     Stage, StepState, TurnBase, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16, SPARSE_DIM,
@@ -103,8 +105,15 @@ const ARB_MV_SCALE: f32 = 0.25;
 const ARB_SPAWN_SLOT_START: usize = SPAWN_OFF + 2;
 /// Exclusive upper bound of `SpawnGather` slots (`slot 66 = EXILE_SLOT_ARB`).
 const ARB_SPAWN_SLOT_END: usize = ARB_SPAWN_SLOT_START + MAX_ROSTER_SLOTS;
-/// Flattened `rspell`/`nspell` length per row (`4 * 46 = 184`).
+/// Flattened mover-observable `rspell`/`nspell` length per row (`4 * 46 = 184`).
 const RSPELL_LEN: usize = RSPELL_CHANNELS * NUM_SPELLS;
+/// Maximum T2 local rows per call under 31-bit `k_pack_v2` (`local_r < 1024`).
+const K_PACK_V2_MAX_ROWS: usize = 1024;
+/// Flattened `tier1`/`tier1_world_head` `rspell` byte length per row (`4 * 46 = 184` or `5 * 46 = 230`).
+#[inline]
+const fn world_rspell_len(world_rspell_channels: usize) -> usize {
+    world_rspell_channels * NUM_SPELLS
+}
 /// Flattened `rdur`/`ndur`/`udur` length per row (`CELLS * 4`).
 const RDUR_LEN: usize = CELLS * RDUR_CHANNELS;
 /// Global scalar indices canonicalized at `PosNetArb`'s stem under `--t1-split-global`.
@@ -708,11 +717,12 @@ fn tier1_profile_str(b: usize, n_scalars: usize) -> String {
     format!("ridx:{b}x{MAX_ACTIVE},rscal:{b}x{n_scalars}")
 }
 
-fn tier1_profile_str_arb(
+fn tier1_profile_str_arb_rw(
     b: usize,
     n_scalars: usize,
     d_unit: usize,
     per_side_necro: bool,
+    world_rspell_channels: usize,
 ) -> String {
     let mut s = format!(
         "rboard:{b}x{CELLS},rterr:{b}x{CELLS},rscal:{b}x{n_scalars},\
@@ -724,10 +734,20 @@ fn tier1_profile_str_arb(
     }
     if is_spells_model(n_scalars) {
         s.push_str(&format!(
-            ",rspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS},rdur:{b}x{CELLS}x{RDUR_CHANNELS}"
+            ",rspell:{b}x{world_rspell_channels}x{NUM_SPELLS},rdur:{b}x{CELLS}x{RDUR_CHANNELS}"
         ));
     }
     s
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn tier1_profile_str_arb(
+    b: usize,
+    n_scalars: usize,
+    d_unit: usize,
+    per_side_necro: bool,
+) -> String {
+    tier1_profile_str_arb_rw(b, n_scalars, d_unit, per_side_necro, RSPELL_CHANNELS)
 }
 
 fn tier1_board_profile_str_arb(u: usize, n_scalars: usize, d_unit: usize) -> String {
@@ -738,24 +758,35 @@ fn tier1_board_profile_str_arb(u: usize, n_scalars: usize, d_unit: usize) -> Str
     )
 }
 
+fn tier1_world_head_profile_str_rw(
+    u: usize,
+    b: usize,
+    c_hs: usize,
+    t1_split_global: bool,
+    world_rspell_channels: usize,
+) -> String {
+    if t1_split_global {
+        format!(
+            "h_pub:{u}x{c_hs}x{MAPN}x{MAPN},r_bias_local:{u}x{c_hs},\
+             pub_idx:{b},rspell:{b}x{world_rspell_channels}x{NUM_SPELLS},\
+             global_scal:{b}x{GLOBAL_SCAL_DIM},ctx_128:{b}x{GEN_CTX_DIM}"
+        )
+    } else {
+        format!(
+            "h_pub:{u}x{c_hs}x{MAPN}x{MAPN},r_bias_pub:{u}x{c_hs},\
+             pub_idx:{b},rspell:{b}x{world_rspell_channels}x{NUM_SPELLS}"
+        )
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn tier1_world_head_profile_str_ext(
     u: usize,
     b: usize,
     c_hs: usize,
     t1_split_global: bool,
 ) -> String {
-    if t1_split_global {
-        format!(
-            "h_pub:{u}x{c_hs}x{MAPN}x{MAPN},r_bias_local:{u}x{c_hs},\
-             pub_idx:{b},rspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS},\
-             global_scal:{b}x{GLOBAL_SCAL_DIM},ctx_128:{b}x{GEN_CTX_DIM}"
-        )
-    } else {
-        format!(
-            "h_pub:{u}x{c_hs}x{MAPN}x{MAPN},r_bias_pub:{u}x{c_hs},\
-             pub_idx:{b},rspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS}"
-        )
-    }
+    tier1_world_head_profile_str_rw(u, b, c_hs, t1_split_global, RSPELL_CHANNELS)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1850,11 +1881,14 @@ impl T0Cache {
 
 const _: () = assert!(CELLS <= 128);
 const _: () = assert!(NET_SLOTS_ARB <= 128);
+const _: () = assert!(NET_SLOTS_ARB_K108 <= 128);
 const _: () = assert!(MAX_ROSTER_SLOTS <= 32);
 
 /// Worker-precomputed compact `V3b` UltraSparse kid descriptor (4 bytes/kid):
-/// `cell:7 | slot:7 | dst:7 | sp_off:5 | is_mv:1 | is_sp:1`.
-/// Eliminates `/ 67`, `% 67`, and `MOVE_DEST` lookups on the single-threaded runner.
+/// `src:7 | slot:7 | dst:7 | sp_off:5 | is_mv:1 | is_sp:1`.
+/// Eliminates `/ 67`, `% 67`, and `MOVE_DEST` lookups on the single-threaded runner,
+/// and supports both legacy 14-bit `k_pack` (`(row << 14) | (slot << 7) | src`) and
+/// Stage-2 21-bit `k_pack_v2` (`(row << 21) | (slot << 14) | (src << 7) | dst`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 #[repr(transparent)]
 struct PackedKid(u32);
@@ -1892,8 +1926,54 @@ impl PackedKid {
     }
 
     #[inline]
+    fn pack_explicit(src: usize, slot: usize, dst: usize) -> Self {
+        debug_assert!(src <= CELLS && src < 128);
+        debug_assert!(slot < 128);
+        debug_assert!(dst < CELLS && dst < 128);
+        let is_mv = u32::from(
+            (MOVE_OFF..MOVE_OFF + MOVE_SLOTS).contains(&slot)
+                || slot == EXILE_SLOT_ARB
+                || slot == POST_MOVE_REPO1_SLOT
+                || slot == POST_MOVE_REPO2_SLOT
+                || slot == POST_PORTAL_SWAP_SLOT,
+        );
+        let (sp_off, is_sp) = if (ARB_SPAWN_SLOT_START..ARB_SPAWN_SLOT_END).contains(&slot) {
+            (slot - ARB_SPAWN_SLOT_START, 1u32)
+        } else {
+            (0usize, 0u32)
+        };
+        PackedKid(
+            (src as u32)
+                | ((slot as u32) << 7)
+                | ((dst as u32) << 14)
+                | ((sp_off as u32) << 21)
+                | (is_mv << 26)
+                | (is_sp << 27),
+        )
+    }
+
+    #[inline]
     const fn cell_slot_14(self) -> i32 {
         (self.0 & 0x3FFF) as i32
+    }
+
+    #[inline]
+    const fn slot_src_dst_21(self) -> i32 {
+        let v = self.0;
+        let src = (v & 0x7F) as i32;
+        let slot = ((v >> 7) & 0x7F) as i32;
+        let dst = ((v >> 14) & 0x7F) as i32;
+        (slot << 14) | (src << 7) | dst
+    }
+
+    #[inline]
+    const fn k_pack_for(self, local_r: usize, k_pack_v2: bool) -> i32 {
+        if k_pack_v2 {
+            debug_assert!(local_r < K_PACK_V2_MAX_ROWS);
+            ((local_r as i32) << 21) | self.slot_src_dst_21()
+        } else {
+            ((local_r as i32) << 14) | self.cell_slot_14()
+        }
     }
 
     #[inline]
@@ -2012,9 +2092,27 @@ struct ArbBatch {
     t2_ctx_128: Vec<f16>,
     /// Worker-packed `V3b` UltraSparse kids (populated when `arb_folded = true`).
     packed_kids: Vec<PackedKid>,
+    /// Tier-1 `rspell` channel count packed in `self.rspell` (`4` or `5`; `0` defaults to `4`).
+    world_rspell_ch: usize,
+    /// Whether `packed_kids` should be encoded using 31-bit `k_pack_v2` (`true`) or 14-bit v1 (`false`).
+    k_pack_v2: bool,
 }
 
 impl ArbBatch {
+    #[inline]
+    fn world_rspell_channels(&self) -> usize {
+        if self.world_rspell_ch == 0 {
+            RSPELL_CHANNELS
+        } else {
+            self.world_rspell_ch
+        }
+    }
+
+    #[inline]
+    fn rspell_row_len(&self) -> usize {
+        world_rspell_len(self.world_rspell_channels())
+    }
+
     fn clear(&mut self) {
         self.rboard.clear();
         self.rterr.clear();
@@ -2035,6 +2133,8 @@ impl ArbBatch {
         self.t2_global_scal.clear();
         self.t2_ctx_128.clear();
         self.packed_kids.clear();
+        self.world_rspell_ch = RSPELL_CHANNELS;
+        self.k_pack_v2 = false;
     }
 
     fn reserve_totals(
@@ -2045,6 +2145,7 @@ impl ArbBatch {
         tot_nscal_f16: usize,
         spells: bool,
     ) {
+        let rspell_len = self.rspell_row_len();
         let reserve_u8 = |v: &mut Vec<u8>, need: usize| {
             if v.capacity() < need {
                 v.reserve(need - v.len());
@@ -2054,7 +2155,7 @@ impl ArbBatch {
         reserve_u8(&mut self.rterr, tot_n1 * CELLS);
         reserve_u8(&mut self.rreinf, tot_n1 * MAX_ROSTER_SLOTS * 2);
         if spells {
-            reserve_u8(&mut self.rspell, tot_n1 * RSPELL_LEN);
+            reserve_u8(&mut self.rspell, tot_n1 * rspell_len);
             reserve_u8(&mut self.rdur, tot_n1 * RDUR_LEN);
         }
         if self.t1_t0.capacity() < tot_n1 {
@@ -2101,8 +2202,14 @@ impl ArbBatch {
             self.rreinf.push(pair[1]);
         }
         if is_spells_model(n_scalars) {
-            for ch in &turn.rspell {
-                self.rspell.extend_from_slice(ch);
+            if self.world_rspell_channels() == RSPELL_WORLD_CHANNELS {
+                for ch in &turn.rspell_world {
+                    self.rspell.extend_from_slice(ch);
+                }
+            } else {
+                for ch in &turn.rspell {
+                    self.rspell.extend_from_slice(ch);
+                }
             }
             for cell in &turn.rdur {
                 self.rdur.extend_from_slice(cell);
@@ -3102,6 +3209,9 @@ pub static PIPE_WAVE: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static PROBE_LVIEW_V2: Cell<Option<bool>> = const { Cell::new(None) };
     static PROBE_ARB_ROSTER: Cell<Option<bool>> = const { Cell::new(None) };
+    static PROBE_WORLD_RSPELL_CH: Cell<Option<usize>> = const { Cell::new(None) };
+    static PROBE_K_PACK_V2: Cell<Option<bool>> = const { Cell::new(None) };
+    static PROBE_LV_SLOTS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -3112,6 +3222,24 @@ pub(crate) fn set_probe_lview_v2(v: bool) {
 #[cfg(test)]
 pub(crate) fn set_probe_arb_roster(v: bool) {
     PROBE_ARB_ROSTER.with(|c| c.set(Some(v)));
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_probe_world_rspell_channels(v: usize) {
+    PROBE_WORLD_RSPELL_CH.with(|c| c.set(Some(v)));
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_probe_k_pack_v2(v: bool) {
+    PROBE_K_PACK_V2.with(|c| c.set(Some(v)));
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_probe_lv_slots(v: usize) {
+    PROBE_LV_SLOTS.with(|c| c.set(Some(v)));
 }
 
 /// Probe whether `eval` uses `lview_v2` features (from `LATTICE_LVIEW_V2=1`/`0`
@@ -3141,6 +3269,29 @@ pub fn eval_arb_roster_opt(eval: &dyn LatticeEval) -> Option<bool> {
 /// Whether `eval` is an arbitrary-roster (`arb24`) model (defaults to `false` if unanswered).
 pub fn eval_arb_roster(eval: &dyn LatticeEval) -> bool {
     eval_arb_roster_opt(eval).unwrap_or(false)
+}
+
+/// Probe `eval`'s `world_rspell_channels` (`4` or `5`; defaults to `4` if unanswered).
+pub fn eval_world_rspell_channels(eval: &dyn LatticeEval) -> usize {
+    PROBE_WORLD_RSPELL_CH.with(|c| c.set(None));
+    let _ = eval.submit(&[], &[]);
+    PROBE_WORLD_RSPELL_CH
+        .with(|c| c.take())
+        .unwrap_or(RSPELL_CHANNELS)
+}
+
+/// Probe whether `eval` uses Stage-2 `k_pack_v2` (defaults to `false` if unanswered).
+pub fn eval_k_pack_v2(eval: &dyn LatticeEval) -> bool {
+    PROBE_K_PACK_V2.with(|c| c.set(None));
+    let _ = eval.submit(&[], &[]);
+    PROBE_K_PACK_V2.with(|c| c.take()).unwrap_or(false)
+}
+
+/// Probe `eval`'s `lv_slots` (`None` if unanswered).
+pub fn eval_lv_slots_opt(eval: &dyn LatticeEval) -> Option<usize> {
+    PROBE_LV_SLOTS.with(|c| c.set(None));
+    let _ = eval.submit(&[], &[]);
+    PROBE_LV_SLOTS.with(|c| c.take())
 }
 
 pub struct OrtLatticeEval {
@@ -3195,8 +3346,12 @@ pub struct OrtLatticeEval {
     sparse_planes: usize,
     /// `lattice.json` / `meta.json` `n_scalars` (`16` legacy, `22` multi-point, `18` `arb24`).
     n_scalars: usize,
-    /// `lattice.json` / `meta.json` `lv_slots` (`46` legacy, `47` classic+exile, `67` `arb24`).
+    /// `lattice.json` / `meta.json` `lv_slots` (`46` legacy, `47` classic+exile, `67`/`73`/`98`/`104`/`108` `arb24`).
     lv_slots: usize,
+    /// `lattice.json` / `meta.json` `k_pack_v2` (default `false`): 31-bit `(row, slot, src, dst)` T2 packing.
+    k_pack_v2: bool,
+    /// `lattice.json` / `meta.json` `world_rspell_channels` (`4` default, `5` dual-hand `rspell_world`).
+    world_rspell_channels: usize,
     /// `lattice.json` / `meta.json` `bootstrap_match_equity` (default `false`): keeps the
     /// affine [`crate::game::match_equity`] wrapper active on a step-0 zero-init 22-scalar net
     /// until the 6 MP scalar weights have seen at least one generation of multi-point games.
@@ -3498,25 +3653,61 @@ fn flatten_t1_t0(
 }
 
 #[inline]
-fn trt_arch_sig_sg(base: String, t1_split_global: bool) -> String {
+fn trt_arch_sig_v2_rw(
+    mut base: String,
+    t1_split_global: bool,
+    k_pack_v2: bool,
+    world_rspell_channels: usize,
+) -> String {
     if t1_split_global {
-        format!("{base}_sg2")
+        base.push_str("_sg2");
+    }
+    if k_pack_v2 {
+        base.push_str("_kp2");
+    }
+    if world_rspell_channels == RSPELL_WORLD_CHANNELS {
+        base.push_str("_rw5");
+    }
+    base
+}
+
+#[inline]
+fn trt_cache_name_v2_rw(
+    base: String,
+    t1_split_global: bool,
+    k_pack_v2: bool,
+    world_rspell_channels: usize,
+) -> String {
+    let mut suf = String::new();
+    if t1_split_global {
+        suf.push_str("_sg2");
+    }
+    if k_pack_v2 {
+        suf.push_str("_kp2");
+    }
+    if world_rspell_channels == RSPELL_WORLD_CHANNELS {
+        suf.push_str("_rw5");
+    }
+    if suf.is_empty() {
+        return base;
+    }
+    if let Some(prefix) = base.strip_suffix(".trt_cache") {
+        format!("{prefix}{suf}.trt_cache")
     } else {
-        base
+        format!("{base}{suf}")
     }
 }
 
 #[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+fn trt_arch_sig_sg(base: String, t1_split_global: bool) -> String {
+    trt_arch_sig_v2_rw(base, t1_split_global, false, RSPELL_CHANNELS)
+}
+
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
 fn trt_cache_name_sg(base: String, t1_split_global: bool) -> String {
-    if t1_split_global {
-        if let Some(prefix) = base.strip_suffix(".trt_cache") {
-            format!("{prefix}_sg2.trt_cache")
-        } else {
-            format!("{base}_sg2")
-        }
-    } else {
-        base
-    }
+    trt_cache_name_v2_rw(base, t1_split_global, false, RSPELL_CHANNELS)
 }
 
 /// Config for lazily building plain (non-CUDA-graph) fallback `Session`s only
@@ -3540,6 +3731,8 @@ struct PlainSessionCfg {
     sparse_planes: usize,
     n_scalars: usize,
     lv_slots: usize,
+    k_pack_v2: bool,
+    world_rspell_channels: usize,
     /// Serializes lazy TRT engine builds across runners sharing one cache dir.
     build_mu: Arc<Mutex<()>>,
 }
@@ -3550,6 +3743,7 @@ fn ensure_tier1_d_unit_matches(
     d_unit: usize,
     n_scalars: usize,
     per_side_necro: bool,
+    world_rspell_channels: usize,
 ) -> Result<()> {
     if !arb_roster {
         return Ok(());
@@ -3626,11 +3820,18 @@ fn ensure_tier1_d_unit_matches(
     );
     for (name, inp) in [("rspell", rspell_in), ("rdur", rdur_in)] {
         if let Some(i) = inp {
-            if let ValueType::Tensor { ty, .. } = i.dtype() {
+            if let ValueType::Tensor { ty, shape, .. } = i.dtype() {
                 ensure!(
                     *ty == TensorElementType::Uint8,
                     "tier1.onnx {name} dtype {ty:?} != Uint8"
                 );
+                if name == "rspell" && shape.len() == 3 && shape[1] > 0 {
+                    ensure!(
+                        shape[1] as usize == world_rspell_channels,
+                        "tier1.onnx rspell channels {} != world_rspell_channels {world_rspell_channels}",
+                        shape[1]
+                    );
+                }
             }
         }
     }
@@ -4118,6 +4319,7 @@ fn ensure_tier1_world_head_matches(
     sess: &Session,
     c_hs: usize,
     t1_split_global: bool,
+    world_rspell_channels: usize,
 ) -> Result<()> {
     let rb_name = if t1_split_global {
         "r_bias_local"
@@ -4220,11 +4422,18 @@ fn ensure_tier1_world_head_matches(
         }
     }
     if let Some(rs) = sess.inputs().iter().find(|i| i.name() == "rspell") {
-        if let ValueType::Tensor { ty, .. } = rs.dtype() {
+        if let ValueType::Tensor { ty, shape, .. } = rs.dtype() {
             ensure!(
                 *ty == TensorElementType::Uint8,
                 "tier1_world_head.onnx rspell dtype {ty:?} != Uint8"
             );
+            if shape.len() == 3 && shape[1] > 0 {
+                ensure!(
+                    shape[1] as usize == world_rspell_channels,
+                    "tier1_world_head.onnx rspell channels {} != world_rspell_channels {world_rspell_channels}",
+                    shape[1]
+                );
+            }
         }
     }
     let v1_out = sess
@@ -4259,9 +4468,15 @@ fn build_plain_session(
     let use_int8 = t1_quant.is_int8();
     let raw_stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
     let stem = trt_t1_cache_stem(raw_stem, t1_quant);
+    let tag_kp2 = name == "tier2.onnx" && cfg.k_pack_v2;
+    let tag_rw = if name == "tier1.onnx" || name == "tier1_world_head.onnx" {
+        cfg.world_rspell_channels
+    } else {
+        RSPELL_CHANNELS
+    };
     let cache = cfg
         .dir
-        .join(trt_cache_name_sg(
+        .join(trt_cache_name_v2_rw(
             trt_cache_name_ext(
                 &stem,
                 cfg.sparse_planes,
@@ -4274,11 +4489,13 @@ fn build_plain_session(
                 cfg.d_unit,
             ),
             cfg.t1_split_global,
+            tag_kp2,
+            tag_rw,
         ))
         .to_string_lossy()
         .into_owned();
     if cfg.ep == "trt" {
-        let arch_sig = trt_arch_sig_sg(
+        let arch_sig = trt_arch_sig_v2_rw(
             trt_arch_sig_with_quant(
                 cfg.sparse_planes,
                 cfg.n_scalars,
@@ -4291,6 +4508,8 @@ fn build_plain_session(
                 t1_quant,
             ),
             cfg.t1_split_global,
+            tag_kp2,
+            tag_rw,
         );
         let role = TrtModelRole::from_onnx_name(name);
         let timing_sub = trt_dynamic_role_timing_subdir(&arch_sig, role);
@@ -4320,7 +4539,8 @@ fn build_plain_s1(cfg: &PlainSessionCfg) -> Result<Session> {
         let d_unit = cfg.d_unit;
         let ns = cfg.n_scalars;
         let psn = cfg.per_side_necro;
-        let p1 = |b: usize| tier1_profile_str_arb(b, ns, d_unit, psn);
+        let rw = cfg.world_rspell_channels;
+        let p1 = |b: usize| tier1_profile_str_arb_rw(b, ns, d_unit, psn, rw);
         build_plain_session(
             cfg,
             "tier1.onnx",
@@ -4346,6 +4566,7 @@ fn build_plain_s1(cfg: &PlainSessionCfg) -> Result<Session> {
         cfg.d_unit,
         cfg.n_scalars,
         cfg.per_side_necro,
+        cfg.world_rspell_channels,
     )?;
     Ok(sess)
 }
@@ -4383,7 +4604,8 @@ fn build_plain_s1_world(cfg: &PlainSessionCfg) -> Result<Session> {
     );
     let c = cfg.c;
     let sg = cfg.t1_split_global;
-    let pw = |u: usize, b: usize| tier1_world_head_profile_str_ext(u, b, c, sg);
+    let rw = cfg.world_rspell_channels;
+    let pw = |u: usize, b: usize| tier1_world_head_profile_str_rw(u, b, c, sg, rw);
     let sess = build_plain_session(
         cfg,
         "tier1_world_head.onnx",
@@ -4392,7 +4614,7 @@ fn build_plain_s1_world(cfg: &PlainSessionCfg) -> Result<Session> {
         pw(64, 128),
         pw(MAX_ROWS, MAX_ROWS),
     )?;
-    ensure_tier1_world_head_matches(&sess, cfg.c, cfg.t1_split_global)?;
+    ensure_tier1_world_head_matches(&sess, cfg.c, cfg.t1_split_global, cfg.world_rspell_channels)?;
     Ok(sess)
 }
 
@@ -4402,6 +4624,12 @@ fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
     let ns = cfg.n_scalars;
     let psn = cfg.per_side_necro;
     let sg = cfg.t1_split_global;
+    let max_t2_rows = if cfg.k_pack_v2 {
+        MAX_ROWS.min(K_PACK_V2_MAX_ROWS)
+    } else {
+        MAX_ROWS
+    };
+    let opt_t2_rows = 1024usize.min(max_t2_rows);
     let sess = if cfg.arb_roster && cfg.arb_compact {
         let p2 = |b: usize, t: usize, u: usize| {
             tier2_profile_str_arb_compact_ext(b, t, u, c, ns, d_unit, sg)
@@ -4411,8 +4639,8 @@ fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
             "tier2.onnx",
             cfg.lv_slots,
             p2(1, 1, 1),
-            p2(1024, 32 * 1024, 64),
-            p2(MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS),
+            p2(opt_t2_rows, 32 * 1024, 64),
+            p2(max_t2_rows, MAX_TOTAL_KIDS, MAX_ROWS),
         )?
     } else if cfg.arb_roster && cfg.arb_folded {
         let p2 = |b: usize, t: usize, u: usize| {
@@ -4838,7 +5066,7 @@ fn materialize_t2_h(b: &Batch, c: usize, gather: bool, scratch: &mut RunScratch)
 #[inline]
 fn pack_arb_folded_kid(row: usize, cell: usize, slot: usize) -> (i32, i32, i32, f32, i32, f32) {
     debug_assert!(cell < CELLS);
-    debug_assert!(slot < NET_SLOTS_ARB);
+    debug_assert!(slot < NET_SLOTS_ARB_K108);
     let k_src = (row * CELLS + cell) as i32;
     let (k_dst, k_mv_scale) = if (MOVE_OFF..MOVE_OFF + MOVE_SLOTS).contains(&slot) {
         let dst = MOVE_DEST[cell][slot - MOVE_OFF];
@@ -5271,8 +5499,14 @@ fn materialize_t2_arb_compact_meta_for(
     Ok(())
 }
 
-/// Pack Wave-1 compact `k_pack: i32` (`(local_r << 14) | (slot << 7) | cell`) into `scratch.k_pack`.
-fn prepare_t2_compact_kids_from_src(src: FoldedKidsSrc<'_>, scratch: &mut RunScratch) -> usize {
+/// Pack compact `k_pack: i32` into `scratch.k_pack`:
+/// - `k_pack_v2 == false`: `(local_r << 14) | (slot << 7) | cell`
+/// - `k_pack_v2 == true`:  `(local_r << 21) | (slot << 14) | (src << 7) | dst`
+fn prepare_t2_compact_kids_from_src(
+    src: FoldedKidsSrc<'_>,
+    k_pack_v2: bool,
+    scratch: &mut RunScratch,
+) -> usize {
     let total_kids = src.total_kids();
     let out_len = total_kids.max(1);
     scratch.k_pack.clear();
@@ -5291,19 +5525,17 @@ fn prepare_t2_compact_kids_from_src(src: FoldedKidsSrc<'_>, scratch: &mut RunScr
             if !packed.is_empty() {
                 for (local_r, &len_u32) in kids_len.iter().enumerate() {
                     let len = len_u32 as usize;
-                    let row_base = (local_r as i32) << 14;
                     for &pk in &packed[src_off..src_off + len] {
-                        scratch.k_pack.push(row_base | pk.cell_slot_14());
+                        scratch.k_pack.push(pk.k_pack_for(local_r, k_pack_v2));
                     }
                     src_off += len;
                 }
             } else {
                 for (local_r, &len_u32) in kids_len.iter().enumerate() {
                     let len = len_u32 as usize;
-                    let row_base = (local_r as i32) << 14;
                     for &cs_i32 in &flat[src_off..src_off + len] {
                         let pk = PackedKid::from_flat(cs_i32, slots);
-                        scratch.k_pack.push(row_base | pk.cell_slot_14());
+                        scratch.k_pack.push(pk.k_pack_for(local_r, k_pack_v2));
                     }
                     src_off += len;
                 }
@@ -5316,13 +5548,13 @@ fn prepare_t2_compact_kids_from_src(src: FoldedKidsSrc<'_>, scratch: &mut RunScr
         } => {
             if !packed.is_empty() {
                 for &pk in packed {
-                    scratch.k_pack.push(pk.cell_slot_14());
+                    scratch.k_pack.push(pk.k_pack_for(0, k_pack_v2));
                 }
             } else {
                 for &cs_i32 in flat {
                     scratch
                         .k_pack
-                        .push(PackedKid::from_flat(cs_i32, slots).cell_slot_14());
+                        .push(PackedKid::from_flat(cs_i32, slots).k_pack_for(0, k_pack_v2));
                 }
             }
         }
@@ -5358,7 +5590,11 @@ fn run_plain_s2_arb_range(
     let spells = is_spells_model(ns);
     let (nh, t) = if arb_compact {
         let (nh, _, _) = prepare_t2_range_trunks_only(b, r0, r1, k0, scratch);
-        let t = prepare_t2_compact_kids_from_src(FoldedKidsSrc::from_batch_rows(b, r0, r1, k0), scratch);
+        let t = prepare_t2_compact_kids_from_src(
+            FoldedKidsSrc::from_batch_rows(b, r0, r1, k0),
+            arb.k_pack_v2,
+            scratch,
+        );
         (nh, t)
     } else {
         let (nh, t, _) = prepare_t2_range_indices_arb(b, r0, r1, k0, arb_folded, scratch);
@@ -5860,6 +6096,7 @@ fn run_plain_s2_arb_split_row(
         let t = if arb_compact {
             prepare_t2_compact_kids_from_src(
                 FoldedKidsSrc::from_batch_single_row(b, off, end),
+                arb.k_pack_v2,
                 scratch,
             )
         } else if arb_folded {
@@ -6258,6 +6495,8 @@ fn extract_arb_t2_sub_batch(b: &Batch, arb: &ArbBatch, rows: &[usize], include_k
         } else {
             0
         }),
+        world_rspell_ch: arb.world_rspell_channels(),
+        k_pack_v2: arb.k_pack_v2,
         ..ArbBatch::default()
     };
     let has_t2_gscal = !arb.t2_global_scal.is_empty();
@@ -6451,7 +6690,12 @@ fn run_t2_arb_expand(
         ensure_len(&mut scratch.out_v2, n2, 0.0);
         ensure_len(&mut scratch.out_energy, n2, f32::NAN);
         let s2 = plain.s2()?;
-        if let Some(chunks) = plan_t2_chunks(b, MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS) {
+        let max_t2_rows = if arb.k_pack_v2 {
+            MAX_ROWS.min(K_PACK_V2_MAX_ROWS)
+        } else {
+            MAX_ROWS
+        };
+        if let Some(chunks) = plan_t2_chunks(b, max_t2_rows, MAX_TOTAL_KIDS, MAX_ROWS) {
             for (r0, r1, k0, k1) in chunks {
                 run_plain_s2_arb_range(
                     s2,
@@ -6977,12 +7221,14 @@ fn run_plain_s1_arb_split(
         }
 
         let u64_dim = n_pub as i64;
+        let rw_ch = arb.world_rspell_channels();
+        let rw_len = world_rspell_len(rw_ch);
         let mut w_off = 0usize;
         while w_off < n_w {
             let take_w = (n_w - w_off).min(MAX_ROWS);
             let w_end = w_off + take_w;
             scratch.split_rspell.clear();
-            scratch.split_rspell.reserve(take_w * RSPELL_LEN);
+            scratch.split_rspell.reserve(take_w * rw_len);
             if t1_split_global {
                 scratch.split_global_scal.clear();
                 scratch.split_global_scal.reserve(take_w * GLOBAL_SCAL_DIM);
@@ -6993,7 +7239,7 @@ fn run_plain_s1_arb_split(
             for &r in &wave.world_rows[w_off..w_end] {
                 scratch
                     .split_rspell
-                    .extend_from_slice(&arb.rspell[r * RSPELL_LEN..(r + 1) * RSPELL_LEN]);
+                    .extend_from_slice(&arb.rspell[r * rw_len..(r + 1) * rw_len]);
                 if t1_split_global {
                     let gs = extract_global_scal_row(&rscal[r * ns..(r + 1) * ns]);
                     scratch.split_global_scal.extend_from_slice(&gs);
@@ -7024,7 +7270,7 @@ fn run_plain_s1_arb_split(
             ))
             .map_err(e)?;
             let rspell_t = TensorRef::from_array_view((
-                [take_w as i64, RSPELL_CHANNELS as i64, NUM_SPELLS as i64],
+                [take_w as i64, rw_ch as i64, NUM_SPELLS as i64],
                 scratch.split_rspell.as_slice(),
             ))
             .map_err(e)?;
@@ -7222,14 +7468,16 @@ fn run_batch(
                         ))
                         .map_err(e)?;
                         let outs = if per_side_necro && is_spells_model(ns) {
+                            let rw_ch = arb.world_rspell_channels();
+                            let rw_len = world_rspell_len(rw_ch);
                             let rnecro = TensorRef::from_array_view((
                                 [n1, 2i64, d_unit as i64],
                                 scratch.widen_f32_d.as_slice(),
                             ))
                             .map_err(e)?;
                             let rspell = TensorRef::from_array_view((
-                                [n1, RSPELL_CHANNELS as i64, NUM_SPELLS as i64],
-                                &arb.rspell[off * RSPELL_LEN..end * RSPELL_LEN],
+                                [n1, rw_ch as i64, NUM_SPELLS as i64],
+                                &arb.rspell[off * rw_len..end * rw_len],
                             ))
                             .map_err(e)?;
                             let rdur = TensorRef::from_array_view((
@@ -8144,13 +8392,14 @@ impl Cuda {
         n_kids: usize,
         cap_t: usize,
         src: FoldedKidsSrc<'_>,
+        k_pack_v2: bool,
     ) -> Result<bool> {
         let bytes = n_kids * size_of::<i32>();
         let Some((pin_off, base)) = self.pin_in_reserve(bytes) else {
             return Ok(false);
         };
         // SAFETY: `base` points to `bytes` 256B-aligned writable bytes in `pin_in`.
-        let written = unsafe { pack_compact_kids_to_slab(base, 0, cap_t, src) };
+        let written = unsafe { pack_compact_kids_to_slab(base, 0, cap_t, src, k_pack_v2) };
         debug_assert_eq!(written, n_kids);
         self.h2d_commit_pin(dst, pin_off, bytes)?;
         Ok(true)
@@ -8352,11 +8601,12 @@ fn should_use_active_slice_h2d(
 
 /// Active per-row H2D bytes for `arb24` Tier-1 dynamic inputs.
 #[inline]
-const fn t1_arb_row_bytes(
+const fn t1_arb_row_bytes_rw(
     n_scalars: usize,
     d_unit: usize,
     per_side_necro: bool,
     spells: bool,
+    world_rspell_channels: usize,
 ) -> usize {
     let mut b = CELLS * size_of::<i32>() * 2
         + n_scalars * size_of::<f32>()
@@ -8367,9 +8617,20 @@ const fn t1_arb_row_bytes(
         b += 2 * d_unit * size_of::<f32>();
     }
     if spells {
-        b += RSPELL_LEN + RDUR_LEN;
+        b += world_rspell_len(world_rspell_channels) + RDUR_LEN;
     }
     b
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+const fn t1_arb_row_bytes(
+    n_scalars: usize,
+    d_unit: usize,
+    per_side_necro: bool,
+    spells: bool,
+) -> usize {
+    t1_arb_row_bytes_rw(n_scalars, d_unit, per_side_necro, spells, RSPELL_CHANNELS)
 }
 
 /// Active per-row H2D bytes for Wave-24 `tier1_board.onnx` (public board only, minus `rspell`).
@@ -8523,13 +8784,14 @@ struct GraphSlabOffs {
     kid_lv: Option<usize>,
 }
 
-fn t1_slab_layout(
+fn t1_slab_layout_rw(
     b: usize,
     c: usize,
     n_scalars: usize,
     arb_roster: bool,
     d_unit: usize,
     per_side_necro: bool,
+    world_rspell_channels: usize,
 ) -> (GraphSlabOffs, usize, usize) {
     let mut in_plan = SlabPlan::default();
     let mut out_plan = SlabPlan::default();
@@ -8545,7 +8807,7 @@ fn t1_slab_layout(
             offs.rnecro = in_plan.reserve::<f32>(b * 2 * d_unit);
         }
         if is_spells_model(n_scalars) {
-            offs.rspell = in_plan.reserve::<u8>(b * RSPELL_LEN);
+            offs.rspell = in_plan.reserve::<u8>(b * world_rspell_len(world_rspell_channels));
             offs.rdur = in_plan.reserve::<u8>(b * RDUR_LEN);
         }
     } else {
@@ -8555,6 +8817,26 @@ fn t1_slab_layout(
     offs.v1 = out_plan.reserve::<f32>(b);
     offs.h = out_plan.reserve::<f16>(b * c * CELLS);
     (offs, in_plan.total_bytes(), out_plan.total_bytes())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn t1_slab_layout(
+    b: usize,
+    c: usize,
+    n_scalars: usize,
+    arb_roster: bool,
+    d_unit: usize,
+    per_side_necro: bool,
+) -> (GraphSlabOffs, usize, usize) {
+    t1_slab_layout_rw(
+        b,
+        c,
+        n_scalars,
+        arb_roster,
+        d_unit,
+        per_side_necro,
+        RSPELL_CHANNELS,
+    )
 }
 
 /// Input slab layout for Wave-24 `tier1_board.onnx` (`u` unique public boards; outputs `(h, r_bias_pub)`
@@ -8575,18 +8857,27 @@ fn t1_board_slab_layout(u: usize, n_scalars: usize, d_unit: usize) -> (GraphSlab
 
 /// Input/output slab layout for Wave-24/Split-Global `tier1_world_head.onnx` (`b` world rows;
 /// `h_pub` & `r_bias_pub`/`r_bias_local` bind directly to per-runner [`PubBoardBuf`]).
-fn t1_world_slab_layout_ext(b: usize, t1_split_global: bool) -> (GraphSlabOffs, usize, usize) {
+fn t1_world_slab_layout_rw(
+    b: usize,
+    t1_split_global: bool,
+    world_rspell_channels: usize,
+) -> (GraphSlabOffs, usize, usize) {
     let mut in_plan = SlabPlan::default();
     let mut out_plan = SlabPlan::default();
     let mut offs = GraphSlabOffs::default();
     offs.pub_idx = in_plan.reserve::<i32>(b);
-    offs.rspell = in_plan.reserve::<u8>(b * RSPELL_LEN);
+    offs.rspell = in_plan.reserve::<u8>(b * world_rspell_len(world_rspell_channels));
     if t1_split_global {
         offs.global_scal = in_plan.reserve::<f32>(b * GLOBAL_SCAL_DIM);
         offs.ctx_128 = in_plan.reserve::<f16>(b * GEN_CTX_DIM);
     }
     offs.v1 = out_plan.reserve::<f32>(b);
     (offs, in_plan.total_bytes(), out_plan.total_bytes())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn t1_world_slab_layout_ext(b: usize, t1_split_global: bool) -> (GraphSlabOffs, usize, usize) {
+    t1_world_slab_layout_rw(b, t1_split_global, RSPELL_CHANNELS)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -9325,9 +9616,9 @@ unsafe fn pack_slab_f32_to_f16_tail(
     }
 }
 
-/// Pack Wave-1 compact `k_pack: i32` (`(local_r << 14) | (slot << 7) | cell`) directly into
-/// `base + k_pack_off`. Skips zero-filling `[n_kids..cap_t)` because the device slab only ever
-/// holds valid in-bounds `k_pack` entries from init/prior calls and callers DMA only up to `n_kids`.
+/// Pack compact `k_pack: i32` (v1 14-bit or v2 21-bit) directly into `base + k_pack_off`.
+/// Skips zero-filling `[n_kids..cap_t)` because the device slab only ever holds valid in-bounds
+/// `k_pack` entries from init/prior calls and callers DMA only up to `n_kids`.
 /// Returns `n_kids` written.
 ///
 /// # Safety
@@ -9338,6 +9629,7 @@ unsafe fn pack_compact_kids_to_slab(
     k_pack_off: usize,
     cap_t: usize,
     src: FoldedKidsSrc<'_>,
+    k_pack_v2: bool,
 ) -> usize {
     let p_kp = base.add(k_pack_off) as *mut i32;
     debug_assert_eq!((p_kp as usize) % align_of::<i32>(), 0);
@@ -9354,9 +9646,8 @@ unsafe fn pack_compact_kids_to_slab(
             if !packed.is_empty() {
                 for (local_r, &len_u32) in kids_len.iter().enumerate() {
                     let len = len_u32 as usize;
-                    let row_base = (local_r as i32) << 14;
                     for &pk in &packed[src_off..src_off + len] {
-                        *p_kp.add(out_i) = row_base | pk.cell_slot_14();
+                        *p_kp.add(out_i) = pk.k_pack_for(local_r, k_pack_v2);
                         out_i += 1;
                     }
                     src_off += len;
@@ -9364,10 +9655,9 @@ unsafe fn pack_compact_kids_to_slab(
             } else {
                 for (local_r, &len_u32) in kids_len.iter().enumerate() {
                     let len = len_u32 as usize;
-                    let row_base = (local_r as i32) << 14;
                     for &cs_i32 in &flat[src_off..src_off + len] {
                         *p_kp.add(out_i) =
-                            row_base | PackedKid::from_flat(cs_i32, slots).cell_slot_14();
+                            PackedKid::from_flat(cs_i32, slots).k_pack_for(local_r, k_pack_v2);
                         out_i += 1;
                     }
                     src_off += len;
@@ -9381,12 +9671,13 @@ unsafe fn pack_compact_kids_to_slab(
         } => {
             if !packed.is_empty() {
                 for &pk in packed {
-                    *p_kp.add(out_i) = pk.cell_slot_14();
+                    *p_kp.add(out_i) = pk.k_pack_for(0, k_pack_v2);
                     out_i += 1;
                 }
             } else {
                 for &cs_i32 in flat {
-                    *p_kp.add(out_i) = PackedKid::from_flat(cs_i32, slots).cell_slot_14();
+                    *p_kp.add(out_i) =
+                        PackedKid::from_flat(cs_i32, slots).k_pack_for(0, k_pack_v2);
                     out_i += 1;
                 }
             }
@@ -10174,6 +10465,8 @@ struct Graphs {
     t1_split_global: bool,
     per_side_necro: bool,
     d_unit: usize,
+    k_pack_v2: bool,
+    world_rspell_channels: usize,
     /// Per-runner GPU handoff buffer bound by `g1_board` (outputs) & `g1_world` (inputs);
     /// MUST be declared AFTER `g1_board`/`g1_world` and BEFORE `_alloc` in drop order!
     pub_board_buf: Option<PubBoardBuf>,
@@ -10796,14 +11089,16 @@ fn root_fp_with(
     t2_key(seed, act, &sc[..n_scalars], &[])
 }
 
-/// Turn-start fingerprint for `arb24` `T2Cache` keys: mixes `(roster.hash64, avail, necros)`
-/// plus all turn-start board, terrain, reinforcement, and scalar arrays.
-fn arb_root_fp(
+/// Turn-start fingerprint for `arb24` `T1ValCache` / `T2Cache` keys: mixes
+/// `(roster.hash64, avail, necros)` plus turn-start board, terrain, reinforcement,
+/// scalar, and spell arrays (`rspell_world` when `world_rspell_channels == 5`, else 4-ch `rspell`).
+fn arb_root_fp_with(
     roster_hash64: u64,
     avail: [u32; 2],
     necros: [NecroSpec; 2],
     turn: &ArbTurnInputs,
     n_scalars: usize,
+    world_rspell_channels: usize,
 ) -> u128 {
     let mut lo = QualityFixedState::with_seed(0x6172_625f_726f_6f74).build_hasher();
     let mut hi = QualityFixedState::with_seed(0x726f_7374_6572_6670).build_hasher();
@@ -10819,11 +11114,33 @@ fn arb_root_fp(
             x.to_bits().hash(h);
         }
         if spells {
-            turn.rspell.hash(h);
+            if world_rspell_channels == RSPELL_WORLD_CHANNELS {
+                turn.rspell_world.hash(h);
+            } else {
+                turn.rspell.hash(h);
+            }
             turn.rdur.hash(h);
         }
     }
     (u128::from(hi.finish()) << 64) | u128::from(lo.finish())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn arb_root_fp(
+    roster_hash64: u64,
+    avail: [u32; 2],
+    necros: [NecroSpec; 2],
+    turn: &ArbTurnInputs,
+    n_scalars: usize,
+) -> u128 {
+    arb_root_fp_with(
+        roster_hash64,
+        avail,
+        necros,
+        turn,
+        n_scalars,
+        RSPELL_CHANNELS,
+    )
 }
 
 #[inline]
@@ -11610,6 +11927,8 @@ impl Graphs {
             false,
             D_UNIT_LEGACY,
             false,
+            RSPELL_CHANNELS,
+            false,
             1,
             false,
             None,
@@ -11640,6 +11959,8 @@ impl Graphs {
         has_t2_energy: bool,
         per_side_necro: bool,
         d_unit: usize,
+        k_pack_v2: bool,
+        world_rspell_channels: usize,
         static_trt: bool,
         n_runners: usize,
         caches_warm: bool,
@@ -11698,14 +12019,15 @@ impl Graphs {
         };
         let p1 = |b: usize| {
             if arb_roster {
-                tier1_profile_str_arb(b, n_scalars, d_unit, per_side_necro)
+                tier1_profile_str_arb_rw(b, n_scalars, d_unit, per_side_necro, world_rspell_channels)
             } else {
                 tier1_profile_str(b, n_scalars)
             }
         };
         let p1_board = |u: usize| tier1_board_profile_str_arb(u, n_scalars, d_unit);
-        let p1_world =
-            |u: usize, b: usize| tier1_world_head_profile_str_ext(u, b, c, t1_split_global);
+        let p1_world = |u: usize, b: usize| {
+            tier1_world_head_profile_str_rw(u, b, c, t1_split_global, world_rspell_channels)
+        };
         let p2 = |b: usize, t: usize, u: usize| {
             if arb_roster && arb_compact {
                 tier2_profile_str_arb_compact_ext(b, t, u, c, n_scalars, d_unit, t1_split_global)
@@ -11732,16 +12054,21 @@ impl Graphs {
                 "tier1_cg".to_string()
             };
             let stem = trt_t1_cache_stem(&base, t1_quant);
-            dir.join(trt_cache_name_ext(
-                &stem,
-                sparse_planes,
-                n_scalars,
-                t1_lv,
-                arb_roster,
-                arb_folded,
-                arb_compact,
-                c,
-                d_unit,
+            dir.join(trt_cache_name_v2_rw(
+                trt_cache_name_ext(
+                    &stem,
+                    sparse_planes,
+                    n_scalars,
+                    t1_lv,
+                    arb_roster,
+                    arb_folded,
+                    arb_compact,
+                    c,
+                    d_unit,
+                ),
+                false,
+                false,
+                world_rspell_channels,
             ))
         };
         let t1_board_cache_path = |u: usize| -> PathBuf {
@@ -11772,7 +12099,7 @@ impl Graphs {
             } else {
                 format!("tier1_world_head_cg_u{u_pub}")
             };
-            dir.join(trt_cache_name_sg(
+            dir.join(trt_cache_name_v2_rw(
                 trt_cache_name_ext(
                     &stem,
                     sparse_planes,
@@ -11785,6 +12112,8 @@ impl Graphs {
                     d_unit,
                 ),
                 t1_split_global,
+                false,
+                world_rspell_channels,
             ))
         };
         let t2_cache_path = |b: usize, t: usize| -> PathBuf {
@@ -11805,7 +12134,7 @@ impl Graphs {
             } else {
                 "tier2_cg".to_string()
             };
-            dir.join(trt_cache_name_sg(
+            dir.join(trt_cache_name_v2_rw(
                 trt_cache_name_ext(
                     &stem,
                     sparse_planes,
@@ -11818,6 +12147,8 @@ impl Graphs {
                     d_unit,
                 ),
                 t1_split_global,
+                k_pack_v2,
+                RSPELL_CHANNELS,
             ))
         };
         let t2e_cache_path = |b: usize| -> PathBuf {
@@ -11847,7 +12178,7 @@ impl Graphs {
                 t1_split_global,
             ))
         };
-        let arch_sig_t1 = trt_arch_sig_sg(
+        let arch_sig_t1 = trt_arch_sig_v2_rw(
             trt_arch_sig_with_quant(
                 sparse_planes,
                 n_scalars,
@@ -11860,8 +12191,10 @@ impl Graphs {
                 t1_quant,
             ),
             t1_split_global,
+            false,
+            world_rspell_channels,
         );
-        let arch_sig_t2 = trt_arch_sig_sg(
+        let arch_sig_t2 = trt_arch_sig_v2_rw(
             trt_arch_sig_with_quant(
                 sparse_planes,
                 n_scalars,
@@ -11874,6 +12207,8 @@ impl Graphs {
                 T1Quant::Fp16,
             ),
             t1_split_global,
+            k_pack_v2,
+            RSPELL_CHANNELS,
         );
         let trt_opts_sig = TrtBuilderOptsSig::from_env(fp16);
         let b1_pairs: Vec<(usize, usize)> = b1.iter().map(|&b| (b, 0)).collect();
@@ -11933,7 +12268,14 @@ impl Graphs {
                     opts,
                 )?
             };
-            ensure_tier1_d_unit_matches(&sess, arb_roster, d_unit, n_scalars, per_side_necro)?;
+            ensure_tier1_d_unit_matches(
+                &sess,
+                arb_roster,
+                d_unit,
+                n_scalars,
+                per_side_necro,
+                world_rspell_channels,
+            )?;
             Ok(sess)
         };
         let mk2_idx_opts = |idx: usize, timing_override: Option<&Path>, max_ws: Option<usize>| -> Result<Session> {
@@ -12084,7 +12426,7 @@ impl Graphs {
                         opts,
                     )?
                 };
-                ensure_tier1_world_head_matches(&sess, c, t1_split_global)?;
+                ensure_tier1_world_head_matches(&sess, c, t1_split_global, world_rspell_channels)?;
                 Ok(sess)
             };
         let mk1_idx = |idx: usize| -> Result<Session> { mk1_idx_opts(idx, None, None) };
@@ -12537,8 +12879,15 @@ impl Graphs {
         let mut g1 = Vec::new();
         for &b in &b1 {
             let sess = s1_iter.next().expect("tier-1 bucket session");
-            let (offs, in_bytes, out_bytes) =
-                t1_slab_layout(b, c, n_scalars, arb_roster, d_unit, per_side_necro);
+            let (offs, in_bytes, out_bytes) = t1_slab_layout_rw(
+                b,
+                c,
+                n_scalars,
+                arb_roster,
+                d_unit,
+                per_side_necro,
+                world_rspell_channels,
+            );
             let in_slab_alloc = DeviceSlab::new(&alloc, in_bytes)?;
             let out_slab_alloc = DeviceSlab::new(&alloc, out_bytes)?;
             let in_slab = in_slab_alloc.desc();
@@ -12605,7 +12954,7 @@ impl Graphs {
                             "rspell",
                             in_slab,
                             offs.rspell,
-                            &[b, RSPELL_CHANNELS, NUM_SPELLS],
+                            &[b, world_rspell_channels, NUM_SPELLS],
                         )?;
                         dev.rdur = bind_slab_input::<u8>(
                             &mut bind,
@@ -12774,7 +13123,8 @@ impl Graphs {
             }
             for &b in &b1_world {
                 let sess = s1_world_iter.next().expect("tier-1 world bucket session");
-                let (offs, in_bytes, out_bytes) = t1_world_slab_layout_ext(b, t1_split_global);
+                let (offs, in_bytes, out_bytes) =
+                    t1_world_slab_layout_rw(b, t1_split_global, world_rspell_channels);
                 let in_slab_alloc = DeviceSlab::new(&alloc, in_bytes)?;
                 let out_slab_alloc = DeviceSlab::new(&alloc, out_bytes)?;
                 let in_slab = in_slab_alloc.desc();
@@ -12817,7 +13167,7 @@ impl Graphs {
                         "rspell",
                         in_slab,
                         offs.rspell,
-                        &[b, RSPELL_CHANNELS, NUM_SPELLS],
+                        &[b, world_rspell_channels, NUM_SPELLS],
                     )?;
                     if t1_split_global {
                         dev.global_scal = bind_slab_input::<f32>(
@@ -13399,6 +13749,8 @@ impl Graphs {
                 t1_split_global,
                 per_side_necro,
                 d_unit,
+                k_pack_v2,
+                world_rspell_channels,
                 pub_board_buf,
                 shared_hs,
                 _alloc: alloc,
@@ -14271,7 +14623,14 @@ impl Graphs {
             let rreinf_s = &arb.rreinf[off * MAX_ROSTER_SLOTS * 2..end * MAX_ROSTER_SLOTS * 2];
             let t0_s = &arb.t1_t0[off..end];
             let spells = is_spells_model(ns);
-            let row_bytes = t1_arb_row_bytes(ns, self.d_unit, self.per_side_necro, spells);
+            let rw_len = world_rspell_len(self.world_rspell_channels);
+            let row_bytes = t1_arb_row_bytes_rw(
+                ns,
+                self.d_unit,
+                self.per_side_necro,
+                spells,
+                self.world_rspell_channels,
+            );
             let active_need = take * row_bytes + 10 * SLAB_ALIGN;
             if should_use_active_slice_h2d(take, b, row_bytes)
                 && self.cuda.pin_in_avail() >= active_need
@@ -14286,7 +14645,7 @@ impl Graphs {
                     ok = ok && self.cuda.h2d_pin_t1_rnecro(g.dev.rnecro, t0_s, self.d_unit)?;
                 }
                 if spells {
-                    let rspell_s = &arb.rspell[off * RSPELL_LEN..end * RSPELL_LEN];
+                    let rspell_s = &arb.rspell[off * rw_len..end * rw_len];
                     let rdur_s = &arb.rdur[off * RDUR_LEN..end * RDUR_LEN];
                     self.cuda.h2d(g.dev.rspell, rspell_s)?;
                     self.cuda.h2d(g.dev.rdur, rdur_s)?;
@@ -14305,9 +14664,9 @@ impl Graphs {
                         pack_slab_t1_rnecro_tail(base, g.offs.rnecro, t0_s, b, self.d_unit);
                     }
                     if spells {
-                        let rspell_s = &arb.rspell[off * RSPELL_LEN..end * RSPELL_LEN];
+                        let rspell_s = &arb.rspell[off * rw_len..end * rw_len];
                         let rdur_s = &arb.rdur[off * RDUR_LEN..end * RDUR_LEN];
-                        pack_slab_zero_tail(base, g.offs.rspell, rspell_s, b * RSPELL_LEN);
+                        pack_slab_zero_tail(base, g.offs.rspell, rspell_s, b * rw_len);
                         pack_slab_zero_tail(base, g.offs.rdur, rdur_s, b * RDUR_LEN);
                     }
                 }
@@ -14336,7 +14695,7 @@ impl Graphs {
                 }
                 if spells {
                     self.cuda
-                        .h2d(g.dev.rspell, &arb.rspell[off * RSPELL_LEN..end * RSPELL_LEN])?;
+                        .h2d(g.dev.rspell, &arb.rspell[off * rw_len..end * rw_len])?;
                     self.cuda
                         .h2d(g.dev.rdur, &arb.rdur[off * RDUR_LEN..end * RDUR_LEN])?;
                 }
@@ -14815,8 +15174,9 @@ impl Graphs {
 
             // 2. Pack remapped `pub_idx[0..n_w]` (padded tail `0`) + `rspell[0..n_w]`
             //    (+ `global_scal` & `ctx_128` when `t1_split_global`) -> replay `g1_world`.
+            let rw_len = world_rspell_len(self.world_rspell_channels);
             scratch.split_wave_v1.resize(n_w, 0.0);
-            let world_row_bytes = RSPELL_LEN
+            let world_row_bytes = rw_len
                 + if t1_split_global {
                     GLOBAL_SCAL_DIM * size_of::<f32>() + GEN_CTX_DIM * size_of::<f16>()
                 } else {
@@ -14839,18 +15199,18 @@ impl Graphs {
                         .cuda
                         .h2d_pin_i32_padded(g_world.dev.pub_idx, pub_idx_s, b_w, 0)?;
                     debug_assert!(ok, "pin_in_avail pre-check guarantees world pub_idx staging");
-                    let rspell_bytes = take_w * RSPELL_LEN;
+                    let rspell_bytes = take_w * rw_len;
                     let (pin_off, base) = self
                         .cuda
                         .pin_in_reserve(rspell_bytes)
                         .expect("pin_in_avail pre-check guarantees world rspell staging");
-                    // SAFETY: `base` points to `take_w * RSPELL_LEN` 256B-aligned bytes in `pin_in`.
+                    // SAFETY: `base` points to `take_w * rw_len` 256B-aligned bytes in `pin_in`.
                     unsafe {
                         pack_slab_copy_indexed(
                             base,
                             0,
                             &arb.rspell,
-                            RSPELL_LEN,
+                            rw_len,
                             w_rows_s,
                             take_w,
                         );
@@ -14899,7 +15259,7 @@ impl Graphs {
                             base,
                             g_world.offs.rspell,
                             &arb.rspell,
-                            RSPELL_LEN,
+                            rw_len,
                             w_rows_s,
                             b_w,
                         );
@@ -14933,7 +15293,7 @@ impl Graphs {
                     scratch.widen_i32_a.extend_from_slice(pub_idx_s);
                     scratch.widen_i32_a.resize(b_w, 0);
                     scratch.split_rspell.clear();
-                    scratch.split_rspell.reserve(take_w * RSPELL_LEN);
+                    scratch.split_rspell.reserve(take_w * rw_len);
                     if t1_split_global {
                         scratch.split_global_scal.clear();
                         scratch.split_global_scal.reserve(take_w * GLOBAL_SCAL_DIM);
@@ -14944,7 +15304,7 @@ impl Graphs {
                     for &r in w_rows_s {
                         scratch
                             .split_rspell
-                            .extend_from_slice(&arb.rspell[r * RSPELL_LEN..(r + 1) * RSPELL_LEN]);
+                            .extend_from_slice(&arb.rspell[r * rw_len..(r + 1) * rw_len]);
                         if t1_split_global {
                             let gs = extract_global_scal_row(&rscal[r * ns..(r + 1) * ns]);
                             scratch.split_global_scal.extend_from_slice(&gs);
@@ -15487,6 +15847,7 @@ impl Graphs {
         global_scal: Option<&[f32]>,
         ctx_128: Option<&[f16]>,
         t1_split_global: bool,
+        k_pack_v2: bool,
         n_scalars: usize,
         kids_src: FoldedKidsSrc<'_>,
         r0: usize,
@@ -15537,7 +15898,7 @@ impl Graphs {
                 cu.h2d(g.dev.ctx_128, ctx_s)?;
             }
             if n_kids > 0 {
-                ok = ok && cu.h2d_pin_compact_kids(g.dev.k_pack, n_kids, t, kids_src)?;
+                ok = ok && cu.h2d_pin_compact_kids(g.dev.k_pack, n_kids, t, kids_src, k_pack_v2)?;
             }
             debug_assert!(ok, "pin_in_avail pre-check guarantees active-slice T2 staging");
         } else if let Some((pin_off, base)) = cu.pin_in_reserve(h2d_bytes) {
@@ -15572,13 +15933,14 @@ impl Graphs {
                     );
                 }
                 if n_kids > 0 {
-                    let written = pack_compact_kids_to_slab(base, g.offs.k_pack, t, kids_src);
+                    let written =
+                        pack_compact_kids_to_slab(base, g.offs.k_pack, t, kids_src, k_pack_v2);
                     debug_assert_eq!(written, n_kids);
                 }
             }
             cu.h2d_commit_pin(g.in_slab.dev_ptr, pin_off, h2d_bytes)?;
         } else {
-            let _ = prepare_t2_compact_kids_from_src(kids_src, scratch);
+            let _ = prepare_t2_compact_kids_from_src(kids_src, k_pack_v2, scratch);
             let nscal_s: &[f16] = if !nscal_f16.is_empty() {
                 nscal_f16
             } else {
@@ -16158,6 +16520,7 @@ impl Graphs {
                     gscal_s,
                     ctx_s,
                     self.t1_split_global,
+                    self.k_pack_v2,
                     ns,
                     kids_src,
                     r0,
@@ -16377,6 +16740,7 @@ impl Graphs {
                 gscal_s,
                 ctx_s,
                 self.t1_split_global,
+                self.k_pack_v2,
                 ns,
                 kids_src,
                 r0,
@@ -16597,11 +16961,22 @@ fn merge_jobs(
     let ns = jobs.first().map_or(N_SCALARS, |j| j.batch.stride_scalars());
     let is_arb = jobs.first().is_some_and(|j| j.batch.arb.is_some());
     let spells = is_arb && is_spells_model(ns);
+    let rw_ch = jobs
+        .first()
+        .and_then(|j| j.batch.arb.as_ref())
+        .map_or(RSPELL_CHANNELS, ArbBatch::world_rspell_channels);
+    let rw_len = world_rspell_len(rw_ch);
+    let kp2 = jobs
+        .first()
+        .and_then(|j| j.batch.arb.as_ref())
+        .is_some_and(|a| a.k_pack_v2);
     all.clear();
     all.n_scalars = ns;
     if is_arb {
         let mut arb = all.arb.take().unwrap_or_default();
         arb.clear();
+        arb.world_rspell_ch = rw_ch;
+        arb.k_pack_v2 = kp2;
         arb.reserve_totals(
             tot_n1_tr + tot_n1_vo,
             tot_n2,
@@ -16688,7 +17063,7 @@ fn merge_jobs(
                 if spells && !src_a.rspell.is_empty() {
                     dst_a
                         .rspell
-                        .extend_from_slice(&src_a.rspell[..m1_tr * RSPELL_LEN]);
+                        .extend_from_slice(&src_a.rspell[..m1_tr * rw_len]);
                     dst_a
                         .rdur
                         .extend_from_slice(&src_a.rdur[..m1_tr * RDUR_LEN]);
@@ -16802,7 +17177,7 @@ fn merge_jobs(
                 if spells && !src_a.rspell.is_empty() {
                     dst_a
                         .rspell
-                        .extend_from_slice(&src_a.rspell[m1_tr * RSPELL_LEN..]);
+                        .extend_from_slice(&src_a.rspell[m1_tr * rw_len..]);
                     dst_a
                         .rdur
                         .extend_from_slice(&src_a.rdur[m1_tr * RDUR_LEN..]);
@@ -17471,6 +17846,8 @@ struct ModelMeta {
     sparse_planes: usize,
     n_scalars: usize,
     lv_slots: usize,
+    k_pack_v2: bool,
+    world_rspell_channels: usize,
     bootstrap_match_equity: bool,
 }
 
@@ -17649,16 +18026,18 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
                     | (N_GLOBAL_SCALARS_S36, NET_SLOTS_ARB_K73)
                     | (N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K98)
                     | (N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K104)
+                    | (N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K108)
             ),
-            "unsupported arb_roster (n_global_scalars={ns}, lv_slots={ls}) in {} (supported: (18, 67), (22, 67), (36, 73), (50, 98), (50, 104))",
+            "unsupported arb_roster (n_global_scalars={ns}, lv_slots={ls}) in {} (supported: (18, 67), (22, 67), (36, 73), (50, 98), (50, 104), (50, 108))",
             dir.display()
         );
         if ns == N_GLOBAL_SCALARS_S50 {
             let valid_pair = (ls == NET_SLOTS_ARB_K98 && d_unit == D_UNIT_SPELLS)
-                || (ls == NET_SLOTS_ARB_K104 && d_unit == D_UNIT_SPELLS_FULL);
+                || ((ls == NET_SLOTS_ARB_K104 || ls == NET_SLOTS_ARB_K108)
+                    && d_unit == D_UNIT_SPELLS_FULL);
             ensure!(
                 valid_pair,
-                "s50 spells model requires (lv_slots, d_unit) in {{({NET_SLOTS_ARB_K98}, {D_UNIT_SPELLS}), ({NET_SLOTS_ARB_K104}, {D_UNIT_SPELLS_FULL})}} in {} (got ({ls}, {d_unit}))",
+                "s50 spells model requires (lv_slots, d_unit) in {{({NET_SLOTS_ARB_K98}, {D_UNIT_SPELLS}), ({NET_SLOTS_ARB_K104}, {D_UNIT_SPELLS_FULL}), ({NET_SLOTS_ARB_K108}, {D_UNIT_SPELLS_FULL})}} in {} (got ({ls}, {d_unit}))",
                 dir.display()
             );
             ensure!(
@@ -17705,6 +18084,39 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
     ensure!(
         !t1_split_global || t1_split_world,
         "t1_split_global=true requires t1_split_world=true in {}",
+        dir.display()
+    );
+    let k_pack_v2 = meta["k_pack_v2"]
+        .as_bool()
+        .or_else(|| full_meta.as_ref().and_then(|m| m["k_pack_v2"].as_bool()))
+        .unwrap_or(false);
+    ensure!(
+        !k_pack_v2 || arb_compact,
+        "k_pack_v2=true requires arb_compact=true in {}",
+        dir.display()
+    );
+    let world_rspell_channels = meta["world_rspell_channels"]
+        .as_u64()
+        .or_else(|| {
+            full_meta
+                .as_ref()
+                .and_then(|m| m["world_rspell_channels"].as_u64())
+        })
+        .map(|v| v as usize)
+        .unwrap_or(RSPELL_CHANNELS);
+    ensure!(
+        world_rspell_channels == RSPELL_CHANNELS || world_rspell_channels == RSPELL_WORLD_CHANNELS,
+        "unsupported world_rspell_channels {world_rspell_channels} in {} (supported: {RSPELL_CHANNELS} or {RSPELL_WORLD_CHANNELS})",
+        dir.display()
+    );
+    ensure!(
+        world_rspell_channels == RSPELL_CHANNELS || is_spells_model(n_scalars),
+        "world_rspell_channels={world_rspell_channels} requires spells_enabled (n_scalars >= {N_GLOBAL_SCALARS_S50}) in {}",
+        dir.display()
+    );
+    ensure!(
+        world_rspell_channels == RSPELL_CHANNELS || t1_split_world,
+        "world_rspell_channels={world_rspell_channels} requires t1_split_world=true (keeps opp_hand isolated inside tier1_world_head and out of tier2 yh_base) in {}",
         dir.display()
     );
     let bootstrap_match_equity = meta["bootstrap_match_equity"]
@@ -17758,6 +18170,8 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         sparse_planes,
         n_scalars,
         lv_slots,
+        k_pack_v2,
+        world_rspell_channels,
         bootstrap_match_equity,
     })
 }
@@ -18097,6 +18511,7 @@ const ARB_LRU_CAP: usize = ARB_LRU_SETS * ARB_LRU_WAYS;
 #[derive(Clone, PartialEq, Eq)]
 struct ArbBaseSpellId {
     obs: ObservableSpellView,
+    opp_hand: [u8; NUM_SPELLS],
     dmg_hi: [u16; CELLS],
 }
 
@@ -18132,10 +18547,14 @@ impl ArbBaseId {
     fn from_state(base: &MinionsState) -> Self {
         let spell_obs = if base.spells_enabled {
             match (base.observable_spell_view(), base.spells.as_deref()) {
-                (Some(obs), Some(sp)) => Some(Box::new(ArbBaseSpellId {
-                    obs,
-                    dmg_hi: sp.dmg_hi,
-                })),
+                (Some(obs), Some(sp)) => {
+                    let opp = 1 - usize::from(base.side & 1);
+                    Some(Box::new(ArbBaseSpellId {
+                        obs,
+                        opp_hand: sp.cold.hands[opp],
+                        dmg_hi: sp.dmg_hi,
+                    }))
+                }
                 _ => None,
             }
         } else {
@@ -18195,7 +18614,9 @@ impl ArbBaseId {
             (None, None) => true,
             (None, Some(_)) if !base.spells_enabled => true,
             (Some(s_id), Some(sp)) => {
+                let opp = 1 - usize::from(base.side & 1);
                 s_id.dmg_hi == sp.dmg_hi
+                    && s_id.opp_hand == sp.cold.hands[opp]
                     && base
                         .observable_spell_view()
                         .is_some_and(|obs| s_id.obs == obs)
@@ -18234,6 +18655,8 @@ fn arb_base_hash(base: &MinionsState) -> u64 {
             obs.mix_into_hash(&mut a, &mut b);
             a.hash(&mut h);
             b.hash(&mut h);
+            let opp = 1 - usize::from(base.side & 1);
+            sp.cold.hands[opp].hash(&mut h);
             sp.dmg_hi.hash(&mut h);
         }
     }
@@ -18407,21 +18830,34 @@ impl ArbBaseLru {
         self.slots[idx].as_mut().expect("occupied lru slot")
     }
 
-    fn root_fp_at(&mut self, idx: usize, base: &MinionsState, n_scalars: usize) -> u128 {
+    fn root_fp_at_rw(
+        &mut self,
+        idx: usize,
+        base: &MinionsState,
+        n_scalars: usize,
+        world_rspell_channels: usize,
+    ) -> u128 {
         let slot = self.slot_mut(idx);
-        if slot.fp_ns == n_scalars {
+        let tag = n_scalars | (world_rspell_channels << 16);
+        if slot.fp_ns == tag {
             return slot.root_fp;
         }
-        let fp = arb_root_fp(
+        let fp = arb_root_fp_with(
             base.roster.hash64,
             base.avail,
             base.necros,
             &slot.pre.turn,
             n_scalars,
+            world_rspell_channels,
         );
-        slot.fp_ns = n_scalars;
+        slot.fp_ns = tag;
         slot.root_fp = fp;
         fp
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn root_fp_at(&mut self, idx: usize, base: &MinionsState, n_scalars: usize) -> u128 {
+        self.root_fp_at_rw(idx, base, n_scalars, RSPELL_CHANNELS)
     }
 
     fn pub_fp_at(
@@ -18636,6 +19072,8 @@ fn prepare_batch_arb(
     arb_folded: bool,
     arb_compact: bool,
     t1_split_global: bool,
+    k_pack_v2: bool,
+    world_rspell_channels: usize,
     value_prior_tau: f32,
     t0_cache: &T0Cache,
     cache: Option<&T2Cache>,
@@ -18651,6 +19089,8 @@ fn prepare_batch_arb(
     b.want_pool_h128 = want_pool_h128;
     let mut arb = b.arb.take().unwrap_or_default();
     arb.clear();
+    arb.world_rspell_ch = world_rspell_channels;
+    arb.k_pack_v2 = k_pack_v2;
 
     // Capture per-worker thread-local per-side `ctx_128` pair on the submitting thread so
     // runner threads never read stale/cross-worker TLS values and opponent-to-move rows
@@ -18753,7 +19193,7 @@ fn prepare_batch_arb(
                     Some(sc) => ctx_f32_to_f16(&sc[i]),
                     None => tl_ctx_pair_f16[usize::from(s.flipped)],
                 };
-                let base_fp = ps.lru.root_fp_at(idx, &s.base, n_scalars);
+                let base_fp = ps.lru.root_fp_at_rw(idx, &s.base, n_scalars, world_rspell_channels);
                 let fp = if t1_split_global {
                     mix_ctx_fp(base_fp, &state_ctx)
                 } else {
@@ -18795,17 +19235,34 @@ fn prepare_batch_arb(
                 let st = r.node.stage;
                 let kid_count = if arb_folded {
                     let kid_start = arb.packed_kids.len();
-                    arb.packed_kids.extend(r.slots.iter().map(|&(c, s)| {
-                        let sl = net_slot_for(lv_slots, st, s) as usize;
-                        assert!(
-                            sl < lv_slots,
-                            "net_slot_for({lv_slots}, {st:?}, {s}) = {sl} >= lv_slots ({lv_slots})"
-                        );
-                        PackedKid::pack(c as usize, sl)
-                    }));
+                    if k_pack_v2 {
+                        arb.packed_kids.extend(r.slots.iter().map(|&(c, s)| {
+                            let (sl, src, dst) = kid_slot_src_dst(lv_slots, r.node, c, s);
+                            let sl_u = sl as usize;
+                            assert!(
+                                sl_u < lv_slots,
+                                "kid_slot_src_dst({lv_slots}, {st:?}, {c}, {s}) slot={sl_u} >= lv_slots ({lv_slots})"
+                            );
+                            PackedKid::pack_explicit(src as usize, sl_u, dst as usize)
+                        }));
+                    } else {
+                        arb.packed_kids.extend(r.slots.iter().map(|&(c, s)| {
+                            let sl = net_slot_for(lv_slots, st, s) as usize;
+                            assert!(
+                                sl < lv_slots,
+                                "net_slot_for({lv_slots}, {st:?}, {s}) = {sl} >= lv_slots ({lv_slots})"
+                            );
+                            PackedKid::pack(c as usize, sl)
+                        }));
+                    }
                     let key = match (cache, &r.trunk) {
                         (Some(c), Some(_)) => {
-                            let fp = ps.lru.root_fp_at(root_idx, &r.root.base, n_scalars);
+                            let fp = ps.lru.root_fp_at_rw(
+                                root_idx,
+                                &r.root.base,
+                                n_scalars,
+                                RSPELL_CHANNELS,
+                            );
                             let base_k = arb_t2_key(
                                 fp,
                                 &node_in,
@@ -18879,7 +19336,12 @@ fn prepare_batch_arb(
                             row
                         } else {
                             T1_SRC[1].fetch_add(1, Relaxed);
-                            let base_fp = ps.lru.root_fp_at(root_idx, &r.root.base, n_scalars);
+                            let base_fp = ps.lru.root_fp_at_rw(
+                                root_idx,
+                                &r.root.base,
+                                n_scalars,
+                                world_rspell_channels,
+                            );
                             let fp = if t1_split_global {
                                 mix_ctx_fp(base_fp, &req_ctx)
                             } else {
@@ -18930,7 +19392,9 @@ fn prepare_batch_arb(
                     None => tl_ctx_pair_f16[usize::from(s.flipped)],
                 };
                 if let Some(idx) = ps.lru.lookup_arc_ptr(&s.base) {
-                    let base_fp = ps.lru.root_fp_at(idx, &s.base, n_scalars);
+                    let base_fp =
+                        ps.lru
+                            .root_fp_at_rw(idx, &s.base, n_scalars, world_rspell_channels);
                     let fp = if t1_split_global {
                         mix_ctx_fp(base_fp, &state_ctx)
                     } else {
@@ -18978,12 +19442,13 @@ fn prepare_batch_arb(
                     // Transient value-only sink: precompute directly without hashing `ArbBaseId`
                     // or evicting hot `reqs` roots from the 64-entry `ArbBaseLru`.
                     let pre = precompute_arb_base(&s.base);
-                    let base_fp = arb_root_fp(
+                    let base_fp = arb_root_fp_with(
                         s.base.roster.hash64,
                         s.base.avail,
                         s.base.necros,
                         &pre.turn,
                         n_scalars,
+                        world_rspell_channels,
                     );
                     let fp = if t1_split_global {
                         mix_ctx_fp(base_fp, &state_ctx)
@@ -21590,6 +22055,8 @@ impl OrtLatticeEval {
                 self.arb_folded,
                 self.arb_compact,
                 self.t1_split_global,
+                self.k_pack_v2,
+                self.world_rspell_channels,
                 self.value_prior_tau,
                 t0,
                 None,
@@ -21761,6 +22228,8 @@ impl OrtLatticeEval {
             sparse_planes,
             n_scalars,
             lv_slots,
+            k_pack_v2,
+            world_rspell_channels,
             bootstrap_match_equity,
         } = meta;
         let t0_cache = if arb_roster {
@@ -21797,6 +22266,8 @@ impl OrtLatticeEval {
             sparse_planes,
             n_scalars,
             lv_slots,
+            k_pack_v2,
+            world_rspell_channels,
             build_mu: Arc::new(Mutex::new(())),
         };
         let has_t1_cg_buckets = if t1_split_world {
@@ -21838,6 +22309,8 @@ impl OrtLatticeEval {
                     has_t2_energy,
                     per_side_necro,
                     d_unit,
+                    k_pack_v2,
+                    world_rspell_channels,
                     static_trt,
                     n_runners,
                     runner_idx > 0,
@@ -21932,6 +22405,8 @@ impl OrtLatticeEval {
             sparse_planes,
             n_scalars,
             lv_slots,
+            k_pack_v2,
+            world_rspell_channels,
             bootstrap_match_equity,
             cache: T2Cache::from_env(),
             t1_val_cache: if arb_roster {
@@ -21946,6 +22421,16 @@ impl OrtLatticeEval {
     /// Model `d_unit` feature width (`13` for legacy `arb24`, `15` for Track B keywords).
     pub fn d_unit(&self) -> usize {
         self.d_unit
+    }
+
+    /// Whether Stage-2 31-bit `k_pack_v2` `(row, slot, src, dst)` packing is active.
+    pub fn k_pack_v2(&self) -> bool {
+        self.k_pack_v2
+    }
+
+    /// Number of `rspell` input channels for `tier1` / `tier1_world_head` (`4` or `5`).
+    pub fn world_rspell_channels(&self) -> usize {
+        self.world_rspell_channels
     }
 
     /// Queue `(batch, out)` for a runner; its results arrive on the reply slot.
@@ -21970,10 +22455,12 @@ pub(crate) fn check_arb_spells_compat(
         ensure!(
             !base.spells_enabled
                 && !stage.is_joint_stage()
+                && stage != Stage::PostMoves
+                && stage != Stage::PostPortal
                 && !base.necros[0].def.is_inf_mana()
                 && !base.necros[1].def.is_inf_mana(),
             "model s{n_scalars} cannot evaluate spells_enabled / spell-stage / inf_mana state \
-             (spells_enabled={}, stage={:?}, necros=({}, {})); requires s50/k98|k104",
+             (spells_enabled={}, stage={:?}, necros=({}, {})); requires s50/k98|k104|k108",
             base.spells_enabled,
             stage,
             base.necros[0].name(),
@@ -21996,9 +22483,15 @@ pub(crate) fn check_arb_spells_compat(
             },
         );
         ensure!(
-            stage != Stage::CombatSpells && !has_w3_necro && !has_w3_mask && !has_tb && !has_w5_dur,
+            stage != Stage::CombatSpells
+                && stage != Stage::PostMoves
+                && stage != Stage::PostPortal
+                && !has_w3_necro
+                && !has_w3_mask
+                && !has_tb
+                && !has_w5_dur,
             "legacy s50/k{lv_slots}/d{d_unit} (dur10/flags6) model cannot evaluate Wave-3+ state \
-             (stage={stage:?}, w3_necro={has_w3_necro}, w3_mask={has_w3_mask}, terrain_or_blockade={has_tb}, w5_dur={has_w5_dur}); requires Full-46 s50/k104/d20",
+             (stage={stage:?}, w3_necro={has_w3_necro}, w3_mask={has_w3_mask}, terrain_or_blockade={has_tb}, w5_dur={has_w5_dur}); requires Full-46 s50/k104|k108/d20",
         );
     }
     Ok(())
@@ -22082,6 +22575,9 @@ impl OrtLatticeEval {
     ) -> Result<Pending> {
         PROBE_LVIEW_V2.with(|c| c.set(Some(self.lview_v2)));
         PROBE_ARB_ROSTER.with(|c| c.set(Some(self.arb_roster)));
+        PROBE_WORLD_RSPELL_CH.with(|c| c.set(Some(self.world_rspell_channels)));
+        PROBE_K_PACK_V2.with(|c| c.set(Some(self.k_pack_v2)));
+        PROBE_LV_SLOTS.with(|c| c.set(Some(self.lv_slots)));
         if reqs.is_empty() && states.is_empty() {
             return Ok(Pending::ready(Ok((Vec::new(), Vec::new()))));
         }
@@ -22215,6 +22711,8 @@ impl OrtLatticeEval {
                 self.arb_folded,
                 self.arb_compact,
                 self.t1_split_global,
+                self.k_pack_v2,
+                self.world_rspell_channels,
                 self.value_prior_tau,
                 t0,
                 cache.as_deref(),
@@ -22485,6 +22983,8 @@ fn split_independent_mixed_batch(b: &mut Batch) -> Option<(Batch, Outs, SplitT2M
         if let Some(src_arb) = &mut b.arb {
             let mut dst_arb = t2.arb.take().unwrap_or_default();
             dst_arb.clear();
+            dst_arb.world_rspell_ch = src_arb.world_rspell_channels();
+            dst_arb.k_pack_v2 = src_arb.k_pack_v2;
             swap(&mut dst_arb.turn_meta, &mut src_arb.turn_meta);
             swap(&mut dst_arb.nfinal, &mut src_arb.nfinal);
             swap(&mut dst_arb.nflags, &mut src_arb.nflags);
@@ -22530,6 +23030,8 @@ fn split_independent_mixed_batch(b: &mut Batch) -> Option<(Batch, Outs, SplitT2M
     if let Some(src_arb) = &mut b.arb {
         let mut dst_arb = t2.arb.take().unwrap_or_default();
         dst_arb.clear();
+        dst_arb.world_rspell_ch = src_arb.world_rspell_channels();
+        dst_arb.k_pack_v2 = src_arb.k_pack_v2;
         if !src_arb.packed_kids.is_empty() {
             dst_arb.packed_kids.reserve(split_kids);
         }
@@ -24656,6 +25158,8 @@ mod tests {
             sparse_planes: DEFAULT_SPARSE_PLANES,
             n_scalars: N_SCALARS_S16,
             lv_slots: NET_SLOTS_V46,
+            k_pack_v2: false,
+            world_rspell_channels: RSPELL_CHANNELS,
             bootstrap_match_equity: false,
             cache: Some(Arc::new(T2Cache {
                 shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
@@ -24686,6 +25190,8 @@ mod tests {
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
             lv_slots: NET_SLOTS_V46,
+            k_pack_v2: false,
+            world_rspell_channels: RSPELL_CHANNELS,
             bootstrap_match_equity: false,
             cache: Some(Arc::new(T2Cache {
                 shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
@@ -24973,6 +25479,8 @@ mod tests {
                     Stage::Moves | Stage::PickNecro => cur.friends[cur.idx],
                     Stage::Spawns => cur.spawn_cells[cur.idx],
                     Stage::Terminal
+            | Stage::PostMoves
+            | Stage::PostPortal
             | Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
@@ -26012,6 +26520,8 @@ mod tests {
             has_t2_energy: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
+            k_pack_v2: false,
+            world_rspell_channels: RSPELL_CHANNELS,
             build_mu: Arc::new(Mutex::new(())),
         };
         let mut plain = PlainSessions::lazy(cfg);
@@ -26987,6 +27497,8 @@ mod tests {
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS_S16,
             lv_slots: NET_SLOTS_V46,
+            k_pack_v2: false,
+            world_rspell_channels: RSPELL_CHANNELS,
             bootstrap_match_equity: false,
             cache: None,
             t1_val_cache: None,
@@ -27014,6 +27526,8 @@ mod tests {
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
             lv_slots: NET_SLOTS,
+            k_pack_v2: false,
+            world_rspell_channels: RSPELL_CHANNELS,
             bootstrap_match_equity: false,
             cache: None,
             t1_val_cache: None,
@@ -27041,6 +27555,8 @@ mod tests {
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
             lv_slots: NET_SLOTS,
+            k_pack_v2: false,
+            world_rspell_channels: RSPELL_CHANNELS,
             bootstrap_match_equity: true,
             cache: None,
             t1_val_cache: None,
@@ -27285,6 +27801,8 @@ mod tests {
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
             lv_slots: NET_SLOTS,
+            k_pack_v2: false,
+            world_rspell_channels: RSPELL_CHANNELS,
             bootstrap_match_equity: false,
             cache: None,
             t1_val_cache: None,
@@ -28621,6 +29139,8 @@ mod tests {
                     Stage::Moves | Stage::PickNecro => cur.friends[cur.idx],
                     Stage::Spawns => cur.spawn_cells[cur.idx],
                     Stage::Terminal
+                    | Stage::PostMoves
+                    | Stage::PostPortal
                     | Stage::EndDurations
                     | Stage::CardSettlement
                     | Stage::PostCombatBoard
@@ -28920,6 +29440,8 @@ mod tests {
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_GLOBAL_SCALARS_S18,
             lv_slots: NET_SLOTS_ARB,
+            k_pack_v2: false,
+            world_rspell_channels: RSPELL_CHANNELS,
             bootstrap_match_equity: false,
             cache: None,
             t1_val_cache: None,
@@ -28999,6 +29521,8 @@ mod tests {
                     Stage::Moves | Stage::PickNecro => cur.friends[cur.idx],
                     Stage::Spawns => cur.spawn_cells[cur.idx],
                     Stage::Terminal
+                    | Stage::PostMoves
+                    | Stage::PostPortal
                     | Stage::EndDurations
                     | Stage::CardSettlement
                     | Stage::PostCombatBoard
@@ -30226,6 +30750,7 @@ mod tests {
                 o_c.k_pack,
                 6,
                 FoldedKidsSrc::from_batch_rows(&b_pack, 0, 3, 0),
+                false,
             );
             assert_eq!(written, 3);
             let got_ns = from_raw_parts(base.add(o_c.nscal) as *const f16, 8);
@@ -32381,6 +32906,8 @@ mod tests {
                 Stage::Moves | Stage::PickNecro => root.friends[root.idx],
                 Stage::Spawns => root.spawn_cells[root.idx],
                 Stage::Terminal
+                | Stage::PostMoves
+                | Stage::PostPortal
                 | Stage::EndDurations
                 | Stage::CardSettlement
                 | Stage::PostCombatBoard
@@ -33817,7 +34344,7 @@ mod exile_tests {
     use super::{
         check_arb_necro_sel_compat, parse_model_meta, prepare_batch_with_planes, trt_cache_name,
         trt_cache_name_ext, ArbBaseLru, OrtLatticeEval, PackedKid, Queue, CELLS, D_UNIT,
-        D_UNIT_LEGACY, SPARSE_PLANES,
+        D_UNIT_LEGACY, RSPELL_CHANNELS, SPARSE_PLANES,
     };
     use crate::game::{MinionsState, PHASE_ATTACK};
     use crate::lattice::{ExpandReq, LatticeEval};
@@ -33927,6 +34454,8 @@ mod exile_tests {
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS_S16,
             lv_slots: NET_SLOTS_V46,
+            k_pack_v2: false,
+            world_rspell_channels: RSPELL_CHANNELS,
             bootstrap_match_equity: false,
             cache: None,
             t1_val_cache: None,
@@ -33954,6 +34483,8 @@ mod exile_tests {
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
             lv_slots: NET_SLOTS,
+            k_pack_v2: false,
+            world_rspell_channels: RSPELL_CHANNELS,
             bootstrap_match_equity: false,
             cache: None,
             t1_val_cache: None,
@@ -34290,6 +34821,8 @@ mod spells_wave1_tests {
             Stage::Moves | Stage::PickNecro => root.friends[root.idx],
             Stage::Spawns => root.spawn_cells[root.idx],
             Stage::Terminal
+            | Stage::PostMoves
+            | Stage::PostPortal
             | Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
@@ -36762,5 +37295,266 @@ with open(sys.argv[4], "w") as f:
             assert_eq!(gc_cg_fall, 0, "unexpected GenCore CUDA graph fallback");
             assert_eq!(be_cg_fall, 0, "unexpected BoardEbm CUDA graph fallback");
         }
+    }
+}
+
+#[cfg(test)]
+mod stage2_stage3_ort_tests {
+    use std::env::temp_dir;
+    use std::fs::{create_dir_all, remove_dir_all, write as fs_write};
+    use std::process::id as process_id;
+
+    use super::{
+        arb_pub_board_fp_with, arb_root_fp_with, check_arb_spells_compat,
+        pack_compact_kids_to_slab, parse_model_meta, prepare_t2_compact_kids_from_src,
+        t1_slab_layout_rw, t1_world_slab_layout_rw, tier1_profile_str_arb_rw,
+        tier1_world_head_profile_str_rw, trt_arch_sig_ext, trt_arch_sig_v2_rw, trt_cache_name_ext,
+        trt_cache_name_v2_rw, world_rspell_len, ArbBaseLru, ArbBatch, Batch, FoldedKidsSrc,
+        PackedKid, RunScratch, CELLS, D_UNIT_SPELLS, D_UNIT_SPELLS_FULL, NET_SLOTS_ARB_K104,
+        NET_SLOTS_ARB_K108, NET_SLOTS_ARB_K73, NET_SLOTS_ARB_K98, N_GLOBAL_SCALARS_S36,
+        N_GLOBAL_SCALARS_S50, POST_MOVE_REPO1_SLOT, POST_MOVE_REPO2_SLOT, POST_PORTAL_SWAP_SLOT,
+        RSPELL_CHANNELS, RSPELL_WORLD_CHANNELS,
+    };
+    use crate::game::MinionsState;
+    use crate::lview::{
+        arb_turn_inputs, pack_k_pack_v2, END_DUR_DONE_SLOT, SPAWN_RAISE_ZOMBIE_SLOT,
+    };
+    use crate::spells::{SpellId, NUM_SPELLS};
+    use crate::steps::Stage;
+
+    #[test]
+    fn meta_trt_cache_keys_compat_and_kpack_v2_rw5() {
+        let dir = temp_dir().join(format!("minions_stage23_meta_{}", process_id()));
+        let _ = remove_dir_all(&dir);
+        create_dir_all(&dir).unwrap();
+
+        // 1. parse_model_meta accepts lv_slots=108 + k_pack_v2=true + world_rspell_channels=5
+        fs_write(
+            dir.join("lattice.json"),
+            r#"{"c_trunk":128,"trunk_gather":true,"arb_roster":true,"arb_folded":true,"arb_compact":true,"t1_split_world":true,"t1_split_global":true,"c_hs":48,"d_unit":20,"n_global_scalars":50,"per_side_necro":true,"lv_slots":108,"k_pack_v2":true,"world_rspell_channels":5}"#,
+        )
+        .unwrap();
+        let meta = parse_model_meta(&dir).expect("parse k108/kp2/rw5 meta");
+        assert_eq!(meta.lv_slots, NET_SLOTS_ARB_K108);
+        assert!(meta.k_pack_v2);
+        assert_eq!(meta.world_rspell_channels, RSPELL_WORLD_CHANNELS);
+
+        // Reject invalid world_rspell_channels=6
+        fs_write(
+            dir.join("lattice.json"),
+            r#"{"c_trunk":128,"trunk_gather":true,"arb_roster":true,"arb_folded":true,"arb_compact":true,"c_hs":48,"d_unit":20,"n_global_scalars":50,"per_side_necro":true,"lv_slots":108,"world_rspell_channels":6}"#,
+        )
+        .unwrap();
+        assert!(parse_model_meta(&dir).is_err());
+
+        // Reject world_rspell_channels=5 without t1_split_world=true (would leak opp_hand into tier2 yh_base)
+        fs_write(
+            dir.join("lattice.json"),
+            r#"{"c_trunk":128,"trunk_gather":true,"arb_roster":true,"arb_folded":true,"arb_compact":true,"t1_split_world":false,"c_hs":48,"d_unit":20,"n_global_scalars":50,"per_side_necro":true,"lv_slots":108,"k_pack_v2":true,"world_rspell_channels":5}"#,
+        )
+        .unwrap();
+        assert!(parse_model_meta(&dir).is_err());
+
+        // Reject k_pack_v2=true without arb_compact
+        fs_write(
+            dir.join("lattice.json"),
+            r#"{"c_trunk":128,"trunk_gather":true,"arb_roster":true,"arb_folded":true,"arb_compact":false,"c_hs":48,"d_unit":15,"n_global_scalars":36,"per_side_necro":true,"lv_slots":73,"k_pack_v2":true}"#,
+        )
+        .unwrap();
+        assert!(parse_model_meta(&dir).is_err());
+        let _ = remove_dir_all(&dir);
+
+        // 2. TRT cache names & arch sigs isolate _kp2 and _rw5 cleanly
+        let base_t1 = trt_cache_name_ext(
+            "tier1_world_head_st_u256_b256",
+            25,
+            N_GLOBAL_SCALARS_S50,
+            NET_SLOTS_ARB_K108,
+            true,
+            true,
+            true,
+            48,
+            D_UNIT_SPELLS_FULL,
+        );
+        let c_t1_rw4 = trt_cache_name_v2_rw(base_t1.clone(), true, false, RSPELL_CHANNELS);
+        let c_t1_rw5 = trt_cache_name_v2_rw(base_t1, true, false, RSPELL_WORLD_CHANNELS);
+        assert_ne!(c_t1_rw4, c_t1_rw5);
+        assert!(c_t1_rw5.ends_with("_sg2_rw5.trt_cache"));
+
+        let base_t2 = trt_cache_name_ext(
+            "tier2_st_u4096_b224_t8192",
+            25,
+            N_GLOBAL_SCALARS_S50,
+            NET_SLOTS_ARB_K108,
+            true,
+            true,
+            true,
+            48,
+            D_UNIT_SPELLS_FULL,
+        );
+        let c_t2_kp1 = trt_cache_name_v2_rw(base_t2.clone(), true, false, RSPELL_CHANNELS);
+        let c_t2_kp2 = trt_cache_name_v2_rw(base_t2, true, true, RSPELL_CHANNELS);
+        assert_ne!(c_t2_kp1, c_t2_kp2);
+        assert!(c_t2_kp2.ends_with("_sg2_kp2.trt_cache"));
+
+        let sig_base = trt_arch_sig_ext(
+            25,
+            N_GLOBAL_SCALARS_S50,
+            NET_SLOTS_ARB_K108,
+            true,
+            true,
+            true,
+            48,
+            D_UNIT_SPELLS_FULL,
+            false,
+        );
+        assert_ne!(
+            trt_arch_sig_v2_rw(sig_base.clone(), true, false, RSPELL_CHANNELS),
+            trt_arch_sig_v2_rw(sig_base.clone(), true, true, RSPELL_CHANNELS)
+        );
+        assert_ne!(
+            trt_arch_sig_v2_rw(sig_base.clone(), true, false, RSPELL_CHANNELS),
+            trt_arch_sig_v2_rw(sig_base, true, false, RSPELL_WORLD_CHANNELS)
+        );
+
+        // 3. Profile strings & slab layouts for 5-ch rspell_world
+        assert!(tier1_profile_str_arb_rw(16, N_GLOBAL_SCALARS_S50, D_UNIT_SPELLS_FULL, true, 5)
+            .contains(&format!("rspell:16x5x{NUM_SPELLS}")));
+        assert!(tier1_world_head_profile_str_rw(8, 32, 48, true, 5)
+            .contains(&format!("rspell:32x5x{NUM_SPELLS}")));
+        let (_, in_t1_4, _) =
+            t1_slab_layout_rw(8, 48, N_GLOBAL_SCALARS_S50, true, D_UNIT_SPELLS_FULL, true, 4);
+        let (_, in_t1_5, _) =
+            t1_slab_layout_rw(8, 48, N_GLOBAL_SCALARS_S50, true, D_UNIT_SPELLS_FULL, true, 5);
+        assert!(in_t1_5 >= in_t1_4);
+        let (ow4, in_w4, _) = t1_world_slab_layout_rw(32, true, 4);
+        let (ow5, in_w5, _) = t1_world_slab_layout_rw(32, true, 5);
+        assert!(in_w5 > in_w4);
+        assert!(in_w5 - ow5.rspell >= 32 * world_rspell_len(5));
+        let _ = ow4;
+
+        // 4. check_arb_spells_compat accepts k108 + PostMoves/PostPortal, rejects on s36/k98
+        let s_w6 = MinionsState::with_bid(0).with_spells_wave6(11);
+        assert!(check_arb_spells_compat(
+            N_GLOBAL_SCALARS_S50,
+            NET_SLOTS_ARB_K108,
+            D_UNIT_SPELLS_FULL,
+            &s_w6,
+            Stage::PostMoves
+        )
+        .is_ok());
+        assert!(check_arb_spells_compat(
+            N_GLOBAL_SCALARS_S50,
+            NET_SLOTS_ARB_K108,
+            D_UNIT_SPELLS_FULL,
+            &s_w6,
+            Stage::PostPortal
+        )
+        .is_ok());
+        assert!(check_arb_spells_compat(
+            N_GLOBAL_SCALARS_S50,
+            NET_SLOTS_ARB_K104,
+            D_UNIT_SPELLS_FULL,
+            &s_w6,
+            Stage::PostMoves
+        )
+        .is_ok());
+        assert!(check_arb_spells_compat(
+            N_GLOBAL_SCALARS_S50,
+            NET_SLOTS_ARB_K98,
+            D_UNIT_SPELLS,
+            &s_w6,
+            Stage::PostMoves
+        )
+        .is_err());
+        assert!(check_arb_spells_compat(
+            N_GLOBAL_SCALARS_S36,
+            NET_SLOTS_ARB_K73,
+            D_UNIT_SPELLS,
+            &MinionsState::with_bid(0),
+            Stage::PostMoves
+        )
+        .is_err());
+
+        // 5. PackedKid k_pack_v2 encoding (both scratch & direct slab pack)
+        let pk0 = PackedKid::pack_explicit(3, POST_MOVE_REPO1_SLOT, CELLS - 1);
+        let pk1 = PackedKid::pack_explicit(5, POST_MOVE_REPO2_SLOT, 12);
+        let pk2 = PackedKid::pack_explicit(CELLS, END_DUR_DONE_SLOT, 0);
+        let pk3 = PackedKid::pack_explicit(7, POST_PORTAL_SWAP_SLOT, 19);
+        let pk4 = PackedKid::pack_explicit(8, SPAWN_RAISE_ZOMBIE_SLOT, 8);
+        let arb = ArbBatch {
+            packed_kids: vec![pk0, pk1, pk2, pk3, pk4],
+            k_pack_v2: true,
+            ..ArbBatch::default()
+        };
+        let b = Batch {
+            kids_len: vec![2, 3],
+            slots: NET_SLOTS_ARB_K108,
+            n_scalars: N_GLOBAL_SCALARS_S50,
+            arb: Some(arb),
+            ..Batch::default()
+        };
+        let mut scratch = RunScratch::default();
+        let n_sc = prepare_t2_compact_kids_from_src(
+            FoldedKidsSrc::from_batch_rows(&b, 0, 2, 0),
+            true,
+            &mut scratch,
+        );
+        assert_eq!(n_sc, 5);
+        let expected = [
+            pack_k_pack_v2(0, POST_MOVE_REPO1_SLOT as u8, 3, (CELLS - 1) as u8),
+            pack_k_pack_v2(0, POST_MOVE_REPO2_SLOT as u8, 5, 12),
+            pack_k_pack_v2(1, END_DUR_DONE_SLOT as u8, CELLS as u8, 0),
+            pack_k_pack_v2(1, POST_PORTAL_SWAP_SLOT as u8, 7, 19),
+            pack_k_pack_v2(1, SPAWN_RAISE_ZOMBIE_SLOT as u8, 8, 8),
+        ];
+        assert_eq!(scratch.k_pack, expected);
+        let mut slab = [0i32; 8];
+        let written = unsafe {
+            pack_compact_kids_to_slab(
+                slab.as_mut_ptr() as *mut u8,
+                0,
+                8,
+                FoldedKidsSrc::from_batch_rows(&b, 0, 2, 0),
+                true,
+            )
+        };
+        assert_eq!(written, 5);
+        assert_eq!(&slab[..5], &expected);
+
+        // 6. arb_root_fp_with & ArbBaseLru isolate opp_hand for rw=5 while preserving pub_fp invariance
+        let mut s_a = MinionsState::with_bid(0).with_spells_wave6(55);
+        let mut s_b = s_a.clone();
+        if let Some(sp) = s_a.spells.as_deref_mut() {
+            sp.cold_mut().hands[1] = [0; NUM_SPELLS];
+            sp.cold_mut().hands[1][SpellId::Shield.index()] = 1;
+        }
+        if let Some(sp) = s_b.spells.as_deref_mut() {
+            sp.cold_mut().hands[1] = [0; NUM_SPELLS];
+            sp.cold_mut().hands[1][SpellId::Portal.index()] = 1;
+        }
+        let ti_a = arb_turn_inputs(&s_a);
+        let ti_b = arb_turn_inputs(&s_b);
+        assert_eq!(ti_a.rspell, ti_b.rspell);
+        assert_ne!(ti_a.rspell_world, ti_b.rspell_world);
+        // 4-ch root_fp matches; 5-ch root_fp differs; pub_fp matches!
+        assert_eq!(
+            arb_root_fp_with(s_a.roster.hash64, s_a.avail, s_a.necros, &ti_a, N_GLOBAL_SCALARS_S50, 4),
+            arb_root_fp_with(s_b.roster.hash64, s_b.avail, s_b.necros, &ti_b, N_GLOBAL_SCALARS_S50, 4),
+        );
+        assert_ne!(
+            arb_root_fp_with(s_a.roster.hash64, s_a.avail, s_a.necros, &ti_a, N_GLOBAL_SCALARS_S50, 5),
+            arb_root_fp_with(s_b.roster.hash64, s_b.avail, s_b.necros, &ti_b, N_GLOBAL_SCALARS_S50, 5),
+        );
+        assert_eq!(
+            arb_pub_board_fp_with(s_a.roster.hash64, s_a.avail, s_a.necros, &ti_a, N_GLOBAL_SCALARS_S50, true),
+            arb_pub_board_fp_with(s_b.roster.hash64, s_b.avail, s_b.necros, &ti_b, N_GLOBAL_SCALARS_S50, true),
+        );
+        let mut lru = ArbBaseLru::default();
+        let (ia, ha) = lru.get_or_insert(&s_a);
+        let (ib, hb) = lru.get_or_insert(&s_b);
+        assert!(!ha && !hb && ia != ib, "ArbBaseLru must isolate differing opp_hand worlds");
+        assert_eq!(lru.slot(ia).pre.turn.rspell_world, ti_a.rspell_world);
+        assert_eq!(lru.slot(ib).pre.turn.rspell_world, ti_b.rspell_world);
     }
 }

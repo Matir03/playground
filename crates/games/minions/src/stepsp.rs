@@ -146,6 +146,8 @@ pub fn encode_record(v: &View, target: f32, prior: f32, visits: u32, out: &mut V
         Stage::CardSettlement => 5,
         Stage::PostCombatBoard => 6,
         Stage::CombatSpells => 7,
+        Stage::PostMoves => 8,
+        Stage::PostPortal => 9,
     });
     out.extend_from_slice(&(visits.min(u16::MAX as u32) as u16).to_le_bytes());
     out.extend_from_slice(&target.to_le_bytes());

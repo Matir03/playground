@@ -3312,6 +3312,8 @@ fn stage_name(s: Stage) -> &'static str {
         Stage::CardSettlement => "card_settlement",
         Stage::PostCombatBoard => "post_combat_board",
         Stage::CombatSpells => "combat_spells",
+        Stage::PostMoves => "post_moves",
+        Stage::PostPortal => "post_portal",
     }
 }
 

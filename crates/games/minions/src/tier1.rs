@@ -3372,10 +3372,11 @@ impl Tier1 {
     /// A search from turn start `root` (a fresh [`StepState::begin`]); the
     /// root's value comes through the first [`Need1::NodeValue`].
     pub fn new(mut root: StepState, params: T1Params) -> Self {
-        if (params.c_ch1 > 0.0 || params.c_ch > 0.0) && root.base.spells_enabled {
-            // `W44-G5`: Unconditionally determinize Root's `StepState` for root mover (`side = 0`)
-            // whenever any PW chance node is enabled (`c_ch1 > 0` or `c_ch > 0`) so Root's Tier-2
-            // `Lattice` and any Ply >= 2 `OfferDraw` descendants never hold real opponent cards.
+        if root.base.spells_enabled {
+            // Unconditionally determinize Root's `StepState` for root mover (`side = 0`)
+            // whenever spells are enabled so Visit-1 `NodeValue`, `SinkValue`s, Root's Tier-2
+            // `Lattice`, and any Ply >= 2 `OfferDraw` descendants NEVER hold real opponent cards
+            // (even when `c_ch1 == 0.0 && c_ch == 0.0` or `spells_det_k <= 1`).
             root.determinize_root_for_mover(root.salt ^ 0x51E1_1D37_0000_0001);
         }
         root.ensure_turn_lists();
@@ -14426,7 +14427,7 @@ impl Tier1 {
         for &c in &nd.children {
             let s = self.nodes[c as usize].sink;
             if s != NONE {
-                cs += l.nodes[s as usize].key.mask.count_ones() as usize;
+                cs += l.nodes[s as usize].key.kmask().count_ones() as usize;
                 cn += 1;
             }
         }
@@ -14442,7 +14443,7 @@ impl Tier1 {
             if !xn.expanded || xn.kind != Kind::Inner {
                 continue;
             }
-            let d = xn.key.mask.count_ones() as f64 + 1.0;
+            let d = xn.key.kmask().count_ones() as f64 + 1.0;
             let sd = sd0 + 1e-3;
             let bias = f64::from(self.params.frontier_bias)
                 + f64::from(self.params.frontier_bias_shallow) * (1.0 - d / total / 0.4).max(0.0);
@@ -14456,7 +14457,7 @@ impl Tier1 {
                 };
                 let mut g = crate::lattice::Key::default();
                 for v in 0..lim {
-                    if xn.key.mask >> v & 1 == 1 {
+                    if xn.key.has(v) {
                         g = g.with(v, xn.key.get(v));
                     }
                 }
@@ -14868,9 +14869,12 @@ impl Tier1 {
             return Ok(None);
         }
         let key = self.lattice(t).nodes[sink as usize].key;
-        #[allow(clippy::unnecessary_cast)]
-        let m = key.mask as u128;
-        let vars: Vec<usize> = (0..128).filter(|&i| (m >> i) & 1 == 1).collect();
+        let mut km = key.kmask();
+        let mut vars: Vec<usize> = Vec::new();
+        while km.is_nonzero() {
+            vars.push(km.trailing_zeros() as usize);
+            km = km.clear_lsb();
+        }
         if vars.is_empty() {
             return Ok(None);
         }
@@ -16526,6 +16530,10 @@ pub fn encode_global_scal(ms: &MatchState) -> [f32; 8] {
 
 /// Encode per-board `[5, 4, 46]` `hand_b` spell tensors + `[5]` active `board_mask` from a
 /// specific absolute `perspective_side` (`0` or `1`).
+///
+/// When `perspective_side != ms.side` on a spell-enabled board, the board is FIRST determinized
+/// strictly from `ms.side`'s mover-observable view so real hidden opponent cards NEVER leak into
+/// `GenCoreGroupIn.hand_b` or `ctx_by_side[opp]`.
 pub fn encode_match_hands_and_mask_for_side(
     ms: &MatchState,
     perspective_side: u8,
@@ -16535,7 +16543,16 @@ pub fn encode_match_hands_and_mask_for_side(
     for b in 0..(ms.num_boards as usize).min(B_MAX) {
         if let Some(ref board) = ms.boards[b] {
             mask[b] = 1.0;
-            let mut b_view = board.clone();
+            let mut b_view = if perspective_side != ms.side && board.spells_enabled {
+                let mut det_in = board.clone();
+                det_in.side = ms.side;
+                let det_seed = (u64::from(ms.turn) << 16)
+                    ^ ((b as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    ^ u64::from(ms.side);
+                det_in.determinize_for_mover(det_seed)
+            } else {
+                board.clone()
+            };
             b_view.side = perspective_side;
             let canon = b_view.canonical();
             let ti = arb_turn_inputs(&canon);
@@ -17474,7 +17491,12 @@ fn build_ply1_money_menu(
 ) -> Result<Ply1MoneyMenu> {
     let r_doom_b = ms.r_doom_board[board_idx];
     let alloc_max = m_eff_max.saturating_sub(r_doom_b);
-    let board = ms.prepare_board_for_play(board_idx, alloc_max)?;
+    // Determinize opponent hidden cards strictly from `ms.side`'s observable view BEFORE
+    // screening or realizing `MoneyMenuSink.step_next` so Stage-1 `eval_values_with_ctx`
+    // (`tier1_world_head`) NEVER sees real hidden `hands[opp]` on rotated opponent-POV leaves.
+    let board = ms
+        .prepare_board_for_play(board_idx, alloc_max)?
+        .determinize_for_mover(salt ^ 0x51E1_1D37_0000_0002);
     let thaum_pen = ms.current_thaumaturgy_penalty_per_board();
     let start = StepState::begin(&board, salt);
     let root_offer = ms.spell_pool.as_ref().map(|p| p.offer_row);
@@ -35214,7 +35236,10 @@ mod generaling_two_stage_tests {
     use crate::lview::arb_turn_inputs;
     use crate::map::{idx, DEFAULT_GRAVEYARD_BB, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::multiboard::{BoardDelta, MatchState, TurnPhase, B_MAX};
-    use crate::spells::{spell_mask_for_wave, SpellId, NUM_SPELLS, RSPELL_CHANNELS};
+    use crate::spells::{
+        full_deck_counts, spell_mask_for_wave, SpellId, NUM_SPELLS, RSPELL_CHANNELS,
+        RSPELL_WORLD_CHANNELS,
+    };
     use crate::steps::{Stage, StepState};
     use crate::techline::{
         GeneralingMove, SpecialTech, TechlineConfig, TechlineState, MAX_TECHLINE,
@@ -36786,6 +36811,12 @@ mod generaling_two_stage_tests {
             cold.offered = None;
             cold.offer_mode = false;
             cold.deck_counts = [0; NUM_SPELLS];
+            // Mark both decks observably exhausted so unconditional root determinization preserves empty decks.
+            cold.pub_spent = full_deck_counts(smask);
+            if let Some(ref mut s1) = cold.per_team_side1 {
+                s1.deck_counts = [0; NUM_SPELLS];
+                s1.pub_spent = full_deck_counts(smask);
+            }
             sp.cold = Arc::new(cold);
         }
         let mut s0_necro = NO_CELL;
@@ -37913,5 +37944,222 @@ mod generaling_two_stage_tests {
                 out.board_t1_trees[0].nodes[0].done_n()
             );
         }
+    }
+
+    #[test]
+    fn c3_zero_hidden_hand_leakage_t1_default_gen_core_and_stage1_menu() {
+        // Regression test for C3:
+        // 1. `Tier1::new` with `T1Params::default()` (`c_ch1=0, c_ch=0, spells_det_k=1`) must
+        //    determinize `nodes[0].state` unconditionally when `spells_enabled`.
+        // 2. `compute_side_pair_gen_core` must NOT leak real hidden `hands[1 - ms.side]` into
+        //    `GenCoreGroupIn.hand_b` for `abs_side == 1 - ms.side`.
+        // 3. `build_ply1_money_menu` + `eval_stage1_board_exact_leaf` must NOT leak real hidden
+        //    `hands[1 - ms.side]` into rotated opponent-POV `StepState` leaves passed to `eval_values_with_ctx`.
+        let mut rng = ChaCha8Rng::seed_from_u64(0xC300_1234);
+        let mut ms_a =
+            init_generaling_match_state(1, 1, 30, 6, 0, 0.0, 0.0, true, &mut rng).unwrap();
+        ms_a.side = 0;
+        ms_a.money = [6, 6];
+        ms_a.m_eff_rem = 6;
+        ms_a.phase = TurnPhase::BoardPlay;
+        // Set two distinct hidden opponent hands (same total card count = 2, identical public state).
+        {
+            let sp = ms_a.boards[0]
+                .as_mut()
+                .unwrap()
+                .spells
+                .as_deref_mut()
+                .unwrap();
+            let c = sp.cold_mut();
+            c.hands[1] = [0; NUM_SPELLS];
+            c.hands[1][SpellId::Shield.index()] = 1;
+            c.hands[1][SpellId::Stumble.index()] = 1;
+        }
+        let mut ms_b = ms_a.clone();
+        {
+            let sp = ms_b.boards[0]
+                .as_mut()
+                .unwrap()
+                .spells
+                .as_deref_mut()
+                .unwrap();
+            let c = sp.cold_mut();
+            c.hands[1] = [0; NUM_SPELLS];
+            c.hands[1][SpellId::Portal.index()] = 1;
+            c.hands[1][SpellId::Drain.index()] = 1;
+        }
+        let b_a = ms_a.boards[0].as_ref().unwrap();
+        let b_b = ms_b.boards[0].as_ref().unwrap();
+        assert_ne!(
+            arb_turn_inputs(b_a).rspell_world[1],
+            arb_turn_inputs(b_b).rspell_world[1],
+            "pre-condition: real hidden hands[opp] must differ"
+        );
+
+        // 1. Tier1::new with default params (`c_ch1=0, c_ch=0, spells_det_k=1`) must determinize root!
+        let t1_a = Tier1::new(StepState::begin(b_a, 0xC301), T1Params::default());
+        let t1_b = Tier1::new(StepState::begin(b_b, 0xC301), T1Params::default());
+        assert_eq!(
+            arb_turn_inputs(&t1_a.nodes[0].state().base.state).rspell_world,
+            arb_turn_inputs(&t1_b.nodes[0].state().base.state).rspell_world,
+            "Tier1::new(T1Params::default()) leaked real hidden opp hand into root rspell_world!"
+        );
+
+        // 2. `compute_side_pair_gen_core` must emit identical `hand_b` for BOTH sides!
+        struct SpyGenEval {
+            inner: DummyGenEval,
+            seen_groups: Mutex<Vec<GenCoreGroupIn>>,
+            seen_rspell_world: Mutex<Vec<[[u8; NUM_SPELLS]; RSPELL_WORLD_CHANNELS]>>,
+        }
+        impl GeneralingEval for SpyGenEval {
+            fn t1_split_global(&self) -> bool {
+                self.inner.t1_split_global()
+            }
+            fn has_gen_core(&self) -> bool {
+                true
+            }
+            fn has_board_ebm(&self) -> bool {
+                false
+            }
+            fn set_active_ctx(&self, ctx: Option<[f32; GEN_CTX_DIM]>) {
+                self.inner.set_active_ctx(ctx);
+            }
+            fn set_active_ctx_pair(&self, pair: Option<[[f32; GEN_CTX_DIM]; 2]>) {
+                self.inner.set_active_ctx_pair(pair);
+            }
+            fn eval_pool_h128_batch(
+                &self,
+                states: &[&StepState],
+            ) -> Result<Vec<[f32; POOL_H128_DIM]>> {
+                self.inner.eval_pool_h128_batch(states)
+            }
+            fn eval_values_with_ctx(
+                &self,
+                states: &[&StepState],
+                ctx_128: &[[f32; GEN_CTX_DIM]],
+            ) -> Result<Vec<f32>> {
+                let mut log = self.seen_rspell_world.lock().unwrap();
+                for s in states {
+                    log.push(arb_turn_inputs(&s.base.state).rspell_world);
+                }
+                self.inner.eval_values_with_ctx(states, ctx_128)
+            }
+            fn eval_techline_ctx(
+                &self,
+                tech_slots: &[[f32; TECH_SLOT_DIM]; MAX_TECHLINE],
+                gen_scal: &[f32; GEN_SCAL_DIM],
+            ) -> Result<[f32; D_EMB]> {
+                self.inner.eval_techline_ctx(tech_slots, gen_scal)
+            }
+            fn eval_gen_core_batch(
+                &self,
+                groups: &[GenCoreGroupIn],
+                grp: &[i32],
+                cand_delta: &[[f32; CAND_DELTA_DIM]],
+            ) -> Result<GenCoreOut> {
+                self.seen_groups.lock().unwrap().extend_from_slice(groups);
+                self.inner.eval_gen_core_batch(groups, grp, cand_delta)
+            }
+            fn eval_board_ebm_batch(
+                &self,
+                props: &[BoardPropIn],
+                evals: &[BoardEbmEvalIn],
+            ) -> Result<(Vec<BoardPropOut>, Vec<BoardEbmEvalOut>)> {
+                self.inner.eval_board_ebm_batch(props, evals)
+            }
+        }
+
+        let pools = [[[0.0f32; POOL_H128_DIM]; B_MAX]; 2];
+        let spy_a = SpyGenEval {
+            inner: DummyGenEval { enable_ebm: false },
+            seen_groups: Mutex::new(Vec::new()),
+            seen_rspell_world: Mutex::new(Vec::new()),
+        };
+        let spy_b = SpyGenEval {
+            inner: DummyGenEval { enable_ebm: false },
+            seen_groups: Mutex::new(Vec::new()),
+            seen_rspell_world: Mutex::new(Vec::new()),
+        };
+        let (ctx_a, _, z_a) = compute_side_pair_gen_core(&ms_a, &pools, b_a, &spy_a).unwrap();
+        let (ctx_b, _, z_b) = compute_side_pair_gen_core(&ms_b, &pools, b_b, &spy_b).unwrap();
+        let ga = spy_a.seen_groups.lock().unwrap();
+        let gb = spy_b.seen_groups.lock().unwrap();
+        assert_eq!(ga.len(), 2);
+        assert_eq!(gb.len(), 2);
+        assert_eq!(
+            ga[0].hand_b, gb[0].hand_b,
+            "compute_side_pair_gen_core side 0 hand_b leaked real opp hand!"
+        );
+        assert_eq!(
+            ga[1].hand_b, gb[1].hand_b,
+            "compute_side_pair_gen_core side 1 hand_b leaked real opp hand!"
+        );
+
+        // 3. `build_ply1_money_menu` + `eval_stage1_board_exact_leaf` must pass bit-identical
+        //    5-ch `rspell_world` tensors on every rotated opponent-POV leaf!
+        let menu_a = build_ply1_money_menu(
+            &ms_a,
+            0,
+            ms_a.m_eff_rem,
+            &DummyBoardEval,
+            &T1Params::default(),
+            0xC302,
+            8,
+            6,
+            None,
+        )
+        .unwrap();
+        let menu_b = build_ply1_money_menu(
+            &ms_b,
+            0,
+            ms_b.m_eff_rem,
+            &DummyBoardEval,
+            &T1Params::default(),
+            0xC302,
+            8,
+            6,
+            None,
+        )
+        .unwrap();
+        assert!(!menu_a.sinks.is_empty());
+        assert_eq!(menu_a.sinks.len(), menu_b.sinks.len());
+        for (sa, sb) in menu_a.sinks.iter().zip(menu_b.sinks.iter()) {
+            assert_eq!(
+                arb_turn_inputs(&sa.step_next.base.state).rspell_world,
+                arb_turn_inputs(&sb.step_next.base.state).rspell_world,
+                "MoneyMenuSink.step_next leaked real hidden hands[opp]!"
+            );
+        }
+        let ts_cfg = TwoStageConfig {
+            ply3_ebm: false,
+            ..TwoStageConfig::default()
+        };
+        let _ = eval_stage1_board_exact_leaf(
+            &ms_a,
+            &[menu_a],
+            &ctx_a,
+            &z_a[0],
+            b_a,
+            &spy_a,
+            &ts_cfg,
+        )
+        .unwrap();
+        let _ = eval_stage1_board_exact_leaf(
+            &ms_b,
+            &[menu_b],
+            &ctx_b,
+            &z_b[0],
+            b_b,
+            &spy_b,
+            &ts_cfg,
+        )
+        .unwrap();
+        let rw_a = spy_a.seen_rspell_world.lock().unwrap();
+        let rw_b = spy_b.seen_rspell_world.lock().unwrap();
+        assert!(!rw_a.is_empty(), "must evaluate >= 1 Stage-1 exact leaf");
+        assert_eq!(
+            *rw_a, *rw_b,
+            "eval_stage1_board_exact_leaf leaked real hidden hands[opp] into eval_values_with_ctx!"
+        );
     }
 }

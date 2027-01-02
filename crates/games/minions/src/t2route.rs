@@ -87,6 +87,8 @@ fn own_bucket(s: &StepState) -> usize {
         | Stage::EndDurations
         | Stage::CardSettlement
         | Stage::PostCombatBoard
+        | Stage::PostMoves
+        | Stage::PostPortal
         | Stage::CombatSpells => 3,
     }
 }
@@ -155,6 +157,8 @@ impl T2Route {
             | Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
+            | Stage::PostMoves
+            | Stage::PostPortal
             | Stage::CombatSpells => {
                 false
             }

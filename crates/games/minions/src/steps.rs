@@ -88,6 +88,8 @@ use crate::pcb::{
     PcbCtx, PcbFastAccept, PcbFastWitness, PcbFeasVerdict, PcbRealization, PcbUnit, Cat3Budget,
     CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
 };
+use crate::post_cat3::{post_move_nn_slot, PostCat3State};
+pub use crate::post_cat3::{PORTAL_DONE_CHOICE, POST_MOVE_EXILE_DST, SPAWN_RAISE_ZOMBIE_CHOICE};
 use crate::sat::{
     combat_board_hash, compute_combat_plan_offer_alive,
     enumerate_combat_pareto_with_completeness, has_combat_spells, has_disp_spells,
@@ -144,10 +146,14 @@ pub enum Stage {
     EndDurations,
     /// Spell Era EOT card settlement: S0 (alt card), S1 (`mana_well`), S2 (debt discards), S3 (offer pick).
     CardSettlement,
-    /// Spell Era Wave 2+ unified post-combat board placement (non-combat moves + spawns + Cat 3).
+    /// Spell Era Wave 2+ unified post-combat board placement (legacy unordered PCB).
     PostCombatBoard,
     /// Spell Era Wave 3+ combat-phase spells (terrain / doom / enemy displacement; stubbed in Wave 2).
     CombatSpells,
+    /// Spell Era Wave 2+ per-unit arbitrary-order non-combat moves (normal + `Reposition`/`Retreat`).
+    PostMoves,
+    /// Spell Era Wave 2+ optional post-spawn `Portal` swap stage (entered ONLY when `Portal` is held).
+    PostPortal,
 }
 
 impl Stage {
@@ -159,17 +165,26 @@ impl Stage {
     }
 
     /// True for all single-variable joint stages (`PostCombatBoard`, `CombatSpells`,
-    /// `EndDurations`, `CardSettlement`), all keyed by `(choice, cell)` with `var = 0`.
+    /// `PostPortal`, `EndDurations`, `CardSettlement`), all keyed by `(choice, cell)` with `var = 0`.
     #[inline]
     pub const fn is_joint_stage(self) -> bool {
         matches!(
             self,
             Stage::PostCombatBoard
                 | Stage::CombatSpells
+                | Stage::PostPortal
                 | Stage::EndDurations
                 | Stage::CardSettlement
         )
     }
+}
+
+/// True iff Wave 2–6 post-combat uses the fresh per-variable `PostMoves -> Spawns -> PostPortal`
+/// pipeline (default `true`; set `MINIONS_LEGACY_PCB=1` to force legacy unordered `PostCombatBoard`).
+#[inline]
+pub fn use_post_cat3_pipeline() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_var("MINIONS_LEGACY_PCB").map_or(true, |v| v != "1"))
 }
 
 /// True iff `base` runs the Wave 2+ unified `Stage::PostCombatBoard` pipeline.
@@ -2918,16 +2933,17 @@ impl Deref for TurnBase {
 #[derive(Clone, Copy)]
 pub(crate) struct OptList {
     len: u8,
-    v: [u8; 40],
+    v: [u8; 104],
 }
 
-const _: () = assert!(N_MOVE_CHOICES <= 40);
-const _: () = assert!(1 + BUYABLE.len() <= 40);
+const _: () = assert!(N_MOVE_CHOICES <= 104);
+const _: () = assert!(1 + BUYABLE.len() + 1 <= 104);
+const _: () = assert!(NUM_CELLS + 2 <= 104);
 
 impl OptList {
     #[inline]
     pub(crate) const fn new() -> Self {
-        OptList { len: 0, v: [0; 40] }
+        OptList { len: 0, v: [0; 104] }
     }
 
     #[inline]
@@ -3071,6 +3087,7 @@ pub(crate) struct PostCombatBundle {
     pub(crate) pcb_pareto: Option<Arc<PcbParetoState>>,
     pub(crate) combat_pareto: Option<Arc<CombatParetoState>>,
     pub(crate) cs_state: Option<Arc<CsState>>,
+    pub(crate) post_cat3: Option<Arc<PostCat3State>>,
 }
 
 impl PostCombatBundle {
@@ -3084,6 +3101,7 @@ impl PostCombatBundle {
             && self.pcb_pareto.is_none()
             && self.combat_pareto.is_none()
             && self.cs_state.is_none()
+            && self.post_cat3.is_none()
     }
 }
 
@@ -4754,8 +4772,59 @@ impl StepState {
                         return;
                     }
                 }
+                Stage::PostMoves => {
+                    if self.idx >= self.friends.len() {
+                        if !self.finish_post_moves(lazy_next) {
+                            return;
+                        }
+                    } else {
+                        let undecided_bb = self.post_moves_undecided_bb();
+                        // Fail-fast: if ANY undecided mover already has 0 legal options, the entire
+                        // subtree is dead immediately (avoiding exponential backtracking over other movers).
+                        let mut first_opts_len = 0usize;
+                        let mut first_opt_dst = 0u8;
+                        let mut any_empty = false;
+                        if let Some(p3) = self.post_cat3() {
+                            for (k, &u) in self.friends[self.idx..].iter().enumerate() {
+                                let opts = p3.move_options_for(u, undecided_bb, self.offer_alive);
+                                if opts.is_empty() {
+                                    any_empty = true;
+                                    break;
+                                }
+                                if k == 0 {
+                                    first_opts_len = opts.len();
+                                    first_opt_dst = opts[0].dst;
+                                }
+                            }
+                        } else {
+                            any_empty = true;
+                        }
+                        if any_empty {
+                            self.invalid = true;
+                            return;
+                        }
+                        if first_opts_len == 1 {
+                            self.apply_step(first_opt_dst);
+                        } else {
+                            return;
+                        }
+                    }
+                }
+                Stage::PostPortal => {
+                    let has_p = self
+                        .post()
+                        .zip(self.post_cat3())
+                        .is_some_and(|(p, p3)| p3.has_portal_options(p, self.offer_alive));
+                    if !has_p {
+                        self.enter_end_durations_from_post_cat3();
+                    } else {
+                        return;
+                    }
+                }
                 Stage::Spawns if self.idx >= self.spawn_cells.len() => {
-                    if self.base.spells_enabled {
+                    if self.post_cat3().is_some() {
+                        self.finish_post_spawns();
+                    } else if self.base.spells_enabled {
                         self.enemies = CellList::new();
                         self.friends = CellList::new();
                         self.stage = Stage::EndDurations;
@@ -5150,11 +5219,197 @@ impl StepState {
         self.spec.moves[ctx.necro_orig as usize]
     }
 
-    /// Exit `Stage::CombatSpells` into `Stage::PostCombatBoard` (when `use_pcb_for`),
-    /// `Stage::Spawns` (when `!use_pcb_for` and `phase == PHASE_SPAWN`), or `Stage::EndDurations`.
+    /// Borrow the active [`PostCat3State`] during `Stage::PostMoves -> Spawns -> PostPortal`.
+    #[inline]
+    pub(crate) fn post_cat3(&self) -> Option<&PostCat3State> {
+        self.pc.as_deref().and_then(|pc| pc.post_cat3.as_deref())
+    }
+
+    /// Bitboard of undecided friendly movers in `Stage::PostMoves`.
+    #[inline]
+    pub(crate) fn post_moves_undecided_bb(&self) -> Bb {
+        let mut bb: Bb = 0;
+        if self.stage == Stage::PostMoves {
+            for &c in &self.friends[self.idx..] {
+                bb |= bit(c);
+            }
+        }
+        bb
+    }
+
+    /// Exact NN output slot for a `Stage::PostMoves` option `(orig, dst)` under `k108`:
+    /// `POST_MOVE_EXILE_DST` (`254`) -> `66`, normal 0-spell move -> `3 + offset_index(orig, dst)`,
+    /// 1-Cat-3a (`Reposition`/`Retreat`) -> `104`, 2+-Cat-3a -> `105`.
+    pub(crate) fn post_move_option_slot(&self, orig: u8, dst: u8) -> u8 {
+        if let Some(p3) = self.post_cat3() {
+            let undecided_bb = self.post_moves_undecided_bb();
+            if let Some(opt) = p3
+                .move_options_for(orig, undecided_bb, self.offer_alive)
+                .into_iter()
+                .find(|o| o.dst == dst)
+            {
+                return post_move_nn_slot(orig, opt);
+            }
+        }
+        if dst == POST_MOVE_EXILE_DST {
+            66
+        } else if let Some(k) = offset_index(orig, dst) {
+            3 + k
+        } else {
+            104
+        }
+    }
+
+    /// Enter `Stage::PostMoves` from `Stage::CombatSpells` (replacing unordered `PostCombatBoard`).
+    fn enter_post_moves(&mut self, lazy_next: bool) {
+        let Some(s_cs_arc) = self.post_arc().cloned() else {
+            self.invalid = true;
+            return;
+        };
+        let extra_phi_drop = self.pcb_extra_phi_drop();
+        let phi_avail = self
+            .eval_spell_ctx(&s_cs_arc, &self.spec.spells, false, extra_phi_drop)
+            .map_or(0, |ctx| {
+                if ctx.phi.can_use_well {
+                    ctx.phi.phi_no.max(ctx.phi.phi_well)
+                } else {
+                    ctx.phi.phi_no
+                }
+            });
+        let (p3, mut movers) = PostCat3State::new(Arc::clone(&s_cs_arc), phi_avail, self.offer_alive);
+        movers.shuffle(&mut self.rng(3));
+        self.spec.spells.pcb_mode = 2;
+        self.pc_mut().post_cat3 = Some(Arc::new(p3));
+        self.friends = movers.into_iter().collect();
+        self.spawn_cells = CellList::new();
+        self.stage = Stage::PostMoves;
+        self.spell_phase = SPELL_PHASE_NONE;
+        self.idx = 0;
+        if self.friends.is_empty() {
+            let _ = self.finish_post_moves(lazy_next);
+        }
+    }
+
+    /// Complete `Stage::PostMoves`, realizing all non-combat moves + `Reposition`/`Retreat`
+    /// onto `s_cs` and transitioning to `Stage::Spawns` (or `PostPortal` / `EndDurations`).
+    fn finish_post_moves(&mut self, _lazy_next: bool) -> bool {
+        let res = {
+            let pc = self.pc_mut();
+            pc.post_cat3
+                .as_mut()
+                .map(|arc| Arc::make_mut(arc).finish_post_moves())
+        };
+        let Some(Ok(post)) = res else {
+            self.invalid = true;
+            return false;
+        };
+        if let Some(cards) = self.post_cat3().map(|p3| p3.spent_cards) {
+            self.spec.spells.pcb_cards = cards;
+        }
+        let raw_cand_bb = self
+            .post_cat3()
+            .map_or(0, |p3| p3.candidate_spawn_bb(&post, self.offer_alive));
+        // Monotone pre-filter: resources (`money`, `reinforcements`, `rem_phi`, `rem_cards`) and
+        // empty cells only shrink during `Stage::Spawns`, and freshly spawned units are exhausted,
+        // so any cell with only `[0]` (skip) now can never gain a legal spawn later. Dropping
+        // unspawnable cells here enables 0-decision auto-pass (e.g. `$0` turns with water neighbors)
+        // and avoids wasted `Stage::Spawns` variables.
+        let cand_bb = if raw_cand_bb != 0 {
+            let oa = self.offer_alive;
+            self.post_cat3().map_or(0, |p3| {
+                let mut live: Bb = 0;
+                for c in cells(raw_cand_bb) {
+                    if p3.spawn_options_at(&post, c, oa).len() > 1 {
+                        live |= bit(c);
+                    }
+                }
+                live
+            })
+        } else {
+            0
+        };
+        self.pc_mut().post = Some(Arc::new(post));
+        if cand_bb != 0 {
+            let mut sc: CellList = cells(cand_bb).collect();
+            sc.shuffle(&mut self.rng(2));
+            self.spawn_cells = sc;
+            self.stage = Stage::Spawns;
+            self.spell_phase = SPELL_PHASE_NONE;
+            self.idx = 0;
+        } else {
+            self.finish_post_spawns();
+        }
+        true
+    }
+
+    /// Complete `Stage::Spawns` under `PostCat3State`, entering `Stage::PostPortal` if a legal
+    /// `Portal` swap is available, otherwise entering `Stage::EndDurations`.
+    fn finish_post_spawns(&mut self) {
+        let has_portal = self
+            .post()
+            .zip(self.post_cat3())
+            .is_some_and(|(p, p3)| p3.has_portal_options(p, self.offer_alive));
+        if has_portal {
+            self.stage = Stage::PostPortal;
+            self.spell_phase = SPELL_PHASE_NONE;
+            self.idx = 0;
+        } else {
+            self.enter_end_durations_from_post_cat3();
+        }
+    }
+
+    /// Finalize `PostCat3State` bookkeeping and enter `Stage::EndDurations`.
+    fn enter_end_durations_from_post_cat3(&mut self) {
+        let info = self.post_cat3().map(|p3| {
+            let consumed_offer = (0..NUM_CAT3).any(|ci| p3.spent_cards[ci] > p3.base_cards[ci]);
+            (p3.spent_cards, p3.money_spent, consumed_offer)
+        });
+        if let Some((cards, money, consumed_offer)) = info {
+            self.spec.spells.pcb_cards = cards;
+            self.spec.spells.set_pcb_money_spent(money);
+            if consumed_offer && self.offer_alive != OFFER_MASK_NONE {
+                let oa = self.offer_alive;
+                if let Some(post_arc) = self.pc_mut().post.as_mut() {
+                    let post = Arc::make_mut(post_arc);
+                    if let Some(pool) = post.spells.as_deref().and_then(|sp| sp.cold.offered) {
+                        let m = oa & pool.canon_mask();
+                        if m != 0 {
+                            let ci = m.trailing_zeros() as u8;
+                            let idx = pool.canon_idx(ci);
+                            if let Some(kept) = pool.get(idx as usize) {
+                                let pick_mv = MinionsMove::PickSpell { idx };
+                                if Minions::is_legal(post, &pick_mv) {
+                                    post.apply_in_place(&pick_mv);
+                                    if let Some(sp) = post.spells.as_deref_mut() {
+                                        let cold = Arc::make_mut(&mut sp.cold);
+                                        cold.hands[0][kept.index()] =
+                                            cold.hands[0][kept.index()].saturating_sub(1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.pc_mut().post_cat3 = None;
+        self.enemies = CellList::new();
+        self.friends = CellList::new();
+        self.spawn_cells = CellList::new();
+        self.stage = Stage::EndDurations;
+        self.spell_phase = SPELL_PHASE_NONE;
+        self.idx = 0;
+    }
+
+    /// Exit `Stage::CombatSpells` into `Stage::PostMoves` (default Wave 2–6),
+    /// `Stage::PostCombatBoard` (`MINIONS_LEGACY_PCB=1`), `Stage::Spawns`, or `Stage::EndDurations`.
     fn finish_combat_spells(&mut self, lazy_next: bool) {
         if use_pcb_for(&self.base) {
-            self.enter_post_combat_board();
+            if use_post_cat3_pipeline() {
+                self.enter_post_moves(lazy_next);
+            } else {
+                self.enter_post_combat_board();
+            }
             return;
         }
         let Some((phase, spells_enabled, spawn_bb)) = self
@@ -6249,6 +6504,7 @@ impl StepState {
             pcb_pareto: None,
             combat_pareto: combat_pareto_opt.map(Arc::new),
             cs_state: Some(Arc::new(cs_st)),
+            post_cat3: None,
         }));
         self.stage = Stage::CombatSpells;
         self.spell_phase = SPELL_PHASE_NONE;
@@ -6855,6 +7111,7 @@ impl StepState {
                 pcb_pareto: None,
                 combat_pareto: combat_pareto_opt.map(Arc::new),
                 cs_state: Some(Arc::new(cs_st)),
+                post_cat3: None,
             }));
             // Non-PCB turns already in `PHASE_SPAWN` must go straight to `Stage::Spawns`
             // (never entering `Stage::CombatSpells` in `PHASE_SPAWN`, `B11`).
@@ -7030,23 +7287,44 @@ impl StepState {
                     }
                 }
             }
+            Stage::PostMoves => {
+                let c = self.friends[self.idx];
+                if v == POST_MOVE_EXILE_DST {
+                    format!("exile {} {}", unit(c), cell(c))
+                } else if v == c {
+                    format!("hold {} {}", unit(c), cell(c))
+                } else {
+                    format!("postmove {} {}{}", unit(c), cell(c), cell(v))
+                }
+            }
             Stage::Spawns => {
                 let at = self.spawn_cells[self.idx];
-                match Unit::from_index(v) {
-                    Some(u) if v != 0 => {
-                        format!(
-                            "{}@{}",
-                            self.base.buyable_stats(u).ch.to_ascii_uppercase(),
-                            cell(at)
-                        )
+                if v == SPAWN_RAISE_ZOMBIE_CHOICE {
+                    format!("raiseZ@{}", cell(at))
+                } else {
+                    match Unit::from_index(v) {
+                        Some(u) if v != 0 => {
+                            format!(
+                                "{}@{}",
+                                self.base.buyable_stats(u).ch.to_ascii_uppercase(),
+                                cell(at)
+                            )
+                        }
+                        _ => format!("no spawn {}", cell(at)),
                     }
-                    _ => format!("no spawn {}", cell(at)),
                 }
             }
             Stage::Terminal => String::new(),
             Stage::PickNecro => {
                 let name = ADV_NECRO_FULL_NAMES.get(v as usize).copied().unwrap_or("?");
                 format!("pick {name}")
+            }
+            Stage::PostPortal => {
+                if v == PORTAL_DONE_CHOICE {
+                    "portal done".to_string()
+                } else {
+                    format!("portal {}<->{}", cell(self.idx as u8), cell(v))
+                }
             }
             Stage::EndDurations
             | Stage::CardSettlement
@@ -7226,7 +7504,32 @@ impl StepState {
             Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
+            | Stage::PostPortal
             | Stage::CombatSpells => (OptList::new(), Vec::new()),
+            Stage::PostMoves => {
+                let c = cur_cell.unwrap_or_else(|| self.friends[self.idx]);
+                let undecided_bb = self.post_moves_undecided_bb();
+                let mut o = OptList::new();
+                if let Some(p3) = self.post_cat3() {
+                    for opt in p3.move_options_for(c, undecided_bb, self.offer_alive) {
+                        o.push(opt.dst);
+                    }
+                }
+                match same {
+                    Some(m) if o.len() <= 64 => {
+                        m.same = if o.len() == 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << o.len()) - 1
+                        };
+                        (o, Vec::new())
+                    }
+                    _ => {
+                        let w = vec![*wit; o.len()];
+                        (o, w)
+                    }
+                }
+            }
             Stage::Fates => {
                 let e = cur_cell.unwrap_or_else(|| self.enemies[self.idx]);
                 self.fate_options_at(e, wit, oracle, same, node_ctx)
@@ -7271,12 +7574,13 @@ impl StepState {
         debug_assert!(!self.is_lazy_turn(), "undecided called on lazy StepState");
         match self.stage {
             Stage::Fates => &self.enemies[self.idx..],
-            Stage::Moves | Stage::PickNecro => &self.friends[self.idx..],
+            Stage::Moves | Stage::PostMoves | Stage::PickNecro => &self.friends[self.idx..],
             Stage::Spawns => &self.spawn_cells[self.idx..],
             Stage::Terminal
             | Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
+            | Stage::PostPortal
             | Stage::CombatSpells => &[],
         }
     }
@@ -7289,12 +7593,13 @@ impl StepState {
         let i = s.idx;
         let list = match s.stage {
             Stage::Fates => &mut s.enemies,
-            Stage::Moves | Stage::PickNecro => &mut s.friends,
+            Stage::Moves | Stage::PostMoves | Stage::PickNecro => &mut s.friends,
             Stage::Spawns => &mut s.spawn_cells,
             Stage::Terminal => return s,
             Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
+            | Stage::PostPortal
             | Stage::CombatSpells => {
                 s.idx = h as usize;
                 return s;
@@ -7338,11 +7643,13 @@ impl StepState {
             } else {
                 self.enemies[self.idx]
             }),
-            Stage::Moves | Stage::PickNecro => Some(if self.friends[self.idx..].contains(&h) {
-                h
-            } else {
-                self.friends[self.idx]
-            }),
+            Stage::Moves | Stage::PostMoves | Stage::PickNecro => {
+                Some(if self.friends[self.idx..].contains(&h) {
+                    h
+                } else {
+                    self.friends[self.idx]
+                })
+            }
             Stage::Spawns => Some(if self.spawn_cells[self.idx..].contains(&h) {
                 h
             } else {
@@ -7352,6 +7659,7 @@ impl StepState {
             | Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
+            | Stage::PostPortal
             | Stage::CombatSpells => None,
         };
         self.compute_options_sparse_at(cur, oracle, same, false, node_ctx)
@@ -8537,13 +8845,14 @@ impl StepState {
             let i = self.idx;
             let list = match self.stage {
                 Stage::Fates => Some(&mut self.enemies),
-                Stage::Moves | Stage::PickNecro => Some(&mut self.friends),
+                Stage::Moves | Stage::PostMoves | Stage::PickNecro => Some(&mut self.friends),
                 Stage::Spawns => Some(&mut self.spawn_cells),
                 Stage::Terminal
-            | Stage::EndDurations
-            | Stage::CardSettlement
-            | Stage::PostCombatBoard
-            | Stage::CombatSpells => None,
+                | Stage::EndDurations
+                | Stage::CardSettlement
+                | Stage::PostCombatBoard
+                | Stage::PostPortal
+                | Stage::CombatSpells => None,
             };
             if let Some(list) = list {
                 if let Some(j) = list[i..].iter().position(|&x| x == h) {
@@ -8591,33 +8900,122 @@ impl StepState {
                 }
                 self.idx += 1;
             }
-            Stage::Spawns => {
-                let at = self.spawn_cells[self.idx];
-                if v != 0 {
-                    let post = self.post_arc_mut().expect("spawn phase state");
-                    let unit = Unit::from_index(v).expect("spawn code");
-                    let slot = unit.reinforcement_slot().expect("buyable");
-                    let next = Arc::make_mut(post);
-                    let side = next.side as usize;
-                    if next.reinforcements[side][slot] == 0 {
-                        let cost = next.buyable_stats(unit).cost;
-                        next.money[side] -= cost;
-                        next.ply += 1;
+            Stage::PostMoves => {
+                let orig = self.friends[self.idx];
+                let undecided_bb = self.post_moves_undecided_bb();
+                let opt = self.post_cat3().and_then(|p3| {
+                    p3.move_options_for(orig, undecided_bb, self.offer_alive)
+                        .into_iter()
+                        .find(|o| o.dst == v)
+                });
+                let Some(opt) = opt else {
+                    self.invalid = true;
+                    return;
+                };
+                let mut oa = self.offer_alive;
+                let applied = {
+                    let pc = self.pc_mut();
+                    pc.post_cat3.as_mut().is_some_and(|arc| {
+                        Arc::make_mut(arc).apply_move_choice(orig, opt, &mut oa)
+                    })
+                };
+                if !applied {
+                    self.invalid = true;
+                    return;
+                }
+                self.offer_alive = oa;
+                let in_combat_moves = self.spec.moves[orig as usize] != NO_MOVE;
+                if opt.dst == POST_MOVE_EXILE_DST {
+                    let already_acted = self.post_cat3().is_some_and(|p3| {
+                        (p3.s_cs.pstate[orig as usize] & (MOVED | ATTACKED | EXHAUSTED)) != 0
+                    });
+                    if already_acted || in_combat_moves {
+                        if !self.spec.spells.push_cat3_move(orig, POST_MOVE_EXILE_DST) {
+                            self.invalid = true;
+                            return;
+                        }
                     } else {
-                        next.reinforcements[side][slot] -= 1;
+                        self.spec.moves[orig as usize] = MOVE_EXILE;
                     }
-                    next.cells[at as usize] = encode_cell(next.side, unit);
-                    next.pstate[at as usize] = EXHAUSTED;
-                    next.clear_cell_spell_state(at);
-                    next.ply += 1;
-                    self.spec.spawns[at as usize] = v;
+                } else if opt.cat3_cards == 0 {
+                    if in_combat_moves {
+                        if opt.dst != orig && !self.spec.spells.push_cat3_move(orig, opt.dst) {
+                            self.invalid = true;
+                            return;
+                        }
+                    } else if let Some(k) = offset_index(orig, opt.dst) {
+                        self.spec.moves[orig as usize] = k;
+                    }
+                } else if !self.spec.spells.push_cat3_move(orig, opt.dst) {
+                    self.invalid = true;
+                    return;
+                }
+                if let Some(cards) = self.post_cat3().map(|p3| p3.spent_cards) {
+                    self.spec.spells.pcb_cards = cards;
                 }
                 self.idx += 1;
+            }
+            Stage::Spawns => {
+                let at = self.spawn_cells[self.idx];
+                if self.post_cat3().is_some() {
+                    if v != 0 {
+                        let mut oa = self.offer_alive;
+                        let pc = self.pc_mut();
+                        let ok = match (pc.post.as_mut(), pc.post_cat3.as_mut()) {
+                            (Some(post_arc), Some(p3_arc)) => Arc::make_mut(p3_arc)
+                                .apply_spawn_choice(Arc::make_mut(post_arc), at, v, &mut oa),
+                            _ => false,
+                        };
+                        if !ok {
+                            self.invalid = true;
+                            return;
+                        }
+                        self.offer_alive = oa;
+                        if v == SPAWN_RAISE_ZOMBIE_CHOICE {
+                            self.spec.spawns[at as usize] = Unit::ZOMBIE.0;
+                            if !self.spec.spells.push_raise_zombie(at) {
+                                self.invalid = true;
+                                return;
+                            }
+                        } else {
+                            self.spec.spawns[at as usize] = v;
+                        }
+                        if let Some((cards, money)) =
+                            self.post_cat3().map(|p3| (p3.spent_cards, p3.money_spent))
+                        {
+                            self.spec.spells.pcb_cards = cards;
+                            self.spec.spells.set_pcb_money_spent(money);
+                        }
+                    }
+                    self.idx += 1;
+                } else {
+                    if v != 0 {
+                        let post = self.post_arc_mut().expect("spawn phase state");
+                        let unit = Unit::from_index(v).expect("spawn code");
+                        let slot = unit.reinforcement_slot().expect("buyable");
+                        let next = Arc::make_mut(post);
+                        let side = next.side as usize;
+                        if next.reinforcements[side][slot] == 0 {
+                            let cost = next.buyable_stats(unit).cost;
+                            next.money[side] -= cost;
+                            next.ply += 1;
+                        } else {
+                            next.reinforcements[side][slot] -= 1;
+                        }
+                        next.cells[at as usize] = encode_cell(next.side, unit);
+                        next.pstate[at as usize] = EXHAUSTED;
+                        next.clear_cell_spell_state(at);
+                        next.ply += 1;
+                        self.spec.spawns[at as usize] = v;
+                    }
+                    self.idx += 1;
+                }
             }
             Stage::Terminal
             | Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
+            | Stage::PostPortal
             | Stage::CombatSpells => {}
             Stage::PickNecro => {
                 self.spec.necro_pick = v;
@@ -10447,6 +10845,13 @@ impl StepState {
         let Some(post) = self.post() else {
             return (Vec::new(), None, false);
         };
+        if self.stage == Stage::PostPortal {
+            let opts = self
+                .post_cat3()
+                .map(|p3| p3.portal_options(post, self.offer_alive))
+                .unwrap_or_default();
+            return (opts, None, false);
+        }
         if self.stage == Stage::PostCombatBoard {
             let Some(ctx) = self.pcb_ctx() else {
                 return (Vec::new(), None, false);
@@ -11769,6 +12174,12 @@ impl StepState {
         let Some(post) = self.post() else {
             return Vec::new();
         };
+        if self.stage == Stage::PostPortal {
+            return self
+                .post_cat3()
+                .map(|p3| p3.portal_options(post, self.offer_alive))
+                .unwrap_or_default();
+        }
         if self.stage == Stage::PostCombatBoard {
             let Some(ctx) = self.pcb_ctx() else {
                 return Vec::new();
@@ -13648,6 +14059,34 @@ impl StepState {
                     return;
                 }
             }
+            Stage::PostPortal => {
+                if choice == PORTAL_DONE_CHOICE {
+                    self.enter_end_durations_from_post_cat3();
+                } else {
+                    let mut oa = self.offer_alive;
+                    let ok = {
+                        let pc = self.pc_mut();
+                        match (pc.post.as_mut(), pc.post_cat3.as_mut()) {
+                            (Some(post_arc), Some(p3_arc)) => Arc::make_mut(p3_arc)
+                                .apply_portal_swap(Arc::make_mut(post_arc), cell, choice, &mut oa),
+                            _ => false,
+                        }
+                    };
+                    if !ok {
+                        self.invalid = true;
+                        return;
+                    }
+                    self.offer_alive = oa;
+                    if !self.spec.spells.push_portal(cell, choice) {
+                        self.invalid = true;
+                        return;
+                    }
+                    let spent = self.post_cat3().map(|p3| p3.spent_cards);
+                    if let Some(cards) = spent {
+                        self.spec.spells.pcb_cards = cards;
+                    }
+                }
+            }
             Stage::PostCombatBoard => {
                 let has_dual_pcb = self.has_multi_pcb();
                 let det_fast_accepted = !has_dual_pcb
@@ -15293,6 +15732,13 @@ impl StepState {
             cell_name(r)
         };
         match self.stage {
+            Stage::PostPortal => {
+                if choice == PORTAL_DONE_CHOICE {
+                    "portal done".to_string()
+                } else {
+                    format!("portal {}<->{}", cell_str(cell), cell_str(choice))
+                }
+            }
             Stage::PostCombatBoard => {
                 if choice == PCB_DONE_CHOICE {
                     "pcb done".to_string()
@@ -18534,6 +18980,13 @@ impl StepState {
 
     pub(crate) fn spawn_options_at_opt(&self, at: u8) -> OptList {
         let post = self.post().expect("spawn phase state");
+        if let Some(p3) = self.post_cat3() {
+            let mut out = OptList::new();
+            for code in p3.spawn_options_at(post, at, self.offer_alive) {
+                out.push(code);
+            }
+            return out;
+        }
         let mut out = OptList::new();
         out.push(0u8);
         for &u in BUYABLE.iter() {
@@ -18674,9 +19127,22 @@ impl StepState {
                     .filter(|&k| (avail & (1u8 << k)) != 0)
                     .collect()
             }
+            Stage::PostMoves => {
+                let c = self.friends[self.idx];
+                let undecided_bb = self.post_moves_undecided_bb();
+                self.post_cat3()
+                    .map(|p3| {
+                        p3.move_options_for(c, undecided_bb, self.offer_alive)
+                            .into_iter()
+                            .map(|o| o.dst)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
             Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
+            | Stage::PostPortal
             | Stage::CombatSpells => Vec::new(),
         }
     }
@@ -18915,8 +19381,10 @@ impl StepState {
             Stage::Terminal | Stage::PickNecro => 0,
             Stage::Fates => self.idx,
             Stage::Moves
+            | Stage::PostMoves
             | Stage::Spawns
             | Stage::PostCombatBoard
+            | Stage::PostPortal
             | Stage::CombatSpells
             | Stage::EndDurations
             | Stage::CardSettlement => {
@@ -19026,6 +19494,8 @@ impl StepState {
                 v.next = bit(self.spawn_cells[self.idx]);
             }
             Stage::PostCombatBoard
+            | Stage::PostMoves
+            | Stage::PostPortal
             | Stage::CombatSpells
             | Stage::EndDurations
             | Stage::CardSettlement => {
@@ -19960,7 +20430,7 @@ pub fn turn_actions(real: &MinionsState, done: &TurnSpec) -> Result<Vec<MinionsM
         return Ok(vec![MinionsMove::PickNecro(done.necro_pick)]);
     }
     let base_raw = real.canonical();
-    if done.spells.pcb_mode == 1 {
+    if done.spells.pcb_mode >= 1 {
         let mut acts = realize_pcb_turn(&base_raw, done)
             .map_err(|e| anyhow!("pcb turn realization failed: {e}"))?;
         if real.side == 1 {

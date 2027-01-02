@@ -10507,6 +10507,8 @@ pub fn query_of(root: &Root, s: &StepState) -> Query {
         Stage::Fates => (s.idx, 0),
         Stage::Moves => (s.enemies.len(), s.idx),
         Stage::Spawns
+        | Stage::PostMoves
+        | Stage::PostPortal
         | Stage::Terminal
         | Stage::EndDurations
         | Stage::CardSettlement

@@ -45,6 +45,7 @@ pub mod nnue8;
 pub mod ort_net;
 pub mod pcb;
 pub mod pickbench;
+pub mod post_cat3;
 pub mod randwiden;
 pub mod sampler;
 pub mod sat;
