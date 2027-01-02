@@ -1266,6 +1266,47 @@ fn count_repo_in_acts(acts: &[MinionsMove]) -> u8 {
     n
 }
 
+const POST_MOVE_DFS_NODE_CAP: usize = 512;
+const SPAWN_MRV_DFS_NODE_CAP: usize = 4096;
+
+/// True iff the `orig -> dst` assignment among `movers` contains a directed cycle
+/// (`orig_1 -> orig_2 -> ... -> orig_1`), which cannot be realized by sequential moves.
+fn has_directed_move_cycle(movers: &[PostMoveCommit]) -> bool {
+    let mut dst_of = [NO_CELL; NUM_CELLS];
+    for c in movers {
+        if (c.orig as usize) < NUM_CELLS && (c.dst as usize) < NUM_CELLS && c.dst != c.orig {
+            dst_of[c.orig as usize] = c.dst;
+        }
+    }
+    let mut state = [0u8; NUM_CELLS]; // 0 = unvisited, 1 = visiting, 2 = done
+    for c in movers {
+        let mut cur = c.orig;
+        if (cur as usize) >= NUM_CELLS || state[cur as usize] != 0 {
+            continue;
+        }
+        let mut path = [NO_CELL; 32];
+        let mut plen = 0usize;
+        while (cur as usize) < NUM_CELLS && dst_of[cur as usize] != NO_CELL {
+            if state[cur as usize] == 1 {
+                return true;
+            }
+            if state[cur as usize] == 2 {
+                break;
+            }
+            state[cur as usize] = 1;
+            if plen < path.len() {
+                path[plen] = cur;
+                plen += 1;
+            }
+            cur = dst_of[cur as usize];
+        }
+        for &p in &path[..plen] {
+            state[p as usize] = 2;
+        }
+    }
+    false
+}
+
 fn realize_post_moves_on_budget(
     s_cs: &MinionsState,
     commits: &[PostMoveCommit],
@@ -1348,8 +1389,10 @@ fn realize_post_moves_on_budget(
 
     // 3c. Complete budget-aware backtracking ordering fallback if greedy order stalled or
     //     exceeded `max_total_repo` (e.g. a Cat-3 mover detoured around another mover that
-    //     had not yet vacated its origin hex).
-    if !pending_normal.is_empty() || !pending_cat3.is_empty() || repo_used > max_total_repo {
+    //     had not yet vacated its origin hex). Skip immediately on directed `orig -> dst` cycles.
+    if (!pending_normal.is_empty() || !pending_cat3.is_empty() || repo_used > max_total_repo)
+        && !has_directed_move_cycle(&all_movers)
+    {
         if all_movers.len() <= 32 {
             let full_mask = if all_movers.len() == 32 {
                 u32::MAX
@@ -1359,11 +1402,13 @@ fn realize_post_moves_on_budget(
             let mut failed: HashSet<(u32, u8)> = HashSet::new();
             let mut bt_acts = Vec::new();
             let mut bt_state = None;
+            let mut budget = POST_MOVE_DFS_NODE_CAP;
             if dfs_post_move_order(
                 &s_after_exiles,
                 &all_movers,
                 full_mask,
                 max_total_repo,
+                &mut budget,
                 &mut failed,
                 &mut bt_acts,
                 &mut bt_state,
@@ -1398,11 +1443,13 @@ fn realize_post_moves_on_budget(
     Ok((s, actions))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dfs_post_move_order(
     s: &MinionsState,
     movers: &[PostMoveCommit],
     rem_mask: u32,
     rem_repo: u8,
+    budget: &mut usize,
     failed: &mut HashSet<(u32, u8)>,
     out_acts: &mut Vec<MinionsMove>,
     out_state: &mut Option<MinionsState>,
@@ -1411,12 +1458,66 @@ fn dfs_post_move_order(
         *out_state = Some(s.clone());
         return true;
     }
+    if *budget == 0 {
+        return false;
+    }
     let key = (rem_mask, rem_repo);
     if failed.contains(&key) {
         return false;
     }
+    *budget -= 1;
+
+    // Non-blocking reduction (0 branching): any legal 0-card normal mover whose destination does
+    // not touch any other remaining mover's origin, destination, or 1-ring cannot block any
+    // remaining mover and strictly frees its own origin, so commit it immediately.
+    let mut all_orig_bb: Bb = 0;
+    let mut all_dst_bb: Bb = 0;
+    for (i, &c) in movers.iter().enumerate() {
+        if (rem_mask & (1u32 << i)) != 0 {
+            all_orig_bb |= bit(c.orig);
+            all_dst_bb |= bit(c.dst);
+        }
+    }
+    for (i, &c) in movers.iter().enumerate() {
+        if (rem_mask & (1u32 << i)) == 0 || c.cat3_cards != 0 || c.used_retreat {
+            continue;
+        }
+        let other_zone = (all_orig_bb & !bit(c.orig)) | (all_dst_bb & !bit(c.dst));
+        if ((bit(c.dst) | dilate(bit(c.dst))) & other_zone) == 0 {
+            let mv = MinionsMove::Move {
+                from: c.orig,
+                to: c.dst,
+            };
+            if Minions::is_legal(s, &mv) {
+                let mut next = s.clone();
+                next.apply_in_place(&mv);
+                let saved_len = out_acts.len();
+                out_acts.push(mv);
+                let ok = dfs_post_move_order(
+                    &next,
+                    movers,
+                    rem_mask & !(1u32 << i),
+                    rem_repo,
+                    budget,
+                    failed,
+                    out_acts,
+                    out_state,
+                );
+                if ok {
+                    return true;
+                }
+                out_acts.truncate(saved_len);
+                failed.insert(key);
+                return false;
+            }
+        }
+    }
+
     let saved_len = out_acts.len();
     for (i, &orig_c) in movers.iter().enumerate() {
+        if *budget == 0 {
+            break;
+        }
         if (rem_mask & (1u32 << i)) == 0 {
             continue;
         }
@@ -1448,6 +1549,7 @@ fn dfs_post_move_order(
                     movers,
                     rem_mask & !(1u32 << i),
                     rem_repo - spent_r,
+                    budget,
                     failed,
                     out_acts,
                     out_state,
@@ -1752,6 +1854,7 @@ fn realize_spawns_mrv_backtrack(
         .map_or(0, |sp| sp.turn_spawn_grant);
     let mut failed: HashSet<(u64, [u8; NUM_CAT3], Bb)> = HashSet::new();
     let mut commits: Vec<PostSpawnCommit> = Vec::with_capacity(spawn_list.len());
+    let mut budget = SPAWN_MRV_DFS_NODE_CAP;
 
     if !dfs_spawns_mrv(
         post0,
@@ -1759,6 +1862,7 @@ fn realize_spawns_mrv_backtrack(
         full_mask,
         target_cards,
         init_granted,
+        &mut budget,
         &mut failed,
         &mut commits,
     ) {
@@ -2109,16 +2213,21 @@ fn dfs_spawns_mrv(
     rem_mask: u64,
     rem_cards: [u8; NUM_CAT3],
     spawn_granted_bb: Bb,
+    budget: &mut usize,
     failed: &mut HashSet<(u64, [u8; NUM_CAT3], Bb)>,
     out_commits: &mut Vec<PostSpawnCommit>,
 ) -> bool {
     if rem_mask == 0 {
         return rem_cards == [0; NUM_CAT3];
     }
+    if *budget == 0 {
+        return false;
+    }
     let key = (rem_mask, rem_cards, spawn_granted_bb);
     if failed.contains(&key) {
         return false;
     }
+    *budget -= 1;
 
     // Fast exact-count feasibility pruning.
     let mut rem_paid = 0u8;
@@ -2190,6 +2299,7 @@ fn dfs_spawns_mrv(
                         rem_mask & !(1u64 << i),
                         rem_cards,
                         spawn_granted_bb,
+                        budget,
                         failed,
                         out_commits,
                     ) {
@@ -2241,6 +2351,7 @@ fn dfs_spawns_mrv(
                 rem_mask & !(1u64 << i),
                 next_cards,
                 spawn_granted_bb,
+                budget,
                 failed,
                 out_commits,
             ) {
@@ -2304,6 +2415,7 @@ fn dfs_spawns_mrv(
                 rem_mask & !(1u64 << i),
                 next_cards,
                 next_granted,
+                budget,
                 failed,
                 out_commits,
             ) {
@@ -2427,6 +2539,7 @@ pub fn post_move_nn_slot(orig: u8, opt: PostMoveOption) -> u8 {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Instant;
 
     use anyhow::Result;
     use playground_core::Game;
@@ -3229,5 +3342,66 @@ mod tests {
             }
         }
         assert!(pm_sinks >= 1);
+    }
+
+    #[test]
+    fn dfs_post_move_order_20_movers_deadlock_terminates_fast() {
+        let mut s = clean_wave6_board(0xDEAD_20);
+        // Place 18 free non-interfering movers + 2 movers in an impossible 2-cycle / blocked pair.
+        let mut commits = Vec::new();
+        let a = idx(5, 5);
+        let b = idx(5, 6);
+        s.cells[a as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[b as usize] = encode_cell(0, Unit::ZOMBIE);
+        commits.push(PostMoveCommit {
+            orig: a,
+            dst: b,
+            cat3_cards: 0,
+            used_retreat: false,
+        });
+        commits.push(PostMoveCommit {
+            orig: b,
+            dst: a,
+            cat3_cards: 0,
+            used_retreat: false,
+        });
+        for r in [0u8, 2, 4, 6, 8] {
+            for c in [0u8, 2, 4, 7] {
+                if commits.len() >= 20 {
+                    break;
+                }
+                let orig = idx(r, c);
+                let dst = idx(r, c + 1);
+                if s.cells[orig as usize] == 0 && s.cells[dst as usize] == 0 {
+                    s.cells[orig as usize] = encode_cell(0, Unit::ZOMBIE);
+                    commits.push(PostMoveCommit {
+                        orig,
+                        dst,
+                        cat3_cards: 0,
+                        used_retreat: false,
+                    });
+                }
+            }
+        }
+        assert_eq!(commits.len(), 20);
+        let t0 = Instant::now();
+        let res = realize_post_moves_on(&s, &commits);
+        assert!(res.is_err(), "2-cycle must fail cleanly");
+        assert!(
+            t0.elapsed().as_millis() < 100,
+            "20-mover 2-cycle must terminate in <100ms, took {:?}",
+            t0.elapsed()
+        );
+        // Non-cycle impossible move (b tries to move 3 hexes with speed 1) still exercises DFS + budget cap.
+        commits[0].dst = idx(5, 7);
+        commits[1].dst = idx(5, 9);
+        let t1 = Instant::now();
+        let res2 = realize_post_moves_on(&s, &commits);
+        assert!(res2.is_err(), "non-cycle impossible 20-mover set must fail cleanly");
+        assert!(
+            t1.elapsed().as_millis() < 200,
+            "20-mover non-cycle DFS must terminate in <200ms, took {:?}",
+            t1.elapsed()
+        );
     }
 }
