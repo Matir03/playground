@@ -52,8 +52,8 @@ use crate::game::{
 use crate::lattice::{
     child_compute, keep_sink_trunks_at, necro_kill_min_rebate, prep_compute,
     resign_pareto_frontier, set_nnue_walk_tl, set_spawn_inherit_tl, step_can_possibly_kill_necro,
-    step_terminal_value, Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Need, Pending,
-    ValueOut, NONE, T1_LATTICES,
+    step_pure_unit_necro_kill, step_terminal_value, Cursor, ExpandOut, ExpandReq, Kind, Lattice,
+    LatticeEval, Need, Pending, ValueOut, NONE, T1_LATTICES,
 };
 use crate::lattice_ort::{
     set_gen_ctx_pair_tl, set_gen_ctx_tl, BoardEbmEvalIn, BoardEbmEvalOut, BoardPropIn,
@@ -1018,7 +1018,7 @@ impl T1Params {
     pub fn s_era_default() -> Self {
         Self {
             c_puct: 1.0,
-            pw_c: 16.0,
+            pw_c: 8.0,
             pw_alpha: 0.5,
             value_prior_tau: 100.0,
             quick: true,
@@ -1054,7 +1054,7 @@ impl T1Params {
             var_priors_skip_inherit: true,
             mutant_p_deep: 0.0,
             early_widen_stop: true,
-            c_ch1: 2.0,
+            c_ch1: 0.8,
             alpha_ch1: 0.5,
             c_ch: 1.0,
             alpha_ch: 0.5,
@@ -11547,6 +11547,13 @@ impl Tier1 {
                         VecDeque::new(),
                     )
                 };
+                let c_terminal = if w0_term.is_some()
+                    && step_pure_unit_necro_kill(&w0_state).is_some()
+                {
+                    Some(c_init_w as f32)
+                } else {
+                    None
+                };
                 extra_nodes.push(T1Node {
                     state: BoxedState::new(w0_state),
                     parent: id,
@@ -11623,7 +11630,7 @@ impl Tier1 {
                     parent: t,
                     sink,
                     lattice: None,
-                    terminal: None,
+                    terminal: c_terminal,
                     n: 1,
                     w: c_init_w,
                     short: 0.0,
@@ -15662,6 +15669,23 @@ impl Tier1 {
                 return best_proven;
             }
         }
+        let is_proven_loss = |cid: u32| -> bool {
+            let cn = &self.nodes[cid as usize];
+            if let Some(v) = cn.terminal {
+                return edge_v(cn.same_side, f64::from(v)) < 0.5;
+            }
+            if cn.is_chance && !cn.children.is_empty() {
+                return cn.children.iter().all(|&w| {
+                    let wn = &self.nodes[w as usize];
+                    wn.terminal
+                        .is_some_and(|v| edge_v(wn.same_side, f64::from(v)) < 0.5)
+                });
+            }
+            false
+        };
+        let has_non_losing = root.children.iter().any(|&cid| !is_proven_loss(cid));
+        let elig = |cid: u32| -> bool { !has_non_losing || !is_proven_loss(cid) };
+
         if self.params.pick_lcb_c > 0.0 {
             let c_lcb = f64::from(self.params.pick_lcb_c);
             let min_n = self.params.pick_lcb_min_n.max(1);
@@ -15681,14 +15705,14 @@ impl Tier1 {
                 .iter()
                 .copied()
                 .enumerate()
-                .filter(|&(_, cid)| self.nodes[cid as usize].n >= min_n)
+                .filter(|&(_, cid)| elig(cid) && self.nodes[cid as usize].n >= min_n)
                 .max_by(cmp_lcb)
                 .or_else(|| {
                     root.children
                         .iter()
                         .copied()
                         .enumerate()
-                        .filter(|&(_, cid)| self.nodes[cid as usize].n >= 1)
+                        .filter(|&(_, cid)| elig(cid) && self.nodes[cid as usize].n >= 1)
                         .max_by(cmp_lcb)
                 })
                 .map(|(_, cid)| cid);
@@ -15703,18 +15727,23 @@ impl Tier1 {
                 .children
                 .iter()
                 .copied()
-                .filter(|&c| self.nodes[c as usize].log.len() >= m)
+                .filter(|&c| elig(c) && self.nodes[c as usize].log.len() >= m)
                 .max_by(|&a, &b| fm_p(a).total_cmp(&fm_p(b)));
             if self.params.pick_margin > 0.0 {
                 // A higher-rated child replaces the most visited only when it
                 // clears the bar: at least `m` visits and a value at least
                 // `pick_margin` above the most visited child's (both as
                 // filtered maxes).
-                let mv = root.children.iter().copied().max_by(|&a, &b| {
-                    let (x, y) = (&self.nodes[a as usize], &self.nodes[b as usize]);
-                    x.n.cmp(&y.n)
-                        .then(x.q_for_parent().total_cmp(&y.q_for_parent()))
-                });
+                let mv = root
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&c| elig(c))
+                    .max_by(|&a, &b| {
+                        let (x, y) = (&self.nodes[a as usize], &self.nodes[b as usize]);
+                        x.n.cmp(&y.n)
+                            .then(x.q_for_parent().total_cmp(&y.q_for_parent()))
+                    });
                 if let (Some(bc), Some(mvc)) = (b, mv) {
                     let gain = fm_p(bc) - fm_p(mvc);
                     return Some(if gain >= f64::from(self.params.pick_margin) {
@@ -15734,7 +15763,7 @@ impl Tier1 {
                 .children
                 .iter()
                 .copied()
-                .filter(|&c| self.nodes[c as usize].log.len() >= m)
+                .filter(|&c| elig(c) && self.nodes[c as usize].log.len() >= m)
                 .max_by(|&a, &b| {
                     self.nodes[a as usize]
                         .q_for_parent()
@@ -15744,11 +15773,15 @@ impl Tier1 {
                 return b;
             }
         }
-        root.children.iter().copied().max_by(|&a, &b| {
-            let (x, y) = (&self.nodes[a as usize], &self.nodes[b as usize]);
-            x.n.cmp(&y.n)
-                .then(x.q_for_parent().total_cmp(&y.q_for_parent()))
-        })
+        root.children
+            .iter()
+            .copied()
+            .filter(|&c| elig(c))
+            .max_by(|&a, &b| {
+                let (x, y) = (&self.nodes[a as usize], &self.nodes[b as usize]);
+                x.n.cmp(&y.n)
+                    .then(x.q_for_parent().total_cmp(&y.q_for_parent()))
+            })
     }
 }
 
@@ -35168,7 +35201,7 @@ mod generaling_two_stage_tests {
     use super::{
         apply_stage1_prior_floor, compute_side_pair_gen_core, encode_mlgc_record_for_side,
         fallback_pass_actions, harvest_mlbd_from_stage2_tree, match_menu_cache_key,
-        match_pool_h128_cache_key, max_possible_completion_refunds,
+        match_pool_h128_cache_key, max_possible_completion_refunds, ORIGIN_SHARED,
     };
     use crate::game::{encode_cell, MinionsMove, MinionsState, MAX_TURNS, PHASE_ATTACK};
     use crate::latgen::init_generaling_match_state;
@@ -35791,7 +35824,7 @@ mod generaling_two_stage_tests {
     fn s_era_default_matches_board10_spells_and_two_stage_default() {
         let p = T1Params::s_era_default();
         assert_eq!(p.c_puct, 1.0);
-        assert_eq!(p.pw_c, 16.0);
+        assert_eq!(p.pw_c, 8.0);
         assert_eq!(p.pw_alpha, 0.5);
         assert_eq!(p.value_prior_tau, 100.0);
         assert!(p.quick);
@@ -35827,7 +35860,7 @@ mod generaling_two_stage_tests {
         assert!(p.var_priors_skip_inherit);
         assert_eq!(p.mutant_p_deep, 0.0);
         assert!(p.early_widen_stop);
-        assert_eq!(p.c_ch1, 2.0);
+        assert_eq!(p.c_ch1, 0.8);
         assert_eq!(p.alpha_ch1, 0.5);
         assert_eq!(p.c_ch, 1.0);
         assert_eq!(p.alpha_ch, 0.5);
@@ -35848,14 +35881,70 @@ mod generaling_two_stage_tests {
 
         // TwoStageConfig::default() inherits T1Params::s_era_default().
         let ts = TwoStageConfig::default();
-        assert_eq!(ts.t1_params.pw_c, 16.0);
+        assert_eq!(ts.t1_params.pw_c, 8.0);
         assert_eq!(ts.t1_params.c_puct, 1.0);
         assert_eq!(ts.t1_params.value_prior_tau, 100.0);
         assert_eq!(ts.t1_params.backup_p, 16.0);
         assert!(ts.t1_params.core_pool);
         assert!(ts.t1_params.core_thompson);
         assert!(ts.t1_params.amut);
-        assert_eq!(ts.t1_params.c_ch1, 2.0);
+        assert_eq!(ts.t1_params.c_ch1, 0.8);
+    }
+
+    #[test]
+    fn best_child_avoids_proven_loss_even_with_more_visits() {
+        let s = MinionsState::with_bid(0).with_spells_wave6(0x9101_0001);
+        let st_root = StepState::begin(&s, 0x9101_0002);
+        let mut t = Tier1::new(st_root.clone(), T1Params::s_era_default());
+        let losing_id = t.alloc_synthetic_node(
+            0,
+            st_root.clone(),
+            false,
+            ORIGIN_SHARED,
+            SpecialTurn::Resign(Vec::new()),
+        );
+        t.nodes[losing_id as usize].terminal = Some(1.0);
+        t.nodes[losing_id as usize].n = 5;
+        t.nodes[losing_id as usize].w = 5.0;
+
+        let safe_id = t.alloc_synthetic_node(
+            0,
+            st_root.clone(),
+            false,
+            ORIGIN_SHARED,
+            SpecialTurn::Resign(Vec::new()),
+        );
+        t.nodes[safe_id as usize].terminal = None;
+        t.nodes[safe_id as usize].n = 1;
+        t.nodes[safe_id as usize].w = 0.5;
+
+        // Also verify a RootWorld chance node whose explored worlds are ALL proven losses is avoided.
+        let ch_loss_id = t.alloc_synthetic_node(
+            0,
+            st_root.clone(),
+            true,
+            ORIGIN_SHARED,
+            SpecialTurn::Resign(Vec::new()),
+        );
+        let w0_id = t.alloc_synthetic_node(
+            ch_loss_id,
+            st_root,
+            false,
+            ORIGIN_SHARED,
+            SpecialTurn::Resign(Vec::new()),
+        );
+        t.nodes[w0_id as usize].terminal = Some(1.0);
+        t.nodes[ch_loss_id as usize].is_chance = true;
+        t.nodes[ch_loss_id as usize].children = vec![w0_id];
+        t.nodes[ch_loss_id as usize].n = 8;
+        t.nodes[ch_loss_id as usize].w = 0.0;
+
+        t.nodes[0].children = vec![losing_id, ch_loss_id, safe_id];
+        assert_eq!(
+            t.best_child(),
+            Some(safe_id),
+            "best_child must pick the non-losing child over proven-loss children with more visits"
+        );
     }
 
     #[test]

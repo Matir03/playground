@@ -8908,6 +8908,28 @@ pub(crate) fn step_terminal_value(s: &StepState) -> Option<f32> {
     }
 }
 
+/// Exact mover-POV terminal score for a **hand-independent (0-spell)** match-point `necro_kill`
+/// from `s`: preserves all live terrains, blockades, and unit durations on the board while
+/// clearing only the mover's hand and offer. If a kill still exists with an empty hand/offer,
+/// it holds across 100% of possible opponent worlds (never violating `W44A-2` for spell-assisted kills).
+pub(crate) fn step_pure_unit_necro_kill(s: &StepState) -> Option<f32> {
+    if s.is_terminal() || s.stage == Stage::PickNecro {
+        return None;
+    }
+    if !s.base.spells_enabled {
+        return step_terminal_value(s);
+    }
+    let mut no_hand = s.base.state.clone();
+    if let Some(sp) = no_hand.spells.as_deref_mut() {
+        let me = no_hand.side as usize;
+        let cold = sp.cold_mut();
+        cold.hands[me] = [0; NUM_SPELLS];
+        cold.offered = None;
+    }
+    let st_empty = StepState::begin(&no_hand, s.salt);
+    necro_kill_only(&st_empty).map(|end| for_root(s, &end, end.terminal_value()))
+}
+
 fn necro_kill_inner(start: &StepState) -> StdResult<StepState, StepState> {
     let owned;
     let s = if start.is_lazy_turn() {
