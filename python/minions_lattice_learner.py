@@ -4085,8 +4085,9 @@ class T2NetArb(nn.Module):
         r_bw = rec_of.index_select(0, bw_idx).long()
         src_bw = ksrc.index_select(0, bw_idx).long().clamp(0, CELLS - 1)
         dst_bw = kdst.index_select(0, bw_idx).long().clamp(0, CELLS - 1)
-        q = self.move_gather.q(y).reshape(-1, 2, d, CELLS).transpose(2, 3)  # [B, 2, CELLS, d]
-        k = self.move_gather.k(y).reshape(-1, 2, d, CELLS).transpose(2, 3)  # [B, 2, CELLS, d]
+        y_in = y if torch.is_autocast_enabled(y.device.type) else y.to(dtype=self.move_gather.q.weight.dtype)
+        q = self.move_gather.q(y_in).reshape(-1, 2, d, CELLS).transpose(2, 3)  # [B, 2, CELLS, d]
+        k = self.move_gather.k(y_in).reshape(-1, 2, d, CELLS).transpose(2, 3)  # [B, 2, CELLS, d]
         dots = (q[r_bw, :, src_bw, :] * k[r_bw, :, dst_bw, :]).sum(dim=-1) * scale  # [M, 2]
         lg_out = lg.clone()
         vl_out = vl.clone()
