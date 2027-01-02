@@ -4023,7 +4023,7 @@ fn stage_code(s: Stage) -> u8 {
         Stage::PostCombatBoard => 6,
         Stage::CombatSpells => 7,
         Stage::PostMoves => 8,
-        Stage::PostPortal => 9,
+        Stage::Portal => 9,
     }
 }
 
@@ -16374,7 +16374,7 @@ fn select_stage_balanced_6<T>(
             Stage::PickNecro => pick_necro.push(item),
             Stage::Fates => buckets[0].push(item),
             Stage::Moves | Stage::PostMoves => buckets[1].push(item),
-            Stage::Spawns | Stage::PostCombatBoard | Stage::PostPortal => buckets[2].push(item),
+            Stage::Spawns | Stage::PostCombatBoard | Stage::Portal => buckets[2].push(item),
             Stage::EndDurations => buckets[3].push(item),
             Stage::CardSettlement => buckets[4].push(item),
             Stage::CombatSpells => buckets[5].push(item),
@@ -25124,7 +25124,7 @@ mod spells_wave1_tests {
                 assert!(placed, "must visit spawn hex (0,1)");
                 while matches!(
                     cur.stage,
-                    Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement
+                    Stage::Portal | Stage::EndDurations | Stage::CardSettlement
                 ) {
                     let opts = cur.spell_options();
                     let &(ch, cell) = opts.first().expect("post-spawn opt");
@@ -30413,7 +30413,7 @@ mod stage2_stage3_latgen_tests {
     use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, Pending, T2Record, ValueOut, NONE};
     use crate::lview::{
         arb_node_inputs, arb_turn_inputs, END_DUR_DONE_SLOT, NET_SLOTS_ARB_K108,
-        POST_MOVE_REPO1_SLOT, POST_MOVE_REPO2_SLOT, POST_PORTAL_SWAP_SLOT,
+        POST_MOVE_REPO1_SLOT, POST_MOVE_REPO2_SLOT, PORTAL_SWAP_SLOT,
         SPAWN_RAISE_ZOMBIE_SLOT,
     };
     use crate::map::{idx, NUM_CELLS};
@@ -30687,7 +30687,7 @@ mod stage2_stage3_latgen_tests {
         assert_eq!(u32::from_le_bytes(raw_t1e[4..8].try_into().unwrap()), ARB_BIN_VERSION_V3);
         assert_eq!(u32::from_le_bytes(raw_t1e[12..16].try_into().unwrap()) as usize, MLAE_REC_BYTES_V3);
 
-        // 3. MLTK v2 (16B/kid) encoding across PostMoves (104/105), PostPortal (75/106), RaiseZombie (107)
+        // 3. MLTK v2 (16B/kid) encoding across PostMoves (104/105), Portal (75/106), RaiseZombie (107)
         let mut st_pm = st.clone();
         let mut guard = 0usize;
         while st_pm.stage != Stage::PostMoves && st_pm.stage != Stage::Terminal && guard < 32 {
@@ -30713,7 +30713,7 @@ mod stage2_stage3_latgen_tests {
         }
 
         let mut st_pp = st.clone();
-        st_pp.stage = Stage::PostPortal;
+        st_pp.stage = Stage::Portal;
         let pp_c1 = idx(1, 1) as u8;
         let pp_c2 = idx(4, 4) as u8;
 
@@ -30795,11 +30795,11 @@ mod stage2_stage3_latgen_tests {
         }
         assert!(saw_104 && saw_105, "MLTK v2 must encode PostMoves slots 104 & 105");
 
-        // Verify PostPortal DONE -> (src=NUM_CELLS, slot=75, dst=0) & SWAP -> (pp_c1, 106, pp_c2)
+        // Verify Portal DONE -> (src=NUM_CELLS, slot=75, dst=0) & SWAP -> (pp_c1, 106, pp_c2)
         let rec_done = &raw_kids[16 + pm_kids.len() * 16..16 + (pm_kids.len() + 1) * 16];
         assert_eq!((rec_done[0], rec_done[1], rec_done[2]), (NUM_CELLS as u8, END_DUR_DONE_SLOT as u8, 0));
         let rec_swap = &raw_kids[16 + (pm_kids.len() + 1) * 16..16 + (pm_kids.len() + 2) * 16];
-        assert_eq!((rec_swap[0], rec_swap[1], rec_swap[2]), (pp_c1, POST_PORTAL_SWAP_SLOT as u8, pp_c2));
+        assert_eq!((rec_swap[0], rec_swap[1], rec_swap[2]), (pp_c1, PORTAL_SWAP_SLOT as u8, pp_c2));
 
         // Verify RaiseZombie -> (cell, 107, cell)
         let rec_rz = &raw_kids[16 + (pm_kids.len() + 2) * 16..16 + (pm_kids.len() + 3) * 16];

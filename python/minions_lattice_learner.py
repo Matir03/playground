@@ -268,7 +268,7 @@ LV_TERRAIN_PLACE_BASE = 99          # 99..103: spatial Firestorm/Earthquake/Floo
 LV_IMPENDING_DOOM_SLOT = 103        # spatial SpellGather slot: ImpendingDoom (SpellId 13)
 LV_POST_MOVE_REPO1_SLOT = 104       # Stage 2 board-wide PostMoves Reposition/Retreat (1-card)
 LV_POST_MOVE_REPO2_SLOT = 105       # Stage 2 board-wide PostMoves Reposition (2-card)
-LV_POST_PORTAL_SWAP_SLOT = 106      # Stage 2 board-wide PostPortal swap (src=c1, dst=c2)
+LV_PORTAL_SWAP_SLOT = 106      # Stage 2 board-wide Portal swap (src=c1, dst=c2)
 LV_SPAWN_RAISE_ZOMBIE_SLOT = 107    # Stage 2 Spawns free RaiseZombie spell spawn (spatial)
 K104_EXTRA_SPELL_IDS = (14, 15, 16, 17, 18, 13)
 GLOBAL_SPELL_SLOTS = (
@@ -937,7 +937,7 @@ def infer_world_rspell_channels(t2_sd=None, n1_sd=None, meta=None, lat=None):
 
 def is_joint_stage_tensor(stage_u8):
     """True for single-variable joint stages matching Rust `Stage::is_joint_stage`:
-    EndDurations(4), CardSettlement(5), PostCombatBoard(6), CombatSpells(7), PostPortal(9).
+    EndDurations(4), CardSettlement(5), PostCombatBoard(6), CombatSpells(7), Portal(9).
     False for per-cell stages: Fates(0), Moves(1), Spawns(2), PickNecro(3), PostMoves(8)."""
     return (stage_u8 >= 4) & (stage_u8 != 8)
 
@@ -4072,11 +4072,11 @@ class T2NetArb(nn.Module):
 
     def add_explicit_move_gather(self, y, rec_of, ksrc, kslot, kdst, lg, vl):
         """Add explicit board-wide `Q(y_src) · K(y_dst) * (dim ** -0.5)` MoveGather residual for
-        k108 board-wide slots (`104=PostMoveRepo1`, `105=PostMoveRepo2`, `106=PostPortalSwap`),
+        k108 board-wide slots (`104=PostMoveRepo1`, `105=PostMoveRepo2`, `106=PortalSwap`),
         making T2 training 100% mathematically identical to `Tier2ExportArbCompact(k_pack_v2=True)`."""
         if self.move_gather is None or kdst is None or len(rec_of) == 0:
             return lg, vl
-        is_bw = (kslot >= LV_POST_MOVE_REPO1_SLOT) & (kslot <= LV_POST_PORTAL_SWAP_SLOT)
+        is_bw = (kslot >= LV_POST_MOVE_REPO1_SLOT) & (kslot <= LV_PORTAL_SWAP_SLOT)
         if not bool(is_bw.any()):
             return lg, vl
         bw_idx = torch.nonzero(is_bw, as_tuple=False).squeeze(1)
@@ -4403,7 +4403,7 @@ class T2NetArb(nn.Module):
                 logit_parts.append(logit[:, :, LV_SLOTS_SPELLS_K98:cs_end] + cs_dur_p)
                 vlog_parts.append(vlog[:, :, LV_SLOTS_SPELLS_K98:cs_end] + cs_dur_v)
                 if SLOTS > LV_SLOTS_SPELLS_K104:
-                    # 104..108: PostMoveRepo1(104), PostMoveRepo2(105), PostPortalSwap(106), RaiseZombie(107)
+                    # 104..108: PostMoveRepo1(104), PostMoveRepo2(105), PortalSwap(106), RaiseZombie(107)
                     # Base spatial kid(y); board-wide MoveGather Q(src).K(dst) for 104..106 is added per-kid via add_explicit_move_gather.
                     logit_parts.append(logit[:, :, LV_SLOTS_SPELLS_K104:SLOTS])
                     vlog_parts.append(vlog[:, :, LV_SLOTS_SPELLS_K104:SLOTS])
@@ -4891,7 +4891,7 @@ def _build_k_pack_v2_slot_luts(lv_slots, dev, mv_dim=16):
         * `use_src_spell_id = 1` for card slots `95, 96, 97` (where Rust packs `src = spell_id` in `0..46`), else `0`
       - `slot_lut_f32[128, 6]` = `[mv_scale, sp_mask, dur_mask, disc_mask, pick_mask, alt_mask]`
         * `mv_scale = mv_dim ** -0.5` (`0.25`) for `3..=39` (`Moves`/`CombatSpells`), `66` (`EXILE`),
-          and `104..=106` (`PostMoveRepo1`, `PostMoveRepo2`, `PostPortalSwap`); `0.0` otherwise (incl. `107=RaiseZombie`).
+          and `104..=106` (`PostMoveRepo1`, `PostMoveRepo2`, `PortalSwap`); `0.0` otherwise (incl. `107=RaiseZombie`).
     """
     ls = int(lv_slots)
     assert 1 <= ls <= 128 and CELLS <= 128, (ls, CELLS)
@@ -4904,7 +4904,7 @@ def _build_k_pack_v2_slot_luts(lv_slots, dev, mv_dim=16):
         is_mv = (
             (LV_MOVE_OFF <= slot < LV_MOVE_OFF + 37)
             or (slot == LV_EXILE_SLOT_ARB)
-            or (LV_POST_MOVE_REPO1_SLOT <= slot <= LV_POST_PORTAL_SWAP_SLOT)
+            or (LV_POST_MOVE_REPO1_SLOT <= slot <= LV_PORTAL_SWAP_SLOT)
         )
         is_sp = LV_SPAWN_SLOT0_ARB <= slot < LV_EXILE_SLOT_ARB
         is_glob = slot in global_set
@@ -10314,7 +10314,7 @@ def losses_arb(t0_net, trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=
             t2.last_y, rec_of, ds.ksrc[kid], ds.kslot[kid], ds.kdst[kid], lg, vl
         )
     # Single-variable joint stages (EndDurations=4, CardSettlement=5, PostCombatBoard=6, CombatSpells=7,
-    # PostPortal=9) collapse kcell -> 0; per-cell stages (incl. PostMoves=8) keep kcell!
+    # Portal=9) collapse kcell -> 0; per-cell stages (incl. PostMoves=8) keep kcell!
     stage_b_u8 = ds.stage_t[idx]
     group_cell = torch.where(is_joint_stage_tensor(stage_b_u8[rec_of]), 0, ds.kcell[kid].long())
     group = rec_of * CELLS + group_cell
@@ -12196,7 +12196,7 @@ def _run_arb_roster_main(
                     if pn_n_node > 0:
                         ex["pick_necro_node_excess"] = pn_node_exc / pn_n_node
                         ex["pick_necro_node_mse"] = pn_node_mse / pn_n_node
-                for st_code, st_pfx in ((4, "end_dur"), (5, "card_settle"), (6, "pcb"), (7, "cs"), (8, "post_moves"), (9, "post_portal")):
+                for st_code, st_pfx in ((4, "end_dur"), (5, "card_settle"), (6, "pcb"), (7, "cs"), (8, "post_moves"), (9, "portal")):
                     st_acc = sp_stage_stats[st_code]
                     if st_acc[0] > 0:
                         ex[f"{st_pfx}_t2_n"] = st_acc[0]

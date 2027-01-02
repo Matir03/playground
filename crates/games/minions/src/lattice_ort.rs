@@ -69,7 +69,7 @@ use crate::lview::{
     NET_SLOTS_ARB_K104, NET_SLOTS_ARB_K108, NET_SLOTS_ARB_K67, NET_SLOTS_ARB_K73,
     NET_SLOTS_ARB_K98, NET_SLOTS_V46, N_GLOBAL_SCALARS_S18, N_GLOBAL_SCALARS_S22,
     N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50, POST_MOVE_REPO1_SLOT, POST_MOVE_REPO2_SLOT,
-    POST_PORTAL_SWAP_SLOT, ROSTER_STATIC_DIM, SPAWN_OFF, T0_CTX_DIM, T0_SLOT_DIM,
+    PORTAL_SWAP_SLOT, ROSTER_STATIC_DIM, SPAWN_OFF, T0_CTX_DIM, T0_SLOT_DIM,
 };
 use crate::map::{N as MAPN, NO_CELL, NUM_CELLS as CELLS};
 use crate::ort_net::{
@@ -1935,7 +1935,7 @@ impl PackedKid {
                 || slot == EXILE_SLOT_ARB
                 || slot == POST_MOVE_REPO1_SLOT
                 || slot == POST_MOVE_REPO2_SLOT
-                || slot == POST_PORTAL_SWAP_SLOT,
+                || slot == PORTAL_SWAP_SLOT,
         );
         let (sp_off, is_sp) = if (ARB_SPAWN_SLOT_START..ARB_SPAWN_SLOT_END).contains(&slot) {
             (slot - ARB_SPAWN_SLOT_START, 1u32)
@@ -22456,7 +22456,7 @@ pub(crate) fn check_arb_spells_compat(
             !base.spells_enabled
                 && !stage.is_joint_stage()
                 && stage != Stage::PostMoves
-                && stage != Stage::PostPortal
+                && stage != Stage::Portal
                 && !base.necros[0].def.is_inf_mana()
                 && !base.necros[1].def.is_inf_mana(),
             "model s{n_scalars} cannot evaluate spells_enabled / spell-stage / inf_mana state \
@@ -22485,7 +22485,7 @@ pub(crate) fn check_arb_spells_compat(
         ensure!(
             stage != Stage::CombatSpells
                 && stage != Stage::PostMoves
-                && stage != Stage::PostPortal
+                && stage != Stage::Portal
                 && !has_w3_necro
                 && !has_w3_mask
                 && !has_tb
@@ -25480,7 +25480,7 @@ mod tests {
                     Stage::Spawns => cur.spawn_cells[cur.idx],
                     Stage::Terminal
             | Stage::PostMoves
-            | Stage::PostPortal
+            | Stage::Portal
             | Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
@@ -29140,7 +29140,7 @@ mod tests {
                     Stage::Spawns => cur.spawn_cells[cur.idx],
                     Stage::Terminal
                     | Stage::PostMoves
-                    | Stage::PostPortal
+                    | Stage::Portal
                     | Stage::EndDurations
                     | Stage::CardSettlement
                     | Stage::PostCombatBoard
@@ -29522,7 +29522,7 @@ mod tests {
                     Stage::Spawns => cur.spawn_cells[cur.idx],
                     Stage::Terminal
                     | Stage::PostMoves
-                    | Stage::PostPortal
+                    | Stage::Portal
                     | Stage::EndDurations
                     | Stage::CardSettlement
                     | Stage::PostCombatBoard
@@ -32907,7 +32907,7 @@ mod tests {
                 Stage::Spawns => root.spawn_cells[root.idx],
                 Stage::Terminal
                 | Stage::PostMoves
-                | Stage::PostPortal
+                | Stage::Portal
                 | Stage::EndDurations
                 | Stage::CardSettlement
                 | Stage::PostCombatBoard
@@ -34822,7 +34822,7 @@ mod spells_wave1_tests {
             Stage::Spawns => root.spawn_cells[root.idx],
             Stage::Terminal
             | Stage::PostMoves
-            | Stage::PostPortal
+            | Stage::Portal
             | Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
@@ -37312,7 +37312,7 @@ mod stage2_stage3_ort_tests {
         trt_cache_name_v2_rw, world_rspell_len, ArbBaseLru, ArbBatch, Batch, FoldedKidsSrc,
         PackedKid, RunScratch, CELLS, D_UNIT_SPELLS, D_UNIT_SPELLS_FULL, NET_SLOTS_ARB_K104,
         NET_SLOTS_ARB_K108, NET_SLOTS_ARB_K73, NET_SLOTS_ARB_K98, N_GLOBAL_SCALARS_S36,
-        N_GLOBAL_SCALARS_S50, POST_MOVE_REPO1_SLOT, POST_MOVE_REPO2_SLOT, POST_PORTAL_SWAP_SLOT,
+        N_GLOBAL_SCALARS_S50, POST_MOVE_REPO1_SLOT, POST_MOVE_REPO2_SLOT, PORTAL_SWAP_SLOT,
         RSPELL_CHANNELS, RSPELL_WORLD_CHANNELS,
     };
     use crate::game::MinionsState;
@@ -37433,7 +37433,7 @@ mod stage2_stage3_ort_tests {
         assert!(in_w5 - ow5.rspell >= 32 * world_rspell_len(5));
         let _ = ow4;
 
-        // 4. check_arb_spells_compat accepts k108 + PostMoves/PostPortal, rejects on s36/k98
+        // 4. check_arb_spells_compat accepts k108 + PostMoves/Portal, rejects on s36/k98
         let s_w6 = MinionsState::with_bid(0).with_spells_wave6(11);
         assert!(check_arb_spells_compat(
             N_GLOBAL_SCALARS_S50,
@@ -37448,7 +37448,7 @@ mod stage2_stage3_ort_tests {
             NET_SLOTS_ARB_K108,
             D_UNIT_SPELLS_FULL,
             &s_w6,
-            Stage::PostPortal
+            Stage::Portal
         )
         .is_ok());
         assert!(check_arb_spells_compat(
@@ -37480,7 +37480,7 @@ mod stage2_stage3_ort_tests {
         let pk0 = PackedKid::pack_explicit(3, POST_MOVE_REPO1_SLOT, CELLS - 1);
         let pk1 = PackedKid::pack_explicit(5, POST_MOVE_REPO2_SLOT, 12);
         let pk2 = PackedKid::pack_explicit(CELLS, END_DUR_DONE_SLOT, 0);
-        let pk3 = PackedKid::pack_explicit(7, POST_PORTAL_SWAP_SLOT, 19);
+        let pk3 = PackedKid::pack_explicit(7, PORTAL_SWAP_SLOT, 19);
         let pk4 = PackedKid::pack_explicit(8, SPAWN_RAISE_ZOMBIE_SLOT, 8);
         let arb = ArbBatch {
             packed_kids: vec![pk0, pk1, pk2, pk3, pk4],
@@ -37505,7 +37505,7 @@ mod stage2_stage3_ort_tests {
             pack_k_pack_v2(0, POST_MOVE_REPO1_SLOT as u8, 3, (CELLS - 1) as u8),
             pack_k_pack_v2(0, POST_MOVE_REPO2_SLOT as u8, 5, 12),
             pack_k_pack_v2(1, END_DUR_DONE_SLOT as u8, CELLS as u8, 0),
-            pack_k_pack_v2(1, POST_PORTAL_SWAP_SLOT as u8, 7, 19),
+            pack_k_pack_v2(1, PORTAL_SWAP_SLOT as u8, 7, 19),
             pack_k_pack_v2(1, SPAWN_RAISE_ZOMBIE_SLOT as u8, 8, 8),
         ];
         assert_eq!(scratch.k_pack, expected);

@@ -5811,7 +5811,7 @@ def warm_start_k108_v3_seed(
         function-preserving 4->5 `world_spell_enc`, `spell_to_inp`, `spell_gather`, `rdur_proj`,
         `rdur_to_inp`, `ndur_to_inp`, plus spell kid slots `73..104`) from `gen_spell_src_dir`
         (e.g. `data/models/minions/board10_gen_v1/nets/g256_stitch`).
-      - New Stage-2 kid slots `104..107` (`PostMoveRepo1`, `PostMoveRepo2`, `PostPortalSwap`,
+      - New Stage-2 kid slots `104..107` (`PostMoveRepo1`, `PostMoveRepo2`, `PortalSwap`,
         `RaiseZombie`) are zero-initialized; `world_spell_enc` channel `1` (`opp_hand`) is zero-initialized.
     """
     import upgrade_to_spells as US

@@ -857,7 +857,7 @@ fn joint_taken_state_key(st: &StepState, ply_dedup: bool) -> Option<u128> {
         Stage::PostCombatBoard => 1u8,
         Stage::EndDurations => 2u8,
         Stage::CardSettlement => 3u8,
-        Stage::PostPortal => 4u8,
+        Stage::Portal => 4u8,
         _ => return None,
     };
     if st.combat_pareto().is_some() || st.pcb_pareto().is_some() {
@@ -1932,7 +1932,7 @@ impl CsNodeKey {
                     Stage::PostCombatBoard
                         | Stage::PostMoves
                         | Stage::Spawns
-                        | Stage::PostPortal
+                        | Stage::Portal
                         | Stage::EndDurations
                         | Stage::CardSettlement
                 ) =>
@@ -2079,14 +2079,14 @@ fn cs_kid_matches_key(
     }
 }
 
-/// Canonical DAG deduplication & ancestor-subset key for `Stage::PostPortal`, `Stage::EndDurations`,
+/// Canonical DAG deduplication & ancestor-subset key for `Stage::Portal`, `Stage::EndDurations`,
 /// `Stage::CardSettlement`, and `Kind::Sink` nodes under `spells_enabled` (`W3` + `M7` + `#1617 M9` + `#1621 M4/M6` + `#1618 M5`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SpellNodeKey {
-    /// Committed `Stage::PostPortal` swaps (`0..=2`), sorted canonical `(min, max)`.
+    /// Committed `Stage::Portal` swaps (`0..=2`), sorted canonical `(min, max)`.
     pub portals: [EnemyDisp; 2],
     pub n_portals: u8,
-    /// `0` while in `Stage::PostPortal`; `1` in `EndDurations`/`CardSettlement`/`Sink`.
+    /// `0` while in `Stage::Portal`; `1` in `EndDurations`/`CardSettlement`/`Sink`.
     pub portal_done: u8,
     pub durs: [DurCast; MAX_DUR_CASTS],
     pub n_durs: u8,
@@ -2228,7 +2228,7 @@ impl SpellNodeKey {
                     is_sink: 1,
                 })
             }
-            Kind::Inner if st.stage == Stage::PostPortal => {
+            Kind::Inner if st.stage == Stage::Portal => {
                 let mut sp = st.spec.spells;
                 sp.canonicalize();
                 let (portals, n_portals) = make_portals(&sp);
@@ -2788,7 +2788,7 @@ fn spell_kid_matches_key(
     desc: &SpellNodeKey,
 ) -> bool {
     match stage {
-        Stage::PostPortal => {
+        Stage::Portal => {
             if !p_sk.is_ancestor_of(desc) {
                 return false;
             }
@@ -3038,7 +3038,7 @@ fn stage_discriminant(stage: Stage) -> u8 {
         Stage::PostMoves => 4,
         Stage::Spawns => 5,
         Stage::PostCombatBoard => 6,
-        Stage::PostPortal => 7,
+        Stage::Portal => 7,
         Stage::EndDurations => 8,
         Stage::CardSettlement => 9,
         Stage::Terminal => 10,
@@ -7907,7 +7907,7 @@ fn stage_code(s: Stage) -> u32 {
         Stage::PostMoves | Stage::Spawns => 2,
         Stage::Terminal
         | Stage::PickNecro
-        | Stage::PostPortal
+        | Stage::Portal
         | Stage::EndDurations
         | Stage::CardSettlement
         | Stage::PostCombatBoard
@@ -9013,7 +9013,7 @@ fn inherit_stage(st: Stage) -> bool {
         Stage::Terminal
         | Stage::PickNecro
         | Stage::CombatSpells
-        | Stage::PostPortal
+        | Stage::Portal
         | Stage::EndDurations
         | Stage::CardSettlement => false,
     }
@@ -11854,7 +11854,7 @@ impl Lattice {
             || nd.stage == Stage::PostCombatBoard
             || nd.stage == Stage::PostMoves
             || nd.stage == Stage::Spawns
-            || nd.stage == Stage::PostPortal
+            || nd.stage == Stage::Portal
             || nd.stage.is_spell_stage()
             || nd.kind == Kind::Sink
         {
@@ -11979,7 +11979,7 @@ impl Lattice {
                 || stage == Stage::PostCombatBoard
                 || stage == Stage::PostMoves
                 || stage == Stage::Spawns
-                || stage == Stage::PostPortal
+                || stage == Stage::Portal
                 || stage.is_spell_stage()
                 || kind == Kind::Sink
                 || is_turn_sink_parts(self.start.stage, self.start.flipped, stage, flipped));
@@ -12029,7 +12029,7 @@ impl Lattice {
                 || stage == Stage::PostCombatBoard
                 || stage == Stage::PostMoves
                 || stage == Stage::Spawns
-                || stage == Stage::PostPortal
+                || stage == Stage::Portal
                 || stage.is_spell_stage()
                 || kind == Kind::Sink
                 || is_turn_sink_parts(self.start.stage, self.start.flipped, stage, flipped));
@@ -12088,7 +12088,7 @@ impl Lattice {
                 || stage == Stage::PostCombatBoard
                 || stage == Stage::PostMoves
                 || stage == Stage::Spawns
-                || stage == Stage::PostPortal
+                || stage == Stage::Portal
                 || stage.is_spell_stage()
                 || kind == Kind::Sink
                 || is_turn_sink_parts(self.start.stage, self.start.flipped, stage, flipped));
@@ -13328,7 +13328,7 @@ impl Lattice {
                 (eid != p && self.nodes[eid as usize].stage == Stage::PostCombatBoard)
                     .then_some(eid)
             }
-            Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
+            Stage::Portal | Stage::EndDurations | Stage::CardSettlement => {
                 let p_sk = self.spell_key_ref(p)?;
                 let (offered, base_hand) = self
                     .start
@@ -14626,7 +14626,7 @@ impl Lattice {
                 };
                 Ok(alive)
             }
-            Stage::PostPortal
+            Stage::Portal
             | Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
@@ -14638,7 +14638,7 @@ impl Lattice {
                     && matches!(
                         stage,
                         Stage::PostCombatBoard
-                            | Stage::PostPortal
+                            | Stage::Portal
                             | Stage::EndDurations
                             | Stage::CardSettlement
                     )
@@ -15194,7 +15194,7 @@ impl Lattice {
             && matches!(
                 n_stage,
                 Stage::PostCombatBoard
-                    | Stage::PostPortal
+                    | Stage::Portal
                     | Stage::EndDurations
                     | Stage::CardSettlement
             )
@@ -16597,7 +16597,7 @@ impl Lattice {
                 };
                 (dead_pcb_core_hash(nd.key.hash64(), nd.cs_id), pk.hash64())
             }
-            Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
+            Stage::Portal | Stage::EndDurations | Stage::CardSettlement => {
                 let Some(sk) = self.spell_key_ref(x) else {
                     return;
                 };
@@ -16631,7 +16631,7 @@ impl Lattice {
             if (stage == Stage::PostCombatBoard && self.pcb_index.is_empty())
                 || (matches!(
                     stage,
-                    Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement
+                    Stage::Portal | Stage::EndDurations | Stage::CardSettlement
                 ) && self.spell_index.is_empty())
             {
                 return Ok(true);
@@ -16692,7 +16692,7 @@ impl Lattice {
                         }
                     }
                 }
-                Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
+                Stage::Portal | Stage::EndDurations | Stage::CardSettlement => {
                     let Some(p_sk) = self.spell_key_ref(n) else {
                         return Ok(true);
                     };
@@ -17863,7 +17863,7 @@ impl Lattice {
                 || node_stage == Stage::PostCombatBoard
                 || node_stage == Stage::PostMoves
                 || node_stage == Stage::Spawns
-                || node_stage == Stage::PostPortal
+                || node_stage == Stage::Portal
                 || node_stage.is_spell_stage()
                 || node_kind == Kind::Sink
                 || is_turn_sink_parts(self.start.stage, self.start.flipped, node_stage, node_flipped))
@@ -19332,7 +19332,7 @@ impl Lattice {
                         b.real_log.len() as u32,
                     )
                 }),
-            Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
+            Stage::Portal | Stage::EndDurations | Stage::CardSettlement => {
                 let bh = Self::board_hash_of(&pn.key, self.pcb_key_ref(p), pn.cs_id);
                 self.spell_touched_by_board
                     .get(&bh)
@@ -19389,7 +19389,7 @@ impl Lattice {
                 .map_or((0, 0, 0), |b| {
                     (b.real_epoch, b.vl_epoch, b.real_log.len() as u32)
                 }),
-            Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
+            Stage::Portal | Stage::EndDurations | Stage::CardSettlement => {
                 let bh = Self::board_hash_of(&pn.key, self.pcb_key_ref(p), pn.cs_id);
                 self.spell_touched_by_board
                     .get(&bh)
@@ -19441,7 +19441,7 @@ impl Lattice {
             Stage::PostCombatBoard => {
                 self.stats_pcb_into_with_vl(p, st, vl_total, vl_kids, pre_zeroed_mask)
             }
-            Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
+            Stage::Portal | Stage::EndDurations | Stage::CardSettlement => {
                 self.stats_spell_into_with_vl(p, st, vl_total, vl_kids, pre_zeroed_mask)
             }
             _ => {
@@ -19742,7 +19742,7 @@ impl Lattice {
             .windows(2)
             .all(|w| (w[0].choice, w[0].cell) < (w[1].choice, w[1].cell)));
         match pn.stage {
-            Stage::PostPortal => {
+            Stage::Portal => {
                 if x_sk.portal_done != 0 && x_sk.portals_slice() == p_sk.portals_slice() {
                     if let Ok(i) = pn
                         .kids
@@ -20135,7 +20135,7 @@ impl Lattice {
                     }
                 }
             }
-            Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
+            Stage::Portal | Stage::EndDurations | Stage::CardSettlement => {
                 let p_sk_id = self.spell_key_id_of(p);
                 if p_sk_id == NONE {
                     return;
@@ -20643,7 +20643,7 @@ impl Lattice {
                             .cs_touched_by_core
                             .get(&pn.key.prefix(self.n_fm).hash64())
                             .is_some_and(|b| delta_len <= b.nodes.len()),
-                        Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
+                        Stage::Portal | Stage::EndDurations | Stage::CardSettlement => {
                             let bh =
                                 Self::board_hash_of(&pn.key, self.pcb_key_ref(p), pn.cs_id);
                             self.spell_touched_by_board
@@ -20704,7 +20704,7 @@ impl Lattice {
                                     prev_pos as usize,
                                     cur_log_len as usize,
                                 ),
-                                Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
+                                Stage::Portal | Stage::EndDurations | Stage::CardSettlement => {
                                     self.apply_spell_real_log_into(
                                         p,
                                         acc,
@@ -24355,7 +24355,7 @@ impl Lattice {
             Stage::Spawns if !self.use_pcb => 4,
             Stage::Spawns
             | Stage::PostMoves
-            | Stage::PostPortal
+            | Stage::Portal
             | Stage::Terminal
             | Stage::PickNecro
             | Stage::PostCombatBoard
@@ -24951,7 +24951,7 @@ impl Lattice {
                 Ok(QuickStep::Kid(k))
             }
             Stage::PostMoves
-            | Stage::PostPortal
+            | Stage::Portal
             | Stage::PostCombatBoard
             | Stage::CombatSpells
             | Stage::EndDurations
@@ -26294,14 +26294,14 @@ impl Lattice {
                 | Stage::Terminal
                 | Stage::PickNecro
                 | Stage::CombatSpells
-                | Stage::PostPortal
+                | Stage::Portal
                 | Stage::EndDurations
                 | Stage::CardSettlement
         ) {
             FEV.with(|c| c.set(4));
             if self.take_mode
                 && !self.taken_joint_states.is_empty()
-                && matches!(stage, Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement)
+                && matches!(stage, Stage::Portal | Stage::EndDurations | Stage::CardSettlement)
             {
                 self.ensure_state(n);
                 if let Some(jk) =
@@ -26315,13 +26315,13 @@ impl Lattice {
                 }
             }
             // Prefer any live stage-exit `DONE` choice immediately on spell joint stages
-            // (`CombatSpells`, `PostPortal`, `EndDurations`, `CardSettlement` except `S1_WELL`) so
+            // (`CombatSpells`, `Portal`, `EndDurations`, `CardSettlement` except `S1_WELL`) so
             // follow mode exits cleanly in 1 step (0 backtracks, 0 follow give-ups), falling
             // through to `select` only if `DONE` is already dead/taken. At `S1_WELL` (2 kids:
             // `UseManaWell` vs `SkipManaWell`, 0 dead-end risk), let PUCT `select` choose freely.
             let done_choice = match stage {
                 Stage::CombatSpells => Some(CS_DONE_CHOICE),
-                Stage::PostPortal => Some(PORTAL_DONE_CHOICE),
+                Stage::Portal => Some(PORTAL_DONE_CHOICE),
                 Stage::EndDurations => Some(END_DUR_DONE_CHOICE),
                 Stage::CardSettlement => {
                     let is_s1_well = self.nodes[n as usize]
@@ -29331,7 +29331,7 @@ impl Lattice {
                                     }
                                 }
                             }
-                            Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
+                            Stage::Portal | Stage::EndDurations | Stage::CardSettlement => {
                                 if let Some(p_sk) = self.spell_key_ref(n) {
                                     let offered = if node.stage == Stage::CardSettlement {
                                         self.spell_node_offered(n)
@@ -33802,7 +33802,7 @@ impl Lattice {
                     Stage::Moves
                     | Stage::PostMoves
                     | Stage::CombatSpells
-                    | Stage::PostPortal
+                    | Stage::Portal
                     | Stage::EndDurations => p.min_moves,
                     Stage::Spawns | Stage::PostCombatBoard => p.min_spawns,
                     Stage::Terminal => 0,
@@ -33817,7 +33817,7 @@ impl Lattice {
                     Stage::Moves
                     | Stage::PostMoves
                     | Stage::CombatSpells
-                    | Stage::PostPortal
+                    | Stage::Portal
                     | Stage::EndDurations => p.cap_moves,
                     Stage::Spawns | Stage::PostCombatBoard => p.cap_spawns,
                     Stage::Terminal => 0,
@@ -35723,7 +35723,7 @@ fn prep_compute_inner(
             }
             wits.push(Vec::new());
         }
-        Stage::PostPortal
+        Stage::Portal
         | Stage::EndDurations
         | Stage::CardSettlement
         | Stage::PostCombatBoard
@@ -46192,7 +46192,7 @@ mod spells_wave3456_lattice_tests {
                     Stage::PostCombatBoard
                         | Stage::PostMoves
                         | Stage::Spawns
-                        | Stage::PostPortal
+                        | Stage::Portal
                         | Stage::EndDurations
                 ) && nd_expanded
                 {
@@ -46323,7 +46323,7 @@ mod spells_wave3456_lattice_tests {
                     if nd.expanded {
                         match nd.stage {
                             Stage::CombatSpells => saw_cs += 1,
-                            Stage::PostCombatBoard | Stage::PostMoves | Stage::PostPortal => {
+                            Stage::PostCombatBoard | Stage::PostMoves | Stage::Portal => {
                                 saw_pcb += 1
                             }
                             Stage::EndDurations => saw_ed += 1,
@@ -52813,7 +52813,7 @@ mod wave19_gpu_opt_tests {
                                 _ => false,
                             }
                         }
-                        Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement => {
+                        Stage::Portal | Stage::EndDurations | Stage::CardSettlement => {
                             match (lat.spell_key_ref(p), lat.spell_key_ref(x)) {
                                 (Some(p_sk), Some(x_sk)) => spell_kid_matches_key(
                                     pn.stage, p_sk, kid.choice, kid.cell, offered, x_sk,
@@ -56856,7 +56856,7 @@ mod wave28_lattice_stats_tests {
                         let stg = nd.stage;
                         let si = match stg {
                             Stage::CombatSpells => 0,
-                            Stage::PostCombatBoard | Stage::PostPortal => 1,
+                            Stage::PostCombatBoard | Stage::Portal => 1,
                             Stage::EndDurations => 2,
                             Stage::CardSettlement => 3,
                             _ => unreachable!(),

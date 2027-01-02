@@ -156,11 +156,11 @@ pub const LV_SLOTS_SPELLS_K104: usize = NET_SLOTS_ARB_K104;
 pub const POST_MOVE_REPO1_SLOT: usize = 104;
 /// PostMoves 2+-Cat-3a (`Reposition` chain) board-wide move output slot (`105`).
 pub const POST_MOVE_REPO2_SLOT: usize = 105;
-/// PostPortal (`Portal` swap `src <-> dst`) board-wide output slot (`106`).
-pub const POST_PORTAL_SWAP_SLOT: usize = 106;
+/// Portal (`Portal` swap `src <-> dst`) board-wide output slot (`106`).
+pub const PORTAL_SWAP_SLOT: usize = 106;
 /// Spawns free `$0` `RaiseZombie` output slot (`107`).
 pub const SPAWN_RAISE_ZOMBIE_SLOT: usize = 107;
-/// Full-46 + PostMoves/PostPortal/RaiseZombie arbitrary-roster output slots (`k108`).
+/// Full-46 + PostMoves/Portal/RaiseZombie arbitrary-roster output slots (`k108`).
 pub const NET_SLOTS_ARB_K108: usize = 108;
 /// Current maximum arbitrary-roster (`arb24`) output slots per cell (`k104` default compat).
 pub const NET_SLOTS_ARB: usize = NET_SLOTS_ARB_K104;
@@ -233,11 +233,11 @@ pub fn net_slot_for(lv_slots: usize, stage: Stage, choice: u8) -> u8 {
             MOVE_OFF as u8
         };
     }
-    if stage == Stage::PostPortal {
+    if stage == Stage::Portal {
         return if choice == PORTAL_DONE_CHOICE {
             END_DUR_DONE_SLOT as u8
         } else if lv_slots >= NET_SLOTS_ARB_K108 {
-            POST_PORTAL_SWAP_SLOT as u8
+            PORTAL_SWAP_SLOT as u8
         } else {
             END_DUR_DONE_SLOT as u8
         };
@@ -277,7 +277,7 @@ pub fn net_slot_for(lv_slots: usize, stage: Stage, choice: u8) -> u8 {
         Stage::PickNecro => PICK_NECRO_OFF,
         Stage::EndDurations => END_DUR_DONE_SLOT,
         Stage::CardSettlement => SETTLE_USE_MANA_WELL_SLOT,
-        Stage::PostCombatBoard | Stage::CombatSpells | Stage::PostMoves | Stage::PostPortal => {
+        Stage::PostCombatBoard | Stage::CombatSpells | Stage::PostMoves | Stage::Portal => {
             unreachable!()
         }
     };
@@ -328,11 +328,11 @@ pub fn kid_slot_src_dst(lv_slots: usize, node: &StepState, cell: u8, choice: u8)
             };
             (slot, cell, dst)
         }
-        Stage::PostPortal => {
+        Stage::Portal => {
             if choice == PORTAL_DONE_CHOICE {
                 (END_DUR_DONE_SLOT as u8, g_cell, 0)
             } else {
-                let slot = net_slot_for(lv_slots, Stage::PostPortal, choice);
+                let slot = net_slot_for(lv_slots, Stage::Portal, choice);
                 (slot, cell, choice)
             }
         }
@@ -409,7 +409,7 @@ fn decided_of(s: &StepState) -> Decided<'_> {
         ),
         Stage::PostCombatBoard
         | Stage::PostMoves
-        | Stage::PostPortal
+        | Stage::Portal
         | Stage::EndDurations
         | Stage::CardSettlement => (
             s.base.side_bb(1),
@@ -1805,7 +1805,7 @@ fn arb_stage_scalars(s: &StepState, sc: &mut [f32; N_GLOBAL_SCALARS]) {
     sc[10] = f32::from(u8::from(
         s.stage == Stage::Spawns
             || s.stage == Stage::PostCombatBoard
-            || s.stage == Stage::PostPortal,
+            || s.stage == Stage::Portal,
     ));
     sc[11] = if s.stage == Stage::Spawns {
         s.spawn_cells.len().saturating_sub(s.idx) as f32 / 10.0
@@ -1996,7 +1996,7 @@ fn apply_net_enemy_disps(
     }
 }
 
-/// Project a `pcb_mode == 2` (`PostMoves -> Spawns -> PostPortal`) declaration from `(base, d)`:
+/// Project a `pcb_mode == 2` (`PostMoves -> Spawns -> Portal`) declaration from `(base, d)`:
 /// replays `spec.moves`, `spec.spells.cat3_moves` (incl. `POST_MOVE_EXILE_DST`), `spec.spawns`
 /// (treating `spec.spells.raise_zombies_slice()` as free `$0`), `spec.spells.portals_slice()`,
 /// and `spec.spells.disps_slice()` into `nfinal`, `nflags`, `money`, `reinf`, and board summaries.
@@ -2319,7 +2319,7 @@ fn arb_post_moves_decided_and_scalars(
     arb_stage_scalars(s, sc);
 }
 
-/// Live post-`PostMoves` (`Stage::Spawns | PostPortal | EndDurations | CardSettlement` under
+/// Live post-`PostMoves` (`Stage::Spawns | Portal | EndDurations | CardSettlement` under
 /// `pcb_mode == 2`) `nfinal` & `nflags` builder reading final friendly placements directly from
 /// live `p = s.post()` (which already reflects combat moves, `cat3_moves`, spawns, and portals).
 fn arb_post_cat3_live_decided_arrays(
@@ -3366,7 +3366,7 @@ pub(crate) fn arb_node_inputs_with_base(s: &StepState, pre: &ArbBasePrecomp) -> 
     if let (
         Stage::Spawns
         | Stage::PostMoves
-        | Stage::PostPortal
+        | Stage::Portal
         | Stage::PostCombatBoard
         | Stage::CombatSpells
         | Stage::EndDurations
@@ -3392,7 +3392,7 @@ pub(crate) fn arb_node_inputs_with_base(s: &StepState, pre: &ArbBasePrecomp) -> 
         } else if s.spec.spells.pcb_mode == 2
             && matches!(
                 s.stage,
-                Stage::Spawns | Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement
+                Stage::Spawns | Stage::Portal | Stage::EndDurations | Stage::CardSettlement
             )
         {
             arb_post_cat3_live_decided_arrays(s, p, &d, &mut nfinal, &mut nflags);
@@ -3479,7 +3479,7 @@ pub fn arb_node_inputs(s: &StepState) -> ArbNodeInputs {
     if let (
         Stage::Spawns
         | Stage::PostMoves
-        | Stage::PostPortal
+        | Stage::Portal
         | Stage::PostCombatBoard
         | Stage::CombatSpells
         | Stage::EndDurations
@@ -3505,7 +3505,7 @@ pub fn arb_node_inputs(s: &StepState) -> ArbNodeInputs {
         } else if s.spec.spells.pcb_mode == 2
             && matches!(
                 s.stage,
-                Stage::Spawns | Stage::PostPortal | Stage::EndDurations | Stage::CardSettlement
+                Stage::Spawns | Stage::Portal | Stage::EndDurations | Stage::CardSettlement
             )
         {
             arb_post_cat3_live_decided_arrays(s, p, &d, &mut nfinal, &mut nflags);
@@ -6160,9 +6160,9 @@ mod exile_tests {
                     st = st.lattice_child_at(Some(c), ch, w);
                 }
                 assert!(placed, "must visit spawn hex (0,1)");
-                while st.stage == Stage::PostPortal {
+                while st.stage == Stage::Portal {
                     let opts = st.spell_options();
-                    let &(ch, cell) = opts.first().expect("post_portal opt");
+                    let &(ch, cell) = opts.first().expect("portal opt");
                     st = st.spell_child(ch, cell);
                 }
                 if st.stage == Stage::EndDurations {
@@ -6679,7 +6679,7 @@ mod stage2_kpack_v2_tests {
         net_slot_for, pack_k_pack_v2, precompute_arb_base, END_DUR_DONE_SLOT, END_DUR_DRAIN_SLOT,
         EXILE_SLOT_ARB, MOVE_OFF, NET_SLOTS_ARB_K104, NET_SLOTS_ARB_K108, NFLAG_DECIDED,
         NFLAG_SPAWNED, PICK_NECRO_OFF, POST_MOVE_REPO1_SLOT, POST_MOVE_REPO2_SLOT,
-        POST_PORTAL_SWAP_SLOT, SETTLE_ALT_CARD_SLOT, SETTLE_DISCARD_SPELL_SLOT,
+        PORTAL_SWAP_SLOT, SETTLE_ALT_CARD_SLOT, SETTLE_DISCARD_SPELL_SLOT,
         SETTLE_PICK_OFFER_SLOT, SETTLE_SKIP_MANA_WELL_SLOT, SETTLE_USE_MANA_WELL_SLOT, SPAWN_OFF,
         SPAWN_RAISE_ZOMBIE_SLOT,
     };
@@ -6843,15 +6843,15 @@ mod stage2_kpack_v2_tests {
             (MOVE_OFF as u8, c_orig, c_far)
         );
 
-        // 7. PostPortal: Done -> (75, g_cell, 0); swap (c1, c2) -> (106, c1, c2)
-        node.stage = Stage::PostPortal;
+        // 7. Portal: Done -> (75, g_cell, 0); swap (c1, c2) -> (106, c1, c2)
+        node.stage = Stage::Portal;
         assert_eq!(
             kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, 0, PORTAL_DONE_CHOICE),
             (END_DUR_DONE_SLOT as u8, g_cell, 0)
         );
         assert_eq!(
             kid_slot_src_dst(NET_SLOTS_ARB_K108, &node, c_orig, c_far),
-            (POST_PORTAL_SWAP_SLOT as u8, c_orig, c_far)
+            (PORTAL_SWAP_SLOT as u8, c_orig, c_far)
         );
 
         // 8. EndDurations & CardSettlement & PickNecro
@@ -6961,7 +6961,7 @@ mod stage2_kpack_v2_tests {
             (0usize, 0u8, 0u8, 0u8),
             (1, POST_MOVE_REPO1_SLOT as u8, c_orig, c_far),
             (17, POST_MOVE_REPO2_SLOT as u8, c_orig, c_far),
-            (511, POST_PORTAL_SWAP_SLOT as u8, c_orig, c_far),
+            (511, PORTAL_SWAP_SLOT as u8, c_orig, c_far),
             (1023, END_DUR_DONE_SLOT as u8, g_cell, 0),
             (1023, SPAWN_RAISE_ZOMBIE_SLOT as u8, (NUM_CELLS - 1) as u8, (NUM_CELLS - 1) as u8),
         ];
@@ -6985,7 +6985,7 @@ mod stage2_kpack_v2_tests {
         // 1. Friendly Skeleton moves in combat to kill an adjacent enemy Ghost (combat_dst != orig).
         // 2. Friendly Zombie moves via `Reposition` (`cat3_moves`) in `Stage::PostMoves`.
         // 3. Free `$0` `RaiseZombie` spawn in `Stage::Spawns` (`money[0]` and `reinf[0][0]` unchanged).
-        // 4. `Portal` swaps two friendly non-Necro units in `Stage::PostPortal`.
+        // 4. `Portal` swaps two friendly non-Necro units in `Stage::Portal`.
         // 5. `Shield` in `Stage::EndDurations` targets the post-portal swapped unit (`ndur` populated).
         // Verify live `arb_node_inputs` at every stage AND bit-exact `decl_state == arb_decl_inputs`!
         let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
@@ -7158,9 +7158,9 @@ mod stage2_kpack_v2_tests {
             st = st.child(ch);
         }
         assert_ne!(rz_cell, NO_CELL, "must cast free RaiseZombie in Stage::Spawns");
-        assert_eq!(st.stage, Stage::PostPortal, "must reach Stage::PostPortal");
+        assert_eq!(st.stage, Stage::Portal, "must reach Stage::Portal");
 
-        // 5. PostPortal: swap Skeleton (`sk_scs`) and Repositioned Zombie (`z_dst`), then DONE.
+        // 5. Portal: swap Skeleton (`sk_scs`) and Repositioned Zombie (`z_dst`), then DONE.
         let p_opts = st.spell_options();
         let (p_ch, p_cell) = p_opts
             .iter()
@@ -7171,7 +7171,7 @@ mod stage2_kpack_v2_tests {
             })
             .expect("expected Portal swap between Skeleton and Repositioned Zombie");
         st = st.spell_child(p_ch, p_cell);
-        if st.stage == Stage::PostPortal {
+        if st.stage == Stage::Portal {
             st = st.spell_child(PORTAL_DONE_CHOICE, 0);
         }
         assert_eq!(st.stage, Stage::EndDurations, "must reach Stage::EndDurations");

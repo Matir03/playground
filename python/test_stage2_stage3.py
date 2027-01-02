@@ -9,10 +9,10 @@ Strictly CPU-only (`CUDA_VISIBLE_DEVICES=""`). Verifies:
       on slots `0..old_k-1` and zero-init on new slots `104..107`.
   (c) `Tier2ExportArbCompact` AND `SplitGlobalTier2Export` with `k_pack_v2=True` ONNX export match
       PyTorch (`max_abs_err < 1e-4`, `onnx.checker`, `uint8_init == 0`) on board-wide `(src, dst)` moves
-      (dist 5+ slots 104/105, `PostPortal` swap slot 106, global cell `src=100`, `RaiseZombie` slot 107,
+      (dist 5+ slots 104/105, `Portal` swap slot 106, global cell `src=100`, `RaiseZombie` slot 107,
       `Exile` slot 66, regular `Moves`, `Spawns`, `EndDurations`, `CardSettlement`, `CombatSpells`),
       plus T2 training (`losses_arb` & `_split_global_losses_arb`) with `MLTK` v2 explicit `dst` and
-      exact `Stage::PostMoves` (per-cell) vs `Stage::PostPortal` (joint) softmax grouping.
+      exact `Stage::PostMoves` (per-cell) vs `Stage::Portal` (joint) softmax grouping.
   (d) `tier1_world_head.onnx` (both `Tier1WorldHeadExportArbFolded` and `SplitGlobalTier1WorldHeadExport`)
       and monolithic `tier1.onnx` (`Tier1ExportArbFolded`) with `world_rspell_channels=5` ONNX export match
       PyTorch (`max_abs_err < 1e-4`), while `tier2.onnx` (`nspell: [B, 4, 46]`) and `gen_core.onnx`
@@ -286,10 +286,10 @@ class TestStage2Stage3(unittest.TestCase):
             (0, L.LV_POST_MOVE_REPO1_SLOT, 0, 99),
             (0, L.LV_POST_MOVE_REPO2_SLOT, 9, 90),
             (1, L.LV_POST_MOVE_REPO1_SLOT, 12, 87),
-            # Board-wide PostPortal swap (slot 106, src=3 <-> dst=96)
-            (1, L.LV_POST_PORTAL_SWAP_SLOT, 3, 96),
-            (2, L.LV_POST_PORTAL_SWAP_SLOT, 99, 0),
-            # PostPortal / EndDurations DONE (slot 75, global virtual cell src=100, dst=0)
+            # Board-wide Portal swap (slot 106, src=3 <-> dst=96)
+            (1, L.LV_PORTAL_SWAP_SLOT, 3, 96),
+            (2, L.LV_PORTAL_SWAP_SLOT, 99, 0),
+            # Portal / EndDurations DONE (slot 75, global virtual cell src=100, dst=0)
             (2, L.LV_END_DUR_DONE_SLOT, L.CELLS, 0),
             # RaiseZombie free spawn (slot 107, spatial src=55, dst=55)
             (0, L.LV_SPAWN_RAISE_ZOMBIE_SLOT, 55, 55),
@@ -447,7 +447,7 @@ class TestStage2Stage3(unittest.TestCase):
             # Verify that changing dst on board-wide slot 104 / 106 genuinely changes the score via MoveGather!
             k_pack_alt = L.pack_arb_compact_kids_v2(
                 np.array([0, 1], dtype=np.int64),
-                np.array([L.LV_POST_MOVE_REPO1_SLOT, L.LV_POST_PORTAL_SWAP_SLOT], dtype=np.int64),
+                np.array([L.LV_POST_MOVE_REPO1_SLOT, L.LV_PORTAL_SWAP_SLOT], dtype=np.int64),
                 np.array([0, 3], dtype=np.int64),
                 np.array([50, 50], dtype=np.int64),  # different dsts!
             )
@@ -522,7 +522,7 @@ class TestStage2Stage3(unittest.TestCase):
             self.assertLess(float(np.abs(sg_v2_ort - sg_v2_pt.numpy()).max()), 1e-4)
             self.assertLess(float(np.abs(sg_klv_ort - sg_klv_pt.numpy()).max()), 1e-4)
 
-        # Verify T2 training forward/backward with MLTK v2 (PostMoves=8 per-cell, PostPortal=9 joint + MoveGather grad)
+        # Verify T2 training forward/backward with MLTK v2 (PostMoves=8 per-cell, Portal=9 joint + MoveGather grad)
         t0.train()
         trunk.train()
         t2.train()
@@ -534,7 +534,7 @@ class TestStage2Stage3(unittest.TestCase):
         recs[0]["sink"] = 1
         recs[0]["kids"] = 3
         recs[0]["q"] = 0.6
-        recs[1]["stage"] = 9  # PostPortal (joint!)
+        recs[1]["stage"] = 9  # Portal (joint!)
         recs[1]["sink"] = 1
         recs[1]["kids"] = 2
         recs[1]["q"] = 0.4
@@ -543,9 +543,9 @@ class TestStage2Stage3(unittest.TestCase):
         kids_v2[0] = (5, L.LV_POST_MOVE_REPO1_SLOT, 95, 0, 0, 0, 0, 0, 10.0, 0.7)
         kids_v2[1] = (5, L.LV_POST_MOVE_REPO2_SLOT, 88, 0, 0, 0, 0, 0, 4.0, 0.5)
         kids_v2[2] = (10, L.LV_POST_MOVE_REPO1_SLOT, 70, 0, 0, 0, 0, 0, 8.0, 0.6)
-        # Rec 1 (PostPortal): DONE at src=100 + swap (src=3, dst=96)
+        # Rec 1 (Portal): DONE at src=100 + swap (src=3, dst=96)
         kids_v2[3] = (L.CELLS, L.LV_END_DUR_DONE_SLOT, 0, 0, 0, 0, 0, 0, 6.0, 0.4)
-        kids_v2[4] = (3, L.LV_POST_PORTAL_SWAP_SLOT, 96, 0, 0, 0, 0, 0, 12.0, 0.65)
+        kids_v2[4] = (3, L.LV_PORTAL_SWAP_SLOT, 96, 0, 0, 0, 0, 0, 12.0, 0.65)
         rids = bank.map_records(pair_ids, recs["roster_idx"], recs["side"])
         ds = L.ArbT2Set(recs, kids_v2, rids, bank, "cpu", lv_slots=108)
         self.assertTrue(ds.has_kdst)
@@ -554,7 +554,7 @@ class TestStage2Stage3(unittest.TestCase):
         self.assertIsNotNone(t2.move_gather.q.weight.grad)
         self.assertGreater(float(t2.move_gather.q.weight.grad.abs().sum().item()), 0.0)
         self.assertGreater(float(t2.move_gather.k.weight.grad.abs().sum().item()), 0.0)
-        # Verify PostMoves(8) is NOT joint and PostPortal(9) IS joint
+        # Verify PostMoves(8) is NOT joint and Portal(9) IS joint
         st_chk = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], dtype=torch.uint8)
         self.assertEqual(
             L.is_joint_stage_tensor(st_chk).tolist(),
@@ -850,12 +850,12 @@ class TestStage2Stage3(unittest.TestCase):
             L.write_mlrs(p_k1[:-4] + ".rosters", mlrs)
 
             r_v2 = np.zeros(1, dtype=L.MLA2_DTYPE_S50)
-            r_v2[0]["stage"] = 9  # PostPortal
+            r_v2[0]["stage"] = 9  # Portal
             r_v2[0]["sink"] = 1
             r_v2[0]["kids"] = 2
             k_v2 = np.zeros(2, dtype=L.KID_V2_DTYPE)
             k_v2[0] = (L.CELLS, L.LV_END_DUR_DONE_SLOT, 0, 2, 7, 0, 0, 0, 12.0, 0.45)
-            k_v2[1] = (3, L.LV_POST_PORTAL_SWAP_SLOT, 96, 3, 7, 0, 0, 0, 20.0, 0.72)
+            k_v2[1] = (3, L.LV_PORTAL_SWAP_SLOT, 96, 3, 7, 0, 0, 0, 20.0, 0.72)
             p_k2 = os.path.join(td, "t2", "chunk_0001.bin")
             L.write_mla2(p_k2, r_v2, k_v2)
             L.write_mlrs(p_k2[:-4] + ".rosters", mlrs)

@@ -13373,7 +13373,7 @@ pub fn fixes_of(s: &StepState) -> Vec<Fix> {
         Stage::Moves => (s.enemies.len(), s.idx),
         Stage::Spawns
         | Stage::PostMoves
-        | Stage::PostPortal
+        | Stage::Portal
         | Stage::Terminal
         | Stage::EndDurations
         | Stage::CardSettlement
@@ -26590,16 +26590,16 @@ mod w37_t1_sat_tests {
     use crate::bitboard::{bit, cells, has};
     use crate::direct_spell_dp::clear_direct_dp_memo;
     #[cfg(feature = "board10")]
-    use crate::game::{Minions, MinionsMove, ATTACKED};
-    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::game::{Minions, ATTACKED};
+    use crate::game::{encode_cell, MinionsMove, MinionsState, PHASE_ATTACK};
     #[cfg(feature = "board10")]
     use crate::latgen::{load_carryover, CarryoverMeta};
     #[cfg(feature = "board10")]
     use crate::map::{cell_name, dist, parse_cell};
     use crate::map::{idx, NO_CELL, NUM_CELLS};
-    #[cfg(feature = "board10")]
-    use crate::spells::compat_offer_pick_idx;
-    use crate::spells::{CombatSpellPlan, SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::spells::{
+        compat_offer_pick_idx, CombatSpellPlan, SpellId, SpellState, FULL_46_SPELL_MASK,
+    };
     use crate::steps::{Stage, StepState, CS_DISP_BASE_CHOICE};
     use crate::terrain_solve::TerrainSolveGuard;
     #[cfg(feature = "board10")]

@@ -3,7 +3,7 @@
 //!
 //!   `Stage::PostMoves` (per-unit arbitrary-order non-combat moves, board-wide `dst in 0..100`)
 //!     -> `Stage::Spawns` (per-hex arbitrary-order spawns + Cat-3b + `RaiseZombie` + `Repo`-shift)
-//!     -> `Stage::PostPortal` (optional tiny joint stage ONLY when `Portal` is held)
+//!     -> `Stage::Portal` (optional tiny joint stage ONLY when `Portal` is held)
 //!     -> `Stage::EndDurations` -> `Stage::CardSettlement`
 //!
 //! Replaces unordered `Stage::PostCombatBoard` (eliminating `k!` permutation explosion and
@@ -38,7 +38,7 @@ pub const SPAWN_RAISE_ZOMBIE_CHOICE: u8 = 26;
 /// are board hexes; `MOVE_EXILE == 37` collides with hex cell `37 = (7, 3)` on 10x10!).
 pub const POST_MOVE_EXILE_DST: u8 = 254;
 
-/// Done sentinel choice in `Stage::PostPortal`.
+/// Done sentinel choice in `Stage::Portal`.
 pub const PORTAL_DONE_CHOICE: u8 = 255;
 
 /// Map a Cat-3 [`SpellId`] to its index `0..7` in `pcb_cards` / `PostCat3State` arrays.
@@ -112,7 +112,7 @@ pub struct PostSpawnCommit {
     pub mode: SpawnMode,
 }
 
-/// Lightweight per-turn state carried cleanly across `Stage::PostMoves -> Spawns -> PostPortal`.
+/// Lightweight per-turn state carried cleanly across `Stage::PostMoves -> Spawns -> Portal`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostCat3State {
     /// Post-combat `PHASE_ATTACK` state at entry to `Stage::PostMoves`.
@@ -128,7 +128,7 @@ pub struct PostCat3State {
     /// Offer slots holding a Cat-3 spell (`slot_idx -> cat3_idx`).
     pub offer_cat3: [u8; MAX_OFFER],
     pub n_offer_slots: u8,
-    /// Cards spent so far across `PostMoves`, `Spawns`, `PostPortal`.
+    /// Cards spent so far across `PostMoves`, `Spawns`, `Portal`.
     pub spent_cards: [u8; NUM_CAT3],
     /// Maximum total Cat-3 cards spendable under turn `Phi` budget (including optional `ManaWell`).
     pub max_phi: u8,
@@ -144,7 +144,7 @@ pub struct PostCat3State {
     pub spawn_granted_bb: Bb,
     /// Committed `Stage::Spawns` entries.
     pub spawns: Vec<PostSpawnCommit>,
-    /// Committed `Stage::PostPortal` swaps `(c1, c2)`.
+    /// Committed `Stage::Portal` swaps `(c1, c2)`.
     pub portals: Vec<(u8, u8)>,
     /// Total gold spent on paid spawns so far.
     pub money_spent: u16,
@@ -1011,7 +1011,7 @@ impl PostCat3State {
         true
     }
 
-    /// True iff `Stage::PostPortal` has at least one legal `Portal` swap available.
+    /// True iff `Stage::Portal` has at least one legal `Portal` swap available.
     pub fn has_portal_options(&self, post: &MinionsState, offer_alive: u32) -> bool {
         if self.portals.len() >= MAX_PORTALS
             || self.rem_phi() == 0
@@ -1046,7 +1046,7 @@ impl PostCat3State {
         false
     }
 
-    /// Legal `(choice, cell)` options for `Stage::PostPortal`:
+    /// Legal `(choice, cell)` options for `Stage::Portal`:
     /// `(PORTAL_DONE_CHOICE, 0)` plus `(c2, c1)` for every legal swap pair `c1 < c2`.
     pub fn portal_options(&self, post: &MinionsState, offer_alive: u32) -> Vec<(u8, u8)> {
         let mut out = Vec::new();
@@ -1649,7 +1649,7 @@ fn try_realize_one_cat3_move(s: &mut MinionsState, c: PostMoveCommit) -> Option<
     }
 }
 
-/// Deterministic replay of `Stage::PostMoves -> Stage::Spawns -> Stage::PostPortal` from
+/// Deterministic replay of `Stage::PostMoves -> Stage::Spawns -> Stage::Portal` from
 /// `(s_cs, spec)` (`pcb_mode == 2`), emitting 100%-legal `MinionsMove` actions verified
 /// against `Minions::is_legal` + `Minions::apply` on the real board.
 pub fn realize_post_cat3_from_spec(
@@ -2671,7 +2671,7 @@ mod tests {
         assert_eq!(p3.spent_cards[CAT3_RAISE], 1);
         assert_eq!(post.piece_at(rz_hex), Some((0, Unit::ZOMBIE)));
 
-        // PostPortal: swap freshly spawned Skeleton at far_hex with ready_z!
+        // Portal: swap freshly spawned Skeleton at far_hex with ready_z!
         assert!(p3.has_portal_options(&post, oa));
         let port_opts = p3.portal_options(&post, oa);
         assert!(
@@ -2854,7 +2854,7 @@ mod tests {
         ];
         let mut saw_post_moves = 0usize;
         let mut saw_spawns = 0usize;
-        let mut saw_post_portal = 0usize;
+        let mut saw_portal = 0usize;
         let mut saw_cat3_move = 0usize;
         let mut saw_dist4_cat3_move = 0usize;
         let mut saw_retreat = 0usize;
@@ -3168,7 +3168,7 @@ mod tests {
                 match nd.stage {
                     Stage::PostMoves => saw_post_moves += 1,
                     Stage::Spawns => saw_spawns += 1,
-                    Stage::PostPortal => saw_post_portal += 1,
+                    Stage::Portal => saw_portal += 1,
                     _ => {}
                 }
             }
@@ -3180,7 +3180,7 @@ mod tests {
         assert!(total_sinks >= 1500, "expected >= 1500 sinks, got {total_sinks}");
         assert!(saw_post_moves > 0, "must visit Stage::PostMoves");
         assert!(saw_spawns > 0, "must visit Stage::Spawns");
-        assert!(saw_post_portal > 0, "must visit Stage::PostPortal");
+        assert!(saw_portal > 0, "must visit Stage::Portal");
         assert!(saw_cat3_move > 0, "must realize Cat-3a Reposition/Retreat moves");
         assert!(saw_dist4_cat3_move > 0, "must realize multi-Reposition dist>=4 moves");
         assert!(saw_retreat > 0, "must realize Retreat moves");

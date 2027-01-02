@@ -153,7 +153,7 @@ pub enum Stage {
     /// Spell Era Wave 2+ per-unit arbitrary-order non-combat moves (normal + `Reposition`/`Retreat`).
     PostMoves,
     /// Spell Era Wave 2+ optional post-spawn `Portal` swap stage (entered ONLY when `Portal` is held).
-    PostPortal,
+    Portal,
 }
 
 impl Stage {
@@ -165,21 +165,21 @@ impl Stage {
     }
 
     /// True for all single-variable joint stages (`PostCombatBoard`, `CombatSpells`,
-    /// `PostPortal`, `EndDurations`, `CardSettlement`), all keyed by `(choice, cell)` with `var = 0`.
+    /// `Portal`, `EndDurations`, `CardSettlement`), all keyed by `(choice, cell)` with `var = 0`.
     #[inline]
     pub const fn is_joint_stage(self) -> bool {
         matches!(
             self,
             Stage::PostCombatBoard
                 | Stage::CombatSpells
-                | Stage::PostPortal
+                | Stage::Portal
                 | Stage::EndDurations
                 | Stage::CardSettlement
         )
     }
 }
 
-/// True iff Wave 2–6 post-combat uses the fresh per-variable `PostMoves -> Spawns -> PostPortal`
+/// True iff Wave 2–6 post-combat uses the fresh per-variable `PostMoves -> Spawns -> Portal`
 /// pipeline (default `true`; set `MINIONS_LEGACY_PCB=1` to force legacy unordered `PostCombatBoard`).
 #[inline]
 pub fn use_post_cat3_pipeline() -> bool {
@@ -4810,7 +4810,7 @@ impl StepState {
                         }
                     }
                 }
-                Stage::PostPortal => {
+                Stage::Portal => {
                     let has_p = self
                         .post()
                         .zip(self.post_cat3())
@@ -5219,7 +5219,7 @@ impl StepState {
         self.spec.moves[ctx.necro_orig as usize]
     }
 
-    /// Borrow the active [`PostCat3State`] during `Stage::PostMoves -> Spawns -> PostPortal`.
+    /// Borrow the active [`PostCat3State`] during `Stage::PostMoves -> Spawns -> Portal`.
     #[inline]
     pub(crate) fn post_cat3(&self) -> Option<&PostCat3State> {
         self.pc.as_deref().and_then(|pc| pc.post_cat3.as_deref())
@@ -5291,7 +5291,7 @@ impl StepState {
     }
 
     /// Complete `Stage::PostMoves`, realizing all non-combat moves + `Reposition`/`Retreat`
-    /// onto `s_cs` and transitioning to `Stage::Spawns` (or `PostPortal` / `EndDurations`).
+    /// onto `s_cs` and transitioning to `Stage::Spawns` (or `Portal` / `EndDurations`).
     fn finish_post_moves(&mut self, _lazy_next: bool) -> bool {
         let res = {
             let pc = self.pc_mut();
@@ -5342,7 +5342,7 @@ impl StepState {
         true
     }
 
-    /// Complete `Stage::Spawns` under `PostCat3State`, entering `Stage::PostPortal` if a legal
+    /// Complete `Stage::Spawns` under `PostCat3State`, entering `Stage::Portal` if a legal
     /// `Portal` swap is available, otherwise entering `Stage::EndDurations`.
     fn finish_post_spawns(&mut self) {
         let has_portal = self
@@ -5350,7 +5350,7 @@ impl StepState {
             .zip(self.post_cat3())
             .is_some_and(|(p, p3)| p3.has_portal_options(p, self.offer_alive));
         if has_portal {
-            self.stage = Stage::PostPortal;
+            self.stage = Stage::Portal;
             self.spell_phase = SPELL_PHASE_NONE;
             self.idx = 0;
         } else {
@@ -7319,7 +7319,7 @@ impl StepState {
                 let name = ADV_NECRO_FULL_NAMES.get(v as usize).copied().unwrap_or("?");
                 format!("pick {name}")
             }
-            Stage::PostPortal => {
+            Stage::Portal => {
                 if v == PORTAL_DONE_CHOICE {
                     "portal done".to_string()
                 } else {
@@ -7504,7 +7504,7 @@ impl StepState {
             Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
-            | Stage::PostPortal
+            | Stage::Portal
             | Stage::CombatSpells => (OptList::new(), Vec::new()),
             Stage::PostMoves => {
                 let c = cur_cell.unwrap_or_else(|| self.friends[self.idx]);
@@ -7580,7 +7580,7 @@ impl StepState {
             | Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
-            | Stage::PostPortal
+            | Stage::Portal
             | Stage::CombatSpells => &[],
         }
     }
@@ -7599,7 +7599,7 @@ impl StepState {
             Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
-            | Stage::PostPortal
+            | Stage::Portal
             | Stage::CombatSpells => {
                 s.idx = h as usize;
                 return s;
@@ -7659,7 +7659,7 @@ impl StepState {
             | Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
-            | Stage::PostPortal
+            | Stage::Portal
             | Stage::CombatSpells => None,
         };
         self.compute_options_sparse_at(cur, oracle, same, false, node_ctx)
@@ -8851,7 +8851,7 @@ impl StepState {
                 | Stage::EndDurations
                 | Stage::CardSettlement
                 | Stage::PostCombatBoard
-                | Stage::PostPortal
+                | Stage::Portal
                 | Stage::CombatSpells => None,
             };
             if let Some(list) = list {
@@ -9015,7 +9015,7 @@ impl StepState {
             | Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
-            | Stage::PostPortal
+            | Stage::Portal
             | Stage::CombatSpells => {}
             Stage::PickNecro => {
                 self.spec.necro_pick = v;
@@ -10845,7 +10845,7 @@ impl StepState {
         let Some(post) = self.post() else {
             return (Vec::new(), None, false);
         };
-        if self.stage == Stage::PostPortal {
+        if self.stage == Stage::Portal {
             let opts = self
                 .post_cat3()
                 .map(|p3| p3.portal_options(post, self.offer_alive))
@@ -12174,7 +12174,7 @@ impl StepState {
         let Some(post) = self.post() else {
             return Vec::new();
         };
-        if self.stage == Stage::PostPortal {
+        if self.stage == Stage::Portal {
             return self
                 .post_cat3()
                 .map(|p3| p3.portal_options(post, self.offer_alive))
@@ -14059,7 +14059,7 @@ impl StepState {
                     return;
                 }
             }
-            Stage::PostPortal => {
+            Stage::Portal => {
                 if choice == PORTAL_DONE_CHOICE {
                     self.enter_end_durations_from_post_cat3();
                 } else {
@@ -15732,7 +15732,7 @@ impl StepState {
             cell_name(r)
         };
         match self.stage {
-            Stage::PostPortal => {
+            Stage::Portal => {
                 if choice == PORTAL_DONE_CHOICE {
                     "portal done".to_string()
                 } else {
@@ -19142,7 +19142,7 @@ impl StepState {
             Stage::EndDurations
             | Stage::CardSettlement
             | Stage::PostCombatBoard
-            | Stage::PostPortal
+            | Stage::Portal
             | Stage::CombatSpells => Vec::new(),
         }
     }
@@ -19384,7 +19384,7 @@ impl StepState {
             | Stage::PostMoves
             | Stage::Spawns
             | Stage::PostCombatBoard
-            | Stage::PostPortal
+            | Stage::Portal
             | Stage::CombatSpells
             | Stage::EndDurations
             | Stage::CardSettlement => {
@@ -19495,7 +19495,7 @@ impl StepState {
             }
             Stage::PostCombatBoard
             | Stage::PostMoves
-            | Stage::PostPortal
+            | Stage::Portal
             | Stage::CombatSpells
             | Stage::EndDurations
             | Stage::CardSettlement => {
